@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from sqlalchemy import Table, and_, bindparam, delete, exists, func, select, update
+from sqlalchemy import Table, and_, bindparam, delete, exists, func, insert, select, update
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -72,7 +72,7 @@ class SegmentCompaction:
                 rows: list[dict[str, object]] = []
                 lines: list[str] = []
                 total = 0
-                with self.database.transaction() as connection:
+                with self.database.transaction(read_only=True) as connection:
                     if (connection.scalar(select(func.sum(size)).where(condition)) or 0) < PACK_BYTES:
                         break
                     # The query selects all the waiting content of the owner, which can fill many segments. The
@@ -134,7 +134,7 @@ class SegmentCompaction:
         of at least ``PACK_BYTES``, oldest first, while at least ``PACK_BYTES`` of it is there; return the number of
         rows moved. A read of many items then sends fewer requests to the segment store.
 
-        A reader keeps its snapshot and its segment lines until the read transaction ends. The caller holds ``pack_lock(owner)``.
+        The old segments stay until ``delete_unused_segments``. The caller holds ``pack_lock(owner)``.
         """
         partition = self.database.partition(owner)
         if partition is None:
@@ -147,7 +147,8 @@ class SegmentCompaction:
         while True:
             rows: list[RowMapping] = []
             total = 0
-            with self.database.transaction(read_only=True, segment_access="read") as connection:
+            # Not ``read_only``: no reclaim may delete a segment that this transaction reads.
+            with self.database.transaction(segment_access="read") as connection:
                 waiting = select(func.sum(items.c.segment_length)).select_from(source).where(condition)
                 if (connection.scalar(waiting) or 0) < PACK_BYTES:
                     break
@@ -202,7 +203,7 @@ class SegmentCompaction:
         if self.database.segments is None:
             return
         owners: set[str] = set()
-        with self.database.transaction() as connection:
+        with self.database.transaction(read_only=True) as connection:
             for table, size, waiting in self.waiting_content():
                 owners.update(
                     connection.scalars(
@@ -214,7 +215,7 @@ class SegmentCompaction:
                 )
         items, segment = self.database.items_table, self.database.segment_table
         joined, small = self.small_segment_items()
-        with self.database.transaction() as connection:
+        with self.database.transaction(read_only=True) as connection:
             scattered = set(
                 connection.scalars(
                     select(items.c.owner)
@@ -232,34 +233,48 @@ class SegmentCompaction:
         self.delete_unused_segments()
 
     def delete_unused_segments(self) -> int:
-        """Delete each segment older than ``UNUSED_SEGMENT_SECONDS`` that no item, deleted item or node uses; return
-        the count.
+        """Delete each segment older than ``UNUSED_SEGMENT_SECONDS`` that no item, deleted item or node uses, and
+        finish each delete that started earlier; return the count.
 
-        Recheck references after acquiring the cleanup lock. Active readers finish before the file is removed.
+        A delete has three steps, so that no database lock is held while the segment store deletes the bytes:
+
+        1. Under the cleanup lock (``segment_access="reclaim"``), recheck that no row uses the segment, then move its
+           row from ``data_segment`` to ``data_segment_reclaim``. From this commit, ``check_segments`` refuses the
+           segment, in this Reef and in a Reef before ``data_segment_reclaim``, so no new row can use it.
+        2. Delete the bytes, outside every transaction.
+        3. Delete the ``data_segment_reclaim`` row. A delete that stops before this step continues in the next call.
         """
         if self.database.segments is None:
             return 0
-        segment, items, nodes, deleted = (
+        segment, reclaims, items, nodes, deleted = (
             self.database.segment_table,
+            self.database.segment_reclaim_table,
             self.database.items_table,
             self.database.nodes_table,
             self.database.deleted_table,
         )
+        now = time.time()
         candidates = select(segment.c.owner, segment.c.segment_id).where(
-            segment.c.created_at < time.time() - UNUSED_SEGMENT_SECONDS,
+            segment.c.created_at < now - UNUSED_SEGMENT_SECONDS,
             ~exists().where(items.c.owner == segment.c.owner, items.c.segment_id == segment.c.segment_id),
             ~exists().where(deleted.c.owner == segment.c.owner, deleted.c.segment_id == segment.c.segment_id),
             ~exists().where(nodes.c.owner == segment.c.owner, nodes.c.segment_id == segment.c.segment_id),
         )
         with self.database.transaction(read_only=True) as connection:
-            unused = connection.execute(candidates).all()
-        removed = 0
+            unused = [(row.owner, row.segment_id) for row in connection.execute(candidates).all()]
+            started = [(row.owner, row.segment_id) for row in connection.execute(select(reclaims)).all()]
         for owner, segment_id in unused:
             key = and_(segment.c.owner == owner, segment.c.segment_id == segment_id)
             with self.database.transaction(segment_access="reclaim") as connection:
                 if connection.execute(candidates.where(key)).first() is None:
                     continue
-                self.database.segments.delete(owner, segment_id)
                 connection.execute(delete(segment).where(key))
-                removed += 1
-        return removed
+                connection.execute(insert(reclaims).values(owner=owner, segment_id=segment_id, reclaiming_at=now))
+            started.append((owner, segment_id))
+        for owner, segment_id in started:
+            self.database.segments.delete(owner, segment_id)
+            with self.database.transaction() as connection:
+                connection.execute(
+                    delete(reclaims).where(reclaims.c.owner == owner, reclaims.c.segment_id == segment_id)
+                )
+        return len(started)

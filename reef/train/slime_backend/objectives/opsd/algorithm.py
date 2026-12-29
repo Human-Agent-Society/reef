@@ -29,8 +29,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.protocol.samples import TrajectorySample
-from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings
-from reef.train.slime_backend.objectives.distill.algorithm import distill_sample_row
+from reef.train.slime_backend.objectives.distill.algorithm import (
+    DistillAlgorithm,
+    DistillAlgorithmSettings,
+    distill_sample_row,
+)
 
 
 @dataclass(frozen=True)
@@ -48,8 +51,7 @@ class OpsdSettings(DistillAlgorithmSettings):
     self-teacher that moves toward the policy by 0.01 after every step. ``anchor_checkpoint`` names the weights
     that score the solved attempts. Empty selects the first start of the scenario (the reference model that the
     arguments name, else the model of the scenario), which every job's workers can load:
-    a job's workers start from the checkpoint of the job before, so their own weights are not the weights of the
-    start.
+    new workers start from the checkpoint of the job before, so their own weights are not the weights of the start.
     """
 
     teacher: str = "self"

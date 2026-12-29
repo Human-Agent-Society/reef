@@ -13,9 +13,11 @@ from harbor.agents.installed.acp import AcpAgent, DistributionKind
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.acp_source import AcpAgentSource, AcpSourceManifest
 from harbor.models.agent.context import AgentContext
+from harbor.models.task.config import NetworkMode, NetworkPolicy
 
 from reef.artifact.files import directory_checksum
 from reef.harness.harbor.agent import BridgedAgent
+from reef.harness.harbor.deps import DEP_PATH
 from reef.harness.harbor.releases import catalog, release_root
 from reef.harness.harbor.uv_runtime import UV_VERSION, uv_archive, uv_build_name, uv_cache_directory
 
@@ -42,7 +44,7 @@ class ReleaseAgent(AcpAgent, BridgedAgent):
 
     @override
     async def _fetch_source(self, source: AcpAgentSource, checkout_dir: Path) -> str:
-        """Stage only the operator copy. Check the staged bytes before Harbor reads its manifest."""
+        """Stage only the authorized copy. Check the staged bytes before Harbor reads its manifest."""
         root = release_root(self.scope, self.release)
         await asyncio.to_thread(shutil.copytree, root, checkout_dir, dirs_exist_ok=True, symlinks=True)
         if directory_checksum(checkout_dir) != self.release:
@@ -64,11 +66,20 @@ class ReleaseAgent(AcpAgent, BridgedAgent):
             f"export OPENAI_BASE_URL=http://127.0.0.1:{self.bridge_port}/v1 OPENAI_API_KEY=reef "
             f"OPENAI_MODEL={shlex.quote(self.evaluated_model)}\n"
         )
+        if self.deps:
+            binding += DEP_PATH + "\n"
         return script.replace("set -eu\n", "set -eu\n" + binding, 1)
+
+    @staticmethod
+    async def require_offline(environment: BaseEnvironment) -> None:
+        """A service project already has an internal network. Isolate standalone code before it runs."""
+        if not environment.extra_docker_compose_paths:
+            await environment.set_network_policy(NetworkPolicy(network_mode=NetworkMode.NO_NETWORK))
 
     @override
     async def install(self, environment: BaseEnvironment) -> None:
         """Supply Reef's checked uv archive and deployment-provided runner wheels to the sandbox."""
+        await self.require_offline(environment)
         machine = await environment.exec(command="uname -m")
         name = uv_build_name(UV_VERSION, machine.stdout or "")
         archive = await asyncio.to_thread(uv_archive, name, uv_cache_directory())
@@ -96,5 +107,6 @@ chmod 755 {self._RUNNER_VENV_PATH}/bin/uv
     @override
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         """Keep the Reef model bridge alive for the ACP session only."""
+        await self.require_offline(environment)
         async with self.bridged(environment):
             await super().run(instruction, environment, context)

@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 import pytest
 
 from reef.core import plugins
-from reef.core.plugins import ConfiguredPlugin, PluginConfigError, PluginReference, resolve_plugin_class
-from reef.evaluation.harness import TaskScorer, VerifierRewardScorer
+from reef.core.plugins import (
+    ConfiguredPlugin,
+    PluginConfigError,
+    PluginReference,
+    import_plugin_class,
+    resolve_plugin_class,
+    warn_older_plugin_class,
+)
+from reef.evaluation.harness.scoring import TaskScorer, VerifierRewardScorer
 
 MODULE = "tests.core.test_plugins"
 
@@ -42,28 +50,23 @@ def plain_function(task, result):
 
 
 @pytest.mark.unit
-def test_the_string_form_builds_with_no_config() -> None:
-    scorer = TaskScorer.from_setting(f"{MODULE}:FixedScore", setting="evolution.evaluation.scorer")
-    assert isinstance(scorer, FixedScore) and scorer.value == 0.0
-
-
-@pytest.mark.unit
-def test_the_mapping_form_hands_its_config_to_from_config() -> None:
-    setting = {"module": f"{MODULE}:FixedScore", "config": {"value": 0.5}}
-    scorer = TaskScorer.from_setting(setting, setting="evolution.evaluation.scorer")
-    assert isinstance(scorer, FixedScore) and scorer.value == 0.5
+def test_a_setting_is_a_class_reference_or_a_mapping_with_the_config_of_from_config() -> None:
+    reference = f"{MODULE}:FixedScore"
+    for setting, value in ((reference, 0.0), ({"module": reference, "config": {"value": 0.5}}, 0.5)):
+        scorer = TaskScorer.from_setting(setting, setting="evaluation.scorer")
+        assert isinstance(scorer, FixedScore) and scorer.value == value
 
 
 @pytest.mark.unit
 def test_a_reference_is_checked_without_building_the_plugin() -> None:
-    reference = TaskScorer.reference(f"{MODULE}:NeedsArgument", setting="evolution.evaluation.scorer")
+    reference = TaskScorer.reference(f"{MODULE}:NeedsArgument", setting="evaluation.scorer")
     assert reference == PluginReference(NeedsArgument)
 
 
 @pytest.mark.unit
 def test_python_callers_may_pass_a_built_instance() -> None:
     scorer = VerifierRewardScorer()
-    assert TaskScorer.from_setting(scorer, setting="evolution.evaluation.scorer") is scorer
+    assert TaskScorer.from_setting(scorer, setting="evaluation.scorer") is scorer
 
 
 @pytest.mark.unit
@@ -79,17 +82,17 @@ def test_the_default_from_config_refuses_config() -> None:
     [
         (None, r"must be 'package\.module:ClassName' or a mapping"),
         ("no-colon", r"must be 'package\.module:ClassName'"),
-        (f"{MODULE}:Missing", r"cannot import evolution\.evaluation\.scorer"),
+        (f"{MODULE}:Missing", r"cannot import evaluation\.scorer"),
         (f"{MODULE}:plain_function", r"must name a class that inherits TaskScorer"),
-        ("reef.train.harness_backend:HarnessAlgorithm", r"must name a class that inherits TaskScorer"),
+        ("reef.train.harness_backend.contract:HarnessAlgorithm", r"must name a class that inherits TaskScorer"),
         (f"{MODULE}:AbstractScorer", r"names an abstract class"),
         ({"module": f"{MODULE}:FixedScore", "extra": 1}, r"unknown key\(s\) extra"),
-        ({"module": f"{MODULE}:FixedScore", "config": []}, r"evolution\.evaluation\.scorer\.config must be a mapping"),
+        ({"module": f"{MODULE}:FixedScore", "config": []}, r"evaluation\.scorer\.config must be a mapping"),
     ],
 )
 def test_an_unusable_setting_is_refused(setting, match) -> None:
     with pytest.raises(PluginConfigError, match=match):
-        TaskScorer.from_setting(setting, setting="evolution.evaluation.scorer")
+        TaskScorer.from_setting(setting, setting="evaluation.scorer")
 
 
 @pytest.mark.unit
@@ -122,8 +125,6 @@ def test_a_name_resolves_as_a_built_in_then_an_entry_point_then_a_reference(monk
         ("other", "unknown scorer 'other'; use one of: fixed, an installed reef.test_scorers entry point, 'pack"),
         ("twice", "ambiguous scorer 'twice': 2 reef.test_scorers entry points"),
         (f"{MODULE}.FixedScore", "unknown scorer"),
-        (f"{MODULE}:plain_function", "must name a class that inherits TaskScorer"),
-        (f"{MODULE}:AbstractScorer", "names an abstract class"),
         ("", "scorer must be a non-empty string"),
     ],
 )
@@ -138,3 +139,25 @@ def test_a_name_that_selects_no_class_is_refused(monkeypatch, name, match) -> No
             base=TaskScorer,
             setting="scorer",
         )
+
+
+@pytest.mark.unit
+def test_older_plugin_reference_warns_once_and_resolves_current_class(caplog: pytest.LogCaptureFixture) -> None:
+    older_scorer = "reef.evaluation.harness:VerifierRewardScorer"
+    current_scorer = "reef.evaluation.harness.scoring:VerifierRewardScorer"
+    warn_older_plugin_class.cache_clear()
+    try:
+        with caplog.at_level(logging.WARNING, logger="reef.core.plugins"):
+            assert import_plugin_class(older_scorer, TaskScorer, setting="scorer") is VerifierRewardScorer
+            assert import_plugin_class(older_scorer, TaskScorer, setting="scorer") is VerifierRewardScorer
+            assert len(caplog.records) == 1
+            first = caplog.records[0]
+            assert first.levelno == logging.WARNING
+            assert older_scorer in first.getMessage()
+            assert current_scorer in first.getMessage()
+
+            caplog.clear()
+            assert import_plugin_class(current_scorer, TaskScorer, setting="scorer") is VerifierRewardScorer
+            assert caplog.records == []
+    finally:
+        warn_older_plugin_class.cache_clear()

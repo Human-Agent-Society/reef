@@ -9,9 +9,8 @@ from dataclasses import fields, is_dataclass
 from typing import Any
 
 import requests
-from urllib3.exceptions import NewConnectionError
 
-from reef.inference.contracts import InferenceEngine
+from reef.inference.engine_contracts import InferenceEngine
 from reef.inference.engines.process import (
     check_server_owner,
     local_gpu_id,
@@ -40,6 +39,7 @@ class ReefSGLangEngine(InferenceEngine):
         self.router_port: int | None = None
         self.server_host = ""
         self.server_port = 0
+        self.http_session = requests.Session()
 
     def init(
         self,
@@ -94,30 +94,35 @@ class ReefSGLangEngine(InferenceEngine):
         self._sync_scheduler_runtime_load_id(self.get_runtime_load_id())
         if self.router_ip and self.router_port:
             payload = {"url": self.get_url(), "worker_type": "regular"}
-            result = requests.post(f"http://{self.router_ip}:{self.router_port}/workers", json=payload, timeout=30)
+            result = self.http_session.post(
+                f"http://{self.router_ip}:{self.router_port}/workers", json=payload, timeout=30
+            )
             result.raise_for_status()
 
     def get_url(self) -> str:
         return f"http://{self.server_host}:{self.server_port}"
 
     def shutdown(self) -> None:
-        if self.router_ip:
-            with suppress(requests.RequestException):
-                url = f"http://{self.router_ip}:{self.router_port}/workers"
-                response = requests.get(url, timeout=5)
-                response.raise_for_status()
-                for worker in response.json()["workers"]:
-                    if worker["url"] == self.get_url():
-                        requests.delete(f"{url}/{worker['id']}", timeout=5).raise_for_status()
-        if self.process is not None:
-            from sglang.srt.utils import kill_process_tree
+        try:
+            if self.router_ip:
+                with suppress(requests.RequestException):
+                    url = f"http://{self.router_ip}:{self.router_port}/workers"
+                    response = self.http_session.get(url, timeout=5)
+                    response.raise_for_status()
+                    for worker in response.json()["workers"]:
+                        if worker["url"] == self.get_url():
+                            self.http_session.delete(f"{url}/{worker['id']}", timeout=5).raise_for_status()
+            if self.process is not None:
+                from sglang.srt.utils import kill_process_tree
 
-            if self.process.is_alive():
-                kill_process_tree(self.process.pid)
-            self.process.join(timeout=10)
-            if self.process.is_alive():
-                raise RuntimeError("SGLang process did not retire")
-            self.process = None
+                if self.process.is_alive():
+                    kill_process_tree(self.process.pid)
+                self.process.join(timeout=10)
+                if self.process.is_alive():
+                    raise RuntimeError("SGLang process did not retire")
+                self.process = None
+        finally:
+            self.http_session.close()
 
     def _make_request(
         self,
@@ -126,7 +131,7 @@ class ReefSGLangEngine(InferenceEngine):
         *,
         timeout: float | None = None,
     ):
-        response = requests.post(
+        response = self.http_session.post(
             f"http://{self.server_host}:{self.server_port}/{endpoint}",
             json=payload or {},
             timeout=self._weight_update_timeout_s() if timeout is None else timeout,
@@ -150,7 +155,7 @@ class ReefSGLangEngine(InferenceEngine):
         must keep SGLang's field name; only Reef's side of the boundary calls
         the identity a runtime-load-ID.
         """
-        response = requests.get(
+        response = self.http_session.get(
             f"http://{self.server_host}:{self.server_port}/model_info",
             timeout=min(30.0, self._weight_update_timeout_s()),
         )
@@ -180,14 +185,14 @@ class ReefSGLangEngine(InferenceEngine):
     def flush_cache(self) -> None:
         for _ in range(60):
             try:
-                response = requests.get(
+                response = self.http_session.get(
                     f"http://{self.server_host}:{self.server_port}/flush_cache",
                     timeout=min(5.0, self._weight_update_timeout_s()),
                 )
                 if response.status_code == 200:
                     return
                 logger.info("Error flushing cache: HTTP %s %r", response.status_code, response.text)
-            except NewConnectionError:
+            except requests.ConnectionError:
                 raise
             except Exception as exc:
                 logger.info("Error flushing cache: %s", exc)
@@ -197,31 +202,17 @@ class ReefSGLangEngine(InferenceEngine):
     def set_runtime_load_id(self, runtime_load_id: str) -> object:
         return self._sync_scheduler_runtime_load_id(str(runtime_load_id))
 
-    def load_lora_adapter_from_disk(self, lora_name: str, lora_path: str, pinned: bool = False) -> object:
+    def load_lora_adapter_from_disk(self, lora_name: str, lora_path: str) -> object:
         """Load a PEFT adapter directory the engine's host can read, under ``lora_name``."""
-        payload: dict[str, Any] = {"lora_name": lora_name, "lora_path": lora_path}
-        if pinned:
-            payload["pinned"] = True
-        return self._make_request("load_lora_adapter", payload)
+        return self._make_request("load_lora_adapter", {"lora_name": lora_name, "lora_path": lora_path})
 
     def unload_lora_adapter(self, lora_name: str) -> object:
         return self._make_request("unload_lora_adapter", {"lora_name": lora_name})
 
-    def update_weights_from_disk(
-        self,
-        model_path: str,
-        load_format: str | None = None,
-        runtime_load_id: str | None = None,
-        files: list[str] | None = None,
-        flush_cache: bool = False,
-    ) -> object:
-        payload: dict[str, Any] = {"model_path": model_path, "flush_cache": flush_cache}
-        if load_format is not None:
-            payload["load_format"] = load_format
+    def update_weights_from_disk(self, model_path: str, *, runtime_load_id: str | None = None) -> object:
+        payload: dict[str, Any] = {"model_path": model_path, "flush_cache": False}
         if runtime_load_id is not None:
             payload["weight_version"] = runtime_load_id
-        if files is not None:
-            payload["files"] = files
         return self._make_request("update_weights_from_disk", payload)
 
     def pause_generation(self, mode: str = "retract") -> object:

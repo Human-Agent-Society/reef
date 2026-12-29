@@ -1,0 +1,35 @@
+{
+  "job_samples": 16,
+  "prm_timeout_s": 3600,
+  "prm_max_hint_candidates": 3,
+  "job_parameters": {
+    "algorithm_options": {
+      "w-rl": "1.0",
+      "w-opd": "1.0",
+      "adv-diff-clip": "1.0",
+      "hint-selection": "sequence_optimal",
+      "subset-mode": "student"
+    },
+    "options": {
+      "num-rollout": "100000000",
+      "rollout-batch-size": "16",
+      "global-batch-size": "16",
+      "rollout-max-response-len": "8192",
+      "rollout-max-context-len": "65536",
+      "attention-dropout": "0.0",
+      "hidden-dropout": "0.0",
+      "optimizer": "adam",
+      "lr": "1e-5",
+      "lr-decay-style": "constant",
+      "weight-decay": "0.1",
+      "adam-beta1": "0.9",
+      "adam-beta2": "0.98",
+      "eps-clip": "0.2",
+      "eps-clip-high": "0.28",
+      "entropy-coef": "0.0",
+      "n-samples-per-prompt": "1",
+      "num-steps-per-rollout": "1",
+      "rollout-temperature": "0.6"
+    }
+  }
+}

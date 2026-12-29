@@ -1,11 +1,11 @@
 """GPU workers: SDFT's two worker functions, the self-teacher's pass and the loss.
 
 ``SdftAlgorithm`` names the two functions, in ``before_train`` and ``loss``, and each Megatron worker imports them
-when it starts. Before a worker trains the samples of a job, it calls ``sdft_actor_pre_train`` once, with those
-samples. It then calls ``sdft_loss`` for each micro-batch of each optimizer step, with the logits of the training
+when it starts. At the start of each training call, a worker calls ``sdft_actor_pre_train`` once, with the samples of
+the call. It then calls ``sdft_loss`` for each micro-batch of each optimizer step, with the logits of the training
 forward pass.
 
-A sample holds two token sequences. The samples service gives their requests (``reef.samples.distill``), and the training
+A sample holds two token sequences. The sample gives their requests, and the training
 service renders them:
 
 - the student's sequence: the request, then the student's reply;
@@ -28,12 +28,13 @@ from typing import Any
 
 import torch
 
-from reef.train.slime_backend.objectives.distill import DistillAlgorithmSettings, settings_from_args
+from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithmSettings, settings_from_args
 from reef.train.slime_backend.objectives.distill.objective import (
     batch_sample_weights,
     distill_actor_pre_train,
     distill_loss,
     full_vocabulary_divergences,
+    full_vocabulary_divergences_with_sampled,
     leave_out_first_response_tokens,
     loss_metrics,
     student_response_rows,
@@ -53,7 +54,7 @@ def outside_sdft_method(args: Namespace, settings: DistillAlgorithmSettings) -> 
 
 
 def sdft_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
-    """Before the worker trains the samples of a job: the self-teacher scores the student's reply of each sample.
+    """At the start of each training call: the self-teacher scores the student's reply of each sample.
 
     ``SdftAlgorithm.before_train`` names this function. ``rollout_data`` holds the worker's samples. The
     function adds ``distill_teacher_log_probs`` to it: for each sample, the teacher's log-probabilities over the
@@ -99,9 +100,16 @@ def sdft_loss(
 
     # 2. The divergence between the teacher's distribution and the student's over the whole vocabulary, at each
     #    token. The ``divergence`` setting names it: ``forward``, SDFT's default, is KL(teacher || student).
-    divergences = full_vocabulary_divergences(
-        args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
-    )
+    #    The sampled tokens' log-probs are read in the same pass only when step 4 uses them.
+    sampled_log_probs: list[torch.Tensor] | None = None
+    if settings.importance_sampling_cap > 0:
+        divergences, sampled_log_probs = full_vocabulary_divergences_with_sampled(
+            args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
+        )
+    else:
+        divergences = full_vocabulary_divergences(
+            args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
+        )
 
     # 3. The first ``skip_response_tokens`` tokens of each reply are left out of the loss.
     loss_masks, sum_of_sample_mean = leave_out_first_response_tokens(
@@ -120,6 +128,7 @@ def sdft_loss(
         sum_of_sample_mean,
         cap=settings.importance_sampling_cap,
         level=settings.importance_sampling_level,
+        student_log_probs=sampled_log_probs,
     )
 
     # 5. The loss: for each sample, its weight times the mean of the divergence over its tokens; then the sum

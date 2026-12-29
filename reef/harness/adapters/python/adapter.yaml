@@ -13,7 +13,7 @@ install:
   package: uv
   version: "0.13.4"
   binary_path: "venv/bin/uv"
-# What Reef may evolve: the program's modules. A program is code, so a change always waits for a person.
+# What Reef may evolve: the program's modules.
 evolve:
   program: program/{name}.py
 dirs:

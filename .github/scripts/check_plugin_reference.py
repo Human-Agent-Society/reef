@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Keep ``docs/reference/plugins.rst`` equal to the plugin kinds that ``reef/plugins`` lists.
 
-The page is the catalog of what a deployment or a recipe can write to extend Reef. For each kind it shows the text of
+The page is the catalog of what a deployment can write to extend Reef. For each kind it shows the text of
 the module's docstring, the base classes with their abstract methods, the classes that their signatures name, the
 errors, and the built-in classes.
 
@@ -31,15 +31,19 @@ BASES_LINE = "The base classes of this kind: "
 
 
 def kinds() -> list[ModuleType]:
-    """The modules of ``reef.plugins``, one for each kind, by name."""
+    """The modules of ``reef.plugins`` one for each kind, by name."""
     names = sorted(module.name for module in pkgutil.iter_modules(reef.plugins.__path__))
     return [importlib.import_module(f"reef.plugins.{name}") for name in names]
 
 
 def summary(value: object) -> str:
-    """The first paragraph of the docstring of ``value`` as one line; empty for a value with no docstring."""
+    """The first paragraph of the docstring of ``value`` as one line; empty for a value with no docstring.
+
+    A Sphinx role such as ``:meth:`open` `` becomes the literal ``open``, because the site knows no Sphinx roles.
+    """
     paragraph = (inspect.getdoc(value) or "").split("\n\n")[0]
-    return " ".join(line.strip() for line in paragraph.splitlines())
+    line = " ".join(line.strip() for line in paragraph.splitlines())
+    return re.sub(r":[a-z]+:`~?([^`]+)`", r"``\1``", line)
 
 
 def is_error(value: object) -> bool:
@@ -92,10 +96,12 @@ def render() -> str:
     modules = kinds()
     lines = title("Plugin kinds", "=")
     lines += [
-        "A plugin is a class that a deployment or a recipe writes and that Reef calls. Each kind below is one module of "
-        "``reef.plugins``: import everything for a plugin of that kind from its module. A setting of the deployment "
-        "file or of a recipe file names the class "
-        "(`Name a class in a setting <../developer-guide/production-interfaces.rst#name-a-class-in-a-setting>`__).",
+        (
+            "A plugin is a class that a deployment writes and that Reef calls. Each kind below is one module of "
+            "``reef.plugins``: import everything for a plugin of that kind from its module. A setting of the deployment "
+            "file names the class "
+            "(`Name a class in a setting <../developer-guide/production-interfaces.rst#name-a-class-in-a-setting>`__)."
+        ),
         "",
         f"This page is generated from ``reef/plugins`` (``{COMMAND}``).",
         "",

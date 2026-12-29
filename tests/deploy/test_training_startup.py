@@ -1,4 +1,4 @@
-"""Weight recipes assemble their inference component and Reef server process through the shared config path."""
+"""A weight-training deployment assembles its inference component and Reef server process through the shared config path."""
 
 import errno
 import json
@@ -8,7 +8,6 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import yaml
@@ -36,6 +35,8 @@ from reef.execution.listener import bind_listener
 from reef.train.slime_backend.arguments import slime_arguments
 from reef.train.slime_backend.launch import SlimeDeployment
 
+pytestmark = pytest.mark.usefixtures("clean_environment")
+
 CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"
 FULL_WEIGHTS = ArtifactFormat("full")
 INFERENCE_TOKEN_ENV = "REEF_REMOTE_INFERENCE_TOKEN"
@@ -60,15 +61,6 @@ def slime_argv(config):
 def serving_config(config, artifact_format=FULL_WEIGHTS):
     """The serving runtime config that the Reef server builds for Slime's artifacts of ``artifact_format``."""
     return serving_runtime_config(service_config_from_mapping(config), SlimeDeployment(), artifact_format)
-
-
-@pytest.fixture(autouse=True)
-def clean_environment():
-    # Deployment resolution generates the inference component's tokens into os.environ; drop them afterwards.
-    with patch.dict(os.environ):
-        for key in [key for key in os.environ if key.startswith("REEF_") or key == "RAY_ADDRESS"]:
-            os.environ.pop(key)
-        yield
 
 
 def test_cli_and_yaml_share_native_option_parsing(tmp_path):
@@ -110,7 +102,7 @@ def test_a_slime_deployment_names_no_model_and_each_scenario_names_its_own(tmp_p
     assert not any(argument.startswith("--hf-checkpoint") or "${" in argument for argument in argv)
     component, http = validate_processes(config, "test")
     assert component["name"] == INFERENCE_COMPONENT_PROCESS and http["depends_on"] == [component["name"]]
-    # The Slime options name no model either: each scenario names it in its recipe file.
+    # The Slime options name no model either: each scenario names it.
     with pytest.raises(DeployConfigError, match=r"training\.options\.hf-checkpoint names a model: name each scenario"):
         resolve_deployment_config(modelless, {"training.options.hf-checkpoint": "org/coder"}, tmp_path / "other.yaml")
 
@@ -119,19 +111,14 @@ def test_a_slime_deployment_names_no_model_and_each_scenario_names_its_own(tmp_p
     "override,match",
     [
         ({"reef.host": " "}, "must be non-empty"),
-        ({"inference.model-path": "/models/demo"}, "inference.model-path was removed: each scenario names its model"),
-        ({"inference.upstream-model": "demo"}, "inference.upstream-model was removed"),
         ({"training.backend": "unknown"}, "unknown training backend"),
         ({"training.ready-timeout": "0"}, "must be positive"),
         ({"training.timeout-s": "0"}, "must be positive"),
-        ({"training.options.hf-checkpoint": "org/model"}, "training.options.hf-checkpoint names a model"),
-        ({"training.colocate": "true"}, "unknown configuration flag --training.colocate"),
         ({"inference.upstream-url": "http://localhost:8000"}, "managed inference"),
         ({"inference.url": "http://localhost:8000"}, "inference.url is reserved"),
         ({"inference.options.tp-size": "2"}, "managed by Reef"),
         ({"inference.num-gpus": "3", "inference.tensor-parallel-size": "2"}, "must be divisible"),
         ({"inference.num-gpus": "0"}, "must be positive"),
-        ({"inference.backend": "none", "training.colocate": "true"}, "unknown configuration flag --training.colocate"),
         ({"inference.backend": "none", "inference.num-gpus": "8"}, "remove inference.num-gpus"),
         (
             {"inference.backend": "none", "inference.tensor-parallel-size": "2", "inference.options.dtype": "bf16"},
@@ -151,7 +138,6 @@ def test_a_slime_deployment_names_no_model_and_each_scenario_names_its_own(tmp_p
         ({"inference.options.pp-size": "2"}, "managed by Reef"),
         ({"inference.options.sglang-context-length": "1024"}, "without the sglang- prefix"),
         ({"execution.training.backend": "uni"}, "requires execution.training.backend: ray"),
-        ({"recipe.config.max-stalenes": "2"}, "sets a recipe, and the deployment file holds none"),
         (
             {"inference.backend": "vllm", "inference.num-gpus": "2", "inference.tensor-parallel-size": "1"},
             "vllm serves one engine",
@@ -193,52 +179,24 @@ def test_cli_only_training_resolves_public_config_references(tmp_path):
     assert interpolate_config(config, options["save"]) == "work/checkpoints/megatron"
 
 
-def test_cli_only_training_downloads_no_model_and_transports_the_resolved_config(tmp_path, monkeypatch):
+def test_cli_only_training_downloads_no_model_and_transports_the_resolved_config(
+    tmp_path, monkeypatch, captured_stack
+):
     monkeypatch.chdir(tmp_path)
-    downloads, configs, paths = [], [], []
-    from reef.config import loading as config_module
-    from reef.deploy import inference
 
     def download(model):
-        downloads.append(model)
-        return "/downloaded/snapshot"
-
-    class Stack:
-        exit_code = 0
-
-        def __init__(self, config, services, run_dir, ready_timeout_default, config_path, source_root=None):
-            configs.append(config_module.load_config(config_path))
-            paths.append(config_path)
-            assert config_path.stat().st_mode & 0o077 == 0
-
-        def start(self):
-            pass
-
-        def block(self):
-            pass
-
-        def shutdown(self):
-            pass
-
-    monkeypatch.setattr(inference, "resolve_hf_snapshot", download)
-    monkeypatch.setattr(orchestrator, "_Stack", Stack)
-    with pytest.raises(SystemExit) as result:
-        main(
-            [
-                "serve",
-                "--training.backend",
-                "slime",
-                "--training.options.use-critic",
-                "true",
-            ]
+        pytest.fail(
+            f"reef serve downloaded {model}, but each scenario names its model, which downloads where it loads"
         )
+
+    monkeypatch.setattr(inference_deploy, "resolve_hf_snapshot", download)
+    with pytest.raises(SystemExit) as result:
+        main(["serve", "--training.backend", "slime", "--training.options.use-critic", "true"])
     assert result.value.code == 0
-    # Each scenario names its model, which downloads where it loads.
-    assert downloads == []
-    reef = configs[0]["reef"]
+    reef = captured_stack["config"]["reef"]
     assert reef.get("model_path") is None
     assert reef["training_backend_options"] == {"use-critic": True}
-    assert not paths[0].exists()
+    assert not captured_stack["path"].exists()
     assert not (tmp_path / "reef.yaml").exists()
 
 
@@ -535,7 +493,7 @@ def test_slime_deployment_refuses_a_training_hyperparameter(tmp_path, option):
     raw = training_config()
     raw["training"]["options"][option] = "4"
     with pytest.raises(
-        DeployConfigError, match=r"training\.options sets the training hyperparameters .*job-parameters"
+        DeployConfigError, match=r"training\.options sets the training hyperparameters .*parameters\.options"
     ):
         resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
 
@@ -598,8 +556,3 @@ def test_slime_serves_on_a_remote_inference_component(tmp_path):
     lora["inference"]["remote"] = {"url": "https://gpu-host.example"}
     lora["training"]["options"] = {**lora["training"]["options"], "megatron-lora-rank": 8}
     resolve_deployment_config(lora, None, tmp_path / "serve.yaml")
-    refused = training_config()
-    refused["inference"]["remote"] = {"url": "https://gpu-host.example"}
-    refused["training"] = {**raw["training"], "colocate": True}
-    with pytest.raises(DeployConfigError, match=r"unknown config fields: training\.colocate"):
-        resolve_deployment_config(refused, None, tmp_path / "serve.yaml")

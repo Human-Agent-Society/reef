@@ -13,8 +13,7 @@ evolve:
   native_hook: native/hooks/{name}.py
   native_graph: native/graphs/{name}.json
   native_agent: native/agents/{name}.json
-  # Loop code runs in the loop's own process with its privileges, so a change
-  # always waits for a person.
+  # Loop code runs in the loop's own process with its privileges.
   native_loop: native/loops/{name}.py
 # The agent's directories under the root, each with the variable that moves it there. What the agent writes
 # in them is its state, never residue, and a sandbox keeps them writable.

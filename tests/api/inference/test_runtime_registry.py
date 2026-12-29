@@ -4,31 +4,33 @@ import asyncio
 from contextlib import closing
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.api.inference.served_artifacts import ArtifactEcho
+from tests.support.coordination import memory_coordination
 from tests.support.inference import wait_for_inference
+from tests.support.runtime_stubs import StubInferenceRuntime
+from tests.support.serving import wait_for_serving
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.api.app import create_app
-from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import Recipe
-from reef.control.scenario.factory import FixedRecipe, ModelStart
+from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.scenario.registration import ModelStart
 from reef.core.errors import DeployConfigError, RuntimeConfigError
-from reef.core.serving import ServedArtifact
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.server.startup_recipes import deployment_objects
-from reef.inference.contracts import InferenceArtifact, InferenceHandler, InferenceRuntime
+from reef.deploy.server.startup_objects import deployment_objects
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
-from reef.storage.sql.coordination.store import memory_coordination
+from reef.inference.types import InferenceArtifact
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 @pytest.mark.unit
-def test_runtime_repository_builds_all_available_runtime_types() -> None:
+def test_runtime_registry_builds_the_configured_proxy_and_local_engine() -> None:
     repository = RuntimeRegistry()
     proxy = repository.build(
         {"type": "inference_proxy", "base_url": "http://provider", "api_key": "secret"},
@@ -45,34 +47,31 @@ def test_runtime_repository_builds_all_available_runtime_types() -> None:
     )
 
     assert isinstance(proxy, InferenceProxyRuntime)
+    assert (proxy.base_url, proxy.model_path, proxy.provider_key) == ("http://provider", "Qwen/Qwen3.5-27B", "secret")
     assert isinstance(local, LocalEngineRuntime) and local.serving_model is None
-    assert repository.names == ("inference_proxy", "local_engine", "none", "remote_serving", "tinker")
 
 
 @pytest.mark.unit
-def test_runtime_repository_rejects_unknown_recipe_runtime() -> None:
+def test_runtime_registry_rejects_an_unknown_runtime_type() -> None:
     with pytest.raises(RuntimeConfigError, match="unknown runtime type 'missing'"):
         RuntimeRegistry().build({"type": "missing"}, model_path="Qwen/Qwen3.5-27B")
 
 
 @pytest.mark.unit
-def test_runtime_repository_preserves_optional_recipe_context() -> None:
-    contexts = []
+def test_runtime_registry_calls_an_injected_factory_with_the_config_the_model_and_the_environment() -> None:
+    calls = []
 
     class CaptureFactory(RuntimeFactory):
         kind = "capture"
 
-        def __call__(self, config, model_path, recipe_config, environ):
-            contexts.append(recipe_config)
+        def __call__(self, config, model_path, environ):
+            calls.append((dict(config), model_path, dict(environ)))
             return InferenceProxyRuntime(model_path=model_path, base_url="http://provider")
 
-    repository = RuntimeRegistry({"capture": CaptureFactory()})
-    repository.build({"type": "capture"}, model_path="model", environ={})
-    configured = {"data": {"temperature": 0.5}}
-    repository.build({"type": "capture"}, model_path="model", recipe_config=configured, environ={})
+    config = {"type": "capture", "replicas": 2}
+    RuntimeRegistry({"capture": CaptureFactory()}).build(config, model_path="model", environ={"KEY": "value"})
 
-    assert contexts[0] == {}
-    assert contexts[1] is configured
+    assert calls == [(config, "model", {"KEY": "value"})]
 
 
 def deployment_settings(tmp_path, runtime):
@@ -101,130 +100,82 @@ def test_runtime_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> Non
         del args, kwargs
         raise AssertionError("runtime resolution must not probe the runtime")
 
-    monkeypatch.setattr("urllib.request.urlopen", unexpected_probe)
+    monkeypatch.setattr("aiohttp.ClientSession", unexpected_probe)
     live = deployment_objects(settings, {}, runs_training=False)
     with closing(
-        Dispatcher(
+        assemble_dispatcher(
             InMemoryRepositoryBackend.factory(),
             live=live,
             scenario_storage=SQLiteScenarioStorage(),
             coordination=memory_coordination(),
-        )
+        ).start()
     ) as dispatcher:
-        scenario = dispatcher.get_or_create_scenario("math", ModelStart("Qwen/Qwen3.5-27B"))
+        scenario = dispatcher.lifecycle.registry.get_or_create("math", ModelStart("Qwen/Qwen3.5-27B"))
 
         assert scenario.runtime is not None
+        wait_for_serving(dispatcher)
         # The deployment names no model: each scenario names its own.
         assert live.runtime.model_path == ""
 
 
 @pytest.mark.unit
-def test_http_app_routes_scenarios_to_runtime_specific_inference_services(tmp_path) -> None:
+def test_the_app_answers_through_the_handler_of_the_deployments_runtime() -> None:
     async def run() -> None:
-        class RoutingRuntime(InferenceRuntime):
-            """The runtime of the recipe ``recipe``: its handler answers each call with the recipe's name.
-
-            It loads no weights, so it binds no artifact (``served_artifact`` is None), and an activation returns
-            the snapshot's revision. Its model ``<recipe>-model`` answers snapshots without weights.
-            """
-
-            def __init__(self, recipe: str) -> None:
-                super().__init__(base_url="http://recipe-runtime")
-                self.recipe = recipe
-
-            @property
-            def model_path(self) -> str:
-                # A served model name: control writes a scenario's served_models row only for a named model.
-                return f"{self.recipe}-model"
-
-            @property
-            def inference_handler(self) -> InferenceHandler:
-                class _Backend(InferenceHandler):
-                    async def inference(self, artifact, path, payload):
-                        del artifact, path, payload
-                        return {"runtime": recipe}
-
-                return _Backend()
-
-            def activate_checkpoint(self, artifact, *, scenario=None) -> str:
-                return artifact.ref.revision
-
-            def served_artifact(self, artifact_id: str, scenario: str) -> ServedArtifact | None:
-                # It loads no weights, so it binds no artifact's weights.
-                return None
-
-            def endpoint_model_name(self, scenario: str, model: str | None = None) -> str | None:
-                # A record-only snapshot loads no weights: this runtime's model answers it.
-                return self.model_path
-
-        backend_factory = InMemoryRepositoryBackend.factory()
-        dispatchers = {
-            recipe: Dispatcher(
-                backend_factory,
-                live=LiveObjects(runtime=RoutingRuntime(recipe)),
+        runtime, handler = StubInferenceRuntime(), ArtifactEcho()
+        runtime.handler = handler
+        with closing(
+            assemble_dispatcher(
+                InMemoryRepositoryBackend.factory(),
+                live=LiveObjects(runtime=runtime),
                 scenario_storage=SQLiteScenarioStorage(),
                 coordination=memory_coordination(),
-                recipes=FixedRecipe(Recipe(name=recipe)),
-            )
-            for recipe in ("qwen", "gemma")
-        }
-
-        try:
-            for scenario, recipe in (("math", "qwen"), ("code", "gemma")):
-                dispatcher = dispatchers[recipe]
-                dispatcher.get_or_create_scenario(scenario)
-                client = TestClient(TestServer(create_app(dispatcher)))
-                await client.start_server()
-                try:
-                    await wait_for_inference(client, scenario)
-                    response = await client.post(
-                        "/v1/chat/completions",
-                        headers={"x-reef-scenario": scenario},
-                        json={"messages": []},
-                    )
-                    assert response.status == 200
-                    assert await response.json() == {"runtime": recipe}
-                finally:
-                    await client.close()
-        finally:
-            for dispatcher in dispatchers.values():
-                dispatcher.close()
+            ).start()
+        ) as dispatcher:
+            scenario = dispatcher.lifecycle.registry.get_or_create("math")
+            async with TestClient(TestServer(create_app(dispatcher))) as client:
+                await wait_for_inference(client, "math")
+                response = await client.post(
+                    "/v1/chat/completions", headers={"x-reef-scenario": "math"}, json={"messages": []}
+                )
+                assert response.status == 200, await response.text()
+            assert handler.artifact_ids == [scenario.serving_artifact_id()]
 
     asyncio.run(run())
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses", "/v1/messages"])
-def test_a_deployment_without_an_inference_engine_serves_no_model(tmp_path, path) -> None:
+def test_a_deployment_without_an_inference_engine_serves_no_model() -> None:
     """The ``none`` runtime schedules no inference startup and serves no model."""
 
     async def run() -> None:
         runtime = RuntimeRegistry().build({"type": "none"}, model_path="model")
         with closing(
-            Dispatcher(
+            assemble_dispatcher(
                 InMemoryRepositoryBackend.factory(),
                 live=LiveObjects(runtime=runtime),
                 scenario_storage=SQLiteScenarioStorage(),
                 coordination=memory_coordination(),
-                recipes=FixedRecipe(Recipe(name="sft")),
-            )
+            ).start()
         ) as dispatcher:
-            dispatcher.get_or_create_scenario("roleplay")
-            client = TestClient(TestServer(create_app(dispatcher)))
-            await client.start_server()
-            try:
-                assert (await client.get("/reef/scenarios/roleplay/inference/status")).status == 404
-                response = await client.post(path, headers={"x-reef-scenario": "roleplay"}, json={"messages": []})
-                assert response.status == 404, await response.text()
-                assert "has no inference startup request" in await response.text()
-            finally:
-                await client.close()
+            dispatcher.lifecycle.registry.get_or_create("roleplay")
+            async with TestClient(TestServer(create_app(dispatcher))) as client:
+                # The scenario exists and serves nothing; another name is no scenario.
+                status = await client.get("/reef/scenarios/roleplay/inference/status")
+                assert status.status == 200
+                assert (await status.json())["state"] == "not_serving"
+                missing = await client.get("/reef/scenarios/nowhere/inference/status")
+                assert missing.status == 404
+                assert (await missing.json())["error"]["code"] == "scenario_not_found"
+                for path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
+                    response = await client.post(path, headers={"x-reef-scenario": "roleplay"}, json={"messages": []})
+                    assert response.status == 404, await response.text()
+                    assert "has no inference startup request" in await response.text()
 
     asyncio.run(run())
 
 
 @pytest.mark.unit
-def test_recipe_runtime_advertises_itself_and_proxies_provider_api() -> None:
+def test_proxy_runtime_proxies_the_provider_api(tmp_path) -> None:
     async def run() -> None:
         received = {}
 
@@ -232,10 +183,9 @@ def test_recipe_runtime_advertises_itself_and_proxies_provider_api() -> None:
             received["path"] = request.path
             received["payload"] = await request.json()
             received["version"] = request.headers["x-reef-artifact-id"]
+            received["artifact_path"] = request.headers.get("x-reef-artifact-path")
             received["authorization"] = request.headers["Authorization"]
-            return __import__("aiohttp").web.json_response({"provider": "ok"})
-
-        from aiohttp import web
+            return web.json_response({"provider": "ok"})
 
         upstream_app = web.Application()
         upstream_app.router.add_post("/v1/chat/completions", upstream)
@@ -248,7 +198,7 @@ def test_recipe_runtime_advertises_itself_and_proxies_provider_api() -> None:
         )
         try:
             response = await runtime.inference_handler.inference(
-                InferenceArtifact("version-1"),
+                InferenceArtifact("version-1", local_path=tmp_path),
                 "/v1/chat/completions",
                 {"messages": [{"role": "user", "content": "hi"}]},
             )
@@ -257,6 +207,7 @@ def test_recipe_runtime_advertises_itself_and_proxies_provider_api() -> None:
                 "path": "/v1/chat/completions",
                 "payload": {"messages": [{"role": "user", "content": "hi"}]},
                 "version": "version-1",
+                "artifact_path": str(tmp_path),
                 "authorization": "Bearer secret",
             }
 
@@ -280,7 +231,7 @@ def test_recipe_runtime_advertises_itself_and_proxies_provider_api() -> None:
 
 
 @pytest.mark.unit
-def test_recipe_runtime_proxies_anthropic_auth_and_version() -> None:
+def test_proxy_runtime_proxies_anthropic_auth_and_version() -> None:
     async def run() -> None:
         received = {}
 
@@ -288,9 +239,7 @@ def test_recipe_runtime_proxies_anthropic_auth_and_version() -> None:
             received["payload"] = await request.json()
             received["api_key"] = request.headers["x-api-key"]
             received["version"] = request.headers["anthropic-version"]
-            return __import__("aiohttp").web.json_response({"content": []})
-
-        from aiohttp import web
+            return web.json_response({"content": []})
 
         upstream_app = web.Application()
         upstream_app.router.add_post("/v1/messages", upstream)
@@ -320,18 +269,7 @@ def test_recipe_runtime_proxies_anthropic_auth_and_version() -> None:
 
 
 @pytest.mark.unit
-def test_inference_proxy_runtime_inherits_runtime_base() -> None:
-    runtime = InferenceProxyRuntime(
-        model_path="Qwen/Qwen3.5-27B",
-        base_url="http://provider",
-        api_key="secret",
-    )
-
-    assert isinstance(runtime, InferenceRuntime)
-    assert runtime.model_path == "Qwen/Qwen3.5-27B"
-    assert runtime.base_url == "http://provider"
-    assert runtime.inference_timeout_s == 300.0
-
+def test_an_inference_proxy_runtime_refuses_an_empty_url_and_a_bad_timeout() -> None:
     with pytest.raises(ValueError, match="base_url must be non-empty"):
         InferenceProxyRuntime(
             model_path="Qwen/Qwen3.5-27B",
@@ -361,3 +299,49 @@ def test_an_inference_proxy_binds_no_weights_and_names_its_configured_model(tmp_
     # A snapshot without weights is answered by the configured model; a proxy that names no model answers none.
     assert runtime.endpoint_model_name("math") == "mutable-model-alias"
     assert InferenceProxyRuntime(base_url="https://provider.invalid").endpoint_model_name("math") is None
+
+
+@pytest.mark.unit
+def test_inference_proxy_supports_multiple_api_dialects_via_config_and_env() -> None:
+    from reef.inference.http import resolve_proxy_runtime
+
+    built = RuntimeRegistry().build(
+        {
+            "type": "inference_proxy",
+            "base_url": "http://gateway",
+            "apis": ["responses", "anthropic", "responses"],
+        },
+        model_path="demo",
+    )
+    assert built.api == "responses"
+    assert built.apis == ("responses", "anthropic")
+
+    ordered = RuntimeRegistry().build(
+        {
+            "type": "inference_proxy",
+            "base_url": "http://gateway",
+            "api": "anthropic",
+            "apis": ["openai", "responses", "anthropic"],
+        },
+        model_path="demo",
+    )
+    assert ordered.api == "anthropic"
+    assert ordered.apis == ("anthropic", "openai", "responses")
+
+    from_env = resolve_proxy_runtime(
+        {
+            "REEF_UPSTREAM_URL": "http://gateway",
+            "REEF_UPSTREAM_APIS": "openai, responses, anthropic",
+        },
+        None,
+    )
+    assert from_env is not None
+    assert from_env.api == "openai"
+    assert from_env.apis == ("openai", "responses", "anthropic")
+
+    with pytest.raises(ValueError, match="must appear in"):
+        InferenceProxyRuntime(base_url="http://gateway", api="anthropic", apis=("openai", "responses"))
+    with pytest.raises(ValueError, match="must list at least one dialect"):
+        InferenceProxyRuntime(base_url="http://gateway", apis=())
+    with pytest.raises(ValueError, match="entries must be in"):
+        InferenceProxyRuntime(base_url="http://gateway", apis=("openai", "grpc"))

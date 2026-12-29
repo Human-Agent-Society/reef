@@ -28,8 +28,9 @@ from reef.harness.adapters.descriptor import ADAPTER_FILE, AdapterDescriptor
 from reef.harness.runs import run as run_run
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.sync import TOKEN_PLACEHOLDER, LayerInstall
-from reef.harness.tree import HarnessTree, render_tree
 from reef.harness.tree.checks import NATIVE_LOOP_DEFAULT_MAX_STEPS
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

@@ -81,14 +81,13 @@ GATED_MLP_MAPPING = {
     "up": f"{_HF_LAYER}.mlp.up_proj.weight",
 }
 
-_registered = False
+REGISTERED_BRIDGES: list[bool] = []
 
 
 def register_slime_qwen35_bridge() -> None:
     """Register the slime-layout Qwen3.5 bridge, replacing Bridge's VL registration."""
 
-    global _registered
-    if _registered:
+    if REGISTERED_BRIDGES:
         return
 
     # Importing the package registers Bridge's own bridges; ours must come after
@@ -134,7 +133,7 @@ def register_slime_qwen35_bridge() -> None:
             target=GPTModel,
             model_type="qwen3_5",
         )(SlimeQwen35Bridge)
-    _registered = True
+    REGISTERED_BRIDGES.append(True)
     logger.info("Registered the slime-layout Megatron-Bridge bridge for %s", QWEN35_DENSE_HF_CLASS_NAME)
 
 

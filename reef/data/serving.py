@@ -46,7 +46,7 @@ def serving_operation(
     every lease. The HTTP wrapper commits the result receipt with the mutation.
     """
     lease = SQLControlLease(queue.database)
-    served = SQLServedModels(queue.database, lease)
+    served = SQLServedModels(queue, lease)
     if action == "current-request":
         closed_fields(body, {"scenario"})
         item = served.current_request(read_text(body, "scenario"))

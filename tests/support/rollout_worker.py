@@ -18,11 +18,13 @@ from typing import cast
 from unittest.mock import Mock
 
 from reef_client.serve import CapturedTurn
+from tests.support.coordination import memory_coordination
 from tests.support.polling import wait_until
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import UpstreamLimit
-from reef.core.evaluation import EvaluationCall, EvaluationTrajectory, PolicyModel
+from reef.core.evaluation.calls import EvaluationCall, EvaluationTrajectory
+from reef.core.evaluation.policy import PolicyModel
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.work.evaluation import (
@@ -41,6 +43,7 @@ from reef.evaluation.service.endpoints import (
     LocalCandidateEndpoints,
 )
 from reef.evaluation.service.harnesses import TreeHarness
+from reef.evaluation.service.rollout_preparer import PreparedRollout, RolloutPreparer
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.evaluation.service.worker import EvaluationRolloutWorker
@@ -51,7 +54,6 @@ from reef.inference.http import HttpInferenceHandler
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
@@ -168,6 +170,62 @@ class ReadingObserver(TrialObserver):
         self.trials.append((trial, (trial.directory / "exception.txt").read_text()))
         if self.failing:
             raise OSError("the log store is gone")
+
+
+#: Whether the block of a ``RecordingPreparer`` is open in this context.
+PREPARATION_OPEN: ContextVar[bool] = ContextVar("preparation_open", default=False)
+
+
+class RecordedLab(TaskLab):
+    """A lab that adds ``("trial", <the agent's name>, <PREPARATION_OPEN>)`` to ``events`` and runs the trial in
+    ``inner``."""
+
+    def __init__(self, inner: TaskLab, events: list[object]) -> None:
+        self.inner = inner
+        self.events = events
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        self.events.append(("trial", agent["name"], PREPARATION_OPEN.get()))
+        return await self.inner.run(task_path, agent, key=key, tags=tags, overrides=overrides)
+
+    async def build_environment(self, task_path, *, overrides) -> str:
+        return await self.inner.build_environment(task_path, overrides=overrides)
+
+
+class RecordedPreparation(PreparedRollout):
+    """The preparation that ``RecordingPreparer`` gives. It wraps the lab in a ``RecordedLab`` on ``events``."""
+
+    def __init__(self, rollout: EvaluationRollout, events: list[object]) -> None:
+        super().__init__(rollout)
+        self.events = events
+
+    def wrap_lab(self, lab: TaskLab) -> TaskLab:
+        return RecordedLab(lab, self.events)
+
+
+class RecordingPreparer(RolloutPreparer):
+    """A preparer that replaces the fields ``changes`` of each rollout and sets ``PREPARATION_OPEN`` in its block.
+
+    ``events`` lists what happened, in order: ``("open", <the queued rollout>, <the attempt>)``, the trial
+    (``RecordedLab``) and ``"close"``. ``close_error`` is raised as the block closes, when it is not None.
+    """
+
+    def __init__(self, changes: Mapping[str, object] | None = None, close_error: BaseException | None = None) -> None:
+        self.changes = dict(changes or {})
+        self.close_error = close_error
+        self.events: list[object] = []
+
+    @contextmanager
+    def prepare(self, rollout: EvaluationRollout, attempt: int) -> Iterator[PreparedRollout]:
+        self.events.append(("open", rollout, attempt))
+        token = PREPARATION_OPEN.set(True)
+        try:
+            yield RecordedPreparation(replace(rollout, **self.changes), self.events)
+        finally:
+            PREPARATION_OPEN.reset(token)
+            self.events.append("close")
+            if self.close_error is not None:
+                raise self.close_error
 
 
 class HeldTaskEndpoints(OpenEndpoints):
@@ -451,23 +509,25 @@ class ProviderRuntime(InferenceRuntime):
 class CallingLab(TaskLab):
     """A test ``TaskLab`` that sends a fixed schedule of chat calls to the rollout's endpoint and starts no sandbox.
 
-    Values: ``calls`` is a positive int (number of requests per trial); ``reward`` is the float reward written by each
-    trial; ``fails_after_refusal`` is a bool controlling whether a non-200 final status produces an agent error;
-    ``tool_calls`` is None (no call carries ``tools``) or a tuple of bools with ``len(tool_calls) == calls`` where
-    ``tool_calls[i]`` says whether step ``i`` carries a non-empty ``tools`` list; ``statuses`` records the HTTP status
-    of every call across trials in call order; ``runs`` is the non-negative count of ``run`` calls.
+    Values: ``calls`` is a positive int (number of requests per trial); ``reward`` is the reward written by each
+    trial, a float, or None for a verifier that writes no reward; ``fails_after_refusal`` is a bool controlling
+    whether a non-200 final status produces an agent error; ``tool_calls`` is None (no call carries ``tools``) or a
+    tuple of bools with ``len(tool_calls) == calls`` where ``tool_calls[i]`` says whether step ``i`` carries a
+    non-empty ``tools`` list; ``statuses`` records the HTTP status of every call across trials in call order;
+    ``runs`` is the non-negative count of ``run`` calls.
 
     Purpose: rollout-worker tests pass it to ``provider_rollouts`` to simulate an agent's call sequence against a
     scripted provider. ``run`` requires ``agent["kwargs"]["api_base"]``, sends ``calls`` ``POST /chat/completions``
     requests (continuing after non-200 replies), increments ``runs``, and returns
-    ``RolloutRow(rewards={"reward": reward}, error=..., trial_uri=None)`` with an ``AgentError`` string iff
-    ``statuses[-1] != 200`` and ``fails_after_refusal`` is True, else ``error=None``. ``build_environment`` returns
-    ``""``. Construction raises ``ValueError`` if ``calls < 1`` or ``tool_calls`` does not have one bool per step."""
+    ``RolloutRow(rewards={"reward": reward}, error=..., trial_uri=None)``, with no rewards for a ``reward`` of None,
+    and with an ``AgentError`` string iff ``statuses[-1] != 200`` and ``fails_after_refusal`` is True, else
+    ``error=None``. ``build_environment`` returns ``""``. Construction raises ``ValueError`` if ``calls < 1`` or
+    ``tool_calls`` does not have one bool per step."""
 
     def __init__(
         self,
         calls: int,
-        reward: float,
+        reward: float | None,
         *,
         fails_after_refusal: bool = True,
         tool_calls: Sequence[bool] | None = None,
@@ -506,18 +566,24 @@ class CallingLab(TaskLab):
                 self.statuses.append(exc.code)
         last = self.statuses[-1]
         error = f"AgentError: the model call answered {last}" if last != 200 and self.fails_after_refusal else None
-        return RolloutRow(rewards={"reward": self.reward}, error=error, trial_uri=None)
+        rewards = {} if self.reward is None else {"reward": self.reward}
+        return RolloutRow(rewards=rewards, error=error, trial_uri=None)
 
     async def build_environment(self, task_path, *, overrides) -> str:
         return ""
 
 
 def provider_rollouts(
-    tmp_path: Path, provider_url: str, lab: TaskLab, repeats: int = 1
+    tmp_path: Path,
+    provider_url: str,
+    lab: TaskLab,
+    repeats: int = 1,
+    *,
+    rollout_preparer: RolloutPreparer | None = None,
 ) -> tuple[WorkQueue, list[EvaluationRollout], ServedWorker, Mock]:
     """``repeats`` queued rollouts of one task, in queue order, whose candidate the provider at ``provider_url``
     answers through one runtime; the worker that runs them in ``lab`` through the evaluation's own endpoints and
-    capture proxy; and the mock candidate store that keeps their calls."""
+    capture proxy, each prepared by ``rollout_preparer``; and the mock candidate store that keeps their calls."""
     task = tmp_path / "tasks" / "add"
     task.mkdir(parents=True)
     (task / "task.toml").write_text("")
@@ -532,7 +598,9 @@ def provider_rollouts(
     values = [replace(rollout(repeat), agent=agent) for repeat in range(repeats)]
     for value in values:
         queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
-    return queue, values, ServedWorker(queue, LocalCandidateEndpoints(artifacts), worker_id="w", lab=lab), artifacts
+    endpoints = LocalCandidateEndpoints(artifacts)
+    worker = ServedWorker(queue, endpoints, worker_id="w", lab=lab, rollout_preparer=rollout_preparer)
+    return queue, values, worker, artifacts
 
 
 def kept_codes(worker: EvaluationRolloutWorker, artifacts: Mock) -> list[tuple[int, object]]:
@@ -618,7 +686,7 @@ class DeadlineBuilder(TaskTemplateBuilder):
     Operations: ``build(scenario, task_name, task_directory)`` first appends ``task_name`` to ``calls``. Then:
 
     - ``busy``: the first call raises ``TimeoutError`` (no free builder); each later call returns None at once.
-    - ``waiting``: the call sleeps 0.1 s and returns None. On cancellation it sets ``cancelled`` and raises
+    - ``waiting``: the call sleeps 30 seconds and returns None. On cancellation it sets ``cancelled`` and raises
       ``CancelledError`` again.
     - ``late_result``: as ``waiting``, but on cancellation it sets ``cancelled`` and returns None. The worker must
       not take this return as a ready template.
@@ -644,7 +712,7 @@ class DeadlineBuilder(TaskTemplateBuilder):
                 raise TimeoutError("builder busy")
             return
         try:
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(30)
         except asyncio.CancelledError:
             self.cancelled.set()
             if self.behavior == "waiting":
@@ -700,14 +768,16 @@ def finished_template(queue: WorkQueue, value: EvaluationRollout, error: str | N
 
 
 class EnvironmentLab(CalledThenFailedLab):
-    """A ``CalledThenFailedLab`` that keeps the Harbor environment config of each trial in ``environments``."""
+    """A lab whose agent calls the model, as in ``CalledThenFailedLab``, and whose trial then scores 1. It keeps the
+    Harbor environment config of each trial in ``environments``."""
 
     def __init__(self) -> None:
         self.environments: list[Mapping[str, object]] = []
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
         self.environments.append(overrides["environment"])
-        return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+        await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+        return RolloutRow(rewards={"reward": 1.0}, error=None, trial_uri=None)
 
 
 PREPARED_ENTRY: dict[str, str | None] = {
@@ -723,7 +793,8 @@ TASK_DIGEST = "1" * 64
 
 
 class ImageBuilder(TaskTemplateBuilder):
-    """A builder that makes no template and gives ``images`` as the prepared images of each task version."""
+    """A builder that makes no template and returns ``images`` as the prepared images of each task version, as it is:
+    a tuple of ``PreparedImage`` values, None, or an invalid value that the worker must refuse."""
 
     def __init__(self, images: object) -> None:
         self.images = images
@@ -1024,13 +1095,17 @@ class HandoffCase:
         self.lab = SandboxLab(root / "trials", self.service, self.finish)
         self.endpoints = OpenEndpoints(root / "tasks")
 
-    def worker(self, worker_id: str = "w", *, handoff: bool = True) -> ServedWorker:
-        """A worker of the rollout; with ``handoff``, it has a handoff of ``service`` of its own, as a process has."""
+    def worker(
+        self, worker_id: str = "w", *, handoff: bool = True, rollout_preparer: RolloutPreparer | None = None
+    ) -> ServedWorker:
+        """A worker of the rollout that prepares each attempt with ``rollout_preparer``; with ``handoff``, it has a
+        handoff of ``service`` of its own, as a process has."""
         return ServedWorker(
             self.queue,
             self.endpoints,
             worker_id=worker_id,
             lab=self.lab,
+            rollout_preparer=rollout_preparer,
             sandbox_handoff=FakeHandoff(self.service) if handoff else None,
         )
 

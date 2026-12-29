@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "A request for a change of the harness",
+  "type": "object",
+  "required": [
+    "feedback"
+  ],
+  "properties": {
+    "feedback": {
+      "description": "What the harness should do differently, in plain language: 1 to 4000 characters.",
+      "type": "string"
+    },
+    "references": {
+      "description": "The receipts of the model calls that show the problem. The method reads their conversations.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

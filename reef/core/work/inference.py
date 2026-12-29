@@ -73,7 +73,7 @@ class ServedBesideArtifact:
     Values: ``component`` is a component name (``validate_component_name``). ``artifact_id`` is a non-empty artifact
     ID. ``selection`` is an ``ArtifactSelection`` that maps ``component`` to ``artifact_id``.
 
-    Purpose: scenario history builds these values (``Scenario.served_beside``); control puts them in a serving request
+    Purpose: scenario history builds these values (``ScenarioArtifactCatalog.served_beside``); control puts them in a serving request
     (``ServeRequest.beside``), and the serving worker loads the selection to answer the artifact's route.
     """
 
@@ -202,7 +202,7 @@ class ServeRequest(Message):
       scenario that uses the deployment's model.
 
     Purpose: control makes it in ``ServedModelsPublisher.desired``; inference's ``ServingWorker`` starts it and
-    publishes its routes, and the startup status (``startup_status``) reads the models that it serves.
+    publishes its routes, and the startup status (``StartupStatus``) reads the models that it serves.
     """
 
     artifact_id: str
@@ -291,10 +291,12 @@ class ServePayload(Message):
     - ``serving_config`` (object): the serving fields of the served component; ``{}`` when the scenario sets none.
     - ``redeploy`` (integer): left out unless a person asked to deploy the engines again; then a number that makes
       the request new, so that the engines start again for the same selection.
+    - ``model`` (string): the non-empty model that the scenario named when it was created. Left out for a scenario
+      that uses the deployment's model.
 
     A withdrawal has none of these keys.
 
-    Purpose: control stores it as the scenario's newest serving request (``ServedModelsWriter.request``), and the
+    Purpose: control stores it as the scenario's newest serving request (``ServingRequests.request``), and the
     inference owner adds a copy when it takes over; inference's ``ServingWorker``, its recovery and the startup status
     read it.
     """
@@ -338,7 +340,7 @@ class ServeResult(Message):
       the ID of an artifact served beside): exactly the keys ``artifact_id``, ``url`` and ``model_name`` (non-empty
       strings).
 
-    Purpose: inference stores it when it publishes the request's routes (``ServedModelsWriter.complete_request``);
+    Purpose: inference stores it when it publishes the request's routes (``ServingRequests.complete_request``);
     control's ``StoreChangesWatcher`` reads whether it published any.
     """
 
@@ -373,7 +375,7 @@ class StartupReport(Message):
       ``estimate_seconds`` reads as null.
 
     Purpose: an inference runtime reports it (``reef.inference.startup.report_startup``), and inference's
-    ``ServingWorker`` adds it to the item's progress; the startup status (``startup_status``) reads the reports back as
+    ``ServingWorker`` adds it to the item's progress; the startup status (``StartupStatus``) reads the reports back as
     phases (``reported_steps``).
     """
 

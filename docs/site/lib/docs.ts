@@ -69,22 +69,54 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     ],
   },
   {
+    // Recipes: the definition of a recipe first, then how to write one, then the recipes and algorithms that exist.
+    title: "Recipes",
+    files: [
+      "user-guide/recipes/recipe-directory.rst",
+      "user-guide/recipes/recipe-protocol.rst",
+      "user-guide/recipes/recipe-manifest.rst",
+      "user-guide/recipes/recipe-scripts.rst",
+      "user-guide/recipes/recipe-data.rst",
+      "developer-guide/write-a-recipe.rst",
+      "reference/recipe-script-api.rst",
+      "user-guide/recipes.rst",
+      // Recipes with control of their own
+      "../recipes/tttd/README.md",
+      "../recipes/openclawrl/README.md",
+      "../recipes/meta_harness/README.md",
+      "../recipes/ace/README.md",
+      "../recipes/reasoning_bank/README.md",
+      // The examples of the built-in algorithms: weight training, then harness evolution
+      "../recipes/sao/README.md",
+      "../recipes/sdft/README.md",
+      "../recipes/sdpo/README.md",
+      "../recipes/opd/README.md",
+      "../recipes/gepa/README.md",
+      // The templates for a new recipe and a new example
+      "../recipes/minimal/README.md",
+      "../recipes/basic/README.md",
+      // Beta: weight training, harness evolution, then the recipes that generate tasks
+      "../recipes/beta/coral/README.md",
+      "../recipes/beta/reefine/README.md",
+      "../recipes/beta/autoenvscaling/README.md",
+      "../recipes/beta/continual_envs/README.md",
+      "../recipes/beta/spade/README.md",
+    ],
+  },
+  {
     title: "Guides",
     files: [
       "user-guide/use-reef.rst",
       "user-guide/connect-an-agent.rst",
       "user-guide/evolve-your-model.rst",
       "user-guide/evolve-your-harness.rst",
-      "user-guide/evolve-your-harness-memory.rst",
     ],
   },
   {
     title: "Python API",
     files: [
       "reference/python-protocols.rst",
-      "developer-guide/write-a-recipe.rst",
       "developer-guide/write-an-algorithm.rst",
-      "user-guide/recipes/recipe-classes.rst",
     ],
   },
   {
@@ -102,38 +134,6 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "reference/configuration-routing.rst",
       "reference/configuration-observability.rst",
       "reference/configuration-settings.rst",
-    ],
-  },
-  {
-    // Recipes: what a scenario mounts, the recipes, and the built-in algorithms that a recipe file names.
-    title: "Recipes",
-    files: [
-      "user-guide/recipes.rst",
-      "user-guide/recipes/recipe-file.rst",
-      // Methods of Reef's own classes
-      "user-guide/recipes/sft.rst",
-      "user-guide/recipes/generated-tasks.rst",
-      // Recipes with control of their own
-      "../recipes/tttd/README.md",
-      "../recipes/openclawrl/README.md",
-      // The examples of the built-in algorithms: weight training, then harness evolution
-      "../recipes/sao/README.md",
-      "../recipes/sdft/README.md",
-      "../recipes/sdpo/README.md",
-      "../recipes/opd/README.md",
-      "../recipes/gepa/README.md",
-      "../recipes/meta_harness/README.md",
-      "../recipes/ace/README.md",
-      "../recipes/reasoning_bank/README.md",
-      // The templates for a new recipe and a new example
-      "../recipes/minimal/README.md",
-      "../recipes/basic/README.md",
-      // Beta: weight training, harness evolution, then the task generators of generated tasks
-      "../recipes/beta/coral/README.md",
-      "../recipes/beta/reefine/README.md",
-      "../recipes/beta/autoenvscaling/README.md",
-      "../recipes/beta/continual_envs/README.md",
-      "../recipes/beta/spade/README.md",
     ],
   },
   {
@@ -163,14 +163,10 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     ],
   },
   {
-    title: "Service API Proposal",
+    title: "Internal Data Service API",
     files: [
       "reference/data-service-rest/overview.rst",
       "reference/data-service-rest/runtime-training.rst",
-      "reference/data-service-rest/proposal.rst",
-      "reference/data-service-rest/walkthrough.rst",
-      "reference/data-service-rest/messages.rst",
-      "reference/data-service-rest/resources.rst",
     ],
   },
 ];
@@ -641,17 +637,27 @@ const docDescriptions: Partial<Record<string, string>> = {
   "user-guide/use-reef":
     "One workload through the whole loop: call, report, train, serve.",
   "reference/python-protocols":
-    "Find the reef.protocol types for feedback, samples, jobs and evaluation.",
+    "The Python types that a training algorithm reads: a job and its samples.",
   "developer-guide/write-a-recipe":
     "Write a recipe directory that trains on passing runs, test it, and run it on a scenario.",
   "developer-guide/write-an-algorithm":
     "Use JobData to assign an advantage to each trajectory and test the loss without a GPU.",
-  "user-guide/recipes/recipe-classes":
-    "Look up the inputs and return values of each recipe method.",
+  "reference/recipe-script-api":
+    "Every method of reef_client.recipe: its parameters, its result, its errors and an example.",
+  "user-guide/recipes/recipe-directory":
+    "A recipe is a directory: an image, a script and a set of permissions. What each file does and how a round runs.",
+  "user-guide/recipes/recipe-protocol":
+    "The protocol between a recipe and Reef: what a script gets, what it can call in Python or over HTTP, and how a round ends.",
+  "user-guide/recipes/recipe-manifest":
+    "Every key of recipe.yml: scripts, resources, config, permissions and the schema of reports.",
+  "user-guide/recipes/recipe-scripts":
+    "The image, the src and tests scripts, and what a script finds in its container.",
+  "user-guide/recipes/recipe-data":
+    "Train on served calls, imported records, uploaded trajectories or tasks.",
   "user-guide/recipes":
     "Choose a recipe for your workload, feedback and compute budget.",
   "user-guide/evolve-your-harness":
-    "A harness recipe from its ideas to its code, with GEPA.",
+    "A harness recipe directory from its ideas to its code, with GEPA.",
   "user-guide/evolve-your-model":
     "A weight recipe from its ideas to its code, with SDFT.",
   "user-guide/connect-an-agent":

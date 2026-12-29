@@ -8,7 +8,9 @@ of the rollout in the data store. ``LocalCandidateEndpoints`` answers the calls 
 
 from __future__ import annotations
 
+import atexit
 import errno
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -18,10 +20,11 @@ from pathlib import Path
 from reef.artifact.artifact import Artifact
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.sources import ArtifactSources
-from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
+from reef.core.evaluation.calls import EvaluationCall, EvaluationTrajectory
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EvaluationRollout
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, ProviderCooldowns
+from reef.evaluation.service.artifact_endpoint_server import SharedArtifactEndpointHost
 from reef.execution.workers import ItemDeferredError
 from reef.inference.contracts import InferenceRuntime
 from reef.protocol.base import ReefError
@@ -109,10 +112,13 @@ class CandidateArtifacts(ABC):
     ``candidate(scenario, artifact_id, component)`` returns the runtime of ``scenario`` and the materialized
     artifact that ``artifact_id`` names for ``component``. It raises ``ReefError`` for a scenario without a
     runtime, and as ``Scenario.resolve_artifact`` does for an unknown artifact or component.
+    ``serving_runtime(scenario, served)`` returns the runtime alone, for a rollout that calls the model that the
+    scenario serves. ``served`` is the route of that model when Reef accepted the evaluation. It raises ``ReefError``
+    when the scenario does not serve that model at that route now, and for a scenario without a runtime.
     ``candidate_task(scenario, task_name)`` returns the directory of one of its tasks here.
     ``task_owner(scenario)`` returns the owner that the record of ``scenario`` stores, whose data holds its tasks.
     ``add_evaluation_call(scenario, evaluation_id, artifact_id, call)`` keeps one call of a rollout to the candidate
-    ``artifact_id`` as a record item of the scenario's owner (``reef.storage.scenario.record_items.evaluation_call_item``).
+    ``artifact_id`` (None for a rollout without a candidate, whose verifier can still make calls) as a record item of the scenario's owner (``reef.storage.scenario.record_items.evaluation_call_item``).
     ``add_evaluation_trajectory(scenario, evaluation_id, trajectory)`` keeps one trajectory that a rollout's verifier
     wrote as a trajectory item of that owner (``reef.storage.scenario.record_items.evaluation_trajectory_item``).
 
@@ -152,13 +158,16 @@ class CandidateArtifacts(ABC):
         return nullcontext()
 
     @abstractmethod
+    def serving_runtime(self, scenario: str, served: ServedArtifact) -> InferenceRuntime: ...
+
+    @abstractmethod
     def candidate(
         self, scenario: str, artifact_id: str, component: str | None
     ) -> tuple[InferenceRuntime, Artifact]: ...
 
     @abstractmethod
     def add_evaluation_call(
-        self, scenario: str, evaluation_id: str, artifact_id: str, call: EvaluationCall
+        self, scenario: str, evaluation_id: str, artifact_id: str | None, call: EvaluationCall
     ) -> None: ...
 
     @abstractmethod
@@ -179,6 +188,24 @@ class LocalCandidateEndpoints(CandidateEndpoints):
         self.artifacts = artifacts
         self.sources = sources
         self.cooldowns = ProviderCooldowns()
+        self.host_lock = threading.Lock()
+        self.shared_host: SharedArtifactEndpointHost | None = None
+
+    def ensure_shared_host(self) -> SharedArtifactEndpointHost:
+        with self.host_lock:
+            if self.shared_host is None:
+                host = SharedArtifactEndpointHost()
+                host.start()
+                self.shared_host = host
+                atexit.register(self.close)
+            return self.shared_host
+
+    def close(self) -> None:
+        with self.host_lock:
+            host, self.shared_host = self.shared_host, None
+        if host is not None:
+            atexit.unregister(self.close)
+            host.close()
 
     def task_version(self, rollout: EvaluationRollout) -> tuple[Path, str | None]:
         if rollout.task_digest is None:
@@ -221,13 +248,31 @@ class LocalCandidateEndpoints(CandidateEndpoints):
 
     @contextmanager
     def open(self, rollout: EvaluationRollout, served: ServedArtifact | None) -> Iterator[CandidateEndpoint]:
-        runtime, artifact = self.artifacts.candidate(rollout.scenario, rollout.artifact_id, rollout.component)
+        artifact = None
+        if rollout.served is not None:
+            # The calls go to the model that the scenario serves, also those of a harness artifact.
+            runtime = self.artifacts.serving_runtime(rollout.scenario, rollout.served)
+        elif rollout.artifact_id is not None:
+            runtime, artifact = self.artifacts.candidate(rollout.scenario, rollout.artifact_id, rollout.component)
+        else:
+            raise ValueError("a rollout without a model has no candidate to open")
         # Each rollout is its own conversation, also when the tasks of an evaluation start with the same messages.
         session_key = f"evaluation:{rollout.evaluation_id}:{rollout.task_index}:{rollout.repeat}"
-        with ArtifactEndpoint(
-            runtime, artifact, served, log_probs=rollout.log_probs, cooldowns=self.cooldowns, session_key=session_key
-        ) as endpoint:
-            yield CandidateEndpoint(endpoint.url, None)
+        endpoint = ArtifactEndpoint(
+            runtime,
+            artifact,
+            served,
+            log_probs=rollout.log_probs,
+            cooldowns=self.cooldowns,
+            session_key=session_key,
+            serving_config=rollout.serving_config,
+        )
+        host = self.ensure_shared_host()
+        endpoint_id, url = host.register(endpoint)
+        try:
+            yield CandidateEndpoint(url, None)
+        finally:
+            host.unregister(endpoint_id)
 
     def add_call(self, rollout: EvaluationRollout, call: EvaluationCall) -> None:
         self.artifacts.add_evaluation_call(rollout.scenario, rollout.evaluation_id, rollout.artifact_id, call)

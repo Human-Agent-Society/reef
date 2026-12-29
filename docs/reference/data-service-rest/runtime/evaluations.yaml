@@ -379,6 +379,24 @@ paths:
         content:
           application/json:
             schema: {$ref: common.yaml#/components/schemas/CountsRequest}
+  /internal/v1/evaluations/backlog:
+    post:
+      operationId: runtimeEvaluationsBacklog
+      summary: Backlog
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/Backlog}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/BacklogRequest}
   /internal/v1/evaluations/prefix-state-counts:
     post:
       operationId: runtimeEvaluationsPrefixStateCounts
@@ -472,6 +490,8 @@ components:
           log_probs: {$ref: ../messages.schema.json#/$defs/EvaluationRollout/properties/log_probs}
           owner: {$ref: ../messages.schema.json#/$defs/EvaluationRollout/properties/owner}
           requires_prepared_templates: {$ref: ../messages.schema.json#/$defs/EvaluationRollout/properties/requires_prepared_templates}
+          serving_config: {$ref: ../messages.schema.json#/$defs/EvaluationRollout/properties/serving_config}
+          served: {$ref: ../messages.schema.json#/$defs/EvaluationRollout/properties/served}
           task_digest: {$ref: ../messages.schema.json#/$defs/EvaluationRollout/properties/task_digest}
           rollout_id: {$ref: common.yaml#/components/schemas/Identifier}
           ordering_key: {$ref: common.yaml#/components/schemas/Identifier}
@@ -484,6 +504,7 @@ components:
         allOf:
         - {$ref: ../messages.schema.json#/$defs/EvaluationRollout/allOf/0}
         - {$ref: ../messages.schema.json#/$defs/EvaluationRollout/allOf/1}
+        - {$ref: ../messages.schema.json#/$defs/EvaluationRollout/allOf/2}
       - type: object
         properties:
           scenario: {$ref: common.yaml#/components/schemas/Identifier}
@@ -501,6 +522,8 @@ components:
           log_probs: {$ref: ../messages.schema.json#/$defs/EvaluationRollout/properties/log_probs}
           owner: {$ref: ../messages.schema.json#/$defs/EvaluationRollout/properties/owner}
           requires_prepared_templates: {$ref: ../messages.schema.json#/$defs/EvaluationRollout/properties/requires_prepared_templates}
+          serving_config: {$ref: ../messages.schema.json#/$defs/EvaluationRollout/properties/serving_config}
+          served: {$ref: ../messages.schema.json#/$defs/EvaluationRollout/properties/served}
           task_digest: {$ref: ../messages.schema.json#/$defs/EvaluationRollout/properties/task_digest}
           rollout_id: {$ref: common.yaml#/components/schemas/Identifier}
           ordering_key: {$ref: common.yaml#/components/schemas/Identifier}
@@ -513,6 +536,7 @@ components:
         allOf:
         - {$ref: ../messages.schema.json#/$defs/EvaluationRollout/allOf/0}
         - {$ref: ../messages.schema.json#/$defs/EvaluationRollout/allOf/1}
+        - {$ref: ../messages.schema.json#/$defs/EvaluationRollout/allOf/2}
       description: Omit the resource ID to allocate one. Idempotent retries keep the allocated ID. ordering_key
         serializes related requests. max_attempts must match deployment policy. rollout_id, when supplied, must
         match evaluation/task/repeat; template repeat is zero.
@@ -536,6 +560,31 @@ components:
         log_probs: false
         owner: null
         requires_prepared_templates: false
+        operation: rollout
+        max_attempts: 3
+      - scenario: demo
+        evaluation_id: eval-2
+        artifact_id: null
+        component: null
+        task_index: 0
+        task_name: example-task
+        repeat: 0
+        model:
+          name: demo
+          adapter: null
+        agent:
+          name: example-agent
+        sandbox: docker
+        selection: {}
+        tree: null
+        log_probs: false
+        owner: null
+        requires_prepared_templates: false
+        serving_config: {}
+        served:
+          artifact_id: artifact-a1
+          url: http://inference:8000
+          model_name: demo
         operation: rollout
         max_attempts: 3
       - scenario: demo
@@ -809,6 +858,7 @@ components:
       properties:
         after_sequence: {type: integer, minimum: 0}
         limit: {type: integer, minimum: 1, maximum: 1000, default: 1000}
+        payload: {type: boolean, default: true}
       required: [after_sequence]
       additionalProperties: false
     BatchRequest:

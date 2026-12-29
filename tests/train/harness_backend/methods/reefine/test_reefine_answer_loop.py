@@ -38,9 +38,9 @@ from reef.core.training_request import TrainingRequest
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBindings
 from reef.protocol.training.job_data import JobData
-from reef.train.harness_backend.methods.reefine import ReefineMethod
 from reef.train.harness_backend.methods.reefine import answer as reefine_answer
 from reef.train.harness_backend.methods.reefine import answer_formatting as reefine_formatting
+from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 
 #: An extension pi's validation refuses: it writes to the session's stdout while it has a UI.
 PI_LAYOUT = get_adapter("pi").layout
@@ -174,14 +174,9 @@ def test_a_reply_whose_outer_json_broke_is_written_again_not_read_by_a_list_nest
     assert dropped.startswith("answer 1: the reply's JSON does not parse (")
     assert "close every object and array" in model.prompts[2]
     # A stray bracket in prose before a whole answer is no slip: the text before it closes what it opened.
-    prose = "Notes [draft] follow.\n" + designed(CLAUDE_FILES)
+    prose = "Notes [draft] follow.\n" + designed(CLAUDE_FILES, requires=CLAUDE_REQUIRES)
     assert reefine_formatting.slipped_json(prose) is None and reefine_formatting.slipped_json(broken) is not None
     assert reefine_formatting.slipped_json("no json here") is None
-
-
-def test_a_stray_bracket_in_prose_before_an_answer_with_requires_is_no_slip() -> None:
-    prose = "Notes [draft] follow.\n" + designed(CLAUDE_FILES, requires=CLAUDE_REQUIRES)
-    assert reefine_formatting.slipped_json(prose) is None
 
 
 def test_a_design_that_says_no_file_can_deliver_is_answered_with_no_change_and_its_limits() -> None:

@@ -208,13 +208,12 @@ def job_slime_arguments(
     if teacher_flags and options.keys() & {*TEACHER_OPTIONS, "teacher-checkpoint"}:
         raise ValueError(
             "the teacher section sets the teacher URL, model path and timeout and replaces the teacher "
-            "checkpoint: remove them from the job's algorithm_options (recipe.algorithm)"
+            "checkpoint: remove them from the job's algorithm_options"
         )
     both = sorted(flags.keys() & written)
     if both:
         raise ValueError(
-            f"the job's algorithm_options (recipe.algorithm) and training.options both set {', '.join(both)}; "
-            "keep it in recipe.algorithm"
+            f"the job's algorithm_options and training.options both set {', '.join(both)}; keep it in algorithm_options"
         )
     family_arguments = [*arguments, *native_arguments({**flags, **teacher_flags})]
     # The family's own flags never reach Slime's parser, which does not know them. The family reads its options

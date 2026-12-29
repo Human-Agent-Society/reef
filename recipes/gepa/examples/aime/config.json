@@ -1,0 +1,6 @@
+{
+  "train_benchmark": "aime-train",
+  "validation_benchmark": "aime-validation",
+  "components": ["rules"],
+  "base_rules": "You are a helpful assistant. Answer the question. Put your final answer in the format '### <answer>'"
+}

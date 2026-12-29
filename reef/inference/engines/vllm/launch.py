@@ -13,16 +13,6 @@ from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.engines.vllm.engine import ReefVLLMEngine
 
 
-def engine_environment(config: VLLMSettings) -> dict[str, str]:
-    """Ray must leave device visibility alone: every engine names its own GPUs."""
-    return {
-        "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
-        "RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES": "1",
-        "RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES": "1",
-        **config.env_vars,
-    }
-
-
 class VLLMEngineGroup(EngineGroup):
     """One model's engines: identical single-node replicas, one actor each, on the reserved GPUs.
 
@@ -72,7 +62,7 @@ class VLLMEngineGroup(EngineGroup):
             .options(
                 num_cpus=0.2,
                 num_gpus=0.2,
-                runtime_env={"env_vars": engine_environment(self.config)},
+                runtime_env={"env_vars": self.config.engine_environment()},
                 scheduling_strategy=strategy,
             )
             .remote(self.config, rank=index, gpu_ids=self.gpu_ids(index))

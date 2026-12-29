@@ -50,7 +50,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             resolved, _ = resolve_deployment_config(load_config(path, interpolate_env=False), None, path)
             settings = service_config_from_mapping(resolved)
             if settings.routing_manifest is None:
-                raise ValueError("render needs reef.routing_manifest")
+                raise ValueError("render needs reef.routing-manifest")
             snapshot = render_external(Path(settings.routing_manifest), Path(args.output), settings.routing_deployment)
             print(json.dumps({"output": args.output, "snapshot_version": snapshot.version}))
             return

@@ -26,6 +26,8 @@ WorkState = Literal["queued", "assigned", "running", "finished", "failed"]
 WORK_STATES: tuple[WorkState, ...] = ("queued", "assigned", "running", "finished", "failed")
 FINAL_STATES: frozenset[str] = frozenset({"finished", "failed"})
 HELD_STATES: frozenset[str] = frozenset({"assigned", "running"})
+#: The states that are not final: the item waits for a worker, or a worker holds it.
+OPEN_STATES: frozenset[str] = frozenset({"queued"}) | HELD_STATES
 #: The metadata key of a work item that a worker gave back because its work found no capacity of a service that it
 #: needs (``WorkQueue.give_back`` with ``deferred``): the number of such give-backs, a positive int. An item without
 #: the key, such as one that an earlier Reef gave back, has the count 0.
@@ -33,6 +35,11 @@ DEFERRED_ATTEMPTS = "deferred_attempts"
 #: The metadata key of the run scope of the current attempt (``WorkQueue.take``, ``WorkItem.run_scope``): a JSON
 #: object ``{"attempt": the attempt count, "scope": a non-empty string}``. Only ``take`` writes it.
 RUN_SCOPE = "reef_worker_run_scope"
+#: The metadata key of when the current attempt was taken (``WorkQueue.take``, ``WorkItem.attempt_started_at``): a
+#: JSON object ``{"attempt": the attempt count, "at": finite Unix seconds}``. Only ``take`` writes it.
+ATTEMPT_STARTED_AT = "reef_attempt_started_at"
+#: Metadata keys reserved for ``WorkQueue.take``; callers cannot pass them to fail, give_back, relabel or write.
+TAKE_RESERVED_METADATA = frozenset({RUN_SCOPE, ATTEMPT_STARTED_AT})
 
 
 @dataclass(frozen=True)
@@ -48,8 +55,10 @@ class WorkItem:
     - ``submission_mode`` records ``append`` or ``coalesce`` admission. Coalescing requires a ``serial_key``;
       the mode stays unchanged across claims, release and retry.
     - ``available_at`` and ``created_at`` are finite times in seconds.
-    - ``started_at`` is None or a finite time: when a worker first took the item. It is None while
-      ``attempt_count`` is 0, and also for an item that a store took before it recorded this time.
+    - ``started_at`` is None or a finite time: when a worker took the item's first attempt that was not given back
+      (``WorkQueue.give_back``), or the current attempt when every earlier attempt was given back. It is None while
+      ``attempt_count`` is 0, while every attempt so far was given back to wait again, and also for an item that a
+      store took before it recorded this time.
     - ``cancelled`` marks a failure caused by an explicit cancellation. Retry clears it.
     - ``ended_at`` is a finite time set exactly when ``state`` is final: when the item finished or failed.
     - ``state`` is one of ``WORK_STATES``. ``worker_id`` and ``lease_expires_at`` are set exactly when ``state`` is
@@ -152,6 +161,27 @@ class WorkItem:
             scope = recorded.get("scope")
             if isinstance(scope, str) and scope:
                 return scope
+        return None
+
+    @property
+    def attempt_started_at(self) -> float | None:
+        """When a worker took this attempt (``attempt_count``), or None when unknown."""
+        if self.attempt_count < 1:
+            return None
+        recorded = self.metadata.get(ATTEMPT_STARTED_AT)
+        if isinstance(recorded, Mapping):
+            attempt = recorded.get("attempt")
+            at = recorded.get("at")
+            if (
+                not isinstance(attempt, bool)
+                and attempt == self.attempt_count
+                and isinstance(at, (int, float))
+                and not isinstance(at, bool)
+                and math.isfinite(at)
+            ):
+                return float(at)
+        if self.attempt_count == 1:
+            return self.started_at
         return None
 
     @property
@@ -325,7 +355,7 @@ class QueueContract:
     """The protocol of one work queue: its items, who adds them, and who runs them.
 
     Values: ``name`` is the queue name in the store. ``summary`` says in one sentence what the queue is for.
-    ``producers`` and ``consumers`` are non-empty tuples of service names (``reef.execution.workers.SERVICE_NAMES``):
+    ``producers`` and ``consumers`` are non-empty tuples of names (``reef.execution.workers.SERVICE_NAMES``):
     the services that add items and the services whose workers take them. ``kinds`` holds one ``WorkKind`` for each
     kind of item, and no stored kind matches two of them. ``metadata`` maps each metadata key that code writes on the
     queue's items to one sentence about its value and its readers.
@@ -366,12 +396,15 @@ class QueueContract:
 
 
 __all__ = [
+    "ATTEMPT_STARTED_AT",
     "DEFERRED_ATTEMPTS",
     "FINAL_STATES",
     "HELD_STATES",
     "MAX_LOG_LINES",
     "MAX_LOG_MESSAGE",
+    "OPEN_STATES",
     "RUN_SCOPE",
+    "TAKE_RESERVED_METADATA",
     "WORK_STATES",
     "AnyWorkKind",
     "NewWork",

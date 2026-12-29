@@ -392,6 +392,24 @@ paths:
         content:
           application/json:
             schema: {$ref: common.yaml#/components/schemas/CountsRequest}
+  /internal/v1/training/requests/backlog:
+    post:
+      operationId: runtimeTrainingRequestsBacklog
+      summary: Backlog
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/Backlog}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/BacklogRequest}
   /internal/v1/training/requests/prefix-state-counts:
     post:
       operationId: runtimeTrainingRequestsPrefixStateCounts
@@ -449,7 +467,10 @@ components:
         client: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/client}
         parameters: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/parameters}
         samples: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/samples}
+        sources: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/sources}
+        extra_positions: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/extra_positions}
         train_from: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/train_from}
+        component: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/component}
         isolated: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/isolated}
         scenario: {$ref: common.yaml#/components/schemas/Identifier}
         request_id: {$ref: common.yaml#/components/schemas/Identifier}
@@ -459,6 +480,8 @@ components:
       required: [text, session, artifact_id, requires, scenario]
       additionalProperties: false
       dependentRequired:
+        sources: [samples]
+        extra_positions: [sources]
         isolated: [train_from]
       description: Omit the resource ID to allocate one. Idempotent retries keep the allocated ID. ordering_key
         serializes related requests. max_attempts must match deployment policy.
@@ -469,6 +492,21 @@ components:
         requires: []
         scenario: demo
         request_id: trainingrequests-1
+        max_attempts: 3
+      - text: Improve the explanation.
+        session: ''
+        artifact_id: artifact-a1
+        requires: []
+        samples: [sample-1, sample-2]
+        sources:
+        - kind: set
+          name: helpful
+          scenario: demo
+          repeat: 2.5
+          positions: [0, 1]
+        extra_positions: [1]
+        scenario: demo
+        request_id: trainingrequests-2
         max_attempts: 3
     Resource:
       allOf:
@@ -581,11 +619,15 @@ components:
           items: {$ref: common.yaml#/components/schemas/Identifier}
           minItems: 1
           uniqueItems: true
+        request_ids:
+          type: array
+          items: {$ref: common.yaml#/components/schemas/Identifier}
+          uniqueItems: true
       required: [worker_id, scenarios]
       additionalProperties: false
       description: Only the consumer role can claim these operations. Omitted fixed-operation filters use permitted
         operations. A long poll holds no storage lock while waiting. lease_seconds, when supplied, must match server
-        policy.
+        policy. With request_ids, a claim takes only these requests.
       examples:
       - worker_id: control-1
         scenarios: [demo]
@@ -662,6 +704,7 @@ components:
       properties:
         after_sequence: {type: integer, minimum: 0}
         limit: {type: integer, minimum: 1, maximum: 1000, default: 1000}
+        payload: {type: boolean, default: true}
       required: [after_sequence]
       additionalProperties: false
     BatchRequest:

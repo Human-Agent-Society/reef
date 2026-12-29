@@ -3,65 +3,60 @@
 from __future__ import annotations
 
 import functools
+import gc
 import socketserver
 import sys
 from collections.abc import Iterator
-from typing import Any
+from contextlib import ExitStack
 
 import pytest
 
-#: The module that defines ``Dispatcher``. The suite does not import it, so a run whose tests build no dispatcher
-#: does not load the control packages.
-DISPATCHER_MODULE = "reef.control.dispatcher"
-#: The poll intervals that in-process tests shorten: the constant and its value in seconds, by module.
+#: The poll intervals that in-process tests shorten to ``QUICK_SECONDS``: the module and the constant.
 #:
 #: - A trainer's worker looks at its running job every 2 s by default.
 #: - An evaluation rollout looks every 1 s for the answer of inference to its serve request.
-QUICK_POLL_SECONDS = {
-    "reef.control.workers.training": ("POLL_SECONDS", 0.05),
-    "reef.evaluation.service.worker": ("SERVE_POLL_S", 0.05),
-}
-#: The ``Dispatcher`` objects that the running test built, in the order it built them.
-BUILT_DISPATCHERS: list[Any] = []
+#: - Control looks every 0.2 s for the results of rollouts.
+QUICK_POLLS = (
+    ("reef.control.workers.training", "POLL_SECONDS"),
+    ("reef.evaluation.service.worker", "SERVE_POLL_S"),
+    ("reef.control.evaluations.results", "RESULT_POLL_SECONDS"),
+)
+#: The queue workers that look for an item every ``QUICK_SECONDS`` where a test gives no ``poll_seconds``: the module and
+#: the class. The default is 0.2 s, and 0.5 s for rollouts and training jobs.
+QUICK_WORKERS = (
+    ("reef.execution.workers", "QueueWorker"),
+    ("reef.evaluation.service.worker", "EvaluationRolloutWorker"),
+    ("reef.train.service.worker", "TrainingJobWorker"),
+)
+#: A shorter time makes a test slower: the polls of a dispatcher's ten workers then take more time than the test.
+QUICK_SECONDS = 0.05
 
 
-class ImportedModulePatches:
-    """The suite's patches of Reef modules, each one applied once its module is imported.
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Refuse a sandbox test that the sandbox suite of CI does not collect.
 
-    Values: ``patch`` holds the applied patches and undoes them at the end of the session. ``pending`` holds the
-    names of the modules that are not patched yet, out of ``DISPATCHER_MODULE`` and the modules of
-    ``QUICK_POLL_SECONDS``.
+    That suite collects only the files whose text has ``mark.sandbox``, and the source suite leaves every sandbox test
+    out. A test that gets the marker in another way would run in neither."""
+    hidden = sorted(
+        {
+            item.path.as_posix()
+            for item in items
+            if item.get_closest_marker("sandbox") and "mark.sandbox" not in item.path.read_text(encoding="utf-8")
+        }
+    )
+    if hidden:
+        raise pytest.UsageError(f"write pytest.mark.sandbox in the file of each sandbox test: {', '.join(hidden)}")
 
-    Purpose: ``imported_module_patches`` makes one for the session, and ``close_open_dispatchers`` calls ``apply``
-    around each test.
-    """
 
-    def __init__(self, patch: pytest.MonkeyPatch) -> None:
-        self.patch = patch
-        self.pending = {DISPATCHER_MODULE, *QUICK_POLL_SECONDS}
+def pytest_collection_finish() -> None:
+    """Free what the collection no longer uses, and take the rest out of every later garbage collection.
 
-    def apply(self) -> None:
-        """Patch each pending module that is imported now: the poll constants take their ``QUICK_POLL_SECONDS``
-        values, and each ``Dispatcher`` built later is recorded (``record_dispatchers``)."""
-        for name in sorted(self.pending.intersection(sys.modules)):
-            module = sys.modules[name]
-            if name == DISPATCHER_MODULE:
-                self.record_dispatchers(module.Dispatcher)
-            else:
-                constant, seconds = QUICK_POLL_SECONDS[name]
-                self.patch.setattr(module, constant, seconds)
-            self.pending.discard(name)
-
-    def record_dispatchers(self, dispatcher_class: type) -> None:
-        """Make ``dispatcher_class`` append each object that it builds to ``BUILT_DISPATCHERS``."""
-        original = dispatcher_class.__init__
-
-        @functools.wraps(original)
-        def record(dispatcher: Any, *args: Any, **kwargs: Any) -> None:
-            original(dispatcher, *args, **kwargs)
-            BUILT_DISPATCHERS.append(dispatcher)
-
-        self.patch.setattr(dispatcher_class, "__init__", record)
+    A worker of the full suite holds the 12,000 collected tests and the modules that they import until it ends. A full
+    collection of that heap stops every thread of the worker, for seconds on a CI runner. In a test, that is longer than
+    a lease or a timeout of one or two seconds. A collection in a test now looks only at what the tests made."""
+    gc.collect()
+    gc.freeze()
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -77,36 +72,36 @@ def quick_server_shutdown():
         yield
 
 
-@pytest.fixture(scope="session", autouse=True)
-def imported_module_patches() -> Iterator[ImportedModulePatches]:
-    """The patches that make in-process control tests quick and leave no thread behind.
-
-    - Workers look for the answers that they wait for every 50 ms (``QUICK_POLL_SECONDS``). A test that trains or
-      evaluates in process waits for these answers, so with the defaults each job or rollout costs it up to 2 s.
-      Child processes keep the defaults.
-    - Each ``Dispatcher`` that a test builds is recorded, so ``close_open_dispatchers`` can close it.
-
-    A module is patched once a test has imported it. Collection imports every collected test module before the first
-    test runs, so a module that a test module imports at its top is patched for every test.
-    """
-    with pytest.MonkeyPatch.context() as patch:
-        yield ImportedModulePatches(patch)
-
-
 @pytest.fixture(autouse=True)
-def close_open_dispatchers(imported_module_patches: ImportedModulePatches) -> Iterator[None]:
-    """Close each dispatcher that the test built and left open.
+def quick_worker_polls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shorten waits for loaded workers without importing control in unrelated tests."""
+    for name, constant in QUICK_POLLS:
+        if name in sys.modules:
+            monkeypatch.setattr(sys.modules[name], constant, QUICK_SECONDS)
+    for name, worker in QUICK_WORKERS:
+        if name in sys.modules:
+            defaults = vars(sys.modules[name])[worker].__init__.__kwdefaults__
+            monkeypatch.setitem(defaults, "poll_seconds", QUICK_SECONDS)
 
-    An open dispatcher keeps its service threads, which poll until the process ends. One xdist worker runs
-    hundreds of tests, so the threads of unclosed dispatchers pile up and starve the timed waits of later tests.
-    ``Dispatcher.close`` does nothing for a dispatcher that is closed already.
 
-    A test that imports a patched module only inside its own body runs once without that module's patch: the
-    patches apply again after the test, for the tests that follow.
-    """
-    imported_module_patches.apply()
-    BUILT_DISPATCHERS.clear()
-    yield
-    while BUILT_DISPATCHERS:
-        BUILT_DISPATCHERS.pop().close()
-    imported_module_patches.apply()
+@pytest.fixture
+def dispatcher_stack() -> Iterator[ExitStack]:
+    """Close the dispatchers that a test explicitly acquires, in reverse order, even on setup failure."""
+    with ExitStack() as stack:
+        yield stack
+
+
+@pytest.fixture
+def idle_dispatcher(tmp_path):
+    """Give service tests real dependencies without starting workers or opening a network listener."""
+    from tests.support.coordination import memory_coordination
+
+    from reef.control.assembly import assemble_dispatcher
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+
+    with assemble_dispatcher(
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+        local_artifact_dir=tmp_path / "artifacts",
+    ) as dispatcher:
+        yield dispatcher

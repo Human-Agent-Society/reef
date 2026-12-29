@@ -34,6 +34,21 @@ class MemoryArtifactBackend(ArtifactBackend):
         return scenario in self.archived
 
 
+class RegisteredArtifactBackend(MemoryArtifactBackend):
+    """A backend whose store holds the registrations of the scenarios that its ``registered`` setting names."""
+
+    def __init__(self, context: RepositoryBackendContext, *, registered: tuple[str, ...]) -> None:
+        super().__init__(context, label="registered")
+        self.registered = registered
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any], *, context: RepositoryBackendContext) -> Self:
+        return cls(context, registered=tuple(config["registered"]))
+
+    def persisted_registrations(self) -> tuple[str, ...]:
+        return self.registered
+
+
 class UnreachableArtifactBackend(ArtifactBackend):
     """A backend whose store cannot be reached when the service starts."""
 

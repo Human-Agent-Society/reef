@@ -9,10 +9,9 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from itertools import batched
 from threading import Lock
 
-from sqlalchemy import BigInteger, Column, ForeignKey, Index, Integer, MetaData, String, Table, Text, func, select
+from sqlalchemy import BigInteger, Column, ForeignKey, Index, Integer, MetaData, String, Table, Text, select
 
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import CONSUMED_SAMPLE_PREFIX, TrainingState
@@ -29,17 +28,18 @@ def scoped_table(name: str, metadata: MetaData, columns: tuple[Column, ...], for
 
 
 def stage_record_table(metadata: MetaData, *, foreign_key: str | None = None) -> Table:
-    """Define the ``stage_record`` table in ``metadata``: the records that each trainer's stages consumed.
+    """Define the ``stage_record`` table in ``metadata``: the records that the trainers of an older Reef consumed.
 
-    A row ``(trainer, agent_record_id)`` says that the stages of ``trainer`` turned the record into samples, or ended
-    it with them.
+    A row ``(trainer, agent_record_id)`` says that ``trainer`` turned the record into samples, or ended it with them.
+    No trainer writes a row now.
     """
     columns = (Column("trainer", Text, primary_key=True), Column("agent_record_id", Text, primary_key=True))
     return scoped_table("stage_record", metadata, columns, foreign_key)
 
 
 def stage_record_log_table(metadata: MetaData, *, foreign_key: str | None = None) -> Table:
-    """Define the ``stage_record_log`` side table: append-ordered sequence cursor for consumed records."""
+    """Define the ``stage_record_log`` side table: the order in which an older Reef wrote the
+    rows of ``stage_record``. Nothing reads or writes it now."""
     sequence_type = BigInteger().with_variant(Integer, "sqlite")
     columns: list[Column | Index] = [Column("sequence", sequence_type, primary_key=True, autoincrement=True)]
     if foreign_key is not None:
@@ -71,12 +71,10 @@ class SQLTrainingState(TrainingState):
         database: SQLScenarioDatabase,
         commits: ScopedTable,
         consumed: ScopedTable,
-        consumed_log: ScopedTable | None = None,
     ) -> None:
         self.database = database
         self.commits = commits
         self.consumed = consumed
-        self.consumed_log = consumed_log
         self.counts: dict[str, dict[str, int]] = {}
         self.read_commit_number = 0
         self.lock = Lock()
@@ -93,10 +91,22 @@ class SQLTrainingState(TrainingState):
                     .order_by(table.c.commit_number)
                 ).all()
             for commit_number, commit_json in rows:
-                record = CommitRecord.from_dict(json.loads(commit_json))
-                trainer = record.component or ""
-                for consumed in record.consumed_ids:
-                    if consumed.startswith(CONSUMED_SAMPLE_PREFIX):
+                raw = json.loads(commit_json)
+                if (
+                    isinstance(raw, dict)
+                    and isinstance(raw.get("record_progress"), dict)
+                    and isinstance(raw["record_progress"].get("consumed_ids"), list)
+                    and all(isinstance(item, str) for item in raw["record_progress"]["consumed_ids"])
+                    and (raw.get("component") is None or isinstance(raw.get("component"), str))
+                ):
+                    trainer = raw.get("component") or ""
+                    consumed_ids = raw["record_progress"]["consumed_ids"]
+                else:
+                    record = CommitRecord.from_dict(raw)
+                    trainer = record.component or ""
+                    consumed_ids = record.consumed_ids
+                for consumed in consumed_ids:
+                    if isinstance(consumed, str) and consumed.startswith(CONSUMED_SAMPLE_PREFIX):
                         by_trainer = self.counts.setdefault(consumed.removeprefix(CONSUMED_SAMPLE_PREFIX), {})
                         by_trainer[trainer] = by_trainer.get(trainer, 0) + 1
                 self.read_commit_number = commit_number
@@ -110,70 +120,6 @@ class SQLTrainingState(TrainingState):
                     select(table.c.agent_record_id).where(self.consumed.condition(), table.c.trainer == trainer)
                 ).scalars()
             )
-
-    def consumed_record_ids_after(self, trainer: str, *, after_sequence: int = 0) -> tuple[frozenset[str], int]:
-        if self.consumed_log is None:
-            return self.consumed_record_ids(trainer), after_sequence
-        log_table = self.consumed_log.table
-        with self.database._transaction(write=False) as connection:
-            if after_sequence <= 0:
-                table = self.consumed.table
-                existing = frozenset(
-                    connection.execute(
-                        select(table.c.agent_record_id).where(self.consumed.condition(), table.c.trainer == trainer)
-                    ).scalars()
-                )
-                latest = connection.execute(
-                    select(func.coalesce(func.max(log_table.c.sequence), 0)).where(
-                        self.consumed_log.condition(), log_table.c.trainer == trainer
-                    )
-                ).scalar_one()
-                return existing, int(latest)
-            rows = connection.execute(
-                select(log_table.c.sequence, log_table.c.agent_record_id)
-                .where(
-                    self.consumed_log.condition(),
-                    log_table.c.trainer == trainer,
-                    log_table.c.sequence > after_sequence,
-                )
-                .order_by(log_table.c.sequence)
-            ).all()
-        if not rows:
-            return frozenset(), after_sequence
-        return frozenset(row[1] for row in rows), int(rows[-1][0])
-
-    def consume_records(self, trainer: str, record_ids: Sequence[str]) -> None:
-        unique_ids = tuple(dict.fromkeys(record_ids))
-        if not unique_ids:
-            return
-        table = self.consumed.table
-        rows = [{**self.consumed.scope, "trainer": trainer, "agent_record_id": record_id} for record_id in unique_ids]
-        with self.database._transaction(write=True) as connection:
-            if self.consumed_log is None:
-                self.database._write_if_absent(connection, table, rows)
-                return
-            existing: set[str] = set()
-            for chunk in batched(unique_ids, 500):
-                existing.update(
-                    connection.execute(
-                        select(table.c.agent_record_id).where(
-                            self.consumed.condition(),
-                            table.c.trainer == trainer,
-                            table.c.agent_record_id.in_(chunk),
-                        )
-                    ).scalars()
-                )
-            new_ids = [record_id for record_id in unique_ids if record_id not in existing]
-            if not new_ids:
-                return
-            new_rows = [
-                {**self.consumed.scope, "trainer": trainer, "agent_record_id": record_id} for record_id in new_ids
-            ]
-            self.database._write_if_absent(connection, table, new_rows)
-            log_rows = [
-                {**self.consumed_log.scope, "trainer": trainer, "agent_record_id": record_id} for record_id in new_ids
-            ]
-            connection.execute(self.consumed_log.table.insert(), log_rows)
 
 
 __all__ = ["SQLTrainingState", "stage_record_log_table", "stage_record_table"]

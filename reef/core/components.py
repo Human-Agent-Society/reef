@@ -25,6 +25,9 @@ from reef.core.artifact_selection import validate_component_name
 
 COMPONENTS_METADATA_KEY = "components"
 
+#: The component whose artifacts are model weights: the training backend trains it.
+WEIGHTS_COMPONENT = "weights"
+
 #: The component a scenario's only trainer is bound to when the scenario serves no component at all.
 RECORDS_COMPONENT = "records"
 

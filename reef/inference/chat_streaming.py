@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping
@@ -11,14 +12,149 @@ from typing import Any
 
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
+from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.protocol.base import JsonValue, require_integer
 
 
-async def sse_json_events(chunks: AsyncIterator[bytes]) -> AsyncIterator[dict[str, Any]]:
-    """Decode SSE JSON events and consume the transport through EOF, including after ``[DONE]``.
+#: Responses events that end a stream the model finished; ``incomplete`` is a normal stop at a token limit.
+RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete"})
+
+UNSET_SSE_PAYLOAD = object()
+
+#: What ``json.loads`` raises for SSE data that it cannot read: ``ValueError`` for text that is not JSON and for an
+#: integer with more digits than Python converts, and ``RecursionError`` for arrays or objects nested too deep.
+JSON_READ_ERRORS = (ValueError, RecursionError)
+
+
+def sse_failure(frame: bytes, *, payload: Mapping[str, Any] | object | None = UNSET_SSE_PAYLOAD) -> str | None:
+    """The failure that one SSE ``frame`` of a provider reports, or None when it reports none.
+
+    A failure is an ``error`` event, a JSON object that carries an error or a failed response, or an engine abort,
+    which gives ``INFERENCE_ABORT_ERROR``. A frame without a JSON object reports none. The check needs no native
+    capture, and a missing finish reason is not a failure.
+    """
+    if is_error_event(frame):
+        return "the provider reported a stream error"
+    if payload is UNSET_SSE_PAYLOAD:
+        try:
+            parsed: object = json.loads(frame_data(frame))
+        except JSON_READ_ERRORS:
+            return None
+    else:
+        parsed = payload
+    return payload_failure(parsed)
+
+
+#: The bytes that a frame holds when ``SSERelay`` or ``frame_ends_stream`` must read its JSON: a failure or an abort
+#: (``is_error_event``, ``payload_failure``), the terminal event of a dialect (``is_terminal_sse_payload``), or the
+#: item that ``frame_for_codex_from_payload`` rewrites. Each of those checks compares a key or a string value that has
+#: one of these ASCII texts. JSON can also write a character of such a text as an escape, ``\u0020`` to ``\u007f``,
+#: and a custom handler can use one, so such an escape is a match. A frame without a match passes every check. A match
+#: can be text of the model: the relay then reads the frame, and the checks decide.
+CHECKED_FRAME_BYTES = re.compile(
+    rb"error|failed|abort|\[DONE\]|message_stop|response\.completed|response\.incomplete|openrouter:web_search"
+    rb"|\\u00[2-7]"
+)
+
+
+def is_error_event(frame: bytes) -> bool:
+    """Whether the SSE ``frame`` names the ``error`` event in its ``event:`` line."""
+    return any(line.startswith(b"event:") and line[6:].strip() == b"error" for line in frame.splitlines())
+
+
+def payload_failure(parsed: object) -> str | None:
+    """The failure that one parsed SSE payload reports, as ``sse_failure`` reads it, without the frame's event line."""
+    if not isinstance(parsed, Mapping):
+        return None
+    if inference_aborted(parsed):
+        return INFERENCE_ABORT_ERROR
+    nested = parsed.get("response")
+    if (
+        parsed.get("error") is not None
+        or parsed.get("type") in ("error", "response.failed")
+        or (isinstance(nested, dict) and (nested.get("error") is not None or nested.get("status") == "failed"))
+    ):
+        return "the provider reported a stream error"
+    return None
+
+
+def parse_sse_payload(data: str) -> dict[str, Any] | None:
+    """Parse SSE ``data`` as a JSON object once; None for empty data, ``[DONE]``, unreadable data, or non-objects."""
+    if not data or data == SSE_DONE:
+        return None
+    try:
+        payload = json.loads(data)
+    except JSON_READ_ERRORS:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def is_terminal_sse_payload(path: str, data: str, payload: Mapping[str, Any] | None) -> bool:
+    """Whether an SSE frame with ``data`` and parsed ``payload`` ends the stream for ``path``."""
+    if path == "/v1/chat/completions":
+        return data == SSE_DONE
+    if payload is None:
+        return False
+    if path == "/v1/messages":
+        return payload.get("type") == "message_stop"
+    if path == "/v1/responses":
+        event_type = payload.get("type")
+        # A provider can send any JSON value here, and a list or an object cannot be looked up in a set.
+        return isinstance(event_type, str) and event_type in RESPONSES_TERMINAL_EVENTS
+    return False
+
+
+def sse_payloads(frame: bytes) -> list[str]:
+    """The payloads of one SSE ``frame``: its data, or each line of its data when the data is not one JSON value.
+
+    Data of one line is one payload. Data of several lines is read with each integer kept as text, so that the digits
+    of an integer do not count. Data that is one JSON value is one payload, also when ``json.loads`` refuses an
+    integer in it: that payload parses to None, so a line inside it is never an event of its own. Other data is read
+    line by line. Data nested too deep to read is one payload, because where its values end is not known.
+
+    ``frame_payloads`` of the client reads other data the same way. But it reads, line by line, all data that json
+    cannot read, whatever the reason, so this function does not call it.
+    """
+    data = frame_data(frame)
+    if "\n" not in data:
+        return [data]
+    try:
+        json.loads(data, parse_int=str)
+    except json.JSONDecodeError:
+        return data.split("\n")
+    except RecursionError:
+        return [data]
+    return [data]
+
+
+def frame_ends_stream(path: str, frame: bytes) -> bool:
+    """Whether the SSE ``frame`` tells a client of the route ``path`` that its stream is over.
+
+    True when the frame names the ``error`` event, or when one of its payloads (``sse_payloads``) reports a failure
+    (``payload_failure``) or is the terminal event of ``path`` (``is_terminal_sse_payload``). A stream that ends with
+    no such frame was cut.
+    """
+    if CHECKED_FRAME_BYTES.search(frame) is None:
+        return False
+    if is_error_event(frame):
+        return True
+    for data in sse_payloads(frame):
+        payload = parse_sse_payload(data)
+        if payload_failure(payload) is not None or is_terminal_sse_payload(path, data, payload):
+            return True
+    return False
+
+
+async def sse_json_event_batches(chunks: AsyncIterator[bytes]) -> AsyncIterator[list[dict[str, Any]]]:
+    """Decode SSE JSON events and consume the transport through EOF, including after ``[DONE]``. Each item is the
+    non-empty list of the events that one chunk completes, in order.
+
+    An engine that sends faster than its reader reads gives several events in a chunk. A reader that answers a list
+    at once then does its work for each chunk, not for each token.
 
     An event without data is skipped. An event whose data is not a JSON object,
-    or that reports an ``error``, raises :class:`ValueError`. Data after ``[DONE]`` is invalid.
+    or that reports an ``error``, raises :class:`ValueError`, after the events before it in its chunk were given.
+    Data after ``[DONE]`` is invalid.
     Exhaustion means the transport completed, so a trailing transport error cannot be hidden by the marker.
     """
 
@@ -33,30 +169,56 @@ async def sse_json_events(chunks: AsyncIterator[bytes]) -> AsyncIterator[dict[st
     decoder = SSEFrameDecoder()
     done = False
     async for chunk in chunks:
-        for frame in decoder.feed(chunk):
-            payload = frame_data(frame)
-            if done and payload:
-                raise ValueError("native stream sent data after [DONE]")
-            if payload == SSE_DONE:
-                done = True
-            elif payload:
-                yield decode_event(payload)
+        events: list[dict[str, Any]] = []
+        try:
+            for frame in decoder.feed(chunk):
+                payload = frame_data(frame)
+                if done and payload:
+                    raise ValueError("native stream sent data after [DONE]")
+                if payload == SSE_DONE:
+                    done = True
+                elif payload:
+                    events.append(decode_event(payload))
+        except Exception:
+            if events:
+                yield events
+            raise
+        if events:
+            yield events
 
     payload = frame_data(decoder.finish())
     if done and payload:
         raise ValueError("native stream sent data after [DONE]")
     if payload and payload != SSE_DONE:
-        yield decode_event(payload)
+        yield [decode_event(payload)]
 
 
-def _sse_data(event: Mapping[str, Any]) -> bytes:
-    """One OpenAI-style SSE frame: a bare ``data:`` line."""
-    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
+def sse_frame(data: object, *, event: str | None = None, compact: bool = False) -> bytes:
+    """One Server-Sent Events frame: an ``event:`` line when ``event`` is given, one ``data:`` line with ``data`` as
+    JSON, and the empty line that ends the frame.
+
+    ``compact`` writes the JSON without a space after each separator. A caller keeps the form that its frames had:
+    clients and records hold these bytes.
+    """
+    name = "" if event is None else f"event: {event}\n"
+    encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":") if compact else None)
+    return f"{name}data: {encoded}\n\n".encode()
 
 
 def _sse_event(event: Mapping[str, Any]) -> bytes:
     """One Anthropic-style SSE frame: the event type names the payload's ``type``."""
-    return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
+    return sse_frame(event, event=str(event["type"]))
+
+
+def stream_error_frame(path: str, message: str) -> bytes:
+    """Encode one SSE error frame for ``path``.
+
+    For ``/v1/messages``, return an Anthropic ``event: error`` frame with ``error.type`` set to ``"api_error"``.
+    For any other path, return an OpenAI-style ``data:`` frame with ``error.type`` set to ``"server_error"``.
+    """
+    if path == "/v1/messages":
+        return _sse_event({"type": "error", "error": {"type": "api_error", "message": message}})
+    return sse_frame({"error": {"type": "server_error", "message": message}})
 
 
 def _new_call_id() -> str:
@@ -191,20 +353,32 @@ class _OpenAIChunkWriter(_StreamWriter):
         self.include_usage = include_usage
         if include_usage:
             self._common["usage"] = None
+        # A stream is one delta chunk for each token, and only the delta differs between them.
+        mark = uuid.uuid4().hex
+        self.delta_start, _, self.delta_end = self._chunk(mark).partition(json.dumps(mark).encode())
 
-    def _chunk(self, delta: Mapping[str, Any], **choice_fields: Any) -> bytes:
+    def delta_chunk(self, delta: Mapping[str, Any]) -> bytes:
+        """``_chunk(delta)``, with only ``delta`` encoded anew."""
+        try:
+            return self.delta_start + json.dumps(delta, ensure_ascii=False).encode() + self.delta_end
+        except UnicodeEncodeError:
+            # Text with a lone surrogate has no UTF-8 form. ``_chunk`` raises the error of the whole frame, whose
+            # message names the position in the frame: the client and the record get that message.
+            return self._chunk(delta)
+
+    def _chunk(self, delta: Mapping[str, Any] | str, **choice_fields: Any) -> bytes:
         finish_reason = choice_fields.pop("finish_reason", None)
         choice = {"index": 0, "delta": delta, "finish_reason": finish_reason, **choice_fields}
-        return _sse_data({**self._common, "choices": [choice]})
+        return sse_frame({**self._common, "choices": [choice]})
 
     def start(self) -> list[bytes]:
         return [self._chunk({"role": "assistant"})]
 
     def thinking(self, value: str) -> list[bytes]:
-        return [self._chunk({"reasoning_content": value})]
+        return [self.delta_chunk({"reasoning_content": value})]
 
     def text(self, value: str) -> list[bytes]:
-        return [self._chunk({"content": value})]
+        return [self.delta_chunk({"content": value})]
 
     def tool_call(self, index: int, call_id: str, name: str, arguments: str, *, announced: bool) -> list[bytes]:
         tool_delta: dict[str, Any] = {"index": index, "function": {"arguments": arguments}}
@@ -226,9 +400,9 @@ class _OpenAIChunkWriter(_StreamWriter):
         if "token_ids" in choice:
             closing["token_ids"] = choice["token_ids"]
         prompt = {"prompt_token_ids": response["prompt_token_ids"]} if "prompt_token_ids" in response else {}
-        frames = [_sse_data({**self._common, **prompt, "choices": [closing]})]
+        frames = [sse_frame({**self._common, **prompt, "choices": [closing]})]
         if self.include_usage:
-            frames.append(_sse_data({**self._common, "choices": [], "usage": response["usage"]}))
+            frames.append(sse_frame({**self._common, "choices": [], "usage": response["usage"]}))
         frames.append(b"data: [DONE]\n\n")
         return frames
 
@@ -502,7 +676,13 @@ __all__ = [
     "_OpenAIChunkWriter",
     "_StreamWriter",
     "argument_text",
+    "frame_ends_stream",
+    "is_terminal_sse_payload",
+    "parse_sse_payload",
     "remaining_tool_arguments",
-    "sse_json_events",
+    "sse_frame",
+    "sse_json_event_batches",
+    "sse_payloads",
+    "stream_error_frame",
     "without_json_whitespace",
 ]

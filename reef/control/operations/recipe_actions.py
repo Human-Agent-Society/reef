@@ -1,60 +1,31 @@
 """The actions that the scripts of a recipe round take through the round routes (RFC #2370 §5).
 
-Each action calls the code that Reef uses for the same work outside a recipe:
-
-- ``read_records`` and ``read_record`` read the scenario's records as ``GET /reef/scenarios/{s}/records`` does.
-- ``register_set`` writes the trajectories that chosen records end as a trajectory set of the scenario's owner, as
-  the scored rollout processor writes the rollouts of an evaluation (``ScoredRolloutProcessor``).
-- ``train`` files a training request, as ``POST /reef/train`` does; ``training`` reads where it stands
-  (``training_progress``).
-- ``resume_when`` and ``finish`` set when the next round opens and whether the run ends (``RoundRecord``).
-
-``register_set`` and ``train`` take a ``key``. The object that each writes has an ID that follows from the run and
-the key: the trajectory set's source key, and the training request's ID (``round_request_id``). The store of that
-object makes the action safe to repeat: the same key with the same request finds the same object and writes the
-same again, also from a later attempt or round, and the same key with another request finds an object of another
-request and answers ``ActionConflictError`` before it writes anything. A trajectory set keeps the fingerprint of
-its request and its result in its attributes. A training request's queue item goes after the work retention, so the
-run also keeps the fingerprint of the request of each ``train`` key, written in the same hold of the scenario's lock
-as the filing. Each call checks that its round token opens the current round
-(``open_round``), and that the recipe permits the action.
+This module holds the shared action primitives (``ActionConflictError``, ``action_key``, ``permitted_run``,
+``call_view``), record reads, training actions, ``resume_when``, and ``finish``. Trajectory-set registration lives in
+``reef.control.operations.recipe_sets``. Evaluations live in ``reef.control.operations.recipe_evaluations``.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from itertools import batched
 from typing import Any
 
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.recipe_rounds import (
-    RoundClosedError,
-    RoundPermissionError,
-    open_round,
-    require_phase,
-    scenario_rounds,
-    scenario_runs,
-)
-from reef.control.recipe.round_store import STATE_KEY_PATTERN, RecipeRun, RoundResume, check_reason, fingerprint_of
-from reef.control.recipe.round_training import round_request_id, train_action_progress
-from reef.core.errors import RequestStatusError
+from reef.control.operations.recipe_rounds import RoundPermissionError, open_round, require_phase
+from reef.control.recipe.rounds.access import RoundClosedError
+from reef.control.recipe.rounds.models import STATE_KEY_PATTERN, RecipeRun, RoundResume, check_reason, fingerprint_of
+from reef.control.recipe.rounds.store import round_evaluation, scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.training import round_request_id, train_action_progress
+from reef.core.errors import MissingResourceError, RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.core.trajectory.atif import make_trajectory
-from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.protocol.base import JsonValue, require_text
-from reef.protocol.records import RequestType
-from reef.storage.data.items import NewItem
-from reef.storage.data.sets import StoredSet
-from reef.storage.data.store import DataStore
-from reef.storage.scenario.records import RecordConflictError
+from reef.protocol.records import AgentRecord, RequestType
+from reef.samples.student_call import student_call
+from reef.storage.scenario.records import RecordConflictError, RecordStore
 
 logger = logging.getLogger(__name__)
-
-#: The most records that one ``register_set`` names.
-MAX_SET_RECORDS = 1000
-#: The kind of the stored set that ``register_set`` writes.
-TRAJECTORY_SET = "trajectory_set"
 
 
 class ActionConflictError(RequestStatusError):
@@ -72,13 +43,17 @@ def action_key(value: JsonValue) -> str:
     return value
 
 
-def permitted_run(dispatcher: Dispatcher, credential: RoundCredential, action: str) -> RecipeRun:
-    """The run of ``credential`` when its token opens the current round, its script is ``src``, and the recipe's
-    ``permissions.actions`` list ``action``; ``RoundClosedError`` or ``RoundPermissionError`` otherwise."""
-    with dispatcher.registry.lock_for(credential.scenario):
-        open_round(dispatcher, credential)
-        require_phase(credential, "src", f"take the action {action}")
-        run = scenario_runs(dispatcher, credential.scenario).running()
+def permitted_run(
+    dispatcher: Dispatcher, credential: RoundCredential, action: str, *, either_script: bool = False
+) -> RecipeRun:
+    """The run of ``credential`` when its token opens the current round, its script is ``src``, or either one with
+    ``either_script``, and the recipe's ``permissions.actions`` list ``action``; ``RoundClosedError`` or
+    ``RoundPermissionError`` otherwise."""
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        open_round(current, credential)
+        if not either_script:
+            require_phase(credential, "src", f"take the action {action}")
+        run = scenario_recipe_runs(current).running()
         if run is None or run.run_id != credential.run_id:
             raise RoundClosedError(f"recipe run {credential.run_id} does not run")
         if action not in run.actions:
@@ -95,148 +70,58 @@ def read_records(
     request_type: RequestType | None,
 ) -> dict[str, JsonValue]:
     """A page of the scenario's records after ``after_sequence``, as the scenario's record listing gives it."""
-    with dispatcher.registry.lock_for(credential.scenario):
-        open_round(dispatcher, credential)
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        open_round(current, credential)
     return dispatcher.records.read_records(
         credential.scenario, after_sequence=after_sequence, limit=limit, request_type=request_type
     )
 
 
 def read_record(dispatcher: Dispatcher, credential: RoundCredential, record_id: str) -> dict[str, JsonValue] | None:
-    """The record ``record_id`` of the scenario with its payload, as the scenario's record detail gives it, or None."""
-    with dispatcher.registry.lock_for(credential.scenario):
-        open_round(dispatcher, credential)
-    return dispatcher.records.read_record(credential.scenario, record_id)
+    """The record ``record_id`` of the scenario with its payload, as the scenario's record detail gives it, or None.
+    An inference record also has ``call``, the call as a chat template reads it (``call_view``), and ``trajectory``,
+    the calls of the trajectory that it ends, oldest first, each ``{record, artifact_id, kept}``: the calls that a
+    trajectory of the record holds, such as a multi-turn sample of it. ``kept`` is false, and ``artifact_id`` null,
+    for a call that the scenario no longer keeps."""
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        open_round(current, credential)
+        detail = dispatcher.records.read_record(credential.scenario, record_id)
+        if detail is None or detail.get("request_type") != RequestType.INFERENCE.value:
+            return detail
+        records = current.records
+        stored = records.read_for_audit(credential.scenario, record_id)
+        calls = records.trajectory(credential.scenario, record_id)
+        read = records.read_many(credential.scenario, calls)
+        trajectory = [
+            {"record": call, "artifact_id": read[call].artifact_id if call in read else None, "kept": call in read}
+            for call in calls
+        ]
+        return {**detail, "call": None if stored is None else call_view(stored.item), "trajectory": trajectory}
 
 
-def register_set(
-    dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]
-) -> dict[str, JsonValue]:
-    """Write the trajectories of the records that ``body`` names as a trajectory set of the scenario's owner.
-
-    ``body`` is ``{key, records, title?}``: ``records`` lists 1 to ``MAX_SET_RECORDS`` distinct record IDs of the
-    scenario, and ``title`` is the set's title, the key without one. An inference record gives the trajectory that it
-    ends (``RecordStore.trajectory``); a report gives the trajectory of each inference record that it references,
-    with its ``score`` as the reward. Each trajectory is in the scenario's train split. The result is ``{set,
-    records, trajectory_count}``: the set's name, to pass to ``train``, and the counts.
-
-    The set is the stored set of the source key ``recipe-round:<scenario>:<run_id>:<key>``. Its ``source.request``
-    is the fingerprint of the request (``fingerprint_of``), and its ``source.result`` the result, once every item is
-    written. Each item's ID comes from the set, the record and the trajectory's place in it. So a call with a key
-    whose set exists:
-
-    - with another fingerprint, is refused before it writes anything (``ActionConflictError``);
-    - with a result, answers it, and reads no record: the records may be gone by then;
-    - without one, finishes the call that stopped: it writes the items that the set does not hold yet, and reads only
-      the records whose items are missing.
-
-    A new key reads and checks every record before it writes anything, so a refused request writes nothing. The
-    scenario's lock is not held while records are read and items written, so records keep coming in meanwhile.
-    """
-    unknown = sorted(set(body) - {"key", "records", "title"})
-    if unknown:
-        raise ValueError(f"register_set takes key, records and title, not {unknown}")
-    listed = body.get("records")
-    if not isinstance(listed, list) or not all(isinstance(record_id, str) and record_id for record_id in listed):
-        raise ValueError("records lists record IDs")
-    record_ids = [str(record_id) for record_id in listed]
-    if not 1 <= len(record_ids) <= MAX_SET_RECORDS or len(set(record_ids)) != len(record_ids):
-        raise ValueError(f"records lists 1 to {MAX_SET_RECORDS} distinct record IDs")
-    key = action_key(body.get("key"))
-    title = key if body.get("title") is None else require_text(body.get("title"), "title")
-    fingerprint = fingerprint_of({"key": key, "records": list(record_ids), "title": title})
-    scenario, run_id = credential.scenario, credential.run_id
-    permitted_run(dispatcher, credential, "register_set")
-    data = dispatcher.data_store
-    owner = dispatcher.scenario_owner(scenario)
-    if data is None or owner is None:
-        raise ValueError("this deployment has no data store to write a trajectory set to")
-    source_key = f"recipe-round:{scenario}:{run_id}:{key}"
-
-    def request_of(stored: StoredSet) -> Mapping[str, Any]:
-        """The ``source`` of ``stored``, which another request's key may not use."""
-        source = stored.attributes.get("source")
-        if not isinstance(source, Mapping) or source.get("request") != fingerprint:
-            raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
-        return source
-
-    found = data.stored_sets.read(owner, TRAJECTORY_SET, source_key=source_key)
-    written: StoredSet | None = found[0] if found else None
-    held: set[str] = set()
-    if written is not None:
-        source = request_of(written)
-        result = source.get("result")
-        if isinstance(result, dict):
-            return result
-        held = set_item_ids(data, owner, written.name)
-
-    records = dispatcher.registry.require(scenario).records
-    trajectories: list[tuple[str, Mapping[str, Any]]] = []
-    for record_id in record_ids:
-        stored = records.read_for_audit(scenario, record_id)
-        if stored is None:
-            # A stopped call wrote this record's items already when the set holds one: the record may be gone since.
-            if written is not None and any(
-                item.startswith(f"recipe-round/{written.name}/{record_id}.") for item in held
-            ):
-                continue
-            raise ValueError(f"scenario {scenario!r} keeps no record {record_id!r}")
-        record = stored.item
-        score = record.payload.get("score") if record.request_type is RequestType.REPORT else None
-        reward = float(score) if isinstance(score, (int, float)) and not isinstance(score, bool) else None
-        ends = record.references if record.request_type is RequestType.REPORT else (record_id,)
-        for index, end in enumerate(ends):
-            name = f"{record_id}.{index}"
-            if written is not None and f"recipe-round/{written.name}/{name}" in held:
-                continue
-            calls = records.trajectory(scenario, end)
-            if not calls:
-                raise ValueError(f"scenario {scenario!r} keeps no record {end!r}, which {record_id!r} references")
-            read = records.read_many(scenario, calls)
-            trajectories.append(
-                (name, make_trajectory((read[call] for call in calls if call in read), reward).trajectory)
-            )
-
-    source = {"kind": "recipe_round", "scenario": scenario, "run_id": run_id, "key": key, "request": fingerprint}
-    if written is None:
-        written, _ = data.stored_sets.create(
-            owner, TRAJECTORY_SET, source_key=source_key, attributes={"title": title, "source": source}
-        )
-        # Another call made the set first: it must be of the same request.
-        request_of(written)
-    # The scenario trains on the items: its train split holds them.
-    metadata = {"kind": "trajectory", "scenarios": {scenario: "train"}, "trajectory_sets": [written.name]}
-    items = [NewItem(f"recipe-round/{written.name}/{name}", trajectory, metadata) for name, trajectory in trajectories]
-    for chunk in batched(items, MAX_QUERY_LIMIT):
-        data.create(owner, list(chunk))
-    result = {
-        "set": written.name,
-        "records": len(record_ids),
-        "trajectory_count": len(held | {item.item_id for item in items}),
-    }
-    data.stored_sets.update(
-        owner, TRAJECTORY_SET, written.name, {"title": title, "source": {**source, "result": result}}
-    )
-    return result
-
-
-def set_item_ids(data: DataStore, owner: str, name: str) -> set[str]:
-    """The IDs of the trajectory items of ``owner`` that the set ``name`` holds."""
-    held: set[str] = set()
-    after = 0
-    while page := data.query(owner, kind="trajectory", trajectory_set=name, after=after, content=False):
-        held.update(item.item_id for item in page)
-        after = page[-1].sequence
-    return held
+def call_view(record: AgentRecord) -> dict[str, Any] | None:
+    """The inference record ``record`` as a chat template reads it, as a distillation sample of it has it
+    (``student_call``): ``{messages, tools, reply, reply_message}``, the request's messages normalized for a chat
+    template, its tools or None, the text of the reply, and the reply as a normalized assistant message, with its
+    reasoning and tool calls. None for a record whose response is no reply."""
+    try:
+        call = student_call(make_trajectory([record]))
+    except ValueError:
+        return None
+    return {"messages": call.messages, "tools": call.tools, "reply": call.reply, "reply_message": call.reply_message}
 
 
 def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     """File a training request of the scenario, as ``POST /reef/train`` does, and answer ``{request_id}``.
 
-    ``body`` is ``{key, sets, objective?, parameters?, train_from?, text?}``. ``sets``, ``train_from`` and ``text`` are
-    those of a training request; ``parameters`` is a JSON object of job parameters, and ``objective`` goes in it as
-    ``parameters.objective``, which must be one of the run's ``objectives`` when it is given. ``session`` and
-    ``artifact_id`` are empty: the request comes from no person's session. The text defaults to one of the run and
+    ``body`` is ``{key, sets?, objective, parameters?, train_from?, text?}``. ``sets``, ``train_from`` and ``text``
+    are those of a training request, which has no ``sets`` when its text alone gives the job its input (a harness
+    method such as ``reefine``); ``parameters`` is a JSON object of job parameters, and ``objective`` goes in it as
+    ``parameters.objective``. The request must name it in one of the two places, and it must be one of the run's
+    ``objectives``: a backend picks the algorithm of a job without one itself. ``parameters.harness`` is refused: it
+    names a method and classes to import, which the run's ``objectives`` do not cover. ``session`` and
+    ``artifact_id`` are empty: the request comes from no person's session. The request's ``component`` is the target of
+    the run's recipe (``RecipeRun.target``), so the job trains it, whatever else the scenario trains. The text defaults to one of the run and
     the key, the same in every round, so a later round can repeat the call.
 
     The request's ID follows from the run and the key (``round_request_id``). The run keeps the fingerprint of the
@@ -261,10 +146,14 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
         if parameters.get("objective", objective) != objective:
             raise ValueError("objective and parameters.objective name two objectives")
         parameters = {**parameters, "objective": require_text(objective, "objective")}
+    named = require_text(parameters.get("objective"), "objective")
+    if "harness" in parameters:
+        raise ValueError("a train action takes no parameters.harness: objective names the method")
     request: dict[str, JsonValue] = {
         "session": "",
         "artifact_id": "",
-        "sets": body.get("sets"),
+        # A body without the key makes a request without it: a given empty list or null is no list of sets.
+        **({"sets": body["sets"]} if "sets" in body else {}),
         "parameters": parameters,
         "text": body.get("text") or f"recipe run {credential.run_id}: {key}",
         **({"train_from": body["train_from"]} if body.get("train_from") is not None else {}),
@@ -273,12 +162,11 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
     # One hold of the lock: the run cannot end, and the scenario cannot unload as idle, between the check, the filing
     # and the wake.
     fingerprint = fingerprint_of({"key": key, **request})
-    with dispatcher.registry.lock_for(credential.scenario):
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
         run = permitted_run(dispatcher, credential, "train")
-        named = parameters.get("objective")
-        if named is not None and named not in run.objectives:
+        if named not in run.objectives:
             raise RoundPermissionError(f"the recipe's permissions.objectives do not list {named!r}")
-        rounds = scenario_rounds(dispatcher, credential.scenario, credential.run_id)
+        rounds = scenario_recipe_rounds(current, credential.run_id)
         filed = rounds.filed_request(key)
         if filed is not None:
             if filed != fingerprint:
@@ -286,7 +174,9 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
             # Filed before: the queue may have dropped the request since, and filing it again would queue it again.
             return {"request_id": request_id}
         try:
-            dispatcher.records.file_request(credential.scenario, request, request_id=request_id)
+            # The fingerprint leaves the component out: the run has one target.
+            targeted = {**request, "component": run.target}
+            dispatcher.records.file_request(credential.scenario, targeted, request_id=request_id)
         except RecordConflictError as exc:
             raise ActionConflictError(f"the run used the key {key!r} for another train request") from exc
         rounds.write_filed_request(key, fingerprint)
@@ -300,42 +190,34 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
 
 
 def training(dispatcher: Dispatcher, credential: RoundCredential, key: str) -> dict[str, JsonValue]:
-    """Where the training of the ``train`` action ``key`` of the run stands (``TrainingProgress``)."""
-    with dispatcher.registry.lock_for(credential.scenario):
-        open_round(dispatcher, credential)
-        current = dispatcher.registry.require(credential.scenario)
-        progress = train_action_progress(current, dispatcher.queue, credential.run_id, key)
+    """Where the training of the ``train`` action ``key`` of the run stands (``TrainingProgress``).
+    ``MissingResourceError`` for a key that no ``train`` action of the run has."""
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        open_round(current, credential)
+        progress = train_action_progress(current, dispatcher.coordination.work_queue, credential.run_id, key)
         if progress is None:
-            raise ValueError(f"the run took no train action with the key {key!r}")
+            raise MissingResourceError(f"the run took no train action with the key {key!r}")
         return progress.document()
 
 
 def resume_when(
     dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]
 ) -> dict[str, JsonValue]:
-    """Set when the next round opens: ``{new_records}``, ``{at}`` or ``{done}`` (``RoundResume``). ``new_records``
-    counts the records after the scenario's newest record now; ``done`` names a ``train`` action of the run. Answer
-    the round."""
-    if len(body) != 1 or not set(body) <= {"new_records", "at", "done"}:
+    """Set when the next round opens: ``{new_records, after_sequence?, request_type?}``, ``{at}`` or ``{done}``
+    (``RoundResume``). ``new_records`` counts the records after ``after_sequence``, the script's cursor, or after the
+    scenario's newest record now; with ``request_type``, only the records of that type count. With a cursor or a type,
+    only the records that the scenario keeps count; without both, also those that retention removes after the call. ``done``
+    names a ``train`` action of the run, an evaluation that this script started, or both: the round then opens once
+    both ended. Answer the round."""
+    conditions = set(body) & {"new_records", "at", "done"}
+    if len(conditions) != 1 or not set(body) <= {"new_records", "at", "done", "after_sequence", "request_type"}:
         raise ValueError("resume_when takes exactly one of new_records, at and done")
-    with dispatcher.registry.lock_for(credential.scenario):
-        rounds, record = open_round(dispatcher, credential)
+    if "new_records" not in body and set(body) & {"after_sequence", "request_type"}:
+        raise ValueError("after_sequence and request_type go with new_records")
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        rounds, record = open_round(current, credential)
         if "new_records" in body:
-            new_records = body["new_records"]
-            if isinstance(new_records, bool) or not isinstance(new_records, int):
-                raise ValueError("new_records is an integer from 1")
-            records, scenario = dispatcher.registry.require(credential.scenario).records, credential.scenario
-            # Read in this order, a record that comes or goes between two reads makes the loop count fewer new
-            # records, never more: the next round can open late by one record, never early.
-            after_sequence = records.last_sequence(scenario)
-            retained_before = records.count(scenario)
-            lost_before = records.loss(scenario).record_count
-            resume = RoundResume(
-                new_records=new_records,
-                after_sequence=after_sequence,
-                retained_before=retained_before,
-                lost_before=lost_before,
-            )
+            resume = new_records_condition(current.records, credential.scenario, body)
         elif "at" in body:
             at = body["at"]
             if isinstance(at, bool) or not isinstance(at, (int, float)):
@@ -343,11 +225,45 @@ def resume_when(
             resume = RoundResume(at=float(at))
         else:
             done = require_text(body["done"], "done")
-            current = dispatcher.registry.require(credential.scenario)
-            if train_action_progress(current, dispatcher.queue, credential.run_id, done) is None:
-                raise ValueError(f"the run took no train action with the key {done!r}")
-            resume = RoundResume(done=done)
-        return rounds.resume_when(record, resume).document()
+            training = train_action_progress(current, dispatcher.coordination.work_queue, credential.run_id, done)
+            evaluation = round_evaluation(current, rounds, credential.phase, done)
+            filed = rounds.filed_evaluation(credential.phase, done)
+            if filed is not None and filed.evaluation_id is None:
+                # The evaluation may run: the wait must not be for a training of the same key alone.
+                raise ValueError(f"the evaluate call with the key {done!r} did not finish: repeat it first")
+            if training is None and evaluation is None:
+                raise ValueError(f"the run took no train or evaluate action with the key {done!r}")
+            resume = RoundResume(done=done, script=None if evaluation is None else credential.phase)
+        return rounds.resume_when(record, resume).answer()
+
+
+def new_records_condition(records: RecordStore, scenario: str, body: Mapping[str, JsonValue]) -> RoundResume:
+    """The ``new_records`` condition of ``body``, with the counts of the scenario's records that it needs now. The
+    caller holds the scenario's lock."""
+    new_records, cursor, kind = body["new_records"], body.get("after_sequence"), body.get("request_type")
+    if isinstance(new_records, bool) or not isinstance(new_records, int):
+        raise ValueError("new_records is an integer from 1")
+    if cursor is not None and (isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0):
+        raise ValueError("after_sequence is a record sequence, an integer from 0")
+    request_type = None if kind is None else RequestType(require_text(kind, "request_type"))
+    if cursor is not None or request_type is not None:
+        # The script's cursor or a record type: the records that the scenario keeps count. Retention removes the
+        # oldest records first, so the records after a recent cursor are the last that it removes.
+        after_sequence = records.last_sequence(scenario) if cursor is None else cursor
+        kind_name = None if request_type is None else request_type.value
+        return RoundResume(new_records=new_records, after_sequence=after_sequence, request_type=kind_name)
+    # Every record from now: those that retention removes after the call count too. Read in this order, a record that
+    # comes or goes between two reads makes the loop count fewer new records, never more: the next round can open
+    # late by one record, never early.
+    after_sequence = records.last_sequence(scenario)
+    retained_before = records.count(scenario)
+    lost_before = records.loss(scenario).record_count
+    return RoundResume(
+        new_records=new_records,
+        after_sequence=after_sequence,
+        retained_before=retained_before,
+        lost_before=lost_before,
+    )
 
 
 def finish(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
@@ -355,6 +271,6 @@ def finish(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[st
     if set(body) != {"reason"}:
         raise ValueError("finish takes the one key reason")
     reason = check_reason(require_text(body["reason"], "reason"))
-    with dispatcher.registry.lock_for(credential.scenario):
-        rounds, record = open_round(dispatcher, credential)
-        return rounds.finish(record, reason).document()
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        rounds, record = open_round(current, credential)
+        return rounds.finish(record, reason).answer()

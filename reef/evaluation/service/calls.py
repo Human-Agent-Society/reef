@@ -22,7 +22,7 @@ from typing import cast
 from reef_client.serve import CapturedTurn, has_tools
 
 from reef.core.errors import UpstreamLimit
-from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
 from reef.core.model_calls import reply_summary
 from reef.core.trajectory.atif_calls import TRUNCATED_FINISH_REASONS
 from reef.core.work.evaluation import EvaluationRollout
@@ -93,7 +93,8 @@ def verifier_call(line: str, rollout: EvaluationRollout, attempt: int, index: in
     ``request`` is a JSON object, ``response`` a JSON object or null, ``status`` an HTTP status (default 200),
     ``started_at`` and ``duration_s`` numbers of seconds, ``path`` the called path (default ``/v1/chat/completions``)
     and ``label`` a short string or absent. Other keys are ignored. The summary fields come from the response of a
-    200 call (``reply_summary``). Raise ``ValueError`` or ``TypeError`` for a line that is no such call.
+    200 call (``reply_summary``). Raise ``ValueError`` or ``TypeError`` for a line that is no such call,
+    ``RecursionError`` for JSON that nests too deep, and ``OverflowError`` for a time that no float can hold.
     """
     value = json.loads(line)
     if not isinstance(value, dict):
@@ -166,7 +167,7 @@ def verifier_output(
                         rollout.task_index, rollout.repeat, attempt, len(trajectories), path.name, document
                     )
                 )
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 skipped += 1
             continue
         for line in text.splitlines():
@@ -177,7 +178,7 @@ def verifier_output(
                 continue
             try:
                 calls.append(verifier_call(line, rollout, attempt, len(calls)))
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError, OverflowError):
                 skipped += 1
     return calls, trajectories, skipped
 
@@ -286,7 +287,8 @@ class PendingCalls:
 
     Values: ``count`` is their number, an integer from 0. ``changed`` guards it and wakes the threads that wait for a
     lower count. Operations: ``add`` counts one more call; ``done`` counts one less and wakes the waiting threads;
-    ``wait_at_most(limit)`` returns when ``count`` is at most ``limit``.
+    ``wait_at_most(limit)`` returns True when ``count`` is at most ``limit``, or False when ``timeout_seconds`` ends
+    first.
 
     Purpose: the worker gives one to each ``RolloutCalls``. A rollout that ends waits while more than
     ``MAX_PENDING_CALLS`` calls wait, and the worker's ``stop`` waits until none waits, before its process closes
@@ -306,9 +308,9 @@ class PendingCalls:
             self.count -= 1
             self.changed.notify_all()
 
-    def wait_at_most(self, limit: int) -> None:
+    def wait_at_most(self, limit: int, *, timeout_seconds: float | None = None) -> bool:
         with self.changed:
-            self.changed.wait_for(lambda: self.count <= limit)
+            return self.changed.wait_for(lambda: self.count <= limit, timeout=timeout_seconds)
 
 
 class RolloutCalls(CaptureObserver):
@@ -329,7 +331,9 @@ class RolloutCalls(CaptureObserver):
 
     ``pending`` counts the calls that the data store does not keep yet, with those of the worker's other rollouts.
     ``submitted`` is the number of calls given to the writer thread, at most ``next_index``, and ``truncated`` the
-    number of those whose reply a token limit cut short (``TRUNCATED_FINISH_REASONS``), at most ``submitted``.
+    number of those whose reply a token limit cut short (``TRUNCATED_FINISH_REASONS``), at most ``submitted``. A call
+    that ends after ``close`` changes none of these values, so the result of the trial is fixed once it is closed.
+    ``closed`` is True once ``close`` began.
 
     Purpose: ``EvaluationRolloutWorker.score`` gives one to the rollout's runner, and closes it when the trial ends.
     One writer thread keeps the calls in call order, so neither the agent nor the end of the rollout waits for the
@@ -360,6 +364,7 @@ class RolloutCalls(CaptureObserver):
         self.first_started_at: float | None = None
         self.last_ended_at: float | None = None
         self.lock = threading.Lock()
+        self.closed = False
         self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="reef-evaluation-calls")
 
     @property
@@ -400,7 +405,14 @@ class RolloutCalls(CaptureObserver):
         is_tool_call = isinstance(turn.request, dict) and has_tools(turn.request) and bool(turn.request["tools"])
         with self.lock:
             index = self.next_index
+            if self.closed:
+                # A call that ends after ``close`` is not kept, and neither the attempt's count nor its refusals
+                # and failures count it: the result of the trial no longer changes.
+                logger.warning("call %d of rollout %s ended after its trial; not kept", index, self.rollout.item_id())
+                return
+            call = evaluation_call(turn, self.rollout, self.attempt, index)
             self.next_index += 1
+            self.submitted += 1
             self.all_answered += answered
             self.all_refusals.add(answered, refusal)
             self.last_call_refusal = refusal
@@ -415,18 +427,23 @@ class RolloutCalls(CaptureObserver):
             if self.last_failed:
                 self.service_failures += 1
                 self.service_failure_seconds += turn.duration_s
-            call = evaluation_call(turn, self.rollout, self.attempt, index)
-            self.pending.add()
-            try:
-                self.writer.submit(self.keep, call)
-            except RuntimeError:
-                # A call that ends after ``close`` is not kept, and the attempt's count leaves it out.
-                self.pending.done()
-                logger.warning("call %d of rollout %s ended after its trial; not kept", index, self.rollout.item_id())
-                return
-            self.submitted += 1
             # Only the calls that the store gets count, as in ``submitted``: the calls route lists those.
             self.truncated += call.summary.finish_reason in TRUNCATED_FINISH_REASONS
+            self.pending.add()
+            claim = threading.Lock()
+            try:
+                self.writer.submit(self.keep, call, claim)
+            except RuntimeError:
+                is_queued_without_thread = True
+            else:
+                is_queued_without_thread = False
+        if is_queued_without_thread:
+            # The executor queued the call and could not start its thread. Keep the call here, outside the lock, as
+            # the writer thread would: a thread that runs the queued call later finds it claimed.
+            logger.warning(
+                "the writer thread of rollout %s did not start; call %d is kept now", self.rollout.item_id(), index
+            )
+            self.keep(call, claim)
 
     def service_failure(self) -> str | None:
         """The error of a rollout whose score would judge the inference service rather than the model, or None.
@@ -446,7 +463,11 @@ class RolloutCalls(CaptureObserver):
                 f"took {self.service_failure_seconds:.0f} s of {span:.0f} s of model calls; the rollout has no score"
             )
 
-    def keep(self, call: EvaluationCall) -> None:
+    def keep(self, call: EvaluationCall, claim: threading.Lock) -> None:
+        """Give ``call`` to the store and count it as done in ``pending``, once: only the first caller that takes
+        ``claim``, the call's own lock, does this."""
+        if not claim.acquire(blocking=False):
+            return
         try:
             self.endpoints.add_call(self.rollout, call)
         except Exception:
@@ -457,7 +478,10 @@ class RolloutCalls(CaptureObserver):
 
     def close(self) -> None:
         """Take no new call, and return while the writer thread keeps the captured ones. Wait while the worker holds
-        more than ``MAX_PENDING_CALLS`` calls for the store."""
+        more than ``MAX_PENDING_CALLS`` calls for the store. A call that is being counted when ``close`` begins is in
+        ``submitted`` when it returns."""
+        with self.lock:
+            self.closed = True
         self.writer.shutdown(wait=False)
         self.pending.wait_at_most(MAX_PENDING_CALLS)
 

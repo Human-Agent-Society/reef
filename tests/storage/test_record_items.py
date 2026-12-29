@@ -8,13 +8,14 @@ from dataclasses import asdict, replace
 import pytest
 from tests.support.conversations import conversation
 
-from reef.core.evaluation import EvaluationCall, EvaluationCallSummary
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.model_calls import CallSummary
 from reef.core.trajectory.atif import make_trajectory
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.item_kinds import copied_record
 from reef.storage.data.items import ScenarioArchivedError
 from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.record_items import (
     ItemRecordStore,
     RunCallStore,
@@ -24,13 +25,14 @@ from reef.storage.scenario.record_items import (
     run_session_calls,
     run_session_trajectories,
     used_record,
-    used_records,
     used_records_named,
 )
 from reef.storage.scenario.records import AppendResult, RecordConflictError
 from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.sql.data import reads
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.tables import batches
 
 
 def record(record_id: str, request_type: RequestType = RequestType.REPORT, **payload) -> AgentRecord:
@@ -83,6 +85,9 @@ def test_a_copy_in_another_scenario_names_the_copies_of_its_references():
     assert copied_record(inference.item_id, inference.content, "math", "code").agent_record_id == "math/i1"
     copy = copied_record(report.item_id, report.content, "math", "code")
     assert (copy.scenario, copy.references, copy.payload["references"]) == ("code", ("math/i1",), ["math/i1"])
+    # A copy in its origin names the items themselves too.
+    own = copied_record(report.item_id, report.content, "math", "math")
+    assert (own.agent_record_id, own.references) == ("math/r1", ("math/i1",))
     for item_id, content, reason in [
         ("other/r1", report.content, "has the ID"),
         ("math/r1", {**report.content, "request_type": "train"}, "'inference' or 'report'"),
@@ -104,23 +109,19 @@ def test_another_scenario_of_the_owner_reads_the_records_it_uses_and_stores_no_c
             session.records.append(record("r1", score=1.0, references=["i1"]))
         data.update("acme", ["math/i1", "math/r1"], {"scenarios": {"code": "train"}})
         with closing(storage.open("code")) as session:
-            cursor, records = used_records(data, "acme", "code")
-            assert [item.agent_record_id for item in records] == ["math/i1", "math/r1"]
-            assert records[1].references == ("math/i1",) and records[1].scenario == "code"
-            assert used_records(data, "acme", "code", after_sequence=cursor) == (cursor, ()), "nothing new"
-            assert used_record(data, "acme", "code", "math/r1").references == ("math/i1",)
+            used = used_record(data, "acme", "code", "math/r1")
+            assert (used.agent_record_id, used.references, used.scenario) == ("math/r1", ("math/i1",), "code")
             assert session.records.read("code", "math/r1") is None, "the scenario stores no copy"
-            assert [item.item_id for item in data.query("acme")] == ["math/i1", "math/r1"]
+            assert [item.item_id for item in data.query("acme", ItemFilter())] == ["math/i1", "math/r1"]
 
             # A scenario does not read its own items as records of another scenario.
-            assert used_records(data, "acme", "math")[1] == ()
             assert used_record(data, "acme", "math", "math/i1") is None
 
             # The origin keeps its record items. Another scenario can drop them, and the read stops at once.
             with pytest.raises(ValueError, match="stays in 'math'"):
                 data.update("acme", ["math/r1"], {"scenarios": {"math": None}})
             data.update("acme", ["math/i1", "math/r1"], {"scenarios": {"code": None}})
-            assert used_records(data, "acme", "code")[1] == ()
+            assert used_record(data, "acme", "code", "math/r1") is None
             assert used_record(data, "acme", "code", "math/i1") is None
 
 
@@ -236,7 +237,7 @@ def test_the_calls_of_a_runs_session_are_record_items_that_the_scenario_never_re
     failed = CallSummary(1, "/v1/chat/completions", 502, 11.0, 0.1)
     session.append(failed, dict(conversation("unused", 2).payload))
     assert session.item_id(1) == "math/generation:r1:s1:1"
-    kept = data.query("acme", kind="record", id_prefix="math/generation:r1:s1:")
+    kept = data.query("acme", ItemFilter(kind="record", id_prefix="math/generation:r1:s1:"))
     assert [item.item_id for item in kept] == [session.item_id(0), session.item_id(1)]
     assert [item.content["created_at"] for item in kept] == [10.0, 11.0]
     assert kept[1].content["payload"] == conversation("unused", 2).payload
@@ -317,12 +318,6 @@ def test_a_session_of_a_run_reads_as_one_trajectory_for_each_conversation(item_r
     assert list(run_session_trajectories(data, "acme", "math", "generation", "r1", "s2")) == []
 
 
-def test_a_copy_in_its_origin_has_the_item_id_and_the_item_references():
-    item = record_item(plain("report", "first"))
-    copied = copied_record(item.item_id, item.content, "math", "math")
-    assert (copied.agent_record_id, copied.references) == ("math/report", ("math/first",))
-
-
 def test_a_scenarios_records_and_its_trainers_never_read_its_evaluation_calls(item_records):
     data = item_records.data
     own = conversation("call-1", 1)
@@ -339,26 +334,59 @@ def test_a_scenarios_records_and_its_trainers_never_read_its_evaluation_calls(it
     assert item_records.last_sequence("math") == item_records.read_for_audit("math", "call-1").sequence
     assert item_records.trajectory("math", "e1:0:0:1:0") == ()
     assert item_records.trajectory("math", "call-1") == ("call-1",)
-    assert used_records(data, "acme", "code")[1] == () and used_record(data, "acme", "code", call.item_id) is None
+    assert used_record(data, "acme", "code", call.item_id) is None
     assert tuple(data.uses.record_watermarks("acme")) == ("math",)
 
 
 @pytest.mark.unit
-def test_trajectory_checks_existence_without_reading_record_content(item_records, monkeypatch: pytest.MonkeyPatch):
-    data = item_records.data
-    item_records.append(conversation("call-1", 1))
-    content_flags: list[bool] = []
-    read_many = data.read_many
+def test_trajectory_reads_use_constant_queries_and_skip_content_json(
+    item_records, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlalchemy.event
 
-    def spy_read_many(owner: str, item_ids, *, content: bool = True):
-        content_flags.append(content)
-        return read_many(owner, item_ids, content=content)
+    for turns in range(1, 7):
+        item_records.append(conversation(f"call-{turns}", turns))
+    statements: list[str] = []
 
-    def fail_read(owner: str, item_id: str):
-        pytest.fail(f"trajectory() must not call data.read({item_id!r}) with content")
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
 
-    monkeypatch.setattr(data, "read_many", spy_read_many)
-    monkeypatch.setattr(data, "read", fail_read)
-    assert item_records.trajectory("math", "call-1") == ("call-1",)
-    assert item_records.trajectory("math", "missing") == ()
-    assert content_flags == [False, False]
+    engine = item_records.data.engine
+    sqlalchemy.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        statements.clear()
+        links = item_records.links("math", ["call-6"])
+        assert links["call-6"].parent == "call-5"
+        assert not any("content_json" in sql for sql in statements)
+
+        statements.clear()
+        one = item_records.trajectory("math", "call-2")
+        one_count = len(statements)
+        assert one == ("call-1", "call-2")
+        assert not any("content_json" in sql for sql in statements)
+
+        statements.clear()
+        deep = item_records.trajectory("math", "call-6")
+        assert deep == ("call-1", "call-2", "call-3", "call-4", "call-5", "call-6")
+        assert len(statements) == one_count
+        assert not any("content_json" in sql for sql in statements)
+
+        statements.clear()
+        batched = item_records.trajectories("math", ["call-3", "call-6", "missing"])
+        assert batched == {
+            "call-3": ("call-1", "call-2", "call-3"),
+            "call-6": ("call-1", "call-2", "call-3", "call-4", "call-5", "call-6"),
+        }
+        assert len(statements) == one_count
+
+        # An ancestor that retention removed is left out, and its lookup takes no query of its own.
+        monkeypatch.setattr(reads, "batches", lambda values: batches(values, 1))
+        assert item_records.data.delete(item_records.owner, "math/call-3")
+        statements.clear()
+        assert item_records.trajectory("math", "call-2") == ("call-1", "call-2")
+        short_count = len(statements)
+        statements.clear()
+        assert item_records.trajectory("math", "call-6") == ("call-1", "call-2", "call-4", "call-5", "call-6")
+        assert len(statements) == short_count
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", capture)

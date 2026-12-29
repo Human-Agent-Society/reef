@@ -15,7 +15,6 @@ from reef.core.messages import (
     message_field,
     message_field_specs,
 )
-from reef.core.work.data import DataSyncRequest, ItemCount
 from reef.protocol.base import MessageError
 
 
@@ -88,13 +87,7 @@ def test_declarative_message_round_trip_and_omission_flags() -> None:
 
 
 @pytest.mark.unit
-def test_declarative_message_validation_and_specs() -> None:
-    specs = {spec.attr: spec for spec in message_field_specs(SampleDeclarative)}
-    assert specs["name"].json_key == "name"
-    assert specs["count"].minimum == 1
-    assert specs["note"].omit_none is True
-    assert specs["label"].omit_default is True
-
+def test_a_declarative_message_refuses_a_value_or_a_default_that_does_not_fit() -> None:
     with pytest.raises(MessageError) as exc_info:
         SampleDeclarative.from_json({"name": "", "labels": {}})
     assert exc_info.value.key == "name"
@@ -110,10 +103,6 @@ def test_declarative_message_validation_and_specs() -> None:
         SampleDeclarative(name="ok", tags=["list-not-tuple"], labels={})  # type: ignore[arg-type]
     assert exc_info.value.key == "tags"
 
-    with pytest.raises(ValueError, match="non-empty string"):
-        message_field("", kind="text")
-    with pytest.raises(ValueError, match="kind must be one of"):
-        message_field("x", kind="unknown")
     with pytest.raises(ValueError, match="both default and default_factory"):
         message_field("x", kind="object", default={}, default_factory=dict)
     with pytest.raises(TypeError, match="default_factory must be callable"):
@@ -270,20 +259,3 @@ def test_static_mapping_default_is_isolated_per_instance() -> None:
     second = MappingDefaultMessage()
     assert second.config == {"k": 1}
     assert MappingDefaultMessage.from_json({}).config == {"k": 1}
-
-
-@pytest.mark.unit
-def test_pilot_messages_preserve_wire_format_and_errors() -> None:
-    count = ItemCount.from_json({"items": 7})
-    assert count.items == 7
-    assert count.to_json() == {"items": 7}
-    with pytest.raises(MessageError, match="items must be an integer from 0") as exc_info:
-        ItemCount(-1)
-    assert exc_info.value.key == "items"
-
-    sync = DataSyncRequest.from_json({"owner": "team-a"})
-    assert sync.owner == "team-a"
-    assert sync.to_json() == {"owner": "team-a"}
-    with pytest.raises(MessageError, match="owner must be a non-empty string") as exc_info:
-        DataSyncRequest("")
-    assert exc_info.value.key == "owner"

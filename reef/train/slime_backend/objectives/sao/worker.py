@@ -132,32 +132,51 @@ def get_skip_observation_advantages_and_returns(
         full_values = values
         full_action_mask = action_mask
 
-    # 2. The reward of the rollout is a terminal reward: it goes to the last action token of the whole
-    #    response, and every other token has the reward 0.
-    full_rewards = torch.zeros_like(full_values)
-    action_positions = torch.nonzero(full_action_mask, as_tuple=False)
-    if action_positions.numel() > 0:
-        full_rewards[int(action_positions[-1].item())] = float(reward)
+    # 2. Vectorized skip-observation GAE with zero host synchronizations (no nonzero, .item(), or Python loop).
+    if response_len == 0:
+        advantages = torch.zeros_like(full_values)
+        returns = torch.zeros_like(full_values)
+    else:
+        values_64 = full_values.to(dtype=torch.float64)
+        is_action = full_action_mask != 0
+        zero = values_64.new_zeros(())
+        one = values_64.new_ones(())
 
-    # 3. GAE from the last token to the first, over the action tokens only. The TD residual of an action token
-    #    is reward + gamma · (value of the next action token) − value, and the advantage is the residual plus
-    #    gamma · lambda · (advantage of the next action token). An observation token is skipped: it gets no
-    #    advantage, and the next action token after it stays the "next" one.
-    advantages = torch.zeros_like(full_values)
-    returns = torch.zeros_like(full_values)
-    last_gae = 0.0
-    # Value of the next action token (a_i+1,0); 0.0 for the final action token
-    # because there is no subsequent action to bridge to.
-    next_value = 0.0
-    for t in reversed(range(response_len)):
-        if full_action_mask[t] == 0:
-            continue
-        delta = full_rewards[t] + gamma * next_value - full_values[t]
-        last_gae = delta + gamma * lambd * last_gae
-        advantages[t] = last_gae
-        # The return of an action token, which is the critic's target: its advantage plus its value.
-        returns[t] = last_gae + full_values[t]
-        next_value = full_values[t]
+        # Suffix scan for the nearest action token at or after each position, then shift left for strictly after.
+        has_at_or_after = is_action
+        val_at_or_after = torch.where(is_action, values_64, zero)
+        offset = 1
+        while offset < response_len:
+            keep_left = has_at_or_after[:-offset]
+            val_at_or_after = torch.cat(
+                [
+                    torch.where(keep_left, val_at_or_after[:-offset], val_at_or_after[offset:]),
+                    val_at_or_after[-offset:],
+                ]
+            )
+            has_at_or_after = torch.cat([keep_left | has_at_or_after[offset:], has_at_or_after[-offset:]])
+            offset *= 2
+
+        has_after = torch.cat([has_at_or_after[1:], has_at_or_after.new_zeros(1)])
+        next_value = torch.cat([val_at_or_after[1:], zero.expand(1)])
+        is_last_action = is_action & ~has_after
+        rewards = torch.where(is_last_action, values_64.new_full((), float(reward)), zero)
+        delta = torch.where(is_action, rewards + gamma * next_value - values_64, zero)
+
+        # Suffix scan of affine maps f_t(x) = a_t * x + b_t (identity on observation tokens).
+        decay = values_64.new_full((), float(gamma * lambd))
+        a = torch.where(is_action, decay, one)
+        b = delta
+        offset = 1
+        while offset < response_len:
+            b = torch.cat([b[:-offset] + a[:-offset] * b[offset:], b[-offset:]])
+            a = torch.cat([a[:-offset] * a[offset:], a[-offset:]])
+            offset *= 2
+
+        advantages_64 = torch.where(is_action, b, zero)
+        returns_64 = torch.where(is_action, advantages_64 + values_64, zero)
+        advantages = advantages_64.to(dtype=full_values.dtype)
+        returns = returns_64.to(dtype=full_values.dtype)
 
     # 4. With context parallelism, each rank keeps its own slice of the results.
     if cp_size > 1:

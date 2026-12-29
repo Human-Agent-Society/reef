@@ -38,8 +38,9 @@ from reef.harness.adapters.descriptor import AdapterDescriptor, RenderError
 from reef.harness.adapters.parts import KINDS
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.sync import TOKEN_PLACEHOLDER, layer_install
-from reef.harness.tree import HarnessTree, render_tree, validate_tree
-from reef.harness.tree.render import binding_leaves
+from reef.harness.tree.render import binding_leaves, render_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 
 OTHER_URL = "http://127.0.0.1:9/v1"
 BOUND_KEY = "k-contract-bound"

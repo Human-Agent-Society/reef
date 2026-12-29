@@ -12,7 +12,7 @@ from tests.support.trajectories import policy_trajectory
 
 from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight
-from reef.train.slime_backend.objectives.distill import DistillAlgorithmSettings
+from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithmSettings
 from reef.train.slime_backend.objectives.score_centering import (
     ROLLOUT_KEYS,
     TOPK_INDICES_KEY,
@@ -152,7 +152,7 @@ def test_driver_accepts_sampled_opd_and_ships_sampler_heads(family: str, cap: fl
 )
 def test_driver_refuses_other_distillation_losses(changes: dict[str, object]) -> None:
     pytest.importorskip("torch")
-    from reef.train.slime_backend.objectives.sdft import SdftAlgorithm, SdftSettings
+    from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
     from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
 
     args = sao_args(loss_family="sdft")

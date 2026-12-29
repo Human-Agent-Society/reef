@@ -11,6 +11,7 @@ into its own step layout.
 from __future__ import annotations
 
 import bisect
+import random
 import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -130,4 +131,119 @@ def job_data_schedule_seed(data: JobData) -> int:
     return schedule_seed("|".join(ids) if ids else data.data_id)
 
 
-__all__ = ["RolloutUnit", "StepScheduling", "job_data_schedule_seed", "pack_rollouts", "rollout_ids", "schedule_seed"]
+@dataclass(frozen=True, slots=True)
+class PlannedSchedule:
+    """Backend-neutral rollout groups and optimizer-step grouping plan.
+
+    Values: ``ordered_groups`` maps each rollout-group index to its non-empty
+    tuple of source row indices in source order. ``step_groups`` holds one or
+    more optimizer steps, each a non-empty tuple of rollout-group indices in
+    emission order. ``epochs`` and ``rollouts_per_epoch`` are positive ints
+    whose product equals the total number of group entries across
+    ``step_groups``. ``dropped_rollouts`` is the non-negative count dropped per
+    epoch under ``remainder="drop"``. ``tail_units`` is the non-negative unit
+    remainder kept in each epoch's final step under ``remainder="partial"``.
+    Purpose: ``plan_rollout_steps`` creates it; the Slime and Tinker backend
+    ``schedule`` modules convert it into their own step layouts.
+    """
+
+    ordered_groups: tuple[tuple[int, ...], ...]
+    step_groups: tuple[tuple[int, ...], ...]
+    epochs: int
+    rollouts_per_epoch: int
+    dropped_rollouts: int
+    tail_units: int
+
+    def __post_init__(self) -> None:
+        if self.epochs <= 0 or self.rollouts_per_epoch <= 0 or self.dropped_rollouts < 0 or self.tail_units < 0:
+            raise ValueError("a planned schedule has positive epochs/rollouts and non-negative drops/tail")
+        if not self.ordered_groups or any(not group or min(group) < 0 for group in self.ordered_groups):
+            raise ValueError("a planned schedule has non-empty groups of non-negative source rows")
+        if not self.step_groups or any(not step for step in self.step_groups):
+            raise ValueError("a planned schedule has one or more non-empty optimizer steps")
+        total_groups = sum(len(step) for step in self.step_groups)
+        if total_groups != self.epochs * self.rollouts_per_epoch:
+            raise ValueError("a planned schedule's steps hold every rollout of every epoch")
+
+
+def plan_rollout_steps(
+    rollout_ids: Sequence[int],
+    scheduling: StepScheduling,
+    *,
+    step_size: int,
+    seed: int = 0,
+    token_counts: Sequence[int] | None = None,
+) -> PlannedSchedule:
+    """Group, optionally pack, apply remainder policy, shuffle, and chunk rollouts into steps.
+
+    ``step_size`` is units per optimizer step (rollouts, or packs when
+    ``scheduling.packing_length`` is set). ``token_counts`` must hold one token
+    count per row when packing is enabled. Raises ``ValueError`` for invalid
+    ``step_size``, empty input, missing token counts, or a refused remainder.
+    """
+    if isinstance(step_size, bool) or not isinstance(step_size, int) or step_size <= 0:
+        raise ValueError(f"step_size must be a positive int, got {step_size!r}")
+    groups: dict[int, list[int]] = {}
+    for row, rollout_id in enumerate(rollout_ids):
+        groups.setdefault(rollout_id, []).append(row)
+    ordered_groups = tuple(tuple(group) for group in groups.values())
+    if not ordered_groups:
+        raise ValueError("cannot schedule empty job data")
+    if scheduling.packing_length is None:
+        unit_name = "rollouts"
+        units = [[group] for group in range(len(ordered_groups))]
+    else:
+        if token_counts is None or len(token_counts) != len(rollout_ids):
+            raise ValueError("packing needs the token count of every row")
+        unit_name = "packs"
+        group_tokens = [sum(token_counts[row] for row in group) for group in ordered_groups]
+        units = pack_rollouts(group_tokens, scheduling.packing_length)
+
+    total = len(units)
+    dropped = 0
+    tail_units = 0
+    if total % step_size:
+        if scheduling.remainder == "error":
+            raise ValueError(
+                f"{total} {unit_name} do not form complete optimizer steps of {step_size}; "
+                "set the backend's batch size to a divisor, or set the scheduling parameter's remainder to partial or drop"
+            )
+        if scheduling.remainder == "drop":
+            if total < step_size:
+                raise ValueError(f"{total} {unit_name} do not form one complete optimizer step of {step_size}")
+            dropped = sum(len(unit) for unit in units[total - total % step_size :])
+            units = units[: total - total % step_size]
+        else:
+            tail_units = total % step_size
+    kept = sum(len(unit) for unit in units)
+
+    step_groups: list[tuple[int, ...]] = []
+    for epoch in range(scheduling.epochs):
+        order = list(range(len(units)))
+        if scheduling.shuffle:
+            random.Random(f"{seed}:{epoch}").shuffle(order)
+        step_groups.extend(
+            tuple(group for unit in order[first : first + step_size] for group in units[unit])
+            for first in range(0, len(order), step_size)
+        )
+
+    return PlannedSchedule(
+        ordered_groups=ordered_groups,
+        step_groups=tuple(step_groups),
+        epochs=scheduling.epochs,
+        rollouts_per_epoch=kept,
+        dropped_rollouts=dropped,
+        tail_units=tail_units,
+    )
+
+
+__all__ = [
+    "PlannedSchedule",
+    "RolloutUnit",
+    "StepScheduling",
+    "job_data_schedule_seed",
+    "pack_rollouts",
+    "plan_rollout_steps",
+    "rollout_ids",
+    "schedule_seed",
+]

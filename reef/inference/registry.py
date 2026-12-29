@@ -30,7 +30,7 @@ BUILTIN_FACTORIES = {
 class RuntimeFactory(ConfiguredFactory):
     """Build the serving runtime that a ``runtime`` config section describes.
 
-    ``__call__`` receives ``(config, model_path, recipe_config, environ)``
+    ``__call__`` receives ``(config, model_path, environ)``
     and returns an :class:`InferenceRuntime`. ``RuntimeRegistry`` selects the
     factory by the section's ``type``: a bundled kind or a ``package.module:ClassName`` reference
     (``ConfiguredFactory.named``).
@@ -44,7 +44,6 @@ class RuntimeFactory(ConfiguredFactory):
         self,
         config: Mapping[str, Any],
         model_path: str,
-        recipe_config: Mapping[str, Any],
         environ: Mapping[str, str],
     ) -> InferenceRuntime:
         """Build the serving runtime that ``config`` describes."""
@@ -65,7 +64,6 @@ class RuntimeRegistry:
         config: Mapping[str, Any],
         *,
         model_path: str,
-        recipe_config: Mapping[str, Any] | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> InferenceRuntime:
         """The serving runtime of ``config``; ``RuntimeConfigError`` for an unknown type, and ``TypeError`` when
@@ -80,7 +78,7 @@ class RuntimeRegistry:
             except PluginConfigError as exc:
                 raise RuntimeConfigError(str(exc)) from exc
         values = os.environ if environ is None else environ
-        runtime = factory(factory.parse_config(config, values), model_path, recipe_config or {}, values)
+        runtime = factory(factory.parse_config(config, values), model_path, values)
         if not isinstance(runtime, InferenceRuntime):
             raise TypeError(
                 f"runtime type {runtime_type!r} must build an InferenceRuntime, not {type(runtime).__name__}: a "

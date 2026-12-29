@@ -10,9 +10,12 @@ from threading import Lock, Thread, current_thread
 
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
-from reef.storage.scenario.store import recipe_sha256
+from reef.storage.scenario.commits import UNLOCATED_SNAPSHOT
 
 logger = logging.getLogger(__name__)
+
+#: Commit operations that a follower process can apply in place without rebuilding the Scenario.
+INCREMENTAL_FOLLOW_OPERATIONS = frozenset({"activate", "serve", "stop_serving"})
 
 
 class ScenarioAccess:
@@ -21,7 +24,7 @@ class ScenarioAccess:
     The dispatcher creates one access manager for its ``registry``, the loaded scenarios and
     their locks. Its services use ``locked`` to hold an instance during a read or change.
     ``runs_control`` is true when this process owns the newest commits. Other processes check
-    for newer commits and changed recipes and share one pending load per scenario.
+    for newer commits and share one pending load per scenario.
 
     Under ``lock``, ``loads`` maps a scenario name to its pending future and ``threads`` tracks
     workers through cleanup. Both start empty. A worker removes the name before completing
@@ -50,7 +53,7 @@ class ScenarioAccess:
 
         Raise ``ScenarioNotFoundError`` when the scenario does not exist, and the load's error when the load that the
         block waits for fails. The caller must not keep the scenario, or its storage session, after the block: an
-        unload or a newer instance closes the session.
+        unload or a newer instance closes the session. Its ``records`` stay readable (``RecordStore``).
         """
 
         with self.registry.lock_for(scenario):
@@ -65,20 +68,43 @@ class ScenarioAccess:
             yield self.registry.require(scenario)
 
     def newer(self, current: Scenario) -> Future[None] | None:
-        """The load of the instance of ``current``'s scenario at its newest commit and with its stored recipe: the
-        one that runs, else one that starts now. None when ``current`` is at the newest commit and runs the stored
-        recipe (``ScenarioSettings.recipe``, which control changes without a commit), or after ``close``.
+        """The load of the instance of ``current``'s scenario at its newest commit: the one that runs, else
+        one that starts now. None when ``current`` is at the newest commit, or after ``close``.
 
         Call it under the scenario's lock, so that nothing closes ``current`` meanwhile. The future ends when the
         new instance is in the registry's table, or when ``current`` left the table, and raises the load's error.
         """
         history = current.store.history()
-        behind = bool(history) and history[-1].commit_number > current.commit_number
-        if (
-            not behind
-            and recipe_sha256(self.registry.storage.read_settings(current.name).recipe) == current.recipe_sha256
-        ):
+        if not history or history[-1].commit_number <= current.commit_number:
             return None
+        if current.store.durable:
+            new_records = tuple(record for record in history if record.commit_number > current.commit_number)
+            contiguous = bool(new_records) and all(
+                record.commit_number == current.commit_number + offset + 1 for offset, record in enumerate(new_records)
+            )
+            incremental = contiguous and all(
+                record.operation in INCREMENTAL_FOLLOW_OPERATIONS
+                and not record.sets_training_start
+                and not record.consumed_ids
+                and record.algorithm_state is None
+                and record.snapshot != UNLOCATED_SNAPSHOT
+                for record in new_records
+            )
+            if incremental:
+                settings = self.registry.storage.read_settings(current.name)
+                with current.commits.publication_lock:
+                    for record in new_records:
+                        if record.selection is not None:
+                            current.repository.remember_selection(record.snapshot, record.selection)
+                        if record.activates or record.trained_artifact:
+                            current.repository.follow_commit(
+                                record.snapshot,
+                                activates=record.activates,
+                                trained_artifact=record.trained_artifact,
+                            )
+                        current.commits.advance_to(record)
+                    self.registry.apply_stored_settings_in_place(current, settings)
+                return None
         with self.lock:
             if self.closed:
                 return None

@@ -45,9 +45,11 @@ class RoundContext:
     """The context of one round, as both scripts read it from ``round.json``.
 
     Values: ``round`` is an integer from 0 and ``attempt`` an integer from 1: a round that stopped with an error
-    runs again as its next attempt. ``start_artifact`` is the artifact that the round starts from and
-    ``serving_artifact`` the one that serves when the round starts; each is None while the runtime has none.
-    ``config`` is the recipe's config with the mount's overrides. ``budget`` holds the limits;
+    runs again as its next attempt. ``start_artifact`` is the training start when the attempt
+    opens: the artifact that a training without ``train_from`` continues, also when it does not serve.
+    ``serving_artifact`` is the active artifact then, also while its runtime is stopped. Each is None while the
+    scenario has none.
+    ``config`` is the recipe's config with the run's overrides. ``budget`` holds the limits;
     ``gpu_hours_used`` and ``credits_used`` are finite numbers from 0. ``history`` holds a summary of each earlier
     round that has one, in increasing order of ``round``, each below ``round``.
     Purpose: control makes it at the start of each attempt; ``write_round_task`` writes it for each script.
@@ -98,32 +100,47 @@ class RoundContext:
 class RoundNetwork:
     """The services that a round's scripts reach.
 
-    Values: ``recipe_api_url`` is the absolute http or https URL of the recipe API. ``model_gateway_url`` is the
-    absolute http or https URL of the model gateway, or None for a deployment without one. ``restricted`` is True
-    when each phase may reach only those hosts (and ``src.egress`` for ``src``); False leaves the network public, for
-    a local environment such as Docker that cannot enforce Harbor's allowlist. Purpose: the round writer gives both
-    URLs to the scripts and writes each phase's network policy from it.
+    Values: ``recipe_api_url`` is the absolute http or https URL of the recipe API. ``models_url`` is the absolute
+    http or https URL below which ``src`` calls the models that ``inference.models`` names. ``model_gateway_url`` is
+    the absolute http or https URL at which ``src`` calls the model that its scenario serves, or None for a scenario
+    that serves none. ``restricted`` is True when ``src`` may reach only the hosts of these and of ``src.egress``, and
+    the tests only the recipe API; False leaves the network public, for a local environment such as Docker that cannot
+    enforce Harbor's allowlist. Purpose: the round writer gives the URLs to the scripts and writes each phase's
+    network policy from it.
     """
 
     recipe_api_url: str
+    models_url: str
     model_gateway_url: str | None = None
     restricted: bool = True
 
     def __post_init__(self) -> None:
-        for label, url in (("recipe_api_url", self.recipe_api_url), ("model_gateway_url", self.model_gateway_url)):
+        for label, url in (
+            ("recipe_api_url", self.recipe_api_url),
+            ("models_url", self.models_url),
+            ("model_gateway_url", self.model_gateway_url),
+        ):
             if url is not None and (urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).hostname):
                 raise RoundTaskError(f"{label} is an absolute http or https URL")
 
-    def hosts(self) -> list[str]:
-        """The hostnames of the recipe API and of the model gateway, without repeats."""
-        urls = [self.recipe_api_url] + ([] if self.model_gateway_url is None else [self.model_gateway_url])
-        return list(dict.fromkeys(str(urlsplit(url).hostname) for url in urls))
+    def policy(self) -> dict[str, object]:
+        """The Harbor network policy of the container and of the tests: the host of the recipe API, or public."""
+        return self.allowlist(self.recipe_api_url)
 
-    def policy(self, extra_hosts: tuple[str, ...] = ()) -> dict[str, object]:
-        """The Harbor network policy of one phase: an allowlist of ``hosts()`` and ``extra_hosts``, or public."""
+    def src_policy(self, egress: tuple[str, ...]) -> dict[str, object]:
+        """The Harbor network policy of ``src``: the hosts of the recipe API, of the models and of ``egress``, or
+        public."""
+        urls = [self.recipe_api_url, self.models_url] + (
+            [] if self.model_gateway_url is None else [self.model_gateway_url]
+        )
+        return self.allowlist(*urls, hosts=egress)
+
+    def allowlist(self, *urls: str, hosts: tuple[str, ...] = ()) -> dict[str, object]:
+        """An allowlist of the hosts of ``urls`` and of ``hosts``, without repeats, or public when not restricted."""
         if not self.restricted:
             return {"network_mode": "public"}
-        return {"network_mode": "allowlist", "allowed_hosts": list(dict.fromkeys(self.hosts() + list(extra_hosts)))}
+        allowed = [str(urlsplit(url).hostname) for url in urls] + list(hosts)
+        return {"network_mode": "allowlist", "allowed_hosts": list(dict.fromkeys(allowed))}
 
 
 @dataclass(frozen=True)
@@ -146,6 +163,8 @@ def write_round_task(
     network: RoundNetwork,
     destination: Path,
     carried: Mapping[PurePosixPath, Path] | None = None,
+    *,
+    image: str | None = None,
 ) -> RoundTask:
     """Write the Harbor task of one round of the recipe in ``recipe_directory`` to the new directory ``destination``.
 
@@ -154,12 +173,13 @@ def write_round_task(
       place, then runs ``src.entry`` from ``/solution/recipe``.
     - ``tests/`` holds the whole recipe under ``recipe/``, the full ``round.json`` and ``test.sh``, which runs
       ``tests.entry`` from ``/tests/recipe``.
-    - ``task.toml`` sets each phase's timeout and environment variables, allows each phase only the hosts of
-      ``network`` (and ``src.egress`` for ``src``) unless it is not restricted, runs the verifier in a separate container, and collects the
-      ``carry`` paths after the round.
+    - ``task.toml`` sets each phase's timeout and environment variables, allows each phase only its hosts of
+      ``network`` (and ``src.egress`` for ``src``) unless it is not restricted, runs the verifier in a separate
+      container, and collects the ``carry`` paths after the round.
 
     ``carried`` maps each ``carry`` path that the previous round left to its copy on this machine; a path the
-    manifest does not carry is refused. ``destination`` must not exist.
+    manifest does not carry is refused. ``image`` names an image that the runner builds from ``environment/`` before
+    Harbor starts; without it, Harbor builds one. ``destination`` must not exist.
     """
     if destination.exists():
         raise RoundTaskError(f"the round task directory {destination} already exists")
@@ -195,23 +215,23 @@ def write_round_task(
     (destination / "instruction.md").write_text(
         f"Run round {context.round} of the recipe {manifest.name} {manifest.version}.\n"
     )
-    (destination / "task.toml").write_text(tomli_w.dumps(task_config(manifest, context, network)))
+    (destination / "task.toml").write_text(tomli_w.dumps(task_config(manifest, context, network, image)))
     return RoundTask(destination, manifest.tests is not None)
 
 
-def task_config(manifest: RecipeManifest, context: RoundContext, network: RoundNetwork) -> dict[str, object]:
-    """The ``task.toml`` of a round, as a TOML table."""
+def task_config(
+    manifest: RecipeManifest, context: RoundContext, network: RoundNetwork, image: str | None = None
+) -> dict[str, object]:
+    """The ``task.toml`` of a round, as a TOML table. Both containers of the round start from ``image`` when it is
+    given, and Harbor builds none."""
 
     def script_env(root: str, token_variable: str) -> dict[str, str]:
-        env = {
+        return {
             "REEF_RECIPE_API_URL": network.recipe_api_url,
             "REEF_RECIPE_TOKEN": f"${{{token_variable}}}",
             "REEF_RECIPE_DIR": f"{root}/{RECIPE_FOLDER}",
             "REEF_ROUND_FILE": f"{root}/round.json",
         }
-        if network.model_gateway_url is not None:
-            env["REEF_MODEL_GATEWAY_URL"] = network.model_gateway_url
-        return env
 
     resources = {
         "cpus": manifest.environment.cpus,
@@ -219,7 +239,13 @@ def task_config(manifest: RecipeManifest, context: RoundContext, network: RoundN
         "storage_mb": manifest.environment.storage_mb,
     }
     environment = network.policy() | {key: value for key, value in resources.items() if value is not None}
+    if image is not None:
+        environment["docker_image"] = image
     src_env = script_env("/solution", SRC_TOKEN_VARIABLE) | {name: f"${{{name}}}" for name in manifest.src.secrets}
+    # The tests' token opens no model call, so only src gets the addresses.
+    src_env["REEF_MODELS_URL"] = network.models_url
+    if network.model_gateway_url is not None:
+        src_env["REEF_MODEL_GATEWAY_URL"] = network.model_gateway_url
     config: dict[str, object] = {
         "schema_version": HARBOR_SCHEMA_VERSION,
         "metadata": {
@@ -228,7 +254,7 @@ def task_config(manifest: RecipeManifest, context: RoundContext, network: RoundN
             "round": context.round,
             "attempt": context.attempt,
         },
-        "agent": {"timeout_sec": float(manifest.src.timeout_seconds)} | network.policy(manifest.src.egress),
+        "agent": {"timeout_sec": float(manifest.src.timeout_seconds)} | network.src_policy(manifest.src.egress),
         "solution": {"env": src_env},
         "environment": environment,
     }

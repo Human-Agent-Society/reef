@@ -1,284 +1,34 @@
-"""Inference contracts and default request admission.
+"""Inference request handler and runtime contracts.
 
 Who implements what:
 
-- Recipes and the dispatcher *use* ``InferenceRuntime``.
-- An inference integration *implements* ``InferenceHandler`` for requests,
-  ``InferenceBackend`` for loading weight files into its engines,
-  ``InferenceEngine`` for each engine, and ``AdapterEngine`` for the adapter
-  operations of ``reef.inference.residency``. The engine supervision hooks live
-  in ``recovery`` next to the objects that drive them.
-
-The module reads top-down in that order: identities and errors, request
-admission, request handling, runtime contracts, native backend contracts.
+- Control and the inference service *use* ``InferenceRuntime``.
+- An inference integration *implements* ``InferenceHandler`` for requests.
+- Wire identities, errors, admission, and stream/artifact values live in ``reef.inference.types``.
+- Native engine and client contracts live in ``reef.inference.engine_contracts``.
 """
 
 from __future__ import annotations
 
-import base64
 import json
-import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
-from contextvars import ContextVar
-from dataclasses import dataclass, field
-from pathlib import Path
-from threading import Lock
-from typing import Any, Literal
+from collections.abc import AsyncIterator, Collection, Mapping
+from typing import Any
 
 from reef.artifact.artifact import Artifact
-from reef.core.errors import InferenceUnavailableError, InternalError
-from reef.core.evaluation import ArtifactKind, PolicyModel
+from reef.core.evaluation.policy import ArtifactKind, PolicyModel
 from reef.core.plugins import Plugin
 from reef.core.serving import ServedArtifact
-from reef.core.weight_layout import WeightFiles
 from reef.inference.connections import ProviderConnections
 from reef.inference.replicas import EngineReplicas, StartupSteps
+from reef.inference.types import (
+    EngineState,
+    InferenceAdmissionController,
+    InferenceAdmissionHandle,
+    InferenceArtifact,
+    InferenceStream,
+)
 from reef.protocol.base import JsonValue, ReefError
-
-# -- Identities and errors ----------------------------------------------------
-
-
-def new_runtime_load_id_incarnation() -> str:
-    """Return a fresh namespace for Reef's serving-version sequence."""
-    return uuid.uuid4().hex
-
-
-@dataclass(frozen=True)
-class RuntimeLoadId:
-    """Globally unique identity for one serving-runtime weight load."""
-
-    incarnation: str
-    sequence: int
-
-    def __post_init__(self) -> None:
-        if not self.incarnation or ":" in self.incarnation:
-            raise ValueError("runtime-load incarnation must be non-empty and contain no ':'")
-        if not isinstance(self.sequence, int) or isinstance(self.sequence, bool) or self.sequence < 0:
-            raise ValueError("runtime-load sequence must be a non-negative integer")
-
-    def __str__(self) -> str:
-        return f"{self.incarnation}:{self.sequence}"
-
-    @classmethod
-    def parse(cls, value: str) -> RuntimeLoadId:
-        if not isinstance(value, str):
-            raise TypeError("runtime load id must be a string")
-        incarnation, separator, sequence = value.rpartition(":")
-        if not separator or not sequence.isascii() or not sequence.isdecimal():
-            raise ValueError("runtime load id must use '<incarnation>:<sequence>'")
-        return cls(incarnation, int(sequence))
-
-
-class RuntimeContractError(ReefError):
-    """A runtime or backend violated its contract with Reef.
-
-    Raised for malformed runtime results and missing capabilities that a
-    correctly configured deployment would never produce — distinct from user
-    input errors, which surface as more specific ``ReefError`` subclasses.
-    """
-
-
-class RuntimeLoadMismatchError(RuntimeContractError):
-    """The binding selected for a request does not hold.
-
-    The engine refused the selected model name before it generated (HTTP 421). The inference replica retries such a
-    request once while the client has received no response.
-    """
-
-
-class InferenceOwnerLostError(RuntimeContractError, InternalError, RuntimeError):
-    """The receiver has accepted a later serving owner and refuses this owner's control operations.
-
-    A remote component's control client raises it for HTTP 412. The serving worker then gives up its ownership
-    and reports a lost work lease, so the selection stays for the later owner.
-    """
-
-
-#: The prefix of every name that ``full_weight_name`` makes; a name without it is an ordinary model name.
-FULL_WEIGHT_NAME_PREFIX = "reef-weights-"
-
-
-def full_weight_name(model_path: str, runtime_load_id: str) -> str:
-    """The route model name of one full-weight load: the model at ``model_path`` under ``runtime_load_id``.
-
-    The name is ``FULL_WEIGHT_NAME_PREFIX``, the unpadded base64url form of ``model_path``, a ``.`` and
-    ``runtime_load_id``, so ``parse_full_weight_name`` returns both values. Raise ``ValueError`` for an empty
-    ``model_path`` or a ``runtime_load_id`` that ``RuntimeLoadId.parse`` refuses.
-    """
-    if not model_path:
-        raise ValueError("a full-weight route needs a model path")
-    RuntimeLoadId.parse(runtime_load_id)
-    encoded = base64.urlsafe_b64encode(model_path.encode()).decode().rstrip("=")
-    return f"{FULL_WEIGHT_NAME_PREFIX}{encoded}.{runtime_load_id}"
-
-
-def parse_full_weight_name(name: str) -> tuple[str, str] | None:
-    """The ``(model_path, runtime_load_id)`` of a name that ``full_weight_name`` made.
-
-    None for a name without ``FULL_WEIGHT_NAME_PREFIX``, which is an ordinary model name. Raise ``ValueError`` for
-    any other name that ``full_weight_name`` does not make.
-    """
-    if not name.startswith(FULL_WEIGHT_NAME_PREFIX):
-        return None
-    encoded, separator, version = name[len(FULL_WEIGHT_NAME_PREFIX) :].partition(".")
-    if not separator or not encoded:
-        raise ValueError("invalid full-weight route name")
-    model_path = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True).decode()
-    if full_weight_name(model_path, version) != name:
-        raise ValueError("invalid full-weight route name")
-    return model_path, version
-
-
-# -- Request admission --------------------------------------------------------
-
-
-class InferenceAdmissionHandle:
-    """A handle for one admitted inference, released after model execution."""
-
-    def __init__(self, controller: InferenceAdmissionController) -> None:
-        self._controller = controller
-        self._released = False
-
-    def release(self) -> None:
-        if self._released:
-            return
-        self._released = True
-        self._controller.release()
-
-
-class InferenceAdmissionController:
-    """Thread-safe inference admission: it counts the admitted requests, and once closed it admits none.
-
-    Values: ``open`` is True until ``close``, and never True again; ``active``
-    is the non-negative count of admitted requests not yet released.
-    ``status`` reports both. The runtime's ``acquire_inference`` makes the
-    handles, and the runtime closes admission when it shuts down.
-    """
-
-    def __init__(self) -> None:
-        self._lock = Lock()
-        self._open = True
-        self._active = 0
-
-    async def acquire(self) -> InferenceAdmissionHandle:
-        """Count one active request; ``InferenceUnavailableError`` once admission is closed."""
-        with self._lock:
-            if not self._open:
-                raise InferenceUnavailableError("the inference runtime is shutting down")
-            self._active += 1
-            return InferenceAdmissionHandle(self)
-
-    def close(self) -> None:
-        """Admit no new request from now on; admitted requests continue."""
-        with self._lock:
-            self._open = False
-
-    @property
-    def status(self) -> Mapping[str, Any]:
-        with self._lock:
-            return {"open": self._open, "active": self._active}
-
-    def release(self) -> None:
-        """Count one admitted request as finished."""
-        with self._lock:
-            if self._active <= 0:
-                raise RuntimeError("inference admission handle released without an active request")
-            self._active -= 1
-
-
-# -- Request handling ---------------------------------------------------------
-
-
-class InferenceStream:
-    """One open provider response whose bytes can be forwarded incrementally.
-
-    ``chunks`` must end only after capture finalization and transport validation. When
-    ``record_response_pending`` is true, a successful stream supplies ``record_response`` before that end.
-    Reef records ``record_response`` in place of the forwarded bytes, and records those bytes when it is None.
-    A terminal frame alone is not successful completion. ``close`` releases transport resources.
-    """
-
-    def __init__(
-        self,
-        *,
-        status: int,
-        headers: Mapping[str, str],
-        chunks: AsyncIterator[bytes],
-        close: Callable[[], Awaitable[None]] | None = None,
-        record_response: Mapping[str, Any] | None = None,
-        record_response_pending: bool = False,
-    ) -> None:
-        self.status = status
-        self.headers = dict(headers)
-        self.chunks = chunks
-        self._close = close
-        self._closed = False
-        self.record_response = None if record_response is None else dict(record_response)
-        # Some custom handlers can only construct their exact, provider-neutral
-        # recording response after the upstream stream reaches its terminal
-        # event. The inference replica exhausts the stream and checks that this
-        # capture arrived before accepting the record as complete.
-        self.record_response_pending = record_response_pending
-
-    async def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        if self._close is not None:
-            await self._close()
-
-
-@dataclass(frozen=True)
-class InferenceArtifact:
-    """The selected component identity and request-time requirements for inference.
-
-    ``artifact_id`` is a nonempty component ID. ``local_path`` is None or a
-    Path supplied by local evaluation. ``served_model`` is None or the
-    nonempty model name of the route that ``served_models`` selected for the
-    request; a handler sends it to an engine receiver that keeps each request
-    on the weights that the name selects. ``serving_config`` maps string field
-    names to JSON values: the override that ``InferenceHandler.request_payload``
-    received for the same call (RFC #1097), so that a handler can apply a
-    scenario's field to the answer too. It is empty for a call that has no
-    scenario override, such as a call of ``ArtifactEndpoint``. This value
-    contains no storage locator. Serving and evaluation construct it; handlers
-    read its fields without I/O.
-    """
-
-    artifact_id: str
-    local_path: Path | None = None
-    served_model: str | None = None
-    serving_config: Mapping[str, JsonValue] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.artifact_id, str) or not self.artifact_id:
-            raise ValueError("inference requires a nonempty artifact_id")
-        if self.local_path is not None and not isinstance(self.local_path, Path):
-            raise TypeError("inference local_path must be a Path or None")
-        if self.served_model is not None and (not isinstance(self.served_model, str) or not self.served_model):
-            raise ValueError("served_model must be a nonempty string or None")
-        if not isinstance(self.serving_config, Mapping) or not all(
-            isinstance(key, str) for key in self.serving_config
-        ):
-            raise TypeError("serving_config must map field names to JSON values")
-
-    @classmethod
-    def from_artifact(cls, artifact: Artifact) -> InferenceArtifact:
-        """Copy the artifact's identity and its available path."""
-        return cls(artifact.artifact_id, artifact.local_path)
-
-
-#: The state of the engine behind a route (RFC #1269): ``warm`` answers now, ``starting`` runs but does not answer
-#: yet, ``idle`` runs no engine, and a request starts one.
-EngineState = Literal["warm", "starting", "idle"]
-
-
-#: The session key of the model call that runs in this context, or None. All calls of one conversation have the same
-#: key, and calls of other conversations have other keys. A handler can send the calls of one key to the same engine
-#: replica, so that each turn reuses the prefix cache of the turns before it. An evaluation's ``ArtifactEndpoint`` sets
-#: it to its rollout. A service can set it from the ``x-reef-session-key`` header of a request.
-REQUEST_SESSION_KEY: ContextVar[str | None] = ContextVar("REQUEST_SESSION_KEY", default=None)
 
 
 class InferenceHandler(Plugin, ABC):
@@ -299,6 +49,21 @@ class InferenceHandler(Plugin, ABC):
         """
         raise ValueError(f"{cls.__name__} does not support deployment configuration")
 
+    @property
+    def native_apis(self) -> tuple[str, ...] | None:
+        """The API dialects that the backend serves itself, in preference order.
+
+        Values: a non-empty tuple of distinct names from :data:`PROVIDER_APIS`, or None, the default, for a handler
+        that does not declare them. Reef sends a call in a native dialect to the handler unchanged. When ``openai``
+        (Chat Completions) is native, Reef converts a call in any other dialect to Chat Completions and converts the
+        answer back (``reef.inference.dialects``), so ``inference`` gets only calls of the native dialects. With
+        None, or without ``openai``, every call goes to the handler unchanged.
+
+        A handler of a self-hosted engine declares ``("openai",)``. A provider or a gateway declares each dialect that
+        it serves, because its own answer keeps what a conversion loses, such as signed thinking.
+        """
+        return None
+
     @abstractmethod
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Return the provider response for one native request payload."""
@@ -306,6 +71,14 @@ class InferenceHandler(Plugin, ABC):
     def use_connections(self, connections: ProviderConnections) -> None:
         """Send the later HTTP calls of this handler through ``connections``, the inference service's shared session
         (``ProviderConnections``). The default does nothing: a handler that sends no HTTP calls of its own ignores it.
+
+        A handler that gives its calls to an ``HttpInferenceHandler`` needs no override. That handler uses the
+        service's session when it got no connections itself, until the call ends and its stream is read
+        (``ProviderConnections.while_call_runs``). This holds on the service's event loop only. To use other
+        connections, open them and give them to the inner handler with its ``use_connections``: they come first.
+        The calls of the inner handler count against the limit of the service's pool (``inference.connection-limit``).
+        A handler that keeps a stream open while it waits for a second call holds two connections, so with a limit it
+        reads or closes the first stream before it waits.
         """
 
     def address_model(self, payload: Mapping[str, Any], model_name: str) -> dict[str, Any]:
@@ -382,32 +155,6 @@ class InferenceHandler(Plugin, ABC):
         return InferenceStream(status=200, headers={"Content-Type": "application/json"}, chunks=chunks())
 
 
-class EngineClients(ABC):
-    """The handlers that reach the engines that ``served_models`` names.
-
-    Purpose: an inference replica asks for the handler of each ``ServedArtifact`` it serves; the deployment's
-    engine configuration, or the engines that an inference process runs, decide which one it is.
-    """
-
-    @abstractmethod
-    def handler(self, served: ServedArtifact) -> InferenceHandler:
-        """The handler that calls the engine at ``served.url``; ``LookupError`` when no engine answers there."""
-
-
-class FixedEngineClients(EngineClients):
-    """One handler for every ``ServedArtifact``: an embedding application's own handler.
-
-    Values: ``fixed`` is that handler. Purpose: ``build_app`` gives it to the inference routes when the caller
-    passes an ``inference_handler``.
-    """
-
-    def __init__(self, fixed: InferenceHandler) -> None:
-        self.fixed = fixed
-
-    def handler(self, served: ServedArtifact) -> InferenceHandler:
-        return self.fixed
-
-
 # -- Runtime contracts --------------------------------------------------------
 
 
@@ -436,6 +183,8 @@ class InferenceRuntime(ABC):
     - Engine life: ``set_owner_sequence``, ``open``, ``adopt``, ``stop_serving``,
       ``release_unreferenced_artifacts``, ``shutdown``.
     - Status: ``serving_adapter_runtime_load_id``, ``adapter_residency_status``.
+
+    The host coordinates engine startup and shutdown across serving leases.
 
     The base class owns request admission: ``acquire_inference`` admits one request, ``close_admission`` admits no
     more, and ``inference_admission_status`` reports both. A runtime that never answers requests, or that also closes
@@ -630,8 +379,8 @@ class InferenceRuntime(ABC):
         also of a stop that is not due yet. A value of ``retained`` uses what the runtime holds at its URL under
         its model name, whatever its artifact ID is (as ``ServedModels.is_referenced``). So the call releases only
         what a serving work loaded and did not publish, because the work failed or stopped, and what waits for its
-        scheduled stop stays. Only the inference worker that owns the runtime calls it, between two serving works,
-        while none runs. A runtime with more than one serving slot (``serving_slots``) gets no call. A release that
+        scheduled stop stays. Only the inference worker that owns the runtime calls it, while no serving work runs:
+        after each work with one slot, and whenever all slots are idle with more than one slot. A release that
         fails raises, and the next call tries it again. The call adds no way to serve an artifact that is not
         deployed (``serves_any_artifact``).
         """
@@ -674,9 +423,29 @@ class InferenceRuntime(ABC):
 
     @property
     def api(self) -> str:
-        """The API dialect in which Reef's training side calls the model itself: ``openai`` (Chat Completions),
+        """The primary API dialect in which Reef calls the model itself: ``openai`` (Chat Completions),
         ``responses`` or ``anthropic``. The default is ``openai``: an engine serves Chat Completions."""
         return "openai"
+
+    @property
+    def apis(self) -> tuple[str, ...]:
+        """The API dialects that this runtime serves, in preference order, starting with ``api``.
+
+        Values: a non-empty tuple of distinct dialect names from :data:`PROVIDER_APIS` whose first entry equals
+        ``api``. The default is ``(self.api,)``. A runtime behind a multi-protocol endpoint overrides ``apis`` to
+        list every dialect it accepts, so each harness adapter selects the first dialect it supports.
+        """
+        return (self.api,)
+
+    @property
+    def client_apis(self) -> tuple[str, ...]:
+        """The API dialects in which a client can call this runtime through Reef, in preference order.
+
+        Values: a non-empty tuple of distinct names from :data:`PROVIDER_APIS`. The default is ``apis``. A runtime
+        whose handlers all declare ``native_apis`` (``InferenceHandler``) gives ``converted_apis`` of them: Reef's
+        model endpoints convert a call for them. A caller of ``base_url`` itself reads ``apis``.
+        """
+        return self.apis
 
     @property
     def provider_key(self) -> str | None:
@@ -706,6 +475,14 @@ class InferenceRuntime(ABC):
         load, and 1 for a runtime that serves only the artifact it has loaded.
         """
         return None if self.serves_any_artifact else 1
+
+    def evaluation_model(self, artifact: Artifact, *, serving_config: Mapping[str, JsonValue]) -> PolicyModel:
+        """The model identity for the harness, resolved from the same snapshot as the evaluation engine.
+
+        Control calls this before queueing work. It holds no live engine. Runtimes whose identity depends
+        only on the artifact use the existing artifact lookup.
+        """
+        return self.artifact_model(artifact)
 
     def artifact_model(self, artifact: Artifact) -> PolicyModel:
         """The model that an evaluation rollout names to sample ``artifact`` on request, without a load.
@@ -796,126 +573,3 @@ class InferenceRuntime(ABC):
         """What the runtime reports about the adapters that its engines hold now, for the status route; None, the
         default, when it reports nothing."""
         return None
-
-
-class InferenceBackend(ABC):
-    """Receiver operations with acknowledged completion and no commit policy.
-
-    The serving runtimes of ``reef.inference.serving`` call these operations on
-    one engine group. The engines start paused, serving the base model, and
-    serve requests after ``resume``. Each operation returns once every engine
-    has done it, and raises when one has not.
-    """
-
-    def load_weight_files(self, files: WeightFiles, *, adapter_name: str | None, runtime_load_id: str | None) -> None:
-        """Load ``files`` into every engine and return once they serve them.
-
-        An ``"adapter"`` layout is loaded under ``adapter_name``, which is then
-        given; a ``"full"`` layout replaces the served weights, and
-        ``adapter_name`` is None. When ``runtime_load_id`` is given, every
-        engine reports it afterwards. A receiver that loads no files keeps the
-        default, which refuses.
-        A repeated runtime load ID does not skip loading: recovery can restore the files after a partial mutation
-        that left the old ID on the engine. Successful return acknowledges the load, not an inspection of weights.
-        """
-        raise ReefError(f"{type(self).__name__} does not load weight files")
-
-    @abstractmethod
-    def initialize_version(self, runtime_load_id: str) -> None:
-        """Make every engine report ``runtime_load_id`` for the weights it serves now; generation stays paused."""
-
-    @abstractmethod
-    def inference_url(self) -> str:
-        """The non-empty base URL that inference requests for these engines go to."""
-
-    @abstractmethod
-    def runtime_load_ids(self) -> Sequence[str]:
-        """The runtime load ID that each live engine reports, one per engine."""
-
-    @abstractmethod
-    def pause(self) -> None:
-        """Stop every engine from scheduling generation, so that a weight load can follow.
-
-        Repeated pauses are idempotent; one successful resume releases them.
-        """
-
-    @abstractmethod
-    def resume(self) -> None:
-        """Let every engine schedule generation again."""
-
-    @abstractmethod
-    def recover(self) -> int:
-        """Replace the engines that died, keep the live ones, and return the number of engine slots refilled.
-
-        A paused group stays paused. A replacement engine serves the base
-        model and holds no adapter.
-        """
-
-    @abstractmethod
-    def abort(self) -> None:
-        """Retire the owned engines, which ``recover`` then replaces, such as to restart them all; borrowed engines stay."""
-
-    @abstractmethod
-    def unload_adapter(self, name: str) -> None:
-        """Remove the adapter ``name`` from every engine; raise when an engine may still hold it."""
-
-
-class AdapterEngine(ABC):
-    """Engine-side adapter operations the residency manager drives.
-
-    ``load_adapter`` must return only once the engine can serve requests that
-    name ``name``; raising means the adapter never became resident.
-    ``files`` is the adapter's PEFT directory.
-    ``unload_adapter`` raising means the slot may still be occupied.
-    """
-
-    @abstractmethod
-    def load_adapter(self, name: str, files: WeightFiles) -> None: ...
-
-    @abstractmethod
-    def unload_adapter(self, name: str) -> None: ...
-
-
-class InferenceEngine(ABC):
-    """One inference engine as its control actor, backend and weight updaters see it.
-
-    Each native integration implements this on the object its Ray engine actor
-    is built from (``ReefSGLangEngine``, ``ReefVLLMEngine``). The methods are
-    the vocabulary those callers already use by name; engine launch and the
-    engine's own transports stay on the implementation. Results that only
-    report the engine's answer are returned as ``object``.
-    """
-
-    @abstractmethod
-    def get_url(self) -> str: ...
-
-    @abstractmethod
-    def shutdown(self) -> None: ...
-
-    @abstractmethod
-    def get_runtime_load_id(self) -> str: ...
-
-    @abstractmethod
-    def set_runtime_load_id(self, runtime_load_id: str) -> object: ...
-
-    @abstractmethod
-    def pause_generation(self, mode: str) -> object:
-        """Stop scheduling; ``in_place`` keeps in-flight requests' KV, ``retract`` frees it and resets the cache."""
-
-    @abstractmethod
-    def continue_generation(self) -> object: ...
-
-    @abstractmethod
-    def flush_cache(self) -> None:
-        """Reset the shared prefix cache; raise when requests still hold KV."""
-
-    @abstractmethod
-    def update_weights_from_disk(self, model_path: str, *, runtime_load_id: str | None = None) -> object:
-        """Load the weights under ``model_path`` and, when given, serve them as ``runtime_load_id``."""
-
-    @abstractmethod
-    def load_lora_adapter_from_disk(self, lora_name: str, lora_path: str) -> object:
-        """Load a PEFT adapter directory the engine's host can read, under ``lora_name``."""
-
-    @abstractmethod
-    def unload_lora_adapter(self, lora_name: str) -> object: ...

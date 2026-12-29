@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from urllib.parse import urlsplit
 
 from reef.data.client import RemoteWorkQueue
-from reef.data.serving_client import RemoteServedModels
+from reef.data.serving_client import RemoteServingRequests
 from reef.execution.workers import SERVICE_NAMES
 from reef.storage.coordination.store import Coordination, CoordinationResource
 
@@ -99,7 +99,7 @@ def configure_queue_transport(
     )
     coordination.database = QueueTransportResources(coordination.database, queue)
     coordination.work_queue = queue
-    coordination.served_models = RemoteServedModels(coordination.served_models, queue)
+    coordination.serving_requests = RemoteServingRequests(queue)
 
 
 def data_queue_settings(
@@ -108,7 +108,8 @@ def data_queue_settings(
     """Read the split Data queue deployment and distinct role credentials.
 
     With no queue variables return None. Otherwise require a deployment and a
-    nonempty JSON object mapping known service roles to distinct nonempty tokens.
+    nonempty JSON object mapping service roles (``SERVICE_NAMES``) to distinct nonempty tokens.
+    An unknown role raises ``ValueError``, so a typo stops the start.
     Duplicate role keys, public credentials and client configuration are invalid.
     Secrets never appear in configuration errors.
     """
@@ -135,7 +136,9 @@ def data_queue_settings(
     tokens: dict[str, str] = {}
     for role, token in decoded.items():
         if role not in SERVICE_NAMES:
-            raise ValueError("REEF_QUEUE_TOKENS contains an unknown service role")
+            raise ValueError(
+                f"REEF_QUEUE_TOKENS contains an unknown service role; the roles are {', '.join(SERVICE_NAMES)}"
+            )
         token = queue_header_value(token, "REEF_QUEUE_TOKENS values")
         if token in public_tokens or token in tokens.values():
             raise ValueError("queue role tokens must be distinct from each other and public service credentials")

@@ -22,7 +22,7 @@ from reef.artifact.artifact import (
     content_metadata,
 )
 from reef.artifact.backend import FileDownload, RepositoryBackend, StoredFiles, StoredTree
-from reef.artifact.composite import compose_snapshot
+from reef.artifact.composite import compose_snapshot, link_immutable_or_copy, link_or_copy
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
 from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SELECTION_VIEW_PREFIX, SnapshotRef
@@ -60,6 +60,9 @@ class Repository(ArtifactRepository):
         self._start_artifact = start_artifact
         self._current_artifact = current_artifact
         self._checkpoint_artifact = checkpoint_artifact
+        #: The backend's head as this repository last read or moved it, or None when it must be read again: after a
+        #: failure, and after another process moved the head (``follow_commit``).
+        self.backend_head: SnapshotRef | None = None
         # Guards every mutation of the (current, checkpoint) head pair so the
         # two refs can only move as one atomic record. Reads stay
         # lock-free: a ref read is atomic under the GIL and readers must not
@@ -166,15 +169,29 @@ class Repository(ArtifactRepository):
                 self._current_artifact = ref
             self._checkpoint_artifact = ref
 
-    def synchronize_checkpoint(self) -> None:
-        """Repair a stale backend head from the committed checkpoint, never vice versa."""
+    def follow_commit(self, snapshot: SnapshotRef, *, activates: bool, trained_artifact: bool) -> None:
+        """Advance head references when following a commit written by another process."""
+        with self._head_lock:
+            if activates:
+                self._current_artifact = snapshot
+            if trained_artifact:
+                self._checkpoint_artifact = snapshot
+                self.backend_head = None
+
+    def synchronize_checkpoint(self, *, read_head: bool = False) -> None:
+        """Repair a stale backend head from the committed checkpoint, never vice versa. The head is read when
+        ``read_head`` is true or ``backend_head`` is None; else ``backend_head`` is the head. A move of the head from
+        outside Reef does not clear ``backend_head``, so only a read finds it."""
         checkpoint = self.require_checkpoint_artifact()
-        if self.backend.current() == checkpoint:
-            return
-        if checkpoint.parent_revision is None:
-            raise ArtifactConflictError("a committed checkpoint without a parent cannot repair a different head")
-        parent = self.backend.resolve_snapshot(checkpoint.parent_revision)
-        self.backend.commit_snapshot(checkpoint, expected_parent=parent)
+        # A failure below leaves the head unknown.
+        known, self.backend_head = None if read_head else self.backend_head, None
+        head = known or self.backend.current()
+        if head != checkpoint:
+            if checkpoint.parent_revision is None:
+                raise ArtifactConflictError("a committed checkpoint without a parent cannot repair a different head")
+            parent = self.backend.resolve_snapshot(checkpoint.parent_revision)
+            self.backend.commit_snapshot(checkpoint, expected_parent=parent)
+        self.backend_head = checkpoint
 
     def materialize(self, ref: SnapshotRef) -> Artifact:
         local = self._local_artifacts.get(ref.revision)
@@ -187,10 +204,6 @@ class Repository(ArtifactRepository):
                 return materialized
             return Artifact(ref, self, local_path=materialized.local_path, metadata=materialized.storage_metadata)
         return self.backend.materialize(ref).with_repository(self)
-
-    def resolve(self, ref: SnapshotRef) -> Artifact:
-        """Keep the original plugin spelling for materialize(ref)."""
-        return self.materialize(ref)
 
     def materialize_stored(self, staged: Artifact) -> Artifact:
         """The staged snapshot ``staged`` of ``stored_trees`` with its files in a local directory.
@@ -381,10 +394,13 @@ class Repository(ArtifactRepository):
         artifact: Artifact,
         *,
         parent: SnapshotRef,
+        link: bool = False,
     ) -> Artifact:
         """Stage ``artifact`` as the flat snapshot of commit ``commit_number`` with the parent ``parent``.
 
-        An artifact with a local path is copied under ``local_root``. An artifact of stored content
+        An artifact with a local path is staged under ``local_root``. When ``link`` is True, every file is
+        hard-linked for an immutable source tree; when False, read-only immutable files are hard-linked and writable
+        files are copied so later edits cannot mutate the staged tree. An artifact of stored content
         (``Artifact.content``) is staged by name: nothing is copied, and ``publish`` has the backend make the
         snapshot of that content.
         """
@@ -396,7 +412,11 @@ class Repository(ArtifactRepository):
             raise ArtifactPublicationError("staged artifact requires local_path")
         destination = self.local_root / self._process_id / uuid.uuid4().hex
         try:
-            shutil.copytree(artifact.local_path, destination)
+            shutil.copytree(
+                artifact.local_path,
+                destination,
+                copy_function=link_or_copy if link else link_immutable_or_copy,
+            )
         except OSError as exc:
             shutil.rmtree(destination, ignore_errors=True)
             raise ArtifactPublicationError(f"failed to stage artifact from {artifact.local_path}: {exc}") from exc
@@ -466,6 +486,8 @@ class Repository(ArtifactRepository):
         the chain that no head moves to.
         """
         stored = self.stored_trees.get(artifact.ref.revision)
+        # A failed publication leaves the head unknown.
+        head, self.backend_head = self.backend_head, None
         if stored is None:
             ref = self._backend.publish(
                 (
@@ -488,6 +510,7 @@ class Repository(ArtifactRepository):
                 expected_parent=expected_parent,
                 advance_head=advance_heads,
             )
+        self.backend_head = ref if advance_heads else head
         if advance_heads:
             with self._head_lock:
                 if activate:
