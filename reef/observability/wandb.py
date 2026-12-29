@@ -705,6 +705,8 @@ class WandbExperimentTracker(ExperimentTracker):
             else:
                 release_failed_run_id(run_id)
             with self._lock:
+                self.run_components.pop(run_id, None)
+                self.step_keys.pop(run_id, None)
                 self._retry_after[run_id] = time.monotonic() + _INIT_RETRY_BACKOFF_SECONDS
             logger.warning("W&B initialization failed (%s); training will continue", type(exc).__name__)
             return None

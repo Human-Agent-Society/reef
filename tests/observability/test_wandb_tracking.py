@@ -974,6 +974,56 @@ def test_failed_define_metric_finishes_partial_run_and_retries_after_backoff(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("fail_stage", ["init", "define_metric"])
+def test_failed_component_init_defines_component_metrics_after_recovery(
+    monkeypatch: pytest.MonkeyPatch, fail_stage: str
+) -> None:
+    from reef.observability import wandb as wandb_module
+
+    now = [3000.0]
+    monkeypatch.setattr(wandb_module.time, "monotonic", lambda: now[0])
+
+    class FailingDefineRun(_StubRun):
+        def define_metric(self, *args, **kwargs) -> None:
+            raise RuntimeError("base define_metric failed")
+
+    class FlakyComponentClient(_StubClient):
+        def init(self, **kwargs):
+            self.init_calls.append(kwargs)
+            if len(self.init_calls) == 1:
+                if fail_stage == "init":
+                    raise RuntimeError("transient outage")
+                run: _StubRun = FailingDefineRun(config=kwargs.get("config"))
+            else:
+                run = _StubRun(config=kwargs.get("config"))
+            self.runs.append(run)
+            return run
+
+    client = FlakyComponentClient()
+    tracker = _tracker(client, mode="online")
+    first_event = dataclasses.replace(
+        _event(commit_number=1, run_step=0),
+        context=dataclasses.replace(_context(commit_number=1, run_step=0), component="harness"),
+    )
+    second_event = dataclasses.replace(
+        _event(commit_number=2, run_step=1),
+        context=dataclasses.replace(_context(commit_number=2, run_step=1), component="harness"),
+    )
+
+    tracker.record(first_event)
+    assert tracker.run_components == {}
+
+    now[0] += wandb_module._INIT_RETRY_BACKOFF_SECONDS
+    tracker.record(second_event)
+
+    recovered = client.runs[-1]
+    assert (("harness/*",), {"step_metric": "train/step"}) in recovered.defined
+    assert (("harness/step/step",), {}) in recovered.defined
+    assert recovered.logged[0][0]["harness/train/loss"] == pytest.approx(0.25)
+    tracker.close()
+
+
+@pytest.mark.unit
 def test_release_failed_run_id_uses_current_process_service_connection(monkeypatch: pytest.MonkeyPatch) -> None:
     import os
     import sys
