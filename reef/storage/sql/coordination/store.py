@@ -1,5 +1,5 @@
-"""The coordination store of a deployment in a SQL database (``open_coordination``), and of one process in memory
-(``memory_coordination``): the SQL implementation of ``reef.storage.coordination.store``."""
+"""The coordination store of a deployment in a SQL database (``open_coordination``): the SQL implementation of
+``reef.storage.coordination.store``."""
 
 from __future__ import annotations
 
@@ -63,19 +63,15 @@ def coordination_on(
     """The coordination store whose tables ``database`` holds; ``lease_seconds`` is the lease of a work item, and
     ``default_attempts`` how many times a worker takes one item."""
     lease = SQLControlLease(database)
+    queue = SQLWorkQueue(database, lease_seconds=lease_seconds, default_attempts=default_attempts)
+    serving = SQLServedModels(queue, lease)
     return Coordination(
         database,
-        SQLWorkQueue(database, lease_seconds=lease_seconds, default_attempts=default_attempts),
-        SQLServedModels(database, lease),
+        queue,
+        serving,
         lease,
+        serving_requests=serving,
     )
 
 
-def memory_coordination(*, lease_seconds: float = 60.0) -> Coordination:
-    """A coordination store in an in-memory SQLite database of this process, for a process that runs every service
-    and keeps no state across restarts, such as a test or an embedded dispatcher. ``lease_seconds`` is the lease of
-    a work item."""
-    return coordination_on(SQLiteCoordinationDatabase(None), lease_seconds=lease_seconds)
-
-
-__all__ = ["coordination_on", "memory_coordination", "open_coordination", "open_coordination_database"]
+__all__ = ["coordination_on", "open_coordination", "open_coordination_database"]

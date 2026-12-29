@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
 from tests.support.chat_templates import CharTemplate
 
 from reef.core.trajectory.atif import make_trajectory
-from reef.core.trajectory.rendering import RenderedTrajectory, TeacherRequest, render_trajectory, rendered_job_data
+from reef.core.trajectory.rendering import (
+    RenderedTrajectory,
+    TeacherRequest,
+    render_job_data,
+    render_trajectory,
+    rendered_job_data,
+)
+from reef.plugins import training_backend
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
@@ -23,14 +31,36 @@ def trajectory(*steps: dict[str, Any], tools: list[dict[str, Any]] | None = None
     return {"schema_version": "ATIF-v1.7", "agent": agent, "steps": list(steps)}
 
 
-def test_every_agent_turn_trains_and_the_turns_between_are_masked() -> None:
-    (rendered,) = render_trajectory(
-        CharTemplate(), trajectory(step("user", "q"), step("agent", "ab"), step("user", "r"), step("agent", "c"))
+class NumberedTemplate(training_backend.ChatTemplate):
+    """A template of a training backend outside Reef, imported from ``reef.plugins`` alone.
+
+    ``render`` maps each message to one role token, 2 for the role ``assistant`` and 1 for every other role, and
+    then to the code point of each character of its string ``content``. With ``prompt``, it adds the token 2 at the
+    end, the prompt of the next assistant turn. It ignores ``tools``, and ``with_arguments`` returns the same
+    template. The template has no state, so the same messages always give the same tokens.
+    """
+
+    def render(
+        self, messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] | None, *, prompt: bool
+    ) -> list[int]:
+        tokens = []
+        for message in messages:
+            tokens += [2 if message["role"] == "assistant" else 1, *map(ord, message["content"])]
+        return [*tokens, 2] if prompt else tokens
+
+    def with_arguments(self, arguments: Mapping[str, Any]) -> NumberedTemplate:
+        return self
+
+
+def test_a_training_backend_outside_reef_renders_a_trajectory_with_its_own_template() -> None:
+    template = NumberedTemplate()
+    (rendered,) = training_backend.render_trajectory(
+        template, trajectory(step("user", "q"), step("agent", "ab"), step("user", "r"), step("agent", "c"))
     )
-    # user q | assistant ab | user r | assistant c.
-    assert rendered.tokens == [2, 213, 9, 197, 198, 2, 214, 9, 199]
-    # The mask starts after the first generation prompt; each turn trains the tokens after its role token.
+    assert isinstance(rendered, training_backend.RenderedTrajectory)
+    assert rendered.tokens == [1, ord("q"), 2, ord("a"), ord("b"), 1, ord("r"), 2, ord("c")]
     assert rendered.loss_mask == [1, 1, 0, 0, 0, 1]
+    assert training_backend.TeacherRequest().teacher_tokens(template, rendered) == rendered.tokens
 
 
 def test_a_message_of_text_parts_trains_the_same_tokens_as_its_text() -> None:
@@ -85,6 +115,12 @@ def test_the_agent_tools_render_with_every_part() -> None:
         ((step("user", "q"), step("agent", "a", metrics={"extra": {"finish_reason": "abort"}})), "ended abnormally"),
         ((step("agent", "a"),), "before its first trained agent step"),
         ((step("user", "q"), step("agent", "a", is_copied_context="yes")), "must be a boolean"),
+        (({**step("user", "q"), "message": [{"type": "image", "source": {}}]}, step("agent", "a")), "source.path"),
+        (({**step("user", "q"), "message": [{"type": "image", "source": "a"}]}, step("agent", "a")), "source.path"),
+        (({**step("user", "q"), "message": ["a.png"]}, step("agent", "a")), "content parts must be objects"),
+        (({**step("user", "q"), "message": [{"type": "text", "text": None}]}, step("agent", "a")), "string text"),
+        (({"message": "no source"},), "string source"),
+        ((step("user", "q"), step("agent", "a", tool_calls=[{"tool_call_id": "c1"}])), "tool_calls must be objects"),
     ],
 )
 def test_a_trajectory_that_cannot_train_is_refused(steps, error) -> None:
@@ -166,13 +202,35 @@ def test_sampled_ids_apply_only_to_a_teacher_scoring_the_same_single_call() -> N
         assert sample.training["tokens"] == [2, 213, 9, 197, 2, 214, 9, 198]
 
 
+def test_sampled_ids_apply_to_teacher_candidates_that_all_read_the_students_own_sequence() -> None:
+    steps = (
+        step("user", "q"),
+        step("agent", "b", metrics={"prompt_token_ids": [31, 32], "completion_token_ids": [41, 42]}),
+    )
+    requested = [{"payload": {"return_token_ids": True}}]
+    anchor = {"hint": "", **TeacherRequest().as_json()}
+    hinted = {"hint": "h", **TeacherRequest([{"role": "user", "content": "qh"}]).as_json()}
+    base = TrajectorySample(trajectory(*steps)).with_metadata(records=requested)
+    anchors = base.with_metadata(teacher_candidates=[anchor])
+    mixed = base.with_metadata(teacher_candidates=[hinted, anchor])
+    data, left_out = rendered_job_data(JobData("d", (anchors, mixed)), CharTemplate())
+    assert left_out == ()
+    sampled, text = data.samples
+    # An anchor alone scores the student's own sampled tokens, as a singular own-sequence teacher does.
+    assert sampled.training["tokens"] == [31, 32, 41, 42]
+    assert sampled.training["teacher_candidates"] == [{"hint": "", "teacher_tokens": [31, 32, 41, 42]}]
+    # With a hint among them, the student renders from the template, as before.
+    assert text.training["tokens"] == [2, 213, 9, 198]
+
+
 @pytest.mark.parametrize("reason", ["abort", "content_filter", "refusal", "error"])
 def test_failed_replies_do_not_train_even_with_sampled_ids(reason: str) -> None:
     metrics = {"prompt_token_ids": [1], "completion_token_ids": [2], "extra": {"finish_reason": reason}}
     sample = teacher_sample(TeacherRequest(), step("user", "q"), step("agent", "a", metrics=metrics))
     sample = sample.with_metadata(records=[{"payload": {"return_token_ids": True}}])
-    data, left_out = rendered_job_data(JobData("d", (sample,)), CharTemplate())
-    assert left_out == (0,) and data.samples == ()
+    result = render_job_data(JobData("d", (sample,)), CharTemplate())
+    assert result.data.samples == ()
+    assert result.left_out == {0: f"the sampled reply ended abnormally (finish reason: {reason})"}
 
 
 @pytest.mark.parametrize("field", ["prompt_token_ids", "completion_token_ids"])
@@ -224,6 +282,28 @@ def test_a_single_record_needs_one_final_agent_reply_to_train_on_sampled_ids() -
     missing = teacher_sample(TeacherRequest(), step("user", "q")).with_metadata(records=requested)
     data, left_out = rendered_job_data(JobData("d", (several, missing)), CharTemplate())
     assert left_out == (0, 1) and data.samples == ()
+
+
+def test_a_sample_without_a_usable_teacher_candidate_says_why_each_one_drops() -> None:
+    class HintRefusingTemplate(CharTemplate):
+        def render(self, messages, tools, *, prompt):
+            if messages[0]["content"] == "refused":
+                raise ValueError("the template refuses it")
+            return super().render(messages, tools, prompt=prompt)
+
+    refused = {"hint": "a", **TeacherRequest([{"role": "user", "content": "refused"}]).as_json()}
+    too_long = {"hint": "b", **TeacherRequest([{"role": "user", "content": "qh"}], max_tokens=1).as_json()}
+    sample = TrajectorySample(trajectory(step("user", "q"), step("agent", "b")))
+    samples = tuple(sample.with_metadata(teacher_candidates=some) for some in ([refused], [refused, too_long]))
+
+    result = render_job_data(JobData("d", samples), HintRefusingTemplate())
+
+    # A limit is named only when a candidate is over it.
+    assert result.left_out == {
+        0: "no teacher candidate can be used: the template refuses it (1)",
+        1: "no teacher candidate can be used: the template refuses it (1); "
+        "its sequence is longer than its max_tokens, 1 (1)",
+    }
 
 
 def test_a_teacher_sequence_over_its_limit_and_an_unrenderable_trajectory_are_left_out() -> None:
@@ -284,3 +364,34 @@ def test_a_recorded_trajectory_whose_only_reply_was_truncated_is_left_out() -> N
     assert samples[1].trajectory["steps"][-1]["metrics"] == {"extra": {"finish_reason": "length"}}
     rendered, left_out = rendered_job_data(JobData("d", samples), CharTemplate())
     assert left_out == (1,) and len(rendered.samples) == 1
+    # The reason names how the reply ended, so a person can raise the token limit of the calls.
+    result = render_job_data(JobData("d", (samples[1], samples[1], *samples)), CharTemplate())
+    assert tuple(result.left_out) == (0, 1, 3) and len(result.data.samples) == 1
+    assert "finish reasons of the abnormal ends: length" in result.reasons() and result.reasons().endswith("(3)")
+
+
+def test_the_times_that_one_trajectory_trains_render_once() -> None:
+    class CountingTemplate(CharTemplate):
+        calls = 0
+
+        def render(self, *args: Any, **kwargs: Any) -> Any:
+            type(self).calls += 1
+            return super().render(*args, **kwargs)
+
+    document = trajectory(step("user", "hi"), step("agent", "yo"))
+    once = JobData("d", (TrajectorySample(document, group_id="g"),))
+    rendered_job_data(once, CountingTemplate())
+    calls = CountingTemplate.calls
+    assert calls > 0
+    copies = tuple(
+        TrajectorySample(document, group_id=group, source_agent_record_ids=(f"record of {group}",))
+        for group in ("g", "g#2", "g#3")
+    )
+    data, left_out = rendered_job_data(JobData("d", copies), CountingTemplate())
+    assert CountingTemplate.calls == 2 * calls
+    assert left_out == ()
+    assert [sample.group_id for sample in data.samples] == ["g", "g#2", "g#3"]
+    assert [sample.source_agent_record_ids for sample in data.samples] == [
+        sample.source_agent_record_ids for sample in copies
+    ]
+    assert data.samples[0].training["tokens"] == data.samples[2].training["tokens"]

@@ -9,7 +9,7 @@
     "build": "next build --webpack",
     "check:docs": "node scripts/check-doc-links.mjs && node scripts/check-doc-contracts.mjs && node --test scripts/fetch-repo-stats.test.mjs",
     "start": "next start",
-    "lint": "eslint ."
+    "lint": "oxlint"
   },
   "dependencies": {
     "@fontsource-variable/dm-sans": "5.3.1",
@@ -28,13 +28,11 @@
     "shiki": "4.6.1"
   },
   "devDependencies": {
-    "@eslint/compat": "^2.1.1",
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@typescript/native": "npm:typescript@^7.0.2",
-    "eslint": "^10.17.0",
-    "eslint-config-next": "^16.5.3",
+    "oxlint": "^1.99.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2"
   },
   "overrides": {

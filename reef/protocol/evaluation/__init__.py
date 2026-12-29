@@ -1,4 +1,4 @@
-"""Scores and acceptance rules for a recipe's evaluation."""
+"""Scores and acceptance rules for the evaluation of a version."""
 
 from reef.protocol.evaluation.scores import (
     FAILED,

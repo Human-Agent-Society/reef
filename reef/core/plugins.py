@@ -3,7 +3,7 @@
 A plugin setting is either ``"package.module:ClassName"`` or a mapping with
 ``module`` (that reference) and an optional ``config`` mapping. The class must
 inherit the plugin's abstract base class. Loading a setting imports and checks
-the class only; the recipe builds the plugin later with the class method
+the class only; its owner builds the plugin later with the class method
 ``from_config``, so loading configuration allocates nothing.
 
 Each plugin base declares its own ``from_config`` with the arguments that
@@ -18,8 +18,10 @@ the reference. ``import_plugin_class`` reads the reference.
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
@@ -27,6 +29,34 @@ from typing import Any, Self, TypeVar
 
 from reef.core.config import Settings
 from reef.core.errors import ConfigError
+
+
+# Resolve stored class paths only at import. Changing the stored parameters can change a retry's job ID.
+OLDER_PLUGIN_CLASSES = {
+    "reef.evaluation.harness:ComparePolicy": "reef.evaluation.harness.policy:ComparePolicy",
+    "reef.evaluation.harness:EvaluationPolicy": "reef.evaluation.harness.policy:EvaluationPolicy",
+    "reef.evaluation.harness:FloorPolicy": "reef.evaluation.harness.policy:FloorPolicy",
+    "reef.evaluation.harness:NoEvaluationPolicy": "reef.evaluation.harness.policy:NoEvaluationPolicy",
+    "reef.evaluation.harness:VerifierRewardScorer": "reef.evaluation.harness.scoring:VerifierRewardScorer",
+    "reef.train.harness_backend.methods.reefine:ReefineMethod": "reef.train.harness_backend.methods.reefine.algorithm:ReefineMethod",
+    "reef.train.harness_backend:AgentMethod": "reef.train.harness_backend.agent.method:AgentMethod",
+}
+
+
+@functools.cache
+def warn_older_plugin_class(reference: str) -> None:
+    """Log once per process that configuration names an older plugin class reference.
+
+    ``reference`` must be a key of ``OLDER_PLUGIN_CLASSES``. The first call for a given
+    ``reference`` emits a ``WARNING`` that names both ``reference`` and its replacement.
+    """
+    replacement = OLDER_PLUGIN_CLASSES[reference]
+    logging.getLogger(__name__).warning(
+        "plugin reference %s moved to %s; update configuration to use %s",
+        reference,
+        replacement,
+        replacement,
+    )
 
 
 BaseT = TypeVar("BaseT")
@@ -81,6 +111,11 @@ def plugin_reference(
     return PluginReference(plugin_class, dict(config))
 
 
+def class_reference(declared: type) -> str:
+    """Return the module and qualified class name in Reef's ``module:ClassName`` format."""
+    return f"{declared.__module__}:{declared.__qualname__}"
+
+
 def import_plugin_class(reference: str, base: type[BaseT] | tuple[type[BaseT], ...], *, setting: str) -> type[BaseT]:
     """Import the class that the reference ``package.module:ClassName`` names.
 
@@ -88,7 +123,13 @@ def import_plugin_class(reference: str, base: type[BaseT] | tuple[type[BaseT], .
     Raise ``PluginConfigError``, which names ``setting``, for another syntax, a failed import, and a value that is
     not such a class.
     """
-    module_name, separator, attribute = reference.partition(":")
+    replacement = OLDER_PLUGIN_CLASSES.get(reference)
+    if replacement is not None:
+        warn_older_plugin_class(reference)
+        resolved_reference = replacement
+    else:
+        resolved_reference = reference
+    module_name, separator, attribute = resolved_reference.partition(":")
     if not separator or not module_name or not attribute:
         raise PluginConfigError(f"{setting} {reference!r} must be 'package.module:ClassName'")
     try:
@@ -256,6 +297,7 @@ __all__ = [
     "PluginConfigError",
     "PluginReference",
     "PluginSettings",
+    "class_reference",
     "import_plugin_class",
     "plugin_class_reference",
     "plugin_reference",

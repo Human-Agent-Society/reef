@@ -9,7 +9,7 @@ import pytest
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from reef.inference.engines.sglang.executor import SGLangExecutor
+from reef.inference.engines.control import EngineExecutor
 from reef.inference.engines.sglang.service import SGLangInferenceService
 
 
@@ -30,7 +30,7 @@ def test_native_inference_factory_accepts_plain_input_without_starting_workers(m
         "executor_options": {"custom": "value"},
     }
     service = SGLangInferenceService.from_config(options)
-    assert service.config.executor is SGLangExecutor
+    assert service.config.executor is EngineExecutor
     assert service.config.engine_count == 2
     assert service.config.executor_options == {"custom": "value"}
     assert options["executor"] == executor

@@ -9,27 +9,23 @@ The modules follow these responsibilities:
   archival coordination. It keeps each scenario's settings through the
   injected storage. It asks its ``admission.ScenarioAdmission`` before it
   creates or loads a scenario; the dispatcher unloads an idle scenario to free a load slot.
-  It mounts a scenario's own recipe (``ScenarioSettings.recipe``) and loads the scenario again with it.
 - ``access`` holds one loaded scenario under its lock at its newest commit
   (``ScenarioAccess``), for the dispatcher and the parts of control beside it.
-  Outside control, it loads a newer instance after a commit or a change of the mounted recipe.
+  Outside control, it loads a newer instance after a commit.
   The background load runs without the scenario lock.
 - ``live_objects`` holds the runtime, the training components, the data store
-  and the served endpoint that one process builds for the recipe
-  (``LiveObjects``), and the functions that need both a recipe and one of
-  those objects. A recipe is configuration and holds none of them.
-- ``factory`` writes a new scenario's root snapshot (the recipe's default
-  start, or an artifact item), opens storage, reconciles committed state, synchronizes and
-  activates the checkpoint, builds the trainer, and replays retained records. It builds the trainer from the
-  scenario's recipe: the one that the scenario mounts, which its ``RecipeLoader`` loads and it checks, else the
-  deployment's.
+  and the served endpoint that one process builds (``LiveObjects``), and
+  the functions that read them.
+- ``harness_parts`` gives the adapter of a scenario's harness.
+- ``registration`` selects a new scenario's starting model or artifact and writes its root snapshot.
+- ``factory_recovery`` resolves committed snapshots and restores repository and trainer state.
+- ``factory`` opens storage, builds the trainers and restores their state.
   It returns a complete ``Scenario`` and closes owned resources on failure.
-- ``committer`` orders commits, activations, new training starts, retries, and artifact publication
-  around store settlement. Trainer state is exposed only after settlement. It delegates artifact
-  helpers to ``artifact_ops`` (``CommitterArtifacts``) and commit execution to ``commit_ops``
-  (``CommitterCommits``).
+- ``commit_sequence`` orders changes and publishes commit status. ``commit_artifacts`` resolves snapshots and recovers training starts.
+  ``training_commits`` settles training jobs. ``artifact_changes`` applies imports, restores,
+  syncs and changes to serving or training selections.
 - ``snapshots`` queries snapshots, artifact content, and committed training metadata.
-  It shares the committer's publication lock. Writers take the operation lock
+  It shares the commit sequence's publication lock. Writers take the operation lock
   before the publication lock; readers never take the operation lock, so long
   training preparation does not block serving. ``history`` pages retained
   records and commits for the dispatcher.
@@ -37,8 +33,7 @@ Persisted values and metadata encoding belong to ``reef.storage.scenario.commits
 Recovery reads a ``CommitRecord`` (none at initial registration). Storage
 contracts and implementations never import this package.
 
-The aggregate never reaches back to its recipe; the factory and registry
-compose recipes at construction. Application assembly supplies
+Application assembly supplies
 its storage service; the dispatcher owns its lifecycle and each
 scenario owns one opened session. Artifact publication and recovery ordering
 remain in this package.

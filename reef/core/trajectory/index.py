@@ -4,7 +4,7 @@ An agent sends its whole conversation again in each model call, with the same to
 starts with the request of the calls before it, followed by their replies. Each call links to the earlier call of the
 same trajectory whose request is the longest prefix of its own; the links form a tree, and the path from the root to
 a call is the trajectory that the call ends. A record store keeps this tree in SQL; ``TrajectoryIndex`` keeps it in
-memory for a samples class. Both use ``call_key`` and ``best_parent``, so they link the same calls.
+memory. Both use ``call_key`` and ``best_parent``, so they link the same calls.
 
 Let ``P`` be a payload with a message list (``call_shape``), and ``canonical(v)`` the JSON of ``v`` with sorted
 keys and compact separators. The request values of ``P`` are its ``system`` or ``instructions`` value, when it has
@@ -20,13 +20,16 @@ from __future__ import annotations
 
 import hashlib
 import pickle
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+import sys
+import threading
+from collections import OrderedDict
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from reef.core.trajectory.atif_calls import call_shape, plain_message
 from reef.core.trajectory.payloads import ELEMENTS, atif_message, reply_messages, step
-from reef.protocol.base import canonical_json
+from reef.protocol.base import JsonValue, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 
 
@@ -97,12 +100,95 @@ class RequestValues:
 
     def value(self, value: Any, provider: str, *, system: bool = False) -> RequestValue:
         """The ``RequestValue`` of the provider value ``value``: the one made before for the same bytes, else a new
-        one, which it keeps."""
-        name = (provider, system, value_bytes(value))
+        one, which it keeps. It does not keep a value that is too deep for pickle."""
+        try:
+            name = (provider, system, value_bytes(value))
+        except RecursionError:
+            # JSON can encode a deeper value than pickle can, so such a value still has a key.
+            return RequestValue(atif_form(value, provider, system=system))
         found = self.made.get(name)
         if found is None:
             found = self.made[name] = RequestValue(atif_form(value, provider, system=system))
         return found
+
+
+#: The memory that ``kept_bytes`` counts for the objects that each kept value has: the key, the ``RequestValue``, its
+#: hash and its place in the mapping.
+KEPT_VALUE_BYTES = 768
+
+
+def kept_bytes(provider_bytes: bytes, form: JsonValue) -> int:
+    """The memory in bytes of one value that ``RecentRequestValues`` keeps: the size of ``provider_bytes``, plus the
+    size of each object in ``form``, plus ``KEPT_VALUE_BYTES``. An object that ``form`` holds in two places counts
+    twice."""
+    size = sys.getsizeof(provider_bytes) + KEPT_VALUE_BYTES
+    pending: list[JsonValue] = [form]
+    while pending:
+        item = pending.pop()
+        size += sys.getsizeof(item)
+        if isinstance(item, Mapping):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+    return size
+
+
+@dataclass
+class RecentRequestValues(RequestValues):
+    """The request values that a writer of calls used last, within a limit of memory.
+
+    Values: ``made`` is as in ``RequestValues``, in the order of the last use of each value, the oldest first. The
+    form of each kept value shares no object with the provider value that made it. ``max_bytes`` is a positive int.
+    ``held_bytes`` is the sum of the ``kept_bytes`` of the values in ``made``; after each ``value`` call it is at most
+    ``max_bytes``. ``lock`` guards ``made`` and ``held_bytes``.
+
+    Purpose: a store keeps one for its lifetime and gives it to ``call_key`` for each record that it writes. An
+    agent sends its whole conversation again in each call, so the store converts and hashes only the messages that
+    a call adds. A value that left ``made`` is made again when a call sends it, so the limit changes the work, not
+    a key.
+    """
+
+    made: OrderedDict[tuple[str, bool, bytes], RequestValue] = field(default_factory=OrderedDict)
+    max_bytes: int = 32 * 2**20
+    held_bytes: int = field(default=0, init=False)
+    lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.max_bytes <= 0:
+            raise ValueError("max_bytes is a positive int")
+        if self.made:
+            raise ValueError("a new RecentRequestValues holds no value")
+
+    def value(self, value: JsonValue, provider: str, *, system: bool = False) -> RequestValue:
+        """The ``RequestValue`` of the provider value ``value``: the kept one for the same bytes, which becomes the
+        value used last, else a new one. It keeps a new one unless it alone passes ``max_bytes``, and then drops the
+        values used longest ago until ``held_bytes`` is at most ``max_bytes``. It does not keep a value that is too
+        deep for pickle. Threads may call it at once."""
+        try:
+            name = (provider, system, value_bytes(value))
+        except RecursionError:
+            # JSON can encode a deeper value than pickle can, so such a value still has a key.
+            return RequestValue(atif_form(value, provider, system=system))
+        with self.lock:
+            found = self.made.pop(name, None)
+            if found is not None:
+                self.made[name] = found
+                return found
+        # The writer's caller can change ``value`` after the write. The kept form must not change with it, so it comes
+        # from a copy. ``copy.deepcopy`` would raise ``RecursionError`` for a deep value that JSON can encode.
+        made = RequestValue(atif_form(pickle.loads(name[2]), provider, system=system))
+        size = kept_bytes(name[2], made.form)
+        if size > self.max_bytes:
+            return made
+        with self.lock:
+            if name not in self.made:
+                self.made[name] = made
+                self.held_bytes += size
+                while self.held_bytes > self.max_bytes:
+                    oldest, dropped = self.made.popitem(last=False)
+                    self.held_bytes -= kept_bytes(oldest[2], dropped.form)
+        return made
 
 
 @dataclass(frozen=True)
@@ -290,7 +376,8 @@ class RecordLink:
 class IndexedCall:
     """One call of a ``TrajectoryIndex``: its arrival order, parent, entry count, list hash and reply, whether a later
     call continued it (a child with more entries), whether a later call retried it (a child with as many), and the
-    first child that did either (``next_call``)."""
+    first child that did either (``next_call``). ``child_count``, zero or more, is the number of calls that the index
+    holds with this call as their parent."""
 
     sequence: int
     parent: str | None
@@ -301,6 +388,11 @@ class IndexedCall:
     continued: bool = False
     retried: bool = False
     next_call: str | None = None
+    child_count: int = 0
+
+    def __post_init__(self) -> None:
+        if self.child_count < 0:
+            raise ValueError("an indexed call's child_count is a non-negative int")
 
 
 @dataclass
@@ -313,7 +405,7 @@ class TrajectoryIndex:
     later call with more entries names it as parent, and ``retried`` once a later call with as many does. A call stays after ``forget`` drops its record, as a record
     store keeps a node that later calls need; ``forget`` only drops what it knows nothing more about.
 
-    Purpose: a samples class adds each inference record that it reads (``add``) and asks for the trajectory that a
+    Purpose: a reader of records adds each inference record that it reads (``add``) and asks for the trajectory that a
     record ends (``trajectory``), and whether it ends a trajectory now (``is_end``). A replay of the retained
     records rebuilds it. A reader of a stored rollout adds each record and drops its body, then reads the
     ``conversations`` of the record IDs, so it holds one body at a time. It gives ``add`` one ``RequestValues`` for
@@ -379,6 +471,7 @@ class TrajectoryIndex:
         if parent is None:
             return
         call = self.calls[parent]
+        call.child_count += 1
         if call.entry_count < entry_count:
             call.continued = True
         else:
@@ -436,24 +529,34 @@ class TrajectoryIndex:
         for end in sorted(ends, key=lambda record_id: order[self.trajectory(record_id)[0]]):
             yield self.trajectory(end)
 
-    def forget(self, record_ids: Iterable[str]) -> None:
-        """Drop released records that no other call names as parent. Others stay as links of later calls."""
-        parents = {call.parent for call in self.calls.values()}
-        for record_id in record_ids:
-            self.keyless.discard(record_id)
-            if record_id in self.calls and record_id not in parents:
-                list_sha256 = self.calls.pop(record_id).list_sha256
-                # A call added with its link has no list hash (``add``).
-                if list_sha256:
-                    self.by_list[list_sha256].remove(record_id)
+    def forget(self, record_ids: Collection[str]) -> None:
+        """Drop released records that no other call names as parent at the start. Others stay as links of later calls:
+        a new call that branches off one of them still finds its path."""
+        self.keyless.difference_update(record_ids)
+        # A set: an ID that comes twice is one record.
+        ends = {
+            record_id for record_id in record_ids if record_id in self.calls and not self.calls[record_id].child_count
+        }
+        for record_id in ends:
+            call = self.calls.pop(record_id)
+            if call.parent is not None:
+                self.calls[call.parent].child_count -= 1
+            # A call added with its link has no list hash (``add``).
+            if call.list_sha256:
+                same_list = self.by_list[call.list_sha256]
+                same_list.remove(record_id)
+                if not same_list:
+                    self.by_list.pop(call.list_sha256)
 
 
 def conversations(records: Sequence[AgentRecord]) -> list[list[AgentRecord]]:
     """The inference records of ``records`` linked into conversations by ``TrajectoryIndex``, in the order of their
     first records. Each conversation holds its records oldest first, without the calls that a retry replaced."""
     index = TrajectoryIndex()
+    # Each call resends the messages of the calls before it.
+    request_values = RequestValues()
     for record in records:
-        index.add(record)
+        index.add(record, request_values)
     by_id = {record.agent_record_id: record for record in records}
     return [[by_id[record_id] for record_id in calls] for calls in index.conversations(list(by_id))]
 
@@ -461,6 +564,7 @@ def conversations(records: Sequence[AgentRecord]) -> list[list[AgentRecord]]:
 __all__ = [
     "CallKey",
     "ParentCandidate",
+    "RecentRequestValues",
     "RecordLink",
     "RequestValue",
     "RequestValues",

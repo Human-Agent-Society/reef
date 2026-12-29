@@ -28,10 +28,16 @@ from sqlalchemy import (
     UniqueConstraint,
     and_,
     select,
+    text,
 )
 from sqlalchemy.engine import RowMapping
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
-from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation
+from reef.core.errors import ServiceUnavailableError
+
+from reef.core.evaluation.policy import PolicyEvaluation
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.protocol.base import JsonValue
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
@@ -42,7 +48,7 @@ from reef.storage.scenario.evaluations import (
     StoredEvaluation,
 )
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
-from reef.storage.sql.tables import ScopedTable
+from reef.storage.sql.tables import ScopedTable, batches
 
 
 def evaluation_table(metadata: MetaData, *, foreign_key: str | None = None) -> Table:
@@ -69,6 +75,8 @@ def evaluation_table(metadata: MetaData, *, foreign_key: str | None = None) -> T
             Column("sequence", Integer, primary_key=True),
             *columns,
             UniqueConstraint("evaluation_id"),
+            Index("artifact_evaluation_created_seq", "created_at", "sequence"),
+            Index("artifact_evaluation_state_created_seq", "state", "created_at", "sequence"),
             sqlite_autoincrement=True,
         )
     return Table(
@@ -79,6 +87,8 @@ def evaluation_table(metadata: MetaData, *, foreign_key: str | None = None) -> T
         *columns,
         UniqueConstraint("storage_id", "evaluation_id"),
         Index("artifact_evaluation_storage_created", "storage_id", "created_at"),
+        Index("artifact_evaluation_storage_created_seq", "storage_id", "created_at", "sequence"),
+        Index("artifact_evaluation_storage_state_created_seq", "storage_id", "state", "created_at", "sequence"),
     )
 
 
@@ -105,6 +115,34 @@ def evaluation_recipe_call_table(metadata: MetaData) -> Table:
         ),
         Column("trainer", Text, nullable=False),
         Column("call_id", Text, nullable=False),
+    )
+
+
+def evaluation_model_table(metadata: MetaData) -> Table:
+    """The artifact whose weights the scenario served when an evaluation of the served model started
+    (``StoredEvaluation.served_artifact_id``), kept outside its list row. An evaluation without one has no row. A new
+    table needs no new schema version: each open creates it, and an older Reef reads the evaluation without it."""
+    return Table(
+        "artifact_evaluation_model",
+        metadata,
+        Column(
+            "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
+        ),
+        Column("served_artifact_id", Text, nullable=False),
+    )
+
+
+def evaluation_labels_table(metadata: MetaData) -> Table:
+    """The labels that the caller of an evaluation's start gave (``StoredEvaluation.labels``), kept outside its list
+    row: ``labels_json`` is a JSON object of strings. An evaluation without labels has no row. A new table needs no new
+    schema version: each open creates it, and an older Reef reads the evaluation without its labels."""
+    return Table(
+        "artifact_evaluation_labels",
+        metadata,
+        Column(
+            "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
+        ),
+        Column("labels_json", Text, nullable=False),
     )
 
 
@@ -170,6 +208,13 @@ def evaluation_start_table(metadata: MetaData, *, foreign_key: str | None = None
         Column("fingerprint", String(64), nullable=False),
         Column("first_work_json", Text),
         Index("artifact_evaluation_start_evaluation", *(column.name for column in scope), "evaluation_id"),
+        Index(
+            "artifact_evaluation_start_pending",
+            *(column.name for column in scope),
+            "start_id",
+            sqlite_where=text("first_work_json IS NOT NULL"),
+            postgresql_where=text("first_work_json IS NOT NULL"),
+        ),
     )
 
 
@@ -177,10 +222,11 @@ class SQLEvaluationStore(KeyedEvaluationStore):
     """The artifact evaluations of one scenario in its record database.
 
     Values: ``table`` is the ``artifact_evaluation`` table in the scenario's scope, and ``starts`` the start IDs in
-    the same scope. ``digests``, ``progress``, ``recipe_calls`` and ``stop_reasons`` are the tables that
-    ``evaluation_digest_table``, ``evaluation_progress_table``, ``evaluation_recipe_call_table`` and
-    ``evaluation_stop_reason_table`` define on the same metadata. Each has at most one row for an evaluation, keyed
-    by the evaluation's ``sequence``. A row of ``stop_reasons`` belongs to one end of the evaluation: the store
+    the same scope. ``digests``, ``progress``, ``recipe_calls``, ``stop_reasons``, ``models`` and ``labels`` are the
+    tables that ``evaluation_digest_table``, ``evaluation_progress_table``, ``evaluation_recipe_call_table``,
+    ``evaluation_stop_reason_table``, ``evaluation_model_table`` and ``evaluation_labels_table`` define on the same
+    metadata. Each has at most one row for an evaluation, keyed by the evaluation's ``sequence``. A row of
+    ``stop_reasons`` belongs to one end of the evaluation: the store
     writes it with the ``finished_at`` and the ``error`` of a failure, deletes it at each change of state, and reads
     it only while the evaluation has that ``finished_at`` and that ``error``. So an evaluation that is not failed,
     or that failed at another time or with another error, has no stop reason.
@@ -198,7 +244,9 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         progress: Table,
         recipe_calls: Table,
         stop_reasons: Table,
-        pending_activations: Table | None = None,
+        pending_activations: Table,
+        models: Table,
+        labels: Table,
     ) -> None:
         self.database = database
         self.table = table
@@ -208,10 +256,12 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         self.recipe_calls = recipe_calls
         self.stop_reasons = stop_reasons
         self.pending_activations_table = pending_activations
+        self.models = models
+        self.labels = labels
 
     def selection(self, *, include_task_digests: bool = True) -> Select[Any]:
-        """Select evaluations with their recipe calls, their stop reasons and, when requested, the digests, keyed by
-        their unique sequence."""
+        """Select evaluations with their recipe calls, their stop reasons, the artifacts that served and, when
+        requested, the digests, keyed by their unique sequence."""
         table, calls, reasons = self.table.table, self.recipe_calls, self.stop_reasons
         selected = (
             select(
@@ -219,7 +269,11 @@ class SQLEvaluationStore(KeyedEvaluationStore):
                 calls.c.trainer.label("recipe_trainer"),
                 calls.c.call_id.label("recipe_call_id"),
                 reasons.c.stop_reason,
+                self.models.c.served_artifact_id,
+                self.labels.c.labels_json,
             )
+            .outerjoin(self.labels, self.labels.c.sequence == table.c.sequence)
+            .outerjoin(self.models, self.models.c.sequence == table.c.sequence)
             .outerjoin(calls, calls.c.sequence == table.c.sequence)
             .outerjoin(
                 reasons,
@@ -245,11 +299,22 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         created_at: float,
         state: Literal["queued", "running"] = "running",
         recipe_call: EvaluationRecipeCall | None = None,
+        served_artifact_id: str | None = None,
+        labels: Mapping[str, str] | None = None,
         start: EvaluationStart | None = None,
     ) -> StoredEvaluation:
         if state not in ("queued", "running"):
             raise ValueError(f"an evaluation is created queued or running, not {state!r}")
-        stored = StoredEvaluation(evaluation_id, owner, request, state, created_at, recipe_call=recipe_call)
+        stored = StoredEvaluation(
+            evaluation_id,
+            owner,
+            request,
+            state,
+            created_at,
+            recipe_call=recipe_call,
+            served_artifact_id=served_artifact_id,
+            labels={} if labels is None else labels,
+        )
         table = self.table.table
         with self.database._transaction(write=True) as connection:
             held = connection.execute(
@@ -293,6 +358,16 @@ class SQLEvaluationStore(KeyedEvaluationStore):
                         sequence=sequence, trainer=recipe_call.trainer, call_id=recipe_call.call_id
                     )
                 )
+            if served_artifact_id is not None:
+                connection.execute(
+                    self.models.insert().values(sequence=sequence, served_artifact_id=served_artifact_id)
+                )
+            if stored.labels:
+                connection.execute(
+                    self.labels.insert().values(
+                        sequence=sequence, labels_json=json.dumps(dict(stored.labels), ensure_ascii=False)
+                    )
+                )
         return stored
 
     def read_started(self, start_id: str, fingerprint: str) -> tuple[StoredEvaluation, str | None] | None:
@@ -315,14 +390,20 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         return stored_evaluation(row), row["first_work_json"]
 
     def start_ids(self, evaluation_ids: Sequence[str]) -> dict[str, str]:
+        if not evaluation_ids:
+            return {}
         starts = self.starts.table
+        found: dict[str, str] = {}
         with self.database._transaction(write=False) as connection:
-            rows = connection.execute(
-                select(starts.c.evaluation_id, starts.c.start_id).where(
-                    self.starts.condition(), starts.c.evaluation_id.in_(evaluation_ids)
-                )
-            ).all()
-        return {row.evaluation_id: row.start_id for row in rows}
+            for batch in batches(dict.fromkeys(evaluation_ids)):
+                rows = connection.execute(
+                    select(starts.c.evaluation_id, starts.c.start_id).where(
+                        self.starts.condition(), starts.c.evaluation_id.in_(batch)
+                    )
+                ).all()
+                for row in rows:
+                    found[row.evaluation_id] = row.start_id
+        return found
 
     def pending_starts(self) -> tuple[tuple[str, str], ...]:
         starts = self.starts.table
@@ -451,11 +532,10 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             )
             reasons = self.stop_reasons
             connection.execute(reasons.delete().where(reasons.c.sequence == row["sequence"]))
-            if self.pending_activations_table is not None:
-                pending = self.pending_activations_table
-                connection.execute(pending.delete().where(pending.c.sequence == row["sequence"]))
-                if activation_pending and state == "finished" and finished_at is not None:
-                    connection.execute(pending.insert().values(sequence=row["sequence"], finished_at=finished_at))
+            pending = self.pending_activations_table
+            connection.execute(pending.delete().where(pending.c.sequence == row["sequence"]))
+            if activation_pending and state == "finished" and finished_at is not None:
+                connection.execute(pending.insert().values(sequence=row["sequence"], finished_at=finished_at))
             if stop_reason is not None:
                 connection.execute(
                     reasons.insert().values(
@@ -499,16 +579,18 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         if not evaluation_ids:
             return ()
         table = self.table.table
+        rows: list[RowMapping] = []
         with self.database._transaction(write=False) as connection:
-            rows = (
-                connection.execute(
-                    self.selection(include_task_digests=False).where(
-                        self.table.condition(), table.c.evaluation_id.in_(evaluation_ids)
+            for batch in batches(dict.fromkeys(evaluation_ids)):
+                rows.extend(
+                    connection.execute(
+                        self.selection(include_task_digests=False).where(
+                            self.table.condition(), table.c.evaluation_id.in_(batch)
+                        )
                     )
+                    .mappings()
+                    .all()
                 )
-                .mappings()
-                .all()
-            )
         return tuple(stored_evaluation(row) for row in rows)
 
     def active(self) -> tuple[StoredEvaluation, ...]:
@@ -525,67 +607,72 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             )
         return tuple(stored_evaluation(row) for row in rows)
 
-    def ended_progress(self, evaluation_ids: Sequence[str]) -> dict[str, dict[str, JsonValue] | None]:
+    def ended_progress(self, evaluation_ids: Sequence[str]) -> dict[str, tuple[float, dict[str, JsonValue] | None]]:
         if not evaluation_ids:
             return {}
         table = self.table.table
-        with self.database._transaction(write=False) as connection:
-            rows = connection.execute(
-                select(table.c.evaluation_id, self.progress.c.progress_json)
-                .join(self.progress, self.progress.c.sequence == table.c.sequence)
-                .where(
-                    self.table.condition(),
-                    table.c.evaluation_id.in_(evaluation_ids),
-                    # A retry or a resume gives the evaluation a new end: the progress of the earlier end is stale.
-                    self.progress.c.finished_at == table.c.finished_at,
-                )
-            ).all()
-        return {str(evaluation_id): json.loads(progress_json) for evaluation_id, progress_json in rows}
+        found: dict[str, tuple[float, dict[str, JsonValue] | None]] = {}
+        try:
+            with self.database._transaction(write=False) as connection:
+                for batch in batches(dict.fromkeys(evaluation_ids)):
+                    rows = connection.execute(
+                        select(table.c.evaluation_id, self.progress.c.finished_at, self.progress.c.progress_json)
+                        .join(self.progress, self.progress.c.sequence == table.c.sequence)
+                        .where(
+                            self.table.condition(),
+                            table.c.evaluation_id.in_(batch),
+                            # A retry or a resume gives the evaluation a new end: the progress of the earlier end is stale.
+                            self.progress.c.finished_at == table.c.finished_at,
+                        )
+                    ).all()
+                    for evaluation_id, end, progress_json in rows:
+                        found[str(evaluation_id)] = (float(end), json.loads(progress_json))
+        except (OperationalError, PoolTimeoutError) as exc:
+            raise ServiceUnavailableError("evaluation progress storage is unavailable") from exc
+        return found
 
     def keep_ended_progress(
-        self, evaluation_id: str, finished_at: float, progress: Mapping[str, JsonValue] | None
+        self,
+        evaluation_id: str,
+        finished_at: float,
+        progress: Mapping[str, JsonValue] | None,
+        *,
+        only_if_missing: bool = False,
     ) -> bool:
         table = self.table.table
-        with self.database._transaction(write=True) as connection:
-            sequence = connection.execute(
-                select(table.c.sequence).where(
-                    self.table.condition(), table.c.evaluation_id == evaluation_id, table.c.finished_at == finished_at
+        try:
+            with self.database._transaction(write=True) as connection:
+                sequence = connection.execute(
+                    select(table.c.sequence)
+                    .where(
+                        self.table.condition(),
+                        table.c.evaluation_id == evaluation_id,
+                        table.c.finished_at == finished_at,
+                    )
+                    .with_for_update()
+                ).scalar_one_or_none()
+                if sequence is None:
+                    return False
+                if only_if_missing:
+                    previous = connection.execute(
+                        select(self.progress.c.finished_at).where(self.progress.c.sequence == sequence)
+                    ).scalar_one_or_none()
+                    if previous == finished_at:
+                        return False
+                connection.execute(self.progress.delete().where(self.progress.c.sequence == sequence))
+                connection.execute(
+                    self.progress.insert().values(
+                        sequence=sequence,
+                        finished_at=finished_at,
+                        progress_json=json.dumps(progress, ensure_ascii=False),
+                    )
                 )
-            ).scalar_one_or_none()
-            if sequence is None:
-                return False
-            connection.execute(self.progress.delete().where(self.progress.c.sequence == sequence))
-            connection.execute(
-                self.progress.insert().values(
-                    sequence=sequence, finished_at=finished_at, progress_json=json.dumps(progress, ensure_ascii=False)
-                )
-            )
-        return True
-
-    def mark_activation_pending(self, evaluation_id: str, finished_at: float) -> bool:
-        pending = self.pending_activations_table
-        if pending is None:
-            return False
-        table = self.table.table
-        with self.database._transaction(write=True) as connection:
-            sequence = connection.execute(
-                select(table.c.sequence).where(
-                    self.table.condition(),
-                    table.c.evaluation_id == evaluation_id,
-                    table.c.state == "finished",
-                    table.c.finished_at == finished_at,
-                )
-            ).scalar_one_or_none()
-            if sequence is None:
-                return False
-            connection.execute(pending.delete().where(pending.c.sequence == sequence))
-            connection.execute(pending.insert().values(sequence=sequence, finished_at=finished_at))
+        except (OperationalError, PoolTimeoutError) as exc:
+            raise ServiceUnavailableError("evaluation progress storage is unavailable") from exc
         return True
 
     def clear_activation_pending(self, evaluation_id: str, finished_at: float | None = None) -> bool:
         pending = self.pending_activations_table
-        if pending is None:
-            return False
         table = self.table.table
         with self.database._transaction(write=True) as connection:
             sequence = connection.execute(
@@ -601,8 +688,6 @@ class SQLEvaluationStore(KeyedEvaluationStore):
 
     def pending_activations(self) -> tuple[StoredEvaluation, ...]:
         pending = self.pending_activations_table
-        if pending is None:
-            return ()
         table = self.table.table
         with self.database._transaction(write=False) as connection:
             rows = (
@@ -662,12 +747,16 @@ def stored_evaluation(row: RowMapping | Mapping[str, Any]) -> StoredEvaluation:
             else EvaluationRecipeCall(str(row["recipe_trainer"]), str(row["recipe_call_id"]))
         ),
         stop_reason=None if row.get("stop_reason") is None else str(row["stop_reason"]),
+        served_artifact_id=None if row.get("served_artifact_id") is None else str(row["served_artifact_id"]),
+        labels={} if row.get("labels_json") is None else json.loads(str(row["labels_json"])),
     )
 
 
 __all__ = [
     "SQLEvaluationStore",
     "evaluation_digest_table",
+    "evaluation_labels_table",
+    "evaluation_model_table",
     "evaluation_pending_activation_table",
     "evaluation_progress_table",
     "evaluation_recipe_call_table",

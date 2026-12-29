@@ -38,9 +38,9 @@ Run Reef on a laptop, send it one model call and one report, and read what it re
          until curl -fsS http://127.0.0.1:8900/reef/scenarios/hello/inference/status -H "$H" | grep -q '"state": "ready"'
          do sleep 1; done
 
-      With Ollama, use the name of a pulled model, such as ``"model": "llama3.2"``. The loop asks for the scenario's
-      inference status each second, until ``state`` is ``ready``. If it does not
-      end, run the status request alone: with ``"state": "failed"``, ``error`` says why.
+      With Ollama, use the name of a pulled model, such as ``"model": "llama3.2"``. The first request prints the new
+      scenario. The loop asks for its inference status each second, and ends without output when ``state`` is
+      ``ready``.
 
    #. Call the model through Reef. The request is an ordinary OpenAI chat request, plus the header
       ``x-reef-scenario``:
@@ -67,14 +67,28 @@ Run Reef on a laptop, send it one model call and one report, and read what it re
          curl http://127.0.0.1:8900/reef/report -H "$H" -H "x-reef-scenario: hello" \
            -H "content-type: application/json" -d "{\"score\": 1.0, \"references\": [\"$RECEIPT\"]}"
 
+      Reef stores the report as a record too, and returns its ID:
+
+      .. code:: json
+
+         {"agent_record_id": "0c1f6f0e7d5b4a2e9a3b8c7d6e5f4a3b", "scenario": "hello", "request_type": "report"}
+
    #. Read what Reef recorded:
 
       .. code:: bash
 
          curl http://127.0.0.1:8900/reef/scenarios/hello/records -H "$H"
 
-      You see two records: the call (``"request_type": "inference"``) and your report (``"request_type":
-      "report"``, ``"score": 1.0``), whose ``references`` holds the receipt of the call.
+      You see two records: the call and your report. ``references`` of the report holds the receipt of the call. These
+      are the main fields:
+
+      .. code:: json
+
+         {"scenario": "hello", "records": [
+           {"agent_record_id": "b6eaa1721368498aa363f062b38991c2", "request_type": "inference", "score": null},
+           {"agent_record_id": "0c1f6f0e7d5b4a2e9a3b8c7d6e5f4a3b", "request_type": "report", "score": 1.0,
+            "references": ["b6eaa1721368498aa363f062b38991c2"]}
+         ]}
 
 What you did
 ------------
@@ -85,6 +99,26 @@ learns from.
 
 The scenario has no recipe yet, so Reef trains nothing. A **recipe** decides how a scenario learns from its reports.
 `How Reef works <concepts.rst>`__ explains the recipe and the rest of the model in five minutes.
+
+If a step fails
+---------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - You see
+     - Do this
+   * - ``reef serve`` asks for ``REEF_UPSTREAM_API_KEY``
+     - Export your OpenAI key in the terminal that starts Reef, or use ``--provider ollama``.
+   * - 401
+     - Export the same ``REEF_TOKEN`` in both terminals, and set ``H`` again.
+   * - The loop of step 2 does not end
+     - Run its status request alone. With ``"state": "failed"``, ``error`` says why.
+   * - 409 when you create the scenario
+     - ``hello`` exists with another model. Use another name, or start clean as below.
+   * - Step 3 returns an error of the provider
+     - Check the key and the model's name. With Ollama, check that it runs and that you pulled the model.
 
 Start again
 -----------
@@ -99,7 +133,7 @@ Next
 - `How Reef works <concepts.rst>`__: the five ideas, and which file sets what.
 - `Connect an agent <../user-guide/connect-an-agent.rst>`__: point Claude Code, Codex, OpenCode or your own agent at
   Reef.
-- `Use Reef <../user-guide/use-reef.rst>`__: mount a recipe and watch Reef train and serve a new version (two GPUs or
-  a Tinker key).
-- `Evolve a harness <../user-guide/evolve-your-harness.rst>`__: improve an agent's rules and skills with only a model
-  API.
+- `Use Reef <../user-guide/use-reef.rst>`__: run a recipe and watch Reef train and serve a new version (Docker, and two
+  GPUs or a Tinker key).
+- `Evolve a harness <../user-guide/evolve-your-harness.rst>`__: improve an agent's rules and skills with a model API
+  and Docker.

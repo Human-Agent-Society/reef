@@ -2,10 +2,11 @@
 
 The data store of a deployment: the data items of every owner, and the files and queues beside them (RFC #1028).
 
-- ``store`` defines the data store (``DataStore``) and the store in process memory.
+- ``store`` defines the data store interface (``DataStore``).
 - ``items`` and ``sets`` hold the values of the store: items, stored sets and holds, with their errors.
   ``item_uses`` holds the reads of the uses of items by scenarios (``ItemUses``).
   ``metadata`` holds the rules of an item's metadata, and ``queries`` the checks of a read's arguments.
+  ``item_writes`` checks creates and replacements and computes their stored digests.
 - ``item_kinds`` holds the kinds of data items and the rules of each kind's content.
 - ``tasks`` holds the contracts of the published Harbor tasks of a scenario, the task limits and the task file
   store. ``task_collections`` holds benchmarks and collections of task items.

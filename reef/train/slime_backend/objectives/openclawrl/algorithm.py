@@ -3,7 +3,7 @@
 The training service resolves ``OpenclawrlAlgorithm`` when it starts, and so does each GPU worker. Once for each
 job, the service calls ``prepare_job`` with the job's complete data: every job trains, and the advantage of a
 sample is the judge's score of its turn. For each optimizer step, the class parses the options of
-``recipe.algorithm``, the ``--openclawrl-*`` flags, into ``OpenclawrlSettings``, checks the backend's arguments,
+the job parameter ``algorithm_options``, the ``--openclawrl-*`` flags, into ``OpenclawrlSettings``, checks the backend's arguments,
 and shapes each sample into the row that the workers get: the student's tokens and reward, with the token sequence
 of each teacher candidate beside them. This module imports no torch. The frozen teacher's passes and the loss run
 on the GPU workers, in the four functions of ``worker.py`` that the class names.
@@ -71,8 +71,8 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
 
     Values: the attributes of ``SlimeAlgorithm``; ``name`` is ``openclawrl``, the loss is a custom loss,
     each sample has an advantage, and a job trains its data once. The settings are ``OpenclawrlSettings``.
-    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``openclawrl``, the name that ``OpenClawRLRecipe.algorithm`` gives,
-    and a job's ``objective`` parameter selects it by that name. Each worker imports the four functions that the
+    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``openclawrl``, the name that a job of ``recipes/openclawrl``
+    gives, and a job's ``objective`` parameter selects it by that name. Each worker imports the four functions that the
     class names: the frozen teacher at the worker's start (``at_worker_start``), the student's top-K and the
     teacher's passes before the worker trains the job's samples (``before_train``), the advantages
     (``token_advantages``), and the loss of each optimizer step (``loss``).
@@ -205,7 +205,7 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
           the ``prm_teacher_*_cand`` tensors from these before the loss runs;
           nothing numeric about the teacher rides the wire.
 
-        Every sample carries at least one candidate — the samples class retires
+        Every sample carries at least one candidate — the recipe's script leaves out
         candidate-less turns, matching upstream, so the builder treats an empty
         candidate list as a contract violation rather than something to repair.
         """
@@ -224,9 +224,7 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
 
         for index, (cands, response_length) in enumerate(zip(cand_rows, response_lengths, strict=True)):
             if not cands:
-                raise ValueError(
-                    f"sample {index} carries no teacher candidate; the samples class must retire such turns"
-                )
+                raise ValueError(f"sample {index} carries no teacher candidate; the recipe must leave out such turns")
             sample_tokens: list[list[int]] = []
             for cand in cands:
                 tokens = cand.get("teacher_tokens")

@@ -19,9 +19,8 @@ from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.scenario_cli import recipe_object
 from reef.deploy.server.serving import serving_mode, serving_runtime_config
-from reef.deploy.server.startup_recipes import DeploymentRecipes
+from reef.evaluation.activation import activation_reference, build_activation_rule
 from reef.execution.sandbox.config import build_executor
 from reef.harness.adapters import get_adapter
 from reef.inference.registry import RuntimeFactory
@@ -32,11 +31,13 @@ GUIDES = (
     REPO_ROOT / "docs" / "user-guide" / "connect-an-agent.rst",
 )
 DEPLOYMENTS = Path(__file__).parent / "data" / "production_interfaces"
-#: The directories whose Python modules a Python block of the guide can show.
-PYTHON_SOURCES = ("reef", "tests", "recipes", "tutorials")
-#: The directories whose YAML files a YAML block of the guide can show: the deployment files that ship, the
-#: descriptors of the built-in harness adapters, and the deployment files of this suite.
-YAML_SOURCES = ("recipes", "tutorials", "reef/harness/adapters", "tests/contributing/data")
+#: The directories and the suffix of the files that a block of the guide can show, by the block's language. The YAML
+#: files are the deployment files that ship, the descriptors of the built-in harness adapters, and the deployment
+#: files of this suite.
+SOURCES = {
+    "python": (("reef", "tests", "recipes", "tutorials"), "*.py"),
+    "yaml": (("recipes", "tutorials", "reef/harness/adapters", "tests/contributing/data"), "*.yaml"),
+}
 ENVIRONMENT = {
     "REEF_TOKEN": "test-token",
     "REEF_RECORD_DATABASE_URL": "postgresql://reef:secret@database.example/reef",
@@ -71,20 +72,19 @@ def loaded(name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Servic
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("guide", GUIDES, ids=lambda guide: guide.name)
-def test_each_code_block_of_the_guide_is_code_of_the_repository(guide: Path) -> None:
+def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
     """A Python block is a run of lines of a module, and a YAML block a run of lines of a YAML file."""
-    sources = {
-        "python": [path for directory in PYTHON_SOURCES for path in (REPO_ROOT / directory).rglob("*.py")],
-        "yaml": [path for directory in YAML_SOURCES for path in (REPO_ROOT / directory).rglob("*.yaml")],
-    }
-    text = guide.read_text(encoding="utf-8")
-    for language, paths in sources.items():
-        files = [stripped_lines(path.read_text(encoding="utf-8")) for path in paths]
-        blocks = code_blocks(text, language)
-        assert blocks, f"{guide.name} shows no {language} block"
-        for block in blocks:
-            assert any(holds(lines, stripped_lines(block)) for lines in files), f"{guide.name}:\n{block}"
+    for language, (directories, pattern) in SOURCES.items():
+        files = [
+            stripped_lines(path.read_text(encoding="utf-8"))
+            for directory in directories
+            for path in (REPO_ROOT / directory).rglob(pattern)
+        ]
+        for guide in GUIDES:
+            blocks = code_blocks(guide.read_text(encoding="utf-8"), language)
+            assert blocks, f"{guide.name} shows no {language} block"
+            for block in blocks:
+                assert any(holds(lines, stripped_lines(block)) for lines in files), f"{guide.name}:\n{block}"
 
 
 @pytest.mark.unit
@@ -100,10 +100,9 @@ def test_the_weights_deployment_names_a_class_that_reef_accepts_at_each_plug_poi
     assert isinstance(RuntimeFactory.named(serving), LocalServingFactory)
     assert serving_runtime_config(settings, backend, None)["replicas"] == 2
 
-    # The activation section of the recipe file names the rule, and its config goes to from_config. The rule is the
-    # recipe's, as a scenario that mounts the recipe file loads it.
-    recipe = DeploymentRecipes(settings, {}).load(recipe_object(DEPLOYMENTS / "weights.recipe.yaml"))
-    rule = recipe.activation_rule()
+    # The activation setting of a scenario names the rule, and its config goes to from_config.
+    section = yaml.safe_load((DEPLOYMENTS / "weights.activation.yaml").read_text(encoding="utf-8"))["activation"]
+    rule = build_activation_rule(activation_reference(section))
     assert isinstance(rule, ComponentRule) and rule.component == "weights"
 
     # storage.artifact-backend names the factory of the artifact backend, with its config.

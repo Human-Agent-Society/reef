@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,7 @@ class ClosingTagWarning:
 
     def __init__(self) -> None:
         self.logged = False
+        self.lock = threading.Lock()
 
     def check(self, text: str, *, pre_opened: bool, request_id: str) -> None:
         """Log a warning that names ``request_id``, and set ``logged``, when ``logged`` is false and the reply ``text``
@@ -106,7 +108,10 @@ class ClosingTagWarning:
         no leading opening tag, and ``text`` holds ``</think>``. Otherwise do nothing."""
         if self.logged or pre_opened or leading_think_tags_end(text) or THINK_END not in text:
             return
-        self.logged = True
+        with self.lock:
+            if self.logged:
+                return
+            self.logged = True
         logger.warning(
             "the reply to request %s holds </think> without <think>, after a prompt that opened no reasoning: "
             "the text stays in the answer. The model may need a template that opens <think>, or force_reasoning. "

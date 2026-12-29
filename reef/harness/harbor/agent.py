@@ -10,7 +10,7 @@ back, and the adapter's trajectory reader reads them.
 
 The run's trajectory starts with one ``verifier`` event that holds the
 task and its rewards, so
-``reef.evaluation.harness.VerifierRewardScorer`` reads the reward of every
+``reef.evaluation.harness.scoring.VerifierRewardScorer`` reads the reward of every
 task run the same way. The adapter needs no section for this: it uses
 the adapter's ``install``, ``dirs``, ``run.task`` and ``sessions``.
 """
@@ -44,9 +44,20 @@ from reef.execution.sandbox.process import ProgramLaunchError
 from reef.execution.sandbox.remote import HOP_BY_HOP, loopback_url
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor
+from reef.harness.deps import DEP_RUNTIMES
 from reef.harness.harbor import bridge_client
-from reef.harness.harbor.agent_bundle import BUNDLE_PREFIX, ContainerLibc, agent_bundle, agent_cache_directory
+from reef.harness.harbor.agent_bundle import (
+    BUNDLE_PREFIX,
+    CONTAINER_AGENT_ROOT,
+    GIT_BUNDLE_PREFIX,
+    ContainerLibc,
+    agent_bundle,
+    agent_cache_directory,
+    git_agent_bundle,
+)
+from reef.harness.harbor.deps import DEP_DIR, DEP_PATH, PRIVATE_DEP_DIR, install_deps, runtime_command
 from reef.harness.harbor.node_runtime import (
+    MUSL_CHECK,
     PLATFORM_COMMAND,
     node_archive,
     node_build_name,
@@ -54,11 +65,19 @@ from reef.harness.harbor.node_runtime import (
     node_cpu,
 )
 from reef.harness.harbor.rollouts import COMMAND_FILE
-from reef.harness.harbor.uv_runtime import uv_archive, uv_build_name, uv_cache_directory
+from reef.harness.harbor.uv_runtime import (
+    glibc_version,
+    python_pip_platform,
+    relay_python_archive,
+    uv_archive,
+    uv_build_name,
+    uv_cache_directory,
+)
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import write_rendered
 from reef.harness.runs.trajectory import reader_for
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 logger = logging.getLogger(__name__)
 
@@ -72,30 +91,35 @@ SESSIONS_DIR = "sessions"
 #: The ATIF document of the run under the agent's log directory, and the pattern of it and its continuations.
 TRAJECTORY_FILE = "trajectory.json"
 TRAJECTORY_FILES = "trajectory*.json"
+#: Harbor's time limit for the setup of an adapter's agent. The first setup on a host also builds the agent's bundle
+#: there, which can take minutes, and Harbor's default of 360 s counts that time too. Harbor gives its own Hermes agent
+#: the same 1200 s.
+AGENT_SETUP_TIMEOUT_SECONDS = 1200.0
 #: The install kinds an agent can have in a task's container.
 CONTAINER_INSTALL_KINDS = frozenset({"npm", "uv", "git"})
 #: Where Reef puts uv in a task's container, under the agent user's own home.
 CONTAINER_UV = "$HOME/.local/bin/uv"
-#: Where a git install keeps its checkout (``src``) and its venv (``venv``) in a task's container.
-CONTAINER_GIT_AGENT = "$HOME/.reef-agent"
+#: Where a git agent's checkout (``src``) and venv (``venv``) live in a task's container, outside the user's home.
+CONTAINER_GIT_AGENT = f"{CONTAINER_AGENT_ROOT}/{GIT_BUNDLE_PREFIX}"
+#: Where the standalone Python 3.12 that Reef uploads lives in a task's container, and where its archive waits.
+CONTAINER_PYTHON = f"{CONTAINER_AGENT_ROOT}/python"
+CONTAINER_PYTHON_ARCHIVE = "/tmp/reef-python.tar.gz"
 #: Where an npm agent lives in a task's container: ``npm`` is the npm prefix of the bundle that Reef uploads, and
 #: ``node`` the Node that Reef uploads into a glibc image. It is outside the user's home, which a task can keep small.
-CONTAINER_NPM_ROOT = "/opt/reef"
-CONTAINER_NPM_PREFIX = f"{CONTAINER_NPM_ROOT}/{BUNDLE_PREFIX}"
-#: The shell test that passes on a musl image, such as Alpine, as Harbor's own npm agents test it. musl's ldd
-#: prints its version and exits 1, so its exit code is dropped: with pipefail it would fail the pipe.
-MUSL_CHECK = "{ ldd --version 2>&1 || true; } | grep -qi musl || [ -f /etc/alpine-release ]"
+CONTAINER_NPM_PREFIX = f"{CONTAINER_AGENT_ROOT}/{BUNDLE_PREFIX}"
 #: Where a glibc image gets the Node that Reef uploads, and where the uploaded archives wait for their unpacking.
-CONTAINER_NODE = f"{CONTAINER_NPM_ROOT}/node"
+CONTAINER_NODE = f"{CONTAINER_AGENT_ROOT}/node"
 CONTAINER_NODE_ARCHIVE = "/tmp/reef-node.tar.gz"
 CONTAINER_AGENT_ARCHIVE = "/tmp/reef-agent.tar.gz"
 #: The shell command that succeeds when the container's ``python3`` can run the bridge's relay and its client.
-RELAY_PYTHON_CHECK = "python3 -c 'import sys; sys.exit(sys.version_info < (3, 7))'"
+RELAY_PYTHON_CHECK = DEP_RUNTIMES["python3"].check
 #: The shell command that drops ``SSL_CERT_DIR`` when it names no directory. uv trusts no certificate then, and it
 #: uses its own certificates without the variable. Modal sets the variable also for an image with no certificates.
 UV_CERTIFICATES = '{ [ -d "${SSL_CERT_DIR:-/}" ] || unset SSL_CERT_DIR; }'
 #: Where Reef uploads the uv archive in a task's container, until uv is installed.
 CONTAINER_UV_ARCHIVE = "/tmp/reef-uv.tar.gz"
+#: Manifest written into a pre-baked container image so ``AdapterAgent`` skips uploading and unpacking runtimes.
+PREBAKED_MANIFEST_FILE = f"{CONTAINER_AGENT_ROOT}/prebaked.json"
 #: The shell command that puts an npm agent on the PATH: the agent's commands, then the uploaded Node. A musl image
 #: has no uploaded Node, and the Node of its packages is on the PATH already.
 NPM_AGENT_PATH = f'export PATH="{CONTAINER_NPM_PREFIX}/bin:{CONTAINER_NODE}/bin:$PATH"'
@@ -110,6 +134,39 @@ BRIDGE_RETRY_SECONDS = 1.0
 BRIDGE_FAILURE_SECONDS = 300.0
 #: How long the bridge waits for the relay to answer after it starts.
 RELAY_READY_SECONDS = 60.0
+
+
+def prebaked_manifest(
+    install_kind: str,
+    *,
+    package: str = "",
+    version: str = "",
+    binary: str = "",
+    repository: str = "",
+    ref: str = "",
+    packages: Sequence[str] = (),
+    commands: Mapping[str, str] | None = None,
+    extras: Sequence[str] = (),
+    overrides: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Return the canonical manifest describing a pre-baked container runtime and agent layer."""
+    if install_kind == "uv":
+        return {"install_kind": "uv", "version": version}
+    if install_kind == "git":
+        manifest: dict[str, Any] = {"install_kind": "git", "repository": repository, "ref": ref, "binary": binary}
+        if extras:
+            manifest["extras"] = list(extras)
+        if overrides:
+            manifest["overrides"] = list(overrides)
+        return manifest
+    return {
+        "install_kind": "npm",
+        "package": package,
+        "version": version,
+        "binary": binary,
+        "packages": list(packages),
+        "commands": dict(sorted((commands or {}).items())),
+    }
 
 
 def can_run_in_task_container(descriptor: AdapterDescriptor) -> bool:
@@ -173,10 +230,22 @@ class BridgedAgent(BaseInstalledAgent):
     """An installed agent with a loopback tunnel to the trial's capture proxy.
 
     Values: ``bridge_port`` is the proxy port on the worker or None for direct access.
-    Purpose: share the relay and its lifetime between adapter trees and local ACP releases.
+    The deps tuple holds the supported command names requested by the adapter and artifact, and private_deps the
+    runtimes that Reef's own configuration of the agent starts from ``PRIVATE_DEP_DIR``.
+    Purpose: share dependency setup and the relay between adapter trees and local ACP releases.
     """
 
     bridge_port: int | None
+
+    def __init__(self, *args: Any, deps: Sequence[str] = (), private_deps: Sequence[str] = (), **kwargs: Any) -> None:
+        self.deps = tuple(deps)
+        self.private_deps = tuple(private_deps)
+        super().__init__(*args, **kwargs)
+
+    @override
+    async def setup(self, environment: BaseEnvironment) -> None:
+        await install_deps(environment, self.deps, self.private_deps)
+        await super().setup(environment)
 
     async def relay_python(self, environment: BaseEnvironment) -> str:
         """Return the sandbox Python for the relay. An agent that installs Python can override this."""
@@ -195,12 +264,19 @@ class BridgedAgent(BaseInstalledAgent):
             return
         tunnel_port = RELAY_TUNNEL_PORT + 1 if self.bridge_port == RELAY_TUNNEL_PORT else RELAY_TUNNEL_PORT
         await self.exec_as_agent(environment, command=f"mkdir -p {RELAY_DIR}/replies && chmod 700 {RELAY_DIR}")
-        await environment.upload_file(Path(sandbox_relay.__file__), f"{RELAY_DIR}/relay.py")
-        await environment.upload_file(Path(bridge_client.__file__), f"{RELAY_DIR}/client.py")
         with tempfile.TemporaryDirectory(prefix="reef-relay-") as staging:
             secret_file = Path(staging) / "secret"
             secret_file.write_text(secrets.token_hex(16), encoding="utf-8")
-            await environment.upload_file(secret_file, f"{RELAY_DIR}/secret")
+            # Wait for all uploads before removing staging so a sibling cannot lose secret_file mid-upload.
+            results = await asyncio.gather(
+                environment.upload_file(Path(sandbox_relay.__file__), f"{RELAY_DIR}/relay.py"),
+                environment.upload_file(Path(bridge_client.__file__), f"{RELAY_DIR}/client.py"),
+                environment.upload_file(secret_file, f"{RELAY_DIR}/secret"),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
         python = await self.relay_python(environment)
         await self.exec_as_agent(
             environment,
@@ -328,7 +404,7 @@ class AdapterAgent(BridgedAgent):
 
     Values: ``package`` and ``version`` name the package to install, and
     ``install_kind`` its channel: ``npm``, ``uv`` for uv itself, or ``git``
-    for a checkout of ``repository`` at ``ref``, installed editable into a venv;
+    for a checkout of ``repository`` at ``ref``, installed editable into a venv with ``extras``;
     ``binary`` is the command the package installs; ``argv`` is the adapter's
     ``run.task`` argument template, with ``{task}`` slots; ``task_on_stdin``
     leaves the ``{task}`` tokens out and hands the agent the instruction
@@ -346,8 +422,8 @@ class AdapterAgent(BridgedAgent):
     it while the command runs (:meth:`bridged`). ``packages`` and
     ``commands`` are the npm install's more packages and commands, which an
     npm agent's bundle holds (``agent_bundle``).
-    Purpose: :func:`run_harbor_task` names this class in the agent spec of a
-    Harbor trial; Harbor builds it with these keyword arguments.
+    Purpose: it is the base of ``TreeAgent``, which the agent spec of a Harbor
+    trial names (``tree_agent``); Harbor builds it with these keyword arguments.
     """
 
     #: Harbor refuses a task with a ``skills_dir`` for an agent that does not declare this. ``run`` copies the
@@ -376,6 +452,8 @@ class AdapterAgent(BridgedAgent):
         task_on_stdin: bool = False,
         packages: Sequence[str] = (),
         commands: Mapping[str, str] | None = None,
+        extras: Sequence[str] = (),
+        overrides: Sequence[str] = (),
         **kwargs: Any,
     ) -> None:
         super().__init__(logs_dir, version=version, **kwargs)
@@ -386,6 +464,8 @@ class AdapterAgent(BridgedAgent):
             raise ValueError("a git install needs a repository and a ref")
         self.install_kind = install_kind
         self.repository = repository
+        self.extras = tuple(extras)
+        self.overrides = tuple(overrides)
         self.ref = ref
         self.task_skills = task_skills
         self.bridge_port = bridge_port
@@ -414,24 +494,107 @@ class AdapterAgent(BridgedAgent):
             return f'"{CONTAINER_GIT_AGENT}/venv/bin/{self.binary}" --version'
         return f"{NPM_AGENT_PATH}; {shlex.quote(self.binary)} --version"
 
+    def prebaked_spec(self) -> dict[str, Any]:
+        """Return the pre-baked runtime manifest matching this agent's pinned configuration."""
+        return prebaked_manifest(
+            self.install_kind,
+            package=self.package,
+            version=str(self._version),
+            binary=self.binary,
+            repository=self.repository,
+            ref=self.ref,
+            packages=self.packages,
+            commands=self.commands,
+            extras=self.extras,
+            overrides=self.overrides,
+        )
+
+    async def has_prebaked_runtime(self, environment: BaseEnvironment) -> bool:
+        """Return True when the container already holds this agent's exact pre-baked runtime and binary."""
+        marker = shlex.quote(PREBAKED_MANIFEST_FILE)
+        if self.install_kind == "uv":
+            check = f'[ -x "{CONTAINER_UV}" ] && cat {marker}'
+        elif self.install_kind == "git":
+            check = (
+                f'[ -x "{CONTAINER_GIT_AGENT}/venv/bin/{self.binary}" ] && '
+                f'[ -x "{CONTAINER_PYTHON}/bin/python3" ] && cat {marker}'
+            )
+        else:
+            check = f"{NPM_AGENT_PATH} && command -v {shlex.quote(self.binary)} >/dev/null && cat {marker}"
+        result = await environment.exec(command=check)
+        if result.return_code != 0:
+            return False
+        output = (result.stdout or "").strip()
+        if not output:
+            return False
+        try:
+            found = json.loads(output)
+        except json.JSONDecodeError:
+            return False
+        return isinstance(found, dict) and found == self.prebaked_spec()
+
     @override
     async def install(self, environment: BaseEnvironment) -> None:
         if self.install_kind == "uv":
             await self.install_uv(environment, str(self._version))
         elif self.install_kind == "git":
-            # A git install needs git. A task image without it gets it from its package manager, as Harbor's own
-            # agents do.
-            await self.ensure_system_dependencies(environment, ("git",))
-            uv = get_adapter("python").install
-            if uv is None:
-                raise ProgramLaunchError("the python adapter declares no uv install for a git install")
-            await self.install_uv(environment, uv.version)
-            await self.exec_as_agent(environment, command=self.git_install_command())
+            await self.install_git_agent(environment)
         else:
             await self.install_npm_agent(environment)
 
+    async def install_git_agent(self, environment: BaseEnvironment) -> None:
+        """Put the git agent and standalone Python under ``CONTAINER_AGENT_ROOT`` from bundles built on the host.
+
+        Reef clones the pinned ref and installs its dependencies on the host for the container's CPU and C library
+        (``git_agent_bundle``), and uploads the standalone Python for that platform (``relay_python_archive``), so the
+        container needs no git, no download tool, and no name resolution. Skips all work if the container image
+        already holds the matching pre-baked runtime manifest.
+        """
+        if await self.has_prebaked_runtime(environment):
+            return
+        musl = (await environment.exec(command=MUSL_CHECK)).return_code == 0
+        if musl:
+            machine = ((await environment.exec(command="uname -m")).stdout or "").strip()
+            pip_platform = python_pip_platform(machine, musl=True)
+        else:
+            platform = (await environment.exec(command=PLATFORM_COMMAND)).stdout or ""
+            machine, glibc = glibc_version(platform)
+            pip_platform = python_pip_platform(machine, musl=False, glibc=glibc)
+        py_archive, bundle = await asyncio.gather(
+            asyncio.to_thread(relay_python_archive, machine, musl, uv_cache_directory()),
+            asyncio.to_thread(
+                git_agent_bundle,
+                self.repository,
+                self.ref,
+                self.binary,
+                pip_platform,
+                agent_cache_directory(),
+                extras=self.extras,
+                overrides=self.overrides,
+            ),
+        )
+        await asyncio.gather(
+            environment.upload_file(py_archive, CONTAINER_PYTHON_ARCHIVE),
+            environment.upload_file(bundle, CONTAINER_AGENT_ARCHIVE),
+        )
+        root = shlex.quote(CONTAINER_AGENT_ROOT)
+        await self.exec_as_root(
+            environment,
+            command=(
+                f"set -euo pipefail; mkdir -p {root} && rm -rf {CONTAINER_PYTHON} {CONTAINER_GIT_AGENT} && "
+                f"tar -xzf {CONTAINER_PYTHON_ARCHIVE} -C {root} && tar -xzf {CONTAINER_AGENT_ARCHIVE} -C {root} && "
+                f"rm -f {CONTAINER_PYTHON_ARCHIVE} {CONTAINER_AGENT_ARCHIVE}"
+            ),
+        )
+        await self.exec_as_agent(
+            environment,
+            command=(
+                f'set -euo pipefail; {UV_CERTIFICATES}; "{CONTAINER_GIT_AGENT}/venv/bin/{self.binary}" --version'
+            ),
+        )
+
     async def install_npm_agent(self, environment: BaseEnvironment) -> None:
-        """Put the npm agent under ``CONTAINER_NPM_ROOT`` in the container, from a bundle that Reef built on its host.
+        """Put the npm agent under ``CONTAINER_AGENT_ROOT`` in the container, from a bundle that Reef built on its host.
 
         npm on the host installed the package for the container's CPU and C library (``agent_bundle``), so the
         container reaches no package registry: a task can break its network. The container unpacks the bundle and
@@ -439,12 +602,25 @@ class AdapterAgent(BridgedAgent):
         uploads. The Node builds for musl need libraries that a bare musl image lacks, so a musl image uses the Node
         of its packages.
         """
-        root = shlex.quote(CONTAINER_NPM_ROOT)
+        if await self.has_prebaked_runtime(environment):
+            return
+        root = shlex.quote(CONTAINER_AGENT_ROOT)
         if (await environment.exec(command=MUSL_CHECK)).return_code == 0:
             libc: ContainerLibc = "musl"
             cpu = node_cpu((await environment.exec(command="uname -m")).stdout or "")
             await self.ensure_system_dependencies(environment, ("nodejs", "npm"))
             unpack_node = f"mkdir -p {root}"
+            bundle = await asyncio.to_thread(
+                agent_bundle,
+                self.package,
+                str(self._version),
+                cpu,
+                libc,
+                agent_cache_directory(),
+                self.packages,
+                self.commands,
+            )
+            await environment.upload_file(bundle, CONTAINER_AGENT_ARCHIVE)
         else:
             libc = "glibc"
             platform = (await environment.exec(command=PLATFORM_COMMAND)).stdout or ""
@@ -452,30 +628,36 @@ class AdapterAgent(BridgedAgent):
             # old for the official build.
             name = node_build_name(platform)
             cpu = node_cpu(platform.splitlines()[0])
-            archive = await asyncio.to_thread(node_archive, name, node_cache_directory())
-            await environment.upload_file(archive, CONTAINER_NODE_ARCHIVE)
+            archive, bundle = await asyncio.gather(
+                asyncio.to_thread(node_archive, name, node_cache_directory()),
+                asyncio.to_thread(
+                    agent_bundle,
+                    self.package,
+                    str(self._version),
+                    cpu,
+                    libc,
+                    agent_cache_directory(),
+                    self.packages,
+                    self.commands,
+                ),
+            )
+            await asyncio.gather(
+                environment.upload_file(archive, CONTAINER_NODE_ARCHIVE),
+                environment.upload_file(bundle, CONTAINER_AGENT_ARCHIVE),
+            )
             unpack_node = (
                 f"mkdir -p {CONTAINER_NODE} && "
                 f"tar -xzf {CONTAINER_NODE_ARCHIVE} -C {CONTAINER_NODE} --strip-components=1"
             )
-        bundle = await asyncio.to_thread(
-            agent_bundle,
-            self.package,
-            str(self._version),
-            cpu,
-            libc,
-            agent_cache_directory(),
-            self.packages,
-            self.commands,
-        )
-        await environment.upload_file(bundle, CONTAINER_AGENT_ARCHIVE)
         # Root unpacks under a directory that every user reads; the agent user may have a small home or none.
         await self.exec_as_root(
             environment,
             command=(
                 f"set -euo pipefail; {unpack_node} && tar -xzf {CONTAINER_AGENT_ARCHIVE} -C {root} && "
                 f"{NPM_AGENT_PATH} && node --version && "
-                f"npm rebuild --global --prefix={CONTAINER_NPM_PREFIX} --no-audit --no-fund && "
+                # Task npm settings such as NPM_CONFIG_IGNORE_SCRIPTS belong to the task alone.
+                f'env -i HOME={root} PATH="$PATH" npm rebuild --global --prefix={CONTAINER_NPM_PREFIX} '
+                "--ignore-scripts=false --no-audit --no-fund && "
                 f"rm -f {CONTAINER_NODE_ARCHIVE} {CONTAINER_AGENT_ARCHIVE}"
             ),
         )
@@ -489,6 +671,8 @@ class AdapterAgent(BridgedAgent):
         Reef downloads the build of the container's machine on its own host and uploads it, so the container needs
         no download tool. The build is static: it runs on a glibc image and on a musl image.
         """
+        if await self.has_prebaked_runtime(environment):
+            return
         machine = await environment.exec(command="uname -m")
         name = uv_build_name(version, machine.stdout or "")
         archive = await asyncio.to_thread(uv_archive, name, uv_cache_directory())
@@ -529,7 +713,6 @@ class AdapterAgent(BridgedAgent):
         arguments = " ".join(
             shlex.quote(token.replace("{root}", CONTAINER_ROOT).replace("{task}", instruction)) for token in argv
         )
-        assignments = " ".join(shlex.quote(f"{name}={value}") for name, value in self.env.items())
         # The agent resolves from the user's own home before the run environment moves HOME to the root. uv keeps
         # its cache and Pythons there too, so the program's dependencies install once per container.
         if self.install_kind == "git":
@@ -541,6 +724,13 @@ class AdapterAgent(BridgedAgent):
             )
         else:
             find_agent = f'{NPM_AGENT_PATH} && agent="$(command -v {shlex.quote(self.binary)})"'
+        env = dict(self.env)
+        if self.deps:
+            if "PATH" in env:
+                env["PATH"] = f"{DEP_DIR}:{env['PATH']}"
+            else:
+                find_agent += f" && {DEP_PATH}"
+        assignments = " ".join(shlex.quote(f"{name}={value}") for name, value in env.items())
         command = f'{find_agent} && env {assignments} "$agent" {arguments} <{stdin}'
         async with self.bridged(environment):
             result = await environment.exec(command=command, timeout_sec=int(self.timeout_s))
@@ -560,38 +750,30 @@ class AdapterAgent(BridgedAgent):
 
     @override
     async def relay_python(self, environment: BaseEnvironment) -> str:
-        """The command that runs the relay: the container's ``python3`` when it is Python 3.7 or later, which the
-        relay needs, else the path of a Python 3.12 that uv installs. The agent installs uv at the python adapter's
-        pin unless it is the agent's own install. ``RuntimeError`` when uv cannot install the Python."""
+        """Use the image's Python or installed container Python when possible, else stage a private interpreter."""
         if (await environment.exec(command=RELAY_PYTHON_CHECK)).return_code == 0:
-            return "python3"
-        if self.install_kind not in ("uv", "git"):
-            install = get_adapter("python").install
-            if install is None:
-                raise ProgramLaunchError("the python adapter declares no uv install for the bridge's relay")
-            await self.install_uv(environment, install.version)
-        # One install, with its error, in place of a download at each call of the relay and of its client.
-        found = await self.exec_as_agent(
+            return "python3 -I"
+        if "python3" in (*self.deps, *self.private_deps):
+            # The setup uploaded the same build already.
+            return f"{runtime_command('python3')} -I"
+        container_python = f"{CONTAINER_PYTHON}/bin/python3"
+        container_check = (
+            f'[ -x "{container_python}" ] && '
+            f'"{container_python}" -I -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"'
+        )
+        if (await environment.exec(command=container_check)).return_code == 0:
+            return f'"{container_python}" -I'
+        machine = (await environment.exec(command="uname -m")).stdout or ""
+        musl = (await environment.exec(command=MUSL_CHECK)).return_code == 0
+        archive = await asyncio.to_thread(relay_python_archive, machine.strip(), musl, uv_cache_directory())
+        packed = f"{RELAY_DIR}/python.tar.gz"
+        await environment.upload_file(archive, packed)
+        python = f"{RELAY_DIR}/python/bin/python3 -I"
+        await self.exec_as_agent(
             environment,
-            command=(
-                f'set -euo pipefail; {UV_CERTIFICATES}; "{CONTAINER_UV}" python install --quiet 3.12 && '
-                f'"{CONTAINER_UV}" python find --no-project 3.12'
-            ),
+            command=f"tar -xzf {packed} -C {RELAY_DIR} && rm -f {packed} && {python} --version",
         )
-        return shlex.quote((found.stdout or "").strip().splitlines()[-1])
-
-    def git_install_command(self) -> str:
-        """The shell command that installs the agent from a checkout at the pinned ref, as Reef does on a person's
-        machine (``reef.harness.runs.vendor_install``): editable into a venv, without the checkout's ``.git``. uv
-        that ``install`` put in the container builds the venv with Python 3.12."""
-        source, venv = f"{CONTAINER_GIT_AGENT}/src", f"{CONTAINER_GIT_AGENT}/venv"
-        return (
-            f'set -euo pipefail; {UV_CERTIFICATES}; rm -rf "{CONTAINER_GIT_AGENT}" && '
-            f"git clone --quiet --depth 1 --branch {shlex.quote(self.ref)} {shlex.quote(self.repository)} "
-            f'"{source}" && rm -rf "{source}/.git" && "{CONTAINER_UV}" venv --quiet --python 3.12 "{venv}" && '
-            f'"{CONTAINER_UV}" pip install --quiet --python "{venv}/bin/python" -e "{source}" && '
-            f'"{venv}/bin/{self.binary}" --version'
-        )
+        return python
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
@@ -650,16 +832,66 @@ class TreeAgent(AdapterAgent):
     ) -> None:
         descriptor = get_adapter(adapter)
         binding = ModelBinding(base_url, model, api_key, api).with_env_limits(kwargs.get("extra_env") or {})
+        servers, private_deps = with_private_runtimes(kwargs.get("mcp_servers") or ())
         files = render_tree(
             HarnessTree.read(Path(tree_dir)),
             descriptor,
             binding.config_overlays(descriptor),
-            task_overlays=task_mcp_overlays(descriptor, kwargs.get("mcp_servers") or ()),
+            task_overlays=task_mcp_overlays(descriptor, servers),
         )
         write_rendered(descriptor, files, Path(files_dir), CONTAINER_ROOT)
         if bridge:
             kwargs["bridge_port"] = urllib.parse.urlparse(base_url).port
-        super().__init__(logs_dir, files_dir=files_dir, **kwargs)
+        super().__init__(logs_dir, files_dir=files_dir, private_deps=private_deps, **kwargs)
+
+
+def merge_mcp_servers(
+    task: Sequence[Mapping[str, Any]], toolsets: Sequence[Sequence[Mapping[str, Any]]]
+) -> list[dict[str, Any]]:
+    """Combine Harbor MCP server entries in task order, then toolset order, for a copy of a task.
+
+    Each toolset contains at least one entry. Raise ``ValueError`` for invalid server entries, unknown fields,
+    unsupported headers and empty or repeated names. The caller must trust the commands as it trusts task code.
+    The adapter checks transport support after the caller applies any transport conversions.
+    """
+    if any(not servers for servers in toolsets):
+        raise ValueError("A toolset needs at least one MCP server")
+    result: list[dict[str, Any]] = []
+    names: set[str] = set()
+    for servers in (task, *toolsets):
+        for entry in servers:
+            if not isinstance(entry, Mapping) or not set(entry) <= MCPServerConfig.model_fields.keys():
+                raise ValueError("Expected a Harbor MCP server entry")
+            try:
+                server = MCPServerConfig.model_validate(entry)
+            except ValueError:
+                raise ValueError("Invalid MCP server configuration") from None
+            if server.headers:
+                raise ValueError("Harness adapters do not support MCP headers")
+            if not server.name.strip() or server.name in names:
+                raise ValueError(f"Empty or duplicate MCP server name: {server.name!r}")
+            names.add(server.name)
+            result.append(server.model_dump(exclude_none=True, exclude={"headers"}))
+    return result
+
+
+def with_private_runtimes(servers: Sequence[MCPServerConfig]) -> tuple[list[MCPServerConfig], tuple[str, ...]]:
+    """``servers`` with each stdio command that names a runtime of ``DEP_RUNTIMES`` replaced by its launcher, and the
+    names of those runtimes.
+
+    A task's image can lack ``python3``, and an agent drops a server that does not start without failing its run. The
+    launcher prefers the image's own runtime.
+    """
+    started = [
+        (
+            server.model_copy(update={"command": f"{PRIVATE_DEP_DIR}/{server.command}"})
+            if server.transport == "stdio" and server.command in DEP_RUNTIMES
+            else server
+        )
+        for server in servers
+    ]
+    names = (server.command for server in servers if server.transport == "stdio" and server.command in DEP_RUNTIMES)
+    return started, tuple(dict.fromkeys(names))
 
 
 def task_mcp_overlays(
@@ -689,8 +921,12 @@ def task_mcp_overlays(
 
 __all__ = [
     "CONTAINER_ROOT",
+    "PREBAKED_MANIFEST_FILE",
     "AdapterAgent",
     "TreeAgent",
     "can_run_in_task_container",
+    "merge_mcp_servers",
+    "prebaked_manifest",
     "task_mcp_overlays",
+    "with_private_runtimes",
 ]

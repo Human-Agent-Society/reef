@@ -1,191 +1,377 @@
 Python protocols
 ================
 
-``reef.protocol`` defines the Python values that a recipe and a learning algorithm share.
-A recipe can turn a reported run into a training example, group examples into a job and decide
-whether to accept the result. You can test each decision on your laptop.
+``reef.protocol`` defines the Python values of one training job. The author of a `built-in algorithm
+<../developer-guide/write-an-algorithm.rst>`__ reads them: ``prepare_job`` gets a `JobData`_ and turns its samples into
+what the loss needs.
 
-.. container:: config
+.. list-table::
+   :header-rows: 1
 
-   ``reef.protocol.records``
-       `Read a model call or a report <#records>`__
+   * - Module
+     - What you do with it
+     - Classes and functions
+   * - ``reef.protocol.training``
+     - `Read the inputs of a job <#training>`__
+     - `JobData`_, `TrainingRequest`_, `trajectories`_, `trajectory_groups`_
+   * - ``reef.protocol.samples``
+     - `Read one sample <#samples>`__
+     - `TrajectorySample`_, `TaskSample`_
 
-   ``reef.protocol.reports``
-       `Define the feedback your recipe needs <#reports>`__
+The script of a recipe does not import this package. It uses ``reef_client.recipe`` (`Recipe script API
+<recipe-script-api.rst>`__). `What a script sets, and where the algorithm finds it`_ connects the two.
 
-   ``reef.protocol.samples``
-       `Choose which examples to keep <#samples>`__
+The modules use only the Python standard library, so you can test an algorithm's decisions without a server, a model or
+a GPU. Use Python 3.12 or newer in a `Reef checkout <../contributing/development.rst#setup>`__. Run each example on its
+own from the repository root.
 
-   ``reef.protocol.training``
-       `Read the inputs to one job <#training>`__
-
-   ``reef.protocol.evaluation``
-       `Decide whether to accept a version <#evaluation>`__
-
-Use Python 3.12 or newer in a `Reef checkout <../getting-started/installation.rst#install-reef-on-a-laptop>`__.
-Run each example independently from the repository root. The modules use only the Python standard library.
-The examples need no server, model or GPU.
-
-Records
--------
-
-An ``AgentRecord`` describes one event. Read ``request_type`` to distinguish a model call
-(``RequestType.INFERENCE``) from feedback (``RequestType.REPORT``).
-
-- ``agent_record_id`` is this event's receipt. A report has its own receipt.
-  Its ``references`` identify the last call of each trajectory it grades.
-- ``payload`` holds the original data. For a report, the recipe can parse it into a typed ``Report``.
-- ``artifact_id`` identifies the version that answered a call when known. It can be ``None``.
-
-In a `report-based recipe <../user-guide/recipes/recipe-classes.rst#samples>`__, read the report record
-from ``context.report`` and the calls from ``context.inferences``.
-
-Reports
--------
-
-Suppose a coding agent reports whether its tests passed and which suite it ran.
-Declare the fields you need on a frozen ``Report`` subclass. Reef reads ``score`` at the top level
-and other declared fields under ``metadata``.
-
-.. code:: python
-
-   from dataclasses import dataclass
-
-   from reef.protocol.records import AgentRecord, RequestType
-   from reef.protocol.reports import Report
-
-
-   @dataclass(frozen=True)
-   class TestResult(Report):
-       score: float
-       suite: str
-
-
-   record = AgentRecord.create(
-       scenario="coding",
-       request_type=RequestType.REPORT,
-       payload={
-           "references": ["call-17"],
-           "score": 0,
-           "metadata": {"suite": "parser"},
-       },
-   )
-   result = TestResult.from_dict(record.payload)
-   print(record.references[0], result.suite, result.score)
-
-.. code:: text
-
-   call-17 parser 0.0
-
-Remove ``suite`` and ``from_dict`` raises ``ReportValidationError``. A field without a default is required.
-A score of zero is valid feedback. The recipe decides whether to train on it.
-
-Use ``TestResult.json_schema()`` to inspect the accepted fields. Use ``result.to_dict(references=record.references)``
-to build a report body. Sending the body requires real receipts from the scenario.
-See `report field types and validation <../user-guide/recipes/recipe-classes.rst#report>`__.
-
-Samples
--------
-
-A ``Sample`` is one example. Choose the type by what the algorithm will do with it.
-
-- Use ``TrajectorySample`` to learn from an existing run. Its ``trajectory`` is an ATIF document
-  with an ``ATIF-v`` version, an ``agent`` object and nonempty ``steps``.
-  Set ``group_id`` when the algorithm compares related runs.
-- Use ``TaskSample`` to have the algorithm run a task. Its ``task_path`` points to a Harbor directory.
-  ``metadata`` describes the task. ``files`` can identify a stored copy through ``TaskFiles``.
-- Both types can carry ``source_agent_record_ids`` to identify the records they came from.
-
-Import the base class for your method from ``reef.samples``. The method determines what you return.
-
-- For one report, implement ``ReportSamples.make_sample(context)``.
-  Return one ``Sample`` or use ``SkippedReport(reason)`` from ``reef.samples``.
-- For a record set, implement ``Samples.make_samples(record_set)``.
-  Pass a nonempty tuple to ``SampleResult.ready(samples)`` or return ``SampleResult.skipped()``.
-
-See `how to skip a valid report <../developer-guide/write-a-recipe.rst#the-samples>`__.
-If you `generate tasks <../user-guide/recipes/generated-tasks.rst>`__, import generator types
-from ``reef.protocol.samples.generator``. A ``TaskGenerationRequest`` carries the source material.
-A ``TaskRollout`` describes one attempt to solve a generated task.
+Each class here is a frozen dataclass: a constructor checks its arguments, and code cannot assign a field afterwards.
+``MessageError`` of ``reef.protocol.base`` is a ``ValueError``.
 
 Training
 --------
 
-``JobData`` groups the samples for one training job in training order. Its ``data_id`` identifies the
-input data. When a user requested the job, ``request`` can carry a ``TrainingRequest`` with the requested
-change and parameters. Check for ``None`` before reading it.
+A training job trains the samples of one `JobData`_ value. The training service reads the parameters of the job
+separately, such as its ``objective``.
 
-For example, a method can ask the model to try a parser task again. This local test builds the input
-without opening the task directory or submitting a job.
+JobData
+~~~~~~~
+
+Holds the samples of one job, in training order. An algorithm's `prepare_job
+<../developer-guide/write-an-algorithm.rst#the-smallest-algorithm>`__ reads it.
+
+.. code-block:: python
+
+   JobData(data_id: str, samples: tuple[Sample, ...] = (), *, request: TrainingRequest | None = None)
+
+.. list-table::
+   :header-rows: 1
+
+   * - Argument
+     - Type
+     - Default
+     - Meaning
+   * - ``data_id``
+     - ``str``
+     - Required
+     - The ID of the data. Reef assigns it.
+   * - ``samples``
+     - ``tuple[Sample, ...]``
+     - ``()``
+     - The samples. ``Sample`` is ``TrajectorySample | TaskSample``. One job trains trajectories or tasks, not both.
+   * - ``request``
+     - ``TrainingRequest | None``
+     - ``None``
+     - The request that asked for the job. Check for ``None`` before you read it.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Member
+     - Result
+   * - ``sample_count``
+     - The number of samples
+   * - ``sample_kind``
+     - ``"trajectory"``, ``"task"``, or ``None`` without samples
+   * - ``modalities``
+     - A ``frozenset`` with ``"text"``, and with ``"image"`` when a trajectory holds an image
+   * - ``to_dict()``, ``JobData.from_dict(value)``
+     - The value as a JSON object, and back
+
+A long run can train as several segments. Each segment is then a sample of its own, after the one before it, and
+``training["segment"]`` has its ``index`` and the ``count`` of the run's segments.
+
+For example, this code makes the data of a job of two runs, and computes how much better each run was than their mean:
 
 .. code:: python
 
-   from pathlib import Path
+   from reef.protocol.samples import TrajectorySample
+   from reef.protocol.training import JobData, trajectories
 
-   from reef.protocol.samples import TaskSample
-   from reef.protocol.training import JobData, TrainingRequest
 
-   task = TaskSample(Path("tasks/parser"), source_agent_record_ids=("call-17",))
-   request = TrainingRequest(text="Handle empty files", session="s1", artifact_id="v1")
-   data = JobData("coding:request:1", (task,), request=request)
-   print(data.sample_kind, data.sample_count, data.request.text)
+   def run(reward: float) -> TrajectorySample:
+       step = {"step_id": 1, "source": "user", "message": "Fix the parser"}
+       extra = {"reef": {"reward": reward}}
+       return TrajectorySample({"schema_version": "ATIF-v1.7", "agent": {}, "steps": [step], "extra": extra})
+
+
+   data = JobData("coding:data:1", (run(0.0), run(1.0)))
+   rewards = [sample.metadata["reward"] for sample in trajectories(data)]
+   mean = sum(rewards) / data.sample_count
+   print(data.sample_kind, [reward - mean for reward in rewards])
 
 .. code:: text
 
-   task 1 Handle empty files
+   trajectory [-0.5, 0.5]
 
-Keep tasks and trajectories in separate jobs. For a trajectory algorithm, ``trajectories(data)``
-returns the examples in order and raises ``TypeError`` on a task. ``trajectory_groups(data)``
-also requires a ``group_id`` on every example and contiguous rows for each group.
+.. list-table::
+   :header-rows: 1
 
-A weight algorithm's `prepare_job <../developer-guide/write-an-algorithm.rst#the-smallest-algorithm>`__
-reads ``JobData`` and returns a training signal. After the job ends, ``JobOutcome`` describes its
-``finished`` or ``failed`` event and metrics. A failed job also carries a nonempty ``error`` string.
+   * - Error
+     - Cause
+   * - ``ValueError``
+     - ``data_id`` is empty; ``sample_kind`` reads data with both kinds; ``from_dict`` reads a malformed object
+   * - ``TypeError``
+     - ``samples`` is not a tuple of samples, or ``request`` is not a ``TrainingRequest``
 
-Evaluation
-----------
+TrainingRequest
+~~~~~~~~~~~~~~~
 
-An ``Evaluation`` decides whether to accept a trained version. Implement ``accepts(scores)``
-using only the supplied ``VersionScores``. This rule accepts a mean of at least 0.5.
+Holds the request that asked for a job: a ``reef.train`` of a script, or a `training request
+<http-api-training.rst#post-reef-train>`__ of a client.
+
+.. code-block:: python
+
+   TrainingRequest(text: str, session: str, artifact_id: str, id: str = "",
+                   requires: tuple[Mapping[str, str], ...] = (), *, parameters: Mapping[str, Any] = {},
+                   train_from: str | None = None, isolated: bool = False)
+
+.. list-table::
+   :header-rows: 1
+
+   * - Argument
+     - Type
+     - Default
+     - Meaning
+   * - ``text``
+     - ``str``
+     - Required
+     - What the training is for: not blank, and at most 4,000 characters
+   * - ``session``
+     - ``str``
+     - Required
+     - The session of the run that the request is about. It is empty for a request of a script.
+   * - ``artifact_id``
+     - ``str``
+     - Required
+     - The version that served that run. It is empty for a request of a script.
+   * - ``id``
+     - ``str``
+     - ``""``
+     - The ID of the request
+   * - ``requires``
+     - ``tuple[Mapping[str, str], ...]``
+     - ``()``
+     - What a person must set up for the change, at most 8 items. Each has a ``name`` and a ``kind``
+       (``permission``, ``env``, ``service`` or ``binary``), and can have a ``check`` and a ``prompt``.
+   * - ``parameters``
+     - ``Mapping[str, Any]``
+     - ``{}``
+     - Job parameters: a JSON object of at most 16,384 bytes
+   * - ``train_from``
+     - ``str | None``
+     - ``None``
+     - The version that the job starts from, when it is not the training start
+   * - ``isolated``
+     - ``bool``
+     - ``False``
+     - Whether the job leaves the training start as it is. It needs ``train_from``.
+
+A wrong value raises ``MessageError``.
+
+trajectories
+~~~~~~~~~~~~
+
+Gives the samples of a job to an algorithm that trains on trajectories.
+
+.. code-block:: python
+
+   trajectories(data: JobData) -> tuple[TrajectorySample, ...]
+
+The result keeps the order of the job. A task in ``data`` raises ``TypeError``: the function drops no sample.
+
+trajectory_groups
+~~~~~~~~~~~~~~~~~
+
+Gives the samples of a job by comparison group, for an algorithm that compares runs.
+
+.. code-block:: python
+
+   trajectory_groups(data: JobData) -> tuple[tuple[TrajectorySample, ...], ...]
 
 .. code:: python
 
-   from reef.protocol.evaluation import Evaluation, RolloutScore, RolloutScores, VersionScores
+   from reef.protocol.samples import TrajectorySample
+   from reef.protocol.training import JobData, trajectory_groups
 
 
-   class PassHalf(Evaluation):
-       def accepts(self, scores: VersionScores) -> bool:
-           mean = scores.mean_score
-           return mean is not None and mean >= 0.5
+   def run(group: str) -> TrajectorySample:
+       step = {"step_id": 1, "source": "user", "message": "Fix the parser"}
+       return TrajectorySample({"schema_version": "ATIF-v1.7", "agent": {}, "steps": [step]}, group_id=group)
 
 
-   runs = RolloutScores.by_task(
-       ["parser", "lexer", "formatter"],
-       [RolloutScore.scored(1), RolloutScore.scored(0), RolloutScore.failed()],
+   data = JobData("coding:data:1", (run("a"), run("a"), run("b")))
+   print([len(group) for group in trajectory_groups(data)])
+
+.. code:: text
+
+   [2, 1]
+
+.. list-table::
+   :header-rows: 1
+
+   * - Error
+     - Cause
+   * - ``ValueError``
+     - A sample has no ``group_id``, or the samples of one group do not follow each other
+   * - ``TypeError``
+     - ``data`` holds a task
+
+Samples
+-------
+
+A sample is one example that a job trains:
+
+- `TrajectorySample`_: the algorithm learns from a run that exists.
+- `TaskSample`_: the training backend runs a task, and the algorithm learns from the new runs.
+
+TrajectorySample
+~~~~~~~~~~~~~~~~
+
+Holds one run, as a document of the Agent Trajectory Interchange Format (ATIF).
+
+.. code-block:: python
+
+   TrajectorySample(trajectory: Mapping[str, Any], group_id: str | None = None,
+                    source_agent_record_ids: tuple[str, ...] = ())
+
+.. list-table::
+   :header-rows: 1
+
+   * - Argument
+     - Type
+     - Default
+     - Meaning
+   * - ``trajectory``
+     - ``Mapping[str, Any]``
+     - Required
+     - The ATIF document: a ``schema_version`` that starts with ``ATIF-v``, an ``agent`` object, and a list
+       ``steps`` that is not empty. Reef's own fields are in ``extra.reef``.
+   * - ``group_id``
+     - ``str | None``
+     - ``None``
+     - The comparison group of the run, for an algorithm that compares related runs. ``None`` is a run on its own.
+   * - ``source_agent_record_ids``
+     - ``tuple[str, ...]``
+     - ``()``
+     - The IDs of the records that the run came from, when Reef knows them
+
+.. list-table::
+   :header-rows: 1
+
+   * - Member
+     - Result
+   * - ``metadata``
+     - The object ``extra.reef``, such as its ``reward``; empty when the document has none
+   * - ``training``
+     - The object ``extra.reef.training``: the training fields, such as ``tokens`` and ``loss_mask``
+   * - ``artifact_id``
+     - The version that produced the run, or ``None`` when the document names none
+   * - ``policy_sampled``
+     - ``False`` when a model did not sample the turns that train, as in a demonstration; else ``True``
+   * - ``with_metadata(**fields)``, ``with_training(**fields)``
+     - A new sample with these fields set. The old one does not change.
+
+.. code:: python
+
+   from reef.protocol.samples import TrajectorySample
+
+   run = TrajectorySample(
+       {
+           "schema_version": "ATIF-v1.7",
+           "agent": {"name": "coder", "version": "1"},
+           "steps": [{"step_id": 1, "source": "user", "message": "Fix the parser"}],
+       },
+       source_agent_record_ids=("call-17",),
    )
-   scores = VersionScores(candidate=runs)
-   print(scores.mean_score, PassHalf().accepts(scores))
-   print(PassHalf().accepts(VersionScores()))
+   scored = run.with_metadata(reward=1.0)
+   print(scored.metadata, run.metadata)
 
 .. code:: text
 
-   0.5 True
-   False
+   {'reward': 1.0} {}
 
-The lexer scored zero, so it counts in the mean. The formatter failed to run, so it contributes
-no score. With no scored runs, the mean is ``None`` and this rule declines the version.
+.. list-table::
+   :header-rows: 1
 
-A harness recipe can score both the candidate and the current version. Use ``scores.paired_means()``
-to compare only runs that scored on both sides. Independent means can cover different tasks.
-The two sides must run the same tasks in the same order with the same repeat count.
-A mismatch raises ``ValueError``.
-See `when Reef calls the rule <../user-guide/recipes/recipe-classes.rst#evaluation>`__.
+   * - Error
+     - Cause
+   * - ``ValueError``
+     - The document has no ATIF version, no ``agent`` object or no step
+   * - ``TypeError``
+     - An argument has the wrong type. ``source_agent_record_ids`` must be a tuple of strings that are not empty.
 
-Which interface do I need?
---------------------------
+The constructor checks only these parts of the document. The training backend checks the rest.
 
-- To connect an agent and submit feedback, use `reef-client <../user-guide/connect-an-agent.rst>`__
-  or the `HTTP API <http-api.rst>`__.
-- To select a recipe, edit `the recipe file <../user-guide/recipes/recipe-file.rst>`__.
-- To replace a serving runtime, training backend or storage provider, see
-  `Production interfaces <../developer-guide/production-interfaces.rst>`__.
+TaskSample
+~~~~~~~~~~
+
+Holds one Harbor task: a directory with an instruction, an environment and a verifier. The training backend reads it
+and runs the task. On Tinker and Spindle, ``prepare_job`` then gets the scored runs of the job as trajectories, with one
+group for each task. On Slime, Slime's own loop runs and trains the tasks, and ``prepare_job`` is not called.
+
+.. code-block:: python
+
+   TaskSample(task_path: Path, source_agent_record_ids: tuple[str, ...] = (),
+              metadata: Mapping[str, Any] = {}, files: TaskFiles | None = None)
+
+.. list-table::
+   :header-rows: 1
+
+   * - Argument
+     - Type
+     - Default
+     - Meaning
+   * - ``task_path``
+     - ``pathlib.Path``
+     - Required
+     - The task directory
+   * - ``source_agent_record_ids``
+     - ``tuple[str, ...]``
+     - ``()``
+     - The IDs of the records that the task came from, when Reef knows them
+   * - ``metadata``
+     - ``Mapping[str, Any]``
+     - ``{}``
+     - JSON values that describe the task
+   * - ``files``
+     - ``TaskFiles | None``
+     - ``None``
+     - The name of the directory in the task file store: its ``partition`` and its ``digest``. Reef sets it.
+
+A wrong type raises ``TypeError``. The constructor reads no file and starts no run.
+
+What a script sets, and where the algorithm finds it
+----------------------------------------------------
+
+A round's script chooses the data with `register_set <recipe-script-api.rst#register-set>`__ and starts the job with
+`train <recipe-script-api.rst#train>`__. ``prepare_job`` finds each value here, where ``sample`` is a
+`TrajectorySample`_ and ``data`` the `JobData`_:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 45 55
+
+   * - The script sets
+     - The algorithm reads
+   * - The score of a report, or ``reward`` of a record
+     - ``sample.metadata["reward"]``
+   * - ``group`` of a record
+     - ``sample.group_id``, or all groups with `trajectory_groups`_
+   * - ``teacher`` of a record
+     - ``sample.metadata["teacher"]``
+   * - ``teachers`` of a record
+     - ``sample.metadata["teacher_candidates"]``
+   * - ``weight`` of a record
+     - ``sample.training["distill_sample_weight"]``
+   * - ``text``, ``parameters`` and ``train_from`` of ``reef.train``
+     - The fields of ``data.request`` with these names. ``parameters`` also holds the ``objective``. On Tinker and
+       Spindle, ``data.request`` is ``None`` in a job on tasks.
+
+Next
+----
+
+- `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__ shows ``prepare_job`` and the loss in a whole
+  class.
+- `Production interfaces <../developer-guide/production-interfaces.rst>`__ connects another serving runtime, training
+  backend or store.

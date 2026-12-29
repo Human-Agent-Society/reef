@@ -85,7 +85,7 @@ def get_rope_apply() -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
 
         return apply_rotary_pos_emb_native
     except ImportError as e:
-        logger.warning(f"Cannot import SGLang's apply_rotary_pos_emb_native ({e!r}); using a local compiled copy.")
+        logger.warning("Cannot import SGLang's apply_rotary_pos_emb_native (%r); using a local compiled copy.", e)
         return get_local_rope_apply()
 
 
@@ -151,8 +151,8 @@ def match_sglang_vision_numerics(
         import transformers
 
         logger.warning(
-            f"transformers {transformers.__version__} is not supported; the Qwen3.5 vision tower is not "
-            "matched to SGLang's numerics."
+            "transformers %s is not supported; the Qwen3.5 vision tower is not matched to SGLang's numerics.",
+            transformers.__version__,
         )
         return False
 

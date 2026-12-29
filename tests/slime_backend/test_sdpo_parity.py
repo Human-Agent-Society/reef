@@ -73,7 +73,7 @@ def test_student_support_survives_teacher_packing_and_duplicate_sequences(monkey
     )
     monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
-    monkeypatch.setattr(teacher, "_TEACHER", None)
+    monkeypatch.setattr(teacher, "TEACHER_CACHE", [])
     settings = SdpoSettings(top_k=1, teacher_update_rate=1)
     # A six-token budget packs both three-token sequences into one microbatch.
     args = SimpleNamespace(seq_length=32, max_tokens_per_gpu=6, rollout_temperature=1.0, log_probs_chunk_size=2)

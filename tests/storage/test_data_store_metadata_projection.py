@@ -10,6 +10,7 @@ from sqlalchemy import event
 
 from reef.storage.data.items import ItemConflictError, NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.queries import ItemFilter
 from reef.storage.sql.data.store import SQLiteDataStore
 
 _SKIPPED_COLUMNS = ("content_json", "segment_id", "segment_offset", "segment_length", "message_field")
@@ -45,7 +46,7 @@ def test_metadata_only_reads_and_restore_skip_content_columns() -> None:
             assert all(column not in stmt for stmt in statements for column in _SKIPPED_COLUMNS)
 
             statements.clear()
-            meta_query = store.query("owner", kind="trajectory", content=False)
+            meta_query = store.query("owner", ItemFilter(kind="trajectory"), content=False)
             assert [(item.item_id, item.content) for item in meta_query] == [("t1", None), ("t2", None)]
             assert statements
             assert all(column not in stmt for stmt in statements for column in _SKIPPED_COLUMNS)
@@ -53,6 +54,7 @@ def test_metadata_only_reads_and_restore_skip_content_columns() -> None:
             statements.clear()
             (use,) = store.uses.page("owner", "math", kinds=("trajectory",), content=False)
             assert use.item == meta_many[0] and use.split == "train"
+            assert use.item.content is None
             assert statements
             assert all(column not in stmt for stmt in statements for column in _SKIPPED_COLUMNS)
 
@@ -65,7 +67,7 @@ def test_metadata_only_reads_and_restore_skip_content_columns() -> None:
             assert any("content_json" in stmt for stmt in statements)
 
             statements.clear()
-            full_query = store.query("owner", kind="trajectory", content=True)
+            full_query = store.query("owner", ItemFilter(kind="trajectory"), content=True)
             assert len(full_query) == 2
             assert full_query[1].content is not None and full_query[1].content["steps"] == [
                 {"step_id": 1, "message": "t2"}

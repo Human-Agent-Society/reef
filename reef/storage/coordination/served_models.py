@@ -10,7 +10,7 @@ The queue messages and contracts are defined in ``reef.core.work.inference``.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ScenarioModel, ScheduledStop, ServePayload
@@ -32,7 +32,7 @@ class ServedModels(ABC):
 
     Purpose: inference replicas read the served artifact of a request's key (``read``) and the override that the
     handler applies to the request (``read_serving_config``).
-    Readers find route changes by ``changed_sequence`` and startup work by ``current_request``.
+    Readers find route changes by ``changed_sequence``.
     """
 
     @abstractmethod
@@ -56,19 +56,10 @@ class ServedModels(ABC):
     def changed_sequence(self) -> int:
         """The number of changes so far; it increases at each write, removal and stop change."""
 
-    @abstractmethod
-    def current_request(self, scenario: str) -> WorkItem | None:
-        """The newest serving request for ``scenario``, or None before its first request.
-
-        Its payload (``ServePayload``) is a withdrawal, or describes the scenario's desired artifacts.
-        The work item supplies startup status; its result is ready only after its routes were published.
-        """
-
 
 class ServedModelsWriter(ServedModels):
-    """Writes of serving work and routes, with the lease of the operation's owner.
+    """Writes of routes and scheduled stops, with the lease of the operation's owner.
 
-    Control selects work with ``request``. Inference completes startup and cleanup with ``complete_request`` and ``complete_stop``.
     Direct operations ``write``, ``delete``, ``schedule_stop`` and ``delete_stop`` check ``control_lease_number``.
     A stale control number raises ``ControlLeaseConflictError`` without a change. Reads require no lease.
     """
@@ -82,7 +73,7 @@ class ServedModelsWriter(ServedModels):
         """Make ``weights`` the traffic split of ``scenario``. Empty ``weights`` remove the split.
 
         An artifact can have a weight before it has a route: inference then gives its requests to the active
-        artifact (``InferenceReplica.route``). A withdrawal of the scenario also removes the split.
+        artifact (``RowSelection.route``). A withdrawal of the scenario also removes the split.
         """
 
     @abstractmethod
@@ -97,10 +88,6 @@ class ServedModelsWriter(ServedModels):
     def due_stops(self, now: float) -> tuple[ScheduledStop, ...]:
         """The scheduled stops with ``stop_after <= now``, oldest first."""
 
-    @abstractmethod
-    def delete_stop(self, served: ServedArtifact, *, control_lease_number: int) -> None:
-        """Remove the scheduled stop of ``served``, if there is one."""
-
     def is_referenced(self, served: ServedArtifact) -> bool:
         """Whether any published route uses ``served``'s engine URL and model name."""
         return any((route.url, route.model_name) == (served.url, served.model_name) for route in self.all_served())
@@ -108,6 +95,36 @@ class ServedModelsWriter(ServedModels):
     @abstractmethod
     def all_served(self) -> frozenset[ServedArtifact]:
         """Every served artifact that some row names."""
+
+
+class ServingStatus(ABC):
+    """Read the latest serving work of each scenario for an inference replica's startup status.
+
+    A scenario has no work before its first request. Its latest request remains readable
+    after completion, failure or withdrawal, until control selects newer work.
+    """
+
+    @abstractmethod
+    def current_request(self, scenario: str) -> WorkItem | None:
+        """The newest serving request for ``scenario``, or None before its first request.
+
+        Its payload (``ServePayload``) is a withdrawal, or describes the scenario's desired artifacts.
+        The work item supplies startup status; its result is ready only after its routes were published.
+        """
+
+
+class ServingRequests(ServingStatus):
+    """The serving work of a deployment, accessed in SQL or through the Data Service.
+
+    Each scenario has at most one current request. Control selects it under a control lease.
+    The inference owner completes startup and stops, and recovers work after a takeover.
+    """
+
+    def current_requests(self, scenarios: Sequence[str]) -> Mapping[str, WorkItem]:
+        """The ``current_request`` of each of ``scenarios`` that has one, by scenario, or an empty mapping from a store
+        that cannot read them all at once or whose read of them all failed. The caller then reads the request of each
+        scenario that it needs."""
+        return {}
 
     @abstractmethod
     def request(
@@ -147,14 +164,14 @@ class ServedModelsWriter(ServedModels):
         *,
         serving_config: Mapping[str, JsonValue],
         stop_delay_seconds: float,
-        owner: WorkItem | None = None,
+        owner: WorkItem,
         now: float | None = None,
     ) -> WorkItem:
         """Publish ``models`` and ``serving_config`` for ``item.scenario`` and finish its serving work in one
         transaction.
 
         The item must be held by ``worker_id`` in the same attempt; otherwise raise ``WorkLeaseLostError``.
-        When supplied, ``owner`` must also be held in the same attempt.
+        The worker must also hold the current inference lease for the attempt in ``owner``.
         Superseded work finishes with an empty result and changes no route. Schedule its unreferenced endpoints for cleanup.
         Each model name is non-empty. Schedule unreferenced replaced routes after ``stop_delay_seconds``.
         The delay must be finite and non-negative.
@@ -168,14 +185,14 @@ class ServedModelsWriter(ServedModels):
         worker_id: str,
         stop: ScheduledStop,
         *,
-        owner: WorkItem | None = None,
+        owner: WorkItem,
         now: float | None = None,
     ) -> WorkItem:
         """Remove ``stop`` and finish its held cleanup work in one transaction.
 
         A later stop of the same endpoint stays when its ``stop_after`` differs.
         An expired lease or another attempt raises ``WorkLeaseLostError`` without changing anything.
-        When supplied, ``owner`` must also be held in the same attempt.
+        The worker must also hold the current inference lease for the attempt in ``owner``.
         """
 
     @abstractmethod
@@ -205,4 +222,6 @@ __all__ = [
     "ControlLeaseConflictError",
     "ServedModels",
     "ServedModelsWriter",
+    "ServingRequests",
+    "ServingStatus",
 ]

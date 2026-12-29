@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Literal, Self, get_args
+from typing import Literal, Self, TypeGuard, get_args
 
 from reef.protocol.base import JsonValue, ReefError, object_copy
 
@@ -83,15 +83,11 @@ class RoundCheckResult:
             raise RoundValueError("activate is a non-empty artifact ID or None")
         if not isinstance(reason, str) or (error is not None and not isinstance(error, str)):
             raise RoundValueError("a round check's reason and error are strings")
-        if reward is not None and not (isinstance(reward, int | float) and finite_number(reward)):
+        if reward is not None and not finite_number(reward):
             raise RoundValueError("the reward of a round check is a finite number or None")
         if not isinstance(metrics, dict) or not isinstance(feedback, dict):
             raise RoundValueError("the metrics and the feedback of a round check are JSON objects")
-        numbers = {
-            str(name): float(item)
-            for name, item in metrics.items()
-            if isinstance(item, int | float) and finite_number(item)
-        }
+        numbers = {str(name): float(item) for name, item in metrics.items() if finite_number(item)}
         if len(numbers) != len(metrics):
             raise RoundValueError("the metrics of a round check are finite numbers by name")
         return cls(activate, reason, error, None if reward is None else float(reward), numbers, object_copy(feedback))
@@ -182,6 +178,6 @@ class RoundSummary:
         return cls(round_number, outcome_value, names, served, object_copy(feedback), numbers, reason)
 
 
-def finite_number(value: object) -> bool:
+def finite_number(value: object) -> TypeGuard[int | float]:
     """Whether ``value`` is an int or a float, not a bool, and finite."""
     return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)

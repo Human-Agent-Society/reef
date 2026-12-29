@@ -43,6 +43,15 @@ def test_the_catalog_page_is_the_output_of_its_generator() -> None:
 
 
 @pytest.mark.unit
+def test_the_catalog_page_shows_a_sphinx_role_as_a_literal() -> None:
+    class Session:
+        """Closes what :meth:`open` started."""
+
+    assert reference.summary(Session) == "Closes what ``open`` started."
+    assert re.search(r":[a-z]+:`", reference.render()) is None, "the site build fails on a Sphinx role"
+
+
+@pytest.mark.unit
 def test_the_package_names_each_kind() -> None:
     package = (REPO_ROOT / "reef" / "plugins" / "__init__.py").read_text(encoding="utf-8")
     assert len(KINDS) >= 10
@@ -128,14 +137,15 @@ def test_reef_imports_no_plugin_kind_and_not_the_assembly_list() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "kind", ["harness", "inference_runtime", "samples", "sandbox", "task_generator", "training_backend"]
-)
-def test_a_kind_that_a_training_image_imports_needs_no_sqlalchemy(kind: str) -> None:
+def test_the_kinds_that_a_training_image_imports_need_no_sqlalchemy() -> None:
     # A training image installs Reef without its dependencies and holds no SQLAlchemy. It writes a training backend,
     # runs agents in sandboxes, and reads the formats of a job, so these kinds must import there.
-    code = f"import sys; sys.modules['sqlalchemy'] = None; import reef.plugins.{kind}"
-    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True, timeout=120)
+    code = (
+        "import sys; sys.modules['sqlalchemy'] = None; from reef.plugins import "
+        "harbor_task, harness, inference_runtime, sandbox, training_backend"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr
 
 
 def _reef_classes(annotation: object, found: set[type]) -> None:
@@ -227,3 +237,42 @@ def test_a_plugin_imports_from_its_kind_each_class_that_a_listed_base_class_name
                 missing.add(f"{named.__module__}.{named.__name__} (named by {cls.__name__})")
             bases.append(named)
     assert sorted(missing) == []
+
+
+@pytest.mark.unit
+def test_the_guide_gives_the_from_config_of_each_base_class() -> None:
+    guide = (REPO_ROOT / "docs" / "developer-guide" / "production-interfaces.rst").read_text(encoding="utf-8")
+    table = guide.split("* - Signature\n", 1)[1].split("\n\n", 1)[0]
+    documented: dict[str, str] = {}
+    for row in table.split("   * - ")[1:]:
+        signature, bases = row.split("\n     - ")[:2]
+        for base in re.findall(r"``(\w+)``", bases):
+            documented[base] = signature.strip("`")
+
+    abstract = [
+        value
+        for module in reference.kinds()
+        for name in reference.roles(module)["bases"]
+        if hasattr(value := getattr(module, name), "from_config")
+    ]
+    # The guide names this one as a class in no kind yet.
+    abstract.append(importlib.import_module("reef.train.harness_backend.contract").HarnessAlgorithm)
+    declared = {}
+    for base in abstract:
+        parameters = [
+            parameter.replace(annotation=inspect.Parameter.empty)
+            for parameter in inspect.signature(base.from_config).parameters.values()
+        ]
+        declared[base.__name__] = f"from_config{inspect.Signature(parameters)}"
+    assert documented == declared
+
+
+@pytest.mark.unit
+def test_plugin_kinds_export_every_wire_header_and_the_task_images_variable() -> None:
+    from reef.plugins import inference_runtime, training_backend
+    from reef.protocol import headers
+
+    assert set(headers.__all__) <= set(inference_runtime.__all__)
+    # A task image of a deployment reads the variable by this name.
+    assert "TASK_IMAGES_VARIABLE" in training_backend.__all__
+    assert training_backend.TASK_IMAGES_VARIABLE == "REEF_TASK_IMAGES"

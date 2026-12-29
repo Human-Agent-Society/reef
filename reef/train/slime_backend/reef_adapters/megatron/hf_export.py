@@ -11,6 +11,7 @@ import torch
 
 from reef.train.slime_backend.reef_adapters.megatron.lora import (
     is_lora_weight_name,
+    move_backup_to_cuda,
     replace_adapter_task_weights_from_backup,
 )
 
@@ -90,6 +91,8 @@ class MegatronToHfWeightIterator:
         self._bridge = AutoBridge.from_hf_pretrained(args.hf_checkpoint, trust_remote_code=True)
         patch_hf_config(getattr(self._bridge, "hf_pretrained", None))
         patch_megatron_expert_cache_to_cpu()
+        self._rekey_table: tuple[tuple[str, str], ...] | None = None
+        self._megatron_names: _MegatronNameResolver | None = None
 
     def get_hf_weight_chunks(
         self,
@@ -110,8 +113,10 @@ class MegatronToHfWeightIterator:
 
         renamed = {strip_param_name_prefix(name): value for name, value in megatron_local_weights.items()}
         # Slime >= f655e13d hands over a globally-named backup; Bridge tasks
-        # look weights up by local vp_stages names. Translate once, up front.
-        renamed = rekey_backup_to_vp_stages(self.args, self.model, renamed)
+        # look weights up by local vp_stages names. Build the table once and reuse it.
+        if self._rekey_table is None:
+            self._rekey_table = build_backup_rekey_table(self.args, self.model)
+        renamed = rekey_backup_to_vp_stages(self.args, self.model, renamed, rekey_table=self._rekey_table)
         with _patched_megatron_model(self.model):
             model_bridge = self._bridge._model_bridge
             original_materialize = model_bridge.materialize_adapter_weights
@@ -124,7 +129,7 @@ class MegatronToHfWeightIterator:
                 if weight_type == "lora":
                     named_weights = self._bridge.export_adapter_weights(self.model, cpu=False, show_progress=False)
                 else:
-                    tasks = _replace_conversion_task_weights(self._bridge.get_conversion_tasks(self.model), renamed)
+                    tasks = BackupConversionTasks(self._bridge.get_conversion_tasks(self.model), renamed)
                     named_weights = self._bridge.export_hf_weights(
                         self.model,
                         cpu=False,
@@ -132,7 +137,9 @@ class MegatronToHfWeightIterator:
                         merge_adapter_weights=False,
                     )
 
-                megatron_names = _MegatronNameResolver(model_bridge.mapping_registry())
+                if self._megatron_names is None:
+                    self._megatron_names = _MegatronNameResolver(model_bridge.mapping_registry())
+                megatron_names = self._megatron_names
 
                 def converted():
                     for named_weight in named_weights:
@@ -209,31 +216,8 @@ class _MegatronNameResolver:
         return megatron_name
 
 
-def rekey_backup_to_vp_stages(
-    args: Namespace, model: Sequence[torch.nn.Module], backup_weights: Mapping[str, torch.Tensor]
-) -> dict[str, torch.Tensor]:
-    """Re-key Slime's actor backup from global names to Bridge's ``vp_stages.{stage}.{local_name}`` names.
-
-    Slime names each backup tensor by its place in the whole model: its
-    ``named_params_and_buffers(args, model)`` adds each chunk's layer and expert
-    offsets. Bridge conversion tasks name a weight by its place in its model
-    chunk. Both enumerations walk the same tensors in the same order: for each
-    chunk, every ``named_parameters()`` entry, then only the ``named_buffers()``
-    entries whose name contains ``expert_bias``. So the n-th local name and the
-    n-th global name belong to one tensor; each pair is checked to hold the same
-    tensor object before it is used.
-
-    Returns a new dict. For each pair whose global name, without ``module.``
-    prefixes, is in ``backup_weights``, the local name maps to that backup
-    tensor, not to the live model tensor. A weight whose global name is missing
-    from the backup is skipped; the lookup that needs it reports it. Entries of
-    ``backup_weights`` already named ``vp_stages.`` are added last and win.
-    ``backup_weights`` is not changed.
-
-    Raises:
-        RuntimeError: The two enumerations differ in length, or a pair holds two
-            different tensors.
-    """
+def build_backup_rekey_table(args: Namespace, model: Sequence[torch.nn.Module]) -> tuple[tuple[str, str], ...]:
+    """Validate local and Slime global weight enumerations and return ``(backup_name, local_name)`` pairs."""
     from slime.backends.megatron_utils.misc_utils import strip_param_name_prefix
     from slime.backends.megatron_utils.update_weight.common import named_params_and_buffers
 
@@ -250,7 +234,7 @@ def rekey_backup_to_vp_stages(
             f"the model chunks hold {len(local_weights)} parameters and expert_bias buffers, "
             f"but Slime's global enumeration names {len(global_weights)} weights"
         )
-    rekeyed: dict[str, torch.Tensor] = {}
+    table: list[tuple[str, str]] = []
     for (local_name, local_tensor), (global_name, global_tensor) in zip(local_weights, global_weights, strict=True):
         # Object identity, not tensor equality: no tensor data is read.
         if local_tensor is not global_tensor:
@@ -258,7 +242,43 @@ def rekey_backup_to_vp_stages(
                 f"local weight {local_name!r} and Slime's global weight {global_name!r} are different tensors; "
                 "the two enumerations no longer walk the model in the same order"
             )
-        backup_name = strip_param_name_prefix(global_name)
+        table.append((strip_param_name_prefix(global_name), local_name))
+    return tuple(table)
+
+
+def rekey_backup_to_vp_stages(
+    args: Namespace,
+    model: Sequence[torch.nn.Module],
+    backup_weights: Mapping[str, torch.Tensor],
+    *,
+    rekey_table: Sequence[tuple[str, str]] | None = None,
+) -> dict[str, torch.Tensor]:
+    """Re-key Slime's actor backup from global names to Bridge's ``vp_stages.{stage}.{local_name}`` names.
+
+    Slime names each backup tensor by its place in the whole model: its
+    ``named_params_and_buffers(args, model)`` adds each chunk's layer and expert
+    offsets. Bridge conversion tasks name a weight by its place in its model
+    chunk. Both enumerations walk the same tensors in the same order: for each
+    chunk, every ``named_parameters()`` entry, then only the ``named_buffers()``
+    entries whose name contains ``expert_bias``. So the n-th local name and the
+    n-th global name belong to one tensor; each pair is checked to hold the same
+    tensor object before it is used. Pass ``rekey_table`` from
+    :func:`build_backup_rekey_table` to skip repeating the model walk.
+
+    Returns a new dict. For each pair whose global name, without ``module.``
+    prefixes, is in ``backup_weights``, the local name maps to that backup
+    tensor, not to the live model tensor. A weight whose global name is missing
+    from the backup is skipped; the lookup that needs it reports it. Entries of
+    ``backup_weights`` already named ``vp_stages.`` are added last and win.
+    ``backup_weights`` is not changed.
+
+    Raises:
+        RuntimeError: The two enumerations differ in length, or a pair holds two
+            different tensors.
+    """
+    table = build_backup_rekey_table(args, model) if rekey_table is None else rekey_table
+    rekeyed: dict[str, torch.Tensor] = {}
+    for backup_name, local_name in table:
         if backup_name in backup_weights:
             rekeyed[local_name] = backup_weights[backup_name]
     # Anything already in vp_stages form (an older slime, or a test fixture)
@@ -267,28 +287,39 @@ def rekey_backup_to_vp_stages(
     return rekeyed
 
 
-def _replace_conversion_task_weights(tasks, weights):
-    def replace(task):
+class BackupConversionTasks:
+    """Lazy view of Bridge base conversion tasks backed by the resident CPU actor snapshot.
+
+    Values: ``tasks`` is a sequence of Bridge conversion tasks (each ``None`` or holding ``vp_stage``,
+    ``param_name``, and ``param_weight``); ``backup_weights`` maps ``vp_stages.{stage}.{param_name}`` keys to
+    backup tensors.
+    Purpose: ``MegatronToHfWeightIterator.get_hf_weight_chunks`` passes it to ``export_hf_weights`` so backup
+    weights move to CUDA lazily via ``move_backup_to_cuda``.
+    """
+
+    def __init__(self, tasks, backup_weights) -> None:
+        self.tasks = tasks
+        self.backup_weights = backup_weights
+
+    def __len__(self) -> int:
+        return len(self.tasks)
+
+    def convert(self, task):
         if task is None or task.param_weight is None:
             return task
         key = f"vp_stages.{task.vp_stage}.{task.param_name}"
-        if key not in weights:
+        if key not in self.backup_weights:
             raise KeyError(f"HF export weight {key!r} is missing from the actor backup")
-        return dataclasses.replace(task, param_weight=weights[key].cuda())
+        return dataclasses.replace(task, param_weight=move_backup_to_cuda(self.backup_weights[key]))
 
-    return _MapWithLength(replace, tasks)
-
-
-class _MapWithLength:
-    def __init__(self, function, values):
-        self.function = function
-        self.values = values
-
-    def __len__(self):
-        return len(self.values)
+    def __getitem__(self, index: int | slice):
+        if isinstance(index, slice):
+            return [self.convert(task) for task in self.tasks[index]]
+        return self.convert(self.tasks[index])
 
     def __iter__(self):
-        return (self.function(value) for value in self.values)
+        for task in self.tasks:
+            yield self.convert(task)
 
 
 __all__ = ["MegatronToHfWeightIterator", "patch_hf_config", "patch_megatron_expert_cache_to_cpu"]

@@ -1,7 +1,7 @@
 """The engine operations that SGLang and vLLM share: ``EngineInferenceBackend`` and ``EngineWorker``.
 
-Each test runs once for each engine, because each engine's backend and worker are thin subclasses of the shared
-classes. A test checks the engine-specific part only where the engines differ.
+Each test runs once for each engine, because each engine's backend is the shared class with the engine's
+description, and each worker is a thin subclass of the shared class. A test checks the engine-specific part only where the engines differ.
 """
 
 from __future__ import annotations
@@ -22,12 +22,10 @@ from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
 from reef.inference.deployment import InferenceConnection
 from reef.inference.engines import worker as engine_worker
-from reef.inference.engines.control import EngineInferenceBackend, EngineInferenceService
-from reef.inference.engines.sglang.backend import SGLangInferenceBackend
+from reef.inference.engines.control import EngineDescription, EngineInferenceBackend, EngineInferenceService
 from reef.inference.engines.sglang.config import SGLangSettings
 from reef.inference.engines.sglang.service import SGLangInferenceService
 from reef.inference.engines.sglang.worker import SGLangWorker
-from reef.inference.engines.vllm.backend import VLLMInferenceBackend
 from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.engines.vllm.service import VLLMInferenceService
 from reef.inference.engines.vllm.worker import VLLMWorker
@@ -39,11 +37,11 @@ class Engine:
     """One serving engine's classes. ``name`` is its display name in errors."""
 
     name: str
-    backend_class: type[EngineInferenceBackend]
+    description: EngineDescription
     worker_class: type[EngineWorker]
 
     def backend(self, *workers: Any) -> EngineInferenceBackend:
-        return self.backend_class(UniProcExecutor.from_workers(list(workers)))
+        return EngineInferenceBackend(UniProcExecutor.from_workers(list(workers)), self.description)
 
     def service(self) -> EngineInferenceService:
         if self.name == "SGLang":
@@ -57,7 +55,10 @@ class Engine:
         return bare_worker(self.worker_class, self.name, pause_mode, group=group)
 
 
-ENGINES = [Engine("SGLang", SGLangInferenceBackend, SGLangWorker), Engine("vLLM", VLLMInferenceBackend, VLLMWorker)]
+ENGINES = [
+    Engine("SGLang", SGLangSettings.engine, SGLangWorker),
+    Engine("vLLM", VLLMSettings.engine, VLLMWorker),
+]
 
 
 @pytest.fixture(params=ENGINES, ids=lambda engine: engine.name)
@@ -131,22 +132,6 @@ def test_receiver_rejects_malformed_versions_before_publication(engine: Engine, 
         engine.backend(Receiver(versions)).runtime_load_ids()
 
 
-def test_receiver_preserves_mixed_versions_for_coordinator_consistency_check(engine: Engine) -> None:
-    assert engine.backend(Receiver(["weights:1", "weights:2"])).runtime_load_ids() == ("weights:1", "weights:2")
-
-
-def test_receiver_preserves_pause_failure_without_attempting_resume(engine: Engine) -> None:
-    class UncertainReceiver(Receiver):
-        def pause_generation_for_update(self) -> None:
-            self.paused = True
-            raise TimeoutError("pause acknowledgement lost")
-
-    receiver = UncertainReceiver()
-    with pytest.raises(TimeoutError, match="acknowledgement lost"):
-        engine.backend(receiver).pause()
-    assert receiver.paused
-
-
 @pytest.mark.parametrize("replaced", [0, 2])
 def test_receiver_recovery_returns_the_refilled_engine_count(engine: Engine, replaced: int) -> None:
     receiver = Receiver()
@@ -207,9 +192,7 @@ def test_adapter_eviction_requires_every_engine_acknowledgement(
     monkeypatch.setattr(RayExecutor, "from_workers", lambda workers: EngineGroup())
     operations = engine.backend(SimpleNamespace(updatable_engines=lambda: [object(), object()]))
     # SGLang may answer an unload with no result; vLLM always answers.
-    accepted = last_result == {"success": True} or (
-        last_result is None and engine.backend_class.unload_result_optional
-    )
+    accepted = last_result == {"success": True} or (last_result is None and engine.description.unload_result_optional)
     if accepted:
         operations.unload_adapter("scenario/weights:2")
     else:

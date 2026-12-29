@@ -1,0 +1,4 @@
+{
+  "groups_per_step": 2,
+  "rollouts_per_group": 3
+}

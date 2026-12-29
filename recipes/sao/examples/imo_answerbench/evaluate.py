@@ -109,13 +109,13 @@ async def one(
 
 async def main() -> None:
     args = parse_args()
-    with open(args.problems) as handle:
+    with open(args.problems) as handle:  # noqa: ASYNC230 - a one-shot script: local file I/O around the requests
         problems = {int(row["problem_idx"]): row for row in (json.loads(line) for line in handle if line.strip())}
     indices = [int(x) for x in args.indices.split(",") if x.strip()]
     out_path = Path(args.out)
     done: set[tuple[int, int]] = set()
-    if out_path.exists():
-        with open(out_path) as handle:
+    if out_path.exists():  # noqa: ASYNC240 - a one-shot script: local file I/O around the requests
+        with open(out_path) as handle:  # noqa: ASYNC230 - a one-shot script: local file I/O around the requests
             for line in handle:
                 row = json.loads(line)
                 if "score" in row:
@@ -123,7 +123,7 @@ async def main() -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     semaphore = asyncio.Semaphore(args.concurrency)
     lock = asyncio.Lock()
-    with open(out_path, "a") as out:
+    with open(out_path, "a") as out:  # noqa: ASYNC230 - a one-shot script: local file I/O around the requests
         async with aiohttp.ClientSession() as session:
             tasks = [
                 one(session, semaphore, args, problems[idx], run, out, lock)
@@ -133,7 +133,7 @@ async def main() -> None:
             ]
             print(f"{len(tasks)} samples to run ({len(done)} already present)", flush=True)
             await asyncio.gather(*tasks)
-    with open(out_path) as handle:
+    with open(out_path) as handle:  # noqa: ASYNC230 - a one-shot script: local file I/O around the requests
         rows = [row for row in (json.loads(line) for line in handle if line.strip()) if "score" in row]
     total = sum(row["score"] for row in rows)
     print(f"{args.label}: {int(total)}/{len(rows)} = {total / max(1, len(rows)):.4f}", flush=True)

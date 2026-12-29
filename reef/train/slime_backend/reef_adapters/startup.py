@@ -313,8 +313,8 @@ def job_runtime_env(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
     Ray actors are forked from the raylet, whose environment predates the
     service. The workers get ``CUDA_DEVICE_MAX_CONNECTIONS=1`` and
     ``NCCL_NVLS_ENABLE=0`` unless this process sets them, and the service's
-    ``PYTHONPATH``: cookbook loss families resolve inside the workers, so
-    without it the first actor fails to import ``recipes``. A task job's
+    ``PYTHONPATH``: the workers import an algorithm that a job names by its
+    reference, which can live there. A task job's
     Harbor rollouts run in Slime's rollout manager, an actor too, so it gets the
     non-empty credentials of a cloud task environment that this process sets.
     It also gets each ``TASK_ENVIRONMENT_ENDPOINTS`` variable that this process

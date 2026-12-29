@@ -16,11 +16,20 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
 
+#: The most bytes of one path segment: the longest file name of the common file systems.
+MAX_SEGMENT_BYTES = 255
+#: The most bytes of one path. It is far below the longest path of Linux, 4096 bytes, which also counts the directory
+#: that a tree is written into.
+MAX_PATH_BYTES = 1024
+
+
 def normalized_path(path: str) -> str:
     """``path`` as a tree key, or ValueError when it cannot be one.
 
-    A tree key is a relative POSIX path of one or more segments. No segment
-    is empty, ``.`` or ``..``, and the path holds no backslash or NUL. So
+    A tree key is a relative POSIX path of one or more segments, of at most
+    ``MAX_PATH_BYTES`` bytes of UTF-8. No segment
+    is empty, ``.`` or ``..``, or longer than ``MAX_SEGMENT_BYTES`` bytes of
+    UTF-8, and the path holds no backslash or NUL. So
     ``skills/review/SKILL.md`` is a key, and ``/etc/passwd``, ``a//b``,
     ``./a`` and ``a/../b`` are not.
     """
@@ -31,6 +40,10 @@ def normalized_path(path: str) -> str:
     segments = path.split("/")
     if path.startswith("/") or any(segment in ("", ".", "..") for segment in segments):
         raise ValueError(f"tree path {path!r} must be relative, without empty, '.' or '..' segments")
+    if len(path.encode("utf-8", "surrogatepass")) > MAX_PATH_BYTES:
+        raise ValueError(f"tree path {path[:80]!r}... is longer than {MAX_PATH_BYTES} bytes")
+    if any(len(segment.encode("utf-8", "surrogatepass")) > MAX_SEGMENT_BYTES for segment in segments):
+        raise ValueError(f"tree path {path[:80]!r}... has a segment longer than {MAX_SEGMENT_BYTES} bytes")
     return path
 
 

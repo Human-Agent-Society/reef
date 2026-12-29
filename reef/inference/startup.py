@@ -43,6 +43,14 @@ class StartupStoppedError(InternalError):
     """The runtime stopped serving work because ``stopping`` became true."""
 
 
+def startup_error(error: str | None) -> str:
+    """What an answer of Reef says about a failed start, whose work item has ``error``: the message of a runtime's
+    ``StartupFailedError`` (RFC #1299), else a fixed text, since other errors can hold paths or secrets."""
+    if error is not None and error.startswith(STARTUP_FAILED_PREFIX):
+        return error.removeprefix(STARTUP_FAILED_PREFIX)
+    return "The inference engine did not start. Check the service logs."
+
+
 @dataclass(frozen=True)
 class RequestingAttempt:
     """The work attempt that needs a candidate. Its lease can end before the serving worker loses its own."""
@@ -63,7 +71,7 @@ class RequestingAttempt:
             or item.state != "running"
             or item.attempt_count != self.attempt
             or item.lease_expires_at is None
-            or item.lease_expires_at < time.time()
+            or item.lease_expires_at < self.queue.current_time()
         )
 
 
@@ -204,5 +212,6 @@ __all__ = [
     "reported_steps",
     "reporting_startup",
     "serving_work",
+    "startup_error",
     "stopping",
 ]

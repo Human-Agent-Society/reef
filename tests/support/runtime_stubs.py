@@ -10,14 +10,14 @@ from typing import Any
 from reef.artifact.artifact import Artifact
 from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ComponentSpec
-from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core.evaluation import PolicyModel
+from reef.core.evaluation.policy import PolicyModel
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.weight_layout import ArtifactFormat
-from reef.inference.contracts import InferenceBackend, InferenceHandler, InferenceRuntime
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.engine_contracts import InferenceBackend
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.serving import OpenedEngines, ServingEngines
 from reef.protocol.base import JsonValue, ReefError
@@ -80,10 +80,6 @@ class StubTrainingComponent(TrainingComponent):
         self.statuses: dict[str, JobStatus] = {}
         self.closed = False
         super().__init__(StubFacts(self, spec))
-
-    def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
-        if not isinstance(parameters.get("rollout"), Mapping):
-            raise ValueError("a task job needs the rollout parameter as an object")
 
     def stub_default_start(self) -> DefaultStart:
         """The default start that the stub's facts write (``StubFacts``): an empty root, since a stub checkpoint is
@@ -169,7 +165,7 @@ class RecordingComponent(StubTrainingComponent):
         self.batches: list[RecordedJob] = [] if batches is None else batches
 
     def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
-        data = job.read_data()
+        data = job.data.read()
         self.batches.append(RecordedJob(data.data_id, data.samples, job.request_id))
         return ()
 
@@ -400,19 +396,6 @@ def harness_live_objects(component: StubTrainingComponent, *, data_store: DataSt
     """The live objects of a test deployment that evolves a harness: ``component`` as the harness training
     component, and its facts (``StubFacts``). The deployment has no runtime."""
     return LiveObjects(harness=component, data_store=data_store)
-
-
-def job_sized_stages(
-    spec: PipelineSpec, section: Mapping[str, Any] | None = None, *, job_samples: int = 1
-) -> PipelineSettings:
-    """The stages of ``spec`` configured by a deployment ``pipeline`` section, with ``job_samples`` set.
-
-    A weight recipe needs ``pipeline.jobs.config.job_samples``; a ``job_samples`` in ``section`` wins.
-    """
-    stages = {key: dict(value) for key, value in (section or {}).items()}
-    jobs = stages.setdefault("jobs", {})
-    jobs["config"] = {"job_samples": job_samples, **jobs.get("config", {})}
-    return PipelineSettings.from_setting(stages, spec=spec, environ={})
 
 
 class RunningEngines(ServingEngines):

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import ast
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -102,6 +102,30 @@ def validate_tree(tree: HarnessTree, descriptor: AdapterDescriptor) -> Validatio
         except RenderError as error:
             problems.append(str(error))
     return ValidationResult(tuple(dict.fromkeys(problems)))
+
+
+def with_skills(tree: HarnessTree, descriptor: AdapterDescriptor, bundles: Sequence[HarnessTree]) -> HarnessTree:
+    """Add the skills of each bundle to a copy of the tree and validate the result for the adapter.
+
+    Each bundle is a nonempty tree of skill files. Raise ``ValueError`` for another kind of file, a duplicate
+    path (including one in the base tree), or a tree that the adapter cannot run.
+    """
+    files = dict(tree.files)
+    for bundle in bundles:
+        if not bundle.files:
+            raise ValueError("A skill bundle needs at least one skill")
+        for path, text in bundle.files.items():
+            location = descriptor.layout.locate(path)
+            if location is None or location.part.name != "skill":
+                raise ValueError(f"{path} is not a skill of the {descriptor.name} adapter")
+            if path in files:
+                raise ValueError(f"Duplicate skill: {path}")
+            files[path] = text
+    merged = HarnessTree(files)
+    result = validate_tree(merged, descriptor)
+    if not result.passed:
+        raise ValueError(result.message())
+    return merged
 
 
 def validate_patch(head: HarnessTree, patch: TreePatch, descriptor: AdapterDescriptor) -> ValidationResult:

@@ -19,7 +19,12 @@ from reef.protocol.records import AgentRecord, RequestType
 
 
 class RecordConflictError(ResourceConflictError):
-    """A record id already identifies different content."""
+    """A record id already identifies different content.
+
+    Its code is ``record_conflict``.
+    """
+
+    code = "record_conflict"
 
 
 class RecordAccess(ABC):
@@ -98,7 +103,7 @@ class RecordRetention:
 
 
 class RecordStore(ABC):
-    """Persist records independently of the stages that read them.
+    """Persist records independently of their readers.
 
     Reads are scoped to the supplied scenario. Record ids are
     unique across the store: retries with identical content are idempotent,
@@ -109,6 +114,8 @@ class RecordStore(ABC):
     retention deletes a record. Reads include all retained bodies regardless of consumption.
     Implementations serialize conflicting writes so callers
     can append while training and eviction run in other threads.
+    The records outlive the scenario's storage session: reads stay valid after ``close``, so a
+    caller can take the store under the scenario's lock and read without the lock.
     """
 
     @abstractmethod
@@ -167,10 +174,6 @@ class RecordStore(ABC):
     def count(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> int:
         """Count training-visible records by optional type and append sequence."""
 
-    def has_records(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> bool:
-        """Return whether at least one training-visible record matches the optional type and append sequence."""
-        return self.count(scenario, request_type=request_type, after_sequence=after_sequence) > 0
-
     @abstractmethod
     def last_sequence(self, scenario: str) -> int:
         """The append sequence of the newest training-visible record of ``scenario``; 0 when it has none."""
@@ -191,6 +194,18 @@ class RecordStore(ABC):
     ) -> tuple[StoredRecord, ...]:
         """Read retained records with the same sequence bounds as ``replay_page``, optionally of one type. The
         entries are in append order. Give the last entry's ``sequence`` as the next ``after_sequence``."""
+
+    def trajectories(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, tuple[str, ...]]:
+        """Map each stored record ID in ``agent_record_ids`` to its oldest-first trajectory call IDs.
+
+        Missing record IDs are omitted. The default calls ``trajectory`` per unique ID.
+        """
+        resolved: dict[str, tuple[str, ...]] = {}
+        for record_id in dict.fromkeys(agent_record_ids):
+            calls = self.trajectory(scenario, record_id)
+            if calls:
+                resolved[record_id] = calls
+        return resolved
 
     def trajectory(self, scenario: str, agent_record_id: str) -> tuple[str, ...]:
         """The record IDs of the trajectory that the record ends, oldest first (RFC #1054); ``()`` when the record is

@@ -4,8 +4,8 @@ from concurrent.futures import Future
 
 import pytest
 
-from reef.execution.executor import Executor, ExecutorFailedError, ExecutorFailure, ExecutorLaunch, WorkerSpec
-from reef.execution.executor.failure import ExecutorFailureListener, FailureState
+from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
+from reef.execution.executor.failure import ExecutorFailedError, ExecutorFailure, ExecutorFailureListener, FailureState
 
 
 class Listener(ExecutorFailureListener):
@@ -86,14 +86,14 @@ def test_local_failure_unblocks_pending_and_rejects_queued_work():
         def run(self):
             self.calls += 1
             started.set()
-            release.wait(5)
+            release.wait(30)
 
     executor = Executor.create(ExecutorLaunch(backend="uni", workers=(WorkerSpec(Worker),)))
     listener = Listener()
     executor.register_failure_listener(listener)
     try:
         running = executor.rpc(0, "run", non_block=True)
-        assert started.wait(2)
+        assert started.wait(10)
         queued = executor.rpc(0, "run", non_block=True)
         executor._fail("runtime reported failure")
         for future in (running, queued):

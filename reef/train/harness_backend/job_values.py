@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal
 
-from reef.core.evaluation import UpdateCandidate
+from reef.core.evaluation.selection import UpdateCandidate
 from reef.harness.tree.tree import normalized_path, require_text
 
 

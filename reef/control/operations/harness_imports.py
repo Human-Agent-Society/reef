@@ -6,7 +6,8 @@ item with its answer. The harness service waits up to ``SYNC_WAIT_SECONDS`` for 
 
 An item's payload is the request body (``HarnessSyncRequest``). Its result is ``{"answer": ...}``, the answer of
 the sync, or ``{"refused": {"kind", "message"}}`` when control refused the files: ``kind`` is ``conflict`` (HTTP 409),
-``not_found`` (404) or ``invalid`` (400) (``HarnessSyncResult``). ``HARNESS_SYNC_CONTRACT`` names these messages.
+``scenario_not_found`` or ``not_found`` (404), or ``invalid`` (400) (``HarnessSyncResult``). ``HARNESS_SYNC_CONTRACT``
+names these messages.
 """
 
 from __future__ import annotations
@@ -44,7 +45,11 @@ class HarnessImportPendingError(ArtifactError):
 
     The import stays queued, and control commits it when it takes the item; a retry of the same files waits for
     the same item. Purpose: ``QueuedImports`` raises it; the service answers 503.
+
+    Its code is ``harness_import_pending``, and it is retryable.
     """
+
+    code = "harness_import_pending"
 
 
 class HarnessImports(ABC):
@@ -52,7 +57,7 @@ class HarnessImports(ABC):
 
     Values: ``import_files(scenario_name, request)`` commits the sync of the person's files in ``request`` for the
     scenario ``scenario_name`` and returns its answer (``harness_import``), or raises the error of a refused
-    import: ``ArtifactConflictError``, ``ArtifactNotFoundError`` or ``ValueError``.
+    import: ``ArtifactConflictError``, ``ScenarioNotFoundError``, ``ArtifactNotFoundError`` or ``ValueError``.
 
     Purpose: control's app uses ``DirectImports``; the harness service's app uses ``QueuedImports``.
     """
@@ -124,6 +129,8 @@ def import_answer(item: WorkItem) -> HarnessImportAnswer:
         return outcome
     if outcome.kind == "conflict":
         raise ArtifactConflictError(outcome.message)
+    if outcome.kind == "scenario_not_found":
+        raise ScenarioNotFoundError(outcome.message)
     if outcome.kind == "not_found":
         raise ArtifactNotFoundError(outcome.message)
     raise ValueError(outcome.message)
@@ -152,7 +159,9 @@ class HarnessSyncWorker(QueueWorker):
             answer = harness_import(self.dispatcher, item.scenario, request.files, request.base_artifact_id)
         except ArtifactConflictError as exc:
             return HarnessSyncResult(ImportRefusal("conflict", str(exc))).to_json()
-        except (ArtifactNotFoundError, ScenarioNotFoundError) as exc:
+        except ScenarioNotFoundError as exc:
+            return HarnessSyncResult(ImportRefusal("scenario_not_found", str(exc))).to_json()
+        except ArtifactNotFoundError as exc:
             return HarnessSyncResult(ImportRefusal("not_found", str(exc))).to_json()
         except (ArtifactError, InternalError):
             # The artifact store or Reef itself failed: a retry of the same import can pass.

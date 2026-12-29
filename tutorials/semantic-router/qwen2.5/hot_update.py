@@ -91,7 +91,8 @@ async def observe_update(
     phases: dict[str, float] = {}
     while time.monotonic() - signal_time < 180:
         probes.append(await admission_probe(session))
-        for line in events.read_bytes().splitlines(keepends=True):
+        # The event file is small and local, and each probe already waits on the network.
+        for line in events.read_bytes().splitlines(keepends=True):  # noqa: ASYNC240
             if not line.endswith(b"\n"):
                 continue  # The owner may still be writing the last event.
             event = json.loads(line)

@@ -7,7 +7,6 @@ Responses contain no lease secret; the wrapper signs committed claim receipts.
 
 from __future__ import annotations
 
-import time
 from collections.abc import Collection
 from itertools import pairwise
 from typing import Any, cast
@@ -26,24 +25,16 @@ from reef.core.messages import read_bool, read_int, read_number, read_optional_t
 from reef.core.work.catalog import CONTRACTS
 from reef.core.work.evaluation import (
     AGENT_CALLS_METADATA,
+    ATTEMPTS_METADATA,
     DECIDED_STOP_BYPASS_METADATA,
     RETRY_STOP_METADATA,
     RETRY_STOP_REASON_METADATA,
     RETRY_WAIT_METADATA,
     SANDBOX_REQUEUE_COUNT_METADATA,
+    parse_rollout_attempts,
 )
 from reef.core.work.inference import AUTOMATIC_RETRIES, RECOVERY, SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
-from reef.core.work.queue import MAX_LOG_LINES, RUN_SCOPE, QueueContract, WorkItem, WorkLogLine
-from reef.core.work.samples import (
-    BACKGROUND_POLL_METADATA_KEY,
-    PROGRESS_METADATA_KEY,
-    SAMPLES_QUEUE,
-    TRIGGER_METADATA_KEYS,
-    TRIGGER_METADATA_PATTERN,
-    GeneratedTasks,
-    SelectionProgress,
-    TaskWork,
-)
+from reef.core.work.queue import MAX_LOG_LINES, TAKE_RESERVED_METADATA, QueueContract, WorkItem, WorkLogLine
 from reef.core.work.training import (
     ANSWER_READ_KEY,
     ASKED_AT_KEY,
@@ -55,7 +46,7 @@ from reef.core.work.training import (
 from reef.core.work.training_requests import REQUEST_FAILURE_KEY
 from reef.data.wire import verify_claim, verify_log_claim
 from reef.protocol.base import JsonValue
-from reef.storage.coordination.work_queue import FairGroup, WorkConflictError, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import FairGroup, WorkConflictError, WorkLeaseLostError
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
@@ -66,14 +57,14 @@ def checked_metadata(
     updates = object_value(value, "metadata")
     control_only = {DECIDED_STOP_BYPASS_METADATA, RETRY_STOP_REASON_METADATA}
     for key, entry in updates.items():
-        dynamic_trigger = contract.name == SAMPLES_QUEUE and key in TRIGGER_METADATA_KEYS
         if (
-            key in {RUN_SCOPE, RECOVERY, AGENT_CALLS_METADATA, TRIGGER_METADATA_PATTERN}
+            key in TAKE_RESERVED_METADATA
+            or key in {RECOVERY, AGENT_CALLS_METADATA}
             or (key in control_only and not allow_control_keys)
-            or (key not in contract.metadata and not dynamic_trigger)
+            or key not in contract.metadata
         ):
             raise ValueError(f"metadata key {key!r} is not a worker annotation of {contract.name}")
-        if dynamic_trigger or key in {ASKED_AT_KEY, BACKGROUND_POLL_METADATA_KEY}:
+        if key == ASKED_AT_KEY:
             read_number({key: entry}, key)
         elif key in {AUTOMATIC_RETRIES, SANDBOX_REQUEUE_COUNT_METADATA}:
             read_int({key: entry}, key)
@@ -89,10 +80,8 @@ def checked_metadata(
             read_text({key: entry}, key)
         elif key == STORED_CONTENT_KEY:
             read_texts({key: entry}, key)
-        elif key == PROGRESS_METADATA_KEY and contract.name == SAMPLES_QUEUE:
-            progress = SelectionProgress.from_json(object_value(entry, key))
-            if progress.attempt != item.attempt_count:
-                raise WorkLeaseLostError("selection progress belongs to another attempt")
+        elif key == ATTEMPTS_METADATA:
+            parse_rollout_attempts(entry, max_attempt=item.attempt_count)
         elif key == EXPERIMENT_METADATA_KEY and contract.name == JOBS_QUEUE and entry is not None:
             ExperimentRun.from_dict(object_value(entry, key))
         elif entry is not None:
@@ -100,7 +89,7 @@ def checked_metadata(
     return updates
 
 
-def append_worker_logs(queue: WorkQueue, item: WorkItem, body: dict[str, Any], secret: str) -> dict[str, Any]:
+def append_worker_logs(queue: SQLWorkQueue, item: WorkItem, body: dict[str, Any], secret: str) -> dict[str, Any]:
     """Append signed attempt diagnostics, including an equal replay or a final flush after lease expiry."""
     closed_fields(body, {"claim", "lines"}, {"created_sequence"})
     attempt = verify_log_claim(item, body.get("claim"), secret)[1]
@@ -134,7 +123,11 @@ def append_worker_logs(queue: WorkQueue, item: WorkItem, body: dict[str, Any], s
             raise WorkConflictError("log number already has different content")
         if stored is None:
             added.append(line)
-    queue.logs.append(item.queue, item.id, attempt, added, created_sequence=item.created_sequence)
+    # A concurrent request with other content for a number of this batch can win between the read and the append;
+    # the append then raises WorkConflictError and keeps none of the batch.
+    queue.logs.append(
+        item.queue, item.id, attempt, added, created_sequence=item.created_sequence, refuse_conflicts=True
+    )
     return {"next_number": lines[-1].number, "truncated": lines[-1].number >= MAX_LOG_LINES}
 
 
@@ -177,7 +170,7 @@ def worker_operation(
     if action == "logs":
         return append_worker_logs(queue, item, body, secret)
 
-    worker = held_claim_worker(item, action, body, secret)
+    worker = held_claim_worker(item, action, body, secret, now=queue.current_time())
     if action == "complete" and name == SERVING_QUEUE and item.kind in {SERVING_KIND, STOP_SERVING_KIND}:
         raise PermissionError("serving routes and stops require their atomic publication operation")
     if action == "start":
@@ -245,22 +238,17 @@ def worker_operation(
     return task_response(updated, max_attempts=queue.attempts_allowed(name))
 
 
-def claim_work(
-    queue: SQLWorkQueue, contract: QueueContract, body: dict[str, Any], exclude_item_ids: Collection[str]
-) -> dict[str, Any]:
-    """Take up to ``limit`` (1 to 16) tasks of ``contract``'s queue for the worker of the claims request ``body``.
-
-    The tasks are of the distinct supported operations that the body's filter field names, and none of
-    ``exclude_item_ids``. Each taken task's payload is validated by its kind. The response holds the task
-    responses, the server time, and a poll delay of 0.2 s when no task was taken. Raise ``ValueError`` for an
-    unsupported field, an unknown operation or fair group, a ``wait_seconds`` above 25, or a ``lease_seconds``
-    other than the queue's lease."""
+def parse_claim_request(
+    queue: SQLWorkQueue, contract: QueueContract, body: dict[str, Any]
+) -> tuple[str, list[str], int, str | None, FairGroup | None, tuple[str, ...] | None]:
+    """Validate a claims request body and return ``(worker, kinds, limit, run_scope, fair_group, item_ids)``."""
     name = contract.name
     resource = RESOURCES[name]
+    body = object_value(body, "request")
     closed_fields(
         body,
         {"worker_id", resource.filter_field},
-        {"limit", "wait_seconds", "lease_seconds", "run_scope", "fair_group"},
+        {"limit", "wait_seconds", "lease_seconds", "run_scope", "fair_group", resource.ids_field},
     )
     worker = read_text(body, "worker_id")
     kinds = [resource.kind(operation) for operation in read_texts(body, resource.filter_field)]
@@ -279,7 +267,22 @@ def claim_work(
     fair_group_text = read_optional_text(body, "fair_group")
     if fair_group_text is not None and fair_group_text not in ("scenario", "id_prefix"):
         raise ValueError(f"unknown fair_group {fair_group_text!r}")
-    fair_group = cast(FairGroup | None, fair_group_text)
+    item_ids = read_texts(body, resource.ids_field) if resource.ids_field in body else None
+    return worker, kinds, limit, run_scope, cast(FairGroup | None, fair_group_text), item_ids
+
+
+def claim_work(
+    queue: SQLWorkQueue, contract: QueueContract, body: dict[str, Any], exclude_item_ids: Collection[str]
+) -> dict[str, Any]:
+    """Take up to ``limit`` (1 to 16) tasks of ``contract``'s queue for the worker of the claims request ``body``.
+
+    The tasks are of the distinct supported operations that the body's filter field names, and none of
+    ``exclude_item_ids``. With the resource's ``ids_field`` in the body, each is one of the tasks that it names. Each taken task's payload is validated by its kind. The response holds the task
+    responses, the server time, and a poll delay of 0.2 s when no task was taken. Raise ``ValueError`` for an
+    unsupported field, an unknown operation or fair group, a ``wait_seconds`` above 25, or a ``lease_seconds``
+    other than the queue's lease."""
+    name = contract.name
+    worker, kinds, limit, run_scope, fair_group, item_ids = parse_claim_request(queue, contract, body)
     assignments: list[dict[str, JsonValue]] = []
     excluded = set(exclude_item_ids)
     while len(assignments) < limit:
@@ -290,6 +293,7 @@ def claim_work(
             run_scope=run_scope,
             exclude_item_ids=excluded,
             fair_group=fair_group,
+            item_ids=item_ids,
         )
         if taken is None:
             break
@@ -298,14 +302,14 @@ def claim_work(
         excluded.add(taken.id)
     return {
         "assignments": assignments,
-        "server_time": utc_time(time.time()),
+        "server_time": utc_time(queue.current_time()),
         "poll_after_seconds": 0 if assignments else 0.2,
     }
 
 
-def held_claim_worker(item: WorkItem, action: str, body: dict[str, Any], secret: str) -> str:
+def held_claim_worker(item: WorkItem, action: str, body: dict[str, Any], secret: str, *, now: float) -> str:
     """The worker ID of the signed claim in ``body``, a request of ``action`` on ``item``, after checking that the
-    claim still holds the task's current lease. Raise ``ValueError`` for an unknown action or an unsupported field,
+    claim still holds the task's current lease at ``now``, a time of the queue. Raise ``ValueError`` for an unknown action or an unsupported field,
     ``WorkLeaseLostError`` for a claim that is not valid, a lease that expired, or another attempt,
     and ``WorkConflictError`` for another ``expected_revision``."""
     fields = {
@@ -321,7 +325,7 @@ def held_claim_worker(item: WorkItem, action: str, body: dict[str, Any], secret:
         raise ValueError(f"unknown worker operation {action!r}")
     closed_fields(body, {"claim"}, {"expected_revision", "attempt"} | fields[action])
     verify_claim(item, body.get("claim"), secret)
-    if item.lease_expires_at is None or item.lease_expires_at <= time.time():
+    if item.lease_expires_at is None or item.lease_expires_at <= now:
         raise WorkLeaseLostError("task lease expired")
     worker = read_text(object_value(body["claim"], "claim"), "worker_id")
     if "attempt" in body and read_int(body, "attempt", minimum=1) != item.attempt_count:
@@ -342,17 +346,13 @@ def complete_work(
 ) -> WorkItem:
     """Finish ``item`` for ``worker`` with the result of the complete request ``body``, and return the finished item.
 
-    Raise ``ValueError`` for a result that is not in its kind's canonical format, or a generation result of another
-    generation. The enclosing transaction then rolls back the finish."""
+    Raise ``ValueError`` for a result that is not in its kind's canonical format. The enclosing transaction then rolls
+    back the finish."""
     work_kind = contract.work_kind(item.kind)
     value = object_value(body.get("result"), "result")
     result = work_kind.result.from_json(value)
     if result.to_json() != value:
         raise ValueError("result must use this operation's canonical format")
-    if isinstance(result, GeneratedTasks):
-        payload = work_kind.payload_of(item)
-        if not isinstance(payload, TaskWork) or result.generation != payload.generation:
-            raise ValueError("generation result does not match its task")
     return queue.finish(contract.name, item.id, worker, result.to_json(), claim=item)
 
 

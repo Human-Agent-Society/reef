@@ -11,15 +11,13 @@ from typing import Any, cast
 
 import pytest
 
-from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.core.activation import MadeArtifact
-from reef.core.evaluation import EvaluationResult, UpdateCandidate
-from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
-from reef.evaluation.harness import (
+from reef.core.evaluation.selection import EvaluationResult, UpdateCandidate
+from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
+from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
+from reef.evaluation.harness.policy import (
     ComparePolicy,
     EvaluationPolicy,
     FloorPolicy,
-    HarnessCandidateEvaluator,
     NoEvaluationPolicy,
     policy_name_of,
 )
@@ -107,18 +105,6 @@ def test_the_sides_of_a_class_are_a_start_of_candidate_then_current() -> None:
 
 
 @pytest.mark.unit
-def test_one_evaluation_class_decides_for_a_weight_recipe() -> None:
-    weights = MadeArtifact("weights")
-    # Without sides: the class decides when training makes the version, and no evaluation is needed.
-    at_once = EvaluationActivation(EveryVersion())
-    assert not at_once.reads_scores() and at_once.activates(weights)
-    # With the candidate's scores: the version waits for its evaluation.
-    gated = EvaluationActivation(HalfOrMore())
-    assert gated.reads_scores() and not gated.activates(weights)
-    assert gated.accepts(VersionScores(scores(1.0, 0.0))) and not gated.accepts(VersionScores(scores(0.0)))
-
-
-@pytest.mark.unit
 def test_the_same_evaluation_class_decides_for_a_harness_recipe() -> None:
     candidate = UpdateCandidate("candidate-1")
     high, low = scores(1.0, 0.5), scores(0.0, 0.5)
@@ -183,13 +169,6 @@ def test_paired_means_hold_finite_means_exactly_when_a_pair_is_complete() -> Non
 
 
 @pytest.mark.unit
-def test_a_harness_recipe_takes_its_policy_name_from_the_sides_of_its_evaluation() -> None:
+def test_the_policy_name_of_an_evaluation_class_follows_its_sides() -> None:
     assert [policy_name_of(each) for each in (EveryVersion, HalfOrMore, BetterMean)] == ["none", "floor", "compare"]
     assert policy_name_of(FloorPolicy) == "floor"
-
-    class GatedRecipe(HarnessEvolutionRecipe):
-        evaluation = HalfOrMore
-
-    assert GatedRecipe.section_defaults["evolution"]["evaluation"] == {"policy": "floor"}
-    with pytest.raises(TypeError, match=r"Broken\.evaluation is an Evaluation class"):
-        type("Broken", (HarnessEvolutionRecipe,), {"evaluation": "compare"})

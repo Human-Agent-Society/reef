@@ -1,0 +1,20 @@
+# The image of the one-time sandbox that runs one round of a recipe (sandbox.recipe-rounds): a Docker engine with
+# Compose and buildx, and the Harbor program. Reef starts dockerd, builds the round's image and runs Harbor in it.
+# The file has no COPY step: not every template builder takes one.
+#
+# Build an E2B template from it as docs/user-guide/production.rst shows ("Run each round in a one-time sandbox").
+FROM python:3.12-slim-trixie
+
+USER root
+
+# Debian's engine (26.1) with docker-init, its buildx and Compose plugins, and iptables, which dockerd calls. Reef gives
+# dockerd its options, so the image holds no /etc/docker/daemon.json.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates docker-buildx docker-cli docker-compose docker.io iptables procps \
+    && rm -rf /var/lib/apt/lists/*
+
+# The version that pyproject.toml pins: tests/sandbox/test_round_machine_image.py compares the two.
+RUN pip install --no-cache-dir harbor==0.30.0
+
+RUN command -v docker-init && docker compose version && docker buildx version && harbor --version
