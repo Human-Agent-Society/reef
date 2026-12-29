@@ -106,7 +106,7 @@ def centering_term(
         trainer_head_mass = trainer_head_probs.sum(dim=-1)
         # If the floor exceeds sqrt(eps), rounding a mass near one costs at most sqrt(eps)
         # in relative precision at the floor. Keep the usual reduction on that path.
-        if min_tail_mass >= torch.finfo(accumulate).eps**0.5:
+        if min_tail_mass >= torch.finfo(accumulate).eps ** 0.5:
             sampler_tail = 1.0 - sampler_head_mass
             trainer_tail = 1.0 - trainer_head_mass
         else:
