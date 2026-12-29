@@ -745,3 +745,25 @@ def test_full_vocabulary_chunking_never_concatenates_past_chunk_size(monkeypatch
     )
     original_cat(divs_b).sum().backward()
     assert max_vocab_cat_rows <= 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("divergence", _DIVERGENCES)
+@pytest.mark.parametrize("chunk_size", [0, 1, 3])
+def test_common_offsets_preserve_full_vocabulary_divergence_and_gradients(divergence: str, chunk_size: int) -> None:
+    # These offsets preserve the exact ties in each row but are larger than the FP32 log denominator.
+    offsets = torch.tensor([0, 2**28, -(2**28), 2**20])
+    teacher = torch.tensor([[0.0, -1.0, 0.5, 1.0]]).expand(4, -1).log_softmax(-1)
+
+    def evaluate(shift):
+        student = shift[:, None].expand(-1, 4).clone().float().requires_grad_()
+        values = chunked_token_divergence(
+            student, teacher, divergence=divergence, chunk_size=chunk_size, tp_group=None, tp_world=1
+        )
+        values.sum().backward()
+        return values, student.grad
+
+    expected, grad = evaluate(torch.zeros_like(offsets))
+    actual, shifted_grad = evaluate(offsets)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(shifted_grad, grad)

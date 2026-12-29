@@ -164,61 +164,44 @@ class ChunkedTokenDivergence(torch.autograd.Function):
             local_sampled = first_student.new_empty(0, dtype=torch.long)
 
         row_max = torch.empty(rows, dtype=work_dtype, device=device)
-        if divergence == "forward":
-            # Rows: 0=shard_sum, 1=teacher_mass, 2=cross, 3=negative_entropy, optional 4=raw_sampled.
-            accum = torch.empty((5 if want_sampled else 4, rows), dtype=work_dtype, device=device)
-            for global_start, global_end, spans in spans_list:
-                pos = slice(global_start, global_end)
-                student_chunk = chunk_slice(student_samples, spans, work_dtype)
+        for global_start, global_end, spans in spans_list:
+            student_chunk = chunk_slice(student_samples, spans, work_dtype)
+            row_max[global_start:global_end] = student_chunk.max(dim=-1).values
+        if tp_world > 1:
+            dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=tp_group)
+
+        # Accumulate only shifted values. Adding the maximum back before subtracting it can lose
+        # the entire log denominator, including in the sampled probabilities and backward pass.
+        # Forward KL also needs the teacher mass, cross term and negative entropy in the same reduction.
+        fields = 4 if divergence == "forward" else 1
+        accum = torch.empty((fields + int(want_sampled), rows), dtype=work_dtype, device=device)
+        for global_start, global_end, spans in spans_list:
+            pos = slice(global_start, global_end)
+            shifted = chunk_slice(student_samples, spans, work_dtype) - row_max[pos, None]
+            accum[0, pos] = shifted.exp().sum(dim=-1)
+            if divergence == "forward":
                 teacher_chunk = chunk_slice(teacher_samples, spans, work_dtype)
                 teacher_probs = teacher_chunk.exp()
-                row_max[pos] = student_chunk.max(dim=-1).values
                 accum[1, pos] = teacher_probs.sum(dim=-1)
-                accum[2, pos] = (teacher_probs * student_chunk).sum(dim=-1)
+                accum[2, pos] = (teacher_probs * shifted).sum(dim=-1)
                 accum[3, pos] = (teacher_probs * teacher_chunk).sum(dim=-1)
-                if want_sampled:
-                    gathered = torch.gather(student_chunk, dim=-1, index=local_sampled[pos, None]).squeeze(-1)
-                    accum[4, pos] = torch.where(in_shard[pos], gathered, torch.zeros_like(gathered))
-            if tp_world > 1:
-                dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=tp_group)
-            for global_start, global_end, spans in spans_list:
-                pos = slice(global_start, global_end)
-                student_chunk = chunk_slice(student_samples, spans, work_dtype)
-                accum[0, pos] = (student_chunk - row_max[pos, None]).exp().sum(dim=-1)
-            if tp_world > 1:
-                dist.all_reduce(accum, op=dist.ReduceOp.SUM, group=tp_group)
-            lse = row_max + accum[0].log()
+            if want_sampled:
+                gathered = torch.gather(shifted, dim=-1, index=local_sampled[pos, None]).squeeze(-1)
+                accum[fields, pos] = torch.where(in_shard[pos], gathered, torch.zeros_like(gathered))
+        if tp_world > 1:
+            dist.all_reduce(accum, op=dist.ReduceOp.SUM, group=tp_group)
+        log_sum = accum[0].log()
+        sampled_lp = (accum[fields] - log_sum).detach() if want_sampled else first_student.new_zeros(0, dtype=work_dtype)
+        if divergence == "forward":
             row_scale = accum[1]
-            values = accum[3] - accum[2] + row_scale * lse
-            sampled_lp = (accum[4] - lse).detach() if want_sampled else first_student.new_zeros(0, dtype=work_dtype)
+            values = accum[3] - accum[2] + row_scale * log_sum
         else:
-            # Rows: 0=shard_sum, optional 1=raw_sampled.
-            lse_accum = torch.empty((2 if want_sampled else 1, rows), dtype=work_dtype, device=device)
-            for global_start, global_end, spans in spans_list:
-                pos = slice(global_start, global_end)
-                student_chunk = chunk_slice(student_samples, spans, work_dtype)
-                row_max[pos] = student_chunk.max(dim=-1).values
-                if want_sampled:
-                    gathered = torch.gather(student_chunk, dim=-1, index=local_sampled[pos, None]).squeeze(-1)
-                    lse_accum[1, pos] = torch.where(in_shard[pos], gathered, torch.zeros_like(gathered))
-            if tp_world > 1:
-                dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=tp_group)
-            for global_start, global_end, spans in spans_list:
-                pos = slice(global_start, global_end)
-                student_chunk = chunk_slice(student_samples, spans, work_dtype)
-                lse_accum[0, pos] = (student_chunk - row_max[pos, None]).exp().sum(dim=-1)
-            if tp_world > 1:
-                dist.all_reduce(lse_accum, op=dist.ReduceOp.SUM, group=tp_group)
-            lse = row_max + lse_accum[0].log()
-            sampled_lp = (
-                (lse_accum[1] - lse).detach() if want_sampled else first_student.new_zeros(0, dtype=work_dtype)
-            )
             totals = torch.empty((2, rows), dtype=work_dtype, device=device)
             for global_start, global_end, spans in spans_list:
                 pos = slice(global_start, global_end)
                 student_chunk = chunk_slice(student_samples, spans, work_dtype)
                 teacher_chunk = chunk_slice(teacher_samples, spans, work_dtype)
-                student_lp = student_chunk - lse[pos, None]
+                student_lp = student_chunk - row_max[pos, None] - log_sum[pos, None]
                 probs = student_lp.exp()
                 if divergence == "reverse":
                     factor = student_lp - teacher_chunk
@@ -236,7 +219,7 @@ class ChunkedTokenDivergence(torch.autograd.Function):
             values = totals[0]
             row_scale = totals[1]
 
-        ctx.save_for_backward(lse, row_scale, *student_samples, *teacher_samples)
+        ctx.save_for_backward(row_max, log_sum, row_scale, *student_samples, *teacher_samples)
         ctx.empty = False
         ctx.sample_count = sample_count
         ctx.spans_list = spans_list
@@ -255,15 +238,15 @@ class ChunkedTokenDivergence(torch.autograd.Function):
         if ctx.empty:
             return prefix + tuple(torch.zeros_like(sample) for sample in ctx.saved_tensors) + none_teachers
 
-        lse, row_scale = ctx.saved_tensors[:2]
-        student_samples = ctx.saved_tensors[2 : 2 + ctx.sample_count]
-        teacher_samples = ctx.saved_tensors[2 + ctx.sample_count :]
+        row_max, log_sum, row_scale = ctx.saved_tensors[:3]
+        student_samples = ctx.saved_tensors[3 : 3 + ctx.sample_count]
+        teacher_samples = ctx.saved_tensors[3 + ctx.sample_count :]
         grads = [torch.empty_like(sample) for sample in student_samples]
         for global_start, global_end, spans in ctx.spans_list:
             pos = slice(global_start, global_end)
             student_chunk = chunk_slice(student_samples, spans, ctx.work_dtype)
             teacher_chunk = chunk_slice(teacher_samples, spans, ctx.work_dtype)
-            student_lp = student_chunk - lse[pos, None]
+            student_lp = student_chunk - row_max[pos, None] - log_sum[pos, None]
             probs = student_lp.exp()
             if ctx.divergence == "forward":
                 chunk_grad = grad_output[pos, None] * (row_scale[pos, None] * probs - teacher_chunk.exp())
