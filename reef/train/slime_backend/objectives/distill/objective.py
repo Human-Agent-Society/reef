@@ -566,7 +566,9 @@ def full_vocabulary_divergences(
 
 
 def top_k_divergences_with_stats(
-    settings: DistillAlgorithmSettings, batch: dict[str, Any], student_rows: list[tuple[torch.Tensor, torch.Tensor]],
+    settings: DistillAlgorithmSettings,
+    batch: dict[str, Any],
+    student_rows: list[tuple[torch.Tensor, torch.Tensor]],
     *,
     keep_shift: bool = False,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor]:
@@ -932,7 +934,9 @@ def distill_loss(
                 args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
             )
     elif settings.importance_sampling_cap > 0 or centering_settings is not None:
-        divergences, sampled_log_probs, global_lse = top_k_divergences_with_stats(settings, batch, student_rows, keep_shift=True)
+        divergences, sampled_log_probs, global_lse = top_k_divergences_with_stats(
+            settings, batch, student_rows, keep_shift=True
+        )
     else:
         divergences = top_k_divergences(settings, batch, student_rows)
     loss_masks, sum_of_sample_mean = leave_out_first_response_tokens(
