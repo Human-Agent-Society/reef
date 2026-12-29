@@ -45,11 +45,17 @@ def sum_across_vocab_shards(partial: torch.Tensor, tp_group: Any, tp_world: int)
 
 def global_log_sum_exp(logits: torch.Tensor, tp_group: Any, tp_world: int) -> torch.Tensor:
     """log-sum-exp over the full vocabulary of ``[R, V_local]`` logit rows, differentiable."""
+    row_max, log_sum = log_sum_exp_parts(logits, tp_group, tp_world)
+    return row_max + log_sum
+
+
+def log_sum_exp_parts(logits: torch.Tensor, tp_group: dist.ProcessGroup | None, tp_world: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep the shift separate so that a large common offset cannot round away the log denominator."""
     row_max = logits.detach().max(dim=-1).values
     if tp_world > 1:
         dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=tp_group)
     shard_sum = (logits - row_max[:, None]).exp().sum(dim=-1)
-    return row_max + sum_across_vocab_shards(shard_sum, tp_group, tp_world).log()
+    return row_max, sum_across_vocab_shards(shard_sum, tp_group, tp_world).log()
 
 
 class GatherAcrossVocabShards(torch.autograd.Function):
@@ -103,14 +109,14 @@ class VocabParallelGlobalLSE(torch.autograd.Function):
         sum_exp = shifted.exp().sum(dim=-1, keepdim=True)
         if tp_world > 1:
             dist.all_reduce(sum_exp, op=dist.ReduceOp.SUM, group=tp_group)
-        lse = row_max + sum_exp.clamp_min(1e-30).log()
-        ctx.save_for_backward(logits, lse)
-        return lse
+        log_sum = sum_exp.clamp_min(1e-30).log()
+        ctx.save_for_backward(logits, row_max, log_sum)
+        return row_max + log_sum
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, None, None]:
-        logits, lse = ctx.saved_tensors
-        softmax_local = (logits.float() - lse).exp()
+        logits, row_max, log_sum = ctx.saved_tensors
+        softmax_local = (logits.float() - row_max - log_sum).exp()
         grad_in = grad_out * softmax_local
         return grad_in.to(logits.dtype), None, None
 
@@ -146,8 +152,10 @@ def gather_log_probs_at_ids(
     """
     logits = logits.to(torch.promote_types(logits.dtype, torch.float32))
     raw = gather_raw_logits_at_ids(logits, ids, tp_group, tp_world, tp_rank)
-    lse = global_log_sum_exp(logits, tp_group, tp_world) if log_sum_exp is None else log_sum_exp
-    return raw - lse[:, None]
+    if log_sum_exp is not None:
+        return raw - log_sum_exp[:, None]
+    row_max, log_sum = log_sum_exp_parts(logits, tp_group, tp_world)
+    return (raw - row_max[:, None]) - log_sum[:, None]
 
 
 def merge_topk_shards(
