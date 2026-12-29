@@ -7,7 +7,7 @@ item with a message list, per owner (RFC #1054): the node keeps the payload as A
 its parent's, and the item's content keeps an empty payload. The tables are written in one transaction. Task directories are
 in the task file store, in each owner's partition.
 
-With a segment store, the content of a trajectory item, and the content of a trajectory node, can live in a segment
+With a segment store, the content of a trajectory item, a record or a trajectory node, can live in a segment
 line instead (``reef.storage.data.segments``). ``create`` writes the content of new trajectory items as one segment
 when it is at least ``writes.CREATE_SEGMENT_BYTES``. ``maintain`` moves the rest into segments once an owner has
 ``compaction.PACK_BYTES`` of it, merges the segments of small writes (``SegmentCompaction.merge_small_segments``),
