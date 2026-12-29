@@ -767,3 +767,33 @@ def test_common_offsets_preserve_full_vocabulary_divergence_and_gradients(diverg
     actual, shifted_grad = evaluate(offsets)
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(shifted_grad, grad)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["full", "native", "selected"])
+@pytest.mark.parametrize("chunk", [0, 1])
+def test_teacher_and_old_policy_preserve_shifted_probabilities(monkeypatch, mode, chunk):
+    import sys
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.objectives.distill import teacher
+
+    mpu = SimpleNamespace(get_tensor_model_parallel_group=lambda: None, get_context_parallel_world_size=lambda: 1)
+    monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
+    logits = torch.tensor([2**28, -(2**28), 0.0])[:, None].expand(-1, 4)
+    args = SimpleNamespace(rollout_temperature=1.0, distill_top_k=2, log_probs_chunk_size=chunk)
+    tokens = torch.tensor([0, 1, 3])
+    inputs = {"args": args, "unconcat_tokens": [tokens], "total_lengths": [3], "response_lengths": [2]}
+    expected = logits[:2].log_softmax(-1)
+    if mode == "full":
+        _, result = teacher.gather_teacher_log_probs(logits[None], **inputs)
+        torch.testing.assert_close(result["distill_teacher_log_probs"][0], expected.half())
+        return
+
+    selected = [torch.tensor([[0, 1], [3, 2]])] if mode == "selected" else None
+    _, result = teacher.gather_teacher_topk(logits[None], topk_indices=selected, **inputs)
+    old = result["distill_teacher_sampled_log_probs"][0]
+    current = gather_log_probs_at_ids(logits[:2], tokens[1:, None], None, 1, 0).flatten()
+    torch.testing.assert_close((current - old).exp(), torch.ones_like(old))
+    ids = result["distill_teacher_topk_ids"][0]
+    torch.testing.assert_close(result["distill_teacher_topk_log_probs"][0], expected.gather(1, ids))
