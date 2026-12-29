@@ -191,7 +191,9 @@ class ChunkedTokenDivergence(torch.autograd.Function):
         if tp_world > 1:
             dist.all_reduce(accum, op=dist.ReduceOp.SUM, group=tp_group)
         log_sum = accum[0].log()
-        sampled_lp = (accum[fields] - log_sum).detach() if want_sampled else first_student.new_zeros(0, dtype=work_dtype)
+        sampled_lp = (
+            (accum[fields] - log_sum).detach() if want_sampled else first_student.new_zeros(0, dtype=work_dtype)
+        )
         if divergence == "forward":
             row_scale = accum[1]
             values = accum[3] - accum[2] + row_scale * log_sum
@@ -564,13 +566,16 @@ def full_vocabulary_divergences(
 
 
 def top_k_divergences_with_stats(
-    settings: DistillAlgorithmSettings, batch: dict[str, Any], student_rows: list[tuple[torch.Tensor, torch.Tensor]]
+    settings: DistillAlgorithmSettings, batch: dict[str, Any], student_rows: list[tuple[torch.Tensor, torch.Tensor]],
+    *,
+    keep_shift: bool = False,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor]:
     """Batched top-K divergences alongside sampled-token log-probs and shared global LSE.
 
     Returns ``(divergences, sampled_log_probs, global_lse)`` where ``divergences`` and ``sampled_log_probs`` hold
     one ``[R]`` tensor per sample and ``global_lse`` holds the concatenated ``[sum(R)]`` float32-promoted
-    log-sum-exp over the full vocabulary. Running one batched gather and one LSE reduction keeps tensor-parallel
+    log-sum-exp over the full vocabulary. With keep_shift it holds two columns for score centering.
+    Running one batched gather and one LSE reduction keeps tensor-parallel
     collectives constant with respect to micro-batch size.
     """
     from megatron.core import mpu
@@ -622,7 +627,7 @@ def top_k_divergences_with_stats(
     all_rows = torch.cat(row_chunks, dim=0)
     all_rows_promoted = all_rows.to(torch.promote_types(all_rows.dtype, torch.float32))
     all_sampled = torch.cat(sampled_chunks, dim=0)
-    all_lse = global_log_sum_exp(all_rows_promoted, tp_group, tp_world)
+    all_lse = global_log_sum_exp(all_rows_promoted, tp_group, tp_world, keep_shift=True)
     if sampled_only:
         all_student_at = gather_log_probs_at_ids(
             all_rows_promoted, all_sampled, tp_group, tp_world, tp_rank, log_sum_exp=all_lse
@@ -651,6 +656,8 @@ def top_k_divergences_with_stats(
             jsd_beta=settings.jsd_beta,
             distribution=settings.top_k_distribution,
         )
+    if not keep_shift:
+        all_lse = all_lse.sum(dim=1)
     return list(all_divergences.split(lengths, dim=0)), list(all_sampled_lp.split(lengths, dim=0)), all_lse
 
 
@@ -925,7 +932,7 @@ def distill_loss(
                 args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
             )
     elif settings.importance_sampling_cap > 0 or centering_settings is not None:
-        divergences, sampled_log_probs, global_lse = top_k_divergences_with_stats(settings, batch, student_rows)
+        divergences, sampled_log_probs, global_lse = top_k_divergences_with_stats(settings, batch, student_rows, keep_shift=True)
     else:
         divergences = top_k_divergences(settings, batch, student_rows)
     loss_masks, sum_of_sample_mean = leave_out_first_response_tokens(
