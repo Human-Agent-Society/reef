@@ -17,6 +17,8 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 #: A pattern of a ``.dockerignore`` file that Docker compiled, and whether it excludes its matches.
 Pattern = tuple[bool, re.Pattern[str]]
+#: The entries of the repository root that Git tracks and an image does not need.
+UNSENT_TRACKED = {".agents", ".claude", ".github", "docs", "imgs"}
 
 
 def pattern_regex(pattern: str) -> re.Pattern[str]:
@@ -57,12 +59,9 @@ def compile_dockerignore(text: str) -> list[Pattern]:
             continue
         negated = line.startswith("!")
         body = line[1:].strip() if negated else line
-        # Docker cleans the pattern first: no leading or trailing slash.
-        body = body.strip("/")
-        # A pattern without a slash matches a name anywhere in the context.
-        if "/" not in body:
-            body = f"**/{body}"
-        patterns.append((not negated, pattern_regex(body)))
+        # Docker cleans the pattern first: no leading or trailing slash. A pattern starts at the root of the context,
+        # so only ``**/`` reaches a name in every directory.
+        patterns.append((not negated, pattern_regex(body.strip("/"))))
     return patterns
 
 
@@ -127,17 +126,18 @@ def test_the_repository_copies_its_whole_context() -> None:
 
 
 @pytest.mark.unit
-def test_the_exclusions_newly_leave_out_no_tracked_file() -> None:
-    """The context sends every file the last commit sent, so only ignored state is dropped."""
+def test_a_pattern_reaches_other_directories_only_with_two_stars() -> None:
+    assert not in_context(compile_dockerignore(".env"), ".env")
+    assert in_context(compile_dockerignore(".env"), "tutorials/first-run/.env")
+    assert not in_context(compile_dockerignore("**/.env"), "tutorials/first-run/.env")
+
+
+@pytest.mark.unit
+def test_the_context_leaves_out_only_these_tracked_paths() -> None:
     git = shutil.which("git")
     if git is None:
         pytest.skip("git is not installed")
     listed = subprocess.run([git, "ls-files", "-z"], cwd=REPO_ROOT, capture_output=True, check=True)
     tracked = [path for path in listed.stdout.decode(encoding="utf-8").split("\0") if path]
     assert tracked, "the checkout lists no tracked file"
-    committed = subprocess.run([git, "show", "HEAD:.dockerignore"], cwd=REPO_ROOT, capture_output=True, check=False)
-    if committed.returncode != 0:
-        pytest.skip("the checkout has no committed .dockerignore")
-    before = compile_dockerignore(committed.stdout.decode(encoding="utf-8"))
-    lost = [path for path in tracked if in_context(before, path) and not in_context(CONTEXT, path)]
-    assert lost == []
+    assert {path.split("/")[0] for path in tracked if not in_context(CONTEXT, path)} <= UNSENT_TRACKED
