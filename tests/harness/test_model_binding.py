@@ -451,7 +451,7 @@ def test_only_an_adapter_whose_binding_states_the_metadata_binds_it() -> None:
     assert deployment_models(runtime, adapter="hermes", model_metadata=metadata).served().metadata is None
 
 
-def test_the_deployment_gives_claude_the_configured_context_window() -> None:
+def test_the_deployment_gives_claude_the_configured_context_window(monkeypatch: pytest.MonkeyPatch) -> None:
     """Claude Code guesses a window of its own for a model id it does not recognize, so the deployment's
     configured metadata must reach the env of the settings it reads: ``HarnessModels.served``, the path a connected
     session's layer takes, resolves it, a run's env still wins, and the default stands without metadata."""
@@ -468,6 +468,7 @@ def test_the_deployment_gives_claude_the_configured_context_window() -> None:
     files = render_tree(HarnessTree({}), get_adapter("claude"), served.config_overlays(get_adapter("claude")))
     assert json.loads(files["claude/settings.json"])["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == 65_536
     assert window(served.with_env_limits({"REEF_CONTEXT_WINDOW": "16384"})) == 16384
+    monkeypatch.setattr("reef.harness.runs.model_binding.provider_model_metadata", lambda *args, **kwargs: None)
     assert window(deployment_models(runtime, adapter="claude").served()) == DEFAULT_CONTEXT_WINDOW
 
 

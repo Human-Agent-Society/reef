@@ -521,7 +521,7 @@ The harness that every scenario of the deployment evolves: the adapter, the mode
        The methods' own models by name: url, model, optional api (openai, responses or anthropic), timeout-s, api-key or api-key-env, and metadata. The name served is refused.
 
    ``harness.model-metadata`` : object : {}
-       Model metadata by exact model name: context-window, a positive token count, and reasoning, a boolean. Reef binds it only for an adapter whose model binding writes {model_metadata}, such as codex. Without an entry for the model, such an adapter's binding reads the provider's /models.
+       Model metadata by exact model name: context-window, a positive token count, and reasoning, a boolean. Reef binds it for an adapter whose model binding writes the metadata ({model_metadata}) or the window and the reply budget that it sets ({context_window}, {max_output_tokens}). Without an entry for the model, such an adapter's binding reads the provider's /models.
 
    ``harness.state-dir`` : string : .reef/harness
        The directory of each scenario's history and job records. A relative path resolves against the working directory of the Reef process.
