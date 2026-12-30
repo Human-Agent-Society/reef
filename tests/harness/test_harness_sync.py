@@ -7,9 +7,10 @@ import json
 import pytest
 
 from reef.harness.adapters import available_adapters, get_adapter
+from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.sync import TOKEN_PLACEHOLDER, TreeMerge, import_files, layer_install, merge_lines, merge_trees
-from reef.harness.tasks.model_binding import ModelBinding
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 SKILL = "---\nname: fix\ndescription: Fix the failing test first.\n---\n\nRun the tests, then fix.\n"
 COMMAND = "---\ndescription: Ship the change.\n---\n\nRun the tests and commit.\n"
@@ -53,10 +54,10 @@ def test_an_import_replaces_the_heads_files_and_ignores_what_no_part_renders_to(
 def test_codex_reads_a_file_where_a_skill_and_a_command_both_render_as_the_part_the_base_has() -> None:
     codex = get_adapter("codex")
     files = {"plugin/skills/ship/SKILL.md": COMMAND}
-    # A command the release had stays a command, so an unchanged sync changes nothing.
+    # A command the snapshot had stays a command, so an unchanged sync changes nothing.
     base = HarnessTree({"commands/ship.md": COMMAND})
     assert import_files(files, base, codex).tree == base
-    # A file the release did not have is the part declared first, the skill.
+    # A file the snapshot did not have is the part declared first, the skill.
     assert import_files(files, HarnessTree({}), codex).tree == HarnessTree({"skills/ship/SKILL.md": COMMAND})
 
 
@@ -92,7 +93,7 @@ BINDINGS = {"claude": "anthropic", "codex": "responses", "opencode": "openai", "
 
 
 @pytest.mark.parametrize("adapter", sorted(BINDINGS))
-def test_a_layer_installs_the_release_as_the_agents_plugin_with_the_token_off_the_command_line(adapter) -> None:
+def test_a_layer_installs_the_artifact_as_the_agents_plugin_with_the_token_off_the_command_line(adapter) -> None:
     descriptor = get_adapter(adapter)
     served = ModelBinding(base_url="http://upstream.invalid", model="m1", api=BINDINGS[adapter])
     tree = HarnessTree({"skills/fix/SKILL.md": SKILL})
@@ -128,6 +129,8 @@ def test_a_layer_installs_the_release_as_the_agents_plugin_with_the_token_off_th
         )
     if adapter == "opencode":
         assert layer.env["OPENCODE_CONFIG"] == "/home/a/install/opencode/opencode.json"
+        # A session skips npm's audit of the install opencode makes before it loads the plugin, as a run does.
+        assert layer.env["npm_config_audit"] == "false"
     if adapter == "pi":
         assert "plugin/extensions/reef-provider/index.ts" in layer.files
     # The run defaults stay in runs: a layer never opens every permission of the person's agent.

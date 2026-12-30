@@ -24,11 +24,14 @@ from pathlib import Path
 import pytest
 from reef_terminus.runner import SESSION_DIR_ENV, TREE_DIR_ENV, TRIALS_DIR_ENV, trial_record
 
-from reef.execution.sandbox.process import ProcessOutcome, ProgramExecutor, ProgramLaunchError, SandboxExecutor
+from reef.execution.sandbox.bwrap import BwrapExecutor
+from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError
+from reef.execution.sandbox.seatbelt import SeatbeltExecutor
 from reef.harness.adapters import get_adapter
-from reef.harness.tasks.model_binding import ModelBinding
-from reef.harness.tasks.run import TaskRunError, run_task
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.runs.model_binding import ModelBinding
+from reef.harness.runs.run import TaskRunError, run_task
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 # Stands in for the runner: prove the run reaches it with what it needs.
 STUB = """#!/usr/bin/env python3
@@ -106,6 +109,7 @@ def test_a_run_reaches_the_runner_with_the_tree_and_leaves_no_residue(tmp_path: 
     events = result.trajectory
     assert [event["type"] for event in events] == ["verifier", "step"]
     assert events[0]["reward"] == 1.0
+    assert Path(events[0]["cwd"]).name == "workspace"
     # Both skill roots reached the runner: terminus-commands is a sibling of
     # terminus, so a tree read one level down would have lost the command.
     assert events[0]["tree"] == [
@@ -116,14 +120,6 @@ def test_a_run_reaches_the_runner_with_the_tree_and_leaves_no_residue(tmp_path: 
     ]
     # Harbor's trial tree and the session file are run state, not drift.
     assert result.residue == ()
-
-
-@pytest.mark.unit
-def test_the_run_runs_in_the_workspace(tmp_path: Path) -> None:
-    descriptor = get_adapter("terminus")
-    files = render(TREE)
-    result = run_task(descriptor, files, "hello-world", binary=_stub(tmp_path), timeout=60.0)
-    assert Path(result.trajectory[0]["cwd"]).name == "workspace"
 
 
 @pytest.mark.unit
@@ -166,7 +162,7 @@ def test_the_run_root_is_under_the_home_directory_on_macos_only_and_removed(
 
 
 @dataclass(frozen=True)
-class RecordingSandbox(SandboxExecutor):
+class RecordingSandbox(BwrapExecutor):
     """A sandbox that records the root and the environment it is handed instead of starting bwrap."""
 
     launched: list[tuple[Path, dict[str, str]]] = field(default_factory=list)
@@ -231,40 +227,19 @@ def test_the_run_keeps_the_services_docker_settings(tmp_path: Path, home: Path, 
 
 
 @pytest.mark.unit
-def test_an_executor_other_than_the_local_one_gets_no_service_settings(tmp_path: Path, monkeypatch) -> None:
-    # A sandbox forwards only its env_from, and a remote executor runs no local container, on macOS too.
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setenv("DOCKER_HOST", "unix:///var/run/docker.sock")
-    launched: list[tuple[Path, dict[str, str]]] = []
-
-    class RecordingExecutor(ProgramExecutor):
-        def preflight(self) -> None:
-            return None
-
-        def launch(self, argv, *, root, workspace, env, timeout, writable_paths=(), readonly_paths=()):
-            launched.append((root, dict(env)))
-            return ProcessOutcome(exit_code=0, stdout="", stderr="")
-
-    descriptor = get_adapter("terminus")
-    run_task(descriptor, render(TREE), "t", executor=RecordingExecutor())
-    [(root, env)] = launched
-    assert not {"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"} & set(env)
-    assert root.parent == Path(tempfile.gettempdir())
-
-
-@pytest.mark.unit
-def test_a_sandboxed_deployment_is_refused_at_the_shared_boundary(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sandbox", [BwrapExecutor, SeatbeltExecutor])
+def test_a_sandboxed_deployment_is_refused_at_the_shared_boundary(tmp_path: Path, sandbox) -> None:
     # terminus isolates runs in Harbor's container, which cannot nest in
-    # bubblewrap. Every caller of run_task is told, not just one backend.
+    # a local sandbox. Every caller of run_task is told, not just one backend.
     descriptor = get_adapter("terminus")
-    with pytest.raises(TaskRunError, match=r"cannot run under evolution\.executor: sandbox"):
+    with pytest.raises(TaskRunError, match=r"cannot run under sandbox\.harness-runs\.provider: host"):
         run_task(
             descriptor,
             render(TREE),
             "hello-world",
             binary=sys.executable,
             timeout=60.0,
-            executor=SandboxExecutor(),
+            executor=sandbox(),
         )
 
 
@@ -272,7 +247,7 @@ def test_a_sandboxed_deployment_is_refused_at_the_shared_boundary(tmp_path: Path
 def test_an_extension_cannot_reach_a_local_process(tmp_path: Path) -> None:
     descriptor = get_adapter("terminus")
     files = render({**TREE, "extensions/agent.py": "class Agent: pass\n"})
-    with pytest.raises(TaskRunError, match=r"extension requires evolution\.executor: sandbox"):
+    with pytest.raises(TaskRunError, match=r"extension requires sandbox\.harness-runs\.provider: host"):
         run_task(descriptor, files, "hello-world", binary="must-never-be-launched")
 
 
@@ -300,7 +275,7 @@ def test_an_extension_cannot_reach_a_local_process(tmp_path: Path) -> None:
 )
 def test_remote_terminus_requires_explicit_network_and_credentials(egress, credentials, message) -> None:
     descriptor = get_adapter("terminus")
-    executor = SandboxExecutor(egress_hosts=egress, env=credentials)
+    executor = BwrapExecutor(egress_hosts=egress, env=credentials)
     with pytest.raises(TaskRunError, match=message):
         run_task(descriptor, render(TREE), "task", executor=executor)
 

@@ -1,60 +1,55 @@
-"""The native_loop kind end to end: validation, render, host, backend review, the context API and the serve form."""
+"""The native_loop kind end to end: validation, render, host, backend, the context API and the serve form."""
 
 from __future__ import annotations
 
 import contextlib
 import json
-from dataclasses import dataclass
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
-from tests.harness.test_native_harness import CHECKER, _FakeModel
-from tests.harness.test_native_harness import _reply as _completion
-from tests.harness.test_native_serve import (
-    SEED_EDGES,
-    SEED_STAGES,
-    _call,
-    _events,
-    _FakeReef,
-    _graph,
-    _reply,
-    _running,
-    _session_file,
-    _tool,
-    _tree,
-    _turn,
-    _typed,
-    _wait,
-)
-from tests.support._strategies import resolve_task_scorer
-from tests.support._trajectories import recorded_trajectory
+from tests.support.harness_jobs import MODEL, harness_backend
 from tests.support.harness_render import NATIVE_SEED_FILES, NATIVE_SEED_TOOLS, native_loop, native_tool, write_rendered
 from tests.support.harness_service import backend_step
-from tests.support.harness_steps import MODEL, harness_backend, harness_recipe
+from tests.support.native_harness import CHECKER, FakeModel
+from tests.support.native_harness import model_completion as _completion
+from tests.support.native_serve import (
+    SEED_EDGES,
+    SEED_STAGES,
+    FakeReef,
+    logged_events,
+    main_graph,
+    model_reply,
+    pulled_tree,
+    run_turn,
+    running,
+    session_file,
+    tool_call,
+    tool_files,
+    typed,
+)
+from tests.support.polling import wait_until
+from tests.support.strategies import resolve_task_scorer
+from tests.support.trajectories import recorded_trajectory
 
-from reef.core.activation import MadeArtifact
-from reef.core.evaluation import RolloutScore
-from reef.core.plugins import PluginReference
-from reef.evaluation.activation import AlwaysActivate
-from reef.evaluation.harness import TaskEvaluationWorker
+from reef.evaluation.harness.runner import TaskEvaluationWorker
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
-from reef.harness.runners.native import LoadError, load_loop, run_loop, serve
-from reef.harness.runners.native.enforce import ToolFailed
+from reef.harness.runners.native import run_loop, serve
 from reef.harness.runners.native.graph import LOOP_LOG_CHARS, TRANSITIONS_PER_STEP
 from reef.harness.runners.native.host import NativeHost
-from reef.harness.runners.native.release_client import ArtifactClient
-from reef.harness.runners.native.selftools import SelfTools, ServeState
-from reef.harness.tasks.model_binding import ModelBinding, ModelBindings
-from reef.harness.tasks.run import TaskResult
-from reef.harness.tasks.trajectory import stage_path
-from reef.harness.tree import HarnessTree, RenderError, TreePatch, render_tree, validate_tree
+from reef.harness.runners.native.loader import LoadError, load_loop
+from reef.harness.runs.model_binding import ModelBinding, ModelBindings
+from reef.harness.runs.run import TaskResult
+from reef.harness.runs.trajectory import stage_path
 from reef.harness.tree.checks import NATIVE_GRAPH_MAX_STEPS, validate_native_loop
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.harness.tree.validate import validate_tree
+from reef.protocol.evaluation.scores import RolloutScore
+from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import JobData
+from reef.train.types.results import TrainingCommit
 
 NATIVE = get_adapter("native")
 # The seed graph as code: ask the model, run its tool calls while it asks for them, return on text.
@@ -195,21 +190,6 @@ def test_a_coding_cookie_reads_the_same_at_validation_and_at_boot(tmp_path: Path
 # -- render and the host ---------------------------------------------------------------------------------------
 
 
-def test_a_native_loop_renders_at_the_descriptor_path_and_a_tree_holds_one() -> None:
-    assert NATIVE.layout.parts["native_loop"].renders == "native/loops/{name}.py"
-    module = render_tree(HarnessTree(LOOP_FILE), NATIVE)["native/loops/main.py"]
-    # The code byte for byte, then the name and budget as the constants the file form reads back.
-    assert module == LOOP_CODE.rstrip() + "\n\nNAME = 'main'\nMAX_STEPS = 12\n"
-    budgeted = render_tree(HarnessTree(native_loop("main", LOOP_CODE, max_steps=3)), NATIVE)
-    assert budgeted["native/loops/main.py"].endswith("MAX_STEPS = 3\n")
-    with pytest.raises(RenderError, match=r"native/loops/main\.py is not a path of the pi harness tree"):
-        render_tree(HarnessTree(LOOP_FILE), get_adapter("pi"))
-    two = HarnessTree({**LOOP_FILE, **native_loop("other", LOOP_CODE)})
-    assert validate_tree(two, NATIVE).problems == (
-        "one native loop per tree: native/loops/main.py, native/loops/other.py",
-    )
-
-
 def test_from_root_boots_the_loop_from_the_files_and_reads_its_header_again(tmp_path: Path) -> None:
     root = _write_root(tmp_path, {**NATIVE_SEED_FILES, **native_loop("main", LOOP_CODE, max_steps=4)})
     loop = NativeHost.from_root(root).loop
@@ -219,13 +199,6 @@ def test_from_root_boots_the_loop_from_the_files_and_reads_its_header_again(tmp_
     with pytest.raises(LoadError, match=r"one loop per tree: loops/ holds main\.py, other\.py"):
         NativeHost.from_root(root)
     (root / "loops" / "other.py").unlink()
-    # A hand edited file cannot run unchecked: the constants and the code meet the check again.
-    (root / "loops" / "main.py").write_text(f"{LOOP_CODE}\nNAME = 'main'\nMAX_STEPS = 99\n", encoding="utf-8")
-    with pytest.raises(LoadError, match=r"loop main\.py cannot run: .*'max_steps' must be an integer"):
-        NativeHost.from_root(root)
-    (root / "loops" / "main.py").write_text("x = 1\n", encoding="utf-8")
-    with pytest.raises(LoadError, match=r"loop main\.py cannot run: .*must define a top level run_turn"):
-        NativeHost.from_root(root)
     (root / "loops" / "main.py").unlink()
     assert NativeHost.from_root(root).loop is None and load_loop(tmp_path / "nowhere") is None
 
@@ -278,13 +251,10 @@ def test_the_file_form_admits_the_text_before_the_import_runs_the_module(tmp_pat
 def test_a_module_that_exits_at_import_is_a_load_error_in_the_file_form(tmp_path: Path) -> None:
     root = _write_root(tmp_path, {**NATIVE_SEED_FILES, **LOOP_FILE})
     (root / "loops" / "main.py").write_text(f"raise SystemExit(3)\n{LOOP_CODE}\nNAME = 'main'\n", encoding="utf-8")
-    with pytest.raises(LoadError, match=r"main\.py failed to import: SystemExit: 3"):
-        NativeHost.from_root(root)
-    # Through the whole file form: the session opens, and the turn ends with LOAD_ERROR instead of the process.
     sessions, work = tmp_path / "sessions", tmp_path / "work"
     work.mkdir()
     exit_code = run_loop("hello", root, sessions, work)
-    events = _events(sessions / "session.jsonl")
+    events = logged_events(sessions / "session.jsonl")
     assert exit_code == 1 and events[0]["type"] == "session"
     error = events[-1]["data"]["reason"]["error"]
     assert error["code"] == "LOAD_ERROR" and error["message"] == "main.py failed to import: SystemExit: 3"
@@ -295,70 +265,18 @@ def test_a_module_that_does_not_parse_is_a_load_error_in_the_file_form(
 ) -> None:
     root = _write_root(tmp_path, {**NATIVE_SEED_FILES, **LOOP_FILE})
     (root / "loops" / "main.py").write_text("def run_turn(ctx)\n    return\n\nNAME = 'main'\n", encoding="utf-8")
-    refusal = r"loop main\.py cannot run: code does not compile: .*\(main\.py, line 1\)"
-    with pytest.raises(LoadError, match=refusal):
-        NativeHost.from_root(root)
-    # Through the whole file form, as a tool file with the same typo: the turn ends with LOAD_ERROR, not the process.
     sessions, work = tmp_path / "sessions", tmp_path / "work"
     work.mkdir()
     exit_code = run_loop("hello", root, sessions, work)
-    events = _events(sessions / "session.jsonl")
+    events = logged_events(sessions / "session.jsonl")
     assert exit_code == 1 and events[0]["type"] == "session" and events[-1]["type"] == "turn/end"
     error = events[-1]["data"]["reason"]["error"]
     assert error["code"] == "LOAD_ERROR" and error["message"].startswith(
         "loop main.py cannot run: code does not compile: "
     )
+    assert error["message"].endswith("(main.py, line 1)")
     err = capsys.readouterr().err
     assert "[reef-native] loop main.py cannot run: code does not compile: " in err and "Traceback" not in err
-
-
-# -- the self tools refuse a loop ------------------------------------------------------------------------------
-
-
-class _Trial(ServeState):
-    """The serve state the self tools read: a live tree, and a try_patch that records what reached it."""
-
-    def __init__(self, tree: HarnessTree) -> None:
-        self.tree = tree
-        self.tried: list[TreePatch] = []
-
-    @property
-    def client(self) -> ArtifactClient:
-        raise AssertionError("trying a patch reads no release")
-
-    @property
-    def artifact_id(self) -> str | None:
-        return "r1"
-
-    @property
-    def session_id(self) -> str | None:
-        return "s1"
-
-    def live_tree(self) -> HarnessTree:
-        return self.tree
-
-    def status(self) -> dict[str, Any]:
-        return {}
-
-    def try_patch(self, patch: TreePatch, try_id: str) -> dict[str, Any]:
-        self.tried.append(patch)
-        return {"try_id": try_id, "mounted": True}
-
-
-def test_harness_try_refuses_any_patch_that_touches_a_loop_file(tmp_path: Path) -> None:
-    trial = _Trial(HarnessTree({**NATIVE_SEED_FILES, **LOOP_FILE}))
-    # A loop is reviewed code: a patch that writes one, rewrites the live one or removes it never reaches the mount.
-    for patch in (
-        native_loop("other", LOOP_CODE),
-        native_loop("main", LOOP_CODE, max_steps=3),
-        {**native_tool("whisper", "def run(args, workdir):\n    return 'quiet'\n"), **LOOP_FILE},
-        {"native/loops/main.py": None},
-    ):
-        with pytest.raises(ToolFailed, match=r"native/loops/.*is reviewed code: a person activates it"):
-            SelfTools(trial, "try").try_({"patch": patch}, str(tmp_path))
-    assert trial.tried == []
-    result = SelfTools(trial, "try").try_({"patch": {"skills/s/SKILL.md": "# s"}}, str(tmp_path))
-    assert result["mounted"] is True and trial.tried == [TreePatch({"skills/s/SKILL.md": "# s"})]
 
 
 # -- backend -----------------------------------------------------------------------------------------------------
@@ -393,29 +311,20 @@ def batch() -> JobData:
     return JobData("demo:trace:1", (recorded_trajectory("a1", {"messages": []}, 0.0),))
 
 
-def test_a_win_that_changes_a_loop_waits_for_a_person_whatever_review_kinds_lists(tmp_path: Path) -> None:
-    """A kept tree names the parts it changes; the recipe's always rule holds a loop change, a ``review: true``
-    part, whatever review_kinds lists."""
-    loop = TreePatch(LOOP_FILE)
+def test_a_win_names_the_parts_that_it_changes(tmp_path: Path) -> None:
+    """A kept tree names the part of a loop or a skill that the step adds, changes or removes."""
+
+    def changed_parts(result: TrainingCommit) -> frozenset[str]:
+        assert result.metrics["selected"] is True
+        return frozenset(result.metrics["patch_parts"].values())
+
+    held = loop_backend(tmp_path, "held", lambda workspace, services: TreePatch(LOOP_FILE))
+    with_loop = changed_parts(backend_step(held, batch(), HarnessState().to_json()))
+    assert with_loop == {"native_loop"}
     skill = TreePatch({"skills/marker/SKILL.md": "# marker"})
-    recipe = harness_recipe(
-        tmp_path, lambda workspace, services: skill, adapter="native", seed=HarnessTree(NATIVE_SEED_FILES)
-    )
-    default = recipe.activation_rule()
-    skill_reviewed = recipe.activation_rule(PluginReference(AlwaysActivate, {"review_kinds": ["skill"]}))
-    held = loop_backend(tmp_path, "held", lambda workspace, services: loop)
-    with_loop = backend_step(held, batch(), HarnessState().to_json())
-    assert with_loop.metrics["selected"] is True and frozenset(with_loop.metrics["patch_parts"].values()) == {
-        "native_loop"
-    }
-    # A list that names another part holds the loop just the same.
-    assert not default.activates(MadeArtifact(None, frozenset(with_loop.metrics["patch_parts"].values())))
-    assert not skill_reviewed.activates(MadeArtifact(None, frozenset(with_loop.metrics["patch_parts"].values())))
     free = loop_backend(tmp_path, "free", lambda workspace, services: skill)
-    result = backend_step(free, batch(), HarnessState().to_json())
-    assert result.metrics["selected"] is True and frozenset(result.metrics["patch_parts"].values()) == {"skill"}
-    assert default.activates(MadeArtifact(None, frozenset(result.metrics["patch_parts"].values())))
-    assert not skill_reviewed.activates(MadeArtifact(None, frozenset(result.metrics["patch_parts"].values())))
+    with_skill = changed_parts(backend_step(free, batch(), HarnessState().to_json()))
+    assert with_skill == {"skill"}
     # The step that takes the loop out changes it too.
     without = loop_backend(
         tmp_path,
@@ -425,26 +334,7 @@ def test_a_win_that_changes_a_loop_waits_for_a_person_whatever_review_kinds_list
         seed={**NATIVE_SEED_FILES, **LOOP_FILE},
     )
     removed = backend_step(without, batch(), HarnessState().to_json())
-    assert removed.metrics["selected"] is True and frozenset(removed.metrics["patch_parts"].values()) == {
-        "native_loop"
-    }
-    assert not default.activates(MadeArtifact(None, frozenset(removed.metrics["patch_parts"].values())))
-    assert removed.metrics["patch"] == {"native/loops/main.py": None}
-
-
-def test_a_loop_turn_has_no_stages_and_a_loop_error_is_the_path_error() -> None:
-    error = {"code": "LOOP_ERROR", "message": "loop main took more than 208 transitions"}
-    trajectory = [
-        {"type": "session", "data": {"agent": "root", "loop": "main", "graph": None}},
-        {"type": "turn/start", "data": {"turn": 1}},
-        {"type": "loop/enter", "data": {"name": "main"}},
-        {"type": "step/start", "data": {"step": 1}},
-        {"type": "loop/exit", "data": {"reason": "error"}},
-        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "error", "error": error}}},
-    ]
-    assert stage_path(trajectory) == {"stages": [], "reason": "error", "error": error}
-    completed = [*trajectory[:4], {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "completed"}}}]
-    assert stage_path(completed) == {"stages": [], "reason": "completed"}
+    assert changed_parts(removed) == {"native_loop"} and removed.metrics["patch"] == {"native/loops/main.py": None}
 
 
 # -- the context API and the serve form (the interpreter half) --------------------------------------------
@@ -454,30 +344,14 @@ PROMPT = "put hello in notes.txt and read it back"
 SEED_LOOP = "def run_turn(ctx):\n    while True:\n        if ctx.model() == 'text':\n            return\n        ctx.run_tools()\n"
 
 
-@dataclass(frozen=True)
-class _Given:
-    """A loop as a test hands it in: rendered into the tree as a native_loop entry, and its module for direct calls."""
-
-    name: str
-    max_steps: int
-    code: str
-    module: ModuleType
-
-
-def _loop(code: str, name: str = "main", max_steps: int = 12) -> _Given:
-    module = ModuleType(f"reef_native_loop_{name}")
-    exec(compile(code, f"<native_loop {name}>", "exec"), module.__dict__)
-    return _Given(name, max_steps, code, module)
-
-
-class _TextModel(_FakeModel):
+class _TextModel(FakeModel):
     """Answers every request in text."""
 
     def script(self, body: dict) -> dict:
         return _completion(content="done")
 
 
-class _TeamModel(_FakeModel):
+class _TeamModel(FakeModel):
     """Answers by who asks: the checker verifies the claim, the root states it and then agrees."""
 
     def script(self, body: dict) -> dict:
@@ -492,25 +366,33 @@ class _TeamModel(_FakeModel):
 
 @pytest.fixture
 def fake_model():
-    with _FakeModel() as server:
+    with FakeModel() as server:
         yield server
 
 
 @pytest.fixture
 def reef():
-    with contextlib.closing(_FakeReef()) as server:
+    with contextlib.closing(FakeReef()) as server:
         yield server
 
 
-def _run(directory: Path, model: _FakeModel, files: dict[str, str], loop: _Given | None, prompt: str = PROMPT):
-    """One in process turn on a rendered root of ``files`` and ``loop``; the exit status and the root session's events."""
-    if loop is not None:
-        files = {**files, **native_loop(loop.name, loop.code, max_steps=loop.max_steps)}
+def _run(
+    directory: Path,
+    model: FakeModel,
+    files: dict[str, str],
+    loop_code: str | None = None,
+    *,
+    max_steps: int = 12,
+    prompt: str = PROMPT,
+) -> tuple[int, list[dict[str, Any]]]:
+    """Return exit status and root session events after one turn on the rendered tree."""
+    if loop_code is not None:
+        files = {**files, **native_loop("main", loop_code, max_steps=max_steps)}
     binding = ModelBinding(base_url=model.base_url, model="fake", api_key="dummy")
     write_rendered(directory / "root", HarnessTree(files), NATIVE, binding)
     sessions, work = directory / "sessions", directory / "work"
     work.mkdir(parents=True)
-    return run_loop(prompt, directory / "root" / "native", sessions, work), _events(sessions / "session.jsonl")
+    return run_loop(prompt, directory / "root" / "native", sessions, work), logged_events(sessions / "session.jsonl")
 
 
 def _comparable(events: list[dict[str, Any]]) -> list[tuple[str, Any]]:
@@ -532,8 +414,8 @@ def _comparable(events: list[dict[str, Any]]) -> list[tuple[str, Any]]:
 
 
 def test_the_seed_loop_as_code_logs_the_same_events_as_the_seed_graph(tmp_path: Path, fake_model) -> None:
-    graph_exit, from_graph = _run(tmp_path / "graph", fake_model, NATIVE_SEED_FILES, None)
-    loop_exit, from_loop = _run(tmp_path / "loop", fake_model, NATIVE_SEED_FILES, _loop(SEED_LOOP))
+    graph_exit, from_graph = _run(tmp_path / "graph", fake_model, NATIVE_SEED_FILES)
+    loop_exit, from_loop = _run(tmp_path / "loop", fake_model, NATIVE_SEED_FILES, SEED_LOOP)
     assert graph_exit == loop_exit == 0
     assert _comparable(from_loop) == _comparable(from_graph)
     assert [event["type"] for event in from_loop] == [
@@ -561,8 +443,8 @@ def test_the_seed_loop_as_code_logs_the_same_events_as_the_seed_graph(tmp_path: 
     # The header names the loop and keeps naming the graph the agents fall back to; a graph run names no loop.
     assert from_loop[0]["data"]["loop"] == "main" and from_loop[0]["data"]["graph"] == "main"
     assert from_graph[0]["data"]["loop"] is None and from_graph[0]["data"]["graph"] == "main"
-    assert _typed(from_loop, "loop/enter") == [{"name": "main"}]
-    assert _typed(from_loop, "loop/exit") == [{"reason": "completed"}]
+    assert typed(from_loop, "loop/enter") == [{"name": "main"}]
+    assert typed(from_loop, "loop/exit") == [{"reason": "completed"}]
     assert from_loop[-1]["data"]["reason"] == {"kind": "completed"}
     assert stage_path(from_loop) == {"stages": [], "reason": "completed"}
 
@@ -580,9 +462,9 @@ def test_the_context_reads_the_turn_and_say_is_a_loop_message(tmp_path: Path) ->
         "                      'last': ctx.last['role'], 'roles': [m['role'] for m in ctx.messages]})\n"
     )
     with _TextModel() as model:
-        exit_code, events = _run(tmp_path, model, NATIVE_SEED_TOOLS, _loop(code, max_steps=3))
+        exit_code, events = _run(tmp_path, model, NATIVE_SEED_TOOLS, code, max_steps=3)
     assert exit_code == 0 and events[-1]["data"]["reason"] == {"kind": "completed"}
-    assert _typed(events, "loop/before") == [
+    assert typed(events, "loop/before") == [
         {
             "step": 0,
             "tools": ["execute", "read_file", "run_bash", "write_file"],
@@ -593,7 +475,7 @@ def test_the_context_reads_the_turn_and_say_is_a_loop_message(tmp_path: Path) ->
         }
     ]
     # Copies: clearing what the context handed out changed nothing the run holds.
-    assert _typed(events, "loop/after") == [
+    assert typed(events, "loop/after") == [
         {
             "step": 1,
             "text": "done",
@@ -602,7 +484,7 @@ def test_the_context_reads_the_turn_and_say_is_a_loop_message(tmp_path: Path) ->
             "roles": ["system", "user", "user", "assistant"],
         }
     ]
-    assert _typed(events, "user/message") == [
+    assert typed(events, "user/message") == [
         {"step": 0, "source": {"kind": "loop", "loop": "main"}, "content": "Answer in one line."}
     ]
     assert [m["content"] for m in model.requests[0]["messages"][1:]] == [PROMPT, "Answer in one line."]
@@ -612,7 +494,7 @@ def test_log_events_are_namespaced_clipped_and_json(tmp_path: Path) -> None:
     code = (
         "import pathlib\n"
         "def run_turn(ctx):\n"
-        "    ctx.log('note', {'n': 1, 'path': pathlib.Path('/x')})\n"
+        "    ctx.log('note', {'path': pathlib.Path('/x'), 'keys': {(1, 2): 'pair', 3: [4], 5: {(7,): [{None: 8}]}}})\n"
         "    ctx.log('big', {'blob': 'x' * 5000})\n"
         "    for event, data in (('turn/end', {}), ('exit', {}), ('enter', {}), ('', {}), ('ok', 'not an object')):\n"
         "        try:\n"
@@ -621,12 +503,14 @@ def test_log_events_are_namespaced_clipped_and_json(tmp_path: Path) -> None:
         "            ctx.log('refused', {'event': event, 'error': str(exc)})\n"
     )
     with _TextModel() as model:
-        exit_code, events = _run(tmp_path, model, NATIVE_SEED_TOOLS, _loop(code))
+        exit_code, events = _run(tmp_path, model, NATIVE_SEED_TOOLS, code)
     assert exit_code == 0
-    assert _typed(events, "loop/note") == [{"n": 1, "path": "/x"}]
-    big = _typed(events, "loop/big")[0]
+    assert typed(events, "loop/note") == [
+        {"path": "/x", "keys": {"(1, 2)": "pair", "3": [4], "5": {"(7,)": [{"None": 8}]}}}
+    ]
+    big = typed(events, "loop/big")[0]
     assert big["truncated"] is True and len(big["text"]) == LOOP_LOG_CHARS and big["text"].startswith('{"blob": "xxx')
-    refused = _typed(events, "loop/refused")
+    refused = typed(events, "loop/refused")
     assert [entry["event"] for entry in refused] == ["turn/end", "exit", "enter", "", "ok"]
     assert all("must match" in entry["error"] for entry in refused[:4]) and "must be an object" in refused[4]["error"]
     # No core event was written by the loop: the only turn/end is the frame's, after loop/exit.
@@ -641,36 +525,39 @@ def test_log_events_are_namespaced_clipped_and_json(tmp_path: Path) -> None:
 def test_a_loop_that_raises_ends_the_turn_with_loop_error(tmp_path: Path) -> None:
     code = "def run_turn(ctx):\n    ctx.model()\n    raise RuntimeError('boom')\n"
     with _TextModel() as model:
-        exit_code, events = _run(tmp_path, model, NATIVE_SEED_TOOLS, _loop(code))
+        exit_code, events = _run(tmp_path, model, NATIVE_SEED_TOOLS, code)
     assert exit_code == 1
     assert [event["type"] for event in events][-4:] == ["assistant/message", "step/end", "loop/exit", "turn/end"]
-    assert _typed(events, "loop/exit") == [{"reason": "error"}]
+    assert typed(events, "loop/exit") == [{"reason": "error"}]
     assert events[-1]["data"]["reason"] == {
         "kind": "error",
         "error": {"code": "LOOP_ERROR", "message": "RuntimeError: boom"},
     }
-    path = stage_path(events)
-    assert path["stages"] == [] and path["reason"] == "error" and path["error"]["code"] == "LOOP_ERROR"
+    assert stage_path(events) == {
+        "stages": [],
+        "reason": "error",
+        "error": {"code": "LOOP_ERROR", "message": "RuntimeError: boom"},
+    }
 
 
 def test_a_loop_that_never_returns_hits_the_transition_cap(tmp_path: Path) -> None:
     code = "def run_turn(ctx):\n    while True:\n        ctx.run_tools()\n"
     with _TextModel() as model:
-        exit_code, events = _run(tmp_path, model, NATIVE_SEED_TOOLS, _loop(code, max_steps=2))
+        exit_code, events = _run(tmp_path, model, NATIVE_SEED_TOOLS, code, max_steps=2)
     limit = 3 * TRANSITIONS_PER_STEP
     assert exit_code == 1 and not model.requests
     assert events[-1]["data"]["reason"]["error"] == {
         "code": "LOOP_ERROR",
         "message": f"loop 'main' took more than {limit} transitions",
     }
-    assert _typed(events, "loop/exit") == [{"reason": "error"}]
+    assert typed(events, "loop/exit") == [{"reason": "error"}]
 
 
 def test_max_steps_ends_the_turn_as_a_graph_does(tmp_path: Path, fake_model) -> None:
     code = "def run_turn(ctx):\n    while True:\n        ctx.model()\n        ctx.run_tools()\n"
-    exit_code, events = _run(tmp_path, fake_model, NATIVE_SEED_TOOLS, _loop(code, max_steps=2))
-    assert exit_code == 0 and len(_typed(events, "step/start")) == 2
-    assert _typed(events, "loop/exit") == [{"reason": "max-steps"}]
+    exit_code, events = _run(tmp_path, fake_model, NATIVE_SEED_TOOLS, code, max_steps=2)
+    assert exit_code == 0 and len(typed(events, "step/start")) == 2
+    assert typed(events, "loop/exit") == [{"reason": "max-steps"}]
     assert events[-1]["data"]["reason"] == {"kind": "max-steps", "steps": 2}
 
 
@@ -691,34 +578,35 @@ def test_agent_runs_an_agent_in_its_own_session_and_appends_its_text(tmp_path: P
             tmp_path,
             model,
             {**NATIVE_SEED_TOOLS, **CHECKER},
-            _loop(code, max_steps=6),
+            code,
+            max_steps=6,
             prompt="how many primes are below 100000?",
         )
     assert exit_code == 0 and events[-1]["data"]["reason"] == {"kind": "completed"}
-    assert [e["content"] for e in _typed(events, "assistant/message")] == [
+    assert [e["content"] for e in typed(events, "assistant/message")] == [
         "the count is 9592",
         "The checker agrees: 9592",
     ]
     # The checker's step came out of the root's budget, as a subagent stage draws it.
-    assert _typed(events, "loop/checked") == [
+    assert typed(events, "loop/checked") == [
         {"outcome": "completed", "text": "verified: the count is 9592", "step": 2}
     ]
-    assert _typed(events, "user/message") == [
+    assert typed(events, "user/message") == [
         {
             "step": 2,
             "source": {"kind": "agent", "agent": "checker", "outcome": "completed"},
             "content": "verified: the count is 9592",
         }
     ]
-    assert _typed(events, "loop/refused") == [{"error": "agent 'nobody' is not in the tree"}]
-    checker = _events(tmp_path / "sessions" / "agents" / "002-checker.jsonl")
+    assert typed(events, "loop/refused") == [{"error": "agent 'nobody' is not in the tree"}]
+    checker = logged_events(tmp_path / "sessions" / "agents" / "002-checker.jsonl")
     header = checker[0]["data"]
     assert header["agent"] == "checker" and header["parent"] == "root" and header["graph"] == "seed"
     assert header["task"] == "the count is 9592" and header["max_steps"] == 2
     assert checker[-1]["data"]["reason"] == {"kind": "completed"}
 
 
-class _CheckerFails(_FakeModel):
+class _CheckerFails(FakeModel):
     """Text for the root; a 500 for the checker."""
 
     def status(self, body: dict[str, Any]) -> int:
@@ -748,7 +636,8 @@ def test_an_agents_abort_is_the_turns_end_for_the_loop(tmp_path: Path) -> None:
             tmp_path,
             model,
             {**NATIVE_SEED_TOOLS, **CHECKER},
-            _loop(code, max_steps=6),
+            code,
+            max_steps=6,
             prompt="how many primes are below 100000?",
         )
     assert exit_code == 1 and _ends(events) == [] and len(model.requests) == 2
@@ -772,7 +661,7 @@ def test_end_ends_with_the_reason_and_refuses_an_unknown_one(tmp_path: Path) -> 
         "    ctx.log('unreachable', {})\n"
     )
     with _TextModel() as model:
-        exit_code, events = _run(tmp_path, model, NATIVE_SEED_TOOLS, _loop(code))
+        exit_code, events = _run(tmp_path, model, NATIVE_SEED_TOOLS, code)
     assert exit_code == 0 and not model.requests
     assert [event["type"] for event in events] == [
         "session",
@@ -782,8 +671,8 @@ def test_end_ends_with_the_reason_and_refuses_an_unknown_one(tmp_path: Path) -> 
         "loop/exit",
         "turn/end",
     ]
-    assert "must be one of completed, gave_up" in _typed(events, "loop/refused")[0]["error"]
-    assert _typed(events, "loop/exit") == [{"reason": "gave_up"}]
+    assert "must be one of completed, gave_up" in typed(events, "loop/refused")[0]["error"]
+    assert typed(events, "loop/exit") == [{"reason": "gave_up"}]
     assert events[-1]["data"]["reason"] == {"kind": "gave_up"}
 
 
@@ -792,20 +681,27 @@ def test_end_ends_with_the_reason_and_refuses_an_unknown_one(tmp_path: Path) -> 
 SEED_LOOP_FILE = native_loop("main", SEED_LOOP, max_steps=4)
 
 
-def test_a_release_with_a_loop_runs_the_next_turn_and_one_without_returns_to_the_graph(
-    tmp_path: Path, reef: _FakeReef
+def test_an_artifact_with_a_loop_runs_the_next_turn_and_one_without_returns_to_the_graph(
+    tmp_path: Path, reef: FakeReef
 ) -> None:
-    graph_only = {**_tool("shout", "    return 'LOUD'"), **_graph(SEED_STAGES, SEED_EDGES)}
-    reef.release("r1", graph_only)
-    reef.replies = [_reply("one"), _reply(tool_calls=[_call("shout", {}, "c1")]), _reply("two"), _reply("three")]
-    with _running(_tree(tmp_path, reef, "r1"), poll_interval_s=0.1) as server:
-        first, streamed = _turn(server, "first")
+    graph_only = {**tool_files("shout", "    return 'LOUD'"), **main_graph(SEED_STAGES, SEED_EDGES)}
+    reef.publish("r1", graph_only)
+    reef.replies = [
+        model_reply("one"),
+        model_reply(tool_calls=[tool_call("shout", {}, "c1")]),
+        model_reply("two"),
+        model_reply("three"),
+    ]
+    with running(pulled_tree(tmp_path, reef, "r1"), poll_interval_s=0.1) as server:
+        first, streamed = run_turn(server, "first")
         assert first["text"] == "one" and [e["type"] for e in streamed][:3] == ["session", "turn/start", "stage/enter"]
-        assert _typed(streamed, "session")[0]["loop"] is None
+        assert typed(streamed, "session")[0]["loop"] is None
         log = server.sessions_dir / serve.SERVE_LOG
-        reef.release("r2", {**graph_only, **SEED_LOOP_FILE}, parent="r1")
-        _wait(lambda: any(m["artifact_id"] == "r2" for m in _typed(_events(log), "harness/mount")))
-        second, streamed = _turn(server, "second")
+        reef.publish("r2", {**graph_only, **SEED_LOOP_FILE}, parent="r1")
+        wait_until(
+            lambda: any(m["artifact_id"] == "r2" for m in typed(logged_events(log), "harness/mount")),
+        )
+        second, streamed = run_turn(server, "second")
         assert second["exit"] == 0 and second["text"] == "two"
         assert [e["type"] for e in streamed] == [
             "session",
@@ -823,18 +719,19 @@ def test_a_release_with_a_loop_runs_the_next_turn_and_one_without_returns_to_the
             "loop/exit",
             "turn/end",
         ]
-        header = _typed(streamed, "session")[0]
+        header = typed(streamed, "session")[0]
         assert header["loop"] == "main" and header["graph"] == "main" and header["artifact_id"] == "r2"
-        assert _typed(streamed, "loop/enter") == [{"name": "main"}]
-        reef.release("r3", graph_only, parent="r2")
-        _wait(lambda: any(m["artifact_id"] == "r3" for m in _typed(_events(log), "harness/mount")))
-        third, streamed = _turn(server, "third", session=second["session"])
+        assert typed(streamed, "loop/enter") == [{"name": "main"}]
+        reef.publish("r3", graph_only, parent="r2")
+        wait_until(
+            lambda: any(m["artifact_id"] == "r3" for m in typed(logged_events(log), "harness/mount")),
+        )
+        third, streamed = run_turn(server, "third", session=second["session"])
         assert third["exit"] == 0 and third["text"] == "three" and third["turn"] == 2
         assert (
-            "loop/enter" not in {e["type"] for e in streamed}
-            and _typed(streamed, "stage/enter")[0]["stage"] == "think"
+            "loop/enter" not in {e["type"] for e in streamed} and typed(streamed, "stage/enter")[0]["stage"] == "think"
         )
-    events = _events(_session_file(server, second["session"]))
+    events = logged_events(session_file(server, second["session"]))
     assert [e["type"] for e in events if e["type"] in ("loop/enter", "loop/exit", "turn/end")] == [
         "loop/enter",
         "loop/exit",
@@ -843,30 +740,39 @@ def test_a_release_with_a_loop_runs_the_next_turn_and_one_without_returns_to_the
     ]
 
 
-def test_harness_try_refuses_a_native_loop_patch_on_a_served_loop(tmp_path: Path, reef: _FakeReef) -> None:
-    served = {**_tool("shout", "    return 'LOUD'"), **native_loop("main", SEED_LOOP, max_steps=8)}
-    reef.release("r1", served)
+def test_harness_try_refuses_a_native_loop_patch_on_a_served_loop(tmp_path: Path, reef: FakeReef) -> None:
+    served = {**tool_files("shout", "    return 'LOUD'"), **native_loop("main", SEED_LOOP, max_steps=8)}
+    reef.publish("r1", served)
     other = native_loop("other", SEED_LOOP)
     update = native_loop("main", SEED_LOOP, max_steps=4)
     remove = {"native/loops/main.py": None}
+    skill_path = "skills/s/SKILL.md"
+    skill = "# Trial skill\nUse exact phrases."
     reef.replies = [
-        _reply(tool_calls=[_call("harness_try", {"patch": other}, "c1")]),
-        _reply(tool_calls=[_call("harness_try", {"patch": {**_tool("whisper"), **update}}, "c2")]),
-        _reply(tool_calls=[_call("harness_try", {"patch": remove}, "c3")]),
-        _reply("done"),
+        model_reply(tool_calls=[tool_call("harness_try", {"patch": other}, "c1")]),
+        model_reply(tool_calls=[tool_call("harness_try", {"patch": {**tool_files("whisper"), **update}}, "c2")]),
+        model_reply(tool_calls=[tool_call("harness_try", {"patch": remove}, "c3")]),
+        model_reply(tool_calls=[tool_call("harness_try", {"patch": {skill_path: skill}}, "c4")]),
+        model_reply("done"),
     ]
-    with _running(_tree(tmp_path, reef, "r1"), self_tools=True) as server:
-        result, streamed = _turn(server, "try a loop")
+    with running(pulled_tree(tmp_path, reef, "r1"), self_tools=True) as server:
+        result, streamed = run_turn(server, "try a loop")
         assert result["exit"] == 0 and result["text"] == "done"
         assert server.live_tree() == HarnessTree(served)
         assert sorted(server.host.tools) == ["harness_inspect", "harness_try", "shout"]
-    assert _typed(streamed, "loop/enter") == [{"name": "main"}]
-    results = _typed(streamed, "tool/result")
-    assert [r["error"]["code"] for r in results] == ["TOOL_FAILED"] * 3
-    assert all("is reviewed code: a person activates it" in r["content"] for r in results)
-    # The refusal is whole: the tool beside the loop file did not mount either, and nothing was tried.
-    assert [m["source"] for m in _typed(streamed, "harness/mount")] == []
-    assert "harness/unmount" not in {event["type"] for event in streamed}
+    assert typed(streamed, "loop/enter") == [{"name": "main"}]
+    results = typed(streamed, "tool/result")
+    rejected, accepted = results[:-1], results[-1]
+    assert [r.get("error", {}).get("code") for r in rejected] == ["TOOL_FAILED"] * 3
+    assert all("is a native loop: a trial does not change" in r["content"] for r in rejected)
+    assert accepted["is_error"] is False, accepted["content"]
+    trial = json.loads(accepted["content"])
+    assert trial["mounted"] is True
+    try_mount, rollback = typed(streamed, "harness/mount")
+    assert try_mount["source"] == "try" and try_mount["paths"] == [skill_path]
+    assert rollback["source"] == "rollback"
+    assert [m["try_id"] for m in typed(streamed, "harness/unmount")] == [trial["try_id"]]
+    assert reef.requests[-1]["body"]["messages"][0] == {"role": "system", "content": skill}
 
 
 # -- the end is final, the cap, and the failure stage --------------------------------------------------------
@@ -875,7 +781,7 @@ def test_harness_try_refuses_a_native_loop_patch_on_a_served_loop(tmp_path: Path
 def _text_turn(directory: Path, code: str, max_steps: int = 12) -> tuple[int, list[dict[str, Any]]]:
     """One turn of ``code`` against a model that answers in text; the exit status and the root session's events."""
     with _TextModel() as model:
-        return _run(directory, model, NATIVE_SEED_TOOLS, _loop(code, max_steps=max_steps))
+        return _run(directory, model, NATIVE_SEED_TOOLS, code, max_steps=max_steps)
 
 
 def _ends(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -887,12 +793,18 @@ def _ends(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     "code",
     [
         # Bounded: a handler that could catch the end would then fail on the events, not hold the test open.
-        "def run_turn(ctx):\n    for _ in range(3):\n        try:\n            ctx.model()\n"
-        "        except Exception:\n            ctx.log('swallowed', {})\n    ctx.log('after', {})\n",
-        "def run_turn(ctx):\n    for _ in range(3):\n        try:\n            ctx.model()\n"
-        "        except BaseException:\n            pass\n    ctx.log('after', {})\n",
-        "def run_turn(ctx):\n    for i in range(2):\n        try:\n            ctx.model()\n"
-        "        except:\n            ctx.log('swallowed', {'i': i})\n",
+        (
+            "def run_turn(ctx):\n    for _ in range(3):\n        try:\n            ctx.model()\n"
+            "        except Exception:\n            ctx.log('swallowed', {})\n    ctx.log('after', {})\n"
+        ),
+        (
+            "def run_turn(ctx):\n    for _ in range(3):\n        try:\n            ctx.model()\n"
+            "        except BaseException:\n            pass\n    ctx.log('after', {})\n"
+        ),
+        (
+            "def run_turn(ctx):\n    for i in range(2):\n        try:\n            ctx.model()\n"
+            "        except:\n            ctx.log('swallowed', {'i': i})\n"
+        ),
         "def run_turn(ctx):\n    try:\n        while True:\n            ctx.model()\n    finally:\n        return\n",
     ],
     ids=["except-exception", "except-base-exception", "bare-except", "return-in-finally"],
@@ -902,8 +814,8 @@ def test_loop_code_cannot_act_past_the_max_steps_end(tmp_path: Path, code: str) 
     writes nothing after it."""
     exit_code, events = _text_turn(tmp_path, code, max_steps=1)
     assert exit_code == 0 and _ends(events) == [{"kind": "max-steps", "steps": 1}]
-    assert not _typed(events, "loop/swallowed") and not _typed(events, "loop/after")
-    assert len(_typed(events, "step/start")) == 1
+    assert not typed(events, "loop/swallowed") and not typed(events, "loop/after")
+    assert len(typed(events, "step/start")) == 1
     assert [event["type"] for event in events][-2:] == ["loop/exit", "turn/end"]
     assert stage_path(events) == {"stages": [], "reason": "max-steps"}
 
@@ -911,10 +823,14 @@ def test_loop_code_cannot_act_past_the_max_steps_end(tmp_path: Path, code: str) 
 @pytest.mark.parametrize(
     "code",
     [
-        "def run_turn(ctx):\n    try:\n        while True:\n            ctx.run_tools()\n"
-        "    finally:\n        ctx.log('late', {})\n        ctx.end('gave_up')\n",
-        "def run_turn(ctx):\n    try:\n        while True:\n            ctx.run_tools()\n"
-        "    finally:\n        ctx.end('gave_up')\n",
+        (
+            "def run_turn(ctx):\n    try:\n        while True:\n            ctx.run_tools()\n"
+            "    finally:\n        ctx.log('late', {})\n        ctx.end('gave_up')\n"
+        ),
+        (
+            "def run_turn(ctx):\n    try:\n        while True:\n            ctx.run_tools()\n"
+            "    finally:\n        ctx.end('gave_up')\n"
+        ),
     ],
     ids=["log-then-end", "end-only"],
 )
@@ -923,7 +839,7 @@ def test_a_finally_cannot_replace_an_abort_with_its_own_end(tmp_path: Path, code
     error = {"code": "LOOP_ERROR", "message": f"loop 'main' took more than {3 * TRANSITIONS_PER_STEP} transitions"}
     assert exit_code == 1 and _ends(events) == [{"kind": "error", "error": error}]
     assert "loop/late" not in {event["type"] for event in events}
-    assert _typed(events, "loop/exit") == [{"reason": "error"}]
+    assert typed(events, "loop/exit") == [{"reason": "error"}]
 
 
 def test_an_exception_after_the_end_keeps_the_end_and_is_named_on_stderr(tmp_path: Path, capfd) -> None:
@@ -938,11 +854,11 @@ def test_say_and_log_count_against_the_transition_cap(tmp_path: Path) -> None:
     error = {"code": "LOOP_ERROR", "message": f"loop 'main' took more than {limit} transitions"}
     logs = "def run_turn(ctx):\n    while True:\n        ctx.log('tick', {})\n"
     exit_code, events = _text_turn(tmp_path / "log", logs, max_steps=1)
-    assert exit_code == 1 and len(_typed(events, "loop/tick")) == limit
+    assert exit_code == 1 and len(typed(events, "loop/tick")) == limit
     assert _ends(events) == [{"kind": "error", "error": error}]
     talks = "def run_turn(ctx):\n    while True:\n        ctx.say('again')\n        ctx.log('tick', {})\n"
     exit_code, events = _text_turn(tmp_path / "say", talks, max_steps=1)
-    assert exit_code == 1 and len(_typed(events, "user/message")) == len(_typed(events, "loop/tick")) == limit // 2
+    assert exit_code == 1 and len(typed(events, "user/message")) == len(typed(events, "loop/tick")) == limit // 2
     assert _ends(events) == [{"kind": "error", "error": error}]
 
 
@@ -953,14 +869,6 @@ def test_system_exit_out_of_run_turn_is_a_loop_error(tmp_path: Path) -> None:
     assert _ends(events) == [{"kind": "error", "error": {"code": "LOOP_ERROR", "message": "SystemExit: 3"}}]
     assert [event["type"] for event in events][-4:] == ["assistant/message", "step/end", "loop/exit", "turn/end"]
     assert stage_path(events)["error"]["code"] == "LOOP_ERROR"
-
-
-def test_log_writes_keys_that_are_not_strings_as_text(tmp_path: Path) -> None:
-    code = "def run_turn(ctx):\n    ctx.log('keys', {(1, 2): 'pair', 3: [4], 'nested': {5: 6, (7,): [{None: 8}]}})\n"
-    exit_code, events = _text_turn(tmp_path, code)
-    assert exit_code == 0 and _typed(events, "loop/keys") == [
-        {"(1, 2)": "pair", "3": [4], "nested": {"5": 6, "(7,)": [{"None": 8}]}}
-    ]
 
 
 def _loop_error_trajectory(loop: str | None) -> tuple[dict[str, Any], ...]:

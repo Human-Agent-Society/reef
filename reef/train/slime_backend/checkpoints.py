@@ -1,7 +1,7 @@
 """Slime checkpoint records and the start directories that later jobs continue.
 
 Checkpoint saving and recovery ordering stay with the job runner. This module
-owns start.json, its validated values, and the release layout of saved starts.
+owns start.json, its validated values, and the snapshot layout of saved starts.
 """
 
 from __future__ import annotations
@@ -15,10 +15,14 @@ from typing import Any
 
 from reef.core.weight_layout import ADAPTER_DIR
 from reef.storage.durable_files import read_json, write_json
-from reef.train.method import LearningRateScheduleState
+from reef.train.learning_rate import LearningRateScheduleState
 
 #: A start directory's description of the weights a later job continues from.
 START_STATE = "start.json"
+#: A published snapshot's note of the start that it came from, a JSON object ``{"start": <absolute path>}``. The
+#: snapshot's other files are the weights that serving loads; the rollout's Megatron checkpoint, with its optimizer
+#: state when the run saved it, stays in the save root while retention keeps it.
+PUBLISHED_START = "reef-slime-start.json"
 
 
 def check_objective_state(objective: str | None, algorithm_state: Mapping[str, Any], owner: str) -> None:
@@ -52,7 +56,9 @@ class SlimeStart:
     is; it is ``None`` exactly when the state is empty. A job continues that
     state only when it trains the same objective; another objective starts
     with an empty state. ``schedule_state`` is the learning-rate schedule's
-    progress, or ``None`` for Slime's configured scheduler. A start
+    progress, or ``None`` for Slime's configured scheduler. Imported weights
+    can carry the next rollout ID for warm-up and checkpoint cadence
+    without claiming that the workers loaded a local rollout. A start
     directory keeps the value in ``start.json``; ``record_rollout`` writes
     it, and ``check_job`` and ``run`` read it.
     """
@@ -61,12 +67,22 @@ class SlimeStart:
     objective: str | None
     algorithm_state: Mapping[str, Any]
     schedule_state: LearningRateScheduleState | None
+    scheduler_samples: int | None = None
+    next_rollout_id: int | None = None
 
     def __post_init__(self) -> None:
         if self.rollout_id is not None and (
             isinstance(self.rollout_id, bool) or not isinstance(self.rollout_id, int) or self.rollout_id < 0
         ):
             raise ValueError("SlimeStart.rollout_id must be a non-negative int or None")
+        if self.scheduler_samples is not None and (
+            self.rollout_id is not None or type(self.scheduler_samples) is not int or self.scheduler_samples < 0
+        ):
+            raise ValueError("only startup weights can carry a nonnegative scheduler sample count")
+        if self.next_rollout_id is not None and (
+            self.scheduler_samples is None or type(self.next_rollout_id) is not int or self.next_rollout_id < 1
+        ):
+            raise ValueError("a positive next rollout ID requires startup schedule progress")
         check_objective_state(self.objective, self.algorithm_state, "SlimeStart")
         check_schedule_state(self.schedule_state, "SlimeStart.schedule_state")
 
@@ -77,6 +93,8 @@ class SlimeStart:
                 "rollout_id": self.rollout_id,
                 "objective": self.objective,
                 "algorithm_state": dict(self.algorithm_state),
+                **({} if self.scheduler_samples is None else {"scheduler_samples": self.scheduler_samples}),
+                **({} if self.next_rollout_id is None else {"next_rollout_id": self.next_rollout_id}),
                 "schedule_state": None if self.schedule_state is None else self.schedule_state.to_dict(),
             },
         )
@@ -93,11 +111,34 @@ class SlimeStart:
             value["objective"],
             value["algorithm_state"],
             None if schedule is None else LearningRateScheduleState.from_dict(schedule),
+            value.get("scheduler_samples"),
+            value.get("next_rollout_id"),
         )
 
     def state_for(self, objective: str) -> Mapping[str, Any]:
         """The objective state a job of ``objective`` continues: this start's state for the same objective, else empty."""
         return self.algorithm_state if self.objective == objective else {}
+
+
+def write_published_start(artifact_dir: Path, start_dir: Path) -> None:
+    """Note in the snapshot ``artifact_dir`` the start ``start_dir`` that it came from (``PUBLISHED_START``)."""
+    write_json(artifact_dir / PUBLISHED_START, {"start": str(start_dir)})
+
+
+def published_start(artifact_dir: Path) -> str:
+    """The start that the snapshot in ``artifact_dir`` came from: the absolute path that ``PUBLISHED_START`` holds.
+
+    ``ValueError``: the snapshot holds no such note, as a snapshot of another backend, or one that a Slime component
+    published before it wrote the note.
+    """
+    value = read_json(artifact_dir / PUBLISHED_START)
+    start = None if value is None else value.get("start")
+    if not isinstance(start, str) or not Path(start).is_absolute():
+        raise ValueError(
+            f"{artifact_dir} is not a snapshot that a Slime component published: it has no {PUBLISHED_START}, "
+            "which snapshots published before Reef wrote it also lack"
+        )
+    return start
 
 
 @dataclass(frozen=True)
@@ -107,8 +148,9 @@ class SlimeRound:
     ``rollout_id`` is the non-negative id that names the rollout's Megatron
     iteration and Hugging Face export. ``step`` is a positive job progress count: cumulative optimizer steps for
     external-data jobs, or cumulative rollouts for native dataset jobs. ``schedule_state`` is the learning-rate
-    schedule's progress before the rollout and ``next_schedule`` after it:
-    both are ``None`` (Slime's configured scheduler), or both are set.
+    schedule's progress before the rollout. ``next_schedule`` assumes all planned steps succeeded.
+    Recovery uses it if Megatron saved the rollout before Reef recorded its schedule state.
+    Both are ``None`` when Slime's own scheduler sets the rate.
     ``objective`` and ``algorithm_state`` are the
     objective state that the rollout's start records, with the same
     condition as in ``SlimeStart``: the job's next state on its last rollout,
@@ -143,23 +185,25 @@ def write_rollout_start(
     *,
     lora: bool,
 ) -> tuple[Path, Path]:
-    """Write the saved rollout's start and return (start directory, release directory).
+    """Write the saved rollout's start and return (start directory, artifact directory).
 
     The runner supplies a validated, non-symlink Hugging Face directory.
-    Full-weight releases use that directory directly. LoRA releases copy its
-    files into the start's release/adapter directory. The start records the
+    Full-weight artifacts use that directory directly. LoRA artifacts copy its
+    files into the start's ``release/adapter`` directory. The artifact directory also notes the start
+    (``write_published_start``), so a job can train from the snapshot. The start records the
     supplied schedule and the rollout's objective state before returning.
     """
     start_dir = starts_root / f"rollout_{rollout.rollout_id}"
-    release = hf_directory
+    artifact_dir = hf_directory
     if lora:
-        release = start_dir / "release"
-        shutil.rmtree(release, ignore_errors=True)
-        shutil.copytree(hf_directory, release / ADAPTER_DIR)
+        artifact_dir = start_dir / "release"
+        shutil.rmtree(artifact_dir, ignore_errors=True)
+        shutil.copytree(hf_directory, artifact_dir / ADAPTER_DIR)
+    write_published_start(artifact_dir, start_dir)
     SlimeStart(
         rollout.rollout_id,
         rollout.objective,
         rollout.algorithm_state,
         schedule_state,
     ).write(start_dir)
-    return start_dir, release
+    return start_dir, artifact_dir

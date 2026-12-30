@@ -7,18 +7,25 @@ import os
 import shlex
 import subprocess
 import sys
-import tarfile
+import threading
 import types
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-import reef.execution.sandbox.modal as modal_sandbox
+import reef.execution.sandbox.modal.executor as modal_sandbox
 import reef.execution.sandbox.remote as remote
+from reef.core.errors import ReefError
 from reef.execution.sandbox.config import build_executor, remote_executor
-from reef.execution.sandbox.modal import ModalExecutor, ModalSession
-from reef.execution.sandbox.process import ProgramLaunchError, ProgramTimeout, SandboxProgram, SandboxUnavailable
+from reef.execution.sandbox.modal.executor import ModalExecutor, ModalSession
+from reef.execution.sandbox.process import (
+    ProgramLaunchError,
+    ProgramTimeoutError,
+    SandboxProgram,
+    SandboxUnavailableError,
+)
 from reef.execution.sandbox.remote import REMOTE_BASE, TUNNEL_PORT_BASE, deployment_owner
 
 
@@ -52,8 +59,10 @@ class Process:
 class Filesystem:
     def __init__(self) -> None:
         self.files: dict[str, bytes] = {}
+        self.written: list[str] = []
 
     def write_bytes(self, data: bytes, path: str) -> None:
+        self.written.append(path)
         self.files[path] = bytes(data)
 
     def read_bytes(self, path: str) -> bytes:
@@ -96,14 +105,14 @@ def test_the_settings_take_the_modal_options_and_refuse_the_local_sandboxs() -> 
         ({"modal_app": ""}, "modal_app must be a non-empty string"),
         ({"env_from": ["MISSING"]}, "requires environment variable 'MISSING'"),
     ]:
-        with pytest.raises(SandboxUnavailable, match=message):
+        with pytest.raises(SandboxUnavailableError, match=message):
             ModalExecutor.from_config(section, {})
 
 
 @pytest.mark.unit
 def test_the_factory_builds_each_provider_from_its_own_options(monkeypatch) -> None:
     monkeypatch.setattr(ModalExecutor, "preflight", lambda self: None)
-    built = build_executor({"executor": "modal", "sandbox": {"modal_app": "reef-y"}})
+    built = build_executor({"provider": "modal", "modal_app": "reef-y"})
     assert isinstance(built, ModalExecutor) and built.app_name == "reef-y"
     # A caller's own settings beside the provider's options are not the provider's to read.
     chosen = remote_executor(
@@ -111,10 +120,10 @@ def test_the_factory_builds_each_provider_from_its_own_options(monkeypatch) -> N
     )
     assert isinstance(chosen, ModalExecutor) and (chosen.image, chosen.timeout_s) == ("img", 90)
     assert chosen.owner == deployment_owner(Path("/x"))
-    with pytest.raises(SandboxUnavailable, match="unknown cloud sandbox 'docker'"):
+    with pytest.raises(SandboxUnavailableError, match="unknown cloud sandbox 'docker'"):
         remote_executor("docker", {}, {})
-    with pytest.raises(Exception, match="use one of 'local', 'sandbox', 'e2b', 'modal'"):
-        build_executor({"executor": "docker"})
+    with pytest.raises(ReefError, match="use one of 'none', 'host', 'e2b', 'modal'"):
+        build_executor({"provider": "docker"})
 
 
 @pytest.mark.unit
@@ -123,9 +132,9 @@ def test_a_program_runs_from_the_named_image_or_one_built_from_its_npm_package()
     assert isinstance(bound, ModalExecutor) and (bound.npm_package, bound.binary, binary) == ("pi@1.0.0", "pi", "pi")
     named, _ = ModalExecutor(image="registry/pi:1").for_program(Program(npm_package=""))
     assert isinstance(named, ModalExecutor) and (named.image, named.npm_package) == ("registry/pi:1", "")
-    with pytest.raises(SandboxUnavailable, match="requires an explicit modal_image"):
+    with pytest.raises(SandboxUnavailableError, match="requires an explicit modal_image"):
         ModalExecutor().for_program(Program(npm_package=""))
-    with pytest.raises(SandboxUnavailable, match="manages its own containers"):
+    with pytest.raises(SandboxUnavailableError, match="manages its own containers"):
         ModalExecutor().for_program(Program(self_isolating=True))
 
 
@@ -163,7 +172,7 @@ def fake_modal(monkeypatch, sandboxes: list[Any]) -> list[dict[str, Any]]:
 
         @staticmethod
         def list(*, app_id: str, tags: dict[str, str]) -> list[Any]:
-            return [sandbox for sandbox in sandboxes if tags.items() <= sandbox.tags.items()]
+            return []
 
     module = types.SimpleNamespace(Image=Image, App=App, Sandbox=SandboxAPI)
     monkeypatch.setitem(sys.modules, "modal", module)
@@ -174,21 +183,42 @@ def fake_modal(monkeypatch, sandboxes: list[Any]) -> list[dict[str, Any]]:
 def test_a_session_starts_a_tagged_sandbox_with_a_tunnel_for_each_forwarded_port(monkeypatch) -> None:
     sandbox = Sandbox()
     created = fake_modal(monkeypatch, [sandbox])
-    started: list[tuple[str, int]] = []
-    monkeypatch.setattr(remote.TunnelPump, "start", lambda self, timeout=60.0: started.append((self.url, self.port)))
+    started: list[tuple[str, int, dict[str, str]]] = []
+
+    class RecordingPump:
+        """Stands in for ``TunnelPump`` in ``RemoteSession.forward``: records each relay's address, the Reef port and
+        the session's tunnel headers, and starts no thread. tests/harness/test_e2b_tunnel.py runs the real pump."""
+
+        def __init__(
+            self, url: str, secret: str, destination: remote.LoopbackPort, *, tunnel_headers: dict[str, str]
+        ) -> None:
+            started.append((url, destination.port, tunnel_headers))
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(remote, "TunnelPump", RecordingPump)
     executor = ModalExecutor(npm_package="pi@1.0.0", timeout_s=600, owner="team")
     session = executor.open_session(forward_ports=(8900, 8901), timeout_s=60)
     assert isinstance(session, ModalSession)
     (options,) = created
-    assert options["timeout"] == 600 + remote.SANDBOX_MARGIN_S and options["tags"] == executor.labels()
+    assert options["timeout"] == 600 + remote.SANDBOX_MARGIN_S
+    assert options["tags"] == {"reef": "sandbox", "reef_owner": "team", "reef_process": remote.PROCESS_ID}
     assert options["encrypted_ports"] == [TUNNEL_PORT_BASE, TUNNEL_PORT_BASE + 1]
     assert (
         options["image"].steps[0] == modal_sandbox.NODE_IMAGE and "npm install -g pi@1.0.0" in options["image"].steps
     )
-    assert started == [("https://tunnel-21080.modal.test", 8900), ("https://tunnel-21081.modal.test", 8901)]
-    assert "/root/reef-relay.py" in sandbox.filesystem.files
+    # Modal requires no header at a tunnel's address, so each relay request carries only the relay's secret.
+    assert sorted(started) == [
+        ("https://tunnel-21080.modal.test", 8900, {}),
+        ("https://tunnel-21081.modal.test", 8901, {}),
+    ]
+    assert sandbox.filesystem.written.count("/root/reef-relay.py") == 1
     relays = [args[-1] for args, _ in sandbox.commands if "reef-relay.py --port" in args[-1]]
-    assert len(relays) == 2 and "--tunnel-port 21081" in relays[1]
+    assert len(relays) == 2 and "--port 8901 --tunnel-port 21081" in max(relays)
     session.close()
     assert sandbox.terminated
     with pytest.raises(ProgramLaunchError, match="lives at most 86400 s"):
@@ -196,23 +226,49 @@ def test_a_session_starts_a_tagged_sandbox_with_a_tunnel_for_each_forwarded_port
 
 
 class TaggedSandbox(Sandbox):
-    def __init__(self, tags: dict[str, str]) -> None:
+    def __init__(self, owner: str, answering: threading.Barrier) -> None:
         super().__init__()
-        self.tags = tags
+        self.tags = {"reef": "sandbox", "reef_owner": owner}
+        self.answering = answering
 
     def get_tags(self) -> dict[str, str]:
+        self.answering.wait(timeout=10)
         return self.tags
 
 
 @pytest.mark.unit
 def test_a_restart_stops_only_the_sandboxes_its_deployment_left(monkeypatch) -> None:
-    mine, theirs = TaggedSandbox({"reef": "sandbox", "reef_owner": "team"}), TaggedSandbox(
-        {"reef": "sandbox", "reef_owner": "other"}
-    )
-    fake_modal(monkeypatch, [mine, theirs])
-    assert ModalExecutor(owner="team").reap() == 1
-    assert mine.terminated and not theirs.terminated
+    # Each call for a sandbox waits for the others: Reef sends them at the same time.
+    answering = threading.Barrier(4)
+    mine, more, theirs, live = (TaggedSandbox(owner, answering) for owner in ("team", "team", "other", "team"))
+    # A sandbox that this process started after a failed sweep is no leftover.
+    live.tags[remote.PROCESS_LABEL] = remote.PROCESS_ID
+
+    def listing(*, app_id: str, tags: dict[str, str]) -> list[TaggedSandbox]:
+        assert app_id == "ap-1"
+        assert tags == {"reef": "sandbox", "reef_owner": "team"}
+        return [mine, more, theirs, live]
+
+    fake_modal(monkeypatch, [])
+    monkeypatch.setattr(sys.modules["modal"].Sandbox, "list", staticmethod(listing))
+    assert ModalExecutor(owner="team").reap() == 2
+    assert mine.terminated and more.terminated and not theirs.terminated and not live.terminated
     assert ModalExecutor().reap() == 0
+
+
+@pytest.mark.unit
+def test_a_listing_that_fails_later_still_stops_the_leftovers_it_gave(monkeypatch) -> None:
+    left = TaggedSandbox("team", threading.Barrier(1))
+
+    def listing(*, app_id: str, tags: dict[str, str]) -> Iterator[TaggedSandbox]:
+        yield left
+        raise OSError("the listing failed")
+
+    fake_modal(monkeypatch, [])
+    monkeypatch.setattr(sys.modules["modal"].Sandbox, "list", staticmethod(listing))
+    with pytest.raises(OSError, match="the listing failed"):
+        ModalExecutor(owner="team").reap()
+    assert left.terminated
 
 
 @pytest.mark.unit
@@ -234,7 +290,9 @@ def test_a_process_runs_in_the_jail_under_its_limit_with_the_deployments_environ
     ((args, options),) = sandbox.commands
     command = shlex.split(args[-1])
     assert command[:4] == ["timeout", f"--kill-after={modal_sandbox.KILL_AFTER_S}", "30", "/bin/sh"]
-    jailed = command[-1]
+    # The process reads an empty standard input: Modal would keep it open.
+    jailed, *redirect = command[-3:]
+    assert redirect == ["<", "/dev/null"]
     assert jailed.startswith("exec bwrap") and f"{REMOTE_BASE}/run/workspace/out.txt" in jailed
     assert options["workdir"] == f"{REMOTE_BASE}/run/workspace"
     assert options["env"] == {"CALLER": "1", "DEPLOYMENT": "yes"}
@@ -250,7 +308,7 @@ def test_a_process_past_its_limit_is_a_timeout_and_a_failed_command_is_a_launch_
     monkeypatch.setattr(session, "push", lambda path: None)
     pulled: list[Path] = []
     monkeypatch.setattr(session, "pull", lambda path, relative="": pulled.append(path))
-    with pytest.raises(ProgramTimeout, match="past its 30 s limit"):
+    with pytest.raises(ProgramTimeoutError, match="past its 30 s limit"):
         session.launch(["pi"], root=root, workspace=root / "workspace", env={}, timeout=30)
     assert pulled == [root], "what the process wrote before its limit still comes back"
     with pytest.raises(ProgramLaunchError, match="exited with 2: no such file"):
@@ -291,5 +349,3 @@ def test_a_root_is_copied_in_and_back_through_the_sandboxs_files(tmp_path) -> No
     (remote_copy / "workspace" / "answer.md").write_text("42")
     session.pull(root, "workspace")
     assert (root / "workspace" / "answer.md").read_text() == "42"
-    with tarfile.open(fileobj=io.BytesIO(remote.pack(root)), mode="r:gz") as archive:
-        assert sorted(archive.getnames()) == ["workspace", "workspace/answer.md", "workspace/task.md"]

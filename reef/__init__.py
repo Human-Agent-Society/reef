@@ -1,89 +1,22 @@
 """Reef: continual learning infra for self-improving agents.
 
 ``reef`` holds every shared mechanism
-(records, service, runtime, scenario, artifacts and their components, the training
-loop with the candidate evaluation a recipe configures, and the recipe
-contract a method implements). Learning methods are separate packages selected
-through dotted class references; importing ``reef`` never imports method code.
+(records and their storage, the services and their deployment, scenario control,
+inference, artifacts and their components, the training
+loop with the evaluation of its candidates, and the rounds that run a recipe
+directory). A learning method is a recipe directory; importing ``reef`` never
+imports its scripts.
 The repository's sibling ``recipes`` tree is a cookbook and is not part of the
 installed Reef package.
 """
 
-# isort: skip_file
-from reef.core.version import __version__
-
-from reef.core import ReefError, RequestType, AgentRecord, ReportBase, ReportValidationError
-from reef.service.wire import ReportPayload, RequestHeaders, parse_request_headers
-from reef.storage.records import RecordStore
-from reef.evaluation import (
-    ActivationRule,
-    AlwaysSelectMixin,
-    CandidateEvaluationPlugin,
-    CandidateEvaluator,
-    CandidateSelector,
-    EvaluationResult,
-    MadeArtifact,
-    RegressionCheckMixin,
-    SelectionDecision,
-    UpdateCandidate,
-)
-from reef.storage.commits import SCENARIO_METADATA_KEY
-from reef.scenario import Scenario
-from reef.recipe import (
-    RecipeConfigError,
-    Recipe,
-)
-from reef.dispatcher import Dispatcher, build_default_dispatcher
-from reef.train import Sample2Job, Trainer, TrainingPipeline
-from reef.inference.interfaces import InferenceRuntime
-from reef.train.component import TrainingComponent, TrainingJob
-
-__all__ = [
-    "SCENARIO_METADATA_KEY",
-    "ActivationRule",
-    "AgentRecord",
-    "AlwaysSelectMixin",
-    "CandidateEvaluationPlugin",
-    "CandidateEvaluator",
-    "CandidateSelector",
-    "Dispatcher",
-    "EvaluationResult",
-    "InferenceRuntime",
-    "MadeArtifact",
-    "PostgresRecordStore",
-    "Recipe",
-    "RecipeConfigError",
-    "RecordStore",
-    "ReefError",
-    "RegressionCheckMixin",
-    "ReportBase",
-    "ReportPayload",
-    "ReportValidationError",
-    "RequestHeaders",
-    "RequestType",
-    "SQLiteRecordStore",
-    "Sample2Job",
-    "Scenario",
-    "SelectionDecision",
-    "Trainer",
-    "TrainingComponent",
-    "TrainingJob",
-    "TrainingPipeline",
-    "UpdateCandidate",
-    "__version__",
-    "build_default_dispatcher",
-    "parse_request_headers",
-]
+__all__ = ["__version__"]
 
 
-def __getattr__(name: str) -> type:
-    # Preserve convenient root imports without loading databases for interface users.
-    if name == "SQLiteRecordStore":
-        from reef.storage.sqlite import SQLiteRecordStore
+def __getattr__(name: str) -> str:
+    """Load distribution metadata only when a caller requests the version."""
+    if name != "__version__":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from reef.core.version import __version__
 
-        return SQLiteRecordStore
-    if name == "PostgresRecordStore":
-        from reef.storage.postgres import PostgresRecordStore
-
-        return PostgresRecordStore
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return __version__

@@ -1,100 +1,95 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import closing
 
 import pytest
-from tests.support.harness_steps import IdleMethod, evolution_config
+from tests.support.coordination import memory_coordination
+from tests.support.harness_jobs import deployed_live
+from tests.support.runtime_stubs import DeclaredFacts
 
-from reef.artifact import Artifact, ArtifactNotFound, DefaultStart, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact, ArtifactNotFoundError
+from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ScenarioComponents
-from reef.dispatcher import Dispatcher
-from reef.evaluation.harness import EvaluationSettings
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
+from reef.control.operations.harness import harness_manifest
+from reef.control.scenario.live_objects import LiveObjects, harness_adapter
+from reef.core.errors import ScenarioNotFoundError
 from reef.harness.adapters import get_adapter
-from reef.harness.tree import HarnessTree, render_tree
-from reef.inference.http import InferenceProxyRuntime
-from reef.recipe import Recipe
-from reef.recipe.harness import EvolutionSettings, HarnessEvolutionRecipe
-from reef.service.app import RequestService
-from reef.storage.sql_coordination import memory_coordination
-from reef.storage.sqlite import SQLiteScenarioStorage
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.train.harness_backend.facts import HarnessFacts
 
 #: The files pi reads for a tree that holds only ``rules.md`` with the text ``rule``: its package and empty configs.
 PI_RULES_RENDER = render_tree(HarnessTree({"rules.md": "rule"}), get_adapter("pi"))
-#: A pi harness evolution recipe: what its components serves is the subject here, so it never builds a backend.
-PI_RECIPE = HarnessEvolutionRecipe(
-    method=IdleMethod(), evolution=EvolutionSettings(), evaluation=EvaluationSettings(policy="none")
-)
+#: The facts of a deployment that evolves a pi harness: what its component serves is the subject here.
+PI_FACTS = HarnessFacts(get_adapter("pi"))
 
 
-@dataclass(frozen=True, kw_only=True)
-class _HarnessRecipe(Recipe):
-    """A pull-delivery recipe that serves the harness components harness evolution builds; a new scenario's root holds
-    ``rules.md`` with the text ``rules``, or no file when ``rules`` is ``None``."""
-
-    rules: str | None = None
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        return PI_RECIPE.build_components(scenario)
-
-    def default_start(self) -> DefaultStart:
-        return DefaultStart(files={} if self.rules is None else {"rules.md": self.rules})
+def pull_delivery(rules: str | None) -> LiveObjects:
+    """The live objects of a pull-delivery deployment that declares a pi harness, which no job trains: a new
+    scenario's root holds ``rules.md`` with the text ``rules``, or no file when ``rules`` is ``None``."""
+    start = DefaultStart(files={} if rules is None else {"rules.md": rules})
+    return LiveObjects(harness=DeclaredFacts(PI_FACTS.component_spec(), start, name="harness"))
 
 
-def _service(tmp_path, *, recipe) -> RequestService:
-    dispatcher = Dispatcher(
-        recipe,
+def _dispatcher(tmp_path, *, live: LiveObjects | None = None) -> Dispatcher:
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=live,
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(None),
         coordination=memory_coordination(),
-    )
-    dispatcher.get_or_create_scenario("delivery")
-    return RequestService(dispatcher)
+    ).start()
+    dispatcher.lifecycle.registry.get_or_create("delivery")
+    return dispatcher
 
 
-def test_the_manifest_serves_the_release_rendered_or_as_its_source_tree(tmp_path) -> None:
-    service = _service(tmp_path, recipe=_HarnessRecipe(rules="rule"))
-    rendered = service.harness_manifest({"x-reef-scenario": "delivery"})
-    assert rendered["files"] == PI_RULES_RENDER
-    assert rendered["release_id"]
-    source = service.harness_manifest({"x-reef-scenario": "delivery"}, form="source")
-    assert source["files"] == {"rules.md": "rule"} and source["release_id"] == rendered["release_id"]
-    with pytest.raises(ValueError, match="form must be 'rendered', 'source' or 'client'"):
-        service.harness_manifest({"x-reef-scenario": "delivery"}, form="tree")
+def test_the_manifest_serves_the_artifact_rendered_or_as_its_source_tree(tmp_path) -> None:
+    with closing(_dispatcher(tmp_path, live=pull_delivery("rule"))) as dispatcher:
+        rendered = harness_manifest(dispatcher, "delivery")
+        assert rendered["files"] == PI_RULES_RENDER
+        assert rendered["artifact_id"]
+        assert not {"release_id", "parent_release_id", "content_id"} & rendered.keys()
+        source = harness_manifest(dispatcher, "delivery", form="source")
+        assert source["files"] == {"rules.md": "rule"} and source["artifact_id"] == rendered["artifact_id"]
+        with pytest.raises(ValueError, match="form must be 'rendered', 'source' or 'client'"):
+            harness_manifest(dispatcher, "delivery", form="tree")
+        with pytest.raises(ScenarioNotFoundError, match="unknown scenario 'unknown'"):
+            harness_manifest(dispatcher, "unknown")
+        assert not dispatcher.lifecycle.registry.directory.has("unknown")
 
 
 def test_current_files_rejects_a_weights_scenario_without_materializing(tmp_path, monkeypatch) -> None:
-    service = _service(tmp_path, recipe=Recipe())
+    with closing(_dispatcher(tmp_path)) as dispatcher:
 
-    def fail_materialize(ref):
-        raise AssertionError("weights artifact must not be materialized for a files read")
+        def fail_materialize(ref):
+            raise AssertionError("weights artifact must not be materialized for a files read")
 
-    monkeypatch.setattr(
-        service.dispatcher.get_or_create_scenario("delivery").repository, "materialize", fail_materialize
-    )
-    with pytest.raises(ArtifactNotFound, match="the deployment's recipe declares no harness component"):
-        service.harness_manifest({"x-reef-scenario": "delivery"})
-
-
-def test_current_files_never_creates_a_scenario(tmp_path) -> None:
-    service = _service(tmp_path, recipe=_HarnessRecipe(rules="x"))
-    with pytest.raises(ArtifactNotFound):
-        service.harness_manifest({"x-reef-scenario": "unknown"})
+        monkeypatch.setattr(
+            dispatcher.lifecycle.registry.get_or_create("delivery").repository, "materialize", fail_materialize
+        )
+        with pytest.raises(ArtifactNotFoundError, match="the deployment has no harness section"):
+            harness_manifest(dispatcher, "delivery")
 
 
 def test_manifest_error_distinguishes_a_scenario_without_a_published_tree(tmp_path) -> None:
-    # A scenario exists and its recipe has a harness components, but its release holds no tree yet. The message must
+    # A scenario exists and its recipe has a harness components, but its snapshot holds no tree yet. The message must
     # tell the operator that nothing has been published, not that the components is missing.
-    service = _service(tmp_path, recipe=_HarnessRecipe(rules=None))
-    with pytest.raises(ArtifactNotFound, match="holds no harness tree"):
-        service.harness_manifest({"x-reef-scenario": "delivery"})
+    with (
+        closing(_dispatcher(tmp_path, live=pull_delivery(None))) as dispatcher,
+        pytest.raises(ArtifactNotFoundError, match="holds no harness tree"),
+    ):
+        harness_manifest(dispatcher, "delivery")
 
 
 def test_harness_components_render_the_source_tree_for_their_adapter(tmp_path) -> None:
     root = tmp_path / "artifact"
     root.mkdir()
     (root / "rules.md").write_text("rule", encoding="utf-8")
-    components = PI_RECIPE.build_components("s")
+    components = ScenarioComponents({"harness": PI_FACTS.component_spec()})
     assert components.files_component is not None
     assert components.read_files(Artifact.local(root)) == PI_RULES_RENDER
     empty = tmp_path / "empty"
@@ -114,38 +109,29 @@ def test_harness_components_ignore_repository_bookkeeping(tmp_path) -> None:
     (root / "rules.md").write_text("rule", encoding="utf-8")
     (root / "reef-artifact.json").write_text("{}", encoding="utf-8")
     (root / ".gitattributes").write_text("* text", encoding="utf-8")
-    components = PI_RECIPE.build_components("s")
+    components = ScenarioComponents({"harness": PI_FACTS.component_spec()})
     assert components.files_component is not None
     assert components.read_files(Artifact.local(root)) == PI_RULES_RENDER
 
 
-@dataclass(frozen=True, kw_only=True)
-class ClaudeHarnessRecipe(_HarnessRecipe):
-    @property
-    def harness_adapter(self) -> str | None:
-        return "claude"
-
-
-def test_scenario_list_names_the_harness_adapter(tmp_path) -> None:
+def test_scenario_list_names_the_harness_adapter(dispatcher_stack, tmp_path) -> None:
     (tmp_path / "harness").mkdir()
     (tmp_path / "weights").mkdir()
-    harness = _service(tmp_path / "harness", recipe=ClaudeHarnessRecipe(rules="x")).dispatcher
-    weights = _service(tmp_path / "weights", recipe=Recipe()).dispatcher
-    assert [(row["scenario"], row["adapter"]) for row in harness.list_scenarios()] == [("delivery", "claude")]
-    assert all("adapter" not in row for row in weights.list_scenarios())
+    harness = dispatcher_stack.enter_context(
+        _dispatcher(tmp_path / "harness", live=deployed_live(harness={"adapter": "claude"}))
+    )
+    weights = dispatcher_stack.enter_context(_dispatcher(tmp_path / "weights"))
+    assert [(row["scenario"], row["adapter"]) for row in harness.scenarios.list()] == [("delivery", "claude")]
+    assert all("adapter" not in row for row in weights.scenarios.list())
     # A registered scenario that is not in memory, as while it loads or after its preload failed, names it too.
-    harness.get_or_create_scenario("waiting")
-    harness.registry.remove("waiting")
-    assert [(row["scenario"], row["loaded"], row["adapter"]) for row in harness.list_scenarios()] == [
+    harness.lifecycle.registry.get_or_create("waiting")
+    harness.lifecycle.registry.remove("waiting")
+    assert [(row["scenario"], row["loaded"], row["adapter"]) for row in harness.scenarios.list()] == [
         ("delivery", True, "claude"),
         ("waiting", False, "claude"),
     ]
 
 
-def test_harness_recipes_name_their_adapter() -> None:
-    config = {"model": {"path": "small"}, **evolution_config(adapter="claude")}
-    built = HarnessEvolutionRecipe.from_environment(
-        {}, config=config, runtime=InferenceProxyRuntime(model_path="small", base_url="http://up")
-    )
-    assert built.harness_adapter == "claude"
-    assert Recipe().harness_adapter is None
+def test_a_deployment_names_the_adapter_of_its_harness_section() -> None:
+    assert harness_adapter(deployed_live(harness={"adapter": "claude"})) == "claude"
+    assert harness_adapter(LiveObjects()) is None

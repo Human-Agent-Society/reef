@@ -1,434 +1,249 @@
 Glossary
 ========
 
-The vocabulary used throughout these docs, from what a client sees to what a
-method implements.
-
-Scenario
---------
-
-One workload: its records, training state, and release chain, isolated from
-every other scenario. ``POST /reef/scenarios``, a harness install, or the
-first report or imported record carrying a new ``x-reef-scenario`` creates it
-and permanently binds its recipe. An inference request never creates a scenario. The creating
-request may also bind a starting release, whose content becomes the scenario's
-creation artifact.
-
-Agent
------
-
-The complete system that acts: **model + harness**. The model supplies the
-learned behavior; the harness supplies the control loop and context around it.
-Reef improves an agent by updating either model weights or the harness tree.
-
-Agent record
-------------
-
-One stored exchange, either an inference call or a report, with its id, scenario,
-request type, payload, and, for inference, the release that served it.
-The record store lives under ``agent_record_dir``.
-
-Receipt
--------
-
-The id of a stored inference record, returned in ``x-reef-agent-record-id`` or,
-for a stream, as ``reef.agent_record_id`` in the terminal SSE metadata. It names
-the exchange *and* the release that produced it. Reports quote receipts
-in ``references``.
-
-Report
-------
-
-A ``POST /reef/report`` request carrying feedback about one or more exchanges.
-Reef consumes each report at most once, including when it arrives late or is
-retried.
-
-Feedback
---------
-
-What you send back about a served response. A report carries it in two fields:
-``score``, the numeric channel, and ``feedback``, a string or structured object
-such as a rubric breakdown. Reef's core stores both without interpreting them;
-the recipe decides what they mean.
-
-Recipe
-------
-
-The method a deployment runs. It binds a processor, a training objective, an
-inference runtime, and the components of its releases; a weight recipe also binds a training
-component. The core ``recipe`` records without producing updates.
-
-Recipe reference
-----------------
-
-What ``recipe.implementation`` selects. ``recipe`` is the core record-only implementation;
-a dotted ``package.module:ClassName`` selects an installed method class; any
-other bare name resolves only to a YAML preset under
-``REEF_RECIPE_CONFIG_DIR``. Reef has no global recipe-implementation registry.
-
-Artifact
---------
-
-One immutable output of a component, such as checkpoint weights or a
-harness tree. Training, import and harness sync make artifacts. An artifact is of exactly one of
-four kinds:
-
-- ``harness``: a whole agent harness that Reef runs as it is, such as a Harbor
-  agent or an adapter's binary.
-- ``harness_plugin``: a part that installs into a base harness, such as a
-  harness tree that Reef evolves, a skill tree, or the configuration file of a
-  ``config`` component.
-- ``model``: a whole model, such as a provider's model or full weights.
-- ``model_adapter``: a LoRA adapter on a base model.
-
-``artifact_id`` is the public identity of an immutable artifact. Treat it as
-an opaque string. It stays the same when the scenario activates it, serves it
-beside another artifact, or carries it through another component's update.
-Repository revisions and content checksums are storage details.
-
-Release
--------
-
-An internal repository snapshot that stores artifact bytes and recovery
-metadata. Backend interfaces locate it with ``SnapshotRef.revision``.
-Artifact callers use ``artifact_id``. Activation and serving
-change scenario state without publishing a snapshot. Older harness protocol
-fields with release names remain compatibility aliases.
-
-Creation artifact
------------------
-
-The first artifact of each component, created when the scenario starts. Its row in the artifact list has
-``operation: creation``. Reef serves it until the first activation. It is
-each trainer's first training start. A weight creation artifact holds no
-optimizer state, so training from it starts with a new optimizer state.
-
-Active selection
-----------------
-
-A scenario's serving selection: a mapping from each
-component name to its selected ``artifact_id``. Inference answers from the
-selection that completed startup; harness routes read the selected tree.
-``POST /reef/scenarios/{scenario}/activate`` updates one component in the
-mapping and records the complete selection atomically. By default Reef activates each new artifact that passes its checks.
-Every other artifact is inactive. An artifact that a training step made and
-that was never active waits for activation. See `Operate a deployment
-<../user-guide/operate.rst#activate-an-artifact>`__.
-
-Chain tip
----------
-
-The repository's publication head, used internally to order new artifact
-snapshots. It is independent of the scenario's active selection. Activating
-or serving an existing artifact does not publish a snapshot or move this
-head.
-See `The release chain <../advanced_topics/state-model.rst#the-release-chain>`__.
-
-Training start
---------------
-
-The artifact that a trainer's next job or evolve step starts from. It is the
-creation artifact until the trainer first trains. After each job or step the
-trainer moves its start to its own newest output.
-``POST /reef/scenarios/{scenario}/train-from`` sets it to an existing
-artifact. The training start and the active selection change independently. See
-`Train from an artifact <../user-guide/operate.rst#train-from-an-artifact>`__.
-
-Content ID
-----------
-
-An internal checksum of bytes or logical model state. Storage can use equal
-checksums to reuse content. A checksum does not replace ``artifact_id``:
-two imports can contain the same files and still create distinct artifacts.
-
-Release chain
--------------
-
-The internal repository history used to publish and recover artifact
-snapshots. A scenario's operation history separately records training,
-imports, activation, training starts and serving changes. Changing a
-selection appends an operation without creating another artifact.
-
-Component
----------
-
-One named part of a scenario, such as ``weights``, ``harness`` or ``skills``.
-A recipe declares its components (``build_components``): each one's kind,
-admission check, import layout and the files a client pulls. The inference
-runtime loads the component of a weight kind. The scenario selects one artifact per component.
-Updating one component preserves the other components' artifact IDs.
-
-Candidate selection
--------------------
-
-A harness trainer's decision about which candidate tree its step keeps. A
-``CandidateEvaluator`` measures the candidate, a ``CandidateSelector`` makes
-the select-or-reject decision, and a ``CandidateEvaluationPlugin`` implements
-both. A harness recipe builds it for each scenario from its publication
-policy. Selection does not decide what serves; the activation rule does.
+The terms of the Reef docs, in alphabetical order. Each term links to the page that explains it.
+`How Reef works <../getting-started/concepts.rst>`__ explains the main terms together.
 
 Activation rule
 ---------------
 
-The deployment's rule that decides whether a new artifact serves: at once
-(``always``), after an evaluation of it (``evaluated``), or when a person
-activates it (``never``). Training continues from the new artifact either
-way. See `Configuration <configuration.rst#the-activation-section>`__.
+The scenario setting that decides when the artifact of a training request serves: at once, never, or after an
+evaluation. It does not apply to an artifact that a recipe run trained or imported: its `round <#round>`__ decides. See
+`Activation rules <http-api-scenarios.rst#activation-rules>`__.
 
-Training pipeline
------------------
+Active artifact
+---------------
 
-The method's data side. Two stages turn records into typed job data. The
-record-to-sample stage decides which records train and in which groups, and
-turns each record set into samples. The sample-to-job stage shapes the samples
-into one job's data. Reported feedback uses valid reports with existing
-inference references; computed feedback derives its signal from traffic.
-Reef's ``TrainingPipeline`` drives the stages and owns job size,
-consumption, and retention.
+The artifact of a component that answers a request that names no artifact, unless a traffic split sends the request to
+another one. It has the largest weight of the `served artifacts <#served-artifact>`__. A round of a recipe run has it
+as ``serving_artifact``. An artifact stays the active one while its runtime is stopped. See `Served artifacts
+<http-api-scenarios.rst#served-artifacts>`__.
 
-Sample
+Agent
+-----
+
+A harness and the model that it calls. Reef encompasses both, and can train a new version of either.
+See `Introduction <../getting-started/intro.rst>`__.
+
+Algorithm
+---------
+
+The training algorithm that the training service runs for each job: a weight algorithm gives the loss of each
+optimizer step, and a harness method (a ``HarnessAlgorithm``) edits the harness tree. Each algorithm that Reef has is a
+built-in of its training backend, with a short name, such as ``sft`` or ``reefine``. A training names it as its
+``objective``. A recipe lists the objectives that it can name in ``permissions.objectives``. See `Recipes
+<../user-guide/recipes.rst>`__ and `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
+
+Artifact
+--------
+
+A stored version of a component, identified by ``artifact_id``. Reef never changes an artifact, and keeps every one.
+See `HTTP API: artifacts <http-api-artifacts.rst>`__.
+
+Candidate
+---------
+
+An artifact that a round of a recipe directory proposed to serve: one that a job trained, or a harness that the script
+edited. See `How a round runs <../user-guide/recipes/recipe-directory.rst#how-a-round-runs>`__.
+
+Commit
 ------
 
-One item of job data, a ``Sample`` (``reef.core.job_data``): a
-``TrajectorySample`` that trains as it is, or a ``TaskSample``, a Harbor task that
-the training component rolls out. The record-to-sample stage makes samples;
-``job_samples`` and the sample buffer count them. A sample is not a sampling
-call to a model.
+One numbered entry in a scenario's history. It holds one change, such as a training step, an activation or an
+import. The commit of a training step names the artifact that the step made, and ``activated`` says whether that
+artifact serves. See `GET /reef/scenarios/{scenario}/operations
+<http-api-records.rst#get-reef-scenarios-scenario-operations>`__.
 
-Training objective
-------------------
+Component
+---------
 
-The method-owned ``TrainingObjective`` declares its backend loss family and
-prepares a job's complete reserved data. Its ``prepare`` method returns advantages,
-metrics, and proposed algorithm state in a ``TrainingSignal`` before optimizer or
-worker partitioning. It imports no training stack. A recipe selects it by
-registered name or dotted class/instance path. The training component cuts
-each job's data into optimizer steps. The objective declares the rows that one step
-keeps together (``rollout_unit``) and rejects a job's step schedule that its
-loss cannot train.
+A part of a scenario that Reef trains and versions, ``weights`` or ``harness``, with its own artifact selection. A
+recipe names the one that it changes in ``target`` of ``recipe.yml``. See `What the deployment declares
+<configuration.rst#what-the-deployment-declares>`__.
 
-Loss family
------------
+Deployment
+----------
 
-The backend implementation selected by ``TrainingObjective.loss_family`` and
-exposed through ``WeightTrainingSpec.loss_family``. It computes model-dependent
-terms and the tensor loss. Shipped method families include ``sao``, ``tttd``,
-and ``openclawrl``.
+One running Reef server: where it serves models, the backend that trains, and where it keeps its data. See `How Reef
+works <../getting-started/concepts.rst>`__.
+
+Deployment file
+---------------
+
+The YAML file, such as ``serve.yaml``, that ``reef serve`` reads once at startup. See `The
+deployment file <configuration.rst>`__.
+
+Feedback
+--------
+
+What a report says about a run: a score, text or structured data, such as a correction or a demonstration. The
+recipe decides its meaning. See `POST /reef/report <http-api-records.rst#post-reef-report>`__.
 
 Harness
 -------
 
-The part of an agent around the model. It owns the control loop, prompts,
-conversations, tools, environment integration, and grading, and calls the model
-through an inference runtime.
+The part of an agent other than its model: the code, instructions and tools that run a task and call the model.
+See `The harness section <configuration-harness.rst>`__.
 
-Harness tree
-------------
-
-Reef's versioned representation of the mutable files in a harness: config,
-rules, prompt templates, skills, extension code, and, for the ``native``
-adapter, the loop's own tools, hook listeners, control flow graphs, delegate
-agents and loop code. A tree is one directory of text files, and each release
-stores one as its source tree. The adapter decides which parts a tree may
-hold: the ``evolve`` section of its ``adapter.yaml`` declares each part's tree path, format and render
-path, and a path that no part takes is refused. Reef serves the tree
-over ``GET /reef/harness``, rendered for the adapter or as source. An adapter
-combines the rendered tree with a harness executable; that harness and its
-configured model form the running agent.
-
-Render
-------
-
-Turning a source tree, and optionally a model binding, into the files one
-agent reads: source paths and their text in, the adapter's paths and their
-text out. Rendering writes nothing to disk and starts no agent.
-
-Reef's shared rules and the adapter own it together. Each config file merges
-the adapter's enforced defaults, the tree's config, and the model binding, in
-that order, and the shared checks refuse a tree that breaks them. The adapter
-gets the last word: its paths decide where each file goes, and its renderer
-may rewrite, drop, or refuse what the shared step produced before an agent
-ever reads it.
-
-Skill
------
-
-A ``SKILL.md`` instruction file the model reads, stored under ``skills/`` in a
-harness tree. A client pulls it with the rest of the tree, and the client
-harness applies it. Updating one needs no GPU.
-
-Runtime
--------
-
-``InferenceRuntime`` executes inference requests, owns admission, and loads
-published releases for serving. It loads only weights that a
-training job saved and that Reef published. It is independent of the
-training component: no trainer holds a serving engine.
-
-Training component
-------------------
-
-A ``TrainingComponent`` runs bounded training jobs with its framework's own
-training loop, for example Slime or Tinker. Reef submits a job, reads its
-status, and can cancel it; the component saves checkpoints. A
-``SavedCheckpoint`` names the directory a later job starts from and the
-directory Reef publishes as a release.
-
-Training job
-------------
-
-One ``TrainingJob``: its job data, the weights it starts from, and the backend's
-parameters. The recipe gives the parameters of each job, by the kind of its
-samples. The
-job ID is a hash of the scenario, the backend, the start, the records of the
-job's data and the parameters, so a retry submits the same job.
-
-Job data
---------
-
-The data of one training job: a ``JobData`` value of samples that the
-sample-to-job stage makes. A job's data holds at least
-``pipeline.sample2job.config.job_samples`` samples. The training component cuts
-it into optimizer batches by its own batch size.
-
-SAO
+Job
 ---
 
-Single-Rollout Asynchronous Optimization (`arXiv:2607.07508
-<https://arxiv.org/abs/2607.07508>`__), the cookbook `sao <../user-guide/recipes/sao.rst>`__
-recipe. One graded rollout drives one training step, with no comparison group
-and no slowest-sample barrier.
-
-TTT-Discover
-------------
-
-Test-time-training discover (`arXiv:2601.16175
-<https://arxiv.org/abs/2601.16175>`__), the cookbook `tttd <../user-guide/recipes/tttd.rst>`__
-recipe. A model specializes to one hard problem during the search; the search
-loop stays in the harness.
+One training run, with starting weights or harness files, job data and job parameters. See `Write a recipe
+<../developer-guide/write-a-recipe.rst>`__.
 
 OpenClaw-RL
 -----------
 
-The cookbook `openclawrl <../user-guide/recipes/openclawrl.rst>`__ recipe (`arXiv:2603.10165
-<https://arxiv.org/abs/2603.10165>`__). It trains an unmodified agent from live
-conversation traffic using a next-state binary reward, with no external
-grader or training report. A harness-provided ``x-reef-tag-session`` value is
-the supported way to correlate a conversation; it stays stable within that
-conversation and is not reused for another one in the same scenario.
-Transcript matching is the fallback when the tag is absent.
+A `recipe <../../recipes/openclawrl/README.md>`__ that learns from later conversation turns.
 
-Runtime load ID
----------------
+Python protocols
+----------------
 
-An engine-scoped ``<incarnation>:<sequence>`` token naming the concrete weight
-load that produced a span of generated tokens. Reloading the same artifact can
-produce a new runtime load ID, for example when an older artifact is activated
-again. Saved-weight runtimes reuse a current load when its ``artifact_id``
-matches the requested artifact. Different artifact IDs can cause separate loads
-even when their files are identical. A restart invalidates runtime load IDs
-but preserves artifact identities.
-Runtime load IDs stay inside the engines and training; records name the
-artifact that answered by ``artifact_id``.
+The types that recipe and algorithm authors use to describe feedback, training examples, jobs,
+scores and program actions. See `reef.protocol <python-protocols.rst>`__ for examples.
 
-Staleness
----------
-
-The number of artifacts that a scenario served after the artifact that
-produced a sample, bounded by the record-to-sample stage's ``max_staleness``
-(``pipeline.record2sample.config.max_staleness``). Zero trains a sample only
-while the artifact that produced it serves. The record-to-sample stage checks
-it before job data forms.
-
-Reported and computed feedback
-------------------------------
-
-Two ways a signal reaches a processor. **Reported** feedback arrives explicitly,
-in a ``POST /reef/report``. **Computed** feedback is reconstructed by the
-processor from recorded traffic alone, with no report on the wire. The choice
-picks the processor engine.
-
-
-Method
-------
-
-The learning algorithm itself. A recipe is the object that binds one method to a
-scenario; ``HarnessEvolutionRecipe`` is one mechanism running many possible
-methods. Each is a ``Method`` whose ``step`` edits the harness tree in a
-step's workspace, with a scorer when its evaluation runs tasks.
-
-Adapter
+Receipt
 -------
 
-Two meanings. For harness evolution, the descriptor that combines a rendered
-tree with an executable to make a running harness (`Harness adapters
-<../developer-guide/harness-adapters.rst>`__). For weight
-serving, a LoRA/PEFT adapter layered on a frozen base model.
+The ID of a record, which Reef returns in the response header ``x-reef-agent-record-id``. A report names receipts to
+identify the calls it grades. See `POST /reef/report <http-api-records.rst#post-reef-report>`__.
 
-Task
-----
+Recipe
+------
 
-What an agent is asked to do. An instruction task is text that the agent
-reads. A Harbor task is a directory with an instruction, an environment and
-tests that score the result. A harness evaluation scores trees on tasks, and a
-weight training job can train on Harbor tasks.
+How a scenario learns: which feedback to use, how to turn it into training data, which algorithm trains, and when a
+new version serves. A recipe is a `recipe directory <#recipe-directory>`__. A scenario that runs none keeps its records,
+and trains only when a person asks. See `Recipes <../user-guide/recipes.rst>`__.
 
-Run
----
+Recipe directory
+----------------
 
-One run of one task by a harness tree, in one environment. It goes from the
-task's first step to its scored end, and gives one trajectory and one score.
-The score is a value, 0 when the agent gave no answer, or ``failed`` when the
-environment could not run the task. A harness evaluation runs each task
-``evolution.evaluation.repeats`` times on each tree it scores: the ``compare``
-policy on the candidate and the head, ``floor`` on the candidate only. Each
-run uses a throwaway root that holds nothing but the rendered tree, and the
-history keeps every scored run and reuses it.
+A recipe as a directory: a manifest, ``recipe.yml``, an image and the scripts of its rounds. ``reef recipe run`` starts
+it on a scenario. See `The recipe format <../user-guide/recipes/recipe-directory.rst>`__.
+
+Recipe run
+----------
+
+One run of a recipe directory on a scenario, from ``reef recipe run`` until it finishes, fails or is stopped. It is a
+sequence of rounds, and a scenario has at most one running run. See `HTTP API: recipe runs <http-api-recipe-runs.rst>`__.
+
+Recipe source
+-------------
+
+An uploaded ``tar.gz`` of a `recipe directory <#recipe-directory>`__, which Reef keeps by the SHA-256 of its bytes. A
+recipe run names it in ``source``. See `Keep a recipe source <http-api-scenarios.rst#keep-a-recipe-source>`__.
+
+Record
+------
+
+One model call through Reef, stored with its request and response. Reef also stores each report as a record. See
+`HTTP API: records <http-api-records.rst>`__.
+
+Report
+------
+
+The feedback on a run that your code sends to Reef, with the receipts of the calls it grades in ``references``. See
+`POST /reef/report <http-api-records.rst#post-reef-report>`__.
 
 Rollout
 -------
 
-One run of one task by the policy model in weight training or in a checkpoint
-evaluation. It gives one trajectory and one score, as a harness run does. A
-Tinker task job runs each task ``rollouts_per_task`` times on the job's start
-weights.
+One run of a task with a model and a harness. A verifier can score the result.
 
-Patch
+Round
 -----
 
-One change to a harness tree: each changed source path mapped to the file's
-new text, or to ``null`` to remove the file. A step's patch is the difference
-between the head tree and its candidate, and a client proposes a change to the
-served tree as a patch.
+One step of a recipe run. The script ``src`` runs in a container: it reads records, trains and proposes candidates.
+Then the recipe's tests, when it has them, pick the candidate that serves, or none. See `How a round runs
+<../user-guide/recipes/recipe-directory.rst#how-a-round-runs>`__.
 
-Workspace
----------
-
-The directory of one harness evolution step. It holds a copy of the head tree
-(``harness/``), what the step learns from (``material/``), and the method's
-own files (``state/``). The tree that the method leaves in ``harness/`` is the
-step's candidate, and Reef keeps the directory as the step record.
-
-History
+Runtime
 -------
 
-Every tree that a harness scenario's steps proposed or evaluated, published or
-not, with every run and every decision. It is the evaluation's score
-cache, and methods read it.
+The implementation that serves inference requests and, when supported, loads published weights. See `Inference
+serving <configuration-inference.rst>`__.
 
-Publication policy
-------------------
-
-How a harness evaluation decides whether a candidate is published, set in
-``evolution.evaluation.policy``: ``compare`` publishes a candidate that scores
-better than the head tree (the training start), ``floor`` one whose every
-run that completed reaches the floor score, and ``none`` every candidate that
-passes validation. A published tree serves only when the activation rule
-activates it.
-
-Preset
+Sample
 ------
 
-A recipe configuration file, ``<name>.yaml`` under ``REEF_RECIPE_CONFIG_DIR``,
-named by ``recipe.implementation``. It carries the recipe's own sections; it is not a
-deployment config and ``reef serve -c`` cannot read it.
+One training input: a trajectory or a task to run. The script of a recipe decides which samples make one job.
+
+SAO
+---
+
+`Single-Rollout Asynchronous Optimization <../../recipes/sao/README.md>`__: a built-in algorithm of Slime, ``sao``,
+that trains on one graded rollout at a time.
+
+Scenario
+--------
+
+One workload, such as one agent or one product feature, with its own records, recipe, training and versions. A
+request names it in the header ``x-reef-scenario``. See `How Reef works <../getting-started/concepts.rst>`__.
+
+Served artifact
+---------------
+
+An artifact that Reef serves for a component: the `active artifact <#active-artifact>`__, or one beside it with a weight
+of its own. ``served`` has three meanings in the API:
+
+- In the settings of a scenario, it maps each served artifact to its weight, the active one included.
+- In a row of the artifact list, it is true for an artifact that serves *beside* the active one, and false for the
+  active one.
+- As the ``outcome`` of a `round <#round>`__, it says that Reef activated a candidate of the round. ``served_artifact`` is
+  that candidate. It answers requests once its runtime runs.
+
+See `Served artifacts <http-api-scenarios.rst#served-artifacts>`__.
+
+Service
+-------
+
+One of the six parts of a deployment, each with one kind of work: ``control``, ``inference``, ``training``,
+``evaluation``, ``data`` and ``harness``. A service is not a component. See `Services <services.rst>`__.
+
+Skill
+-----
+
+A set of agent instructions in a ``SKILL.md`` file under the harness tree's ``skills/`` directory.
+
+Snapshot chain
+--------------
+
+The repository history that Reef uses to publish and recover snapshots. Selecting an existing artifact adds no
+snapshot. See `State model <../concepts/state-model.rst>`__.
+
+Teacher context
+---------------
+
+The text ``metadata.teacher_context`` of a report. Its meaning depends on the recipe:
+
+- ``sdft``: a demonstration of the answer, which only the teacher reads.
+- ``sdpo``: the feedback of the environment, which the teacher reads with ``include_environment_feedback``.
+- ``opd``: empty. A report with a text there trains nothing.
+
+Training start
+--------------
+
+The artifact that the next job of a component starts from, when the job names no ``train_from``. Each such job moves it to
+the artifact that it made, also when that artifact does not serve. A person can `set it
+<http-api-training.rst#set-the-training-start>`__. So it can differ from the `active artifact <#active-artifact>`__. A
+round of a recipe run has it as ``start_artifact``, and its script also as ``reef.round.training_start``.
+
+Trajectory set
+--------------
+
+Trajectories of a scenario under one name, which a training job reads. The script of a recipe directory makes one from
+records with ``register_set``. See `Register a trajectory set
+<http-api-recipe-runs.rst#register-a-trajectory-set>`__.
+
+TTT-Discover
+------------
+
+A `test-time training recipe <../../recipes/tttd/README.md>`__ that specializes a model as it searches for a
+solution to one problem.
+
+Version
+-------
+
+One trained state of the model weights or of the harness. Reef stores each version as an artifact, and the response
+header ``x-reef-artifact-id`` names the version that answered. See `How Reef works
+<../getting-started/concepts.rst>`__.

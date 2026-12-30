@@ -2,12 +2,10 @@
 
 import pytest
 
-from reef.inference.recovery import InferenceControl, InferenceEngineGroup, InferenceMonitor
+from reef.inference.engines.recovery import InferenceControl, InferenceEngineGroup
 
 
 class MemoryEngines(InferenceEngineGroup):
-    owned = True
-
     def __init__(self, events):
         self.events = events
         self.failure = None
@@ -32,7 +30,8 @@ class MemoryEngines(InferenceEngineGroup):
     def recover(self):
         self.event("recover_engines")
         # Replacement engines start without the previous controller's barrier.
-        self.paused = False
+        if self.dead_engines > 0:
+            self.paused = False
         replaced, self.dead_engines = self.dead_engines, 0
         return replaced
 
@@ -41,110 +40,109 @@ class MemoryEngines(InferenceEngineGroup):
         return 2
 
 
-class MemoryMonitor(InferenceMonitor):
-    def __init__(self, events):
-        self.events = events
-        self.paused = False
-
-    def pause(self):
-        self.events.append("pause_monitor")
-        self.paused = True
-
-    def resume(self):
-        self.events.append("resume_monitor")
-        self.paused = False
-
-
 @pytest.fixture
 def control():
     events = []
     engines = MemoryEngines(events)
-    monitor = MemoryMonitor(events)
-    return InferenceControl(engines, monitor), engines, monitor, events
+    return InferenceControl(engines), engines, events
 
 
-def test_recovery_reapplies_pause_and_keeps_monitor_stopped_until_commit_resume(control):
-    controller, engines, monitor, events = control
+def test_recovery_reapplies_pause_until_commit_resume(control):
+    controller, engines, events = control
     assert controller.pause() == ["paused"]
+    assert controller.pause() == ["paused"]
+    engines.dead_engines = 1
     events.clear()
-    controller.recover()
-    assert events == ["pause_monitor", "recover_engines", "pause_engines"]
-    assert engines.paused and monitor.paused and controller.paused
+    assert controller.recover() == 1
+    assert events == ["recover_engines", "pause_engines"]
+    assert engines.paused and controller.paused
     assert controller.resume() == ["resumed"]
-    assert events[-2:] == ["resume_engines", "resume_monitor"]
-    assert not monitor.paused and not controller.paused
+    assert not engines.paused and not controller.paused
 
 
 def test_partial_pause_failure_preserves_recovery_barrier(control):
-    controller, engines, monitor, _ = control
+    controller, engines, _ = control
     engines.failure = "pause_engines"
     with pytest.raises(RuntimeError, match="failed pause_engines"):
         controller.pause()
-    assert controller.paused and monitor.paused
+    assert controller.paused
     engines.failure = None
     controller.recover()
-    assert engines.paused and monitor.paused
+    assert engines.paused
 
 
 @pytest.mark.parametrize("failure", ["recover_engines", "pause_engines"])
-def test_recovery_failure_never_resumes_monitor(control, failure):
-    controller, engines, monitor, events = control
+def test_recovery_failure_keeps_the_pause(control, failure):
+    controller, engines, _ = control
     controller.pause()
-    events.clear()
+    if failure == "pause_engines":
+        engines.dead_engines = 1
     engines.failure = failure
     with pytest.raises(RuntimeError, match=f"failed {failure}"):
         controller.recover()
-    assert controller.paused and monitor.paused
-    assert "resume_monitor" not in events
+    assert controller.paused
+    assert not controller.pause_confirmed
 
 
 def test_failure_on_unpaused_recovery_latches_pause_for_retry(control):
-    controller, engines, monitor, events = control
+    controller, engines, events = control
     engines.failure = "recover_engines"
     with pytest.raises(RuntimeError, match="failed recover_engines"):
         controller.recover()
-    assert controller.paused and monitor.paused
+    assert controller.paused
     engines.failure = None
     events.clear()
     controller.recover()
-    assert events[-1] == "pause_engines"
-    assert engines.paused and monitor.paused
+    assert events == ["recover_engines", "pause_engines"]
+    assert engines.paused
 
 
-def test_recovery_of_running_engines_resumes_the_monitor(control):
-    controller, engines, monitor, events = control
-    assert controller.recover() == 0
-    assert events == ["pause_monitor", "recover_engines", "resume_monitor"]
-    assert not controller.paused and not monitor.paused and not engines.paused
-
-
-def test_recovery_returns_the_number_of_dead_engines_it_refilled(control):
-    controller, engines, _, _ = control
+def test_recovery_of_running_engines_leaves_them_running(control):
+    controller, engines, events = control
     engines.dead_engines = 2
-    assert controller.recover() == 2
-    assert controller.recover() == 0
+    assert [controller.recover(), controller.recover()] == [2, 0]
+    assert events == ["recover_engines", "recover_engines"]
+    assert not controller.paused and not engines.paused
 
 
-def test_external_engines_are_never_terminated(control):
-    controller, engines, monitor, events = control
-    engines.owned = False
-    assert controller.terminate() == 0
-    assert "terminate_engines" not in events
-    assert monitor.paused
-
-
-def test_owned_engine_termination_preserves_pause_for_replacement(control):
-    controller, engines, monitor, _ = control
+def test_engine_termination_preserves_pause_for_replacement(control):
+    controller, engines, _ = control
     assert controller.terminate() == 2
     controller.recover()
-    assert engines.paused and monitor.paused
+    assert engines.paused
 
 
-def test_failed_resume_keeps_monitor_paused(control):
-    controller, engines, monitor, events = control
+def test_failed_resume_keeps_the_pause(control):
+    controller, engines, _ = control
     controller.pause()
     engines.failure = "resume_engines"
     with pytest.raises(RuntimeError, match="failed resume_engines"):
         controller.resume()
-    assert controller.paused and monitor.paused
-    assert "resume_monitor" not in events
+    assert controller.paused
+    # Some engines may have resumed, so the next recovery pauses the group again.
+    assert not controller.pause_confirmed
+
+
+def test_recovery_skips_redundant_pause_only_when_confirmed_and_none_replaced(control):
+    controller, engines, events = control
+    controller.pause()
+    events.clear()
+    assert controller.recover() == 0
+    assert events == ["recover_engines"]
+    assert controller.pause_confirmed
+
+    engines.dead_engines = 1
+    events.clear()
+    assert controller.recover() == 1
+    assert events == ["recover_engines", "pause_engines"]
+    assert controller.pause_confirmed
+
+    engines.failure = "pause_engines"
+    with pytest.raises(RuntimeError, match="failed pause_engines"):
+        controller.pause()
+    assert not controller.pause_confirmed
+    engines.failure = None
+    events.clear()
+    assert controller.recover() == 0
+    assert events == ["recover_engines", "pause_engines"]
+    assert controller.pause_confirmed

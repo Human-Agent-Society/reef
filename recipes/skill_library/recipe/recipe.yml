@@ -1,0 +1,25 @@
+# Learn procedural skills from scored reports. Only the final library is proposed.
+schema: reef.recipe/1
+name: skill_library
+version: "1"
+target: harness
+src:
+  entry: src/run.py
+  timeout_sec: 3600
+config:
+  job_samples: 1
+  extract_model: active
+  model_timeout_s: 600
+  success_score: 1.0
+  # A train-only Harbor benchmark. Empty disables replays and ablations.
+  benchmark: ""
+  # 0 uses Reef's default of one rollout per task.
+  repeats: 0
+  min_margin: 0.0
+  keep_unverified: true
+  max_runs_per_step: 0
+  max_ablations_per_step: 2
+  max_losses: 2
+  max_skills: 30
+permissions:
+  actions: [import_artifact, evaluate]

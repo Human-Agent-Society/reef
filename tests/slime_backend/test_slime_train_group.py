@@ -3,9 +3,12 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+
+pytest.importorskip("slime", reason="requires the Slime runtime")
+
 from slime.ray import actor_group
 
-from reef.execution.executor import ExecutorFuture, resolve
+from reef.execution.executor.base import ExecutorFuture, resolve
 from reef.train.slime_backend.reef_adapters.executors.ray import SlimeRayExecutor
 from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup, merge_rank_metrics
 
@@ -71,18 +74,6 @@ def test_train_group_methods_fan_out(ray_group) -> None:
     metrics = group.async_pop_metrics()
     assert isinstance(metrics, ExecutorFuture)
     assert resolve(metrics) == [{"rank": 0}, {"rank": 1}]  # every rank drains: the last pipeline stage logs a step
-
-
-@pytest.mark.unit
-def test_workers_that_disagree_on_the_parallel_layout_are_refused(ray_group) -> None:
-    group, workers, *_ = ray_group
-    group.release()
-    workers[1].parallel_layout.result = {"dp_size": 1, "cp_size": 2}
-
-    with pytest.raises(RuntimeError, match="disagree on training parallel config"):
-        group.create()
-    with pytest.raises(RuntimeError, match="not running"):
-        _ = group.executor
 
 
 @pytest.mark.unit

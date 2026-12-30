@@ -56,13 +56,20 @@ SECRET_NAME = re.compile(r"(?i)(api[_-]?keys?([_-]?env)?|tokens?|secrets?|passwo
 #: prefixes and key blocks that are never legitimate tree content, chosen so
 #: prose about keys (or the tutorial's sk-local placeholder) does not match.
 SECRET_TEXT = re.compile(
-    r"(?:sk-[A-Za-z0-9_-]{16,}"
+    # A key starts a token, so the ``sk-`` of ``task-`` in a hyphenated phrase is none. Records are searched as JSON
+    # text, so a token also starts after an escape such as ``\n``, whose last character is a letter or a digit.
+    r"(?:(?:(?<![A-Za-z0-9_-])|(?<=\\[bfnrt])|(?<=\\u[0-9A-Fa-f]{4})|(?<=%[0-9A-Fa-f]{2}))sk-[A-Za-z0-9_-]{16,}"
     r"|ghp_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|gho_[A-Za-z0-9]{20,}"
     r"|xox[baprs]-[A-Za-z0-9-]{10,}"
     r"|AKIA[0-9A-Z]{16}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+    # The whole key block. The search for its end stops at the next key, so that a text of many first lines takes
+    # no quadratic time. When the end is cut off: the headers and the lines of the key, each a line of its own.
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"(?:(?s:(?!-----BEGIN ).)*?-----END [A-Z ]*PRIVATE KEY-----"
+    r"|(?:(?:\\[nr]|\s)+(?:(?:Proc-Type|DEK-Info):[^\\\r\n]*|[A-Za-z0-9+/=]{40,})"
+    r"|(?:\\[nr]|[\r\n])+[ \t]*[A-Za-z0-9+/=]+[ \t]*(?=\\[nr]|[\r\n\"'`]|\Z))*))"
 )
 #: Instruction-override shapes in recorded traffic: the phrasings that tell a
 #: reader to drop its instructions, a forged system message, and chat-template
@@ -127,10 +134,10 @@ def require_name_field(config: Mapping[str, Any]) -> str:
 def reject_inline_secret(data: Any, path: str) -> None:
     """Refuse a key-named field holding a literal value anywhere in ``data``.
 
-    A tree persists verbatim in every git release that holds it. No render path needs a
+    A tree persists verbatim in every git snapshot that holds it. No render path needs a
     credential in the tree - the served model binds through
     ``reef.upstream_api_key`` and is injected at run render, method
-    models declare ``evolution.models.<name>.api_key_env`` - so a secret
+    models declare ``harness.models.<name>.api_key_env`` - so a secret
     field here has no consumer and only a leak to persist. The name match
     (singular, plural, string or string list value) detects common inline
     credentials; all supported channels keep credentials out of the tree.
@@ -143,7 +150,7 @@ def reject_inline_secret(data: Any, path: str) -> None:
                 raise ValueError(
                     f"config field {where!r} carries an inline credential; the harness tree "
                     "never holds secrets: set reef.upstream_api_key for the served model or "
-                    "evolution.models.<name>.api_key_env for method models"
+                    "harness.models.<name>.api_key_env for method models"
                 )
             reject_inline_secret(value, where)
     elif isinstance(data, (list, tuple)):
@@ -200,14 +207,14 @@ def reject_secret_shaped_text(text: str, where: str) -> None:
 
     The same boundary as :func:`reject_inline_secret`, for the free-text
     formats: a tree persists verbatim, so a pasted key in a rule, skill,
-    command, or extension would outlive rotation in every git release that
+    command, or extension would outlive rotation in every git snapshot that
     holds it. The message names the field, never the value.
     """
     if secret_shaped(text):
         raise ValueError(
             f"{where} carries an inline credential; the harness tree never holds secrets: "
             "set reef.upstream_api_key for the served model or "
-            "evolution.models.<name>.api_key_env for method models"
+            "harness.models.<name>.api_key_env for method models"
         )
 
 
@@ -618,8 +625,7 @@ def validate_native_loop(config: Any) -> Mapping[str, Any]:
 
     The loop is code, so admission checks what a static read can: the module
     compiles, carries no credential, and defines a top level ``run_turn``
-    taking the context. Whether it runs is the evaluation's to find out, and a
-    person activates it: the native adapter's ``native_loop`` part is always reviewed."""
+    taking the context. Whether it runs is the evaluation's to find out."""
     options = require_mapping(config)
     require_name_field(options)
     extra = sorted(set(options) - {"name", "code", "max_steps"})

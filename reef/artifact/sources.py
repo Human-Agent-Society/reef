@@ -8,14 +8,18 @@ revision that cannot change (``REFERENCE_FILE``, which ``read_reference`` reads 
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import shutil
 import stat
+import threading
+import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Self, cast
@@ -33,6 +37,11 @@ from reef.core.plugins import ConfiguredPlugin, PluginSettings
 #: The one file of a reference artifact: the Hugging Face revision whose files are the artifact's content.
 REFERENCE_FILE = "hf-reference.json"
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
+#: Read size used when streaming S3 objects for SHA-256 hashing (1 MiB).
+S3_HASH_CHUNK_BYTES = 1 << 20
+#: Small S3 objects that one import downloads at the same time. Most of a small download is waiting for S3, so more
+#: threads are faster, but they delay the requests that the service answers in the same process.
+S3_DOWNLOAD_THREADS = 16
 
 
 class SourceFiles(ArtifactFiles):
@@ -90,13 +99,33 @@ class DirectorySource(DirectoryFiles, SourceFiles):
 
 
 class S3PrefixFiles(SourceFiles):
-    """The objects under ``prefix`` in ``bucket``, at their keys below the prefix.
+    """An import's files from one S3 bucket and prefix, indexed by normalized relative path.
 
-    One listing gives ``paths``. An empty object whose key ends in ``/`` is a folder marker, such as the S3
-    console's "Create folder" writes, and is skipped. A key that ends in ``/`` and holds data, a key that is both a
-    file and a folder, a key outside the prefix, and an empty prefix are refused with ``ValueError``. ``version``
-    is the SHA-256 of the paths and ETags, so the same objects read again give the same version. ``sha256``,
-    ``read_bytes`` and ``copy_into`` download the objects they read.
+    Skip zero-byte folder markers whose raw keys end in ``/``. Raise ``ValueError`` when a marker holds data.
+    For each remaining key, remove the prefix and parse the suffix with ``PurePosixPath``. It must be relative
+    and have at least one component and no ``..`` component. Otherwise, raise ``ArtifactSourceError``.
+    Each ``as_posix()`` path maps to one raw key. The suffixes ``./weights`` and ``weights`` both become
+    ``weights``.
+    Raise ``ValueError``, before any download, if two distinct keys map to paths that are equal after Unicode
+    canonical caseless matching (NFD, ``casefold``, NFD), such as ``weights`` and ``./weights``, ``Weights`` and
+    ``weights``, or the NFC and NFD forms of ``é``. A case-insensitive or normalizing filesystem would store
+    those paths as one file, and ``copy_into`` would overwrite one object with the other. For the same reason,
+    raise ``ValueError`` if a folder and another folder or a file, such as ``A/x`` and ``a/y`` or ``Sub`` and
+    ``sub/w.bin``, have names that are equal after this matching. Also raise ``ValueError`` if a path is both a
+    file and a folder, or the prefix has no files.
+
+    ``paths()`` lists normalized paths in component order. ``key(path)`` returns the mapped raw key.
+    ``read_bytes(path)`` reads that object's bytes. Both raise ``FileNotFoundError`` for paths absent from
+    ``paths()``.
+    If the only key below ``model/`` is ``model/./weights``, callers use ``weights`` to read that raw key.
+    ``version`` is the SHA-256 of sorted path and ETag pairs. ``sha256(path)`` streams the object body in chunks.
+    ``copy_into(directory)`` downloads each mapped key to its normalized path under the directory, small objects in
+    ``S3_DOWNLOAD_THREADS`` threads of the one ``client``. Each download first checks that no download failed. After a
+    failure, a download starts only if another thread checked before the failure, so at most
+    ``S3_DOWNLOAD_THREADS - 1`` downloads start after it. ``copy_into`` then raises ``ArtifactSourceError`` with the
+    key of a failed download. No thread writes after ``copy_into`` returns or raises, except when a
+    ``KeyboardInterrupt`` ends its wait for the running downloads. Python raises that error only on the main thread,
+    and a Reef service imports on other threads.
     """
 
     def __init__(self, uri: str, client: Any, client_errors: tuple[type[Exception], ...]) -> None:
@@ -107,6 +136,9 @@ class S3PrefixFiles(SourceFiles):
         self.bucket = bucket
         prefix = prefix if not prefix or prefix.endswith("/") else f"{prefix}/"
         self.keys: dict[str, str] = {}
+        self.size_bytes: dict[str, int] = {}
+        # The raw key of each path, by the path's canonical caseless form.
+        caseless_keys: dict[str, str] = {}
         etags: list[tuple[str, str]] = []
         try:
             for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
@@ -118,8 +150,17 @@ class S3PrefixFiles(SourceFiles):
                     relative = PurePosixPath(item["Key"][len(prefix) :])
                     if not relative.parts or relative.is_absolute() or ".." in relative.parts:
                         raise ArtifactSourceError(f"{uri} holds an object outside its prefix: {item['Key']}")
-                    self.keys[relative.as_posix()] = item["Key"]
-                    etags.append((relative.as_posix(), str(item["ETag"])))
+                    path = relative.as_posix()
+                    caseless = unicodedata.normalize("NFD", unicodedata.normalize("NFD", path).casefold())
+                    earlier = caseless_keys.setdefault(caseless, item["Key"])
+                    if earlier != item["Key"]:
+                        raise ValueError(
+                            f"{uri} holds multiple objects for file {path}: {earlier}, {item['Key']}. Keys must "
+                            "differ by more than './', letter case or Unicode normalization"
+                        )
+                    self.keys[path] = item["Key"]
+                    self.size_bytes[path] = item.get("Size", 0)
+                    etags.append((path, str(item["ETag"])))
         except client_errors as exc:
             raise ArtifactSourceError(f"failed to read {uri}: {exc}") from exc
         if not self.keys:
@@ -127,6 +168,18 @@ class S3PrefixFiles(SourceFiles):
         folders = {parent.as_posix() for path in self.keys for parent in PurePosixPath(path).parents}
         if both := sorted(folders & set(self.keys)):
             raise ValueError(f"{uri} holds a key that is both a file and a folder: {prefix}{both[0]}")
+        # Two files with one caseless path were refused above. Here, the names of folders, and of a file and a
+        # folder, must not be equal after the same matching either.
+        caseless_names: dict[str, str] = {}
+        for name in sorted(folders | set(self.keys)):
+            earlier = caseless_names.setdefault(
+                unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold()), name
+            )
+            if earlier != name:
+                raise ValueError(
+                    f"{uri} holds {prefix}{earlier} and {prefix}{name}, which differ only by letter case or Unicode "
+                    "normalization. One filesystem can store them as one file or folder"
+                )
         self.listed = tuple(sorted(self.keys, key=path_order))
         self.etag_version = hashlib.sha256(json.dumps(sorted(etags)).encode()).hexdigest()
 
@@ -138,23 +191,66 @@ class S3PrefixFiles(SourceFiles):
         return self.listed
 
     def sha256(self, path: str) -> str:
-        return hashlib.sha256(self.read_bytes(path)).hexdigest()
+        key = self.key(path)
+        digest = hashlib.sha256()
+        try:
+            body = self.client.get_object(Bucket=self.bucket, Key=key)["Body"]
+            with contextlib.closing(body):
+                while chunk := body.read(S3_HASH_CHUNK_BYTES):
+                    digest.update(chunk)
+        except self.client_errors as exc:
+            raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
+        return digest.hexdigest()
 
     def read_bytes(self, path: str) -> bytes:
         key = self.key(path)
         try:
-            return cast(bytes, self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read())
+            body = self.client.get_object(Bucket=self.bucket, Key=key)["Body"]
+            with contextlib.closing(body):
+                return cast(bytes, body.read())
         except self.client_errors as exc:
             raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
 
     def copy_into(self, directory: Path) -> None:
-        for path in self.listed:
-            target = directory / path
-            target.parent.mkdir(parents=True, exist_ok=True)
+        from boto3.s3.transfer import TransferConfig
+
+        # Set by the first download that fails. A free thread can take a queued download before ``wait`` returns and
+        # the pool cancels the rest, so each download checks it first. A download in another thread that checked just
+        # before the failure still starts: the check and the request are not one step.
+        failed = threading.Event()
+
+        def _download(path: str, config: TransferConfig) -> None:
+            if failed.is_set():
+                return
+            key = self.keys[path]
             try:
-                self.client.download_file(self.bucket, self.keys[path], str(target))
+                self.client.download_file(self.bucket, key, str(directory / path), Config=config)
             except self.client_errors as exc:
-                raise ArtifactSourceError(f"failed to read {self.keys[path]} of {self.uri}: {exc}") from exc
+                failed.set()
+                raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
+            except BaseException:
+                failed.set()
+                raise
+
+        for path in self.listed:
+            (directory / path).parent.mkdir(parents=True, exist_ok=True)
+        # boto3 downloads a large object in parts, in threads of its own, so large objects go one after the other.
+        # It reads the data of a small object with one request, so several small objects go at once.
+        in_parts, in_one_thread = TransferConfig(), TransferConfig(use_threads=False)
+        small = [path for path in self.listed if self.size_bytes[path] < in_parts.multipart_threshold]
+        large = [path for path in self.listed if self.size_bytes[path] >= in_parts.multipart_threshold]
+        pool = ThreadPoolExecutor(S3_DOWNLOAD_THREADS, thread_name_prefix="reef-s3-download")
+        try:
+            downloads = [pool.submit(_download, path, in_one_thread) for path in small]
+            wait(downloads, return_when=FIRST_EXCEPTION)
+        finally:
+            # Also after a KeyboardInterrupt, cancel what did not start, and wait for the rest: the caller deletes the
+            # directory after a failure.
+            pool.shutdown(cancel_futures=True)
+        for download in downloads:
+            download.result()
+        for path in large:
+            _download(path, in_parts)
 
     def key(self, path: str) -> str:
         """The object key of ``path``; ``FileNotFoundError`` unless ``path`` is one of ``paths()``."""
@@ -218,6 +314,24 @@ def download_huggingface_snapshot(
     if not version:
         raise ArtifactSourceError(f"cannot determine immutable Hugging Face version from snapshot path: {local_path}")
     return DownloadedSnapshot(local_path=local_path, version=version)
+
+
+def model_directory(model: str) -> Path:
+    """The local directory of the model that ``model`` names: the directory itself, ``~`` expanded, when it is one
+    on this host, else the snapshot of the Hugging Face repository ``org/model`` that it names
+    (``parse_huggingface_source``), which Hugging Face downloads once into its cache.
+
+    Raise ``ArtifactSourceError`` when ``model`` is neither: a path of this host that is no directory, a name of
+    another form, or a repository that does not download.
+    """
+    directory = Path(model).expanduser()
+    if directory.is_dir():
+        return directory.resolve()
+    # A path of this host names no repository, even when it does not exist: a repository is org/model.
+    repository = model.strip().removeprefix("hf://").split("@", 1)[0]
+    if model.startswith(("/", "~", ".")) or repository.count("/") != 1:
+        raise ArtifactSourceError(f"the model {model!r} is no directory on this host and no Hugging Face repository")
+    return download_huggingface_snapshot(parse_huggingface_source(model)).local_path
 
 
 @dataclass(frozen=True)
@@ -370,6 +484,10 @@ class ArtifactSourceReader(ConfiguredPlugin, ABC):
     @abstractmethod
     def open(self, uri: str) -> SourceFiles: ...
 
+    def open_harbor_package(self, uri: str, owner: str) -> SourceFiles:
+        """Authorize an isolated application for this workspace and open its bounded source. Disabled by default."""
+        raise ValueError("this source does not authorize isolated Harbor packages")
+
 
 class HuggingFaceReader(ArtifactSourceReader):
     """Opens ``hf://org/model[@revision]``: the files of the commit that the revision names, which is the version.
@@ -433,10 +551,23 @@ class S3Reader(ArtifactSourceReader):
     def open(self, uri: str) -> SourceFiles:
         try:
             import boto3
+            from boto3.exceptions import RetriesExceededError
+            from botocore.config import Config
             from botocore.exceptions import BotoCoreError, ClientError
+            from s3transfer.exceptions import S3DownloadFailedError, S3ValidationError
         except ImportError as exc:
-            raise ArtifactSourceError("reading s3:// sources needs boto3: uv pip install 'reef-infra[s3]'") from exc
-        return S3PrefixFiles(uri, boto3.client("s3", endpoint_url=self.endpoint_url), (BotoCoreError, ClientError))
+            error = ArtifactSourceError(
+                "reading s3:// sources needs boto3 1.40.27 or newer: uv pip install 'reef-infra[s3]'"
+            )
+            error.retryable = False
+            raise error from exc
+        # Each download thread keeps its connection. By default the client keeps 10 and closes others after use.
+        config = Config(max_pool_connections=S3_DOWNLOAD_THREADS)
+        client = boto3.client("s3", endpoint_url=self.endpoint_url, config=config)
+        # download_file raises the last three when the data of an object stops early in each attempt, when an object
+        # changes between two of its parts, and when the server answers with another part than the one asked for.
+        client_errors = (BotoCoreError, ClientError, RetriesExceededError, S3DownloadFailedError, S3ValidationError)
+        return S3PrefixFiles(uri, client, client_errors)
 
 
 @dataclass(frozen=True)
@@ -457,12 +588,16 @@ class ArtifactSources:
             raise ValueError(f"two artifact source readers read one scheme: {sorted(schemes)}")
 
     def open(self, uri: str) -> SourceFiles:
+        return self.reader(uri).open(uri)
+
+    def reader(self, uri: str) -> ArtifactSourceReader:
+        """Select the configured reader without accessing the source."""
         scheme, separator, _ = uri.partition("://")
         reader = next((reader for reader in self.readers if scheme in reader.schemes), None) if separator else None
         if reader is None:
             known = sorted(scheme for reader in self.readers for scheme in reader.schemes)
             raise ValueError(f"{uri!r} is no URI of a known scheme; the readers read {known}")
-        return reader.open(uri)
+        return reader
 
     @classmethod
     def from_setting(cls, value: Sequence[object]) -> ArtifactSources:

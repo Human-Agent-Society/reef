@@ -1,366 +1,329 @@
-# autoenvscaling
-
-**Status: beta.** AutoEnvScaling remains under `recipes/beta/autoenvscaling/` until complete, reproducible learning results are published. The tests validate the generator, the authors, the checks and the band against stand ins; they do not run pi, Claude Code or a model, and they do not establish learning performance. See [issue #422](https://github.com/Human-Agent-Society/reef/issues/422) for this classification.
-
-AutoEnvScaling (preprint forthcoming) as a Reef task generator: a coding agent rebuilds recorded coding-agent sessions as Harbor tasks. The agent writes one task in a workspace from one session and the repository the session changed. It runs the task's oracle and nop check itself through a tool, and revises until the check passes. A pass-rate band marks the tasks that the Reasoning Agent can reach. With `author: prompt`, the same generator runs the generator service's one-reply prompt Designer on the same sessions, as the baseline ([the prompt Designer baseline](#the-prompt-designer-baseline)).
-
-## Results
-
-These results measure the generated tasks. They are not learning results: no model has trained on these tasks yet.
-
-In every run, the agent and the prompt Designer use `gpt-6-sol`, `gpt-6-luna` runs the tasks as a strong solver, and the tasks build and run in E2B. The runs are from 2026-09-30 to 2026-10-13.
-
-**Agent mode and the prompt Designer.** 77 SWE-Together sessions, 3 rebuilds each, so 231 tasks for each mode:
-
-| | `author: prompt` | `author: agent` |
-|---|---|---|
-| Valid: the oracle passes and nop fails | 30% | **100%** |
-| Faithful: SWE-Together's fix passes the rebuilt verifier, and the rebuilt solution passes SWE-Together's tests | 6% | **24%** |
-
-**The task checks.** Agent mode on SWE-chat sessions. "Without checks" has no behaviour rule and no test review. "With checks" has the behaviour rule, the review in the agent's check tool, and `review: refuse` ([the task checks](#the-task-checks)):
-
-| | Without checks | With checks |
-|---|---|---|
-| Sessions | 20 | 84 |
-| Tasks that ran and that `gpt-6-luna` solves in 1 or more of 2 rollouts (fair tasks) | 6 of 19 (32%) | **41 of 51 (80%)** |
-| Sessions that give a fair task | 30% | **49%** |
-| Qwen3.5-9B rollouts of the fair tasks that solve them (4 rollouts for each task) | 3 of 23 (13%) | **36 of 91 (40%)** |
-
-On the 15 sessions that both arms ran, the arms give 5 and 6 fair tasks. The checks refuse more tasks, but the tasks they admit are much more often solvable, by the strong solver and by a 9B model.
-
-## Layout
-
-```text
-beta/autoenvscaling/
-  sources.py        the sources file (session records and their repositories), the session rendered for the agent
-  author.py         the author contract; the agent: pi in an E2B sandbox behind a gateway that records its calls; the prompt Designer
-  author_tools.ts   the agent's task_check tool
-  claude_author.py  Claude Code as the agent, signed in with its owner's OAuth token, behind a gateway that serves only the checks
-  task_check.py     Claude Code's task_check command
-  checks.py         the task checks: Harbor's oracle and nop agents, the contamination check, the test review and the solver calibration
-  generator.py      AutoEnvScalingGenerator: the session cursor, admission, the task checks, the band and the parents
-  examples/tinker/serve.yaml   a Tinker deployment with the generator service and the generated-task recipe
-```
-
-AutoEnvScaling is a task generator. The deployment selects it in `pipeline.record2sample.config.generator`. The built-in generated-task recipe (`reef.recipe.generated_tasks:GeneratedTaskRecipe`) hands the tasks to the training component, which runs them and trains on them. Its stages and their settings are described in [generated tasks](../../../docs/reference/configuration.rst#generated-tasks).
-
-## The generator
-
-`AutoEnvScalingGenerator` implements `reef.recipe.generated_tasks.TaskGenerator`. One round of the recipe is one generation:
-
-1. `generate` takes the next `count` sessions of the sources file. The author rebuilds each session as a task (see [the author](#the-author)).
-2. Admission holds each task to the generator service's parser and authoring checks, the rules a prompt Designer's reply is held to. Its Dockerfile gets a last step that keeps the repository's history up to the base commit only (below).
-3. `validate` writes the task under the generator service's tasks root, runs the task checks there, and removes the task again. The first check is Harbor's oracle and nop agents: the reference solution must score 1, and doing nothing must score below 1. With `contamination` on, the contamination check comes next ([contamination](#contamination)). The test review follows ([the task checks](#the-task-checks)). With `calibration` on, the current solver's rollouts come last ([solver calibration](#solver-calibration)). A duplicate task is invalid.
-4. The recipe saves each valid task with its train/eval split. Later the training component runs `rollout.rollouts_per_task` rollouts of each training task in a task job; the recipe runs no eval tasks.
-5. When every training task of the generation has a result, `record_results` computes the pass rate of each task that ran and its place against the band, and writes the generation's report. A task that could not run is an outage, not a band measurement. It sends no Designer reports, because the Designer here is not trained.
-
-Until `record_results` closes a generation, the generator keeps its sessions and check results in `open-<generation>.json` under its state directory, named by the recipe's generation number, so a restart can still close it.
-
-An accepted task names two source records: the author's last recorded call, the one that wrote the task, and the session's record. A task that Claude Code wrote names one source record, the session's, and its transcript ([Claude Code as the author](#claude-code-as-the-author)). A task rebuilt from a repository gets 4 CPUs, 4 GB of memory, 10 GB of storage, 20 minutes to build, an hour for the solver and 7.5 minutes for the verifier.
-
-The last step of every task's Dockerfile keeps the solver from reading the change it must make out of the repository's history. It removes every remote and every ref but HEAD's, and prunes the rest, so no commit after the base commit is left in the image.
-
-### The session cursor
-
-The generator chooses its own sessions. It does not use the request's description, and it refuses a request that carries source records. Leave the record-to-sample stage's `source_records_per_round` at 0, its default.
-
-`cursor.json` in the state directory keeps the next generation number and the next position in the sources file. The generations walk the whole file and then start again. A session counts as taken when its author finishes, whatever the result, so a restart continues with the next session. A run that a reload cancels takes no session. Task names hold the generation number and the session's index, not the scenario, so give each scenario its own generator service and tasks root: two scenarios on one service write tasks with the same names, and the service refuses the second one.
-
-### Sessions without a task
-
-The generation's report gives each session the stage where it stopped:
-
-| Stage | Meaning |
-| --- | --- |
-| `source` | the session's record is gone or holds no session, or its repository or base commit is not there (deleted, private or a wrong URL) |
-| `authoring` | the author made no recorded call, or admission refused its task |
-| `outage` | the author could not run; the generation ends here |
-| `credential` | the task of Claude Code as the author held its token; the generation ends here |
-| `check` | a check found a defect in the task, or the task is a duplicate |
-| `unchecked` | a refusing check could not run, so `validate` refused the task |
-| `calibration` | with `calibration: refuse`, the solver's calibration rollouts put the task below or above the band, or their rewards vary too little |
-| `run` | the recipe could not run the task |
-| `band` | the task ran, and its pass rate is outside the band |
-| `held_out` | the valid task is in the eval split, so the recipe did not run it and it has no band position |
-| `unreached` | the round ended before it ran the task |
-
-Three kinds of failure end differently:
-
-- **An outage** is a failure the author does not cause: the session or the repository could not be fetched, the sandbox did not start, or a model call failed while the run's budget still had calls. The generation ends, and its report keeps the outage as its error. Validated tasks made before it stay in the task store, and its training tasks still run. The outage's session counts as taken.
-- **The agent's own limits** are not outages: a run that spent `max_model_calls`, ran out of time or hit its reply budget leaves its task as it stands, and admission checks it like any other task.
-- **An oracle check that cannot run**, because the generator service failed, ends the round. `GET /reef/status` shows it as the round's last error, the generation's report names it, and the task store keeps the tasks that the round published before the failure. So does a rollout request of a refusing calibration that the generator service fails ([solver calibration](#solver-calibration)). A test review that cannot run is recorded instead (see [the task checks](#the-task-checks)).
-
-### The report and the task store
-
-`state_dir/<scenario>/generation-<n>.json` keeps each session (its position, source record, Designer record, task name, stage, refusal and check results) and each task that ran (its path under the tasks root, rollout rewards, pass rate, band position and check results). The recipe saves each valid task and its train/eval split in the scenario's task store before its rollouts run. Related source sessions keep the same split. The training band does not filter the store; the calibration in `refuse` mode does.
-
-The generator's `config` keys:
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `generator_url` | required | the generator service, `${endpoints.generator}` |
-| `state_dir` | required | where each scenario keeps its cursor, reports, agent runs and repository snapshots |
-| `sources_path` | required | the sources file |
-| `author` | `agent` | `agent`, or `prompt` for the baseline |
-| `author_harness` | `pi` | the agent: `pi`, or `claude-code` ([Claude Code as the author](#claude-code-as-the-author)); `claude-code` needs `author: agent` |
-| `claude_model` | `opus` | with `claude-code`, the model Claude Code asks for (`--model`) |
-| `claude_token_env` | `CLAUDE_CODE_OAUTH_TOKEN` | with `claude-code`, the environment variable that holds the Claude Code OAuth token |
-| `count` | 8 | sessions in each generation |
-| `band_low`, `band_high` | 0.25, 0.75 | the pass-rate band; null is no bound |
-| `agent_model` | required | the Designer's model |
-| `agent_reef_url` | required | the Reef that serves `agent_model`, records its calls and holds the sessions |
-| `agent_token_env` | `REEF_TOKEN` | the environment variable that holds that Reef's token |
-| `agent_api` | `openai` | `openai`, `responses` or `anthropic`; the prompt Designer takes `openai` or `responses` |
-| `max_checks` | 6 | the agent's checks that ran, in one run |
-| `max_model_calls` | 250 | the agent's model calls in one run; Claude Code's turns (`--max-turns`) |
-| `agent_timeout_seconds` | 2700 | the longest one agent run lasts |
-| `agent_sandbox` | `e2b` | the cloud sandbox the agent runs in: `e2b` or `modal` |
-| `agent_sandbox_options` | none | that provider's options, such as `e2b_template`, or `modal_app` and `modal_image` |
-| `adaptive` | false | vary tasks outside the band in later generations ([adaptive generation](#adaptive-generation)); needs `author: agent` |
-| `variant_share` | 0.5 | with `adaptive`, the largest share of a generation's slots that go to variants, rounded down; a share that gives no slot is refused |
-
-Set `eval_fraction` and `split_seed` in `pipeline.record2sample.config`, outside the generator configuration. Their defaults are 0.0 and 0. The task store keeps each published task's split, not these settings. After a restart, published tasks keep their split and new tasks are placed with the settings in force. Reef does not refuse a changed `eval_fraction` or `split_seed`, so keep both fixed for the life of a scenario.
-
-## The author
-
-The author is pi, Reefine's pinned coding agent, in an E2B sandbox. It reads the recorded session, the repository at the base commit (a fresh one-commit copy with no history, cached under `state_dir/<scenario>/repositories`) and the checkout path. It writes the task under `./task/`: `instruction.md`, `environment/` (a Dockerfile that clones the repository at the base commit into the checkout path), `tests/test.sh`, `solution/solve.sh`, and an optional `hint.txt`.
-
-Its one tool, `task_check`, runs the workspace's task through admission and Harbor's oracle and nop agents on the generator service, and answers with both rewards and, for a failing task, the reason. A check that could not run uses up none of `max_checks`.
-
-The agent holds no credential. Its model calls go through a loopback gateway that sends each one to `agent_reef_url` under the generator's scenario, with the token from `agent_token_env` and the tags `role: designer`, `generation` and `index`, so each call is an inference record. A run lasts at most `agent_timeout_seconds` and makes at most `max_model_calls` model calls. Each run keeps the task and pi's session log in `state_dir/<scenario>/runs/<generation>-<index>/`.
-
-### Claude Code as the author
-
-With `author_harness: claude-code`, the agent is Claude Code, at the version Reef pins, in the same sandbox, with the same inputs, rules and checks. It is signed in with a Claude Code OAuth token that its owner made with `claude setup-token`:
-
-```yaml
-pipeline:
-  record2sample:
-    config:
-      generator:
-        module: recipes.beta.autoenvscaling:AutoEnvScalingGenerator
-        config:
-          # The rest as in examples/tinker/serve.yaml.
-          author_harness: claude-code
-          claude_model: opus
-```
-
-```bash
-export CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-...   # the variable claude_token_env names
-```
-
-- Claude Code sends every model call itself, straight to Anthropic, and Reef records none of them. The generator still reads the sessions from `agent_reef_url` with the token from `agent_token_env`, and the test review still calls `agent_model` there through `agent_api`.
-- The author passes the token through the existing sandbox environment. The sandbox launcher puts environment values in bubblewrap's command arguments, so the token can appear in process arguments and launcher diagnostics. Claude Code removes it from the environment of its shell commands.
-- The author redacts its log and error messages and replaces the token in retained run files and file names. It refuses a check of a task that holds the token, including through a symbolic link. Such a task is not admitted, and generation ends with stage `credential`: the token may have left the sandbox. Make a new token before the next run.
-- The agent checks its task with the command `python3 "$REEF_AUTHOR_CHECK"`, the same check as pi's tool. The command waits up to 9 minutes; for a longer check it prints `state: running` and the `--wait <check_id>` command that waits again.
-- A run ends at `agent_timeout_seconds` or after `max_model_calls` turns, Claude Code's own limit; either way its task stands. Any other error of Claude Code's (a spent plan, a refused token) is an outage.
-- The task names one source record, the session's, so a variant keeps its parent's split. Its metadata names the transcript, `designer_transcript`, relative to `state_dir/<scenario>/`, and `designer_harness: claude-code`. Each run keeps Claude Code's transcript under `claude/projects/` in its run directory. Reef deletes Claude Code's other state there, which can hold the account's email.
-
-Reef refuses at startup a token that is missing or is no Claude Code OAuth token (`sk-ant-oat...`). It also refuses an `agent_sandbox_options.env_from` variable that would win over the run's own setup: an `ANTHROPIC_*` or `CLAUDE_*` variable, a `*BASE_URL*` or `*PROXY*` variable, a variable the run sets (such as `HOME`, `DISABLE_ERROR_REPORTING` or `BASH_MAX_TIMEOUT_MS`), or a variable whose value holds the token.
-
-## The band
-
-The pass rate of a task that ran is the mean reward of its training rollouts. The task is inside the band when the pass rate lies in `[band_low, band_high]`, 0.25 to 0.75 by default. A task outside the band stays under the tasks root, so a later analysis can run it again. It stays in the task store and is recorded with stage `band` (`outside the solver band: pass rate 1.00`) and its path in the generation's report. A null bound is no bound; with both null, every task that ran is inside the band.
-
-The band does not decide what trains. The recipe trains on the training rollouts of every valid task, before the band is known. Its `task_group` objective gives an advantage of 0 to every rollout of a group whose rewards are all equal. With 0 or 1 rewards and four rollouts per task, a task outside the default band is such a group, so it trains nothing, but it still takes a place in a batch.
-
-## Solver calibration
-
-The band marks a task after the recipe trained on it. The calibration measures the task in `validate`, before the recipe saves it: the current solver plays the task, and the task is kept only when the solver sometimes solves it. This is the Solver-Guided Calibration of the AutoEnvScaling preprint, rebuilt on the generator service's rollouts. The rule, with its defaults:
-
-1. 4 rollouts run. The rollouts that could not run (the sandbox, the agent or the verifier failed before a score) are left out and asked for once more. A rollout that ran without a reward counts as 0.
-2. When the mean reward is within 0.15 of a band edge, on either side, and fewer than 8 rollouts scored, the rest up to 8 run, with the same one retry. A null bound is no edge.
-3. The task is kept when the mean reward is inside `[band_low, band_high]` and the population standard deviation of the rewards is at least 0.1. With fewer than 2 scored rollouts, the calibration could not run (below).
-
-Upstream also gives a task below the band one rollout with hints from the reference solution. Only its proposer revision feedback reads that reward. This generator has no such feedback, so the calibration runs no hint rollout.
-
-The calibration is the last task check in `validate`, so it runs only when the oracle check, a refusing contamination check and a refusing test review all pass. It asks the generator service (`POST /rollouts`) for rollouts of the task's copy on the arm `calibration`, with `calibration_model`. Without it, the rollouts use the generator service's default model: its deployment's `inference.upstream-model`, else its `model-path`. In the example's Tinker deployment, that is the policy in training, `Qwen/Qwen3-8B`. When you save the tasks first, as below, on [`recipes/basic/external-provider.yaml`](../../basic/external-provider.yaml), it is that provider's `gpt-4o`, so the calibration measures `gpt-4o` and not the policy; name the solver in `calibration_model` when that deployment's Reef can serve it. The agent is the generator service's own (`generator.agent`). Reef keeps no record of these rollouts, and nothing trains on them.
-
-The calibration has a mode:
-
-- `off`, the default: no rollout runs, and the generation report is the same as without the calibration.
-- `measure`: the calibration runs and its result is recorded; it never refuses a task and never ends the round. Use it to compare the calibration's means with the training pass rates before the calibration refuses anything.
-- `refuse`: a task below or above the band, or with rewards that vary too little, is invalid with stage `calibration`. That stage is apart from `check` (a defect) and `band` (the training pass rate).
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `calibration` | `off` | `off`, `measure` or `refuse`; a bare YAML `off` reads as false and means `off` |
-| `calibration_rollouts` | 4 | the rollouts asked for first; an integer of at least 2 |
-| `calibration_max_rollouts` | 8 | the most rollouts that score; an integer of at least `calibration_rollouts` |
-| `calibration_margin` | 0.15 | the distance from a band edge that asks for more rollouts; in [0, 1] |
-| `calibration_min_std` | 0.1 | the least population standard deviation of the rewards; in [0, 0.5] |
-| `calibration_model` | null | the model the calibration rollouts ask for; null is the generator service's default model |
-
-The calibration uses the band of `band_low` and `band_high`. Each key is checked also when the mode is `off`.
-
-The generation report keeps the calibration's settings under `calibration`, beside `band`, when the mode is not `off`. Each task's check results get a `calibration` entry: the mode it ran under, the rewards, their mean and standard deviation, the rollouts asked for, the rollouts that could not run, whether more rollouts ran, the place against the band, the result (`kept`, `below`, `above`, `no_variance` or `outage`) and the errors of the first 3 rollouts that failed.
-
-When fewer than 2 rollouts scored, the task's difficulty is unknown, and the calibration could not run, with the result `outage`. The cause can be the task itself, for example a task image in which the solver's agent cannot start, so the round goes on: in `refuse` mode the task is invalid with stage `unchecked`, and in `measure` mode it stays valid. A rollout request that the generator service fails is an outage of the service. In `refuse` mode it ends the round, as an oracle check that cannot run does; the task stays pending, and the next attempt calibrates it again from the start. In `measure` mode the calibration could not run, and the task stays valid.
-
-The recipe gives a task its train/eval split after `validate`, so eval tasks are calibrated too. Eval tasks run no training rollouts.
-
-Cost: each candidate runs up to `calibration_max_rollouts` full rollouts that score, and one more for each rollout that could not run, `generator.concurrency` (2 by default) at a time. A repository task gives the solver up to an hour per rollout. `validate` checks one candidate at a time, so a generation of 8 candidates can take hours more. All attempts of one generation must finish within `pipeline.record2sample.config.generation_deadline_seconds` (1800 by default), so raise it when the calibration is on. A restart calibrates a pending candidate again from the start.
-
-No results with the calibration are published yet.
-
-## Adaptive generation
-
-With `adaptive: true`, the solver's results steer later generations, as in RFC #811. When a generation closes, each training task whose pass rate fell outside the band becomes a parent: the generator keeps its files under `state_dir/<scenario>/parents/` and its pass rate in `adaptive.json`. A later generation gives up to `variant_share` of its slots to the newest parents. The slot count is rounded down after adding a tolerance of 1e-9 slots, so floating-point error does not turn 29 slots into 28. The agent gets the parent and its pass rate in its inputs and writes a harder task for a parent above the band, or a simpler one for a parent below it, from the same session. So a variant keeps its parent's source and its split. The other slots rebuild the next sessions of the walk, and a variant takes no session from it.
-
-Eval tasks, outages and tasks whose mean reward is outside [0, 1] never become parents, a parent gets one variant slot whatever becomes of the variant, and the generator keeps at most 256 parents, dropping the oldest. Parents with missing files or sessions are skipped but still count toward the limit until they are dropped. A replayed result adds nothing: a closed generation is not closed again, and one closed again after a crash adds each parent once. The proposals of a variant name it in the report: `position` -1, `parent_task` and `direction`. With `adaptive` off, the generator keeps no parents and writes the same reports as before. With `calibration: refuse`, a task outside the band is refused before it trains, so it never becomes a parent: the parents are then the admitted tasks that the solver outgrows, or falls behind on, during training. With `calibration: measure`, every task is admitted and trained, so a task the calibration placed outside the band can still become a parent. Proposer training and retiring tasks from the pool are not part of this mode.
-
-## The task checks
-
-A verifier written from a session tends to grade the session's own implementation: the wording of a report, or a function or a button the instruction never names. A different correct solution then fails. Two measures keep such tasks out:
-
-- **The behaviour rule.** Both authors get it with the rebuild rules: the tests check behaviour that the instruction names, never free-text wording, never a name the instruction does not give, and never a requirement the instruction does not state. `behaviour_rule: false` turns it off.
-- **The test review.** After Harbor's oracle and nop check, and the contamination check when it is on, `validate` makes one model call that reads `instruction.md` and every file under `tests/` and `solution/`. It lists each requirement that the tests check and the instruction does not state, of kind `wording`, `unnamed_interface` or `unstated_requirement`. The call goes where the author's calls go, through `agent_api` (`openai` or `responses`).
-
-The review has a mode: `off`, `measure` (run it and record the result, never refuse) or `refuse`. A refusing review that lists a requirement gives the task stage `check`. One that could not run, because the call failed or the reply is not the JSON asked for, gives it stage `unchecked`. The generation's report keeps the review's result for each task.
-
-With `review: refuse`, the agent's own `task_check` also runs the review once the oracle passes. The check passes only when the review finds nothing, and the agent sees the findings, so it can revise before it finishes. `validate` runs the review again. A review that only measures runs in `validate` alone.
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `behaviour_rule` | true | give both authors the behaviour rule |
-| `review` | `refuse` | the test review's mode; a bare YAML `off` reads as false and means `off` |
-| `review_model` | `agent_model` | the review's model |
-
-The review needs `agent_api: openai` or `responses`; with `anthropic`, set `review: off`.
-
-### Contamination
-
-A generated task can copy the instruction of a benchmark task that is kept for evaluation. An evaluation on that benchmark then measures what the policy saw in training. The contamination check compares the `instruction.md` of each task with the instructions of a set of reference tasks. It runs in `validate` right after the oracle check, before the test review and the calibration, so a contaminated task costs no review call and no calibration rollout. It makes no model call and runs no sandbox.
-
-The rule is upstream's, which takes the 13-gram size from TMax (Ivison et al., 2026, `allenai/TMax-15K`):
-
-1. Each instruction loses every line that contains `canary`, in any case. Benchmark tasks can carry the same canary string, and it says nothing about the task.
-2. The rest is lowercased and split into word tokens (`\w+`), so case, punctuation, Markdown and whitespace do not change a match.
-3. The task is contaminated when its instruction shares a run of 13 consecutive tokens (a 13-gram) with the instruction of one reference task. Each reference task is compared on its own, so a 13-gram never spans two reference tasks. An instruction of fewer than 13 tokens has no 13-gram.
-
-The check compares text only. It does not find a paraphrased copy.
-
-Each `instruction.md` under `contamination_tasks_path` is one reference task, named by its directory under that path. A downloaded Harbor dataset, such as Terminal-Bench, is such a directory. The generator reads the directory when it starts, so a missing directory, or one with no `instruction.md`, fails the config before any session is rebuilt.
-
-The check has a mode: `off`, `measure` (run it and record the result, never refuse) or `refuse`. A refusing check that finds a shared 13-gram gives the task stage `check`, with the error `instruction.md shares a 13-gram with reference task <name>: "<the 13-gram>"`. The check cannot fail to run, so it never gives stage `unchecked`.
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `contamination` | `off` | the contamination check's mode; a bare YAML `off` reads as false and means `off` |
-| `contamination_tasks_path` | null | the directory of the reference tasks; required when the mode is not `off` |
-| `contamination_ngram` | 13 | the number of consecutive tokens that a match shares; an integer of at least 1 |
-
-Each key is checked also when the mode is `off`. The directory is read only when the mode is not `off`.
-
-Each task's check results get a `contamination` entry. Its details hold `n`, `tasks_path`, `reference_tasks` (the number of reference tasks), `shared_ngrams` (the number of distinct shared n-grams) and `hits`. `hits` keeps the first 5 shared n-grams in the order of the instruction, each cut to 200 characters, with the first reference task by name that holds it.
-
-The agent's own `task_check` does not run this check, and the agent's rules do not name it. The check also does not read the scenario's task store yet: a generator gets only its config, and a generated-task scenario holds no imported benchmark tasks. When a recipe evaluates its checkpoints on imported eval tasks, a later change can make those tasks the reference set.
-
-## The prompt Designer baseline
-
-To compare Designers on identical inputs, set `author: prompt`. The author is then the generator service's one-reply prompt Designer, the one SPADE uses, on the same sources. It makes one model call with the repository, the session cut to 240,000 characters (tool results first, never the user's words), the agent's rebuild rules and the Designer's reply format. The reply's JSON block is the task. The call goes where the agent's calls go, through `agent_api`, which must be `openai` or `responses`. The agent's own settings go unused, and no E2B key is needed.
-
-Everything else is the same for both authors: the cursor, admission, the checks, rollouts, generation reports and the task store. SPADE keeps every task that passes its checks, so the baseline runs with the band off:
-
-```yaml
-pipeline:
-  record2sample:
-    config:
-      generator:
-        module: recipes.beta.autoenvscaling:AutoEnvScalingGenerator
-        config:
-          # The rest as in examples/tinker/serve.yaml.
-          author: prompt
-          band_low: null
-          band_high: null
-```
-
-Run each author as a deployment of its own, with its own state directory: both name their tasks `harbor-<generation>-<index>-autoenvscaling`.
-
-## Run it
-
-List the sessions in a sources file:
-
-```json
-[
-  {"record_id": "rec-1", "scenario": "sessions",
-   "repository": {"url": "https://github.com/org/repo", "commit": "3f2c1ab", "path": "/app"}}
-]
-```
-
-`record_id` and `scenario` name an inference record on the Designer's Reef (import sessions with `POST /reef/records/batch`). `commit` is the commit the session started from, and `path` is where the task's environment checks the repository out. The Designer's Reef serves `agent_model`, for example a record-only deployment such as [`recipes/basic/external-provider.yaml`](../../basic/external-provider.yaml) on another port. Its `inference.timeout-s` must allow one agent turn. Then:
-
-```bash
-export REEF_TOKEN=reef-local REEF_AUTOENVSCALING_STATE_DIR="$PWD/work/autoenvscaling"   # and TINKER_API_KEY, E2B_API_KEY
-export REEF_AUTOENVSCALING_SOURCES_PATH="$PWD/sources.json"
-export REEF_AUTOENVSCALING_DESIGNER_URL=http://127.0.0.1:8901 REEF_AUTOENVSCALING_DESIGNER_TOKEN=<its token>
-reef serve -c recipes/beta/autoenvscaling/examples/tinker/serve.yaml
-curl -s -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-  -d '{"name": "autoenvscaling"}' http://127.0.0.1:8900/reef/scenarios
-curl -s -X POST -H "Authorization: Bearer $REEF_AUTOENVSCALING_DESIGNER_TOKEN" -H "Content-Type: application/json" \
-  -d '{"name": "autoenvscaling"}' "$REEF_AUTOENVSCALING_DESIGNER_URL/reef/scenarios"
-```
-
-`reef serve` creates no scenario on its own. The first `POST /reef/scenarios` above creates the training scenario, and round 0 starts when the recipe's pipeline first looks for job data after that. The second one creates the same scenario on the Designer's Reef, which records the Designer's model calls under it and answers only a scenario that exists. Each generation writes `generations/autoenvscaling/generation-<n>.json` under the state directory. The recipe keeps each task, its split and its rollout result in the scenario's task store.
-
-Optional, for an upstream that serves only the Responses API (a ChatGPT plan): set `agent_api: responses` for the agent, and `model_name: "openai/responses/{model}"` in `generator.agent` for the Reasoning Agent's Harbor agent.
-
-## Time per session, and training from saved tasks
-
-With `gpt-6-sol`, agent mode takes about 10 to 25 minutes per session, so a generation of 5 sessions takes about 2 to 3 hours before its tasks run. Prompt mode takes about 1 to 2 minutes per session.
-
-The built-in generated-task recipe trains a generation's tasks only after the whole generation is saved, so the first job waits for the first generation. To start training at once, or to train several runs on the same tasks, save the tasks first, then train from them:
-
-1. **Save the tasks.** Run the generator's generations with no training. The recipe starts a round only when its training pipeline asks for job data, so run the generations from a script. A `GenerationJob` run by `GeneratedTaskSamples.run` generates, validates and saves one generation with no trainer, and runs no training rollouts. With `calibration` on, `validate` runs the calibration rollouts on the generator service, with `calibration_model` or that deployment's model (see [solver calibration](#solver-calibration)). Set the generator's `generator_url` to the generator service of a deployment that trains nothing, for example [`recipes/basic/external-provider.yaml`](../../basic/external-provider.yaml) with the example's `generator` section.
-
-   ```python
-   import os
-   from pathlib import Path
-
-   from recipes.beta.autoenvscaling import AutoEnvScalingGenerator
-   from reef.pipeline_context import PipelineContext
-   from reef.recipe.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
-   from reef.recipe.generated_tasks.processor import GenerationJob, next_generation
-   from reef.storage.samples import TrainerSamples
-   from reef.storage.sqlite import SQLiteScenarioStorage
-   from reef.storage.tasks import LocalTaskFileStore
-
-
-   async def save_tasks(generator_config: dict[str, object], rounds: int, state_dir: str) -> None:
-       """Run the generator's generations with no trainer: generate, validate, and save the tasks."""
-       task_files = LocalTaskFileStore(Path(state_dir) / "task-files")
-       storage = SQLiteScenarioStorage(Path(state_dir) / "agent-record", task_files=task_files)
-       session = storage.open("autoenvscaling")
-       context = PipelineContext("autoenvscaling", task_storage=session.tasks, samples=TrainerSamples(session.samples))
-       generator = AutoEnvScalingGenerator.from_config(generator_config, scenario=context.scenario, environ=os.environ)
-       settings = GeneratedTaskSettings(
-           rounds=rounds,
-           description="coding tasks rebuilt from recorded coding-agent sessions",
-           generator_url=str(generator_config["generator_url"]),
-       )
-       tasks = GeneratedTaskSamples(context, settings, task_generator=generator)
-       try:
-           for number in range(next_generation(tasks.task_store), rounds):
-               await tasks.run(GenerationJob(receipt=f"generation-{number:05d}", generation=number))
-       finally:
-           tasks.close()
-           session.close()
-           storage.close()
-   ```
-
-   `generator_config` is the generator's `config` from the example, with its environment references filled in. `state_dir` is the deployment's state directory, so the generations save each valid task in the task store that the example's `storage` uses. The band is only recorded in the generation report. A restart continues with the next generation.
-
-2. **Train from the saved tasks.** Start the example in the environment of [Run it](#run-it) with `rounds` at the number of generations that step 1 built, and create the scenario as there. Those generations are complete, so the recipe generates no more: it stores their train tasks in the scenario's sample store and trains them, up to `buffer_size` tasks in one job.
-
-   ```bash
-   reef serve -c recipes/beta/autoenvscaling/examples/tinker/serve.yaml --pipeline.record2sample.config.rounds 4
-   ```
+# AutoEnvScaling
+
+AutoEnvScaling trains a model's weights on Harbor tasks that fit what the model can solve. It checks seed tasks such as
+TMax, trains the model on them with their verifier rewards, and can vary the tasks that are too easy or too hard. A
+coding agent, Claude Code, writes these variants. The method's preprint is forthcoming. The recipe is beta
+([issue #422](https://github.com/Human-Agent-Society/reef/issues/422)).
+
+- **You will:** convert TMax tasks into seeds, and train Qwen3.5-9B on them on Tinker or Slime.
+- **You need:** an E2B account, a public address of Reef, and Tinker or one 8-GPU node. The variants also need a token
+  of Claude Code. [Requirements](#requirements) lists each.
+- **Time:** a check of a seed is one or two sandbox runs. By default, Claude Code gets 45 minutes for a variant, without
+  the time of its checks.
 
 ## Requirements
 
-- For Claude Code as the agent, a Claude Code OAuth token in `claude_token_env`.
-- For the agent, a cloud sandbox: an E2B API key in `E2B_API_KEY` and the `e2b` extra (`pip install 'reef-infra[e2b]'`), or with `agent_sandbox: modal`, Modal's credentials (`MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, or `~/.modal.toml`) and the `modal` extra. The sandbox runs pi, or Claude Code, from an image Reef builds on first use.
-- For the agent, `git` on the Reef host, for the repository snapshots.
-- Docker and the `harbor` command line on the generator service's host, as for SPADE.
+- The `e2b` extra and `E2B_API_KEY`: the example runs the rounds, the checks and the training rollouts in E2B.
+- An address of Reef that E2B reaches, such as a proxy in front of it. With `docker` in `sandbox.tasks.provider`, the
+  rounds and the checks run on the host of Reef, and need Docker there instead. The training rollouts run in the
+  `sandbox` of `job_parameters`.
+- For [the variants](#turn-on-the-variants): `E2B_API_KEY` in any case, and in `CLAUDE_CODE_OAUTH_TOKEN` an OAuth
+  token, which `claude setup-token` makes.
+- On Tinker: the `tinker` extra and `TINKER_API_KEY`.
+- On Slime: one Linux node with 8 GPUs of 80 GB, the [Reef image](../../../docker/README.md) and `Qwen/Qwen3.5-9B`.
+  Nothing removes the weights of a step, about 18 GB in the artifact repository and as much in its cache.
 
-Known limits: with `agent_reef_url` on the training deployment itself, the agent's calls share the training scenario, and the recipe's record-to-sample stage keeps the ones no report references in memory. A long run should record them on a separate Designer's Reef, as the example does. No run has used the Claude Code image on E2B or Modal yet, so start `author_harness: claude-code` with one session.
+## Run the example
+
+First convert the seeds. The input is unzipped TMax-15K tasks, or extracted TMax v1.1 tasks with `--harbor`
+([`tmax.py`](examples/tmax_seeds/tmax.py)). Of the 13,565 v1.1 tasks, 6,844 convert:
+
+```bash
+python -m recipes.beta.autoenvscaling.examples.tmax_seeds.tmax \
+  --harbor --tasks tmax-v11-tasks --out /data/tmax-seeds
+```
+
+The rounds and the checks of the seeds run in the sandbox provider of `sandbox.tasks.provider`, which is `e2b` in the
+example. An E2B sandbox needs a public address of Reef, such as a proxy in front of it. Everyone reaches that address,
+and the service token opens the whole API: use a long random token, and never the `reef-local` of the other examples.
+
+Keep the token in a file that only you can read, then start Reef with it and with your address in
+`--reef.recipe-api-url`. A second start uses the same file. The deployment file requires the token, so Reef does not
+start without one:
+
+```bash
+touch ~/.reef-autoenvscaling-token && chmod 600 ~/.reef-autoenvscaling-token
+[ -s ~/.reef-autoenvscaling-token ] || openssl rand -hex 32 > ~/.reef-autoenvscaling-token
+export REEF_TOKEN=$(cat ~/.reef-autoenvscaling-token)
+export REEF_AUTOENVSCALING_STATE_DIR="$PWD/work/autoenvscaling"   # and TINKER_API_KEY, E2B_API_KEY
+reef serve -c recipes/beta/autoenvscaling/examples/tmax_seeds/serve-tinker.yaml \
+  --reef.recipe-api-url https://reef.example.com
+```
+
+With `docker` in `sandbox.tasks.provider` on Docker Desktop, the address is `http://host.docker.internal:8900`. On
+Linux, give the two flags of the [minimal recipe](../../minimal/README.md#run-the-example): an address that Reef binds
+to and one that the containers reach.
+
+On Slime, start [`serve.yaml`](examples/tmax_seeds/serve.yaml) in the same way. Set `REEF_AUTOENVSCALING_MODEL_PATH` to
+a local copy of `Qwen/Qwen3.5-9B`, and `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. Without the second, the
+trainer runs out of memory on a long sample.
+
+In another shell, create the scenario with the model, upload the converted seeds as the benchmark `tmax-seeds`, at most
+1000 in one request, and hold the benchmark in the split `train`. Nothing trains on it until a round does:
+
+```bash
+export REEF_TOKEN=$(cat ~/.reef-autoenvscaling-token) REEF_URL=http://127.0.0.1:8900
+reef_api() { curl -sS --fail-with-body -H "Authorization: Bearer $REEF_TOKEN" "$@"; }
+reef_api -H "Content-Type: application/json" -d '{"name": "autoenvscaling", "model": "Qwen/Qwen3.5-9B"}' \
+  "$REEF_URL/reef/scenarios"
+data="$REEF_URL/reef/namespaces/autoenvscaling"
+metadata='%7B%22kind%22%3A%22task%22%2C%22benchmarks%22%3A%5B%22tmax-seeds%22%5D%7D'
+parts=$(mktemp -d)
+(cd /data/tmax-seeds && printf '%s\n' */ | split -l 1000 - "$parts/")
+for part in "$parts"/*; do
+  COPYFILE_DISABLE=1 tar -czf - -C /data/tmax-seeds -T "$part" |
+    reef_api -H "Content-Type: application/gzip" --data-binary @- "$data/data/tasks?metadata=$metadata"
+done
+reef_api -X PUT -H "Content-Type: application/json" -d '{"split": "train"}' \
+  "$data/scenarios/autoenvscaling/benchmarks/tmax-seeds"
+```
+
+Then start the recipe directory on Tinker:
+
+```bash
+reef recipe run autoenvscaling recipes/beta/autoenvscaling/recipe \
+  --config @recipes/beta/autoenvscaling/examples/tmax_seeds/config-tinker.json
+```
+
+On Slime, create the scenario with the model of `REEF_AUTOENVSCALING_MODEL_PATH`. Copy `recipe/`, replace
+`group_mean_baseline` with `slime_dataset` in its `recipe.yml`, and run the copy with
+[`config.json`](examples/tmax_seeds/config.json).
+
+### How a round goes
+
+A round is short: it looks at everything that is under way, does what it can, and names what the next round waits for.
+In order:
+
+1. When the running job ended, it places each task that trained for the first time against the pass-rate band, by the
+   mean reward of its rollouts. A task above or below the band is a parent, of which [a variant](#turn-on-the-variants)
+   can be made. Then the round proposes the trained artifact, which serves.
+2. While the pool has room, it takes the next `count` seeds, in the order of their names.
+3. It evaluates them with Harbor's `oracle` agent. A converted TMax task has a solution that does nothing, so it passes
+   with a score below 1. A seed whose solution scores 1 also runs with `nop`, which must score below 1. A seed without a
+   score is refused after three checks. While no seed of the batch gets a score, the check runs up to nine times, five
+   minutes apart.
+4. When no job runs, it trains the next tasks that wait.
+
+The checks of the next seeds run while a job trains. The run ends when no seed is left for a job, or after three failed
+jobs in a row. A new run starts from the first seed again.
+
+### Watch and stop a run
+
+`reef recipe status autoenvscaling` shows the runs. The log of each round names each task with its result. The value
+`progress` of the script's state holds the counts of the results and the last 256 parents.
+
+`reef recipe stop autoenvscaling RUN_ID` stops a run, but not a training job that Reef accepted before. Find the last
+request whose ID starts with `recipe:round:RUN_ID:`, with the ID of the stopped run, and cancel it, whether it waits or
+its job runs. The list is oldest first, and also holds the run's earlier jobs and the requests of other callers:
+
+```bash
+reef_api "$REEF_URL/reef/scenarios/autoenvscaling/requests"
+reef_api -X POST "$REEF_URL/reef/scenarios/autoenvscaling/requests/REQUEST_ID/cancel"
+```
+
+Reef removes old requests from the list. When the list no longer holds the one of a job that runs, find the job by its
+`request.id` in `$REEF_URL/reef/scenarios/autoenvscaling/jobs`, and cancel it with a `POST` to `.../jobs/JOB_ID/cancel`.
+An artifact that serves already stays.
+
+### Turn on the variants
+
+The recipe makes no variants by default, because they need two keys. To turn them on:
+
+1. Copy `recipe/`, and set these two lines in the `src` section of its `recipe.yml`:
+
+   ```yaml
+     egress: [api.e2b.app, "*.e2b.app"]
+     secrets: [CLAUDE_CODE_OAUTH_TOKEN, E2B_API_KEY]
+   ```
+
+2. Start Reef with both variables set. `claude setup-token` makes the token. Use one that you made for this alone, since
+   [the agent can perhaps read it](#the-token-of-claude-code). A round fails when one of the two has no value.
+3. Set `"variant_share": 0.5` in the config, and run the copy. The configs of the example also
+   [calibrate](#calibrate-the-variants) each variant.
+
+A batch then gives up to this share of its `count` slots to the newest parents. Claude Code writes one variant of each
+parent, harder or simpler than it, in an E2B sandbox of its own that outlives the round. The first run builds the
+sandbox's template. The agent gets the parent, the pass rate and the rules in `src/prompts/`. It asks for checks of
+its task with a command, and the rounds run them: the reference solution must score 1, and doing nothing below 1.
+
+- **A batch waits for its last variant.** Its seeds that passed train after that. The agent has 45 minutes
+  (`agent_timeout_seconds`) without the time that it waits for a check, and a variant ends after 3 hours in any case.
+  Then its last check can still run.
+- **The end of a job is noticed up to 5 minutes late** while a variant is written. A round waits for one thing only,
+  which is then its next look at the sandboxes, 1 to 5 minutes later. An answer to a check also takes that long.
+- **After an outage**, such as a spent plan or a lost sandbox, the parent waits for another variant. No variant starts
+  for 5 minutes, and longer after each further outage, up to an hour. The seeds go on. After 24 outages in a row, the
+  run makes no more variants. A run that breaks down in its sandbox counts as an outage too: at once when it cannot
+  start or says why, and after three and a half hours at the latest.
+
+#### The token of Claude Code
+
+Claude Code takes a `setup-token` token only from its environment. So the token is in the environment of its process, in
+the same sandbox as the commands of the agent, which also have network. The recipe makes it harder to read:
+
+- Claude Code removes the token from the environment of its Bash commands, and runs them in a process namespace of their
+  own
+  ([`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`](https://code.claude.com/docs/en/env-vars#what-the-subprocess-environment-scrub-removes)).
+- Its tools that read files are denied `/proc`.
+
+This is no guarantee: treat the token as one that the agent can read and send away. A parent task is data that a
+stranger can have written, so use a token that you can revoke, and revoke it after the run.
+
+A task that holds the token, in the name or the text of a file, is neither checked nor used, and the log says `make a
+new token`. When the agent asked for a check of it, it may remove the token and go on. A finished task with the token
+ends the variant with the result `variant_held_token`. This finds the token as it is. It finds no token that the agent
+encoded, split or sent over the network.
+
+The key of E2B and the round's token never enter the sandbox, and the log and the state have neither key.
+
+A stopped run leaves its sandboxes: each ends at most an hour after the last round. The transcripts are not kept.
+
+### Calibrate the variants
+
+With `calibration: refuse`, as in the configs of the example, the policy that serves runs each variant that passed its
+checks 4 times before it trains. When the mean reward is near an edge of the band, it runs the variant up to 8 times.
+The variant trains only when the mean is inside the band and the rewards vary. `measure` only prints what it found.
+
+- **Keep the agent the same.** The pass rate means something only for the agent of the training jobs.
+  `calibration_agent` holds the options of [`terminus-2` in
+  `evaluate`](../../../docs/reference/http-api-evaluation.rst#options-of-terminus-2). When you change the thinking or
+  the reply length in `job_parameters`, change them there too.
+- **A new version waits.** All rollouts of a calibration need the same version. So the artifact of a job that ends
+  meanwhile is proposed once the calibrations that run have ended. The next job trains in any case. It starts from the
+  artifact that waits, and when it ends too, its own artifact waits in that place. When a person activates another
+  version, the calibration starts again, and the artifact that waited is not proposed.
+- **You can activate another version during a calibration.** Reef names the version that the rollouts ran on. When it is
+  another one than the calibration began with, their rewards do not count, and the calibration starts again on the
+  version that serves. It keeps its time limit of 6 hours, so with many activations a variant can end as not measured.
+- **A rollout without a score is no pass rate.** It runs once more. A variant with fewer than two scores is refused as
+  not measured. So is one whose calibration takes more than 6 hours. With `calibration: measure`, each of them trains,
+  and the log says what was found.
+
+## What it trains
+
+The served model's weights, on the seed tasks and their variants, with the rewards of the tasks' verifiers. The recipe
+reads no report.
+
+- **The objective.** `group_mean_baseline` gives each rollout its reward minus the mean reward of its task. On Slime,
+  `slime_dataset` trains with Slime's own GRPO loop.
+- **The band.** The first rollouts of a task in training give its pass rate. The recipe varies the tasks outside the
+  band `band_low` to `band_high`.
+- **The agent that writes the variants** is not trained.
+
+[How a round goes](#how-a-round-goes) gives the steps.
+
+## When to use it
+
+- You have Harbor tasks, such as TMax, and want to train on those that pass the checks.
+- Many of your tasks are too easy or too hard for the model, and you want variants near its pass rate.
+
+For tasks that the policy writes from a description, use [SPADE](../spade/README.md). For tasks from the failures of
+live traffic, use [continual environments](../continual_envs/README.md).
+
+## Configuration
+
+### Recipe config
+
+The keys of `config` in [`recipe.yml`](recipe/recipe.yml), into which `reef recipe run --config` merges. When a required
+key is empty, the run ends in its first round, and its `reason` names the key:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `seeds` | string | required | The benchmark of the seed tasks. Keep it fixed during a run |
+| `count` | integer | 8 | The tasks of one batch, 1 to 1000 |
+| `check_concurrency` | integer | 8 | The most sandboxes of one check |
+| `jobs_per_batch` | integer | 0 | The jobs that end after a batch starts before the next one does. With 1, as in the Tinker config, the next batch varies the parents of the last job. With 0, batches run ahead of the jobs |
+| `band_low`, `band_high` | number or null | 0.25, 0.75 | The pass-rate band of the parents and of the pool reviews; null is no bound |
+| `job_tasks` | integer | 8 | The most tasks of one job. On Slime, set it and `min_job_tasks` to `rollout-batch-size` |
+| `min_job_tasks` | integer | 1 | The fewest tasks of one job |
+| `refill_tasks` | integer | 1 | Without a pool, a new batch starts while fewer tasks than this wait for a job |
+| `objective` | string | `group_mean_baseline` | The built-in algorithm, which `permissions.objectives` must list |
+| `job_parameters` | object | `{}` | The other parameters of each job |
+
+The [variants](#turn-on-the-variants), and their [calibration](#calibrate-the-variants):
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `variant_share` | number | 0 | The most of a batch's slots that go to variants, 0 to 1; 0 makes none, and needs no key |
+| `claude_model` | string | `opus` | The model of Claude Code |
+| `designer_concurrency` | integer | 1 | The variants that are written at once, 1 to 8 |
+| `max_checks` | integer | 6 | The most checks that one variant's agent asks for |
+| `max_turns` | integer | 250 | The most turns of the agent |
+| `agent_timeout_seconds` | integer | 2700 | The seconds of the agent, without the time that it waits for a check |
+| `calibration` | string | `off` | Whether the policy runs each variant before it trains: `off`, `measure` or `refuse` |
+| `calibration_agent` | object | `{enable_summarize: false, score_full_context: true}` | The options of that agent |
+| `calibration_rollouts` | integer | 4 | The first runs of a variant, at least 2 |
+| `calibration_max_rollouts` | integer | 8 | The most runs of a variant, at most 64 |
+| `calibration_margin` | number | 0.15 | More runs follow while the mean reward is this close to an edge of the band |
+| `calibration_min_reward_std` | number | 0.1 | The lowest standard deviation of the rewards of a variant that trains |
+
+The training pool, and the contamination check:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `pool_capacity` | integer | 0 | Above 0, the tasks train again until a review retires them, and a new batch starts while the pool holds fewer tasks |
+| `review_interval` | integer | 16 | The jobs between two reviews; 0 for no review |
+| `review_window` | integer | 4 | The last rewards of a task that a review reads, at least 2 |
+| `review_min_reward_std` | number | 0.1 | A review retires a task whose rewards have a lower standard deviation, or a mean outside the band |
+| `contamination` | string | `off` | The n-gram check of each seed: `off`, `measure` or `refuse` |
+| `contamination_tasks` | string | empty | The directory of the reference tasks, below `src/` |
+| `contamination_ngram` | integer | 13 | A task is contaminated when it shares this many consecutive words with a reference task |
+
+For the contamination check, copy the `instruction.md` of each reference task into a directory below `src/` of a copy of
+the recipe directory, one directory for each task, and name that directory. A copy has at most 5 MiB compressed.
+
+### Deployment file
+
+The examples are [`serve-tinker.yaml`](examples/tmax_seeds/serve-tinker.yaml) and
+[`serve.yaml`](examples/tmax_seeds/serve.yaml) for Slime. The keys that matter for this recipe:
+
+- `reef.recipe-sources` and `reef.recipe-api-url`: the two keys that run recipe directories.
+- `sandbox.tasks.provider`: where the rounds, the checks and the calibration run. The training rollouts run in the
+  `sandbox` of `job_parameters`.
+- `training.options`: the options of the backend, such as Tinker's `batch-size`, the rollouts of one optimizer step.
+
+See [the deployment file](../../../docs/reference/configuration.rst) and the
+[settings reference](../../../docs/reference/configuration-settings.rst) for every key.
+
+## Results
+
+No measured results. The tests check the rounds, the variants and the calibration against stand-ins of E2B, Claude Code
+and the policy.
+
+## Limits
+
+- Hold a seed out for evaluation before the run, not during it. The script leaves out a seed that is held out before it
+  registers the seed's job. After that, the job trains on the seed, and its artifact serves.
+- Claude Code writes variants of tasks. It writes no task without a parent.
+- By default each task trains once, before its pass rate is known. The reviews of the training pool (`pool_capacity`) or
+  `calibration: refuse` for the variants keep tasks outside the band from training.
+- The pool review does not run the current model again, and asks for no replacement tasks. The prompt of a variant gives
+  the parent's pass rate, not the solver's most common failure.
+
+## Files
+
+```text
+autoenvscaling/
+  recipe/
+    recipe.yml             the manifest of the recipe directory: its config, permissions and limits
+    environment/Dockerfile the image of its rounds
+    src/run.py             one round: the ended job, the next batch, its checks and variants, the next job
+    src/pool.py            the band, the tasks that train, and their reviews
+    src/contamination.py   the contamination check
+    src/limits.py          the bound of the script's state
+    src/variants.py        one variant, from its parent to the task that passed
+    src/calibration.py     how many rollouts of the policy measure a variant, and when it is kept
+    src/claude.py          Claude Code in an E2B sandbox: the start, the looks, the answers, the end
+    src/admission.py       the rules that the agent's files must meet to be a task
+    src/prompts/           the agent's rules, and the text that names its parent
+    src/sandbox/           what runs in the sandbox: the check command, and the limits of the agent's time
+  examples/
+    tmax_seeds/tmax.py            converts TMax tasks into seed tasks
+    tmax_seeds/tmax_verifier.sh   the verifier of a converted TMax-15K task
+    tmax_seeds/serve-tinker.yaml  the deployment on Tinker
+    tmax_seeds/serve.yaml         the deployment on Slime, one node of 8 GPUs
+    tmax_seeds/config-tinker.json the config of the run on Tinker
+    tmax_seeds/config.json        the config of the run on Slime
+```
+
+The tests are in [`tests/recipes/autoenvscaling/`](../../../tests/recipes/autoenvscaling/).

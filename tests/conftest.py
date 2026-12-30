@@ -1,58 +1,62 @@
-"""Suite-wide fixtures: the built-in SFT recipe, the cookbook, and one plain loss family.
-
-Many contracts use the simplest families to drive the bridge, the runtime,
-and the driver:
-
-- ``sft`` is the family of the built-in SFT recipe (``reef.recipe.sft``).
-  It uses Slime's ``sft_loss`` and refuses advantages.
-- ``pg`` uses Slime's ``policy_loss`` with one advantage for each sample.
-  This module registers it as an *external* family, through the public
-  extension point that a cookbook method uses.
-"""
+"""Suite-wide fixtures. The objectives and loss families that tests name are in ``tests.support.objectives``."""
 
 from __future__ import annotations
 
 import functools
-import importlib
+import gc
 import socketserver
-from argparse import Namespace
+import sys
+from collections.abc import Iterator
+from contextlib import ExitStack
 
 import pytest
 
-from reef.dispatcher import Dispatcher
-from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.loss_families import register_loss_family
-
-# The source suite exercises the repository cookbook as well as Reef core.
-# Load those packages explicitly: production ``import reef`` deliberately does
-# not, while importing a selected cookbook package registers its objective and
-# lazy loss-family reference in this test process. The built-in SFT and
-# dataset recipes are loaded the same way: ``import reef`` does not import them either.
-for _cookbook_package in (
-    "reef.recipe.sft",
-    "reef.recipe.dataset",
-    "reef.recipe.generated_tasks",
-    "reef.train.harness_backend",
-    "recipes.openclawrl",
-    "recipes.opd",
-    "recipes.sao",
-    "recipes.sdft",
-    "recipes.sdpo",
-    "recipes.tttd",
-):
-    importlib.import_module(_cookbook_package)
+#: The poll intervals that in-process tests shorten to ``QUICK_SECONDS``: the module and the constant.
+#:
+#: - A trainer's worker looks at its running job every 2 s by default.
+#: - An evaluation rollout looks every 1 s for the answer of inference to its serve request.
+#: - Control looks every 0.2 s for the results of rollouts.
+QUICK_POLLS = (
+    ("reef.control.workers.training", "POLL_SECONDS"),
+    ("reef.evaluation.service.worker", "SERVE_POLL_S"),
+    ("reef.control.evaluations.results", "RESULT_POLL_SECONDS"),
+)
+#: The queue workers that look for an item every ``QUICK_SECONDS`` where a test gives no ``poll_seconds``: the module and
+#: the class. The default is 0.2 s, and 0.5 s for rollouts and training jobs.
+QUICK_WORKERS = (
+    ("reef.execution.workers", "QueueWorker"),
+    ("reef.evaluation.service.worker", "EvaluationRolloutWorker"),
+    ("reef.train.service.worker", "TrainingJobWorker"),
+)
+#: A shorter time makes a test slower: the polls of a dispatcher's ten workers then take more time than the test.
+QUICK_SECONDS = 0.05
 
 
-class PgAlgorithm(SlimeAlgorithm):
-    loss_family = "pg"
-    loss_type = "policy_loss"
-    advantages = "required"
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Refuse a sandbox test that the sandbox suite of CI does not collect.
 
-    def validate_specific_args(self, args: Namespace, source: str) -> None:
-        pass
+    That suite collects only the files whose text has ``mark.sandbox``, and the source suite leaves every sandbox test
+    out. A test that gets the marker in another way would run in neither."""
+    hidden = sorted(
+        {
+            item.path.as_posix()
+            for item in items
+            if item.get_closest_marker("sandbox") and "mark.sandbox" not in item.path.read_text(encoding="utf-8")
+        }
+    )
+    if hidden:
+        raise pytest.UsageError(f"write pytest.mark.sandbox in the file of each sandbox test: {', '.join(hidden)}")
 
 
-register_loss_family(PgAlgorithm())
+def pytest_collection_finish() -> None:
+    """Free what the collection no longer uses, and take the rest out of every later garbage collection.
+
+    A worker of the full suite holds the 12,000 collected tests and the modules that they import until it ends. A full
+    collection of that heap stops every thread of the worker, for seconds on a CI runner. In a test, that is longer than
+    a lease or a timeout of one or two seconds. A collection in a test now looks only at what the tests made."""
+    gc.collect()
+    gc.freeze()
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -68,34 +72,36 @@ def quick_server_shutdown():
         yield
 
 
-#: The dispatchers that the running test built, in the order it built them.
-BUILT_DISPATCHERS: list[Dispatcher] = []
-
-
-@pytest.fixture(scope="session", autouse=True)
-def record_built_dispatchers():
-    """Record each ``Dispatcher`` that a test builds, so ``close_open_dispatchers`` can close it."""
-    original = Dispatcher.__init__
-
-    @functools.wraps(original)
-    def record(self: Dispatcher, *args, **kwargs) -> None:
-        original(self, *args, **kwargs)
-        BUILT_DISPATCHERS.append(self)
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(Dispatcher, "__init__", record)
-        yield
-
-
 @pytest.fixture(autouse=True)
-def close_open_dispatchers():
-    """Close each dispatcher that the test built and left open.
+def quick_worker_polls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shorten waits for loaded workers without importing control in unrelated tests."""
+    for name, constant in QUICK_POLLS:
+        if name in sys.modules:
+            monkeypatch.setattr(sys.modules[name], constant, QUICK_SECONDS)
+    for name, worker in QUICK_WORKERS:
+        if name in sys.modules:
+            defaults = vars(sys.modules[name])[worker].__init__.__kwdefaults__
+            monkeypatch.setitem(defaults, "poll_seconds", QUICK_SECONDS)
 
-    An open dispatcher keeps its service threads, which poll until the process ends. One xdist worker runs
-    hundreds of tests, so the threads of unclosed dispatchers pile up and starve the timed waits of later tests.
-    ``Dispatcher.close`` does nothing for a dispatcher that is closed already.
-    """
-    BUILT_DISPATCHERS.clear()
-    yield
-    while BUILT_DISPATCHERS:
-        BUILT_DISPATCHERS.pop().close()
+
+@pytest.fixture
+def dispatcher_stack() -> Iterator[ExitStack]:
+    """Close the dispatchers that a test explicitly acquires, in reverse order, even on setup failure."""
+    with ExitStack() as stack:
+        yield stack
+
+
+@pytest.fixture
+def idle_dispatcher(tmp_path):
+    """Give service tests real dependencies without starting workers or opening a network listener."""
+    from tests.support.coordination import memory_coordination
+
+    from reef.control.assembly import assemble_dispatcher
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+
+    with assemble_dispatcher(
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+        local_artifact_dir=tmp_path / "artifacts",
+    ) as dispatcher:
+        yield dispatcher

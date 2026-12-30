@@ -23,36 +23,44 @@ classifiers = [
 # `pip install reef-infra` must support the base `recipe` configuration on CPU.
 dependencies = [
     "aiohttp>=3.14",  # web.RequestKey
-    "alembic>=1.13,<2",
     "huggingface_hub",
     # Harbor's environment contract backs reef.execution.sandbox; task directory rollouts, the task player and the
     # generator service play Harbor tasks with reef-eval.
-    "harbor>=0.20,<0.26",
+    "harbor==0.31.0",
+    "httpx",  # The Data Service client (reef.data.client) and the scenario stores that read through it.
+    # Converts Messages and Responses calls to Chat Completions (reef.inference.dialects). Before 1.109.5 it loses text
+    # of a stream when the model writes "[DONE]" (BerriAI/litellm#47832). From 1.115.0 it gives its logging worker an
+    # ``on_discard`` callback, which the Slime rollouts' thread logging worker passes on.
+    "litellm>=1.115.0",
     "pyyaml",
-    "reef-client>=0.2.0",
+    "reef-client>=0.20",
     "reef-eval>=0.1.1",
     "sqlalchemy>=2.0,<3",
+    "tenacity>=9.1.2",  # Harbor's retry policy in the E2B environment subclass.
+    "tokenizers>=0.21",  # The prompt encoder of the token-native chat handlers (reef.core.prompt_encoding).
     "tomli-w",
 ]
 
 [project.optional-dependencies]
 # Python-side inference adapters; install native SGLang in its GPU environment.
-sglang = ["httpx", "requests", "ray[default]", "sglang-router>=0.3.2", "psutil>=5.9"]
+sglang = ["requests", "ray[default]", "sglang-router>=0.3.2", "psutil>=5.9"]
 # Python-side vLLM adapter; install native vLLM in its GPU environment.
-vllm = ["httpx", "requests", "ray[default]", "psutil>=5.9"]
+vllm = ["requests", "ray[default]", "psutil>=5.9"]
 tinker = [
-    "tinker==0.36.0",
+    "tinker==0.43.0",
     # Converts Tinker checkpoints into PEFT adapters for a local engine (pulls torch).
-    "tinker-cookbook==0.5.9",
+    "tinker-cookbook==0.9.0",
     "jinja2>=3.1.0",
 ]
 postgres = ["psycopg[binary]>=3.1,<4"]
 # Reads s3:// sources of an artifact import (storage.artifact_sources).
-s3 = ["boto3"]
+# boto3 1.40.27 is the first that requires s3transfer 0.14, which has the errors that a failed download raises.
+s3 = ["boto3>=1.40.27"]
 # Cloud sandboxes for evaluation rollouts and the Reefine agent: E2B, and Modal. Harbor's extra of each
 # environment adds what its sandbox needs to build a task's image (dockerfile-parse).
-e2b = ["harbor[e2b]", "e2b>=2.46", "connectrpc>=0.11.1,<0.14"]
-modal = ["harbor[modal]", "modal>=1.6"]
+# e2b 2.61 adds the idempotency key of a sandbox create call, which the environment sends.
+e2b = ["harbor[e2b]==0.31.0", "e2b>=2.61", "connectrpc>=0.11.1,<0.15"]
+modal = ["harbor[modal]==0.31.0", "modal>=1.7"]
 # Provider-neutral experiment tracking. Non-Slime training backends can opt in
 # without installing the Slime/GPU dependency stack.
 wandb = [
@@ -88,16 +96,16 @@ slime = [
 # Local dev toolchain: `pip install -e .[dev]`. Versions of the lint
 # tools stay in sync with .pre-commit-config.yaml revs.
 dev = [
-    # Property tests of parsers that read model replies and stored state.
-    "hypothesis",
     "mypy",
     "pre-commit",
+    # Property tests of parsers that read model replies and stored state.
+    "hypothesis",
     "pytest",
     # CI measures coverage against the [tool.coverage.report] floor below.
     "pytest-cov",
     # Runs the suite in parallel, as CI does (-n 8; addopts selects --dist worksteal).
-    "pytest-xdist==3.8.0",
-    "ruff==0.17.3",
+    "pytest-xdist==3.9.0",
+    "ruff==0.17.8",
 ]
 
 [dependency-groups]
@@ -105,7 +113,7 @@ dev = [
 # them out of package metadata lets GPU environments install them with
 # `--no-deps` without replacing their CUDA-matched dependency stack.
 runtime = [
-    "slime @ git+https://github.com/THUDM/slime.git@540ea919e45b8b929198abce008a103be9cfc779",
+    "slime @ git+https://github.com/THUDM/slime.git@8a53b680e82932dabb48cbfcd34f749854400857",
 ]
 
 [project.urls]
@@ -116,7 +124,7 @@ reef = "reef.cli:main"
 reef-native = "reef.harness.runners.native.__main__:main"
 
 [project.entry-points."sglang.srt.plugins"]
-reef = "reef.inference.sglang.plugin:install_sglang_plugin"
+reef = "reef.inference.engines.sglang.plugin:install_sglang_plugin"
 
 [tool.setuptools]
 include-package-data = true
@@ -128,7 +136,6 @@ fallback_version = "0.0.0.dev0"
 # declared dependency; the reef wheel must not ship its source.
 # `reef` is the shared machinery. The sibling `recipes` tree is a cookbook,
 # not package code, so neither its methods nor its runnable examples ship.
-# runtime/ intentionally contains only its five modules and executor/ (PEP 420).
 [tool.setuptools.packages.find]
 namespaces = true
 include = ["reef", "reef.*"]
@@ -136,9 +143,18 @@ include = ["reef", "reef.*"]
 [tool.setuptools.package-data]
 reef = [
     "harness/adapters/*/adapter.yaml",
+    "harness/adapters/pi/mcp.ts",
     "harness/adapters/codex/default_instructions.md",
     "harness/adapters/codex/bundled_models.json",
     "train/harness_backend/agent/protocol.md",
+    # The prompts and the files of the built-in harness methods, which each method reads beside its modules.
+    "train/harness_backend/methods/*/*.md",
+    "train/harness_backend/methods/*/prompts/*.md",
+    "train/harness_backend/methods/reefine/*.mjs",
+    "train/harness_backend/methods/reefine/*.ts",
+    "train/harness_backend/methods/reefine/prompts/*.yaml",
+    "train/harness_backend/methods/reefine/harness_facts/*.md",
+    "train/harness_backend/methods/reefine/harness_facts/*.yaml",
 ]
 
 [tool.isort]
@@ -178,14 +194,18 @@ select = [
     "LOG",     # flake8-logging
     "N",       # pep8-naming
     "RUF",     # ruff
+    "ASYNC",   # flake8-async
+    "G",       # flake8-logging-format
+    "FURB",    # refurb
+    "PLW1509", # unsafe preexec_fn
+    "PLW1641", # __eq__ without __hash__
+    "PLW0603", # global statement
 ]
 ignore = [
     # E402: module-import-not-at-top-of-file
     "E402",
     # E501: line too long - black handles wrapping; long strings and URLs stay readable
     "E501",
-    # N818: existing public exception names omit an Error suffix; renaming them would break callers
-    "N818",
     # UP046/UP047: PEP 695 type parameter syntax; the codebase declares TypeVars, and mypy reads both forms
     "UP046",
     "UP047",
@@ -198,9 +218,10 @@ allowed-confusables = ["α", "γ", "−"]
 
 [tool.ruff.lint.per-file-ignores]
 # Test code: perf lint and strict class/branch shape rules add churn, not safety.
-"tests/**/*.py" = ["N806", "PERF", "RUF012", "SIM108"]
+"tests/**/*.py" = ["ASYNC", "FURB", "G", "N806", "PERF", "RUF012", "SIM108"]
 # The Top-K objective follows the mathematical notation used in its derivation.
-"recipes/openclawrl/slime/objective.py" = ["N802", "N803", "N806"]
+"reef/train/slime_backend/objectives/openclawrl/distillation.py" = ["N802", "N803", "N806"]
+"reef/train/slime_backend/objectives/openclawrl/vocab_parallel.py" = ["N802", "N803", "N806"]
 
 [tool.mypy]
 # Reef's training adapters are checked with the rest of the package; the

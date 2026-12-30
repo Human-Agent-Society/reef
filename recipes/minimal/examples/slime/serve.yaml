@@ -1,0 +1,47 @@
+# The minimal recipe on two GPUs: Slime trains on one GPU, and an SGLang engine serves on the other.
+# See recipes/minimal/README.md. Start it, then run the recipe directory on the client's scenario:
+#   reef serve -c recipes/minimal/examples/slime/serve.yaml
+#   reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
+#     --config @recipes/minimal/examples/slime/config.json
+reef:
+  host: 127.0.0.1
+  port: 8900
+  tokens: ["${REEF_TOKEN:?}"]
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: ${REEF_MINIMAL_STATE_DIR:?}/recipe-sources
+  # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
+  recipe-api-url: http://host.docker.internal:8900
+  run-dir: ${REEF_MINIMAL_STATE_DIR:?}/run
+  # The engine loads the model before /healthz answers.
+  ready-timeout: 3600
+inference:
+  num-gpus: 1
+  tensor-parallel-size: 1
+  options:
+    router-port: 30000
+training:
+  backend: slime
+  config:
+    checkpoint_dir: ${REEF_MINIMAL_STATE_DIR:?}/checkpoints
+  options:
+    megatron-to-hf-mode: bridge
+    load: ${training.config.checkpoint_dir}/megatron
+    save: ${training.config.checkpoint_dir}/megatron
+    save-interval: 1
+    save-hf: ${training.config.checkpoint_dir}/hf/{rollout_id}
+    micro-batch-size: 1
+    actor-num-nodes: 1
+    actor-num-gpus-per-node: 1
+    num-gpus-per-node: 2
+    tensor-model-parallel-size: 1
+    pipeline-model-parallel-size: 1
+    seq-length: 2048
+    # Reef reads the architecture of each scenario's model from its config: no architecture flag here.
+storage:
+  artifact-repository: ${REEF_MINIMAL_STATE_DIR:?}/artifacts.git
+  artifact-work-dir: ${REEF_MINIMAL_STATE_DIR:?}/artifact-work
+  artifact-cache-dir: ${REEF_MINIMAL_STATE_DIR:?}/artifact-cache
+  agent-record-dir: ${REEF_MINIMAL_STATE_DIR:?}/agent-record

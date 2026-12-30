@@ -2,21 +2,20 @@
 
 from __future__ import annotations
 
-import time
+from tests.support import records, request_training
+from tests.support.coordination import memory_coordination
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
-from tests.support._policy_recipe import TestPolicyRecipe
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, runtime_bindings
-
-from reef.artifact import InMemoryRepositoryBackend
-from reef.core import AgentRecord, RequestType
-from reef.dispatcher import Dispatcher
-from reef.observability import ExperimentTracker, NullExperimentLogger
-from reef.storage.sql_coordination import memory_coordination
-from reef.storage.sqlite import SQLiteScenarioStorage
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
+from reef.observability.base import ExperimentTracker, NullExperimentLogger
+from reef.protocol.records import AgentRecord
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 class ImportingInference(StubInferenceRuntime):
-    """Serve each release under the version that its materialized ``model.txt`` names; the initial one is ``w0``.
+    """Serve each snapshot under the version that its materialized ``model.txt`` names; the initial one is ``w0``.
 
     ``restore_order`` is shared with the training component, so a test sees which side an operation reached first.
     """
@@ -34,14 +33,14 @@ class ImportingInference(StubInferenceRuntime):
 
 
 class ImportingComponent(StubTrainingComponent):
-    """A component whose ``n``-th job saves ``w<n>``; ``train-from`` imports a release as the next job's start.
+    """A component whose ``n``-th job saves ``w<n>``; ``train-from`` imports a snapshot as the next job's start.
 
     ``inference`` is the runtime that serves its checkpoints. ``activated`` lists the versions that it served, and
     ``trained`` counts the submitted jobs.
     """
 
-    def __init__(self, checkpoint_dir) -> None:
-        super().__init__(checkpoint_dir)
+    def __init__(self, checkpoint_dir, *, job_defaults=None) -> None:
+        super().__init__(checkpoint_dir, job_defaults=job_defaults)
         self.restore_order: list[str] = []
         self.inference = ImportingInference(self.restore_order)
 
@@ -53,9 +52,9 @@ class ImportingComponent(StubTrainingComponent):
     def trained(self) -> int:
         return len(self.submitted)
 
-    def import_start(self, release):
+    def import_start(self, artifact_dir):
         self.restore_order.append("training")
-        return super().import_start(release)
+        return super().import_start(artifact_dir)
 
 
 class RecordingExperimentTracker(ExperimentTracker):
@@ -83,64 +82,37 @@ class RecordingExperimentTracker(ExperimentTracker):
 
 def inference(index: int, artifact_id: str) -> AgentRecord:
     """The inference record of job ``index``, answered by the artifact ``artifact_id``."""
-    payload: dict[str, object] = {
-        "tokens": [1, 2],
-        "loss_mask": [0, 1],
-        "rollout_log_probs": [-0.2],
-        "artifact_id": artifact_id,
-    }
-    return AgentRecord.create(
-        scenario="math",
-        request_type=RequestType.INFERENCE,
-        payload=payload,
-        agent_record_id=f"i{index}",
-    )
+    return records.token_inference(f"i{index}", artifact_id=artifact_id)
 
 
 def report(index: int) -> AgentRecord:
-    return AgentRecord.create(
-        scenario="math",
-        request_type=RequestType.REPORT,
-        payload={"score": 1.0, "references": [f"i{index}"]},
-        agent_record_id=f"r{index}",
-        references=(f"i{index}",),
-    )
+    """The report record of job ``index``, on the inference record of that job."""
+    return records.report(f"r{index}", f"i{index}")
 
 
-def dispatcher(tmp_path, *, experiment_tracker=None):
-    initial = tmp_path / "initial"
-    initial.mkdir(exist_ok=True)
-    (initial / "model.txt").write_text("w0")
-    runtime = ImportingComponent(tmp_path / "exported")
+def dispatcher(tmp_path, *, experiment_tracker=None, job_defaults=None):
+    runtime = ImportingComponent(tmp_path / "exported", job_defaults=job_defaults)
     backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-    value = Dispatcher(
-        TestPolicyRecipe(**runtime_bindings(runtime, runtime.inference)),
+    value = assemble_dispatcher(
         backend_factory,
+        live=live_objects(runtime, runtime.inference),
         local_artifact_dir=tmp_path / "staged",
         experiment_tracker=experiment_tracker,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
-    )
+    ).start()
     return value, runtime, backend_factory
 
 
 def finished_jobs(dispatcher: Dispatcher) -> int:
     """The number of training jobs that scenario ``math`` finished, as ``GET /reef/status`` reports it."""
-    dispatcher.get_or_create_scenario("math")
-    return dispatcher.build_training_status()["scenarios"]["math"]["finished_jobs"]
+    return request_training.finished_jobs(dispatcher, "math")
 
 
 def train(dispatcher: Dispatcher, index: int) -> None:
-    """Accept job ``index``'s records, answered by the artifact that scenario ``math`` serves, and wait until the
-    job it submits ends.
+    """File the training request of job ``index`` on one uploaded trajectory of scenario ``math``, and wait until the
+    job ends.
 
     A job commits three times: its submission, the decision on its checkpoint, and its end.
     """
-    finished = finished_jobs(dispatcher)
-    dispatcher.accept_record(inference(index, dispatcher.get_or_create_scenario("math").serving_artifact_id()))
-    dispatcher.accept_record(report(index))
-    for _ in range(5000):
-        if finished_jobs(dispatcher) > finished:
-            return
-        time.sleep(0.001)
-    raise AssertionError("async training did not finish its job")
+    request_training.train_on_request(dispatcher, "math", f"t{index}")

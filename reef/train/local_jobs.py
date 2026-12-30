@@ -2,26 +2,37 @@
 
 ``LocalJobComponent`` is the base of the Tinker and Slime components. It owns
 the job bookkeeping that the ``TrainingComponent`` contract asks for: a job is
-durable once ``submit`` returns, jobs run one at a time in submission order,
+durable once ``submit`` returns, jobs run one at a time in submission order (or at once, for a component
+whose facts have ``concurrent_jobs``),
 ``status`` reads a job from its files, and a restarted component resumes each
 job that has not ended. A subclass trains one job in :meth:`run`.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import tempfile
 import threading
+import uuid
 from abc import abstractmethod
 from collections import deque
 from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from reef.core.job_data import JobData
-from reef.storage.durable_files import read_json, write_json
-from reef.train.component import JobStatus, SavedCheckpoint, TrainingComponent, TrainingJob
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.storage.data.job_data import JobDataRef, LocalJobData
+from reef.storage.data.training_job import TrainingJob
+from reef.storage.durable_files import fsync_dir, read_json, write_json
+from reef.train.component import JobFailedWithMetricsError, TrainingBackendFacts, TrainingComponent
 
 logger = logging.getLogger(__name__)
+
+#: How long the job thread waits before it runs a job again whose result could not be written.
+RETRY_SECONDS = 5.0
 
 #: The submitted job, which a restarted component resumes from.
 JOB_FILE = "job.json"
@@ -31,26 +42,84 @@ RESULT_FILE = "result.json"
 CHECKPOINTS_FILE = "checkpoints.json"
 
 
-class LocalJobComponent(TrainingComponent):
-    """A training component that runs each job in its own thread, one job at a time.
+def saved_checkpoints(directory: Path) -> tuple[SavedCheckpoint, ...]:
+    """The checkpoints that the job in ``directory`` saved so far (``LocalJobComponent.save_checkpoint``); none for
+    a directory that does not exist yet."""
+    value = read_json(directory / CHECKPOINTS_FILE)
+    if value is None:
+        return ()
+    return tuple(
+        SavedCheckpoint(entry["step"], entry["path"], entry["artifact_path"], entry["metrics"])
+        for entry in value["checkpoints"]
+    )
 
+
+def submitted_job(job_id: str, backend: str, submitted: Mapping[str, Any]) -> TrainingJob:
+    """The ``TrainingJob`` that ``LocalJobComponent.submit`` wrote as ``JOB_FILE`` of the job ``job_id``."""
+    data = submitted["data"]
+    return TrainingJob(
+        job_id,
+        backend,
+        submitted["start"],
+        JobDataRef.from_dict(data, LocalJobData(Path(data["path"]), tuple(Path(path) for path in data["task_paths"]))),
+        submitted["parameters"],
+        scenario=submitted["scenario"],
+        request_id=submitted.get("request_id"),
+        component=submitted.get("component"),
+        previous_job_id=submitted.get("previous_job_id"),
+        train_from_artifact_id=submitted.get("train_from_artifact_id"),
+        model=submitted.get("model"),
+    )
+
+
+class LocalJobComponent(TrainingComponent):
+    """A training component that runs its jobs in threads of its own process: one job at a time, or every submitted
+    job at once when its facts have ``concurrent_jobs``.
+
+    ``facts`` are the component's ``TrainingBackendFacts`` (``TrainingComponent``).
     ``jobs_root`` holds one directory per job, named by the job ID, with
-    ``job.json`` (the submitted job), ``checkpoints.json`` (the checkpoints
-    saved so far, each ``{"step", "path", "release_path", "metrics"}``) and,
+    ``job.json`` (the submitted job, whose data is the reference of its job data directory with its local
+    ``path`` and the local ``task_paths`` of its tasks), ``checkpoints.json`` (the checkpoints
+    saved so far, each ``{"step", "path", "artifact_path", "metrics"}``) and,
     once the job ended, ``result.json`` (``{"state", "metrics", "error"?}``).
+    ``jobs_root/.run-scope`` holds the ``run_scope`` of the directory, a UUID that the first reader writes.
     A job's metrics and its checkpoints' metrics must encode as JSON. The job
     thread writes a job's last checkpoint before its result, so a job with a
-    result has its complete checkpoint list. The subclass calls
-    :meth:`start_jobs` once it can train; until then no job runs.
+    result has its complete checkpoint list. The process that runs the jobs
+    calls :meth:`start_jobs` (``reef.train.service.worker.TrainingJobWorker.start``);
+    until then no job runs.
     """
 
-    def __init__(self, jobs_root: Path) -> None:
+    def __init__(self, facts: TrainingBackendFacts, jobs_root: Path) -> None:
+        super().__init__(facts)
         self.jobs_root = jobs_root
         self.jobs_root.mkdir(parents=True, exist_ok=True)
         self.jobs_lock = threading.Condition()
         self.queue: deque[str] = deque()
         self.closed = False
         self.job_thread: threading.Thread | None = None
+        #: The threads of the jobs that a component with ``concurrent_jobs`` runs beside its job thread.
+        self.concurrent_threads: list[threading.Thread] = []
+        #: The results of ended jobs, by job ID, whose write failed. The retry writes them; the job does not run again.
+        self.unwritten_results: dict[str, dict[str, Any]] = {}
+
+    @property
+    def run_scope(self) -> str:
+        """The UUID of the directory that holds this component's job and cancellation files.
+
+        Workers that mount the same jobs directory read the same value, including across hosts and restarts.
+        The first hard link publishes a complete value even when two processes open the directory together.
+        """
+        marker = self.jobs_root / ".run-scope"
+        if not marker.exists():
+            with tempfile.NamedTemporaryFile(dir=self.jobs_root, mode="w", encoding="ascii") as candidate:
+                candidate.write(uuid.uuid4().hex)
+                candidate.flush()
+                os.fsync(candidate.fileno())
+                with suppress(FileExistsError):
+                    os.link(candidate.name, marker)
+                fsync_dir(self.jobs_root)
+        return uuid.UUID(marker.read_text(encoding="ascii")).hex
 
     def start_jobs(self) -> None:
         """Run the jobs that have not ended, in submission order: those a previous process left and those submitted.
@@ -70,7 +139,7 @@ class LocalJobComponent(TrainingComponent):
             self.queue = deque(
                 path.name for path in sorted(unfinished, key=lambda path: (path / JOB_FILE).stat().st_mtime)
             )
-        self.job_thread = threading.Thread(target=self.run_jobs, name=f"reef-{self.name}-jobs", daemon=True)
+        self.job_thread = threading.Thread(target=self.run_jobs, name=f"reef-{self.facts.name}-jobs", daemon=True)
         self.job_thread.start()
 
     def job_directory(self, job_id: str) -> Path:
@@ -87,7 +156,8 @@ class LocalJobComponent(TrainingComponent):
         """Train ``job`` to its end and return its metrics; record each checkpoint with :meth:`save_checkpoint`.
 
         A resumed job finds the checkpoints it saved before in :meth:`saved`
-        and continues after them. Raising ends the job as failed.
+        and continues after them. Raising ends the job as failed: with the metrics of a
+        ``JobFailedWithMetricsError``, else with none.
         """
 
     def close_resources(self) -> None:
@@ -98,13 +168,7 @@ class LocalJobComponent(TrainingComponent):
 
     def saved(self, directory: Path) -> tuple[SavedCheckpoint, ...]:
         """The checkpoints the job in ``directory`` saved so far."""
-        value = read_json(directory / CHECKPOINTS_FILE)
-        if value is None:
-            return ()
-        return tuple(
-            SavedCheckpoint(entry["step"], entry["path"], entry["release_path"], entry["metrics"])
-            for entry in value["checkpoints"]
-        )
+        return saved_checkpoints(directory)
 
     def save_checkpoint(self, directory: Path, checkpoint: SavedCheckpoint) -> None:
         """Record a complete checkpoint: once this returns, ``status`` reports it.
@@ -114,13 +178,13 @@ class LocalJobComponent(TrainingComponent):
         """
         with self.jobs_lock:
             if (directory / RESULT_FILE).exists():
-                logger.info("%s dropped checkpoint %d of an ended job", self.name, checkpoint.step)
+                logger.info("%s dropped checkpoint %d of an ended job", self.facts.name, checkpoint.step)
                 return
             entries = [
                 {
                     "step": saved.step,
                     "path": saved.path,
-                    "release_path": saved.release_path,
+                    "artifact_path": saved.artifact_path,
                     "metrics": dict(saved.metrics),
                 }
                 for saved in (*self.saved(directory), checkpoint)
@@ -138,17 +202,28 @@ class LocalJobComponent(TrainingComponent):
         directory = self.job_directory(job.job_id)
         with self.jobs_lock:
             if self.closed:
-                raise RuntimeError(f"the {self.name} training component is closed")
+                raise RuntimeError(f"the {self.facts.name} training component is closed")
             if (directory / JOB_FILE).exists():
                 return
+            self.check_modalities(job)
             self.check_job(job)
             write_json(
                 directory / JOB_FILE,
                 {
                     "scenario": job.scenario,
                     "start": job.start,
-                    "data": job.data.to_dict(),
+                    # The job's process has no data store, so the file names the local copies.
+                    "data": {
+                        **job.data.to_dict(),
+                        "path": str(job.data.path),
+                        "task_paths": [str(path) for path in job.data.task_paths],
+                    },
                     "parameters": dict(job.parameters),
+                    "request_id": job.request_id,
+                    "component": job.component,
+                    "previous_job_id": job.previous_job_id,
+                    "train_from_artifact_id": job.train_from_artifact_id,
+                    "model": job.model,
                 },
             )
             self.queue.append(job.job_id)
@@ -171,8 +246,15 @@ class LocalJobComponent(TrainingComponent):
         with self.jobs_lock:
             if not (directory / JOB_FILE).exists() or (directory / RESULT_FILE).exists():
                 return
-            write_json(directory / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"})
-            if job_id in self.queue and self.queue[0] != job_id:
+            # A second service can finish the job while we write. Keep whichever result was published first.
+            with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="utf-8") as result:
+                json.dump({"state": "failed", "metrics": {}, "error": "cancelled"}, result)
+                result.flush()
+                os.fsync(result.fileno())
+                with suppress(FileExistsError):
+                    os.link(result.name, directory / RESULT_FILE)
+            fsync_dir(directory)
+            if job_id in self.queue:
                 self.queue.remove(job_id)
 
     def close(self) -> None:
@@ -183,45 +265,87 @@ class LocalJobComponent(TrainingComponent):
             self.jobs_lock.notify_all()
         if self.job_thread is not None:
             self.job_thread.join()
+        for thread in self.concurrent_threads:
+            thread.join()
         self.close_resources()
 
     # -- The job thread
 
     def run_jobs(self) -> None:
-        """The job thread: run the queued jobs one at a time until the component closes."""
+        """The job thread: take the queued jobs in order until the component closes. It runs each job itself, so one
+        at a time; a component with ``concurrent_jobs`` gets a thread for each job, so they run at once."""
         while True:
             with self.jobs_lock:
                 while not self.queue and not self.closed:
                     self.jobs_lock.wait()
                 if self.closed:
                     return
-                job_id = self.queue[0]
-                # A job cancelled while it waited at the head of the queue never starts.
-                cancelled = (self.job_directory(job_id) / RESULT_FILE).exists()
-            directory = self.job_directory(job_id)
-            result: dict[str, Any] | None = None
-            if not cancelled:
-                try:
-                    submitted = read_json(directory / JOB_FILE)
-                    if submitted is None:
-                        raise RuntimeError(f"training job {job_id} has no job file")
-                    job = TrainingJob(
-                        job_id,
-                        self.name,
-                        submitted["start"],
-                        JobData.from_dict(submitted["data"]),
-                        submitted["parameters"],
-                        scenario=submitted["scenario"],
+                job_id = self.queue.popleft()
+                if self.facts.concurrent_jobs:
+                    thread = threading.Thread(
+                        target=self.run_job_with_retry,
+                        args=(job_id,),
+                        name=f"reef-{self.facts.name}-job-{job_id[:8]}",
+                        daemon=True,
                     )
-                    result = {"state": "finished", "metrics": dict(self.run(job, directory))}
-                except Exception as exc:
-                    logger.exception("%s training job %s failed", self.name, job_id)
-                    result = {"state": "failed", "metrics": {}, "error": f"{type(exc).__name__}: {exc}"}
-            with self.jobs_lock:
-                if self.closed:
-                    # The job did not end: a restart resumes it.
-                    return
-                if result is not None and not (directory / RESULT_FILE).exists():
-                    write_json(directory / RESULT_FILE, result)
-                if self.queue and self.queue[0] == job_id:
-                    self.queue.popleft()
+                    self.concurrent_threads = [*(live for live in self.concurrent_threads if live.is_alive()), thread]
+                    thread.start()
+                    continue
+            try:
+                self.run_job(job_id)
+            except OSError as exc:
+                self.retry_job(job_id, exc)
+
+    def retry_job(self, job_id: str, exc: OSError, *, wait_first: bool = False) -> None:
+        """Put a job whose result could not be written back in the queue, after a short delay.
+
+        The retry writes the result that the run gave (``unwritten_results``), and the other jobs wait no longer than
+        this retry. The thread lives on, so the worker keeps its lease and the queue never stalls.
+        """
+        logger.error(
+            "%s could not write the result of training job %s; it tries again", self.facts.name, job_id, exc_info=exc
+        )
+        with self.jobs_lock:
+            if self.closed:
+                return
+            if wait_first:
+                self.jobs_lock.wait_for(lambda: self.closed, timeout=RETRY_SECONDS)
+                if not self.closed:
+                    self.queue.appendleft(job_id)
+                    self.jobs_lock.notify_all()
+            else:
+                self.queue.appendleft(job_id)
+                self.jobs_lock.notify_all()
+                self.jobs_lock.wait_for(lambda: self.closed, timeout=RETRY_SECONDS)
+
+    def run_job_with_retry(self, job_id: str) -> None:
+        """Run a job of a component with ``concurrent_jobs``; a failed result write is tried again after a delay."""
+        try:
+            self.run_job(job_id)
+        except OSError as exc:
+            self.retry_job(job_id, exc, wait_first=True)
+
+    def run_job(self, job_id: str) -> None:
+        """Run the job ``job_id`` to its end and write its result; a job that a cancel ended never starts."""
+        directory = self.job_directory(job_id)
+        with self.jobs_lock:
+            cancelled = (directory / RESULT_FILE).exists()
+        result = self.unwritten_results.get(job_id)
+        if result is None and not cancelled:
+            try:
+                submitted = read_json(directory / JOB_FILE)
+                if submitted is None:
+                    raise RuntimeError(f"training job {job_id} has no job file")
+                job = submitted_job(job_id, self.facts.name, submitted)
+                result = {"state": "finished", "metrics": dict(self.run(job, directory))}
+            except Exception as exc:
+                logger.exception("%s training job %s failed", self.facts.name, job_id)
+                metrics = exc.metrics if isinstance(exc, JobFailedWithMetricsError) else {}
+                result = {"state": "failed", "metrics": metrics, "error": f"{type(exc).__name__}: {exc}"}
+        with self.jobs_lock:
+            if result is not None:
+                self.unwritten_results[job_id] = result
+            # A job of a closed component did not end: a restart resumes it.
+            if not self.closed and result is not None and not (directory / RESULT_FILE).exists():
+                write_json(directory / RESULT_FILE, result)
+            self.unwritten_results.pop(job_id, None)

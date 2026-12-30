@@ -1,0 +1,259 @@
+"""Public deployment settings share one parser for CLI and YAML values."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import fields
+from pathlib import Path
+
+import pytest
+import yaml
+
+from reef.config.loading import interpolate_environment
+from reef.config.parsing import normalize_service_config, parse_service_arguments, service_config_from_mapping
+from reef.config.settings import ServiceSettings, service_config_arguments
+from reef.core.errors import DeployConfigError
+from reef.deploy import inference, orchestrator
+from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_parser
+from reef.deploy.orchestrator import load_service_settings
+
+
+@pytest.mark.parametrize(
+    ("name", "yaml_value", "cli_value"),
+    [
+        ("port", 9123, "9123"),
+        ("inference_timeout_s", 12.5, "12.5"),
+        ("upstream_api_key", "00123", "00123"),
+        ("upstream_api_key", "true", "true"),
+        ("upstream_api_key", "null", "null"),
+        ("routing_manifest", "routing/manifest.yaml", "routing/manifest.yaml"),
+        ("allow_implicit_scenario_creation", False, "false"),
+        ("tokens", ["first", "second"], '["first", "second"]'),
+        ("tokens", [], "[]"),
+        (
+            "inference_handler_config",
+            {"nested": {"enabled": False, "ids": [1, 2]}},
+            '{"nested": {"enabled": false, "ids": [1, 2]}}',
+        ),
+        ("inference_handler_config", {}, "{}"),
+    ],
+)
+def test_yaml_and_cli_use_the_same_field_types(name, yaml_value, cli_value):
+    yaml_values = normalize_service_config({"reef": {name: yaml_value}})["reef"]
+    flag = next(argument.flags[0] for argument in service_config_arguments() if argument.name == name)
+    cli_values = vars(build_serve_parser().parse_args([f"{flag}={cli_value}"]))
+    assert yaml_values[name] == cli_values[name]
+    assert type(yaml_values[name]) is type(cli_values[name])
+
+
+def test_parser_defaults_come_from_settings():
+    defaults, supplied = parse_service_arguments({})
+    assert not supplied
+    for argument in service_config_arguments():
+        if argument.name == "routing_deployment":
+            continue
+        field = next(field for field in fields(ServiceSettings) if field.name == argument.name)
+        assert defaults[argument.name] == getattr(ServiceSettings(), field.name)
+
+
+@pytest.mark.parametrize("retry", [None, 3.0])
+def test_child_settings_preserve_an_omitted_or_explicit_retry_timeout(retry):
+    section = {"inference_timeout_s": "${timeouts.request}"}
+    if retry is not None:
+        section["inference_retry_timeout_s"] = retry
+    config = {"reef": section, "timeouts": {"request": 12.5}}
+
+    normalized = normalize_service_config(config)
+    assert normalized["reef"] == {**section, "inference_timeout_s": 12.5}
+    assert section["inference_timeout_s"] == "${timeouts.request}"
+    settings = service_config_from_mapping(normalized)
+    assert settings.inference_retry_timeout_s == (12.5 if retry is None else retry)
+
+
+def test_cli_beats_yaml_and_omitted_cli_leaves_yaml_value():
+    config = {"reef": {"port": 9123}}
+    assert service_config_from_mapping(config).port == 9123
+    updated = _apply_overrides(config, _parse_overrides(["--reef.port", "8123"]))
+    assert service_config_from_mapping(normalize_service_config(updated)).port == 8123
+    assert config["reef"]["port"] == 9123
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--reef.host"],
+        ["--reef.port", "--reef.tokens", "[]"],
+        ["--no-reef.allow-implicit-scenario-creation=false"],
+        ["--no-reef.allow-implicit-scenario-creation", "true"],
+    ],
+)
+def test_declared_cli_options_reject_missing_or_unexpected_values(arguments):
+    with pytest.raises(ValueError, match="value"):
+        _parse_overrides(arguments)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        (["--reef.allow-implicit-scenario-creation"], True),
+        (["--reef.allow-implicit-scenario-creation", "false"], False),
+        (["--no-reef.allow-implicit-scenario-creation"], False),
+        (["--no-reef.allow-implicit-scenario-creation", "--reef.allow-implicit-scenario-creation"], True),
+    ],
+)
+def test_boolean_flags_can_enable_and_disable_yaml_settings(arguments, expected):
+    config = _apply_overrides(
+        {"reef": {"allow_implicit_scenario_creation": not expected}}, _parse_overrides(arguments)
+    )
+    assert service_config_from_mapping(config).allow_implicit_scenario_creation is expected
+
+
+def test_empty_container_overrides_replace_yaml_values_and_survive_child_serialization():
+    config = _apply_overrides(
+        {"reef": {"tokens": ["old"], "inference_handler_config": {"old": 1}}},
+        {"reef.tokens": "[]", "inference.handler-config": "{}"},
+    )
+    normalized = normalize_service_config(config)
+    child = yaml.safe_load(yaml.safe_dump(normalized))
+    settings = service_config_from_mapping(child)
+    assert settings.tokens == ()
+    assert settings.inference_handler_config == {}
+
+
+def test_override_replaces_required_environment_reference_before_validation(monkeypatch):
+    monkeypatch.delenv("REEF_CONFIG_TEST_PORT", raising=False)
+    config = _apply_overrides(
+        {
+            "reef": {
+                "port": "${REEF_CONFIG_TEST_PORT:?}",
+                "inference_url": "http://localhost:${reef.port}",
+            }
+        },
+        {"reef.port": "9000"},
+    )
+    config = interpolate_environment(config, "stack.yaml")
+    settings = service_config_from_mapping(normalize_service_config(config))
+    assert settings.port == 9000
+    assert settings.inference_url == "http://localhost:9000"
+
+
+def test_string_lists_resolve_config_references():
+    config = {"reef": {"tokens": ["${auth.current}"]}, "auth": {"current": "credential"}}
+    assert service_config_from_mapping(config).tokens == ("credential",)
+
+
+def test_non_reef_objects_keep_their_ownership():
+    config = _apply_overrides(
+        {"reef": {}},
+        {
+            "training.config": '{"global_batch_size": 2}',
+            "observability.wandb": '{"enabled": false}',
+            "execution.services.backend": "uni",
+        },
+    )
+    normalized = normalize_service_config(config)
+    settings = service_config_from_mapping(normalized)
+    assert settings.training_settings == {"global_batch_size": 2}
+    assert settings.wandb_config == {"enabled": False}
+    assert normalized["execution"] == {"services": {"backend": "uni"}}
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "setting"),
+    [
+        ("port", "secret-invalid-integer", "reef.port"),
+        ("port", "1.5", "reef.port"),
+        ("port", True, "reef.port"),
+        ("inference_timeout_s", "nan", "inference.timeout-s"),
+        ("allow_implicit_scenario_creation", "maybe", "reef.allow-implicit-scenario-creation"),
+        ("tokens", [123], "reef.tokens"),
+        ("inference_handler_config", [1], "inference.handler-config"),
+    ],
+)
+def test_invalid_public_values_report_the_field_without_echoing_values(name, value, setting):
+    with pytest.raises(ValueError, match=re.escape(setting)) as caught:
+        service_config_from_mapping({"reef": {name: value}})
+    assert "secret-invalid-integer" not in str(caught.value)
+
+
+def test_scenario_limits_and_idle_unload_are_reef_settings():
+    settings = service_config_from_mapping(
+        {"reef": {"scenario_idle_unload_s": 600, "max_loaded_scenarios": 4, "max_scenarios": 100}}
+    )
+    assert (settings.scenario_idle_unload_s, settings.max_loaded_scenarios, settings.max_scenarios) == (600, 4, 100)
+    assert settings.scenario_admission is None
+
+
+@pytest.mark.parametrize(
+    ("values", "message"),
+    [
+        ({"scenario_idle_unload_s": 0}, "scenario-idle-unload-s must be positive"),
+        ({"max_loaded_scenarios": 0}, r"reef\.max-loaded-scenarios must be positive"),
+        ({"max_scenarios": -1}, r"reef\.max-scenarios must be positive"),
+        (
+            {"scenario_admission": "reef.control.scenario.admission:ScenarioLimits", "max_scenarios": 3},
+            "configure the built-in admission",
+        ),
+        (
+            {"scenario_admission": "reef.storage.sql.scenario.sqlite:SQLiteScenarioStorage"},
+            "must name a class that inherits",
+        ),
+    ],
+)
+def test_invalid_scenario_admission_settings_are_refused(values, message):
+    with pytest.raises(ValueError, match=message):
+        service_config_from_mapping({"reef": {**values}})
+
+
+def test_a_routing_manifest_is_none_or_a_non_empty_path() -> None:
+    with pytest.raises(ValueError, match="routing-manifest must be a non-empty path"):
+        ServiceSettings(routing_manifest="")
+    # The public reader takes a blank value, such as an unset environment reference, as not supplied.
+    assert service_config_from_mapping({"reef": {"routing_manifest": " "}}).routing_manifest is None
+
+
+def write_config(path: Path, config: dict) -> Path:
+    path.write_text(yaml.safe_dump(config))
+    return path
+
+
+def test_load_service_settings_reads_the_file_as_reef_serve(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DEMO_UPSTREAM_URL", "http://localhost:8000")
+    config_path = write_config(
+        tmp_path / "stack.yaml",
+        {
+            "reef": {"port": 9123},
+            "inference": {"upstream-url": "${DEMO_UPSTREAM_URL}"},
+        },
+    )
+    overrides = {"reef.port": "9234"}
+    settings = load_service_settings(config_path, overrides=overrides)
+    assert (settings.port, settings.upstream_url) == (9234, "http://localhost:8000")
+    # A provider deployment's processes change no setting, so reef serve reads the same settings.
+    assert settings == service_config_from_mapping(orchestrator.load_deployment(str(config_path), overrides).resolved)
+    with pytest.raises(DeployConfigError, match="unknown configuration flag"):
+        load_service_settings(config_path, overrides={"reef.no-such-setting": "1"})
+
+
+def test_load_service_settings_adds_no_process_and_downloads_no_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args: object) -> None:
+        raise AssertionError("load_service_settings must not assemble processes or download a model")
+
+    monkeypatch.setattr(inference, "resolve_hf_snapshot", refuse)
+    monkeypatch.setattr(orchestrator, "assemble_training_processes", refuse)
+    config_path = write_config(
+        tmp_path / "training.yaml",
+        {"training": {"backend": "slime"}, "teacher": {"model-path": "Qwen/Qwen3-8B"}},
+    )
+    assert load_service_settings(config_path).teacher_model_path == "Qwen/Qwen3-8B"
+    # reef serve reads the same file and then assembles its training processes.
+    with pytest.raises(AssertionError, match="must not assemble"):
+        orchestrator.load_deployment(str(config_path), None)
+
+
+@pytest.mark.parametrize("config_path", ["", "  "])
+def test_load_service_settings_refuses_an_empty_path(config_path: str) -> None:
+    with pytest.raises(DeployConfigError, match="non-empty"):
+        load_service_settings(config_path)

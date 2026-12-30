@@ -7,6 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 
+pytest.importorskip("torch")
+
+from tests.support.objectives import SLIME_ALGORITHMS
+
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.slime_arguments import (
     REEF_BEFORE_TRAIN_STEP_HOOK_PATH,
@@ -27,6 +31,7 @@ def slime_args(**overrides):
         "offload_train": False,
         "disable_grad_buffers_cpu_backup": False,
         "disable_param_buffers_cpu_backup": False,
+        "train_env_vars": {},
         "megatron_lora_rank": 0,
         "megatron_lora_alpha": None,
         "megatron_lora_dropout": 0.0,
@@ -104,14 +109,13 @@ def test_finalize_arguments_rejects_nonpositive_critic_steps() -> None:
 
 @pytest.mark.unit
 def test_loss_family_projection_uses_public_slime_primitives() -> None:
-    sao = slime_args(loss_family="sao")
+    # The driver stamps a recipe family's reference beside its name.
+    sao = slime_args(loss_family="sao", loss_family_ref=SLIME_ALGORITHMS["sao"])
     configure_reef_loss_args(sao)
     assert sao.advantage_estimator == "cispo"
-    # The configured estimator stays on record for a job of another family.
-    assert sao.reef_configured_advantage_estimator == "grpo"
     assert sao.compute_advantages_and_returns is True
 
-    topk = slime_args(loss_family="openclawrl")
+    topk = slime_args(loss_family="openclawrl", loss_family_ref="openclawrl")
     configure_reef_loss_args(topk)
     assert topk.compute_advantages_and_returns is True
 
@@ -131,6 +135,9 @@ def component_args(**overrides):
         "colocate": False,
         "offload_train": False,
         "offload_rollout": False,
+        "disable_grad_buffers_cpu_backup": False,
+        "disable_param_buffers_cpu_backup": False,
+        "train_env_vars": {},
         "release_train": False,
         "megatron_lora_rank": 0,
         "rollout_num_gpus": 0,
@@ -152,6 +159,8 @@ def component_args(**overrides):
         {"rollout_num_gpus": 2},
         {"colocate": True, "offload_train": True, "offload_rollout": True, "rollout_num_gpus": 4},
         {"colocate": True, "offload_train": True, "offload_rollout": True, "rollout_num_gpus": 2},
+        # Weight-only checkpoints: each job then starts Adam again, and its driver logs that.
+        {"no_save_optim": True},
     ],
 )
 def test_slime_args_accept_a_run_the_training_component_can_run(overrides) -> None:
@@ -172,13 +181,136 @@ def test_slime_args_accept_a_run_the_training_component_can_run(overrides) -> No
         ({"save_hf": "/tmp/hf/checkpoint"}, "{rollout_id}"),
         # The workers keep running through a job, so nothing releases and recreates them.
         ({"release_train": True}, "remove --release-train"),
+        # The loss family of these arguments computes no advantages.
+        ({"compute_advantages_and_returns": True}, "set disable-compute-advantages-and-returns"),
     ],
 )
 def test_slime_args_refuse_what_the_training_component_cannot_run(overrides, refusal) -> None:
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
     from reef.train.slime_backend.reef_adapters.preflight import validate_slime_args
 
     with pytest.raises(ValueError, match=re.escape(refusal)):
-        validate_slime_args(component_args(**overrides), None)
+        validate_slime_args(component_args(**overrides), resolve_loss_family("sft"))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("allocator_settings", "enabled"),
+    [
+        ("expandable_segments:True", True),
+        ("expandable_segments:true", True),
+        (" max_split_size_mb:512 , expandable_segments : True ", True),
+        ("roundup_power2_divisions:[64:8,256:4],expandable_segments:True", True),
+        # Readers can take either pair of a repeated key.
+        ("expandable_segments:True,expandable_segments:False", True),
+        ("expandable_segments:False,expandable_segments:True", True),
+        ("expandable_segments:False", False),
+        ("max_split_size_mb:512", False),
+        ("expandable_segments", False),
+        ("", False),
+    ],
+)
+def test_allocator_settings_turn_on_expandable_segments_with_a_true_pair(allocator_settings, enabled) -> None:
+    from reef.train.slime_backend.reef_adapters.preflight import enables_expandable_segments
+
+    assert enables_expandable_segments(allocator_settings) is enabled
+
+
+EXPANDABLE_SEGMENTS_ENVIRONMENTS = [
+    {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
+    {"PYTORCH_ALLOC_CONF": "max_split_size_mb:512,expandable_segments:true"},
+    {"SLIME_ENABLE_EXPANDABLE_SEGMENTS": "1"},
+]
+# Slime turns off the CPU copy of the buffers of a trainer it offloads.
+NO_CPU_COPY = {"disable_grad_buffers_cpu_backup": True, "disable_param_buffers_cpu_backup": True}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "trainer",
+    [
+        # Slime offloads the trainer with --colocate, with --offload or --offload-train, and with a ppo critic.
+        {"colocate": True, "offload_train": True, "offload_rollout": True, "rollout_num_gpus": 4, **NO_CPU_COPY},
+        {"offload_train": True, **NO_CPU_COPY},
+        # The critic's role gets the CPU copy of its parameter buffers back, but not of its gradient buffers.
+        {"use_critic": True, "offload_train": True, "disable_grad_buffers_cpu_backup": True},
+        # A role that turns off the CPU copy of its parameter buffers only.
+        {"offload_train": True, "disable_param_buffers_cpu_backup": True},
+    ],
+)
+@pytest.mark.parametrize("environ", EXPANDABLE_SEGMENTS_ENVIRONMENTS)
+def test_an_offloaded_trainer_without_a_cpu_copy_refuses_expandable_segments(trainer, environ) -> None:
+    from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
+
+    [(name, value)] = environ.items()
+    with pytest.raises(ValueError) as refusal:
+        validate_training_worker_environment(component_args(**trainer), environ)
+    message = str(refusal.value)
+    assert f"({name}={value} in the environment)" in message
+    assert "writes the zeros into the weights" in message
+    fix = (
+        f"set {name} to 0" if name == "SLIME_ENABLE_EXPANDABLE_SEGMENTS" else f"remove expandable_segments from {name}"
+    )
+    assert f"To fix this, {fix}, or keep the workers on the GPU" in message
+
+
+@pytest.mark.unit
+def test_the_refusal_names_the_train_env_vars_that_reach_the_workers() -> None:
+    from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
+
+    trainer = component_args(
+        offload_train=True, train_env_vars={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}, **NO_CPU_COPY
+    )
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "(PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True in --train-env-vars, "
+            "SLIME_ENABLE_EXPANDABLE_SEGMENTS=1 in the environment)"
+        ),
+    ):
+        validate_training_worker_environment(
+            trainer, {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512", "SLIME_ENABLE_EXPANDABLE_SEGMENTS": "1"}
+        )
+    # Slime's --train-env-vars go over the environment.
+    trainer.train_env_vars = {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512"}
+    validate_training_worker_environment(trainer, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("environ", EXPANDABLE_SEGMENTS_ENVIRONMENTS)
+def test_a_trainer_that_keeps_its_weights_keeps_expandable_segments(environ) -> None:
+    from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
+
+    # The trainer stays on the GPU.
+    validate_training_worker_environment(component_args(rollout_num_gpus=2, **NO_CPU_COPY), environ)
+    # The trainer sleeps, but every page keeps its CPU copy.
+    validate_training_worker_environment(component_args(use_critic=True, offload_train=True), environ)
+    # An offloaded trainer keeps the allocator settings that do not turn them on.
+    validate_training_worker_environment(
+        component_args(offload_train=True, **NO_CPU_COPY),
+        {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512", "SLIME_ENABLE_EXPANDABLE_SEGMENTS": "0"},
+    )
+
+
+@pytest.mark.unit
+def test_a_critic_refuses_expandable_segments_only_when_slime_turns_off_the_cpu_copy() -> None:
+    from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
+
+    environ = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}
+    # Slime's ppo critic offloads the trainer without the CPU copy.
+    ppo = slime_args(advantage_estimator="ppo", use_critic=True, offload_train=True, **NO_CPU_COPY)
+    finalize_reef_slime_args(ppo, [])
+    with pytest.raises(ValueError, match="cannot use expandable segments"):
+        validate_training_worker_environment(ppo, environ)
+    # --use-critic with --no-offload-train keeps the actor and the critic on the GPU.
+    resident = slime_args(advantage_estimator="ppo", use_critic=True, offload_train=True, **NO_CPU_COPY)
+    finalize_reef_slime_args(resident, ["--use-critic", "--no-offload-train"])
+    validate_training_worker_environment(resident, environ)
+    # Reef's --use-critic offloads a grpo trainer, as SAO's imo_answerbench example does, with the CPU copy.
+    offloaded = slime_args()
+    finalize_reef_slime_args(offloaded, ["--use-critic"])
+    assert offloaded.offload_train is True
+    validate_training_worker_environment(offloaded, environ)
 
 
 @pytest.mark.unit
@@ -186,6 +318,13 @@ def test_slime_args_refuse_what_the_training_component_cannot_run(overrides, ref
 def test_finalize_arguments_rejects_nonpositive_critic_save_interval(interval: int) -> None:
     with pytest.raises(ValueError, match="critic-save-interval"):
         finalize_reef_slime_args(slime_args(critic_save_interval=interval), [])
+
+
+@pytest.mark.unit
+def test_finalize_arguments_refuses_no_load_optim() -> None:
+    # Each job's driver loads the latest checkpoint, so the flag would restart Adam at every job.
+    with pytest.raises(ValueError, match="remove --no-load-optim"):
+        finalize_reef_slime_args(slime_args(), ["--no-load-optim"])
 
 
 @pytest.mark.unit
@@ -200,7 +339,7 @@ def test_finalize_arguments_requires_save(save: str | None) -> None:
 @pytest.mark.parametrize("interval", [0, -1])
 def test_checkpoint_preflight_preserves_invalid_interval_for_validation(tmp_path, interval: int) -> None:
     from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
-    from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionConfig
+    from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings
 
     args = SlimeArguments(
         save_hf=str(tmp_path / "hf" / "{rollout_id}"),
@@ -212,13 +351,13 @@ def test_checkpoint_preflight_preserves_invalid_interval_for_validation(tmp_path
         critic_save_interval=interval,
     )
     with pytest.raises(ValueError, match="critic_save_interval"):
-        prepare_checkpoint_storage(args, RetentionConfig())
+        prepare_checkpoint_storage(args, RetentionSettings())
     assert not (tmp_path / "megatron").exists()
 
 
 @pytest.mark.unit
 def test_slime_parses_tensor_parallel_arguments_without_the_workers_cuda_variable(monkeypatch) -> None:
-    """Megatron's check wants CUDA_DEVICE_MAX_CONNECTIONS=1 in the parsing process: the HTTP service and each driver."""
+    """Megatron's check wants CUDA_DEVICE_MAX_CONNECTIONS=1 in the parsing process: the Reef server and each driver."""
     from reef.train.slime_backend.reef_adapters import slime_arguments, startup
     from reef.train.slime_backend.reef_adapters.megatron import hf_arguments
 
@@ -231,8 +370,84 @@ def test_slime_parses_tensor_parallel_arguments_without_the_workers_cuda_variabl
         return argparse.Namespace()
 
     monkeypatch.delenv("CUDA_DEVICE_MAX_CONNECTIONS", raising=False)
-    monkeypatch.setitem(sys.modules, "slime.utils.arguments", SimpleNamespace(parse_args=parse_args))
+    monkeypatch.setitem(
+        sys.modules, "slime.utils.arguments", SimpleNamespace(parse_args=parse_args, configure_logger=lambda: None)
+    )
     monkeypatch.setattr(hf_arguments, "add_hf_architecture_arguments", lambda arguments: list(arguments))
     monkeypatch.setattr(slime_arguments, "finalize_reef_slime_args", lambda args, arguments: None)
     startup.parse_slime_args(["--tensor-model-parallel-size=4"])
     assert seen == ["1"]
+
+
+@pytest.mark.unit
+def test_slimes_logger_and_faulthandler_keep_the_process_stderr_after_the_parse(monkeypatch, capfd) -> None:
+    """Slime configures its logger in the parse, and Megatron enables faulthandler on import: both outlive it."""
+    from reef.train.slime_backend.reef_adapters import slime_arguments, startup
+    from reef.train.slime_backend.reef_adapters.megatron import hf_arguments
+
+    streams = []
+    descriptors = []
+
+    def parse_args(add_custom_arguments):
+        descriptors.append(sys.stderr.fileno())
+        print("parsed", file=sys.stderr)
+        return argparse.Namespace()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "slime.utils.arguments",
+        SimpleNamespace(parse_args=parse_args, configure_logger=lambda: streams.append(sys.stderr)),
+    )
+    monkeypatch.setattr(hf_arguments, "add_hf_architecture_arguments", lambda arguments: list(arguments))
+    monkeypatch.setattr(slime_arguments, "finalize_reef_slime_args", lambda args, arguments: None)
+    startup.parse_slime_args(["--num-rollout=1"])
+    assert streams == [sys.stderr]
+    assert descriptors == [sys.stderr.fileno()]
+    assert "parsed" in capfd.readouterr().err
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("size", [None, 0, -1, True])
+def test_fixed_batching_requires_a_positive_microbatch_size(size) -> None:
+    with pytest.raises(ValueError, match="Fixed batching needs a positive micro_batch_size"):
+        SlimeArguments(use_dynamic_batch_size=False, micro_batch_size=size)
+
+
+@pytest.mark.unit
+def test_slimes_refusal_of_the_arguments_is_a_value_error_with_its_message(monkeypatch, capsys) -> None:
+    from reef.train.slime_backend.reef_adapters import slime_arguments, startup
+    from reef.train.slime_backend.reef_adapters.megatron import hf_arguments
+
+    def refuse_with(failure: BaseException):
+        def parse_args(add_custom_arguments):
+            parser = argparse.ArgumentParser(prog="slime")
+            parser.add_argument("--rollout-batch-size", type=int, required=True)
+            if isinstance(failure, SystemExit):
+                parser.parse_args(sys.argv[1:])
+            raise failure
+
+        return parse_args
+
+    monkeypatch.setattr(hf_arguments, "add_hf_architecture_arguments", lambda arguments: list(arguments))
+    monkeypatch.setattr(slime_arguments, "finalize_reef_slime_args", lambda args, arguments: None)
+    argv = list(sys.argv)
+    # The Reef server parses each job's arguments: a missing required flag must not exit the server.
+    monkeypatch.setitem(
+        sys.modules,
+        "slime.utils.arguments",
+        SimpleNamespace(parse_args=refuse_with(SystemExit(2)), configure_logger=lambda: None),
+    )
+    with pytest.raises(ValueError, match=r"Slime's parser refused the arguments: .*--rollout-batch-size"):
+        startup.parse_slime_args(["--num-rollout=1"])
+    assert sys.argv == argv
+    # The parser's own message still reaches stderr.
+    assert "--rollout-batch-size" in capsys.readouterr().err
+    assertion = AssertionError("please set --num-rollout or --num-epoch")
+    monkeypatch.setitem(
+        sys.modules,
+        "slime.utils.arguments",
+        SimpleNamespace(parse_args=refuse_with(assertion), configure_logger=lambda: None),
+    )
+    with pytest.raises(ValueError, match=r"Slime refused the arguments: please set --num-rollout"):
+        startup.parse_slime_args(["--rollout-batch-size=1"])
+    assert sys.argv == argv

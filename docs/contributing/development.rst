@@ -1,59 +1,137 @@
 Development
 ===========
 
-:For: contributors
-:Before you start: a Reef checkout
-:You will have: a development environment with the checks that run in CI
+This page sets up a checkout of Reef and checks your change before review. At the end you have a Python environment
+that runs Reef's tests from your checkout. Use the
+`codebase map <https://github.com/Human-Agent-Society/reef/blob/main/reef/README.md>`__ to find the owning package.
+
+You need:
+
+- Python 3.12 or newer, and ``uv``. CI uses 3.12.
+- Git LFS, for the artifact and checkpoint tests.
+- Node.js 22, only to check the documentation.
+- A GPU only for work on Slime or on a real engine.
 
 Setup
 -----
 
+Run these steps from the repository root. With an existing ``.venv``, skip step 2.
+
+.. container:: steps
+
+   #. Get the submodules, which include ``reef-client``:
+
+      .. code:: bash
+
+         git submodule update --init --recursive
+
+   #. Create the environment:
+
+      .. code:: bash
+
+         uv venv --python 3.12
+
+   #. Activate it, and install Reef, its development tools and ``reef-client``:
+
+      .. code:: bash
+
+         source .venv/bin/activate
+         uv pip install -e ".[dev]" -e ./third_party/reef-client
+
+   #. Install the Git hooks, which check each commit:
+
+      .. code:: bash
+
+         pre-commit install
+
+   #. Run one test file to check the environment:
+
+      .. code:: bash
+
+         .venv/bin/python -m pytest tests/artifact/test_reef_artifacts.py -q
+
+      The last line of the output says that every test passed, such as ``25 passed in 0.68s``.
+
+For Slime work, use the supported environment in
+`docker/README.md <https://github.com/Human-Agent-Society/reef/blob/main/docker/README.md>`__
+and install its dependencies:
+
 .. code:: bash
 
-   git submodule update --init --recursive
-   python -m venv .venv
-   source .venv/bin/activate
-   pip install -e ".[dev]" -e ./third_party/reef-client
-   pip install --no-deps --group runtime
-   pre-commit install
+   uv pip install -e ".[slime]"
+   uv pip install --no-deps --group runtime
 
-The ``runtime`` dependency group installs the reviewed training-runtime commit.
-Keep ``--no-deps`` in this command because GPU development uses the
-CUDA-compatible dependencies already installed in the container.
-
-Package responsibilities
-------------------------
-
-- The ``slime`` extra installs the Python-side dependencies used by
-  ``reef/train/slime_backend/``; the ``runtime`` dependency group pins the
-  training runtime itself.
-- ``reef-client`` is a separate distribution maintained at
-  `Human-Agent-Society/reef-client <https://github.com/Human-Agent-Society/reef-client>`__.
-  It implements Reef's wire protocol using only the standard library, does not
-  import ``reef``, and does not ship in the ``reef`` wheel. The harness in
-  ``recipes/basic/`` talks to Reef through it.
-
-Package ownership and repository-level homes are in `Codebase structure
-<codebase-structure.rst>`__.
-
-Run entry points as modules or scripts:
-
-.. code:: bash
-
-   python -m reef.service.deploy --help
-   recipes/basic/run.sh
+The ``slime`` extra supplies adapter dependencies; ``runtime`` pins Slime.
+Keep ``--no-deps`` to preserve the container's CUDA-compatible stack.
 
 Checks
 ------
 
+Activate ``.venv`` and start with the smallest test that exercises the change. Give pytest its file, as in the last
+step of `Setup`_. The `test layout check
+<https://github.com/Human-Agent-Society/reef/blob/main/.github/scripts/check_test_layout.py>`__ says which directory owns a behavior. Keep test files in ``tmp_path`` and allocate ports dynamically.
+
+Before requesting review for Python changes, run:
+
 .. code:: bash
 
    pre-commit run --all-files
-   PYTHONPATH=.:third_party/reef-client uv run \
-     --with pytest \
-     --with aiohttp \
-     --with huggingface_hub \
-     pytest tests/reef_service -q
+   .venv/bin/python -m mypy
+   GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+     .venv/bin/python -m pytest tests/ -n 8
 
-Keep provider request bodies unchanged and preserve scenario isolation. A change
-to a public interface also needs a contract test.
+The full suite needs the training packages, but no GPU. CI installs a CPU build of torch, Ray, and Slime without its
+dependencies. For the same environment, follow the install steps of the job ``test-suites`` in the
+`CI workflow <https://github.com/Human-Agent-Society/reef/blob/main/.github/workflows/ci.yml>`__.
+
+Generated pages
+---------------
+
+Scripts write some reference pages and the layer diagram from the code. Do not edit these by hand. The tests of
+``tests/contributing/`` fail when one is out of date, and name the command that writes it again. Commit its output.
+
+Integration checks
+------------------
+
+Hosted-provider tests under `tests/smoke/
+<https://github.com/Human-Agent-Society/reef/tree/main/tests/smoke>`__
+list their opt-in variables and credential requirements.
+For real inference engines, follow `Test a serving runtime
+<../developer-guide/production-interfaces.rst#serving-runtime>`__.
+These checks require their own environments; the CPU suite does not validate
+real engine behavior.
+
+Documentation
+-------------
+
+Use Node.js 22. Run these commands from the repository root.
+
+.. code:: bash
+
+   cd docs/site
+   npm ci
+   npm run check:docs
+   npm run lint
+   npm run build
+
+The checks validate links and documented contracts. Inspect changed pages
+with ``npm run dev`` after editing their structure or layout.
+
+When a check fails
+------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 45 55
+
+   * - You see
+     - Do this
+   * - A test fails only in the parallel run
+     - Run it with ``-n 0``. Each test must pass alone and in any order.
+   * - An import error for ``torch``, ``ray`` or ``slime``
+     - Install the training packages (`Checks`_), or run only the test files of your change.
+   * - A Git LFS test fails only on your machine
+     - Set ``GIT_CONFIG_GLOBAL`` and ``GIT_CONFIG_SYSTEM`` to ``/dev/null``, as in `Checks`_.
+
+Next, `find where your change belongs <codebase-structure.rst>`__, and open a pull request as `CONTRIBUTING.md
+<https://github.com/Human-Agent-Society/reef/blob/main/CONTRIBUTING.md#make-a-pull-request>`__ says.

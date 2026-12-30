@@ -6,10 +6,10 @@ run reaches the runner with its tree (``test_terminus_run.py``) and
 that Harbor accepts what the runner builds (``test_terminus_agent.py``) —
 runs in CI.
 
-    REEF_REAL_TERMINUS_TASK=recipes/basic/harbor \\
+    REEF_REAL_TERMINUS_TASK=recipes/basic/examples/arithmetic/harbor \\
     REEF_REAL_TERMINUS_MODEL=openai/gpt-4o \\
     OPENAI_API_KEY=... \\
-    python -m pytest tests/smoke/test_real_terminus.py
+    python -m pytest tests/recipes/meta_harness/test_real_terminus.py
 """
 
 from __future__ import annotations
@@ -19,12 +19,12 @@ import os
 from pathlib import Path
 
 import pytest
-from reef_terminus.trajectory import read_trials
+from reef_terminus.trajectory import TrialReader
 from tests.support.harness_render import write_rendered
 
 from reef.harness.adapters import get_adapter
-from reef.harness.tasks.model_binding import ModelBinding
-from reef.harness.tree import HarnessTree
+from reef.harness.runs.model_binding import ModelBinding
+from reef.harness.tree.tree import HarnessTree
 
 MODEL = os.environ.get("REEF_REAL_TERMINUS_MODEL", "")
 TASK = os.environ.get("REEF_REAL_TERMINUS_TASK", "")
@@ -62,7 +62,7 @@ def test_real_terminus_runs_a_task_and_reports_a_verifier_reward(tmp_path: Path,
 
     slug = trial_slug(TASK)
     assert sorted(sessions.glob("*.json")) == [sessions / f"{slug}.json"]
-    events = read_trials(sessions)
+    events = TrialReader()(sessions)
     assert events and events[0]["type"] == "verifier"
     # The verifier has to have run. Accepting an empty reward here would let
     # this pass on a run whose container never built.

@@ -1,19 +1,23 @@
-"""Fakes of the Slime job runner's worker groups and storage, for CPU tests of ``SlimeJobRunner``."""
+"""Fakes of the Slime job runner's worker groups and storage, for CPU tests of ``SlimeJobRunner``, and the stubs with
+which Slime's argument module imports on a CPU host."""
 
 from __future__ import annotations
 
+import importlib.machinery
 import json
+import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
 
-from reef.train.component import JobStatus, TrainingComponent
+from reef.core.training_jobs import JobStatus
+from reef.train.component import TrainingComponent
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import TrainingBatchProcessor
-from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionConfig
+from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings
 
 
 class FakeTrainGroup:
@@ -39,6 +43,7 @@ class FakeTrainGroup:
         self.lora = lora
         self.megatron_root = megatron_root
         self.rank_metrics = [{}] if rank_metrics is None else rank_metrics
+        self.world_size = len(self.rank_metrics)
         self.release_error = release_error
         self.train_calls: list[tuple[int, Any]] = []
         self.saved: list[tuple[int, bool]] = []
@@ -83,7 +88,10 @@ class RecordingBatchProcessor(TrainingBatchProcessor):
     """Keeps each job's rollout data instead of splitting it across data-parallel ranks."""
 
     def __init__(self) -> None:
-        super().__init__(SlimeArguments(custom_rollout_data_keys=(), reef_rollout_tensor_dtypes={}), {"dp_size": 1})
+        super().__init__(
+            SlimeArguments(custom_rollout_data_keys=(), reef_rollout_tensor_dtypes={}, use_dynamic_batch_size=True),
+            {"dp_size": 1, "vpp_size": 1},
+        )
         self.calls: list[dict[str, Any]] = []
 
     def prepare_external_train_data(self, data):
@@ -92,17 +100,18 @@ class RecordingBatchProcessor(TrainingBatchProcessor):
 
 
 def checkpoint_storage(
-    root: Path, *, critic_root: Path | None = None, critic_save_interval: int = 1
+    root: Path, *, critic_root: Path | None = None, critic_save_interval: int = 1, saves_optimizer: bool = True
 ) -> CheckpointStorage:
     """Checkpoint storage over ``root/hf/{rollout_id}`` and ``root/megatron`` that every test checkpoint fits.
 
     Each asset measures one byte and the filesystem reports a terabyte free,
     so admission never blocks and retention never deletes a checkpoint.
+    ``saves_optimizer`` is false for a run with ``--no-save-optim``.
     """
     source = root / "source-hf"
     source.mkdir(parents=True, exist_ok=True)
     return CheckpointStorage(
-        RetentionConfig(max_storage_bytes=1 << 30, min_free_space_bytes=0),
+        RetentionSettings(max_storage_bytes=1 << 30, min_free_space_bytes=0),
         hf_template=str(root / "hf" / "{rollout_id}"),
         megatron_root=root / "megatron",
         critic_root=critic_root,
@@ -110,7 +119,40 @@ def checkpoint_storage(
         measure=lambda path: 1,
         disk_usage=lambda path: SimpleNamespace(total=1 << 40, free=1 << 40),
         critic_save_interval=critic_save_interval,
+        saves_optimizer=saves_optimizer,
     )
+
+
+def install_slime_parser_stubs() -> None:
+    """Stub the GPU-only modules that ``slime.utils.arguments`` imports at module scope.
+
+    Only genuinely missing modules are stubbed (mirrors
+    ``test_sao_configs._install_slime_parser_stubs``); inside the full Slime
+    image the real modules win.
+    """
+    stubs: dict[str, dict[str, object]] = {
+        "sglang": {},
+        "sglang.srt": {},
+        "sglang.srt.server_args": {"ServerArgs": type("ServerArgs", (), {})},
+        "sglang_router": {},
+        "sglang_router.launch_router": {"RouterArgs": type("RouterArgs", (), {})},
+        "wandb": {},
+    }
+    for name, attrs in stubs.items():
+        if name in sys.modules:
+            continue
+        try:
+            __import__(name)
+        except ImportError:
+            module = ModuleType(name)
+            # A bare ModuleType has __spec__ set to None, and these stubs
+            # stay in sys.modules after the test that installed them. Later
+            # code that asks the import system about the name then fails:
+            # importing peft reaches accelerate, which looks up wandb this way.
+            module.__spec__ = importlib.machinery.ModuleSpec(name, loader=None)
+            for attr, value in attrs.items():
+                setattr(module, attr, value)
+            sys.modules[name] = module
 
 
 def finished(component: TrainingComponent, job_id: str) -> JobStatus:

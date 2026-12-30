@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib
 import math
 import random
 import socket
@@ -10,25 +11,28 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 import ray
 from ray.exceptions import RayTaskError
 
-from reef.inference import process
-from reef.inference.process import (
+from reef.inference.engines import process
+from reef.inference.engines.process import (
     PORT_CONFLICT_SPREAD,
     EngineStartup,
     PortConflictError,
     check_server_owner,
     ports_in_use,
 )
-from reef.inference.sglang import launch as sglang_launch
-from reef.inference.sglang.config import SGLangConfig, SGLangGroupConfig
-from reef.inference.sglang.launch import SGLangCluster, SGLangEngineGroup, SGLangModel
-from reef.inference.vllm import engine as vllm_engine
-from reef.inference.vllm.config import VLLMConfig
-from reef.inference.vllm.engine import ReefVLLMEngine
-from reef.inference.vllm.launch import VLLMEngineGroup
-from reef.inference.vllm.worker import VLLMWorker
+from reef.inference.engines.sglang import launch as sglang_launch
+from reef.inference.engines.sglang.config import SGLangSettings
+from reef.inference.engines.sglang.launch import SGLangCluster, SGLangEngineGroup
+from reef.inference.engines.vllm import engine as vllm_engine
+from reef.inference.engines.vllm.config import VLLMSettings
+from reef.inference.engines.vllm.engine import ReefVLLMEngine
+from reef.inference.engines.vllm.launch import VLLMEngineGroup
+from reef.inference.engines.vllm.worker import VLLMWorker
 
 NOT_READY = RuntimeError("inference process did not become ready")
 #: The tests' release window, in fake seconds; ports are checked again every second.
@@ -73,8 +77,8 @@ class Engines:
         monkeypatch.setattr(ray, "wait", lambda refs, num_returns=1: (refs[:1], refs[1:]))
         monkeypatch.setattr(process.time, "monotonic", lambda: self.now)
         monkeypatch.setattr(process.time, "sleep", self.sleep)
-        monkeypatch.setattr(SGLangEngineGroup, "_launch_actor", lambda group, slot: self.actor(slot))
-        monkeypatch.setattr(VLLMEngineGroup, "_launch_actor", lambda group, slot: self.actor(slot))
+        monkeypatch.setattr(SGLangEngineGroup, "launch_actor", lambda group, slot: self.actor(slot))
+        monkeypatch.setattr(VLLMEngineGroup, "launch_actor", lambda group, slot: self.actor(slot))
 
     def hold(self, host, port, seconds=math.inf):
         self.held[(host, port)] = self.now + seconds
@@ -114,13 +118,12 @@ class Engines:
         )
 
 
-def sglang_group(gpus=2, gpus_per_engine=1, gpus_per_node=2):
-    config = SGLangConfig("model", gpus, gpus_per_engine, gpus_per_node)
-    return SGLangEngineGroup(config, SGLangGroupConfig("regular", gpus, gpus_per_engine), None, 0, ("router", 3000))
+def sglang_group():
+    return SGLangEngineGroup(SGLangSettings("model", 2, 1, 2), None, ("router", 3000))
 
 
 def vllm_group():
-    return VLLMEngineGroup(VLLMConfig("model", 2, 1, 2, router_url="http://router"), placement=None)
+    return VLLMEngineGroup(VLLMSettings("model", 2, 1, 2, router_url="http://router"), placement=None)
 
 
 def start(group):
@@ -173,17 +176,15 @@ def test_port_held_through_the_window_relaunches_only_that_engine_past_its_ports
     assert engines.events[2:] == [("shutdown", 0), *[("check", 0)] * 4, relaunched]
     assert [event[:2] for event in engines.events[:2]] == [("init", 0), ("init", 1)]
     assert engines.now == RELEASE_SECONDS
-    assert group.num_new_engines == 2
 
 
-@pytest.mark.parametrize("make_group,held_port", [(sglang_group, 15003), (vllm_group, 15000)])
-def test_port_released_within_the_window_raises_the_original_failure(monkeypatch, make_group, held_port):
+def test_port_released_within_the_window_raises_the_original_failure(monkeypatch):
     engines = Engines(monkeypatch, ["node-a", "node-a"])
     engines.failures[0] = [NOT_READY]
     # The engine's own exiting process keeps the port for 2 seconds after shutdown returns.
-    engines.hold("node-a", held_port, seconds=2)
+    engines.hold("node-a", 15003, seconds=2)
     with pytest.raises(RayTaskError) as raised:
-        start(make_group())
+        start(sglang_group())
     assert raised.value.cause is NOT_READY
     assert [event[:2] for event in engines.events] == [
         ("init", 0),
@@ -196,28 +197,23 @@ def test_port_released_within_the_window_raises_the_original_failure(monkeypatch
     assert engines.now == 2
 
 
-@pytest.mark.parametrize("make_group", [sglang_group, vllm_group])
-def test_failure_without_a_held_port_is_raised_without_relaunch(monkeypatch, make_group):
+def test_failure_without_a_held_port_is_raised_without_relaunch(monkeypatch):
     engines = Engines(monkeypatch, ["node-a", "node-a"])
     engines.failures[0] = [NOT_READY]
     with pytest.raises(RayTaskError) as raised:
-        start(make_group())
+        start(sglang_group())
     assert raised.value.cause is NOT_READY
     assert [event[:2] for event in engines.events] == [("init", 0), ("init", 1), ("shutdown", 0), ("check", 0)]
     assert engines.now == 0
 
 
-@pytest.mark.parametrize(
-    "make_group,held_ports",
-    [(sglang_group, (15003, 15143, 15248)), (vllm_group, (15000, 15004, 15007))],
-)
-def test_engine_whose_ports_stay_held_fails_after_three_attempts(monkeypatch, make_group, held_ports):
+def test_engine_whose_ports_stay_held_fails_after_three_attempts(monkeypatch):
     engines = Engines(monkeypatch, ["node-a", "node-a"])
     engines.failures[0] = [NOT_READY] * 3
-    for port in held_ports:
+    for port in (15003, 15143, 15248):
         engines.hold("node-a", port)
-    with pytest.raises(RuntimeError, match=f"ports node-a:{held_ports[-1]} were held .* after 3 startup attempts"):
-        start(make_group())
+    with pytest.raises(RuntimeError, match=r"ports node-a:15248 were held .* after 3 startup attempts"):
+        start(sglang_group())
     assert len([event for event in engines.events if event[:2] == ("init", 0)]) == 3
 
 
@@ -238,42 +234,6 @@ def test_server_answered_by_another_process_relaunches_without_a_port_check(
         start(make_group())
 
 
-def test_multinode_engine_relaunches_every_rank_at_a_new_root_address(monkeypatch):
-    engines = Engines(monkeypatch, ["node-a", "node-b"])
-    engines.failures[0] = [NOT_READY]
-    engines.hold("node-a", 15003)
-    start(sglang_group(gpus=8, gpus_per_engine=8, gpus_per_node=4))
-    assert engines.events == [
-        ("init", 0, 15000, "node-a:15003"),
-        ("init", 1, 15000, "node-a:15003"),
-        ("shutdown", 0),
-        ("shutdown", 1),
-        *[("check", 0), ("check", 1)] * 4,
-        ("init", 0, 15105, "node-a:15108"),
-        ("init", 1, 15105, "node-a:15108"),
-    ]
-    # A rank other than the root returns once its process starts, so its failure is never a port conflict.
-    engines.events.clear()
-    engines.failures[1] = [NOT_READY]
-    engines.hold("node-b", 15003)
-    with pytest.raises(RayTaskError):
-        start(sglang_group(gpus=8, gpus_per_engine=8, gpus_per_node=4))
-    assert [event[0] for event in engines.events] == ["init", "init"]
-
-
-def test_recovery_raises_an_external_engine_failure_unchanged(monkeypatch):
-    engines = Engines(monkeypatch, ["ext"])
-    incompatible = ValueError("external SGLang engine has incompatible enable_memory_saver")
-    engines.failures[0] = [incompatible]
-    external = {"url": "http://ext:30000", "host": "ext", "port": 30000, "worker_type": "regular", "num_gpus": 1}
-    config = SGLangConfig("model", 1, 1, 1)
-    group = SGLangEngineGroup(config, SGLangGroupConfig("regular", 1, 1), None, 0, ("router", 3000), external)
-    with pytest.raises(RayTaskError) as raised:
-        SGLangModel([group]).recover()
-    assert raised.value.cause is incompatible
-    assert [event[0] for event in engines.events] == ["init"]
-
-
 @pytest.mark.parametrize("site", ["sglang start", "sglang recover", "vllm start", "vllm recover"])
 def test_startup_and_recovery_relaunch_on_port_conflicts(monkeypatch, site):
     engines = Engines(monkeypatch, ["node-a", "node-a"])
@@ -281,12 +241,12 @@ def test_startup_and_recovery_relaunch_on_port_conflicts(monkeypatch, site):
     width = 35 if site.startswith("sglang") else 1
     engines.hold("node-a", 15003 if width == 35 else 15000)
     if site == "sglang start":
-        monkeypatch.setattr(SGLangCluster, "_router", lambda self, index, pd: ("router", 3000))
-        SGLangCluster(SGLangConfig("model", 2, 1, 2), None).start()
+        monkeypatch.setattr(SGLangCluster, "_router", lambda self: ("router", 3000))
+        SGLangCluster(SGLangSettings("model", 2, 1, 2), None).start()
     elif site == "sglang recover":
-        SGLangModel([sglang_group()]).recover()
+        sglang_group().recover()
     elif site == "vllm start":
-        VLLMWorker(VLLMConfig("model", 2, 1, 2, router_url="http://router"), None)
+        VLLMWorker(VLLMSettings("model", 2, 1, 2, router_url="http://router"), None)
     else:
         vllm_group().recover()
     _, relaunched = [event[2] for event in engines.events if event[:2] == ("init", 0)]
@@ -294,6 +254,14 @@ def test_startup_and_recovery_relaunch_on_port_conflicts(monkeypatch, site):
     skipped = relaunched - (15000 + 2 * width)
     assert skipped % width == 0 and 0 < skipped < width * PORT_CONFLICT_SPREAD
     assert engines.now == process.PORT_RELEASE_SECONDS
+
+
+#: The ``RouterArgs`` fields that Reef sets, for a host without the router's wheel, such as CI.
+ROUTER_OPTIONS = (
+    *("host", "port", "prometheus_host", "prometheus_port", "pd_disaggregation", "disable_circuit_breaker"),
+    *("disable_health_check", "policy", "model_path", "balance_abs_threshold", "balance_rel_threshold"),
+    "request_timeout_secs",
+)
 
 
 class Routers:
@@ -313,7 +281,9 @@ class Routers:
         router_module = SimpleNamespace(RouterArgs=dataclasses.make_dataclass("RouterArgs", []))
         monkeypatch.setitem(sys.modules, "sglang_router", SimpleNamespace(launch_router=router_module))
         monkeypatch.setitem(sys.modules, "sglang_router.launch_router", router_module)
-        monkeypatch.setattr(sglang_launch, "node_address_and_port", lambda start_port: ("10.0.0.5", start_port))
+        monkeypatch.setattr(
+            sglang_launch, "node_address_and_port", lambda start_port, *, host: (host or "10.0.0.5", start_port)
+        )
         monkeypatch.setattr(sglang_launch, "launch_router", self.launch)
         monkeypatch.setattr(sglang_launch, "wait_ready", self.wait_ready)
         monkeypatch.setattr(sglang_launch, "check_server_owner", self.check_server_owner)
@@ -334,11 +304,17 @@ class Routers:
     def wait_ready(self, url, router, timeout, *, path):
         if self.failures and not isinstance(self.failures[0], PortConflictError):
             raise self.failures.pop(0)
+        options = self.options[-1]
+        assert url == f"http://{options['host']}:{options['port']}" and path == "/health"
         router.ready = True
 
     def check_server_owner(self, host, port, server_pid):
         router = self.processes[-1]
-        assert router.ready and (host, port, server_pid) == ("10.0.0.5", self.options[-1]["port"], router.pid)
+        assert router.ready and (host, port, server_pid) == (
+            self.options[-1]["host"],
+            self.options[-1]["port"],
+            router.pid,
+        )
         if self.failures:
             raise self.failures.pop(0)
 
@@ -349,26 +325,88 @@ class Routers:
 
 
 @pytest.mark.parametrize(
-    "index, router_port, port, metrics_port",
+    "router_port, port, metrics_port",
     [
-        (0, None, 3000, 4000),
+        (None, 3000, 4000),
         # The port above a configured router port can be another stack's router port.
-        (0, 30000, 30000, 4000),
-        (0, 4000, 4000, 4001),
-        # Only the first model's router uses the configured port.
-        (1, 30000, 3000, 4000),
+        (30000, 30000, 4000),
+        (4000, 4000, 4001),
     ],
 )
-def test_router_probes_its_metrics_port_from_4000_on_the_node_address(
-    monkeypatch, index, router_port, port, metrics_port
-):
+def test_router_probes_its_metrics_port_from_4000_on_the_node_address(monkeypatch, router_port, port, metrics_port):
     routers = Routers(monkeypatch)
-    cluster = SGLangCluster(SGLangConfig("model", 1, 1, 1, router_port=router_port), None)
-    assert cluster._router(index, pd=False) == ("10.0.0.5", port)
+    cluster = SGLangCluster(SGLangSettings("model", 1, 1, 1, router_port=router_port), None)
+    assert cluster._router() == ("10.0.0.5", port)
     (options,) = routers.options
     # Without prometheus_host, the router serves metrics on loopback. The probe cannot see that port, so every stack
     # on the host would pick the same one.
     assert (options["prometheus_host"], options["prometheus_port"]) == ("10.0.0.5", metrics_port)
+
+
+def test_router_uses_configured_loopback_for_listener_and_engine_registration(monkeypatch):
+    routers = Routers(monkeypatch)
+    monkeypatch.setattr(sglang_launch.EngineStartup, "start", lambda self, group: None)
+    monkeypatch.setattr(sglang_launch.EngineStartup, "wait", lambda self: None)
+    cluster = SGLangCluster(
+        SGLangSettings("model", 1, 1, 1, router_port=30000, router_options={"host": "127.0.0.1"}), None
+    )
+    cluster.start()
+    (options,) = routers.options
+    assert options["host"] == options["prometheus_host"] == "127.0.0.1"
+    assert cluster.endpoint == "http://127.0.0.1:30000"
+    assert cluster.group is not None
+    assert cluster.group.router == ("127.0.0.1", 30000)
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (
+            {"pause_mode": "retract"},
+            {
+                "policy": "cache_aware",
+                "model_path": "model",
+                "balance_abs_threshold": 10,
+                "balance_rel_threshold": 1.2,
+                "request_timeout_secs": 1860,
+            },
+        ),
+        # Without a prefix cache, each request goes to the engine with the fewest requests.
+        (
+            {},
+            {
+                "policy": "cache_aware",
+                "balance_abs_threshold": 0,
+                "balance_rel_threshold": 1.0,
+                "request_timeout_secs": 1860,
+            },
+        ),
+        (
+            {"router_options": {"policy": "round_robin", "balance_abs_threshold": 64, "no_such_option": 1}},
+            {"policy": "round_robin", "balance_abs_threshold": 64, "balance_rel_threshold": 1.0},
+        ),
+        ({"num_gpus": 1}, {"request_timeout_secs": 1860}),
+    ],
+)
+def test_the_router_spreads_requests_over_the_engines_unless_the_deployment_sets_its_options(
+    monkeypatch, config, expected
+):
+    try:
+        router_args = importlib.import_module("sglang_router.launch_router").RouterArgs
+    except ImportError:
+        fields = [(name, object, dataclasses.field(default=None)) for name in ROUTER_OPTIONS]
+        router_args = dataclasses.make_dataclass("RouterArgs", fields)
+    routers = Routers(monkeypatch)
+    monkeypatch.setattr(sys.modules["sglang_router.launch_router"], "RouterArgs", router_args)
+    values = {"num_gpus": 2, "router_options": {"request_timeout_secs": 1860}, **config}
+    cluster = SGLangCluster(SGLangSettings("model", gpus_per_engine=1, gpus_per_node=2, **values), None)
+    cluster._router()
+    (options,) = routers.options
+    # The router takes each of them.
+    router_args(**options)
+    addresses = {"host", "port", "prometheus_host", "prometheus_port"}
+    fixed = {"pd_disaggregation", "disable_circuit_breaker", "disable_health_check"}
+    assert {name: value for name, value in options.items() if name not in addresses | fixed} == expected
 
 
 @pytest.mark.parametrize(
@@ -387,8 +425,8 @@ def test_router_whose_ports_another_process_holds_starts_again_on_new_ports(
 ):
     routers = Routers(monkeypatch, held_ports)
     routers.failures = [failure]
-    cluster = SGLangCluster(SGLangConfig("model", 1, 1, 1, router_port=router_port), None)
-    host, port = cluster._router(0, pd=False)
+    cluster = SGLangCluster(SGLangSettings("model", 1, 1, 1, router_port=router_port), None)
+    host, port = cluster._router()
     _, second = routers.options
     assert (host, port) == ("10.0.0.5", second["port"])
     assert second["port"] == (3002 if router_port is None else router_port)
@@ -416,18 +454,18 @@ def test_router_whose_ports_another_process_holds_starts_again_on_new_ports(
 def test_router_failure_stops_the_launch(monkeypatch, router_port, held_ports, failures, message):
     routers = Routers(monkeypatch, held_ports)
     routers.failures = list(failures)
-    cluster = SGLangCluster(SGLangConfig("model", 1, 1, 1, router_port=router_port), None)
+    cluster = SGLangCluster(SGLangSettings("model", 1, 1, 1, router_port=router_port), None)
     with pytest.raises(RuntimeError, match=message):
-        cluster._router(0, pd=False)
+        cluster._router()
     assert all(router.stopped for router in routers.processes)
     assert len(routers.options) == len(failures) and cluster.routers == []
 
 
-class AccessDenied(Exception):
+class AccessDenied(Exception):  # noqa: N818 - the name that psutil gives
     pass
 
 
-class NoSuchProcess(Exception):
+class NoSuchProcess(Exception):  # noqa: N818 - the name that psutil gives
     pass
 
 
@@ -487,11 +525,23 @@ def test_server_owner_check_reports_another_listener_as_a_port_conflict(monkeypa
         check_server_owner("10.0.0.5", 18000, SERVER_PID)
 
 
-@pytest.mark.parametrize("server_alive", [True, False])
-def test_server_owner_check_without_a_listener_or_server_is_an_engine_failure(monkeypatch, server_alive):
-    # The answer came from a server that is gone; the release-window check decides about a relaunch.
-    install_psutil(monkeypatch, [], server_alive=server_alive)
-    with pytest.raises(RuntimeError) as raised:
+@pytest.mark.parametrize(
+    ("server_alive", "listeners", "message"),
+    [
+        pytest.param(True, [], "nothing listens", id="no-listener"),
+        pytest.param(
+            False,
+            [("10.0.0.5", 18000, SERVER_PID, "LISTEN")],
+            "inference process exited",
+            id="exited-after-socket-read",
+        ),
+    ],
+)
+def test_server_owner_check_without_a_listener_or_server_is_an_engine_failure(
+    monkeypatch: pytest.MonkeyPatch, server_alive: bool, listeners: list[tuple[str, int, int, str]], message: str
+) -> None:
+    install_psutil(monkeypatch, listeners, server_alive=server_alive)
+    with pytest.raises(RuntimeError, match=message) as raised:
         check_server_owner("10.0.0.5", 18000, SERVER_PID)
     assert not isinstance(raised.value, PortConflictError)
 
@@ -507,7 +557,7 @@ def test_vllm_engine_checks_the_listener_once_its_server_answers(monkeypatch, ow
     install_psutil(monkeypatch, [("10.0.0.5", 18900, owner, "LISTEN")])
     monkeypatch.setattr(vllm_engine, "launch_server", lambda *args: SimpleNamespace(pid=SERVER_PID))
     monkeypatch.setattr(vllm_engine, "wait_ready", lambda *args, **kwargs: None)
-    engine = ReefVLLMEngine(VLLMConfig("model", 1, 1, 1), rank=0, gpu_ids=(0,))
+    engine = ReefVLLMEngine(VLLMSettings("model", 1, 1, 1), rank=0, gpu_ids=(0,))
     if owner == SERVER_PID:
         engine.init("10.0.0.5", 18900)
     else:

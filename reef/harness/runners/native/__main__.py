@@ -19,11 +19,11 @@ SUBCOMMANDS = ("serve", "turn", "mount", "status")
 
 
 def _parser() -> argparse.ArgumentParser:
-    from reef.harness.runners.native.serve import DEFAULT_POLL_INTERVAL_S, DEFAULT_TURN_TIMEOUT_S, FOLLOW_MODES
+    from reef.harness.runners.native.serve_types import DEFAULT_POLL_INTERVAL_S, DEFAULT_TURN_TIMEOUT_S, FOLLOW_MODES
 
     parser = argparse.ArgumentParser(prog="reef-native", description="Reef's native coding agent, the serve form.")
     commands = parser.add_subparsers(dest="command", required=True)
-    tree_help = "the pulled tree: the directory that holds native/ and the release file"
+    tree_help = "the pulled tree: the directory that holds native/ and the snapshot file"
 
     serve = commands.add_parser("serve", help="serve an installed tree as a resident process")
     serve.add_argument("--tree", type=Path, required=True, help=tree_help)

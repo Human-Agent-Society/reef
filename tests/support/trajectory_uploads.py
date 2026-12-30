@@ -1,35 +1,32 @@
-"""A recipe that trains uploaded trajectories, and a dispatcher and request bodies for its upload tests."""
+"""A dispatcher with a data store, and the request bodies of trajectory uploads."""
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from aiohttp import ClientResponse
-from aiohttp.test_utils import TestClient
+from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
+from tests.support.runtime_stubs import RecordedJob, RecordingComponent, StubInferenceRuntime, live_objects
 
-from tests.support.runtime_stubs import RecordingComponent
-
-from reef.artifact import DefaultStart, InMemoryRepositoryBackend
-from reef.artifact.repository import RepositoryBackendFactory
+from reef.artifact.backend import ArtifactBackend, DefaultStart
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import ArtifactSources
-from reef.dispatcher import Dispatcher
-from reef.recipe import Recipe
-from reef.record2sample import NoSamples
-from reef.sample2job import Sample2Job
-from reef.service.data_service import DataWorker, data_jobs
-from reef.service.data_transfer import ArchiveWriters
-from reef.service.task_import import DataScenarioStorage
-from reef.storage.sql_coordination import memory_coordination
-from reef.storage.sql_data import SQLiteDataStore
-from reef.storage.sqlite import SQLiteScenarioStorage
-from reef.storage.tasks import LocalTaskFileStore
-from reef.train import JobData, Trainer
-from reef.train.jobs import JobLoop
-from reef.train.pipeline import TrainingPipeline
+from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
+from reef.control.operations.data_transfer import ArchiveWriters
+from reef.control.scenario.live_objects import LiveObjects
+from reef.data.worker import DataWorker
+from reef.deploy.server.startup import data_jobs
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 TOKEN = "upload-test-token"
 HEADERS = {"x-reef-scenario": "s", "Authorization": f"Bearer {TOKEN}"}
@@ -75,90 +72,81 @@ async def upload_trajectories(
     )
 
 
-class UploadJobData(Sample2Job):
-    accepts_trajectories = True
+class UploadComponent(RecordingComponent):
+    """A recording component whose facts start a new scenario from ``start``."""
 
-    def make_job_data(self, samples, data_id):
-        return JobData(data_id, samples)
+    def __init__(self, batches: list[RecordedJob], start: DefaultStart) -> None:
+        super().__init__(batches)
+        self.start = start
 
-
-class RecordOnlyJobData(UploadJobData):
-    accepts_trajectories = False
-
-
-class RenderingSamples(NoSamples):
-    """Renders an uploaded trajectory by marking it, and refuses one whose session is ``bad``."""
-
-    def uploaded_sample(self, trajectory):
-        if trajectory.trajectory["session_id"] == "bad":
-            raise ValueError("it has no agent step")
-        return trajectory.with_training(tokens=[1, 2], loss_mask=[1], rollout_log_probs=[])
-
-
-@dataclass(frozen=True, kw_only=True)
-class UploadRecipe(Recipe):
-    batch_stage: type[Sample2Job] = UploadJobData
-    task_stage: type[NoSamples] = NoSamples
-    batches: list[JobData] = field(default_factory=list)
-    #: The content of a new scenario's root release.
-    start: DefaultStart = field(default_factory=DefaultStart)
-
-    def default_start(self) -> DefaultStart:
+    def stub_default_start(self) -> DefaultStart:
         return self.start
 
-    def build(
-        self,
-        scenario,
-        records,
-        *,
-        algorithm_state=None,
-        experiment_logger=None,
-        task_storage=None,
-        releases=None,
-        samples=None,
-        root=None,
-    ):
-        return Trainer.build(
-            scenario,
-            records,
-            # An uploaded trajectory is one sample, so two uploads make one job's data.
-            pipeline_factory=lambda context: TrainingPipeline(
-                context, record2sample=self.task_stage(), sample2job=self.batch_stage(context, None, 2)
-            ),
-            job_loop=JobLoop(RecordingComponent(self.batches), scenario=scenario),
-            root=root,
-            algorithm_state=algorithm_state,
-            experiment_logger=experiment_logger,
-            training_mode=self.training_mode,
-            task_storage=task_storage,
-            samples=samples,
-        )
+
+def upload_live(batches: list[RecordedJob] | None = None, start: DefaultStart | None = None) -> LiveObjects:
+    """A deployment that trains weights: an ``UploadComponent`` whose jobs go into ``batches`` and whose new scenarios
+    start from ``start``, and a stub runtime that several training scenarios share."""
+    component = UploadComponent([] if batches is None else batches, start or DefaultStart())
+    return live_objects(component, StubInferenceRuntime(shared_by_training_scenarios=True))
 
 
-def dispatcher_for(tmp_path: Path, recipe: Recipe, factory: RepositoryBackendFactory | None = None) -> Dispatcher:
+def install_policy(dispatcher):
+    from reef.storage.data.deleted_items import ItemLifecycle
+
+    class Policy(ItemLifecycle):
+        def archive(self, owner, item_ids):
+            return dispatcher.data.store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    dispatcher.data.store.deleted_items.lifecycle = Policy()
+
+
+def dispatcher_for(
+    tmp_path: Path,
+    factory: ArtifactBackend | None = None,
+    live: LiveObjects | None = None,
+    *,
+    keeps_history: bool = True,
+) -> Dispatcher:
     """A dispatcher with a data store, as deployment assembly builds it; the scenario storage owns the task files.
+    ``live`` holds the runtime and the job components; the dispatcher gets it with the data store. ``upload_live``
+    makes one that trains on requests. The default is no object. A job starts from a training request.
 
-    ``factory`` defaults to an in-memory repository under ``tmp_path``; a test that restarts passes its own.
+    ``factory`` defaults to an in-memory repository under ``tmp_path``; a test that restarts passes its own. Without
+    ``keeps_history``, the scenario storage is in memory, and keeps no commit history.
     """
-    initial = tmp_path / "initial"
-    initial.mkdir(parents=True, exist_ok=True)
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     data = SQLiteDataStore(tmp_path / "data", task_files)
-    storage = SQLiteScenarioStorage(tmp_path / "records", task_files=task_files)
-    dispatcher = Dispatcher(
-        recipe,
+    coordination = memory_coordination()
+    storage = SQLiteScenarioStorage(tmp_path / "records" if keeps_history else None, task_files=task_files, data=data)
+    dispatcher = assemble_dispatcher(
         factory or InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        scenario_storage=DataScenarioStorage(storage, data),
-        record_storage=storage,
-        data_store=data,
-        coordination=memory_coordination(),
-    )
-    # The data service copies the records to record items, as assembly runs it.
+        live=LiveObjects(data_store=data) if live is None else replace(live, data_store=data),
+        scenario_storage=storage,
+        coordination=coordination,
+    ).start()
+    # The data service runs the data jobs, as assembly runs it.
     dispatcher.workers.add(
         DataWorker(
-            dispatcher.queue,
+            dispatcher.coordination.work_queue,
             data_jobs(dispatcher, ArtifactSources.from_setting(()), ArchiveWriters()),
             worker_id="data-test",
         )
     )
     return dispatcher
+
+
+def served(dispatcher: Dispatcher, check: Callable[[TestClient], Awaitable[None]], *, token: str = TOKEN) -> None:
+    """Run ``check`` with a client of the service of ``dispatcher``, which takes ``token``, and then close
+    ``dispatcher``."""
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=token))) as client:
+            await check(client)
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()

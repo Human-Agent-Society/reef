@@ -1,0 +1,31 @@
+# The deployment of the AIME example of GEPA's recipe directory: a pi harness on one served model. Run it from the
+# repository root; README.md in this directory gives the commands. All state stays under recipes/gepa/work/.
+reef:
+  host: 127.0.0.1
+  port: 8900
+  tokens: ["${REEF_TOKEN:?}"]
+  run-dir: recipes/gepa/work/stack
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: recipes/gepa/work/recipe-sources
+  # The Docker container of each round reaches Reef here. On Linux, change this and host: see README.md.
+  recipe-api-url: http://host.docker.internal:8900
+
+harness:
+  adapter: pi
+  state_dir: recipes/gepa/work/harness
+
+evaluation:
+  # The tasks that run at once, each in a Docker container.
+  max-sandboxes: 8
+
+inference:
+  upstream-url: ${REEF_UPSTREAM_URL:?}
+  upstream-api-key: ${REEF_UPSTREAM_API_KEY}
+storage:
+  agent-record-dir: recipes/gepa/work/agent-record
+  artifact-repository: recipes/gepa/work/artifacts.git
+  artifact-work-dir: recipes/gepa/work/artifact-work
+  artifact-cache-dir: recipes/gepa/work/artifact-cache

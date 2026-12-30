@@ -1,14 +1,16 @@
 """Slime's deployment definition and its runtime factory, without GPU imports at discovery.
 
-Slime trains in the HTTP service's process: the runtime factory builds a
+Slime trains in the Reef server's process: the runtime factory builds a
 ``SlimeTrainingComponent`` that owns its Ray session and training workers.
 Serving is not Slime's: the deployment's ``inference`` section configures it
-(``reef.service.deploy.serving``), and an activated checkpoint reaches the
-serving engines as files. Each job runs in a driver of its own, which Slime
-places; Slime's native options in ``training.options`` reach it unread,
+(``reef.deploy.server.serving``), and an activated checkpoint reaches the
+serving engines as files. A job runs in a driver process, which Slime
+places. Slime's native options in ``training.options`` reach it unread,
 including those of the rollout engines that a task job's rollouts call
-(``rollout-num-gpus``, ``colocate``, ``sglang-*``). A distillation teacher runs
-as its own service.
+(``rollout-num-gpus``, ``colocate``, ``sglang-*``); only their relative paths
+become absolute (``arguments.slime_options``). ``training.options`` refuses the training
+hyperparameters (``SLIME_JOB_OPTIONS``): each job's parameters carry them. A
+distillation teacher runs as its own process.
 """
 
 from __future__ import annotations
@@ -18,14 +20,17 @@ import sys
 from collections.abc import Mapping
 from typing import Any
 
-from reef.core.config import config_value, interpolate_config
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.execution.executor.arguments import MANAGED_ENGINE_OPTIONS, native_arguments, normalize_native_options
 from reef.execution.executor.config import role_executor_settings, select_executor
 from reef.execution.processes import http_readiness_command
-from reef.train.algos.registry import loss_family_refs
-from reef.train.component import TrainingComponent, TrainingComponentFactory
+from reef.train.component import TrainingBackendFacts, TrainingComponent, TrainingComponentFactory
 from reef.train.deployment import TrainingDeployment
+from reef.train.slime_backend.arguments import OptionValue, absolute_path, slime_arguments, slime_options
+from reef.train.slime_backend.facts import SlimeFacts
+from reef.train.slime_backend.parameters import SLIME_JOB_OPTIONS
+from reef.train.slime_backend.reef_adapters.train_groups import DEFAULT_TRAIN_TIMEOUT_S
+from reef.train.slime_backend.settings import SlimeSettings
 
 
 def require_ray_roles(config: dict[str, Any], *roles: str, backend: str) -> None:
@@ -37,77 +42,28 @@ def require_ray_roles(config: dict[str, Any], *roles: str, backend: str) -> None
             raise DeployConfigError(f"automatic {backend} training requires execution.{role}.backend: ray")
 
 
-def global_batch_size(options: Mapping[str, Any]) -> int:
-    """Read ``--global-batch-size`` from normalized, resolved Slime ``options``: the samples in one training step.
-
-    The component cuts each job's data into optimizer steps of this size, so
-    the option must be explicit, even when Slime could derive it from
-    ``--num-steps-per-rollout``. The value is a
-    positive int or its decimal string.
-    """
-    value = options.get("global-batch-size")
-    if isinstance(value, str) and value.strip().isdigit():
-        value = int(value)
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise DeployConfigError(
-            f"training.options.global-batch-size must be a positive integer, the samples in one training step; "
-            f"got {value!r}"
-        )
-    return value
-
-
-OptionValue = bool | int | float | str | list["OptionValue"] | dict[str, "OptionValue"] | None
-
-
-def expand_option_references(
-    config: Mapping[str, object], options: Mapping[str, OptionValue]
-) -> dict[str, OptionValue]:
-    """Resolve configuration references in nested native training and inference options."""
-
-    def _expand(value: OptionValue) -> OptionValue:
-        if isinstance(value, str):
-            return interpolate_config(config, value)
-        if isinstance(value, dict):
-            return {key: _expand(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [_expand(item) for item in value]
-        return value
-
-    return {name: _expand(value) for name, value in options.items()}
-
-
-#: The variable that carries the teacher engine's URL to the HTTP service, where Slime trains.
+#: The variable that carries the teacher engine's URL to the Reef server, where Slime trains.
 TEACHER_URL_ENV = "REEF_DISTILL_TEACHER_URL"
 
 
-def slime_arguments(settings: Mapping[str, Any], *, loss_family: str, environ: Mapping[str, str]) -> list[str]:
-    """Adapt the resolved service settings to the pinned Slime parser.
+def teacher_options(settings: Mapping[str, Any], environ: Mapping[str, str]) -> dict[str, OptionValue]:
+    """The options that the teacher engine sets for a distillation family, by name without the family prefix.
 
-    The arguments configure Slime only; the serving engines are the inference
-    section's, and a job's driver adds ``--rollout-num-gpus=0`` to a job that
-    rolls nothing out. References such as
-    ``${reef.model_path}`` in the options resolve against ``settings``, and the
-    teacher's URL comes from ``TEACHER_URL_ENV`` in ``environ``.
+    A job's driver gives each one to the workers as ``--<loss_family>-<name>``. The teacher's URL comes from
+    ``TEACHER_URL_ENV`` in ``environ``. The result is empty without a teacher engine.
     """
-    config = {"reef": dict(settings)}
-    training_options = expand_option_references(config, settings.get("training_backend_options") or {})
-    if settings.get("teacher_model_path"):
-        if not loss_family:
-            raise DeployConfigError("a teacher engine requires a distillation loss family")
-        managed = {
-            f"{loss_family}-teacher-url": environ[TEACHER_URL_ENV],
-            f"{loss_family}-teacher-model-path": settings["teacher_model_path"],
-            f"{loss_family}-teacher-timeout": settings.get("teacher_timeout", 300.0),
-        }
-        if any(name in training_options for name in (*managed, f"{loss_family}-teacher-checkpoint")):
-            raise DeployConfigError("teacher section replaces native teacher URL, model path, timeout and checkpoint")
-        training_options.update(managed)
-    return native_arguments(training_options)
+    if not settings.get("teacher_model_path"):
+        return {}
+    return {
+        "teacher-url": environ[TEACHER_URL_ENV],
+        "teacher-model-path": absolute_path(settings["teacher_model_path"]),
+        "teacher-timeout": settings.get("teacher_timeout", 300.0),
+    }
 
 
-#: The teacher engine's service name; the HTTP service, where Slime trains, reads its endpoint as
+#: The teacher engine's process name; the Reef server, where Slime trains, reads its endpoint as
 #: ``${endpoints.distill-teacher}``.
-TEACHER_SERVICE = "distill-teacher"
+TEACHER_PROCESS = "distill-teacher"
 #: SGLang options the teacher section sets itself or that would change which model it serves.
 TEACHER_RESERVED_OPTIONS = MANAGED_ENGINE_OPTIONS | {
     "tokenizer-path",
@@ -122,8 +78,8 @@ TEACHER_RESERVED_OPTIONS = MANAGED_ENGINE_OPTIONS | {
 }
 
 
-def teacher_service(settings: Mapping[str, Any]) -> dict[str, Any] | None:
-    """The teacher engine as a Ray service with its own GPUs, stopped with its deployment."""
+def teacher_process(settings: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The teacher engine as a process on Ray with its own GPUs, stopped with its deployment."""
     if not settings.get("teacher_model_path"):
         if settings.get("teacher_options"):
             raise DeployConfigError("teacher.options requires teacher.model-path")
@@ -138,7 +94,7 @@ def teacher_service(settings: Mapping[str, Any]) -> dict[str, Any] | None:
     arguments = native_arguments(options, reserved=set(TEACHER_RESERVED_OPTIONS))
     python = os.environ.get("REEF_PYTHON", sys.executable)
     return {
-        "name": TEACHER_SERVICE,
+        "name": TEACHER_PROCESS,
         "executor": "ray",
         "resources": {"num_gpus": size, "num_cpus": 1},
         "endpoint": f"http://{{host}}:{port}",
@@ -156,72 +112,89 @@ def teacher_service(settings: Mapping[str, Any]) -> dict[str, Any] | None:
             str(size),
             *arguments,
         ],
-        "ready": http_readiness_command(python, f"${{endpoints.{TEACHER_SERVICE}}}/health"),
+        "ready": http_readiness_command(python, f"${{endpoints.{TEACHER_PROCESS}}}/health"),
         "ready_timeout": settings["training_ready_timeout"],
     }
 
 
 class SlimeDeployment(TrainingDeployment):
-    """Train each job with Slime in a driver of its own; the inference section serves its activated checkpoints."""
+    """Train each job with Slime in a driver process; the inference section serves its activated checkpoints."""
 
     supports_teacher_engine = True
+    trains_scenario_models = True
     component_type = "reef.train.slime_backend.launch:component_factory"
 
     def prepare(self, config: dict[str, Any], settings: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
-        model = config_value(config, "reef", "model_path")
         require_ray_roles(config, "training", backend="Slime")
         options = normalize_native_options(settings["training_backend_options"])
         native_arguments(options)
-        # Refuse a missing batch size at deploy time; the HTTP service reads it again, resolved.
-        global_batch_size(expand_option_references(config, {"global-batch-size": options.get("global-batch-size")}))
+        hyperparameters = sorted(options.keys() & SLIME_JOB_OPTIONS)
+        if hyperparameters:
+            raise DeployConfigError(
+                f"training.options sets the training hyperparameters {', '.join(hyperparameters)}: set them in the "
+                "parameters.options of each training job"
+            )
         if options.get("use-rollout-routing-replay"):
             raise DeployConfigError(
                 "training.options.use-rollout-routing-replay needs each rollout's routed experts, "
                 "which Reef's served samples do not record"
             )
-        checkpoint = options.get("hf-checkpoint")
-        if checkpoint is not None and (
-            not isinstance(checkpoint, str)
-            or os.path.expanduser(interpolate_config(config, checkpoint).strip()) != model
-        ):
-            raise DeployConfigError("training.options.hf-checkpoint must match inference.model-path")
-        # Resolve/download the model once; Slime and the serving engines read that same path.
-        options["hf-checkpoint"] = "${reef.model_path}"
+        if "hf-checkpoint" in options:
+            # Each scenario names the model that it trains; each job's driver gets it (--hf-checkpoint).
+            raise DeployConfigError(
+                "training.options.hf-checkpoint names a model: name each scenario's model with reef recipe run --model instead"
+            )
         config["reef"].update(training_backend_options=options)
-        # The HTTP service parses Slime's arguments, with Megatron's parser, before it serves its first request.
+        # The Reef server parses Slime's arguments, with Megatron's parser, before it serves its first request.
         config["ready_timeout"] = max(int(config.get("ready_timeout", 30)), int(settings["training_ready_timeout"]))
-        teacher = teacher_service(settings)
+        teacher = teacher_process(settings)
         return () if teacher is None else (teacher,)
 
     def http_environment(self, settings: Mapping[str, Any]) -> Mapping[str, str]:
         if not settings.get("teacher_model_path"):
             return {}
-        return {TEACHER_URL_ENV: f"${{endpoints.{TEACHER_SERVICE}}}"}
+        return {TEACHER_URL_ENV: f"${{endpoints.{TEACHER_PROCESS}}}"}
 
-    def component_config(self, settings: Mapping[str, Any], *, loss_family: str) -> dict[str, Any]:
+    def component_config(self, settings: Mapping[str, Any]) -> dict[str, Any]:
+        """The component config, which names no loss family: each job's driver starts the workers with the loss
+        family of the job's objective.
+
+        The config names no algorithm: the component resolves each job's objective by a built-in name or as a
+        reference. The Slime options are ``training.options``. The config holds no training hyperparameters and no
+        options of an algorithm: each job's parameters give them (``SlimeJobParameters.options`` and
+        ``algorithm_options``). A job's driver sets ``loss-type`` to the family's unless the job's options set it.
+        """
         return {
             "type": self.component_type,
-            "loss_family": loss_family,
-            "recipe": settings["recipe"],
             "ray_address": settings["ray_address"] or os.environ.get("RAY_ADDRESS", ""),
             "namespace": settings["ray_namespace"],
             "execution": dict(settings["execution_config"]),
             "train_timeout_s": settings["train_timeout_s"],
             "settings": {
-                key: settings[key]
-                for key in ("model_path", "training_backend_options", "teacher_model_path", "teacher_timeout")
+                **{key: settings[key] for key in ("model_path", "teacher_model_path", "teacher_timeout")},
+                "training_backend_options": normalize_native_options(settings["training_backend_options"]),
             },
         }
 
 
 class SlimeComponentFactory(TrainingComponentFactory):
-    """Build the Slime training component."""
+    """Build the Slime training component, and state its facts from the same config without Slime's parser."""
 
     kind = SlimeDeployment.component_type
 
+    def facts(self, config: Mapping[str, Any], model_path: str, environ: Mapping[str, str]) -> TrainingBackendFacts:
+        """The ``SlimeFacts`` of the config's training options, with their configuration references resolved.
+
+        The teacher's options state no fact, so the teacher's URL is not read. ``RuntimeConfigError`` for options
+        that state no facts, such as ones without ``hf-checkpoint``.
+        """
+        try:
+            return SlimeFacts.from_arguments(native_arguments(slime_options(config["settings"])))
+        except ValueError as exc:
+            raise RuntimeConfigError(str(exc)) from exc
+
     def __call__(self, config: Mapping[str, Any], model_path: str, environ: Mapping[str, str]) -> TrainingComponent:
-        from reef.train.slime_backend.component import SlimeSettings, SlimeTrainingComponent
-        from reef.train.slime_backend.reef_adapters.train_groups import DEFAULT_TRAIN_TIMEOUT_S
+        from reef.train.slime_backend.component import SlimeTrainingComponent
 
         settings = config["settings"]
         ray_address = config["ray_address"]
@@ -229,13 +202,10 @@ class SlimeComponentFactory(TrainingComponentFactory):
             raise RuntimeConfigError("Slime trains on a Ray cluster: set training.ray-address or RAY_ADDRESS")
         # SlimeSettings checks that the timeout is positive.
         train_timeout_s = config["train_timeout_s"]
-        loss_family = config["loss_family"]
         return SlimeTrainingComponent(
             SlimeSettings(
-                arguments=tuple(slime_arguments(settings, loss_family=loss_family, environ=environ)),
-                # A job's driver is a new process, whose registry holds no family a recipe registered by name.
-                loss_family=loss_family_refs().get(loss_family, loss_family),
-                recipe=config["recipe"],
+                arguments=tuple(slime_arguments(settings)),
+                teacher_options=teacher_options(settings, environ),
                 execution=config["execution"],
                 ray_address=ray_address,
                 namespace=config["namespace"],

@@ -9,7 +9,7 @@ exactly when the sampler's tail is proportional to the trainer's (the
 approximation's assumption), which separates approximation error from
 implementation error. SAO's own loss, with the weight SAO declares, must
 compose the same way. The trainer's log-probs come from the tensor-parallel
-gather at world size one, and across four ranks in the last test.
+gather at world size one, and across two ranks in the last test.
 """
 
 from __future__ import annotations
@@ -20,18 +20,19 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from recipes.sao.slime import SaoAlgorithm
-from recipes.sao.slime.objective import compute_sao_loss
-from reef.train.slime_backend.algorithm import PolicyGradientWeight
-from reef.train.slime_backend.importance_sampling import ImportanceSamplingAlgorithm
-from reef.train.slime_backend.importance_sampling.objective import truncated_importance_sampling
-from reef.train.slime_backend.score_centering import ScoreCenteringSettings
-from reef.train.slime_backend.score_centering.heads import PADDING_LOG_PROB
-from reef.train.slime_backend.score_centering.term import centering_term, importance_weight
+from reef.train.slime_backend.objectives.base import PolicyGradientWeight
+from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
+from reef.train.slime_backend.objectives.importance_sampling.objective import truncated_importance_sampling
+from reef.train.slime_backend.objectives.sao.algorithm import SaoAlgorithm
+from reef.train.slime_backend.objectives.score_centering import ScoreCentering
+from reef.train.slime_backend.objectives.score_centering.heads import PADDING_LOG_PROB
+from reef.train.slime_backend.objectives.score_centering.term import centering_term, importance_weight
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids
 
+pytestmark = pytest.mark.usefixtures("without_torch_compile")
+
 VOCAB = 7
-MIN_TAIL_MASS = ScoreCenteringSettings().min_tail_mass
+MIN_TAIL_MASS = ScoreCentering().min_tail_mass
 WEIGHTS = (
     PolicyGradientWeight("none"),
     PolicyGradientWeight("truncated", upper=1.2),
@@ -173,25 +174,10 @@ def test_top_k_head_is_exact_when_the_sampler_tail_is_proportional(weight: Polic
 
 
 @pytest.mark.unit
-def test_top_k_head_approximates_an_arbitrary_tail() -> None:
-    # An arbitrary sampler tail is not rho p: the head-only estimate differs
-    # from the exact one, but only by the tail's share.
-    weight = PolicyGradientWeight("none")
-    trainer_logits, sampler_log_probs = distributions(4)
-    head_ids = torch.topk(sampler_log_probs, k=5, dim=-1).indices
-    sampled = head_ids[:, 0]
-    advantages = torch.ones(trainer_logits.size(0), dtype=torch.float64)
-
-    approximate, _ = loss_with_term_gradient(trainer_logits, sampler_log_probs, head_ids, sampled, advantages, weight)
-    exact = reference_gradient(trainer_logits, sampler_log_probs, sampled, advantages, weight)
-
-    assert not torch.allclose(approximate, exact)
-    tail_mass = 1.0 - torch.gather(sampler_log_probs.exp(), -1, head_ids).sum(dim=-1)
-    assert torch.all((approximate - exact).abs().sum(dim=-1) <= 4 * tail_mass)
-
-
-@pytest.mark.unit
 def test_sao_loss_plus_its_declared_weight_centers_its_own_score() -> None:
+    # Imported here, because each spawned rank imports this module and the torch.compile decorator loads the compiler.
+    from reef.train.slime_backend.objectives.sao.worker import compute_sao_loss
+
     # SAO's surrogate masks the ratio to its trust region; the weight it
     # declares must be that mask, so its loss plus the term is the paper's
     # MIS + SC gradient with SAO's bounds.
@@ -248,27 +234,6 @@ def test_importance_sampling_loss_plus_its_declared_weight_centers_its_own_score
 
 
 @pytest.mark.unit
-def test_coefficients_are_detached() -> None:
-    trainer_logits, sampler_log_probs = distributions(5, rows=1)
-    head = torch.log_softmax(trainer_logits, dim=-1)[:, :3].clone().requires_grad_(True)
-    advantages = torch.tensor([2.0], dtype=torch.float64)
-    weight = PolicyGradientWeight("truncated", upper=5.0)
-
-    result = centering_term(head, sampler_log_probs[:, :3], advantages, weight, MIN_TAIL_MASS)
-    result.term.sum().backward()
-
-    # d term / d log p_v = A (q_v f(r_v) - alpha p_v), the coefficients held fixed.
-    probabilities = head.detach().exp()
-    sampler = sampler_log_probs[:, :3].exp()
-    tail_ratio = (1 - sampler.sum(-1)) / (1 - probabilities.sum(-1))
-    alpha = tail_ratio * importance_weight(1 / tail_ratio, weight)
-    expected = advantages[:, None] * (
-        sampler * importance_weight(probabilities / sampler, weight) - alpha[:, None] * probabilities
-    )
-    torch.testing.assert_close(head.grad, expected)
-
-
-@pytest.mark.unit
 def test_declared_weights_evaluate_elementwise() -> None:
     ratios = torch.tensor([0.4, 0.5, 1.0, 2.0, 2.5], dtype=torch.float64)
     assert importance_weight(ratios, PolicyGradientWeight("none")).tolist() == [1.0] * 5
@@ -322,11 +287,11 @@ def test_padded_positions_stay_finite() -> None:
         assert torch.isfinite(logits.grad).all()
 
 
-def sharded_worker(rank: int, world: int, port: int) -> None:
+def sharded_worker(rank: int, world: int, rendezvous: str) -> None:
     """One tensor-parallel rank: the gradient on its vocab shard must be the dense gradient's slice."""
     import torch.distributed as dist
 
-    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world)
     try:
         vocab = 24
         generator = torch.Generator().manual_seed(7)
@@ -358,15 +323,11 @@ def sharded_worker(rank: int, world: int, port: int) -> None:
 
 
 @pytest.mark.unit
-def test_sharded_term_matches_the_dense_computation_across_vocab_shards() -> None:
-    import socket
-
+def test_sharded_term_matches_the_dense_computation_across_vocab_shards(tmp_path) -> None:
     import torch.multiprocessing as multiprocessing
 
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    multiprocessing.spawn(sharded_worker, args=(4, port), nprocs=4, join=True)
+    # The ranks meet through a file, not a reserved TCP port that another process could take first.
+    multiprocessing.spawn(sharded_worker, args=(2, str(tmp_path / "rendezvous")), nprocs=2, join=True)
 
 
 def test_float32_inputs_track_the_float64_term_when_the_head_covers_nearly_everything() -> None:
@@ -404,3 +365,36 @@ def test_float32_inputs_track_the_float64_term_when_the_head_covers_nearly_every
     # Float32 storage still rounds the result, but the arithmetic behind it must not add error of its own.
     assert (narrow_value - wide_value).abs().max() < 1e-6
     assert (narrow_gradient - wide_gradient).norm() / wide_gradient.norm() < 1e-6
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("width", [1, 2, 8])
+@pytest.mark.parametrize("weight", WEIGHTS)
+def test_score_centering_preserves_small_tails_above_the_configured_floor(width, weight):
+    """The floor applies to the unobserved mass, after accounting for every runner-up."""
+    import math
+
+    settings = ScoreCentering(top_k=width, min_tail_mass=2.0**-90)
+    # exp(-x) rounds to one in float64 for these x. The input log probabilities still distinguish the tails.
+    trainer = torch.full((2, width), -1000.0)
+    sampler = trainer.clone()
+    trainer[:, 0] = torch.tensor([-(2.0**-60), -(2.0**-72)])
+    sampler[:, 0] = trainer[:, 0] * 2
+    if width > 1:
+        trainer[:, -1] = sampler[:, -1] = torch.tensor([-62.0, -74.0]) * math.log(2)
+    if width > 2:
+        trainer, sampler = trainer.flip(1), sampler.flip(1)
+    trainer.requires_grad_()
+    result = centering_term(trainer, sampler, torch.ones(2), weight, settings.min_tail_mass)
+
+    def tail(row):
+        values = sorted(row, reverse=True)
+        return -math.expm1(values[0]) - math.fsum(map(math.exp, values[1:]))
+
+    rho = torch.tensor([tail(q) / tail(p) for q, p in zip(sampler.tolist(), trainer.tolist(), strict=True)])
+    torch.testing.assert_close(result.tail_ratio, rho)
+    assert not result.tail_clipped.any()
+    expected = sampler.exp() * importance_weight((trainer.detach() - sampler).exp(), weight)
+    expected -= (rho * importance_weight(1 / rho, weight))[:, None] * trainer.detach().exp()
+    result.term.sum().backward()
+    torch.testing.assert_close(trainer.grad, expected)

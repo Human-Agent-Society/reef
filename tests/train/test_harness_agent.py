@@ -1,9 +1,9 @@
-"""The deployment's coding agent in a harness step, and ``AgentMethod``, a method that is a folder of prompts.
+"""The deployment's coding agent in a harness job, and ``AgentMethod``, a method that is a folder of prompts.
 
 The agent is a stand-in for pi: a script that reads its prompt and rules,
 calls the gateway's tools and model route, edits the workspace and writes
 what it saw to ``output/notes.json``. The gateway relays its model call to a
-local stand-in upstream. Tasks run the fake pi of ``harness_steps``.
+local stand-in upstream. Tasks run the fake pi of ``harness_jobs``.
 """
 
 from __future__ import annotations
@@ -13,24 +13,33 @@ import sys
 import textwrap
 import threading
 from collections.abc import Iterator
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from tests.support.harness_jobs import (
+    IdleMethod,
+    TreeArtifacts,
+    build_harness_backend,
+    harness_component,
+    harness_jobs,
+)
 from tests.support.harness_service import backend_step
-from tests.support.harness_steps import TreeReleases, build_harness_backend, harness_recipe
+from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER, StandInRemoteExecutor
 
 from reef.core.plugins import PluginConfigError
-from reef.execution.sandbox.e2b import E2BExecutor
-from reef.execution.sandbox.modal import ModalExecutor
-from reef.execution.sandbox.process import LocalExecutor, SandboxExecutor, SandboxUnavailable
+from reef.execution.sandbox.bwrap import BwrapExecutor
+from reef.execution.sandbox.e2b.executor import E2BExecutor
+from reef.execution.sandbox.modal.executor import ModalExecutor
+from reef.execution.sandbox.process import LocalExecutor, SandboxUnavailableError
 from reef.execution.sandbox.remote import deployment_owner
-from reef.harness.tasks.model_binding import ModelBinding
-from reef.recipe.errors import RecipeConfigError
-from reef.train.harness_backend import AgentMethod
+from reef.execution.sandbox.seatbelt import SeatbeltExecutor
+from reef.harness.runs.model_binding import ModelBinding
+from reef.protocol.training.job_data import JobData
+from reef.train.harness_backend.agent.method import AgentMethod
 from reef.train.harness_backend.agent.settings import AgentSettings, agent_settings
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import JobData
 
 FAKE_AGENT = textwrap.dedent(
     """\
@@ -127,14 +136,14 @@ def agent_backend(tmp_path: Path, upstream: Upstream, mode: str = ""):
     binary.chmod(0o755)
     binary.with_name("mode").write_text(mode)
     method = AgentMethod.from_config({"prompts": str(method_folder(tmp_path)), "model": "proposer"})
-    recipe = harness_recipe(
+    jobs, live = harness_jobs(
         tmp_path,
         method,
         agent=AgentSettings("pi", LocalExecutor(), 60.0, str(binary)),
         models={"proposer": ModelBinding(base_url=upstream.base_url, model="proposer-model", api_key="k")},
     )
-    releases = TreeReleases(recipe.seed)
-    return build_harness_backend(recipe, "demo", releases)
+    artifacts = TreeArtifacts(jobs.seed)
+    return build_harness_backend(jobs, live, "demo", artifacts)
 
 
 def test_the_agent_edits_the_workspace_through_its_tools_and_its_notes_become_the_steps(
@@ -146,24 +155,24 @@ def test_the_agent_edits_the_workspace_through_its_tools_and_its_notes_become_th
     seen = notes["seen"]
     assert first.artifact is not None and first.metrics["method_summary"] == "Added the marker to the rules."
     assert notes["agent"]["exit_code"] == 0 and "dropped" not in json.dumps(notes["agent"])
-    # Reef's protocol rules come before the method's own, with the step and the history filled in.
+    # Reef's protocol rules come before the method's own, with the job and the history filled in.
     assert seen["prompt"] == "Step 1: improve the rules. The history is at ../../history.\n"
-    assert "Reef runs you in step 1" in seen["rules"] and seen["rules"].endswith("Prefer small edits.\n")
+    assert "Reef runs you in job 1" in seen["rules"] and seen["rules"].endswith("Prefer small edits.\n")
     assert seen["skill"] and seen["tools"] == ["check", "evaluate"]
-    assert seen["outside"][0] == 400 and "outside the step's workspace" in seen["outside"][1]["error"]
+    assert seen["outside"][0] == 400 and "outside the job's workspace" in seen["outside"][1]["error"]
     assert seen["check"] == [200, {"passed": True, "problems": []}]
     (task_run,) = seen["evaluate"][1]["runs"]
     assert (
         seen["evaluate"][0] == 200 and task_run["score"] == 1.0 and task_run["directory"].startswith("../../history/")
     )
-    # The model call went to the method's binding, metered and recorded with the step.
+    # The model call went to the method's binding, metered and recorded with the job.
     assert seen["model"][0] == 200 and upstream.requests[0]["body"]["model"] == "proposer-model"
-    step_dir = Path(first.metrics["step_record"])
-    calls = json.loads((step_dir / "calls.json").read_text())
+    job_dir = Path(first.metrics["step_record"])
+    calls = json.loads((job_dir / "calls.json").read_text())
     assert [call["source"] for call in calls] == ["agent"] and calls[0]["model"] == "proposer-model"
-    assert (step_dir / "output" / "agent-session.jsonl").is_file()
+    assert (job_dir / "output" / "agent-session.jsonl").is_file()
     assert HarnessState.from_json(first.state).method_files == {"memory.md": "tried the marker\n"}
-    # The next step continues from state/, with the resume prompt.
+    # The next job continues from state/, with the resume prompt.
     second = backend_step(backend, JobData("demo:2", ()), first.state)
     assert second.metrics["method_notes"]["seen"]["prompt"] == "Step 2: continue from state/.\n"
 
@@ -182,59 +191,105 @@ def test_a_method_folder_needs_a_start_prompt(tmp_path: Path) -> None:
         AgentMethod.from_config({"prompts": str(folder)})
 
 
-def test_a_method_that_runs_an_agent_needs_evolution_agent(tmp_path: Path) -> None:
-    method = AgentMethod.from_config({"prompts": str(method_folder(tmp_path))})
-    with pytest.raises(RecipeConfigError, match=r"AgentMethod runs a coding agent: set evolution\.agent"):
-        harness_recipe(tmp_path, method)
+def test_a_method_that_runs_an_agent_needs_harness_agent(tmp_path: Path) -> None:
+    """A job whose method runs a coding agent fails its check on a deployment without ``harness.agent``."""
+    jobs, live = harness_jobs(tmp_path, IdleMethod())
+    component = harness_component(live)
+    settings = replace(
+        jobs.settings,
+        method={
+            "module": "reef.plugins.training_backend:AgentMethod",
+            "config": {"prompts": str(method_folder(tmp_path))},
+        },
+    )
+    with pytest.raises(ValueError, match=r"AgentMethod runs a coding agent: set harness\.agent"):
+        component.job_objects(settings)
 
 
 def test_agent_settings_choose_the_adapter_and_the_isolation(monkeypatch, tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
-    assert agent_settings(None, {}, state_dir=state_dir) is None
-    settings = agent_settings({"sandbox": "none", "timeout_s": 60}, {}, state_dir=state_dir)
+    none = {"provider": "none"}
+    assert agent_settings(None, none, {}, state_dir=state_dir) is None
+    settings = agent_settings({"timeout_s": 60}, none, {}, state_dir=state_dir)
     assert settings is not None and isinstance(settings.executor, LocalExecutor)
     assert (settings.adapter, settings.binary, settings.timeout_s) == ("pi", None, 60.0)
-    claude = agent_settings({"sandbox": "none", "adapter": "claude", "binary": "/opt/claude"}, {}, state_dir=state_dir)
+    claude = agent_settings({"adapter": "claude", "binary": "/opt/claude"}, none, {}, state_dir=state_dir)
     assert claude is not None and (claude.adapter, claude.binary) == ("claude", "/opt/claude")
-    unset = agent_settings({}, {"REEF_AGENT_SANDBOX": "none"}, state_dir=state_dir)
-    assert unset is not None and isinstance(unset.executor, LocalExecutor)
-    # The variable's old name would be ignored, and the agent run with another isolation: it is refused.
-    with pytest.raises(ValueError, match="set REEF_AGENT_SANDBOX instead"):
-        agent_settings({}, {"REEF_PROPOSER_SANDBOX": "none"}, state_dir=state_dir)
-    with pytest.raises(ValueError, match="one of 'bwrap', 'e2b', 'modal', 'none'"):
-        agent_settings({"sandbox": "docker"}, {}, state_dir=state_dir)
-    with pytest.raises(ValueError, match="positive number"):
-        agent_settings({"timeout_s": 0}, {}, state_dir=state_dir)
-    # E2B: the key from the section, else the environment; none at all is refused at startup.
-    with pytest.raises(ValueError, match=r"sandbox is e2b, but .*E2B_API_KEY"):
-        agent_settings({"sandbox": "e2b"}, {}, state_dir=state_dir)
+    # The sandbox and its options are in sandbox.harness-agent, not in harness.agent.
+    with pytest.raises(
+        ValueError, match=r"not sandbox: the agent's sandbox and its options are in sandbox\.harness-agent"
+    ):
+        agent_settings({"sandbox": "none"}, None, {}, state_dir=state_dir)
+    monkeypatch.setattr("reef.train.harness_backend.agent.settings.host_sandbox", lambda: BwrapExecutor)
+    with pytest.raises(ValueError, match="one of 'host', 'none', 'e2b', 'modal'"):
+        agent_settings({}, {"provider": "docker"}, {}, state_dir=state_dir)
+    # The host's sandbox has one name on every host: bwrap and seatbelt are refused at startup.
+    with pytest.raises(ValueError, match="one of 'host', 'none', 'e2b', 'modal'"):
+        agent_settings({}, {"provider": "seatbelt"}, {}, state_dir=state_dir)
+    with pytest.raises(ValueError, match="options only with a cloud provider"):
+        agent_settings({}, {"provider": "host", "e2b_template": "mine"}, {}, state_dir=state_dir)
+    with pytest.raises(ValueError, match=r"harness\.agent\.timeout-s must be a positive number"):
+        agent_settings({"timeout_s": 0}, none, {}, state_dir=state_dir)
+    hyphens = agent_settings({"timeout-s": 60}, none, {}, state_dir=state_dir)
+    assert hyphens is not None and hyphens.timeout_s == 60.0
+    with pytest.raises(ValueError, match=r"harness\.agent names timeout-s twice"):
+        agent_settings({"timeout-s": 60, "timeout_s": 60}, none, {}, state_dir=state_dir)
+    # E2B: the key from the options, else the environment; none at all is refused at startup.
+    with pytest.raises(ValueError, match=r"provider is e2b, but .*E2B_API_KEY"):
+        agent_settings({}, {"provider": "e2b"}, {}, state_dir=state_dir)
     monkeypatch.setattr(E2BExecutor, "preflight", lambda self: None)  # the e2b package is an extra
-    remote = agent_settings({"sandbox": "e2b", "timeout_s": 900}, {"E2B_API_KEY": "e2b-env"}, state_dir=state_dir)
+    remote = agent_settings({"timeout_s": 900}, {"provider": "e2b"}, {"E2B_API_KEY": "e2b-env"}, state_dir=state_dir)
     assert remote is not None and isinstance(remote.executor, E2BExecutor)
     assert (remote.executor.api_key, remote.executor.timeout_s, remote.executor.template) == ("e2b-env", 900.0, "")
     assert "e2b-env" not in repr(remote)
     # The deployment's state directory names its sandboxes, so a later start can stop the ones a stopped run left.
     assert remote.executor.owner == deployment_owner(state_dir)
     configured = agent_settings(
-        {"sandbox": "e2b", "e2b_api_key": "e2b-cfg", "e2b_template": "mine"},
+        {},
+        {"provider": "e2b", "e2b_api_key": "e2b-cfg", "e2b_template": "mine"},
         {"E2B_API_KEY": "e2b-env"},
         state_dir=state_dir,
     )
     assert configured is not None and isinstance(configured.executor, E2BExecutor)
     assert (configured.executor.api_key, configured.executor.template) == ("e2b-cfg", "mine")
-    # Modal: the provider's options from the section, the deployment that names its sandboxes, and the timeout.
+    # Modal: the provider's options, the deployment that names its sandboxes, and the timeout.
     monkeypatch.setattr(ModalExecutor, "preflight", lambda self: None)
-    modal = agent_settings({"sandbox": "modal", "modal_app": "reef-agents", "timeout_s": 90}, {}, state_dir=state_dir)
+    modal = agent_settings(
+        {"timeout_s": 90}, {"provider": "modal", "modal_app": "reef-agents"}, {}, state_dir=state_dir
+    )
     assert modal is not None and isinstance(modal.executor, ModalExecutor)
     assert (modal.executor.app_name, modal.executor.timeout_s) == ("reef-agents", 90.0)
     assert modal.executor.owner == deployment_owner(state_dir)
     monkeypatch.undo()
 
     def unavailable(self) -> None:
-        raise SandboxUnavailable("no bwrap here")
+        raise SandboxUnavailableError("no bwrap here")
 
-    monkeypatch.setattr(SandboxExecutor, "preflight", unavailable)
+    monkeypatch.setattr(BwrapExecutor, "preflight", unavailable)
+    monkeypatch.setattr("reef.train.harness_backend.agent.settings.host_sandbox", lambda: BwrapExecutor)
     # Unset on a host that cannot isolate: the agent is off and the served model answers in text.
-    assert agent_settings({}, {}, state_dir=state_dir) is None
+    assert agent_settings({}, None, {}, state_dir=state_dir) is None
+    assert agent_settings({}, {}, {}, state_dir=state_dir) is None
     with pytest.raises(ValueError, match="no bwrap here"):
-        agent_settings({"sandbox": "bwrap"}, {}, state_dir=state_dir)
+        agent_settings({}, {"provider": "host"}, {}, state_dir=state_dir)
+    # Unset on macOS: the agent runs under Seatbelt with the internet but no host port.
+    monkeypatch.setattr(SeatbeltExecutor, "preflight", lambda self: None)
+    monkeypatch.setattr("reef.train.harness_backend.agent.settings.host_sandbox", lambda: SeatbeltExecutor)
+    jailed = agent_settings({}, None, {}, state_dir=state_dir)
+    assert jailed is not None and isinstance(jailed.executor, SeatbeltExecutor)
+    assert jailed.executor.network == "isolated"
+
+
+def test_agent_settings_run_the_agent_on_a_provider_that_a_reference_names(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    settings = agent_settings(
+        {"timeout_s": 120}, {"provider": STAND_IN_PROVIDER, "region": "eu"}, {}, state_dir=state_dir
+    )
+    assert settings is not None and isinstance(settings.executor, StandInRemoteExecutor)
+    # The provider's own option reaches it; the timeout and the deployment's owner apply as for e2b and modal.
+    assert (settings.executor.region, settings.executor.timeout_s) == ("eu", 120.0)
+    assert settings.executor.owner == deployment_owner(state_dir)
+    with pytest.raises(ValueError, match=r"remote_sandbox_plugin:Missing, but cannot import cloud sandbox"):
+        agent_settings({}, {"provider": "tests.support.remote_sandbox_plugin:Missing"}, {}, state_dir=state_dir)
+    with pytest.raises(ValueError, match="must name a class that inherits RemoteExecutor"):
+        agent_settings({}, {"provider": "reef.execution.sandbox.process:LocalExecutor"}, {}, state_dir=state_dir)

@@ -13,7 +13,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from reef.core.values import JsonValue, require_text
+from reef.protocol.base import JsonValue, require_text
 
 
 def require_json(value: object, name: str) -> JsonValue:
@@ -21,7 +21,11 @@ def require_json(value: object, name: str) -> JsonValue:
     if value is None or isinstance(value, (bool, str)):
         return value
     if isinstance(value, (int, float)):
-        if not math.isfinite(value):
+        try:
+            finite = math.isfinite(value)
+        except OverflowError as exc:
+            raise ValueError(f"{name} must be a finite number") from exc
+        if not finite:
             raise ValueError(f"{name} must be a finite number")
         return value
     if isinstance(value, list):

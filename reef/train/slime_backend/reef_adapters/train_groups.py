@@ -14,13 +14,15 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from reef.execution.executor import Executor, ExecutorConfig
+from reef.execution.executor.base import Executor, ExecutorLaunch
 from reef.execution.executor.failure import ExecutorFailureListener
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
-from reef.train.slime_backend.reef_adapters.executors.config import (
-    DEFAULT_EXECUTOR_BACKEND as DEFAULT_EXECUTOR_BACKEND,
-)
 from reef.train.slime_backend.reef_adapters.executors.config import slime_executor_class
+from reef.train.slime_backend.reef_adapters.training_job.storage import (
+    MEGATRON_TRACKER,
+    is_optimizer_state_loaded,
+    latest_megatron_iteration,
+)
 from reef.train.slime_backend.reef_adapters.worker_hooks import configure_critic_objective
 
 logger = logging.getLogger(__name__)
@@ -43,9 +45,9 @@ class SlimeTrainGroup:
     """Training operations shared by actor and critic worker groups.
 
     Custom executors receive the Slime launch configuration in
-    ``ExecutorConfig.options`` and must provide workers with Slime's methods
+    ``ExecutorLaunch.options`` and must provide workers with Slime's methods
     and rollout-data transport. Selecting a launcher does not reshard model
-    state or change the configured parallel topology.
+    state or change the configured parallel topology. ``world_size`` counts all worker ranks.
     """
 
     def __init__(
@@ -70,11 +72,11 @@ class SlimeTrainGroup:
         self.role = role
         self._with_ref = with_ref
         self._with_opd_teacher = with_opd_teacher
-        self._world_size = num_nodes * num_gpus_per_node
+        self.world_size = num_nodes * num_gpus_per_node
         backend = args.reef_executor_backend if executor_backend is None else executor_backend
         # Resolve before reserving or launching any workers.
         executor_class = slime_executor_class(backend)
-        self._executor_config = ExecutorConfig(
+        self._executor_launch = ExecutorLaunch(
             backend=executor_class,
             options={
                 **args.reef_train_executor_options,
@@ -109,7 +111,7 @@ class SlimeTrainGroup:
         """
         if self._executor is not None:
             return None
-        executor = Executor.create(self._executor_config)
+        executor = Executor.create(self._executor_launch)
         self._executor = executor
         try:
             if self._failure_listener is not None:
@@ -120,7 +122,7 @@ class SlimeTrainGroup:
                 kwargs={"with_ref": self._with_ref, "with_opd_teacher": self._with_opd_teacher},
                 timeout=DEFAULT_TRAIN_TIMEOUT_S,
             )
-            if len(start_ids) != self._world_size or len(set(start_ids)) != 1:
+            if len(start_ids) != self.world_size or len(set(start_ids)) != 1:
                 raise RuntimeError(f"Slime workers disagree on start rollout id: {start_ids!r}")
             layouts = executor.collective_rpc("parallel_layout", timeout=DEFAULT_TRAIN_TIMEOUT_S)
             if not layouts or not isinstance(layouts[0], dict) or any(layout != layouts[0] for layout in layouts):
@@ -145,12 +147,13 @@ class SlimeTrainGroup:
             self._executor.register_failure_listener(listener)
 
     def check_health(self) -> None:
-        self.executor.check_health()
+        """Raise unless every worker answers within ``train_timeout_s``."""
+        self.executor.check_health(timeout=self.train_timeout_s)
 
     def async_train(self, rollout_id, rollout_data_ref, external_data=None):
         # Validate before dispatch: one wrong-length critic result must not
         # launch only part of a collective and strand the other ranks.
-        if isinstance(external_data, list) and len(external_data) != self._world_size:
+        if isinstance(external_data, list) and len(external_data) != self.world_size:
             raise ValueError("critic results must contain one entry per training worker")
         return [
             self.executor.rpc(
@@ -160,7 +163,7 @@ class SlimeTrainGroup:
                 kwargs={"external_data": external_data[rank] if isinstance(external_data, list) else external_data},
                 non_block=True,
             )
-            for rank in range(self._world_size)
+            for rank in range(self.world_size)
         ]
 
     def save_model(self, rollout_id, force_sync=False):
@@ -179,15 +182,6 @@ class SlimeTrainGroup:
         """Load the actor's current weights into the rollout manager's engines, with Slime's own weight transfer."""
         self.executor.collective_rpc("update_weights", timeout=self.train_timeout_s)
 
-    def onload(self):
-        return self.executor.collective_rpc("wake_up", timeout=self.train_timeout_s)
-
-    def offload(self):
-        return self.executor.collective_rpc("sleep", timeout=self.train_timeout_s)
-
-    def clear_memory(self):
-        return self.executor.collective_rpc("clear_memory", timeout=self.train_timeout_s)
-
     def async_pop_metrics(self):
         """Drain every rank's metrics, in rank order.
 
@@ -197,12 +191,20 @@ class SlimeTrainGroup:
         return self.executor.collective_rpc("pop_metrics", non_block=True)
 
 
+def role_arguments(args: SlimeArguments, role: str) -> SlimeArguments:
+    """The arguments of the ``role`` workers, ``actor`` or ``critic``: ``args`` with the overrides that the file of
+    ``--megatron-config-path`` gives the role, or ``args`` itself without the file. Each call reads the file."""
+    if args.megatron_config_path is None:
+        return args
+    from slime.utils.arguments import parse_megatron_role_args
+
+    return SlimeArguments(**vars(parse_megatron_role_args(args, args.megatron_config_path, role=role)))
+
+
 def prepare_critic_args(args: SlimeArguments) -> SlimeArguments:
     """Derive a critic namespace and apply Reef's role-specific policy."""
     if args.megatron_config_path is not None:
-        from slime.utils.arguments import parse_megatron_role_args
-
-        critic_args = SlimeArguments(**vars(parse_megatron_role_args(args, args.megatron_config_path, role="critic")))
+        critic_args = role_arguments(args, "critic")
     else:
         critic_args = copy.deepcopy(args)
         critic_args.disable_param_buffers_cpu_backup = False
@@ -238,9 +240,20 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
         return
     critic_args.save = critic_save
     critic_init = critic_args.critic_init
-    if (Path(critic_save).expanduser() / "latest_checkpointed_iteration.txt").is_file():
+    critic_rollout_id = latest_megatron_iteration(Path(critic_save).expanduser())
+    if critic_rollout_id is not None:
         load, reason = critic_save, "resumes from its own checkpoint root"
-    elif critic_init and (Path(critic_init).expanduser() / "latest_checkpointed_iteration.txt").is_file():
+        # As for the actor (check_start_checkpoint): the job's choice and the checkpoint's record decide.
+        is_loaded = is_optimizer_state_loaded(
+            Path(critic_save).expanduser(), critic_rollout_id, critic_args.reef_load_optimizer_state
+        )
+        if not is_loaded:
+            logger.warning(
+                "the critic loads rollout %d's checkpoint without its optimizer state: it rebuilds the fp32 master "
+                "weights from the bf16 weights and starts Adam again",
+                critic_rollout_id,
+            )
+    elif critic_init and (Path(critic_init).expanduser() / MEGATRON_TRACKER).is_file():
         # A value model trained on earlier rollouts: its weights and optimizer
         # come from --critic-init once, and every later start resumes from
         # what this run has saved since. The learning-rate schedule is this
@@ -249,6 +262,7 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
         # iteration count differs.
         critic_args.override_opt_param_scheduler = True
         load, reason = critic_init, "starts from the checkpoint in --critic-init"
+        is_loaded = critic_args.reef_load_optimizer_state is not False
     else:
         if critic_init:
             raise ValueError(
@@ -261,7 +275,7 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
         )
         return
     critic_args.load = load
-    critic_args.no_load_optim = False
+    critic_args.no_load_optim = not is_loaded
     critic_args.no_load_rng = False
     critic_args.finetune = False
     critic_args.ckpt_step = None
@@ -282,11 +296,7 @@ def create_train_groups(
     ``args.start_rollout_id`` when that is unset. A failure releases every
     started group.
     """
-    actor_args = args
-    if args.megatron_config_path is not None:
-        from slime.utils.arguments import parse_megatron_role_args
-
-        actor_args = SlimeArguments(**vars(parse_megatron_role_args(args, args.megatron_config_path, role="actor")))
+    actor_args = role_arguments(args, "actor")
     actor_group = SlimeTrainGroup(
         args=actor_args,
         num_nodes=args.actor_num_nodes,
@@ -330,4 +340,4 @@ def create_train_groups(
         raise
 
 
-__all__ = ["SlimeTrainGroup", "create_train_groups", "merge_rank_metrics", "prepare_critic_args"]
+__all__ = ["SlimeTrainGroup", "create_train_groups", "merge_rank_metrics", "prepare_critic_args", "role_arguments"]

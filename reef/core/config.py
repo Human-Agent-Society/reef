@@ -1,4 +1,4 @@
-"""Shared field declarations and parsing for service, recipe and runtime settings.
+"""Shared field declarations and parsing for service, runtime and plugin settings.
 
 Components own their dataclasses and validation. This module reads those
 definitions without importing components or constructing their runtimes.
@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 import copy
 import dataclasses
+import importlib
+import inspect
 import json
 import math
 import os
@@ -16,11 +18,9 @@ import re
 import sys
 import types
 from abc import ABC
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from typing import Any, NoReturn, Self, Union, get_args, get_origin, get_type_hints
-
-import yaml
+from typing import Any, ClassVar, NoReturn, Self, Union, get_args, get_origin, get_type_hints
 
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 
@@ -71,7 +71,7 @@ class ConfigArgumentParser(argparse.ArgumentParser):
 
 @dataclass(frozen=True)
 class ConfigArgument:
-    """One setting's YAML path, CLI aliases, default and value parser."""
+    """One setting's YAML path, CLI flags, default and value parser."""
 
     name: str
     path: tuple[str, ...]
@@ -86,22 +86,17 @@ class ConfigArgument:
 
     @property
     def destination(self) -> str:
-        """Keep the config's recipe separate from the launcher's profile."""
-        if len(self.path) > 2:
-            return ".".join(self.path)
-        return "config_recipe" if self.name == "recipe" else self.name
+        return ".".join(self.path) if len(self.path) > 2 else self.name
+
+    @property
+    def public_name(self) -> str:
+        """The setting's name in the documentation, messages and reports: its public path, with hyphens."""
+        return ".".join(self.public_path or self.path).replace("_", "-")
 
     @property
     def flags(self) -> tuple[str, ...]:
-        dotted = ".".join(self.path)
-        names = [dotted.replace("_", "-"), dotted]
-        # The launcher reserves --recipe; the setting remains --reef.recipe.
-        if len(self.path) == 2 and self.path[0] == "reef" and self.name != "recipe":
-            names = [self.name.replace("_", "-"), self.name, *names]
-        if self.public_path:
-            public = ".".join(self.public_path)
-            names = [public.replace("_", "-"), public, *names]
-        return tuple(dict.fromkeys(f"--{name}" for name in names))
+        """The setting's public path, with hyphens and as written in YAML."""
+        return tuple(dict.fromkeys((f"--{self.public_name}", f"--{'.'.join(self.public_path or self.path)}")))
 
     @property
     def negative_flags(self) -> tuple[str, ...]:
@@ -109,6 +104,9 @@ class ConfigArgument:
 
     def parse(self, raw: str) -> Any:
         """Convert either source with the same rules; never echo credentials."""
+        # Importing Reef protocols loads Core, but only parsing settings needs YAML.
+        import yaml
+
         try:
             if self.kind == "str":
                 return raw
@@ -151,7 +149,7 @@ class ConfigArgument:
             "plugins": "a list of plugin references",
             "plugin": "a name, a 'package.module:ClassName' reference, or an object with module and config",
         }.get(self.kind, f"a valid {self.kind}")
-        raise argparse.ArgumentTypeError(f"{'.'.join(self.path)} must be {expected}")
+        raise argparse.ArgumentTypeError(f"{self.public_name} must be {expected}")
 
     def add_to(self, parser: argparse.ArgumentParser) -> None:
         options: dict[str, Any] = {
@@ -170,7 +168,7 @@ class ConfigArgument:
                 action="store_const",
                 const=False,
                 default=argparse.SUPPRESS,
-                help=f"Disable {'.'.join(self.path)}.",
+                help=f"Disable {self.public_name}.",
             )
 
     def encode(self, value: Any) -> str:
@@ -178,16 +176,16 @@ class ConfigArgument:
         if value is None:
             if self.nullable:
                 return "null"
-            raise ValueError(f"{'.'.join(self.path)} does not accept null")
+            raise ValueError(f"{self.public_name} does not accept null")
         if isinstance(value, str):
             return value
         if self.kind == "str":
-            raise ValueError(f"{'.'.join(self.path)} must be a string")
+            raise ValueError(f"{self.public_name} must be a string")
         if self.kind in {"strings", "plugins", "object", "plugin"}:
             try:
                 return json.dumps(value)
             except (ValueError, TypeError) as exc:
-                raise ValueError(f"{'.'.join(self.path)} must contain JSON-compatible values") from exc
+                raise ValueError(f"{self.public_name} must contain JSON-compatible values") from exc
         if isinstance(value, bool):
             return "true" if value else "false"
         return str(value)
@@ -203,9 +201,7 @@ def config_arguments(settings_type: type, *, prefix: tuple[str, ...] = ("reef",)
         if isinstance(annotation, str):
             # Resolve only this declaration: unrelated runtime annotations and
             # Python 3.10's KW_ONLY sentinel are not part of the config schema.
-            owner = next(
-                base for base in settings_type.__mro__ if field.name in base.__dict__.get("__annotations__", {})
-            )
+            owner = next(base for base in settings_type.__mro__ if field.name in inspect.get_annotations(base))
             declaration = types.SimpleNamespace(__annotations__={field.name: annotation})
             annotation = get_type_hints(declaration, globalns=vars(sys.modules[owner.__module__]))[field.name]
         nullable = False
@@ -286,7 +282,7 @@ def parse_config_values(
             value = environ.get(argument.env, dataclasses.MISSING)
         if value is dataclasses.MISSING:
             if include_defaults and argument.required:
-                raise ValueError(f"{'.'.join(argument.path)} is required")
+                raise ValueError(f"{argument.public_name} is required")
             continue
         supplied.add(argument.name)
         if value is None and argument.nullable:
@@ -305,6 +301,29 @@ def parse_config_values(
     }
 
 
+def folded_keys(section: object, *, setting: str, known: Collection[str] | None = None) -> dict[str, Any]:
+    """The mapping ``section`` with an underscore for each hyphen of its keys; the values stay as they are.
+
+    ``setting`` names the section in errors, for example ``harness.agent``. ``known`` holds the keys that the section
+    takes, with underscores; None leaves this check to the caller. Raise ``ValueError`` for a section that is not a
+    mapping, for a key that it has in both spellings, and for a key that is not in ``known``.
+    """
+    if not isinstance(section, Mapping):
+        raise ValueError(f"{setting} must be an object")
+    folded: dict[str, Any] = {}
+    for key, value in section.items():
+        name = str(key).replace("-", "_")
+        if name in folded:
+            raise ValueError(f"{setting} names {name.replace('_', '-')} twice, in both spellings")
+        folded[name] = value
+    if known is not None:
+        unknown = sorted(str(key) for key in section if str(key).replace("-", "_") not in known)
+        if unknown:
+            takes = ", ".join(sorted(name.replace("_", "-") for name in known))
+            raise ValueError(f"{setting} does not take {', '.join(unknown)}; it takes {takes}")
+    return folded
+
+
 @dataclass(frozen=True)
 class Settings:
     """Base of a settings dataclass: ``config_option`` fields that one config mapping parses into."""
@@ -314,13 +333,9 @@ class Settings:
         """Read one config into this settings dataclass, in the hyphen or the field spelling.
 
         ``setting`` names the config in errors, for example
-        ``pipeline.record2sample.config``. An unknown field is refused.
+        ``harness.agent``. An unknown field is refused.
         """
-        if not isinstance(config, Mapping):
-            raise ValueError(f"{setting} must be an object")
-        folded = {str(key).replace("-", "_"): value for key, value in config.items()}
-        if len(folded) != len(config):
-            raise ValueError(f"{setting} names a field twice, in both spellings")
+        folded = folded_keys(config, setting=setting)
         arguments = config_arguments(cls, prefix=tuple(setting.split(".")))
         try:
             values = parse_config_values(arguments, folded)
@@ -377,12 +392,52 @@ class ConfiguredFactory(ABC):
     or None for a factory that reads the section as it is. ``parse_config``
     reads the section into those fields. ``RuntimeFactory`` and
     ``TrainingComponentFactory`` add what they build.
+
+    ``named`` selects the factory that a ``type`` value names. A base sets ``SETTING``, the name of that value in
+    errors, and ``BUILTINS``, its built-in names.
     """
 
     kind: str
+    #: The name of the ``type`` value in errors.
+    SETTING: ClassVar[str] = "factory type"
+    #: Built-in names, each to a class or to a ``package.module:name`` reference, so that reading the table imports
+    #: nothing.
+    BUILTINS: ClassVar[Mapping[str, type | str]] = {}
+
+    @classmethod
+    def named(cls, kind: str) -> Self:
+        """The factory that the ``type`` value ``kind`` selects: a key of ``BUILTINS``, or a ``package.module:name``
+        reference to a concrete subclass of this base, made with no arguments, or to an instance of it.
+
+        Raise ``PluginConfigError``, which names ``SETTING``, for any other value.
+        """
+        from reef.core.plugins import PluginConfigError, plugin_class_reference
+
+        selected: type | str = plugin_class_reference(kind, builtins=cls.BUILTINS, setting=cls.SETTING)
+        candidate: object
+        if isinstance(selected, type):
+            reference, candidate = kind, selected
+        else:
+            reference = selected
+            module_name, separator, attribute = reference.partition(":")
+            if not separator or not module_name or not attribute:
+                raise PluginConfigError(f"{cls.SETTING} {reference!r} must be 'package.module:ClassName'")
+            try:
+                candidate = getattr(importlib.import_module(module_name), attribute)
+            except (ImportError, AttributeError) as exc:
+                raise PluginConfigError(f"cannot import {cls.SETTING} {reference!r}: {exc}") from exc
+        if isinstance(candidate, type) and issubclass(candidate, cls):
+            if inspect.isabstract(candidate):
+                raise PluginConfigError(f"{cls.SETTING} {reference!r} names an abstract class")
+            candidate = candidate()
+        if not isinstance(candidate, cls):
+            raise PluginConfigError(
+                f"{cls.SETTING} {reference!r} must name a class that inherits {cls.__name__}, or an instance of it"
+            )
+        return candidate
 
     def config_type(self) -> type | None:
-        """Return this adapter's settings dataclass, or None for legacy factories.
+        """Return this adapter's settings dataclass, or None when the factory reads the section as it is.
 
         Declarations use ``reef.core.config.config_option``. Discovery reads
         metadata only; it must not connect services or allocate resources.

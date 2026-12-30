@@ -1,11 +1,14 @@
 """Experiment events follow successful storage notifications, including retries."""
 
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Event, Thread, current_thread
 
 import pytest
 
+from reef.artifact.artifact import Artifact, ArtifactRepository
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import SnapshotRef
 from reef.observability.base import (
@@ -15,9 +18,9 @@ from reef.observability.base import (
     TrainingExperimentEvent,
 )
 from reef.observability.commits import CommitExperimentObserver, ExperimentReportQueue
-from reef.storage.commits import CommitRecord
-from reef.storage.observer import ObservedScenarioStore, RecordObserver
-from reef.storage.sqlite import SQLiteScenarioStorage
+from reef.storage.scenario.commits import CommitRecord
+from reef.storage.scenario.observer import RecordObserver
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 class RecordingTracker(ExperimentTracker):
@@ -46,23 +49,31 @@ class RecordingTracker(ExperimentTracker):
         self.close_count += 1
 
 
+class NoFiles(ArtifactRepository):
+    """A repository that no test asks for files."""
+
+    def materialize(self, ref: SnapshotRef) -> Artifact:
+        raise AssertionError("an event names its checkpoint and reads no file")
+
+
 class FailingTraceObserver(RecordObserver):
     def record_committed(self, commit: CommitRecord) -> None:
         raise ConnectionError("trace exporter unavailable")
 
 
-def training_record(step: int = 1) -> CommitRecord:
+def training_record(commit_number: int = 1) -> CommitRecord:
     return CommitRecord(
         scenario="math",
-        step=step,
-        snapshot=SnapshotRef(f"release-{step}", "seed"),
+        commit_number=commit_number,
+        snapshot=SnapshotRef(f"artifact-{commit_number}", "seed"),
         checkpoint=True,
-        algorithm_state={"steps": step},
+        algorithm_state={"steps": commit_number},
         high_water_sequence=0,
         high_water_offset=0,
         component="weights",
         metrics={"score": 0.8},
-        training_job_id=f"job-{step}",
+        training_job_id=f"job-{commit_number}",
+        selection=ArtifactSelection({"weights": f"artifact-{commit_number}"}),
     )
 
 
@@ -73,6 +84,7 @@ def test_only_successful_storage_notifications_report_and_retries_preserve_conte
 ) -> None:
     storage = SQLiteScenarioStorage(tmp_path)
     inner = storage.open("math")
+    inner.observe(FailingTraceObserver())
     tracker = RecordingTracker()
     seed = SnapshotRef("seed", None)
     observer = CommitExperimentObserver(
@@ -80,45 +92,48 @@ def test_only_successful_storage_notifications_report_and_retries_preserve_conte
         scenario="math",
         recipe="recipe",
         source_artifacts=ArtifactSelection({"weights": seed.revision}),
-        scenario_step=0,
-        store=ObservedScenarioStore(inner, FailingTraceObserver()),
+        commit_number=0,
+        store=inner,
     )
-    store = observer.store
+    # A failing observer before the experiment observer does not stop the commit or the later observer.
+    store = inner
     context = TrainingExperimentContext(
         scenario="math",
         recipe="recipe",
-        step=1,
+        commit_number=1,
         source_artifacts=ArtifactSelection({"weights": seed.revision}),
         component="weights",
         backend="stub",
-        backend_config={"objective": "policy"},
     )
-    correlation = observer.prepare(context, checkpoint_path="/checkpoint/1")
+    repository = NoFiles()
+    correlation = observer.prepare(context, repository=repository)
     record = replace(training_record(), metrics={**correlation, "score": 0.8})
-    commit_step = inner.commit_step
+    append_checked_commit = inner.append_checked_commit
 
-    def fail_commit(*, expected_step: int, commit: CommitRecord) -> CommitRecord:
+    def fail_commit(expected_commit_number: int, commit: CommitRecord) -> CommitRecord:
         if lost_acknowledgment:
-            commit_step(expected_step=expected_step, commit=commit)
+            append_checked_commit(expected_commit_number, commit)
         raise OSError("lost storage acknowledgment")
 
     try:
-        monkeypatch.setattr(inner, "commit_step", fail_commit)
+        monkeypatch.setattr(inner, "append_checked_commit", fail_commit)
         with pytest.raises(OSError, match="lost storage acknowledgment"):
-            store.commit_step(expected_step=0, commit=record)
+            store.append_commit(expected_commit_number=0, commit=record)
         observer.reports.flush()
         assert tracker.events == []
-        monkeypatch.setattr(inner, "commit_step", commit_step)
-        landed = store.commit_step(expected_step=0, commit=record)
-        store.commit_step(expected_step=0, commit=record)
+        monkeypatch.setattr(inner, "append_checked_commit", append_checked_commit)
+        landed = store.append_commit(expected_commit_number=0, commit=record)
+        store.append_commit(expected_commit_number=0, commit=record)
         observer.reports.flush()
         (event,) = tracker.events
         assert event.context == context
         assert event.metrics == landed.metrics
         assert event.metrics["experiment/run_id"] == "run-0"
-        assert event.produced_artifacts.components == {"weights": landed.snapshot.revision}
+        assert event.produced_artifacts.components == landed.selection.components
         assert event.training_job_id == "job-1"
-        assert event.checkpoint_path == "/checkpoint/1"
+        # The event names the committed snapshot, which a tracker reads from the artifact store when it uploads.
+        assert event.checkpoint is not None
+        assert (event.checkpoint.ref, event.checkpoint.repository) == (landed.snapshot, repository)
         assert observer.run_step == 1
     finally:
         store.close()
@@ -132,51 +147,60 @@ def test_train_from_retries_rotate_once_and_tracker_errors_do_not_fail_storage(t
     tracker = RecordingTracker(failing=failing)
     storage = SQLiteScenarioStorage(tmp_path)
     seed = SnapshotRef("seed", None)
+    store = storage.open("math")
     observer = CommitExperimentObserver(
         tracker,
         scenario="math",
         recipe="recipe",
         source_artifacts=ArtifactSelection({"weights": seed.revision}),
-        scenario_step=0,
-        store=storage.open("math"),
+        commit_number=0,
+        store=store,
     )
-    store = observer.store
     context = TrainingExperimentContext(
-        scenario="math", recipe="recipe", step=1, source_artifacts=ArtifactSelection({"weights": seed.revision})
+        scenario="math",
+        recipe="recipe",
+        commit_number=1,
+        source_artifacts=ArtifactSelection({"weights": seed.revision}),
     )
-    correlation = observer.prepare(context, checkpoint_path=None)
+    correlation = observer.prepare(context, repository=None)
     assert correlation == ({} if failing else {"experiment/run_id": "run-0"})
     first = training_record()
 
-    def operation_record(step: int, operation: str, snapshot: SnapshotRef) -> CommitRecord:
+    def operation_record(commit_number: int, operation: str, snapshot: SnapshotRef) -> CommitRecord:
+        selection = ArtifactSelection({"weights": snapshot.revision})
         return CommitRecord(
             scenario="math",
-            step=step,
+            commit_number=commit_number,
             snapshot=snapshot,
             checkpoint=False,
             algorithm_state=None,
             high_water_sequence=0,
             high_water_offset=0,
             operation=operation,
+            # A restore record lists the artifacts of the complete selection that it restores.
+            components=selection.artifact_ids if operation == "restore" else None,
+            selection=selection,
         )
 
     start = operation_record(2, "train_from", seed)
     try:
-        store.commit_step(expected_step=0, commit=first)
-        store.commit_step(expected_step=1, commit=start)
-        store.commit_step(expected_step=1, commit=start)
+        store.append_commit(expected_commit_number=0, commit=first)
+        store.append_commit(expected_commit_number=1, commit=start)
+        store.append_commit(expected_commit_number=1, commit=start)
         # An activation of another artifact moves what serves and leaves the training run and its start alone.
-        store.commit_step(expected_step=2, commit=operation_record(3, "activate", first.snapshot))
-        store.commit_step(expected_step=3, commit=training_record(4))
+        store.append_commit(expected_commit_number=2, commit=operation_record(3, "activate", first.snapshot))
+        # A restore of an earlier selection also moves only what serves: it is no step of the training run.
+        store.append_commit(expected_commit_number=3, commit=operation_record(4, "restore", seed))
+        store.append_commit(expected_commit_number=4, commit=training_record(5))
         # Retrying an earlier step after a later one must not move tracking backwards.
-        store.commit_step(expected_step=0, commit=first)
+        store.append_commit(expected_commit_number=0, commit=first)
         observer.reports.flush()
-        assert len(store.history()) == 4
+        assert len(store.history()) == 5
         assert [(event.context.run_segment, event.context.run_step) for event in tracker.events] == [(0, 0), (2, 0)]
         (event,) = tracker.starts
-        assert event.run_segment == 0 and event.step == 2
+        assert event.run_segment == 0 and event.commit_number == 2
         assert event.start_artifacts.components == {"weights": seed.revision}
-        # The step after the new start names the training start as its source, not the active release.
+        # The step after the new start names the training start as its source, not the active selection.
         assert tracker.events[-1].context.source_artifacts.components == {"weights": seed.revision}
     finally:
         store.close()
@@ -189,21 +213,21 @@ def test_an_inactive_artifact_moves_the_training_start_and_a_rejected_step_keeps
     storage = SQLiteScenarioStorage(tmp_path)
     tracker = RecordingTracker()
     seed = SnapshotRef("seed", None)
+    store = storage.open("math")
     observer = CommitExperimentObserver(
         tracker,
         scenario="math",
         recipe="recipe",
         source_artifacts=ArtifactSelection({"weights": seed.revision}),
-        scenario_step=0,
-        store=storage.open("math"),
+        commit_number=0,
+        store=store,
     )
-    store = observer.store
     # The activation rule did not activate the artifact, but the next step trains from it.
     held = training_record()
     rejected = replace(training_record(2), checkpoint=False, snapshot=seed, metrics={"selected": False})
     try:
-        store.commit_step(expected_step=0, commit=held)
-        store.commit_step(expected_step=1, commit=rejected)
+        store.append_commit(expected_commit_number=0, commit=held)
+        store.append_commit(expected_commit_number=1, commit=rejected)
         observer.reports.flush()
         assert [event.produced_artifacts.components for event in tracker.events] == [
             {"weights": held.snapshot.revision}
@@ -212,21 +236,20 @@ def test_an_inactive_artifact_moves_the_training_start_and_a_rejected_step_keeps
         assert tracker.events[-1].context.source_artifacts.components == {"weights": held.snapshot.revision}
     finally:
         store.close()
-    inner = storage.open("math")
+    store = storage.open("math")
     resumed = CommitExperimentObserver(
         tracker,
         scenario="math",
         recipe="recipe",
         source_artifacts=ArtifactSelection({"weights": seed.revision}),
-        scenario_step=2,
-        store=inner,
+        commit_number=2,
+        store=store,
     )
-    store = resumed.store
     try:
-        store.commit_step(expected_step=1, commit=rejected)
+        store.append_commit(expected_commit_number=1, commit=rejected)
         resumed.reports.flush()
         assert len(tracker.events) == 2
-        store.commit_step(expected_step=2, commit=training_record(3))
+        store.append_commit(expected_commit_number=2, commit=training_record(3))
         resumed.reports.flush()
         assert tracker.events[-1].context.run_step == 2
     finally:
@@ -234,13 +257,13 @@ def test_an_inactive_artifact_moves_the_training_start_and_a_rejected_step_keeps
         storage.close()
 
 
-def training_event(step: int) -> TrainingExperimentEvent:
-    ref = training_record(step).snapshot
+def training_event(commit_number: int) -> TrainingExperimentEvent:
+    ref = training_record(commit_number).snapshot
     return TrainingExperimentEvent(
         context=TrainingExperimentContext(
             scenario="math",
             recipe="recipe",
-            step=step,
+            commit_number=commit_number,
             source_artifacts=ArtifactSelection({"weights": ref.revision}),
         ),
         produced_artifacts=ArtifactSelection({"weights": ref.revision}),
@@ -250,43 +273,17 @@ def training_event(step: int) -> TrainingExperimentEvent:
 
 
 @pytest.mark.unit
-def test_the_report_queue_sends_in_order_on_its_own_thread_and_goes_on_after_a_failure(monkeypatch):
-    from threading import current_thread
-
-    tracker = RecordingTracker()
-    threads: list[str] = []
-
-    def record(event):
-        threads.append(current_thread().name)
-        tracker.events.append(event)
-        if event.context.step == 1:
-            raise ConnectionError("tracker unavailable")
-
-    monkeypatch.setattr(tracker, "record", record)
-    reports = ExperimentReportQueue(tracker)
-    try:
-        reports.put(training_event(1))
-        reports.put(training_event(2))
-        reports.flush()
-        assert [event.context.step for event in tracker.events] == [1, 2]
-        assert threads == ["reef-experiment-reports"] * 2
-    finally:
-        reports.close()
-
-
-@pytest.mark.unit
-def test_close_sends_the_queued_events_and_a_later_event_goes_at_once(monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
-
+def test_close_sends_the_queued_events_in_order_after_a_failure_and_a_later_event_goes_at_once(monkeypatch):
     tracker = RecordingTracker()
     entered, release = Event(), Event()
+    sent: list[tuple[int, Thread]] = []
 
     def record(event):
-        if event.context.step == 1:
+        sent.append((event.context.commit_number, current_thread()))
+        if event.context.commit_number == 1:
             entered.set()
             assert release.wait(10)
-        tracker.events.append(event)
+            raise ConnectionError("tracker unavailable")
 
     monkeypatch.setattr(tracker, "record", record)
     reports = ExperimentReportQueue(tracker)
@@ -296,26 +293,30 @@ def test_close_sends_the_queued_events_and_a_later_event_goes_at_once(monkeypatc
     with ThreadPoolExecutor(max_workers=1) as pool:
         closing = pool.submit(reports.close)
         try:
-            assert not closing.done()
+            with pytest.raises(TimeoutError):
+                closing.result(timeout=0.1)
         finally:
             release.set()
         closing.result(timeout=5)
-    assert [event.context.step for event in tracker.events] == [1, 2]
+    assert [number for number, _ in sent] == [1, 2]
+    worker = sent[0][1]
+    assert worker is sent[1][1] is not current_thread()
     reports.put(training_event(3))
-    assert [event.context.step for event in tracker.events] == [1, 2, 3]
+    assert sent[2:] == [(3, current_thread())]
 
 
 def test_training_start_ids_stay_independent_across_components_and_recovery(tmp_path):
     storage = SQLiteScenarioStorage(tmp_path)
     tracker = RecordingTracker()
     root = ArtifactSelection({"weights": "weights-root", "harness": "harness-root"})
+    store = storage.open("math")
     observer = CommitExperimentObserver(
         tracker,
         scenario="math",
         recipe="composite",
         source_artifacts=root,
-        scenario_step=0,
-        store=storage.open("math"),
+        commit_number=0,
+        store=store,
     )
     # A stored snapshot may carry other components' serving artifacts. They
     # must not overwrite those components' independently selected training starts.
@@ -339,8 +340,8 @@ def test_training_start_ids_stay_independent_across_components_and_recovery(tmp_
         ),
     )
     try:
-        observer.store.commit_step(expected_step=0, commit=weights)
-        observer.store.commit_step(expected_step=1, commit=harness)
+        store.append_commit(expected_commit_number=0, commit=weights)
+        store.append_commit(expected_commit_number=1, commit=harness)
         observer.reports.flush()
         assert tracker.events[1].context.source_artifacts.components == {
             "weights": "weights-trained",
@@ -348,21 +349,22 @@ def test_training_start_ids_stay_independent_across_components_and_recovery(tmp_
         }
         expected = {"weights": "weights-trained", "harness": "harness-trained"}
         assert tracker.events[1].produced_artifacts.components == expected
-        observer.store.close()
+        store.close()
+        recovered_store = storage.open("math")
         recovered = CommitExperimentObserver(
             tracker,
             scenario="math",
             recipe="composite",
             source_artifacts=root,
-            scenario_step=2,
-            store=storage.open("math"),
+            commit_number=2,
+            store=recovered_store,
         )
         try:
             assert recovered.start_artifacts.components == expected
         finally:
-            recovered.store.close()
+            recovered_store.close()
             recovered.reports.close()
     finally:
-        observer.store.close()
+        store.close()
         observer.reports.close()
         storage.close()

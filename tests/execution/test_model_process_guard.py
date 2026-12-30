@@ -5,21 +5,14 @@ import os
 import signal
 import subprocess
 import sys
-import time
+import threading
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from tests.support.polling import wait_until
 
 from reef.execution.executor.process_guard import DEPLOYMENT_ENV, _directory, retire
-
-
-def wait_for(path):
-    deadline = time.monotonic() + 10
-    while not path.exists():
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"missing {path}")
-        time.sleep(0.01)
 
 
 @pytest.mark.parametrize("forced", [False, True])
@@ -45,7 +38,13 @@ else:
     owner = subprocess.Popen([sys.executable, "-c", script, str(info)], env={**os.environ, DEPLOYMENT_ENV: token})
     unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
     try:
-        wait_for(info)
+        # The worker starts a second interpreter for its guard before forking.
+        wait_until(
+            lambda: info.exists() or owner.poll() is not None,
+            timeout_seconds=30,
+            message="the worker and its process guard did not start",
+        )
+        assert info.exists(), f"the worker exited before starting its child (status {owner.returncode})"
         child = json.loads(info.read_text())["child"]
         if forced:
             os.kill(owner.pid, signal.SIGKILL)
@@ -62,23 +61,31 @@ else:
         unrelated.wait()
 
 
-@pytest.mark.parametrize("worker_alive", [True, False])
-def test_a_missing_guard_retires_its_group_once_the_worker_is_gone(tmp_path, monkeypatch, worker_alive):
+@pytest.mark.parametrize("alive_checks", [0, 3, None])
+def test_a_missing_guard_retires_its_group_once_the_worker_is_gone(tmp_path, monkeypatch, alive_checks):
     from reef.execution.executor import process_guard
 
     pytest.importorskip("psutil")
     retired: list[tuple[int, float | None]] = []
+    checks = iter(range(1000000))
     monkeypatch.setattr(process_guard, "_directory", lambda token: tmp_path)
-    monkeypatch.setattr(process_guard, "_worker_alive", lambda group: group == 12345 and worker_alive)
-    monkeypatch.setattr(process_guard, "_retire_group", lambda group, started: retired.append((group, started)))
+    # The worker still runs at its first ``alive_checks`` checks (None: it never exits), as a worker that frees its
+    # GPU memory after Ray killed its guard does.
+    monkeypatch.setattr(
+        process_guard,
+        "_worker_alive",
+        lambda group: group == 12345 and (alive_checks is None or next(checks) < alive_checks),
+    )
+    monkeypatch.setattr(process_guard, "_kill_group", lambda group, started: retired.append((group, started)))
+    monkeypatch.setattr(process_guard, "_group_alive", lambda group: False)
     # Ray kills an exiting worker's children, its guard among them, so the guard can be gone before it confirms.
     (tmp_path / "12345.json").write_text(json.dumps({"guard_pid": 99999999, "guard_started": 0}))
-    if worker_alive:
-        with pytest.raises(RuntimeError, match="before confirming cleanup"):
-            retire("unused")
+    if alive_checks is None:
+        with pytest.raises(TimeoutError, match="1 of 1 groups had no guard"):
+            retire("unused", timeout_s=0.2)
         assert retired == []
     else:
-        retire("unused")
+        assert retire("unused")["missing_guards"] == 1
         # The worker's other processes, such as compile workers, outlive it and its guard: retire them here.
         assert retired == [(12345, None)] and (tmp_path / "12345.done").exists()
 
@@ -129,3 +136,31 @@ def test_group_retirement_never_signals_reused_owner_pid(monkeypatch):
     monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(create_time=lambda: 2))
     monkeypatch.setattr(process_guard.os, "killpg", lambda *args: pytest.fail("unrelated group signaled"))
     process_guard._retire_group(12345, 1)
+
+
+@pytest.mark.parametrize("stop", [None, signal.SIGTERM, signal.SIGINT], ids=["owner-eof", "SIGTERM", "SIGINT"])
+def test_a_stop_before_the_wait_wakes_the_waiter_which_restores_the_handlers(stop):
+    from reef.execution.executor.process_guard import _StopWaiter
+
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    read_fd, write_fd = os.pipe()
+    waiter = _StopWaiter(read_fd)
+    wakes: list[None] = []
+    waiting = threading.Thread(target=lambda: wakes.append(waiter.wait()), daemon=True)
+    try:
+        waiter.install()
+        if stop is None:
+            os.close(write_fd)
+        else:
+            # The owner still holds its pipe: only the signals can end the wait.
+            for _ in range(3):
+                os.kill(os.getpid(), stop)
+        waiting.start()
+        waiting.join(timeout=10)
+        # A wait that raises adds nothing.
+        assert not waiting.is_alive() and wakes == [None]
+    finally:
+        waiter.close()
+        if stop is not None:
+            os.close(write_fd)
+    assert {sig: signal.getsignal(sig) for sig in previous} == previous

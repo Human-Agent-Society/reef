@@ -1,26 +1,8 @@
-from reef.observability.base import (
-    ExperimentLogger,
-    ExperimentRun,
-    ExperimentTracker,
-    NullExperimentLogger,
-    NullExperimentTracker,
-    TrainFromExperimentEvent,
-    TrainingExperimentContext,
-    TrainingExperimentEvent,
-)
-from reef.observability.factory import build_experiment_tracker, build_record_observer
-from reef.observability.tracing import TracingConfig
+"""Observability: the experiment tracking and the record tracing of a scenario, and process-local measurements.
 
-__all__ = [
-    "ExperimentLogger",
-    "ExperimentRun",
-    "ExperimentTracker",
-    "NullExperimentLogger",
-    "NullExperimentTracker",
-    "TracingConfig",
-    "TrainFromExperimentEvent",
-    "TrainingExperimentContext",
-    "TrainingExperimentEvent",
-    "build_experiment_tracker",
-    "build_record_observer",
-]
+``base`` holds the provider-neutral experiment contracts, and ``commits`` turns the landed commits of a scenario
+into experiment events. ``wandb`` is the W&B provider. ``tracing`` holds the ``observability.tracing`` settings, and
+``open_telemetry`` exports record traces through OpenTelemetry. ``factory`` builds the experiment tracker and the
+record observer of a deployment from its configuration. ``operations`` keeps small measurements that stay readable
+during slow operations.
+"""

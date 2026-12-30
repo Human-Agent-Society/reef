@@ -1,7 +1,7 @@
-"""Properties of the SkillLibrary inputs that come from a model reply or from ``state/skills.json``.
+"""Properties of the SkillLibrary inputs that come from a model reply or from the round state.
 
 The extractor's reply is arbitrary text, a skill name can hold any character a JSON escape makes, and the library
-file is read back on every step, so each of these must parse or refuse with ``ValueError`` and never fail otherwise.
+is read back on every step, so each of these must parse or refuse with ``ValueError`` and never fail otherwise.
 """
 
 from __future__ import annotations
@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import asdict
-from pathlib import Path
 
 import pytest
 import yaml
@@ -18,10 +17,9 @@ pytest.importorskip("hypothesis")
 from hypothesis import given
 from hypothesis import strategies as st
 
-from recipes.skill_library.method import (
+from recipes.skill_library.recipe.src.algorithm import (
     MAX_DESCRIPTION_CHARS,
     MAX_SLUG_CHARS,
-    MAX_TRACE_CHARS,
     SKILL_FIELDS,
     SKILL_PREFIX,
     SLUG,
@@ -29,9 +27,8 @@ from recipes.skill_library.method import (
     Skill,
     induced,
     slug_of,
-    trace_text,
 )
-from reef.train.harness_backend import Trace
+from recipes.skill_library.recipe.src.runs import MAX_TRACE_CHARS, Run
 
 # Every code point, lone surrogates included and drawn often: a JSON escape such as "\ud800" makes one.
 # st.text drops surrogates from any alphabet, so the text is joined from a list of characters.
@@ -131,13 +128,13 @@ def test_skill_text_frontmatter_parses_back(skill: Skill) -> None:
 @given(
     st.text(max_size=50) | st.integers(0, 3 * MAX_TRACE_CHARS).map(lambda count: "x" * count),
     ANY_TEXT,
-    st.floats(allow_nan=False, allow_infinity=False) | st.none(),
+    st.floats(allow_nan=False, allow_infinity=False),
     st.none() | st.integers(0, 3 * MAX_TRACE_CHARS).map(lambda count: "é" * count),
 )
-def test_trace_text_is_bounded(task: str, reply: str, score: float | None, failure: str | None) -> None:
-    trace = Trace(Path("unused"), "run", task, reply, score, None, failure, "record", "untagged")
+def test_trace_text_is_bounded(task: str, reply: str, score: float, feedback: str | None) -> None:
+    trace = Run("run", (), task, (), reply, score, feedback)
     # The cut keeps MAX_TRACE_CHARS characters; the marker and the data fence add a short fixed text.
-    assert len(trace_text(trace)) <= MAX_TRACE_CHARS + 120
+    assert len(trace.text()) <= MAX_TRACE_CHARS + 120
 
 
 SCORES = st.none() | st.floats(allow_nan=False, allow_infinity=False)
@@ -149,7 +146,10 @@ def test_replay_outcome_of_means_keeps_its_invariants(
 ) -> None:
     outcome = ReplayOutcome.of_means(challenger, reference, margin)
     assert outcome.decided == (challenger is not None and reference is not None)
-    assert outcome.better == (outcome.decided and challenger > reference + margin)  # type: ignore[operator]
+    if challenger is None or reference is None:
+        assert not outcome.better
+    else:
+        assert outcome.better == (challenger > reference + margin)
 
 
 @given(SCORES, SCORES, st.booleans(), st.booleans())

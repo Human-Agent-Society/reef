@@ -1,125 +1,195 @@
-# reasoning_bank
+# ReasoningBank
 
-A Reef harness evolution method based on [ReasoningBank](https://arxiv.org/abs/2509.25140) (Ouyang et al.). The
-method learns from the agent's own runs and needs no ground truth. A judge model labels each unscored run a success
-or a failure. An extractor model then writes memory items from the run: strategies from a success, lessons from a
-failure. Reef serves each item as an Agent Skill, so the agent opens the items that fit its task.
+ReasoningBank builds a memory of strategies and lessons that the agent distills from its own runs, without ground
+truth. Each memory item is an Agent Skill, and the agent opens the skills whose description fits its task. The method
+follows [ReasoningBank](https://arxiv.org/abs/2509.25140) (Ouyang et al.). It is a recipe directory, `recipe/`, whose
+script runs the method in rounds.
 
-- Paper: [arXiv:2509.25140](https://arxiv.org/abs/2509.25140)
-- Method: `recipes.reasoning_bank:ReasoningBank` in [method.py](method.py), with its prompts in [prompts/](prompts/)
-- Example deployment: [examples/serve.yaml](examples/serve.yaml), online on pi
-- Tests: [tests/recipes/reasoning_bank/](../../tests/recipes/reasoning_bank/)
+- **You will:** serve pi clients whose published harness gains a `skills/rb-*` skill for each lesson that Reef learns
+  from their runs.
+- **You need:**
+  - a Reef checkout (`recipes/` is not in the wheel), an OpenAI-compatible model endpoint, and Docker on the host of
+    Reef for the rounds, no GPU;
+  - the pi harness on each client's host. The recipe runs no task, so Reef installs no pi.
 
-## What one step does
+## Run the example
 
-1. **Find the runs.** A trace with a task is a run when it has a score, or when its last step is a reply and not a
-   tool call. Unscored traffic arrives one model call at a time. The call that ends with a reply carries the
-   transcript of the whole run, so the step skips the calls before it.
-2. **Label each run.** A run with a score of at least `success_score` is a success, and a run with a lower score
-   is a failure. A run without a score goes to the judge model ([prompts/judge.md](prompts/judge.md)). The judge
-   reads the task, the transcript, the final reply and the client's feedback, and returns `success` or `failure`.
-3. **Write items.** The extractor model reads the run with the prompt for its outcome
-   ([prompts/extract.md](prompts/extract.md) with [prompts/success.md](prompts/success.md) or
-   [prompts/failure.md](prompts/failure.md)). It returns at most `max_items_per_trace` items, each with a title,
-   a one-sentence description and content. It also sees the titles that the bank holds.
-4. **Update the bank.** An item's slug is its title in lowercase ASCII words joined by hyphens. An item with a new
-   slug joins the bank, and an item with a slug that the bank holds replaces that item. Past `max_items` items,
-   the oldest items leave the bank.
-5. **Write the tree.** The step writes one skill per item and removes every other `skills/rb-*` skill. The other
-   files of the tree do not change. The step checks the new tree with `services.check`. When the check fails, neither
-   the tree nor the bank changes.
+The deployment file, [`serve.yaml`](examples/serve.yaml), puts a pi harness in front of the model endpoint
+`http://127.0.0.1:8000` (`inference.upstream-url`). Its `reef.recipe-sources` and `reef.recipe-api-url` run recipe
+directories. From the repository root:
 
-A reply that is not the asked JSON skips its run. An item that carries a credential or an instruction override
-stays out of the bank, because every session reads the tree. The step's notes (`method_notes`) count the runs and
-the outcomes, name the items that the step added, replaced and dropped, and give the reason for each skip.
-
-The bank is the method's state, `state/memory.json`: a list of items `{slug, title, description, content,
-outcome, step}`, oldest first. Reef commits the state at the end of each step, whether or not the step publishes a
-tree.
-
-## Memory items as skills
-
-Each item is the skill `skills/rb-<slug>/SKILL.md`. The frontmatter holds the skill name and the item's
-description; the body holds the title and the content:
-
-```markdown
----
-name: rb-run-the-tests-before-you-report
-description: Use when a task asks you to fix code and say that the fix works.
----
-
-# Run the tests before you report
-
-- Run the project's tests after the change.
-- Report the fix only when the tests pass, and show their result.
+```bash
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+export REEF_TOKEN=$(cat ~/.reef-token)
+reef serve -c recipes/reasoning_bank/examples/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
 
-The harness does the retrieval. It lists the name and the description of every skill, and the agent opens the
-skills that fit its task (progressive disclosure). So the description works as the retrieval key, and the
-extractor prompt asks for a description that names the situation, not the solution. Every Reef adapter renders
-skills, so the method runs on every adapter.
+The two flags are for Linux ([Run the example](../minimal/README.md#run-the-example) of `minimal`): with Docker
+Desktop, leave them out. With them, other machines may reach Reef, so the first lines make a random token, in a file
+that only you can read.
+
+In another terminal, start the recipe directory on the scenario of the clients:
+
+```bash
+export REEF_TOKEN=$(cat ~/.reef-token)
+reef recipe run reasoning-bank recipes/reasoning_bank/recipe --model qwen3-8b
+```
+
+Connect pi clients to the scenario as [Connect an agent](../../docs/user-guide/connect-an-agent.rst#a-coding-agent) describes.
+With the default config, they send no report. Each round:
+
+1. Reads the records after the last ones that it read, until `job_samples` finished runs wait. With fewer, the next
+   round opens when more records came.
+2. Labels each run a success or a failure, by its score or with the judge, and writes memory items from it with the
+   extractor. The model that the scenario serves does both, and Reef keeps no record of these calls.
+3. Leaves out an item with a credential or an instruction override, and adds the others to the bank.
+4. Imports the serving harness with the bank as its `skills/rb-*` skills, and proposes it. The recipe has no tests, so
+   the proposal serves. It replaces only the harness that served when the round's attempt opened: any other harness that
+   is active at the end stays. A proposal that is active at the end already, since a person activated it, counts as
+   served.
+
+`reef recipe status reasoning-bank` shows the runs, and `reef recipe stop reasoning-bank RUN_ID` stops one.
+
+## What it trains
+
+The harness: one Agent Skill `skills/rb-<slug>/SKILL.md` for each memory item. The bank of items is in the state of the
+run.
+
+1. The script reads the recorded model calls. A call that ends with a final reply is a run; a call that ends with a tool
+   call is the middle of a run.
+2. A round learns from `job_samples` runs, one by default.
+3. A run's score sets its outcome, success or failure. A judge model labels a run without a score.
+4. An extractor model writes memory items from the run: strategies from a success, lessons from a failure.
+
+Retrieval is no Reef code. The harness lists each skill's description, and the agent opens the skills that fit its
+task, so the description is the retrieval key.
+
+### The report
+
+With `runs: finished`, the default, the recipe reads no report. With `runs: reported`, it learns only from the runs that
+a client reports with `POST /reef/report` and the header `x-reef-scenario`:
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `references` | list of strings | yes | The receipt of the last model call of each conversation of the run. A run with a call of an earlier run teaches nothing |
+| `score` | number | yes | At least `success_score` is a success, a lower score a failure |
+| `feedback` | string or object | no | What a person or a check says about the run. The extractor reads it |
+
+```json
+{"references": ["<receipt>"], "score": 1.0}
+```
+
+[Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the whole route.
+
+## When to use it
+
+- To learn from live agent sessions, scored or not, on any adapter whose tree has skills: every built-in adapter
+  except python.
+- When the lessons are many and each fits a situation that the agent can recognise from a description.
+
+To keep the lessons in one file that every session reads, with helpful and harmful counts, use
+[ACE](../ace/README.md). To improve harness text on fixed tasks with a scorer, use [GEPA](../gepa/README.md).
 
 ## Configuration
 
-The settings go under `evolution.method.config`:
+Recipe directory (`config` of [`recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run` changes key by
+key):
 
-| Setting | Default | What it sets |
-| --- | --- | --- |
-| `judge_model` | `served` | The model that labels a run without a score: `served` or a name under `evolution.models`. |
-| `extract_model` | `served` | The model that writes the items of a run. |
-| `success_score` | `1.0` | A run with at least this score is a success. A run with a lower score is a failure. |
-| `max_items_per_trace` | `3` | The most items that one run adds. |
-| `max_items` | `50` | The most items that the bank keeps. The oldest items leave first. `0` sets no limit. |
-| `max_traces_per_step` | `0` | The most runs that one step learns from, in trace order. `0` sets no limit. |
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `runs` | string | `finished` | `finished`: each recorded call that ends a run, without a score. `reported`: each run that a client [reported](#the-report) with a score |
+| `job_samples` | integer | 1 | The runs of one round, 1 to 1000 |
+| `max_traces_per_step` | integer | 0 | The most runs that one round learns from; 0 sets no limit |
+| `judge_model` | string | `active` | The model that labels a run without a score: `active`, the model that the scenario serves, or a [name of `inference.models`](#a-model-outside-reef) |
+| `extract_model` | string | `active` | The model that writes the memory items: `active`, or a name of `inference.models` |
+| `model_timeout_s` | number | 600 | The seconds of one call, at most 750, so that the two calls of a run end before Reef stops the round. The `timeout-s` of an entry of `inference.models`, 600 by default, also ends a call |
+| `success_score` | number | 1.0 | A run with at least this score is a success, and one with a lower score a failure |
+| `max_items_per_trace` | integer | 3 | The most items that one run adds, at least 1 |
+| `max_items` | integer | 50 | The most items that the bank keeps; the oldest leave first. 0 sets no limit |
 
-Each run costs at most two model calls: one for the judge (only without a score) and one for the extractor. If you
-set `evolution.max_model_calls_per_step`, allow two calls per run. A step that runs out of calls fails.
+- **`job_samples` and the rounds.** Each round starts a container, so a larger number learns from more runs in each round.
+  With `reported`, a round opens once enough reports came. With `finished`, Reef counts each model call, also one in the
+  middle of a run: a round opens once as many calls came as runs are missing, and it may find no run that ended.
+- **The size of the bank.** The bank also holds at most 500 KB of items as JSON: the oldest items past that leave, and the
+  notes name them.
 
-## Deploy it
+Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
+`harness.adapter`, and `reef.recipe-sources` and `reef.recipe-api-url`, which run recipe directories.
+`inference.models` names models outside Reef.
 
-[examples/serve.yaml](examples/serve.yaml) runs the method online on pi, without ground truth:
+### A model outside Reef
 
-- The `pipeline` section names the inference stages. Every model call that a client sends through Reef is a
-  trace, and no client has to report a score. The judge labels each run.
-- `evolution.evaluation.policy: none` runs no task. Every step whose tree passes validation publishes.
-- The served model judges and extracts, as in the paper.
+To use a model outside Reef, give it a name under `inference.models` in the
+[deployment file](../../docs/reference/configuration.rst). Its `api` is `openai`
+(the default), `responses` or `anthropic`. The recipe always sends Chat Completions to Reef, which converts the call.
+A name starts with a letter or a digit, has only
+letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with `reef.routing-manifest` serves none of
+these models. For example:
 
-The example serves `qwen3-8b` from `http://127.0.0.1:8000`; edit the `inference` section for another model. Start
-it from the repository root:
-
-```bash
-reef serve -c recipes/reasoning_bank/examples/serve.yaml
+```yaml
+inference:
+  models:
+    strong:
+      url: https://api.example.com   # without /v1
+      model: big
+      api-key-env: STRONG_API_KEY
 ```
 
-Then connect pi clients to the scenario, as [Evolve your harness](../../docs/user-guide/evolve-your-harness.rst)
-describes. Each published release carries the bank as `skills/rb-*`.
+Set the key's variable in the environment of `reef serve`. Reef adds the address and the key to each call, so the recipe
+directory needs no change. The rounds of every scenario of the deployment can call the model. An `http://` address sends
+the key and the prompts unencrypted: use one only in a network that you trust. Then name the model, for
+example with `--config`:
 
-Other setups change one part of the example:
+```json
+{"extract_model": "strong"}
+```
 
-- If the clients report a score for each run (`POST /reef/report`), delete the `pipeline` section. Each trace is
-  then a scored run, and its score sets the outcome.
-- For a stronger judge, declare the model under `evolution.models` (`url`, `model`, `api_key_env`) and set
-  `judge_model` to its name.
-- With `evaluation.policy: compare` or `floor`, Reef runs tasks on each new tree before it publishes. The bank
-  keeps every item that it learned, whether or not the tree was published, and each step proposes the whole bank
-  again.
+## Results
+
+No measured results.
 
 ## Differences from the paper
 
-- **Retrieval.** The paper embeds the task and puts the most similar items (by default one) into the system
-  prompt, with their titles and content. Here the agent sees the description of every item and reads the items
-  that it chooses.
-- **Labels.** The paper judges every run. Here a run with a score takes its outcome from the score, and only an
-  unscored run goes to the judge.
-- **Consolidation.** The paper adds items and never removes one. Here the extractor sees the bank's titles and can
-  replace an item when it reuses the item's title, and the bank keeps at most `max_items` items.
-- **Screening.** The paper keeps every item. Here an item with a credential-shaped literal or an instruction
-  override stays out of the bank.
-- **Inputs.** The judge and the extractor read one JSON view of the run: the task, the transcript without the
-  system prompt, the final reply, the feedback and the failure. The run of an offline step (a run) has no
-  transcript in its trace. Past 30,000 characters, the view loses the middle of its transcript. The paper's judge
-  for web tasks also reads the final page state.
-- **Prompts.** The prompts are Reef's own and ask for JSON. Reef sends no sampling parameters, and the paper
-  samples the judge at temperature 0 and the extractor at temperature 1.
-- **Scaling.** Memory-aware test-time scaling (MaTTS), which spends more runs on each task to give the extractor
-  more varied runs, is not part of this method.
+- Retrieval: the paper puts the most similar items, by embedding, into the system prompt. Here the agent chooses from
+  the skill list.
+- Labels: only a run without a score goes to the judge.
+- Consolidation: an item whose title gives the slug of a bank item replaces it, and the bank keeps at most
+  `max_items`.
+- Screening: an item with a credential or an instruction override stays out of the bank.
+- The prompts are Reef's own, ask for JSON, and set no sampling temperature.
+- Memory-aware test-time scaling (MaTTS) is not part of the method.
+
+## How a run goes on
+
+- **The bank belongs to the harness that serves it.** When a person goes back to an earlier harness, or a new run
+  starts, the next round goes on from the skills of the harness that serves then.
+- When the round that ends a job keeps a person's harness, the items of the job do not enter the bank. A job that is not
+  finished keeps its items, and goes on from the bank of the harness that serves then.
+- A new run also learns again from the runs that the scenario still keeps.
+- A model that is busy or starts delays the round by five minutes, and the next round goes on with the runs that it did
+  not learn from. After 12 rounds in a row without an answer, the job goes on without the run, and the round's notes say
+  so.
+- A run is left out at once when a model refuses it, or when a reply is empty or not the asked JSON.
+- A model that Reef does not know by its name, or a key that is refused, fails the round, with the reason.
+- Each round takes as long as its calls, up to `model_timeout_s` (600 seconds) for each. A job that takes longer than
+  half an hour goes on in the next round.
+
+## Files
+
+```text
+reasoning_bank/
+  README.md              this page
+  recipe/recipe.yml      the manifest of the recipe directory, with its config
+  recipe/environment/    the image of the rounds
+  recipe/src/run.py      one round: read runs, learn from them, import the harness and propose it
+  recipe/src/runs.py     which records are runs, and what the models read of one
+  recipe/src/algorithm.py  label, extract, screen and consolidate
+  recipe/src/bank.py     the memory item and its skill
+  recipe/src/models.py   the calls to the models
+  recipe/src/prompts/    the judge's and the extractor's prompts
+  examples/serve.yaml    an online deployment on pi, without ground truth
+```
+
+The tests are in [`tests/recipes/reasoning_bank/`](../../tests/recipes/reasoning_bank/).

@@ -1,0 +1,20 @@
+{
+  "job_parameters": {
+    "options": {
+      "num-rollout": 100000000,
+      "rollout-batch-size": 4,
+      "global-batch-size": 4,
+      "n-samples-per-prompt": 1,
+      "rollout-max-response-len": 256,
+      "optimizer": "adam",
+      "lr": 1e-05,
+      "lr-decay-style": "constant",
+      "weight-decay": 0.0,
+      "clip-grad": 1.0,
+      "disable-compute-advantages-and-returns": true
+    },
+    "algorithm_options": {
+      "divergence": "forward"
+    }
+  }
+}

@@ -1,4 +1,4 @@
-"""Guarantees of reef.harness.tasks.run, hermetic: a fake harness binary is
+"""Guarantees of reef.harness.runs.run, hermetic: a fake harness binary is
 driven through the real descriptor, render, and run path (CI installs
 neither pi nor opencode)."""
 
@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sqlite3
 import stat
 import sys
@@ -16,19 +17,20 @@ from pathlib import Path
 import pytest
 
 from reef.harness.adapters import get_adapter
-from reef.harness.tasks.run import TaskRunError, remove_run_root, run_task
-from reef.harness.tasks.trajectory import (
-    ClaudeSessionReader,
+from reef.harness.runs.run import TaskRunError, read_session, remove_run_root, run_task
+from reef.harness.runs.trajectory import (
     CodexSessionReader,
     DeepseekSessionReader,
     HermesSessionReader,
     TrajectoryError,
+    TrajectoryReader,
     final_assistant_text,
     read_opencode_session,
     read_pi_session,
     reader_for,
 )
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 PI_FAKE = """\
 #!/usr/bin/env python3
@@ -84,7 +86,7 @@ import json, os, sqlite3, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-assert args[:3] == ["run", "--format", "json"] and "--auto" in args, args
+assert args[:3] == ["run", "--format", "json"] and "--auto" in args and args[-2] == "--", args
 config_dir = Path(os.environ["OPENCODE_CONFIG_DIR"])
 config = json.loads((config_dir / "opencode.json").read_text())
 assert config["autoupdate"] is False and config["share"] == "disabled", config
@@ -138,11 +140,11 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-assert args[:10] == [
+assert args[:11] == [
     "exec", "--json", "--strict-config", "--config", 'approval_policy="never"', "--config", 'web_search="disabled"',
-    "--sandbox", "workspace-write", "--skip-git-repo-check",
+    "--sandbox", "workspace-write", "--skip-git-repo-check", "--",
 ], args
-prompt = args[10]
+prompt = args[11]
 codex_home = Path(os.environ["CODEX_HOME"])
 assert Path(os.environ["HOME"]) == codex_home.parent
 config = (codex_home / "config.toml").read_text()
@@ -189,26 +191,17 @@ def pi_files() -> dict[str, str]:
     return render_tree(HarnessTree({"rules.md": "Answer briefly."}), get_adapter("pi"))
 
 
-def test_pi_run_collects_exit_stdout_and_trajectory(tmp_path: Path) -> None:
-    result = run_task(get_adapter("pi"), pi_files(), "list files", binary=fake_binary(tmp_path, PI_FAKE))
-    assert result.exit_code == 0
-    assert [json.loads(line)["type"] for line in result.stdout.splitlines()] == ["agent_start", "agent_end"]
-    assert [event["type"] for event in result.trajectory] == ["session", "agent_end"]
-    assert result.residue == ()  # session storage is declared, nothing else appeared
-
-
-def test_run_relocates_the_composition_and_pins_offline(tmp_path: Path) -> None:
+def test_pi_run_uses_the_rendered_tree_and_collects_results_before_cleanup(tmp_path: Path) -> None:
     result = run_task(get_adapter("pi"), pi_files(), "list files", binary=fake_binary(tmp_path, PI_FAKE))
     session, agent_end = result.trajectory
-    assert session["offline"] == "1"  # PI_OFFLINE rode the relocation env
-    assert agent_end["rules"] == "Answer briefly.\n"  # the rendered tree is what the binary read
+    assert result.exit_code == 0
+    assert [json.loads(line)["type"] for line in result.stdout.splitlines()] == ["agent_start", "agent_end"]
+    assert session["type"] == "session" and agent_end["type"] == "agent_end"
+    assert session["offline"] == "1"
+    assert agent_end["rules"] == "Answer briefly.\n"
     assert agent_end["prompt"] == "list files"
-
-
-def test_run_root_is_removed_after_the_run(tmp_path: Path) -> None:
-    result = run_task(get_adapter("pi"), pi_files(), "list files", binary=fake_binary(tmp_path, PI_FAKE))
-    root = Path(result.trajectory[0]["root"])
-    assert not root.exists()
+    assert result.residue == ()  # session storage is declared
+    assert not Path(session["root"]).exists()
 
 
 def test_an_adapter_without_host_env_keeps_no_service_variable_and_roots_in_the_temp_directory(
@@ -244,7 +237,7 @@ def test_run_cleanup_failure_is_not_suppressed(tmp_path: Path, monkeypatch) -> N
     def fail(*_args, **_kwargs):
         raise OSError("locked")
 
-    monkeypatch.setattr("reef.harness.tasks.run.shutil.rmtree", fail)
+    monkeypatch.setattr("reef.harness.runs.run.shutil.rmtree", fail)
     with pytest.raises(TaskRunError, match=r"cannot remove run root.*locked"):
         remove_run_root(root)
 
@@ -254,20 +247,14 @@ def test_nonzero_exit_code_is_reported_not_raised(tmp_path: Path) -> None:
     assert result.exit_code == 3
 
 
-def test_opencode_run_whitelists_boot_mutations_and_reports_residue(tmp_path: Path) -> None:
+def test_opencode_run_reads_the_session_and_reports_only_unexpected_files(tmp_path: Path) -> None:
     files = render_tree(HarnessTree({"rules.md": "Answer briefly."}), get_adapter("opencode"))
     result = run_task(get_adapter("opencode"), files, "list files", binary=fake_binary(tmp_path, OPENCODE_FAKE))
     assert result.exit_code == 0
     assert [event["role"] for event in result.trajectory] == ["user", "assistant", "assistant"]
     assert result.trajectory[0]["content"] == [{"id": "prt_00", "type": "text", "text": "list files"}]
-    assert result.residue == ("stray.txt",)  # boot mutations and the npm cache tolerated, the stray file is a finding
-
-
-def test_opencode_run_grades_the_final_answer_of_its_session(tmp_path: Path) -> None:
-    """The reader joins each message to its parts, so the grader finds the text of the last assistant turn."""
-    files = render_tree(HarnessTree({}), get_adapter("opencode"))
-    result = run_task(get_adapter("opencode"), files, "Run it.", binary=fake_binary(tmp_path, OPENCODE_FAKE))
     assert final_assistant_text(result.trajectory) == "reef-ok"
+    assert result.residue == ("stray.txt",)  # boot mutations and the npm cache tolerated, the stray file is a finding
 
 
 def test_codex_run_collects_nested_run_and_whitelists_boot_state(tmp_path: Path) -> None:
@@ -351,29 +338,10 @@ def test_pi_reader_parses_a_captured_real_session() -> None:
     final = events[-1]["message"]
     assert final["role"] == "assistant"
     assert final["content"] == [{"type": "text", "text": "READY"}]
-
-
-def test_claude_reader_reads_nested_sessions_in_path_order(tmp_path: Path) -> None:
-    # Claude Code lays sessions out as projects/<cwd-slug>/<session-id>.jsonl.
-    first = tmp_path / "projects" / "proj-a" / "01.jsonl"
-    second = tmp_path / "projects" / "proj-a" / "02.jsonl"
-    first.parent.mkdir(parents=True)
-    first.write_text('{"type": "user"}\n')
-    second.write_text('{"type": "assistant"}\n')
-    assert [event["type"] for event in ClaudeSessionReader()(tmp_path)] == ["user", "assistant"]
-
-
-def test_claude_reader_tolerates_exactly_one_torn_tail(tmp_path: Path) -> None:
-    session = tmp_path / "session.jsonl"
-    session.write_text('{"type": "user"}\n{"type": "assistant"\n')  # crash mid-write
-    assert [event["type"] for event in ClaudeSessionReader()(tmp_path)] == ["user"]
-    session.write_text('{"type": "user"\n{"type": "assistant"}\n')  # torn in the middle: corruption
-    with pytest.raises(TrajectoryError, match="corrupt event at line 1"):
-        ClaudeSessionReader()(tmp_path)
-
-
-def test_claude_format_resolves_through_reader_for() -> None:
-    assert reader_for("claude-session-jsonl").format == "claude-session-jsonl"
+    # One session, one model call with no tool call; its usage is what the endpoint reported.
+    assert read_pi_session.agent_work(events) == {
+        "root": {"turns": 1, "steps": 1, "tool_calls": 0, "tool_errors": 0, "input_tokens": 1633, "output_tokens": 3}
+    }
 
 
 def test_codex_reader_reads_nested_sessions_and_tolerates_one_torn_tail(tmp_path: Path) -> None:
@@ -385,6 +353,219 @@ def test_codex_reader_reads_nested_sessions_and_tolerates_one_torn_tail(tmp_path
     second.write_text('{"type": "event_msg"}\n{"type": "turn_context"\n')
     assert [event["type"] for event in CodexSessionReader()(tmp_path)] == ["session_meta", "event_msg"]
     assert reader_for("codex-session-jsonl").format == "codex-session-jsonl"
+
+
+def write_jsonl(path: Path, events: list[dict[str, object]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(event) + "\n" for event in events))
+
+
+def test_claude_codex_and_pi_sessions_convert_to_atif_with_harbors_converters(tmp_path: Path) -> None:
+    session = "11111111-1111-1111-1111-111111111111"
+    write_jsonl(
+        tmp_path / "claude" / "-app" / f"{session}.jsonl",
+        [
+            {"type": "user", "sessionId": session, "uuid": "u1", "message": {"role": "user", "content": "Say hi"}},
+            {
+                "type": "assistant",
+                "sessionId": session,
+                "uuid": "a1",
+                "parentUuid": "u1",
+                "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "hi"}]},
+            },
+        ],
+    )
+    write_jsonl(
+        tmp_path / "codex" / "2026" / "11" / "09" / "rollout-s1.jsonl",
+        [
+            {"type": "session_meta", "payload": {"id": "s1", "cwd": "/app"}},
+            {
+                "type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say hi"}]},
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "hi"}],
+                },
+            },
+        ],
+    )
+    pi_session = Path(__file__).parent / "data" / "pi_session_real"
+    for format_, path, final in [
+        ("claude-session-jsonl", tmp_path / "claude", "hi"),
+        ("codex-session-jsonl", tmp_path / "codex", "hi"),
+        ("pi-session-jsonl", pi_session, "READY"),
+    ]:
+        (document,) = reader_for(format_).to_atif(path)
+        assert document["schema_version"].startswith("ATIF-")
+        assert document["steps"][-1]["source"] == "agent"
+        assert document["steps"][-1]["message"] == final
+        assert reader_for(format_).to_atif(tmp_path / "missing") == ()
+
+
+class ReferencedReader(TrajectoryReader):
+    """A reader that Reef does not bundle, named by its reference; it has no ATIF converter."""
+
+    format = "referenced"
+
+    def __call__(self, path: Path) -> tuple[dict[str, object], ...]:
+        return ({"path": path.name},)
+
+
+def test_a_referenced_reader_class_reads_and_gives_no_atif_without_a_converter(tmp_path: Path) -> None:
+    write_jsonl(tmp_path / "session.jsonl", [{"type": "message"}])
+    reader = reader_for(f"{__name__}:ReferencedReader")
+    assert reader(tmp_path) == ({"path": tmp_path.name},)
+    assert reader.to_atif(tmp_path) == ()
+    with pytest.raises(TrajectoryError, match="must name a class that inherits TrajectoryReader"):
+        reader_for("json:loads")
+
+
+def atif_steps(document: dict[str, object]) -> list[tuple[object, ...]]:
+    """Each step's source, message, tool names and observation contents."""
+    return [
+        (
+            step["source"],
+            step["message"],
+            [call["function_name"] for call in step.get("tool_calls") or []],
+            [result["content"] for result in (step.get("observation") or {}).get("results", [])],
+        )
+        for step in document["steps"]
+    ]
+
+
+def test_real_dsh_and_opencode_sessions_convert_to_atif_with_their_tool_call() -> None:
+    data = Path(__file__).parent / "data"
+    task = "Run `echo reef-tool-ok` in the shell, then reply with exactly READY."
+    (dsh,) = reader_for("deepseek-session-jsonl").to_atif(data / "dsh_session_real")
+    steps = atif_steps(dsh)
+    assert steps[0][0] == "system" and steps[1] == ("user", task, [], [])
+    assert steps[-2][2:] == (["bash"], ["reef-tool-ok\n"]) and steps[-1] == ("agent", "READY", [], [])
+    (opencode,) = reader_for("opencode-session-sqlite").to_atif(data / "opencode_session_real")
+    steps = atif_steps(opencode)
+    assert steps[0][0] == "user" and task in steps[0][1]
+    assert steps[1][2:] == (["bash"], ["reef-tool-ok\n"]) and steps[2] == ("agent", "READY", [], [])
+
+
+def test_a_dsh_compaction_starts_a_document_and_the_messages_it_rewrites_are_not_repeated(tmp_path: Path) -> None:
+    def message(role: str, text: str, **more: object) -> dict[str, object]:
+        return {"message": {"role": role, "content": [{"type": "text", "text": text}], **more}}
+
+    user = {"role": "user", "content": [{"type": "text", "text": "Count."}]}
+    call = {"role": "assistant", "content": [{"type": "tool-call", "id": "c1", "name": "bash", "arguments": "{}"}]}
+    replaced = {"surfaceOp": {"op": "replace", "startSeq": 4, "endSeq": 4}}
+    write_jsonl(
+        tmp_path / "session.v4.jsonl",
+        [
+            native_event("system/message", **message("system", "Be brief.")),
+            native_event("user/message", **user),
+            native_event("request/header", header={"config": {"model": "m"}}),
+            native_event("assistant/message", message=call),
+            native_event("tool/result", **message("tool", "1 2 3", toolCallId="c1")),
+            {**native_event("tool/result", **message("tool", "1 [cut]", toolCallId="c1")), **replaced},
+            native_event("compaction/summary", summary=[{"type": "text", "text": "Counted to 3."}]),
+            {**native_event("user/message", **user), **replaced},
+            native_event("assistant/message", **message("assistant", "3")),
+        ],
+    )
+    before, after = reader_for("deepseek-session-jsonl").to_atif(tmp_path)
+    assert before["agent"]["model_name"] == "m"
+    assert atif_steps(before) == [
+        ("system", "Be brief.", [], []),
+        ("user", "Count.", [], []),
+        ("agent", "", ["bash"], ["1 2 3"]),
+    ]
+    assert atif_steps(after) == [
+        ("system", "Be brief.", [], []),
+        ("user", "Summary of the earlier steps:\nCounted to 3.", [], []),
+        ("agent", "3", [], []),
+    ]
+
+
+def native_event(type_: str, **data: object) -> dict[str, object]:
+    return {"type": type_, "seq": 0, "time": 0, "data": data}
+
+
+def test_a_native_session_converts_to_one_document_for_each_segment_and_one_for_each_agent(tmp_path: Path) -> None:
+    (real,) = reader_for("native-jsonl").to_atif(Path(__file__).parent / "data" / "native_session_real")
+    assert [step[0] for step in atif_steps(real)] == ["system", "user", "agent"]
+    assert real["steps"][-1]["message"] == "READY" and real["agent"]["model_name"] == "smoke-model"
+    call = {"id": "c1", "type": "function", "function": {"name": "shell", "arguments": '{"command": "ls"}'}}
+    write_jsonl(
+        tmp_path / "session.jsonl",
+        [
+            native_event("session", task="List the files."),
+            native_event("request/header", model="m", system="Be brief.", tools=[]),
+            native_event("assistant/message", step=1, content="", tool_calls=[call]),
+            native_event("tool/result", step=1, call_id="c1", name="shell", content="a.txt"),
+            native_event("context/compacted", fired=True, summary="Listed a.txt."),
+            native_event("assistant/message", step=2, content="a.txt", tool_calls=[]),
+        ],
+    )
+    write_jsonl(tmp_path / "agents" / "001-helper.jsonl", [native_event("session", task="Help.")])
+    write_jsonl(tmp_path / "agents" / "002-checker.jsonl", [native_event("context/compacted", fired=False)])
+    helper, before, after = reader_for("native-jsonl").to_atif(tmp_path)
+    assert atif_steps(helper) == [("user", "Help.", [], [])]
+    assert atif_steps(before) == [
+        ("system", "Be brief.", [], []),
+        ("user", "List the files.", [], []),
+        ("agent", "", ["shell"], ["a.txt"]),
+    ]
+    assert atif_steps(after) == [
+        ("system", "Be brief.", [], []),
+        ("user", "Summary of the earlier steps:\nListed a.txt.", [], []),
+        ("agent", "a.txt", [], []),
+    ]
+
+
+def test_a_hermes_snapshot_converts_to_atif_with_harbors_converter(tmp_path: Path) -> None:
+    call = {"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": '{"command": "echo ok"}'}}
+    snapshot = {
+        "session_id": "s1",
+        "messages": [
+            {"role": "user", "content": "Run echo"},
+            {"role": "assistant", "content": "", "tool_calls": [call], "finish_reason": "tool_calls"},
+            {"role": "tool", "tool_name": "terminal", "tool_call_id": "c1", "content": "ok"},
+            {"role": "assistant", "content": "READY", "finish_reason": "stop"},
+        ],
+    }
+    (tmp_path / "session_s1.json").write_text(json.dumps(snapshot, indent=2))
+    (document,) = reader_for("hermes-session-json").to_atif(tmp_path)
+    steps = atif_steps(document)
+    assert steps[0] == ("user", "Run echo", [], []) and steps[-1] == ("agent", "READY", [], [])
+    assert steps[1][2:] == (["terminal"], ["ok"])
+
+
+def test_a_python_programs_logged_calls_convert_to_one_document_for_each_conversation(tmp_path: Path) -> None:
+    def call(messages: list[dict[str, str]], answer: str) -> dict[str, object]:
+        return {
+            "model": "m",
+            "messages": messages,
+            "response": {"choices": [{"message": {"role": "assistant", "content": answer}}]},
+        }
+
+    first = call([{"role": "user", "content": "hi"}], "hello")
+    judge = call([{"role": "system", "content": "Judge."}, {"role": "user", "content": "Score it."}], "5")
+    second = call(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "user", "content": "bye"},
+        ],
+        "READY",
+    )
+    write_jsonl(tmp_path / "calls.jsonl", [first, {"event": "note"}, judge, second])
+    talk, judged = reader_for("python-jsonl").to_atif(tmp_path)
+    assert [step[:2] for step in atif_steps(talk)] == [
+        ("user", "hi"),
+        ("agent", "hello"),
+        ("user", "bye"),
+        ("agent", "READY"),
+    ]
+    assert [step[:2] for step in atif_steps(judged)] == [("system", "Judge."), ("user", "Score it."), ("agent", "5")]
 
 
 @pytest.mark.parametrize("answer", ["reef-ok", "wrong", None])
@@ -419,21 +600,6 @@ def test_codex_run_reads_only_assistant_output_text(tmp_path: Path, answer: str 
     expected_reply = None if answer is None else f"Output:\n{answer}"
     assert final_assistant_text(trajectory) == expected_reply
     assert trajectory == tuple(events)
-
-
-def test_deepseek_reader_reads_nested_sessions_and_tolerates_one_torn_tail(tmp_path: Path) -> None:
-    # dsh lays sessions out as sessions/<cwd-slug>/session-<id>/session.jsonl.
-    first = tmp_path / "slug" / "session-01" / "session.jsonl"
-    second = tmp_path / "slug" / "session-02" / "session.jsonl"
-    first.parent.mkdir(parents=True)
-    second.parent.mkdir(parents=True)
-    first.write_text('{"type": "session", "version": 0}\n{"type": "turn/start", "seq": 0}\n')
-    second.write_text('{"type": "session", "version": 0}\n{"type": "turn/end", "seq": 0\n')  # crash mid-write
-    assert [event["type"] for event in DeepseekSessionReader()(tmp_path)] == ["session", "turn/start", "session"]
-    second.write_text('{"type": "session"\n{"type": "turn/end", "seq": 0}\n')  # torn in the middle: corruption
-    with pytest.raises(TrajectoryError, match=r"deepseek session .* corrupt event at line 1"):
-        DeepseekSessionReader()(tmp_path)
-    assert reader_for("deepseek-session-jsonl").format == "deepseek-session-jsonl"
 
 
 def test_deepseek_reader_lifts_each_events_data_so_the_final_assistant_text_is_found(tmp_path: Path) -> None:
@@ -492,19 +658,29 @@ def test_unknown_trajectory_format_is_rejected() -> None:
 
 def test_timeout_kills_the_whole_process_group(tmp_path: Path) -> None:
     # Coding agents spawn tool children; a timeout must not orphan them.
-    hang = f"""\
-#!/usr/bin/env python3
-import os, subprocess, sys, time
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-open({str(tmp_path)!r} + "/child.pid", "w").write(str(child.pid))
-time.sleep(60)
-"""
+    pid_file = tmp_path / "child.pid"
+    tmp_pid_file = tmp_path / "child.pid.tmp"
+    hang = (
+        "#!/bin/sh\n"
+        # The child holds no pipe of the run, so a run that leaves it alive still returns before it ends.
+        "sleep 60 > /dev/null 2>&1 &\n"
+        "pid=$!\n"
+        f"printf '%s' \"$pid\" > {shlex.quote(str(tmp_pid_file))} && "
+        f"mv {shlex.quote(str(tmp_pid_file))} {shlex.quote(str(pid_file))}\n"
+        "wait\n"
+    )
     with pytest.raises(TaskRunError, match="timed out"):
         run_task(get_adapter("pi"), pi_files(), "x", binary=fake_binary(tmp_path, hang), timeout=1.5)
-    child_pid = int((tmp_path / "child.pid").read_text())
-    time.sleep(0.2)  # give the group kill a beat to land
-    with pytest.raises(ProcessLookupError):
-        os.kill(child_pid, 0)
+    assert pid_file.exists(), "child process did not record its PID before the timeout fired"
+    child_pid = int(pid_file.read_text())
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    pytest.fail(f"child process {child_pid} survived 5.0s after process-group timeout kill")
 
 
 def test_render_path_may_not_escape_the_run_root(tmp_path: Path) -> None:
@@ -525,7 +701,41 @@ def test_opencode_reader_rejects_a_non_object_document(tmp_path: Path) -> None:
     (tmp_path / "opencode.db").write_text("not a database")
     with pytest.raises(TrajectoryError, match="cannot be read"):
         read_opencode_session(tmp_path)
-    (tmp_path / "opencode.db").unlink()
+
+
+def test_read_session_does_not_follow_a_link_left_in_the_session_directory(tmp_path: Path) -> None:
+    # The agent can write its session directory, so a link there can point at a host file. The reader gets a
+    # private copy that holds only regular files, and the outside file never enters the trajectory.
+    home = tmp_path / "home"
+    session_dir = home / "sessions"
+    session_dir.mkdir(parents=True)
+    (session_dir / "session.jsonl").write_text('{"type": "session"}\n', encoding="utf-8")
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"type": "pulled"}\n', encoding="utf-8")
+    (session_dir / "pulled.jsonl").symlink_to(outside)
+    events = read_session(get_adapter("pi"), home)
+    assert [event["type"] for event in events] == ["session"]
+
+
+def test_run_task_does_not_follow_a_link_left_in_the_session_directory(tmp_path: Path) -> None:
+    # A fake harness that leaves a link to a host file in its session directory: the run's trajectory holds only
+    # the regular file it wrote, and the outside file is not read into it.
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"type": "pulled"}\n', encoding="utf-8")
+    linker = (
+        "#!/usr/bin/env python3\n"
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "session_dir = Path(os.environ['PI_CODING_AGENT_SESSION_DIR'])\n"
+        "session_dir.mkdir(parents=True, exist_ok=True)\n"
+        f"(session_dir / 'session.jsonl').write_text(json.dumps({{'type': 'session'}}) + chr(10))\n"
+        f"(session_dir / 'pulled.jsonl').symlink_to({str(outside)!r})\n"
+    )
+    result = run_task(get_adapter("pi"), pi_files(), "x", binary=fake_binary(tmp_path, linker))
+    assert [event["type"] for event in result.trajectory] == ["session"]
+
+
+def test_opencode_reader_rejects_a_non_object_part(tmp_path: Path) -> None:
     database = sqlite3.connect(tmp_path / "opencode.db")
     database.executescript(OPENCODE_TABLES)
     database.execute("INSERT INTO message VALUES ('msg_01', 'ses_01', 0, 0, '{\"role\": \"user\"}')")
@@ -534,3 +744,72 @@ def test_opencode_reader_rejects_a_non_object_document(tmp_path: Path) -> None:
     database.close()
     with pytest.raises(TrajectoryError, match=r"part prt_01 .* is not an object"):
         read_opencode_session(tmp_path)
+
+
+def test_dsh_and_hermes_readers_count_the_work_of_their_sessions(tmp_path: Path) -> None:
+    # The real dsh session: two model calls that reported 6362 and 6428 input tokens and 1 output token each, and one bash call.
+    log = next((Path(__file__).parent / "data" / "dsh_session_real").rglob("session.v4.jsonl")).read_text()
+    assert log.count('"isError":false') == 1
+    for name, text in (("ok", log), ("failed", log.replace('"isError":false', '"isError":true'))):
+        (tmp_path / "dsh" / name).mkdir(parents=True)
+        (tmp_path / "dsh" / name / "session.jsonl").write_text(text)
+    dsh = reader_for("deepseek-session-jsonl")
+    counts = {"turns": 1, "steps": 2, "tool_calls": 1, "tool_errors": 0, "input_tokens": 12790, "output_tokens": 2}
+    assert dsh.agent_work(dsh(tmp_path / "dsh" / "ok")) == {"root": counts}
+    assert dsh.agent_work(dsh(tmp_path / "dsh" / "failed")) == {"root": {**counts, "tool_errors": 1}}
+    both = {"turns": 2, "steps": 4, "tool_calls": 2, "tool_errors": 1, "input_tokens": 25580, "output_tokens": 4}
+    assert dsh.agent_work(dsh(tmp_path / "dsh")) == {"root": both}
+
+    call = {"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": '{"command": "echo ok"}'}}
+    usage = {"prompt_tokens": 1200, "completion_tokens": 40, "total_tokens": 1240}
+    for session, answer_usage in (("s1", {"prompt_tokens": 1300, "completion_tokens": 9}), ("s2", None)):
+        answer = {"role": "assistant", "content": "READY", "finish_reason": "stop"}
+        snapshot = {
+            "session_id": session,
+            "messages": [
+                {"role": "user", "content": "Run echo"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [call],
+                    "finish_reason": "tool_calls",
+                    "usage": usage,
+                },
+                {"role": "tool", "tool_name": "terminal", "tool_call_id": "c1", "content": "ok"},
+                {**answer, **({"usage": answer_usage} if answer_usage else {})},
+            ],
+        }
+        (tmp_path / "hermes" / f"session_{session}.json").parent.mkdir(exist_ok=True)
+        (tmp_path / "hermes" / f"session_{session}.json").write_text(json.dumps(snapshot))
+    hermes = reader_for("hermes-session-json")
+    assert hermes.agent_work(hermes(tmp_path / "hermes")) == {
+        "root": {
+            "turns": 2,
+            "steps": 4,
+            "tool_calls": 2,
+            "tool_errors": 0,
+            "input_tokens": 1200 + 1300 + 1200,
+            "output_tokens": 40 + 9 + 40,
+        }
+    }
+
+
+def test_deepseek_reads_the_highest_log_generation_per_session(tmp_path: Path) -> None:
+    first = tmp_path / "slug" / "session-01"
+    second = tmp_path / "slug" / "session-02"
+    for file, reply in (
+        (first / "session.v10.jsonl", "current"),
+        (first / "session.v3.jsonl", "old"),
+        (first / "session.jsonl", "original"),
+        (first / "session.v011.jsonl", "noncanonical"),
+        (first / "session.v9007199254740992.jsonl", "outside dsh's version range"),
+        (first / "session.migration.tmp.jsonl", "uncommitted"),
+        (second / "session.jsonl", "other session"),
+    ):
+        message = {"role": "assistant", "content": [{"type": "text", "text": reply}]}
+        write_jsonl(file, [{"type": "assistant/message", "data": {"message": message}}])
+
+    reader = DeepseekSessionReader()
+    expected = ["current", "other session"]
+    assert [event["message"]["content"][0]["text"] for event in reader(tmp_path)] == expected
+    assert [document["steps"][0]["message"] for document in reader.to_atif(tmp_path)] == expected

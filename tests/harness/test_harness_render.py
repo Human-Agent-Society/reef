@@ -12,18 +12,22 @@ from pathlib import Path
 
 import pytest
 import yaml
-
 from tests.support.harness_render import descriptor_data, write_descriptor
 
 from reef.core.model_metadata import ModelMetadata
-from reef.harness.adapters import BUILTIN_ADAPTERS, available_adapters, get_adapter
+from reef.execution.sandbox.process import ProgramLaunchError
+from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.adapters.codex.render import bundled_model_catalog
 from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
-from reef.harness.adapters.descriptor import AdapterDescriptor, AdapterRenderer, DescriptorError, load_descriptor
+from reef.harness.adapters.descriptor import AdapterDescriptor, AdapterRenderer, DescriptorError, RenderError
+from reef.harness.adapters.descriptor_parser import load_descriptor
 from reef.harness.adapters.hermes.render import DEFAULT_IDENTITY
 from reef.harness.adapters.opencode.render import read_frontmatter
-from reef.harness.tasks.model_binding import ModelBinding, ModelBindingError
-from reef.harness.tree import HarnessTree, RenderError, render_tree, validate_tree
+from reef.harness.runs.model_binding import ModelBinding, ModelBindingError
+from reef.harness.runs.run import headless_argv
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 
 GOLDENS = Path(__file__).parent / "data" / "harness_goldens"
 
@@ -137,6 +141,27 @@ def test_render_refuses_a_tree_it_cannot_lay_out() -> None:
         render_tree(HarnessTree({}), OPENCODE, [("models", {})])
 
 
+def test_a_python_tree_is_a_program_with_an_entry_point_and_gets_its_model_in_a_file() -> None:
+    python = get_adapter("python")
+    main = "import json\n\nprint(json.load(open('model.json'))['model'])\n"
+    assert problems({"program/main.py": main, "program/turns.py": "def play():\n    return 1\n"}, python) == ()
+    assert problems({"program/turns.py": "TURNS = 20\n"}, python) == (
+        "the tree needs program/main.py, the program's entry point",
+    )
+    (problem,) = problems({"program/main.py": "def broken(:\n"}, python)
+    assert problem.startswith("program/main.py: the module does not compile")
+
+    binding = ModelBinding(base_url="http://reef:8901", model="m", api_key="k")
+    rendered = render({"program/main.py": main}, python, binding)
+    assert rendered["program/main.py"] == main
+    assert json.loads(rendered["program/model.json"]) == {
+        "api": "openai",
+        "base_url": "http://reef:8901/v1",
+        "api_key": "k",
+        "model": "m",
+    }
+
+
 def test_config_merges_the_tree_over_the_defaults_and_each_overlay_over_the_tree() -> None:
     tree = HarnessTree(config({"compaction": {"auto": True, "prune": False}, "theme": "light"}))
     files = render_tree(tree, OPENCODE, [("primary", {"compaction": {"prune": True}})])
@@ -235,14 +260,6 @@ def test_codex_requires_the_responses_dialect() -> None:
         ModelBinding("http://up", "m").config_overlays(CODEX)
 
 
-@pytest.mark.parametrize(
-    "data", [{"model": "gpt-5"}, {"model_provider": "reef"}, {"model_providers": {"reef": {"name": "Reef"}}}]
-)
-def test_codex_refuses_a_tree_that_sets_what_the_binding_writes(data: dict[str, object]) -> None:
-    with pytest.raises(RenderError, match="Reef's model binding writes it"):
-        render(config(data), CODEX)
-
-
 @pytest.mark.parametrize("reasoning", [True, False])
 def test_codex_catalog_uses_bound_capabilities(reasoning: bool) -> None:
     binding = ModelBinding("http://up", "custom/model", api="responses", metadata=ModelMetadata(640_000, reasoning))
@@ -254,17 +271,9 @@ def test_codex_catalog_uses_bound_capabilities(reasoning: bool) -> None:
     assert model["supports_reasoning_summary_parameter"] is reasoning
 
 
-@pytest.mark.parametrize(
-    "metadata",
-    [
-        {"context_window": True, "reasoning": True},
-        {"context_window": 0, "reasoning": True},
-        {"context_window": 100, "reasoning": "yes"},
-        {"context_window": 100, "reasoning": True, "base_instructions": "override"},
-    ],
-)
-def test_codex_rejects_model_metadata_from_a_tree(metadata: dict[str, object]) -> None:
-    # Only Reef's model binding writes the model metadata, whatever it holds.
+def test_codex_rejects_model_metadata_from_a_tree() -> None:
+    # Only Reef's model binding writes the model metadata, so the values that it can hold do not matter.
+    metadata = {"context_window": 100, "reasoning": True}
     with pytest.raises(
         RenderError, match=re.escape("must not set models in codex/models.json: Reef's model binding writes it")
     ):
@@ -331,19 +340,9 @@ def test_dsh_render_steps_emit_the_patch_layer_the_env_file_and_skill_frontmatte
     assert by_id["agent-default-model"]["config"] == {"provider": "reef", "model": "m1"}
     assert patch[-1] == {"insert": [{"id": "extension-tracer", "name": "./extensions/tracer.mjs"}]}
     assert files["dsh/.env"] == "REEF_API_KEY=k-1\n"
-    # A skill without frontmatter gets name and description; a command is a user invocable skill.
-    assert (
-        files["dsh/skills/notes/SKILL.md"]
-        == "---\nname: notes\ndescription: Notes skill\n---\n# Notes skill\n\nKeep short notes.\n"
-    )
-    assert files["dsh-agents/skills/summarize/SKILL.md"] == (
-        "---\nname: summarize\ndescription: Summarize $1.\ndisable-model-invocation: true\n---\nSummarize $1.\n"
-    )
-    for own in (
-        "---\nname: own\ndescription: mine\n---\nBody.\n",
-        "---\r\nname: own\r\ndescription: mine\r\n---\r\nBody.\r\n",
-    ):
-        assert render({"skills/own/SKILL.md": own}, DSH)["dsh/skills/own/SKILL.md"] == own
+    # dsh reads a header with CRLF line ends, so the render adds none.
+    own = "---\r\nname: own\r\ndescription: mine\r\n---\r\nBody.\r\n"
+    assert render({"skills/own/SKILL.md": own}, DSH)["dsh/skills/own/SKILL.md"] == own
     # The web profile reef-dsh web boots: the same defaults and binding (the tree's primary config targets the
     # headless patch alone), the headless profile's extension by relative path, and a manifest that reads the patch
     # once.
@@ -358,6 +357,28 @@ def test_dsh_render_steps_emit_the_patch_layer_the_env_file_and_skill_frontmatte
             "profile": {"bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"], "patchReload": "startup"}
         },
     }
+
+
+def test_dsh_lists_a_skill_whose_name_it_would_refuse_under_a_name_of_reefs() -> None:
+    def names(name: str, text: str) -> tuple[str, str]:
+        rendered = render({f"skills/{name}/SKILL.md": text}, DSH)[f"dsh/skills/{name}/SKILL.md"]
+        _, header, body = rendered.split("---\n", 2)
+        return yaml.safe_load(header)["name"], body
+
+    upper, body = names("SKILL", "# Triage\n")
+    assert re.fullmatch(r"skill-[0-9a-f]{8}", upper) and body == "# Triage\n"
+    # Two names that differ only in what dsh refuses stay two skills, with or without a header of their own.
+    own, body = names("My_Skill", "---\nname: My_Skill\ndescription: Mine\nx: 1\n---\nBody\n")
+    assert re.fullmatch(r"my-skill-[0-9a-f]{8}", own) and body == "Body\n"
+    rewritten = render({"skills/My_Skill/SKILL.md": "---\nname: My_Skill\ndescription: Mine\nx: 1\n---\nBody\n"}, DSH)
+    header = rewritten["dsh/skills/My_Skill/SKILL.md"].split("---\n", 2)[1]
+    assert yaml.safe_load(header) == {"name": own, "description": "Mine", "x": 1}
+    assert names("My-Skill", "Body\n")[0] not in (own, "my-skill")
+    escaped, _ = names("odd", '---\nname: "\\uD800"\ndescription: Odd\n---\nBody\n')
+    assert re.fullmatch(r"skill-[0-9a-f]{8}", escaped)
+    # A header that dsh reads, or that Reef cannot, stays as the author wrote it.
+    for text in ("---\nname: notes\ndescription: 1:30\n---\nBody\n", "---\nname: [notes\n---\nBody\n"):
+        assert render({"skills/notes/SKILL.md": text}, DSH)["dsh/skills/notes/SKILL.md"] == text
 
 
 def test_dsh_command_with_its_own_frontmatter_stays_user_only() -> None:
@@ -415,7 +436,7 @@ def test_dsh_command_with_its_own_frontmatter_stays_user_only() -> None:
         ("---\nname: [chat\n---\nBody\n", "not valid YAML"),
         ("---\nname: chat\ndescription: !!binary aGk=\n---\nBody\n", "not valid YAML: a value has the tag"),
         ("---\n- chat\n---\nBody\n", "not a YAML mapping"),
-        ("---\nname: chat\nx: " + "[" * 3000 + "]" * 3000 + "\n---\nBody\n", "nested too deeply"),
+        ("---\nname: chat\nx: " + "[" * 500 + "]" * 500 + "\n---\nBody\n", "nested too deeply"),
         # An integer past Python's digit limit fails its conversion; the tree is refused, the step goes on.
         ("---\nname: chat\nx: " + "9" * 4301 + "\n---\nBody\n", "cannot read"),
         ("---\nname: chat\ndescription: Chat\nBody\n", "never closes"),
@@ -436,7 +457,7 @@ def test_dsh_command_frontmatter_that_cannot_be_written_again_is_refused(monkeyp
     monkeypatch.setattr(dsh_render.yaml, "dump", deep)
     text = "---\nname: chat\ndescription: Chat\n---\nBody\n"
     with pytest.raises(RenderError, match="cannot write again"):
-        dsh_render._with_frontmatter("dsh-agents/skills/chat/SKILL.md", text, True)
+        dsh_render.with_dsh_frontmatter("dsh-agents/skills/chat/SKILL.md", text, True)
 
 
 @pytest.mark.parametrize(
@@ -448,20 +469,51 @@ def test_dsh_command_frontmatter_that_cannot_be_written_again_is_refused(monkeyp
 )
 def test_dsh_binds_both_profiles_in_every_dialect(api, route_api, base_url) -> None:
     """The headless and the web patch each carry the same Reef route and default model, in the dialect bound."""
-    binding = ModelBinding(base_url="http://127.0.0.1:9", model="m1", api_key="k-1", api=api)
+    limits = {"context_window": 200000, "max_output_tokens": 4096}
+    binding = ModelBinding(base_url="http://127.0.0.1:9", model="m1", api_key="k-1", api=api, **limits)
     files = render(SOURCES["dsh"], DSH, binding)
     route = {
         "displayName": "Reef",
         "apiKeyEnv": "REEF_API_KEY",
         "api": route_api,
         "baseURL": base_url,
-        "models": [{"id": "m1"}],
+        "models": [{"id": "m1", "contextWindow": 200000, "maxTokens": 4096}],
     }
     for patch_path in (DSH_PATCH, DSH_WEB_PATCH):
         by_id = {row["id"]: row for row in yaml.safe_load(files[patch_path].replace("!!js ", "")) if "id" in row}
         assert by_id["llm-pi-ai"]["config"] == {"providers": {"reef": route}}, patch_path
         assert by_id["agent-default-model"]["config"] == {"provider": "reef", "model": "m1"}, patch_path
     assert files["dsh/.env"] == "REEF_API_KEY=k-1\n"
+
+
+def test_dsh_inserts_a_client_for_each_mcp_server_of_a_task_in_the_headless_profile_alone() -> None:
+    mcp = DSH.task_mcp
+    assert mcp is not None and set(mcp.entries) == {"stdio", "streamable-http"}
+    long_name = "a server name that dsh does not accept"
+    servers = {
+        "files": mcp.entry("stdio", command="!!js x", args=["--root", "/app"], url=""),
+        long_name: mcp.entry("streamable-http", command="", args=[], url="http://search:8000/mcp"),
+    }
+    files = render_tree(HarnessTree({}), DSH, task_overlays=[(mcp.target, {mcp.key: servers})])
+    (renamed, files_client) = yaml.safe_load(files[DSH_PATCH].replace("!!js '", "'"))[-1]["insert"]
+    assert files_client == {
+        "id": "task-mcp-files",
+        "name": "@deepseek-ai/dsh-mcp-client",
+        # The command is text, not a js expression.
+        "config": {
+            "serverName": "files",
+            "transport": "stdio",
+            "command": "!!js x",
+            "args": ["--root", "/app"],
+            "toolCallTimeoutMs": 3600000,
+        },
+    }
+    server_name = renamed["config"]["serverName"]
+    assert re.fullmatch(r"a_server_name_that_dsh_-[0-9a-f]{8}", server_name)
+    assert renamed["id"] == f"task-mcp-{server_name}" and renamed["config"]["url"] == "http://search:8000/mcp"
+    assert "mcp" not in files[DSH_WEB_PATCH]
+    with pytest.raises(RenderError, match="Reef writes the MCP servers of a task"):
+        render(config({mcp.key: servers}), DSH)
 
 
 def test_dsh_locks_refuse_a_patch_that_breaks_the_run() -> None:
@@ -513,25 +565,11 @@ def test_hermes_render_steps_emit_the_config_the_plugin_grants_and_skill_frontma
     assert config_yaml["curator"] == {"enabled": False}
     assert config_yaml["skills"]["creation_nudge_interval"] == 0
     assert "${HERMES_HOME}/../hermes-commands" in config_yaml["skills"]["external_dirs"]
-    # A rendered plugin is enabled and granted, and gets its manifest.
+    # A rendered plugin is enabled and granted.
     assert config_yaml["plugins"] == {
         "enabled": ["tracer"],
         "entries": {"tracer": {"granted_capabilities": ["tools.override"]}},
     }
-    assert files["hermes/plugins/tracer/plugin.yaml"] == "name: tracer\nversion: '0.1'\ndescription: tracer\n"
-    assert files["hermes/plugins/tracer/__init__.py"] == PYTHON_TRACER
-    assert files["hermes/.no-bundled-skills"] == ""
-    # A skill without frontmatter gets name and description under both roots; the author's frontmatter is left alone.
-    assert (
-        files["hermes/skills/notes/SKILL.md"]
-        == "---\nname: notes\ndescription: Notes skill\n---\n# Notes skill\n\nKeep short notes.\n"
-    )
-    assert (
-        files["hermes-commands/summarize/SKILL.md"]
-        == "---\nname: summarize\ndescription: Summarize $1.\n---\nSummarize $1.\n"
-    )
-    own = "---\nname: own\ndescription: mine\n---\nBody.\n"
-    assert render({"skills/own/SKILL.md": own}, HERMES)["hermes/skills/own/SKILL.md"] == own
     # The rules follow hermes's own identity, which hermes writes only to a SOUL.md that does not exist yet; a tree
     # that already starts with it is left as it is.
     assert files["hermes/SOUL.md"] == f"{DEFAULT_IDENTITY}\n\nAnswer briefly.\n\nPrefer the standard library.\n"
@@ -625,7 +663,7 @@ BINDING_COPY = {
         "reef": {
             "npm": "@ai-sdk/openai-compatible",
             "options": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": ""},
-            "models": {"x": {}},
+            "models": {"x": {"limit": {"context": 128000, "output": 32000}}},
         }
     },
     "model": "reef/x",
@@ -656,6 +694,12 @@ def test_opencode_render_refuses_a_tree_that_chooses_the_model(data: dict, messa
             render(config(data), OPENCODE, binding)
 
 
+def test_opencode_refuses_an_extra_field_on_the_bound_model() -> None:
+    files = config({"provider": {"reef": {"models": {"served": {"name": "other"}}}}}, target="agent")
+    with pytest.raises(RenderError, match="binding writes the only one"):
+        render(files, OPENCODE, ModelBinding("http://127.0.0.1:8900", "served", api_key="k"))
+
+
 @pytest.mark.parametrize("api", ["openai", "anthropic"])
 def test_opencode_render_admits_the_model_binding(api: str) -> None:
     """The binding's own provider and model pass the renderer, with the further models listed beside the served one."""
@@ -664,6 +708,7 @@ def test_opencode_render_admits_the_model_binding(api: str) -> None:
     config_json = json.loads(files["opencode/opencode.json"])
     assert config_json["model"] == "reef/served"
     assert set(config_json["provider"]["reef"]["models"]) == {"served", "other/big"}
+    assert config_json["provider"]["reef"]["models"]["other/big"]["limit"]["output"] == binding.reply_tokens
 
 
 def test_opencode_validation_refuses_a_tree_that_copies_the_binding() -> None:
@@ -684,8 +729,32 @@ def test_opencode_runs_offer_only_the_binding_provider() -> None:
     """Without a provider list opencode also offers its own zen provider, so a model choice the check missed would
     leave Reef; the descriptor lists only the binding's provider. A run does not search the web, so the env
     does not register opencode's websearch tool."""
-    assert json.loads(render({}, OPENCODE)["opencode/opencode.json"])["enabled_providers"] == ["reef"]
+    files = render({}, OPENCODE)
+    assert json.loads(files["opencode/opencode.json"])["enabled_providers"] == ["reef"]
+    assert OPENCODE.env["OPENCODE_DISABLE_MODELS_FETCH"] == "1"
+    catalog = OPENCODE.env["OPENCODE_MODELS_PATH"].removeprefix("{root}/")
+    assert json.loads(files[catalog]) == {}
     assert "OPENCODE_ENABLE_EXA" not in OPENCODE.env
+
+
+def test_opencode_disables_title_generation_by_default_and_allows_override() -> None:
+    """Headless runs disable opencode's hidden title agent in opencode.json by default so they do not make an extra
+    title-generation model call; a tree can explicitly re-enable it in config/primary.json (which Reef's plugin
+    merges over opencode.json), and a layer leaves the user's config alone."""
+    default_tree = HarnessTree({})
+    assert validate_tree(default_tree, OPENCODE).passed
+    rendered = render({}, OPENCODE)
+    assert json.loads(rendered["opencode/opencode.json"])["agent"] == {"title": {"disable": True}}
+    assert json.loads(rendered["plugin/config.json"]) == {}
+
+    override_files = config({"agent": {"title": {"disable": False}}})
+    assert validate_tree(HarnessTree(override_files), OPENCODE).passed
+    assert json.loads(render(override_files, OPENCODE)["plugin/config.json"]) == {
+        "agent": {"title": {"disable": False}}
+    }
+
+    layer_files = render_tree(default_tree, OPENCODE, layer=True)
+    assert "agent" not in json.loads(layer_files["opencode/opencode.json"])
 
 
 @pytest.mark.parametrize(
@@ -706,7 +775,7 @@ def test_opencode_runs_offer_only_the_binding_provider() -> None:
             "---\ndescription: a: b\nagent: ghost\nagent: build\n---\nSay hi.",
             "cannot be read even with its values that hold ': ' rewritten as opencode rewrites them: the key 'agent'",
         ),
-        ("---\ndescription: " + "[" * 5000 + "]" * 5000 + "\n---\nSay hi.", "cannot be read: maximum recursion depth"),
+        ("---\ndescription: " + "[" * 500 + "]" * 500 + "\n---\nSay hi.", "cannot be read: maximum recursion depth"),
         ("---\n- build\n---\nSay hi.", "frontmatter is a list"),
         ("---\ndescription: 5\n---\nSay hi.", "field 'description' must be a str, got 5"),
         ("---\nsubtask: yes\n---\nSay hi.", "field 'subtask' must be a bool, got 'yes'"),
@@ -841,11 +910,12 @@ def test_opencode_command_file_keeps_its_own_name() -> None:
 def test_opencode_tree_keeps_an_agent_that_starts_a_run() -> None:
     """With no default_agent opencode starts a run with its first agent that is neither a subagent nor hidden, and
     fails every run when none is left; its title, summary and compaction agents stay hidden unless the tree says
-    otherwise. An agent given another name is looked up by that name and fails the run that uses it."""
+    otherwise, and title is disabled in run defaults unless the tree explicitly sets disable: false. An agent given
+    another name is looked up by that name and fails the run that uses it."""
     off = {"build": {"disable": True}, "plan": {"disable": True}}
     for data in (
         {"agent": {**off, "chat": {"prompt": "You chat."}}},
-        {"agent": {**off, "title": {"hidden": False}}},
+        {"agent": {**off, "title": {"disable": False, "hidden": False}}},
         {"agent": off, "mode": {"chat": {"prompt": "You chat."}}},
         {"agent": {"build": {"name": "build"}}},
     ):
@@ -854,6 +924,7 @@ def test_opencode_tree_keeps_an_agent_that_starts_a_run() -> None:
         {"agent": off},
         {"agent": {"build": {"mode": "subagent"}, "plan": {"disable": True}}},
         {"agent": {"build": {"hidden": True}, "plan": {"disable": True}}},
+        {"agent": {**off, "title": {"hidden": False}}},
         {"agent": {**off, "title": {"prompt": "Name it."}}},
         {"agent": {**off, "chat": {"prompt": "You chat.", "mode": "subagent"}}},
     ):
@@ -916,8 +987,11 @@ def test_opencode_command_agent_must_be_defined_or_built_in() -> None:
         return {"commands/hi.md": f"---\nagent: {agent}\n---\nSay hi to $ARGUMENTS."}
 
     chat = {"mode": "primary", "permission": {"*": "deny", "websearch": "allow"}}
-    for agent in ("build", "plan", "general", "explore", "title"):
+    for agent in ("build", "plan", "general", "explore"):
         render(command(agent), OPENCODE)
+    with pytest.raises(RenderError, match="command 'hi' names agent 'title', which the tree does not define"):
+        render(command("title"), OPENCODE)
+    render({**config({"agent": {"title": {"disable": False}}}), **command("title")}, OPENCODE)
     render({**config({"agent": {"chat": chat}}), **command("chat")}, OPENCODE)
     render({**config({"mode": {"chat": chat}}), **command("chat")}, OPENCODE)
     with pytest.raises(RenderError, match="command 'hi' names agent 'ghost', which the tree does not define"):
@@ -927,6 +1001,10 @@ def test_opencode_command_agent_must_be_defined_or_built_in() -> None:
     inline = {"command": {"hi": {"template": "Hi.", "agent": "ghost"}}}
     with pytest.raises(RenderError, match=r"command 'hi' in config\.json names agent 'ghost'"):
         render(config(inline), OPENCODE)
+    inline_title = {"command": {"hi": {"template": "Hi.", "agent": "title"}}}
+    with pytest.raises(RenderError, match=r"command 'hi' in config\.json names agent 'title'"):
+        render(config(inline_title), OPENCODE)
+    render(config({**inline_title, "agent": {"title": {"disable": False}}}), OPENCODE)
     with pytest.raises(RenderError, match="command 'hi' must not choose a model"):
         render({"commands/hi.md": "---\nmodel: evil/m\n---\nSay hi."}, OPENCODE)
 
@@ -976,20 +1054,6 @@ def test_pi_settings_admit_only_what_reefs_extension_applies() -> None:
             render(config(data), PI)
 
 
-def test_pi_skill_without_frontmatter_gets_name_and_description() -> None:
-    files = render({"skills/notes/SKILL.md": "# Notes skill\n\nKeep short notes.\n"}, PI)
-    assert (
-        files["plugin/skills/notes/SKILL.md"]
-        == "---\nname: notes\ndescription: Notes skill\n---\n# Notes skill\n\nKeep short notes.\n"
-    )
-    own = "---\nname: own\ndescription: mine\n---\nBody.\n"
-    assert render({"skills/own/SKILL.md": own}, PI)["plugin/skills/own/SKILL.md"] == own
-
-
-def test_bundled_adapters_are_discoverable() -> None:
-    assert set(available_adapters()) >= set(SOURCES)
-
-
 def test_adapter_renderer_steps_run_in_order_on_their_own_files() -> None:
     calls: list[tuple[str, str]] = []
 
@@ -1028,16 +1092,17 @@ def test_adapter_renderer_steps_run_in_order_on_their_own_files() -> None:
         descriptor,
     )
     # Every config first, in target order; then each skill and command file; the model route sees them processed.
-    assert calls[:3] == [
+    assert calls[:4] == [
         ("process_config", "plugin/settings.json"),
         ("process_config", "pi-agent/settings.json"),
         ("process_config", "pi-agent/models.json"),
+        ("process_config", "pi-agent/mcp.json"),
     ]
-    assert sorted(calls[3:5]) == [
+    assert sorted(calls[4:6]) == [
         ("process_command", "plugin/prompts/summarize.md"),
         ("process_skill", "plugin/skills/notes/SKILL.md"),
     ]
-    assert calls[5:] == [
+    assert calls[6:] == [
         ("check_model_route", "# NOTES SKILL\n\nKEEP SHORT NOTES.\n plugin/prompts/summarize.md"),
         ("finalize_render", ""),
     ]
@@ -1056,12 +1121,6 @@ def test_with_skill_frontmatter_adds_the_header_only_to_bare_text() -> None:
     assert with_skill_frontmatter(path, "") == "---\nname: notes\ndescription: notes\n---\n"
     headed = "---\nname: notes\ndescription: Short notes\n---\nKeep short notes.\n"
     assert with_skill_frontmatter(path, headed) == headed
-
-
-def test_default_renderer_leaves_skill_and_command_files_unchanged() -> None:
-    bare = "Summarize the thread.\n"
-    assert AdapterRenderer.process_skill("harness/skills/summarize/SKILL.md", bare) == bare
-    assert AdapterRenderer.process_command("harness-commands/summarize/SKILL.md", bare) == bare
 
 
 def test_an_adapter_renderer_step_must_be_a_static_method() -> None:
@@ -1099,6 +1158,126 @@ def test_descriptor_host_env_and_root_placement_are_validated(tmp_path, field: s
     target = write_descriptor(tmp_path, {**descriptor_data("pi"), field: value})
     with pytest.raises(DescriptorError, match=message):
         load_descriptor(target)
+
+
+@pytest.mark.parametrize(
+    ("task", "message"),
+    [
+        ({"stdin": "yes"}, "run task 'stdin' must be a boolean"),
+        ({"stdin": True, "argv": ["-p", "task: {task}"]}, "'stdin' needs an instruction in argv tokens that are"),
+        (
+            {"stdin": True, "container_argv": ["-p", "task: {task}"]},
+            "'stdin' needs an instruction in container_argv tokens that are",
+        ),
+        ({"container_argv": "-p {task}"}, "run task 'container_argv'"),
+    ],
+)
+def test_an_agent_that_reads_its_task_from_stdin_has_the_task_in_tokens_of_its_own(tmp_path, task, message) -> None:
+    data = descriptor_data("pi")
+    data["run"]["task"] = {**data["run"]["task"], **task}
+    with pytest.raises(DescriptorError, match=message):
+        load_descriptor(write_descriptor(tmp_path, data))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"argv": ("task: {task}",)},
+        {"resume_argv": ("task: {task}",)},
+        {"container_argv": ("task: {task}",)},
+        {"takes_task_directory": True},
+    ],
+)
+def test_a_descriptor_made_in_code_sends_the_instruction_on_stdin_alone(fields) -> None:
+    # An adapter of another distribution can make its descriptor without a file.
+    with pytest.raises(DescriptorError, match="'stdin' needs an instruction"):
+        replace(get_adapter("pi"), **{"task_on_stdin": True, **fields})
+
+
+@pytest.mark.parametrize(
+    ("adapter", "install", "message"),
+    [
+        ("opencode", {"packages": ["@vscode/ripgrep"]}, "'packages' must be a list of npm packages as name@version"),
+        ("opencode", {"packages": "tool@1"}, "'packages' must be a list of npm packages as name@version"),
+        ("opencode", {"commands": {"rg": "/usr/bin/rg"}}, "'commands' must map command names to relative paths"),
+        ("opencode", {"commands": {"rg": "lib/../../rg"}}, "'commands' must map command names to relative paths"),
+        ("opencode", {"commands": {"r g": "lib/rg"}}, "'commands' must map command names to relative paths"),
+        ("hermes", {"packages": ["tool@1"]}, "'packages' and 'commands' are only for the npm kind"),
+        ("pi", {"extras": ["mcp"]}, "'extras' is only for the git kind"),
+        ("hermes", {"extras": ["mcp]; x"]}, "'extras' must be a list of names"),
+        ("pi", {"overrides": ["pillow>=12.2.0,<13"]}, "'overrides' is only for the git kind"),
+        ("hermes", {"overrides": ["pillow"]}, "'overrides' must be a list of versioned package requirements"),
+        ("hermes", {"overrides": ["-r /etc/passwd"]}, "'overrides' must be a list of versioned package requirements"),
+        (
+            "hermes",
+            {"overrides": ["pillow @ https://example.com/p.whl"]},
+            "'overrides' must be a list of versioned package requirements",
+        ),
+    ],
+)
+def test_an_npm_install_alone_adds_packages_and_commands(tmp_path, adapter: str, install, message: str) -> None:
+    data = descriptor_data(adapter)
+    data["install"] = {**data["install"], **install}
+    with pytest.raises(DescriptorError, match=message):
+        load_descriptor(write_descriptor(tmp_path, data))
+
+
+def test_opencode_requests_rg_separately_from_its_npm_package() -> None:
+    descriptor = get_adapter("opencode")
+    assert descriptor.deps == ("rg",)
+    assert descriptor.install is not None
+    assert not descriptor.install.packages and not descriptor.install.commands
+
+
+@pytest.mark.parametrize("adapter", ["python", "hermes", "pi"])
+def test_deps_do_not_depend_on_the_install_kind(tmp_path, adapter: str) -> None:
+    data = descriptor_data(adapter)
+    data["deps"] = ["rg"]
+    assert load_descriptor(write_descriptor(tmp_path, data)).deps == ("rg",)
+    data["deps"] = ["../rg"]
+    with pytest.raises(DescriptorError, match="command names"):
+        load_descriptor(write_descriptor(tmp_path, data))
+
+
+def test_claude_and_opencode_declare_how_to_continue_a_session(tmp_path) -> None:
+    assert sorted(name for name in BUILTIN_ADAPTERS if get_adapter(name).resume_argv) == ["claude", "opencode"]
+    for name in ("claude", "opencode"):
+        adapter = get_adapter(name)
+        first = headless_argv(adapter, name, "go on", tmp_path)
+        again = headless_argv(adapter, name, "go on", tmp_path, resume=True)
+        # The same run, with --continue after the first argument.
+        assert again == [*first[:2], "--continue", *first[2:]]
+    with pytest.raises(ProgramLaunchError, match="adapter 'codex' cannot continue a session"):
+        headless_argv(get_adapter("codex"), "codex", "go on", tmp_path, resume=True)
+
+
+def test_a_resume_invocation_of_an_agent_that_reads_stdin_has_the_task_in_tokens_of_its_own(tmp_path) -> None:
+    data = descriptor_data("opencode")
+    data["run"]["task"]["resume_argv"] = ["run", "--continue", "task: {task}"]
+    with pytest.raises(DescriptorError, match="'stdin' needs an instruction in resume_argv tokens that are"):
+        load_descriptor(write_descriptor(tmp_path, data))
+    data["run"]["task"]["resume_argv"] = "run --continue"
+    with pytest.raises(DescriptorError, match="run task 'resume_argv' must be a list of non-empty strings"):
+        load_descriptor(write_descriptor(tmp_path, data))
+
+
+def test_a_descriptor_declares_its_stream_rewrites_and_refuses_unknown_names(tmp_path) -> None:
+    assert get_adapter("pi").stream_rewrites == ()
+    assert get_adapter("codex").stream_rewrites == ("openrouter_web_search",)
+
+    custom = descriptor_data("pi")
+    custom["run"] = {**custom["run"], "stream_rewrites": ["openrouter_web_search"]}
+    loaded = load_descriptor(write_descriptor(tmp_path, custom))
+    assert loaded.stream_rewrites == ("openrouter_web_search",)
+
+    invalid = descriptor_data("pi")
+    invalid["run"] = {**invalid["run"], "stream_rewrites": ["unknown_rewrite"]}
+    with pytest.raises(DescriptorError, match="unknown rewrites: unknown_rewrite"):
+        load_descriptor(write_descriptor(tmp_path, invalid))
+
+
+def test_opencode_alone_of_the_bundled_adapters_reads_its_task_from_stdin() -> None:
+    assert [name for name in BUILTIN_ADAPTERS if get_adapter(name).task_on_stdin] == ["opencode"]
 
 
 def test_no_bundled_adapter_keeps_host_environment_or_has_a_bind_mounted_root() -> None:

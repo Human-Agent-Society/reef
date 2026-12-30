@@ -13,8 +13,8 @@ import urllib.error
 
 import pytest
 
-from recipes.beta.coral.journal import CallJournal, CallRecord, commit_matches
-from recipes.beta.coral.watcher import AttemptWatcher, read_finalized_attempts
+from recipes.beta.coral.examples.adapter.journal import CallJournal, CallRecord, commit_matches
+from recipes.beta.coral.examples.adapter.watcher import AttemptWatcher, read_finalized_attempts
 
 PARENT_A = "a" * 40
 PARENT_B = "b" * 40
@@ -89,7 +89,7 @@ class FakeReef:
 @pytest.fixture()
 def fake_reef(monkeypatch):
     fake = FakeReef()
-    monkeypatch.setattr("recipes.beta.coral.watcher.report_attempt", fake)
+    monkeypatch.setattr("recipes.beta.coral.examples.adapter.watcher.report_attempt", fake)
     return fake
 
 
@@ -137,6 +137,7 @@ def test_reports_each_finalized_attempt_once_with_its_references(tmp_path, fake_
         tmp_path,
         ("agent-1", PARENT_A[:12], "rec-1"),
         ("agent-1", PARENT_A[:12], "rec-2"),
+        ("agent-1", PARENT_A[:12], "rec-2"),  # a retry with the same receipt
         ("agent-2", PARENT_A[:12], "rec-other-agent"),
     )
     _write_attempt(tmp_path / ".coral", COMMIT_1, agent="agent-1", parent=PARENT_A)
@@ -231,13 +232,16 @@ def test_http_rejection_raises_loudly(tmp_path, fake_reef):
         watcher.poll_once()
 
 
-def test_unscored_real_attempt_is_still_reported(tmp_path, fake_reef):
-    # A real attempt that crashed carries no score; the report records the
-    # outcome (the processor decides what trains).
-    journal = _journal_with(tmp_path)
-    _write_attempt(tmp_path / ".coral", COMMIT_1, status="crashed", score=None)
-    (report,) = _watcher(tmp_path, journal).poll_once()
-    assert report.score is None and report.status == "crashed"
+def test_an_attempt_without_a_score_is_not_reported_and_keeps_its_calls(tmp_path, fake_reef):
+    # The recipe requires a score, so Reef would refuse the report of an attempt that crashed.
+    journal = _journal_with(tmp_path, ("agent-1", PARENT_A[:12], "rec-1"))
+    _write_attempt(tmp_path / ".coral", COMMIT_1, parent=PARENT_A, status="crashed", score=None)
+    watcher = _watcher(tmp_path, journal)
+    assert watcher.poll_once() == [] and fake_reef.reports == []
+    # A later attempt from the same parent does not take the calls of the crashed one, also after a restart.
+    _write_attempt(tmp_path / ".coral", COMMIT_2, parent=PARENT_A, timestamp="2026-01-01T00:00:10+00:00")
+    (second,) = _watcher(tmp_path, journal).poll_once()
+    assert second.commit_hash == COMMIT_2 and second.references == ()
 
 
 def test_run_drains_once_after_stop(tmp_path, fake_reef):

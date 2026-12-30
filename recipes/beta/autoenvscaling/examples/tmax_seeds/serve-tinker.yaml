@@ -1,0 +1,49 @@
+# AutoEnvScaling on Tinker: the served model trains on TMax seed tasks. With variants on, Claude Code writes harder or
+# simpler variants of the tasks that the model solves too often or too rarely.
+# See recipes/beta/autoenvscaling/README.md.
+# Supply REEF_TOKEN, TINKER_API_KEY and E2B_API_KEY through the shell, and CLAUDE_CODE_OAUTH_TOKEN for the variants.
+# REEF_AUTOENVSCALING_STATE_DIR is where this deployment keeps its state.
+# Start it, upload the seeds to the scenario as the README shows, then run the recipe directory on it:
+#   reef serve -c recipes/beta/autoenvscaling/examples/tmax_seeds/serve-tinker.yaml \
+#     --reef.recipe-api-url https://reef.example.com
+#   reef recipe run autoenvscaling recipes/beta/autoenvscaling/recipe \
+#     --config @recipes/beta/autoenvscaling/examples/tmax_seeds/config-tinker.json
+reef:
+  host: 127.0.0.1
+  port: 8900
+  # Reef does not start without the token: an empty one would open the API to everyone who reaches it.
+  tokens: ["${REEF_TOKEN:?}"]
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: ${REEF_AUTOENVSCALING_STATE_DIR}/recipe-sources
+  # The address of this Reef that the E2B sandboxes of the rounds reach. The start command gives yours.
+  recipe-api-url: https://reef.example.com
+  run-dir: ${REEF_AUTOENVSCALING_STATE_DIR}/stack
+  # The Tinker runtime downloads tokenizer files and saves the initial checkpoint before /healthz answers.
+  ready-timeout: 600
+inference:
+  # How long Reef's inference route waits for one reply; a reply may be 16384 tokens.
+  timeout-s: 1800
+training:
+  backend: tinker
+  ready-timeout: 1800
+  # One training call to Tinker takes a step of up to 64 multi-turn rollouts.
+  timeout-s: 3600
+  options:
+    state-dir: ${REEF_AUTOENVSCALING_STATE_DIR}/tinker
+    # Rollouts in one optimizer step: a whole job of 8 tasks with 8 rollouts each, so one step per job.
+    batch-size: 64
+    lora-rank: 32
+    learning-rate: 0.00001
+storage:
+  artifact-repository: ${REEF_AUTOENVSCALING_STATE_DIR}/artifacts.git
+  artifact-work-dir: ${REEF_AUTOENVSCALING_STATE_DIR}/artifact-work
+  artifact-cache-dir: ${REEF_AUTOENVSCALING_STATE_DIR}/artifact-cache
+  agent-record-dir: ${REEF_AUTOENVSCALING_STATE_DIR}/agent-record
+  task-file-dir: ${REEF_AUTOENVSCALING_STATE_DIR}/task-files
+# The rounds, the checks and the calibration rollouts run in E2B, so the host needs no Docker.
+sandbox:
+  tasks:
+    provider: e2b

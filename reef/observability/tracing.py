@@ -1,6 +1,6 @@
 """The ``observability.tracing`` configuration for record tracing.
 
-The storage wrappers in :mod:`reef.storage.observer` report every first-time
+The storage wrappers in :mod:`reef.storage.scenario.observer` report every first-time
 record insert and every landed commit; :mod:`reef.observability.open_telemetry`
 turns those into spans for whatever tracing backend this section points at.
 Validating the section needs no tracing SDK.
@@ -8,13 +8,24 @@ Validating the section needs no tracing SDK.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from reef.core.config import config_metadata, config_option, folded_keys
+
 
 @dataclass(frozen=True, slots=True)
-class TracingConfig:
-    """Validated ``observability.tracing`` configuration.
+class TracingSettings:
+    """The settings of the ``observability.tracing`` section.
+
+    Values: ``enabled`` is a bool. ``endpoint`` is None or a non-empty string without surrounding space.
+    ``authorization`` is None or a non-empty string without surrounding space. ``headers`` is None or a mapping
+    from header names to strings with no ``Authorization`` name. ``service_name`` is a non-empty string without
+    surrounding space. The constructor strips the strings, reads a blank ``authorization`` as None, copies
+    ``headers``, and refuses other values with ``ValueError``.
+    Purpose: ``from_mapping`` parses it from the section; ``build_record_observer`` and the OpenTelemetry
+    observer read it.
 
     ``endpoint`` is the full OTLP/HTTP traces URL, for example
     ``http://localhost:4318/v1/traces``. ``authorization`` is the backend
@@ -26,61 +37,87 @@ class TracingConfig:
     When neither the endpoint nor any header is configured the exporter reads
     the standard ``OTEL_EXPORTER_OTLP_ENDPOINT`` and ``OTEL_EXPORTER_OTLP_HEADERS``
     environment variables. Spans carry the exchange itself (prompt,
-    completion, feedback and instruction text) beside identifiers, model
+    completion and feedback text) beside identifiers, model
     names, token usage and scores, so choose a backend trusted with the
     scenario's traffic.
     """
 
-    enabled: bool = False
-    endpoint: str | None = None
-    authorization: str | None = field(default=None, repr=False)
-    headers: Mapping[str, str] | None = None
-    service_name: str = "reef"
+    enabled: bool = config_option(False, help="Turn on record tracing over OTLP/HTTP.")
+    endpoint: str | None = config_option(
+        None,
+        help=(
+            "Complete OTLP/HTTP traces URL. When unset, the exporter reads the standard "
+            "OTEL_EXPORTER_OTLP_ENDPOINT variable."
+        ),
+    )
+    authorization: str | None = field(
+        default=None,
+        repr=False,
+        metadata=config_metadata(
+            "Value of the Authorization header that the tracing backend expects, such as Bearer <token>. "
+            "The startup report masks it.",
+            env="REEF_TRACING_AUTHORIZATION",
+        ),
+    )
+    headers: Mapping[str, str] | None = config_option(
+        None,
+        help=(
+            "Other request headers for the tracing backend, as a mapping of strings. Authorization is refused "
+            "here; use observability.tracing.authorization."
+        ),
+    )
+    service_name: str = config_option("reef", help="The service.name resource attribute of the spans.")
 
-    #: Environment fallback for ``authorization``, read by :func:`reef.observability.build_record_observer`.
+    #: Environment fallback for ``authorization``, read by :func:`reef.observability.factory.build_record_observer`.
     AUTHORIZATION_ENVIRONMENT_VARIABLE = "REEF_TRACING_AUTHORIZATION"
 
-    @classmethod
-    def from_mapping(cls, value: object, *, environ: Mapping[str, str] | None = None) -> TracingConfig:
-        if value is None:
-            value = {}
-        if not isinstance(value, Mapping):
-            raise ValueError("observability.tracing must be a mapping")
-        allowed = {"enabled", "endpoint", "authorization", "headers", "service_name"}
-        unknown = sorted(str(key) for key in value if key not in allowed)
-        if unknown:
-            raise ValueError(f"unknown observability.tracing settings: {', '.join(unknown)}")
-        enabled = value.get("enabled", False)
-        if not isinstance(enabled, bool):
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
             raise ValueError("observability.tracing.enabled must be a boolean")
-        endpoint = value.get("endpoint")
-        if endpoint is not None and (not isinstance(endpoint, str) or not endpoint.strip()):
-            raise ValueError("observability.tracing.endpoint must be a non-empty string")
-        service_name = value.get("service_name", "reef")
-        if not isinstance(service_name, str) or not service_name.strip():
-            raise ValueError("observability.tracing.service_name must be a non-empty string")
-        authorization = value.get("authorization")
-        if authorization is not None and not isinstance(authorization, str):
+        if self.endpoint is not None:
+            if not isinstance(self.endpoint, str) or not self.endpoint.strip():
+                raise ValueError("observability.tracing.endpoint must be a non-empty string")
+            object.__setattr__(self, "endpoint", self.endpoint.strip())
+        if not isinstance(self.service_name, str) or not self.service_name.strip():
+            raise ValueError("observability.tracing.service-name must be a non-empty string")
+        object.__setattr__(self, "service_name", self.service_name.strip())
+        if self.authorization is not None and not isinstance(self.authorization, str):
             raise ValueError("observability.tracing.authorization must be a string")
-        if authorization is None and environ is not None:
-            authorization = environ.get(cls.AUTHORIZATION_ENVIRONMENT_VARIABLE)
-        headers = value.get("headers")
-        if headers is not None:
-            if not isinstance(headers, Mapping) or not all(
-                isinstance(name, str) and isinstance(header, str) for name, header in headers.items()
+        object.__setattr__(self, "authorization", (self.authorization or "").strip() or None)
+        if self.headers is not None:
+            if not isinstance(self.headers, Mapping) or not all(
+                isinstance(name, str) and isinstance(header, str) for name, header in self.headers.items()
             ):
                 raise ValueError("observability.tracing.headers must map header names to strings")
-            if any(name.lower() == "authorization" for name in headers):
+            if any(name.lower() == "authorization" for name in self.headers):
                 raise ValueError(
                     "observability.tracing.headers must not carry the credential; set observability.tracing.authorization"
                 )
-            headers = dict(headers)
+            object.__setattr__(self, "headers", dict(self.headers))
+
+    @classmethod
+    def from_mapping(cls, value: object, *, environ: Mapping[str, str] | None = None) -> TracingSettings:
+        """Read the ``observability.tracing`` section; ``None`` is an empty section.
+
+        A section without ``authorization`` takes it from ``REEF_TRACING_AUTHORIZATION`` in ``environ``.
+        A key takes hyphens or underscores; the header names of ``headers`` stay as they are. ``ValueError`` when
+        ``value`` is no mapping, names an unknown setting or one setting in both spellings, or holds a value that the
+        constructor refuses.
+        """
+        section = folded_keys(
+            {} if value is None else value,
+            setting="observability.tracing",
+            known={setting.name for setting in dataclasses.fields(cls)},
+        )
+        authorization = section.get("authorization")
+        if authorization is None and environ is not None:
+            authorization = environ.get(cls.AUTHORIZATION_ENVIRONMENT_VARIABLE)
         return cls(
-            enabled=enabled,
-            endpoint=None if endpoint is None else endpoint.strip(),
-            authorization=(authorization or "").strip() or None,
-            headers=headers,
-            service_name=service_name.strip(),
+            enabled=section.get("enabled", False),
+            endpoint=section.get("endpoint"),
+            authorization=authorization,
+            headers=section.get("headers"),
+            service_name=section.get("service_name", "reef"),
         )
 
     def request_headers(self) -> dict[str, str] | None:
@@ -93,4 +130,4 @@ class TracingConfig:
         return headers
 
 
-__all__ = ["TracingConfig"]
+__all__ = ["TracingSettings"]

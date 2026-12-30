@@ -9,7 +9,8 @@ emits the list for the headless profile a task runs and the web profile
 becomes a js expression, the form dsh's own bundles use), then one
 ``insert`` entry per rendered code extension so the loader boots it from its
 path relative to the profile, the web profile loading the headless
-profile's module. The ``env`` config target becomes ``.env``, the lowest
+profile's module. The MCP servers of a task (``TASK_MCP_KEY``) are inserted the
+same way, one ``dsh-mcp-client`` plugin per server. The ``env`` config target becomes ``.env``, the lowest
 trust layer of dsh's launch environment, which is how the model binding's
 key reaches its ``apiKeyEnv`` route. dsh ignores a SKILL.md without YAML
 frontmatter, so a skill node whose text has none gets ``name`` and
@@ -32,22 +33,27 @@ read as a number, a boolean or a null is quoted."""
 
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any, ClassVar
 
 import yaml
 
 from reef.harness.adapters.common.frontmatter import skill_frontmatter
-from reef.harness.adapters.descriptor import AdapterRenderer
-from reef.harness.tree.render import RenderError
+from reef.harness.adapters.descriptor import AdapterRenderer, RenderError
 
 #: Each profile's patch layer and the directory its inserts name an extension under, relative to the profile.
 PROFILE_PATCHES = {
     "dsh/profiles/headless/cordis.patch.yml": "./extensions/",
     "dsh/profiles/web/cordis.patch.yml": "../headless/extensions/",
 }
-_EXTENSIONS = "dsh/profiles/headless/extensions/"
-_JS = "!!js "
+EXTENSIONS_DIR = "dsh/profiles/headless/extensions/"
+#: The key of the headless patch object that holds the MCP servers of a task, by name (run.task.mcp).
+TASK_MCP_KEY = "task-mcp-servers"
+MCP_PACKAGE = "@deepseek-ai/dsh-mcp-client"
+#: The server names dsh accepts. It puts the name in each tool's name: mcp__<server>__<tool>.
+MCP_SERVER_NAME = re.compile(r"[A-Za-z0-9_-]{1,32}")
+JS_TAG_PREFIX = "!!js "
 #: dsh lists a skill only under a name of lowercase letters and digits, in words joined by single hyphens.
 SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 #: The invocation keys a command's own frontmatter loses: a command is user invocable by leaving the first out, and
@@ -62,18 +68,20 @@ YAML_1_2_RESOLVERS = (
     ("tag:yaml.org,2002:int", r"^(?:0o[0-7]+|[-+]?[0-9]+|0x[0-9a-fA-F]+)$", list("-+0123456789")),
     (
         "tag:yaml.org,2002:float",
-        r"^(?:[-+]?\.(?:inf|Inf|INF)|\.nan|\.NaN|\.NAN"
-        r"|[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)[eE][-+]?[0-9]+|[-+]?(?:\.[0-9]+|[0-9]+\.[0-9]*))$",
+        (
+            r"^(?:[-+]?\.(?:inf|Inf|INF)|\.nan|\.NaN|\.NAN"
+            r"|[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)[eE][-+]?[0-9]+|[-+]?(?:\.[0-9]+|[0-9]+\.[0-9]*))$"
+        ),
         list("-+.0123456789"),
     ),
 )
 
 
-class _Js(str):
+class JsExpression(str):
     """A js expression scalar, dumped with the ``!!js`` tag."""
 
 
-class _Dumper(yaml.SafeDumper):
+class PatchDumper(yaml.SafeDumper):
     pass
 
 
@@ -104,36 +112,78 @@ class FrontmatterLoader(yaml.SafeLoader):
         return int(value)
 
 
-_Dumper.add_representer(_Js, lambda dumper, value: dumper.represent_scalar("tag:yaml.org,2002:js", str(value)))
+PatchDumper.add_representer(
+    JsExpression, lambda dumper, value: dumper.represent_scalar("tag:yaml.org,2002:js", str(value))
+)
 FrontmatterLoader.add_constructor("tag:yaml.org,2002:int", FrontmatterLoader.construct_yaml_int)
 for resolver_tag, resolver_pattern, first_characters in YAML_1_2_RESOLVERS:
     FrontmatterLoader.add_implicit_resolver(resolver_tag, re.compile(resolver_pattern), first_characters)
     # The dumper keeps YAML 1.1's patterns and adds these, so it quotes a string either version reads as another type.
-    _Dumper.add_implicit_resolver(resolver_tag, re.compile(resolver_pattern), first_characters)
+    PatchDumper.add_implicit_resolver(resolver_tag, re.compile(resolver_pattern), first_characters)
 
 
-def _tagged(value: Any) -> Any:
+def js_tagged(value: Any) -> Any:
     if isinstance(value, str):
-        return _Js(value[len(_JS) :]) if value.startswith(_JS) else value
+        return JsExpression(value[len(JS_TAG_PREFIX) :]) if value.startswith(JS_TAG_PREFIX) else value
     if isinstance(value, dict):
-        return {key: _tagged(item) for key, item in value.items()}
+        return {key: js_tagged(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [_tagged(item) for item in value]
+        return [js_tagged(item) for item in value]
     return value
 
 
-def _patch(entries: dict[str, Any], extensions: list[str], directory: str) -> str:
-    rows: list[dict[str, Any]] = [{"id": plugin, **_tagged(entry)} for plugin, entry in sorted(entries.items())]
-    if extensions:
-        rows.append({"insert": [{"id": f"extension-{name}", "name": f"{directory}{name}.mjs"} for name in extensions]})
-    return yaml.dump(rows, Dumper=_Dumper, sort_keys=True, default_flow_style=False, allow_unicode=True)
+def mcp_server_name(name: str) -> str:
+    """``name`` as dsh accepts it: a name it refuses is shortened and gets a digest that keeps two names apart."""
+    if MCP_SERVER_NAME.fullmatch(name):
+        return name
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+    return f"{re.sub(r'[^A-Za-z0-9_-]', '_', name)[:23]}-{digest}"
 
 
-def _with_frontmatter(path: str, text: str, user_only: bool) -> str:
+def skill_name(name: str) -> str:
+    """``name`` as dsh lists a skill: a name it refuses is written in its alphabet and gets a digest that keeps two
+    names apart."""
+    if SKILL_NAME.fullmatch(name):
+        return name
+    # A YAML escape can hold half of a surrogate pair, which UTF-8 alone refuses.
+    digest = hashlib.sha256(name.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+    words = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return f"{words or 'skill'}-{digest}"
+
+
+def refused_skill_name(text: str) -> bool:
+    """Whether the frontmatter that opens ``text`` holds a name of a skill that dsh would not list."""
+    lines = text.split("\n")
+    close = next((index for index in range(1, len(lines)) if lines[index].removesuffix("\r") == "---"), 0)
+    try:
+        header = yaml.load("\n".join(lines[1:close]), Loader=FrontmatterLoader)
+    except (yaml.YAMLError, RecursionError, ValueError):
+        return False
+    name = header.get("name") if isinstance(header, dict) else None
+    return isinstance(name, str) and not SKILL_NAME.fullmatch(name)
+
+
+def patch_layer(entries: dict[str, Any], extensions: list[str], directory: str) -> str:
+    # A task's servers are literal values: a command that starts with !!js is no js expression.
+    servers = entries.pop(TASK_MCP_KEY, {})
+    rows: list[dict[str, Any]] = [{"id": plugin, **js_tagged(entry)} for plugin, entry in sorted(entries.items())]
+    inserted: list[dict[str, Any]] = [
+        {"id": f"extension-{name}", "name": f"{directory}{name}.mjs"} for name in extensions
+    ]
+    for name, server in sorted(servers.items()):
+        server_name = mcp_server_name(name)
+        config = {"serverName": server_name, **server}
+        inserted.append({"id": f"task-mcp-{server_name}", "name": MCP_PACKAGE, "config": config})
+    if inserted:
+        rows.append({"insert": inserted})
+    return yaml.dump(rows, Dumper=PatchDumper, sort_keys=True, default_flow_style=False, allow_unicode=True)
+
+
+def with_dsh_frontmatter(path: str, text: str, user_only: bool) -> str:
     # dsh reads frontmatter from a first line that is ---, less one trailing carriage return, to the next such line.
     lines = text.split("\n")
     opened = len(lines) > 1 and lines[0].removesuffix("\r") == "---"
-    if opened and not user_only:
+    if opened and not user_only and not refused_skill_name(text):
         return text
     header: dict[str, Any]
     if opened:
@@ -157,9 +207,12 @@ def _with_frontmatter(path: str, text: str, user_only: bool) -> str:
     else:
         header, body = {}, text
     synthesized = skill_frontmatter(path, body)
+    synthesized["name"] = skill_name(synthesized["name"])
     header = {**synthesized, **header}
     # dsh ignores a skill whose name is not a skill name or whose description is empty or not a string, so either is
     # written the way a missing one is.
+    if not user_only and isinstance(header["name"], str):
+        header["name"] = skill_name(header["name"])
     if not isinstance(header["name"], str) or not SKILL_NAME.fullmatch(header["name"]):
         header["name"] = synthesized["name"]
     if not isinstance(header["description"], str) or not header["description"]:
@@ -170,7 +223,7 @@ def _with_frontmatter(path: str, text: str, user_only: bool) -> str:
         for key in COMMAND_DROPPED_KEYS:
             header.pop(key, None)
     try:
-        dumped = yaml.dump(header, Dumper=_Dumper, sort_keys=False, default_flow_style=False, allow_unicode=True)
+        dumped = yaml.dump(header, Dumper=PatchDumper, sort_keys=False, default_flow_style=False, allow_unicode=True)
     except (RecursionError, ValueError, yaml.YAMLError) as exc:
         # A header that loaded can still nest too deeply to write again (a duplicate key keeps its first place but
         # takes its last, deeper value).
@@ -181,21 +234,21 @@ def _with_frontmatter(path: str, text: str, user_only: bool) -> str:
 class DshAdapterRenderer(AdapterRenderer):
     @staticmethod
     def process_skill(path: str, text: str) -> str:
-        return _with_frontmatter(path, text, False)
+        return with_dsh_frontmatter(path, text, False)
 
     @staticmethod
     def process_command(path: str, text: str) -> str:
         # A command is a skill in the second root that only the person invokes.
-        return _with_frontmatter(path, text, True)
+        return with_dsh_frontmatter(path, text, True)
 
     @staticmethod
     def finalize_render(files: dict[str, str]) -> dict[str, str]:
         # A patch layer is a list of plugin entries, not plain YAML, and inserts the rendered extensions.
         extensions = sorted(
-            path[len(_EXTENSIONS) : -len(".mjs")]
+            path[len(EXTENSIONS_DIR) : -len(".mjs")]
             for path in files
-            if path.startswith(_EXTENSIONS) and path.endswith(".mjs") and "/" not in path[len(_EXTENSIONS) :]
+            if path.startswith(EXTENSIONS_DIR) and path.endswith(".mjs") and "/" not in path[len(EXTENSIONS_DIR) :]
         )
         for patch_path, directory in PROFILE_PATCHES.items():
-            files[patch_path] = _patch(yaml.safe_load(files[patch_path]), extensions, directory)
+            files[patch_path] = patch_layer(yaml.safe_load(files[patch_path]), extensions, directory)
         return files

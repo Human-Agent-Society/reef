@@ -31,11 +31,12 @@ function languageOf(className?: string) {
   return name ? (LABELS[name] ?? name) : "";
 }
 
-// A head bar per block: the language, and a copy button that is always in view and never covers the code.
-export function CodeBlock({ className, children }: { className?: string; children: ReactNode }) {
+// A head bar per block: the language, or a label such as "Request" that the page gives, and a copy button that is
+// always in view and never covers the code.
+export function CodeBlock({ className, label, children }: { className?: string; label?: string; children: ReactNode }) {
   const ref = useRef<HTMLPreElement>(null);
   const [copied, setCopied] = useState(false);
-  const language = languageOf(className);
+  const language = label ?? languageOf(className);
 
   async function copy() {
     const text = ref.current?.textContent ?? "";

@@ -1,158 +1,181 @@
-# ace
+# ACE
 
-ACE ([Agentic Context Engineering](https://arxiv.org/abs/2510.04618), Zhang et al.) as a Reef harness method.
-ACE keeps a playbook: a list of short lessons, called bullets, that the agent reads in its context. After each
-task, a Reflector reads the trajectory and finds what went right or wrong. A Curator then turns that analysis
-into new bullets. Code, not a model, merges the new bullets into the playbook. The playbook grows by small
-additions, so it keeps detail instead of collapsing into a short summary.
+ACE grows a playbook of short lessons in the agent's `rules.md` from its live sessions. After each reported session, a
+Reflector model tags the playbook's lessons as helpful or harmful, and a Curator model writes new ones. The method
+follows ACE, [Agentic Context Engineering](https://arxiv.org/abs/2510.04618) (Zhang et al.), with its own prompts;
+[ace-agent/ace](https://github.com/ace-agent/ace) is the upstream code, for reference only. It is a recipe directory,
+`recipe/`, whose script runs the method in rounds.
 
-ACE needs no correct answer. The Reflector judges a trajectory from what happened in it, such as errors, failed
-commands and retries, and it uses a score or feedback only when the trace has one. In Reef, this method is a
-small acceptance case for the method protocol: it learns from traces, keeps what it learns as method state and
-one block of `rules.md`, and runs no evaluation runs.
+- **You will:** serve a pi agent whose `rules.md` gains a `## Playbook` block after each reported session.
+- **You need:**
+  - a Reef checkout (`recipes/` is not in the wheel), an OpenAI-compatible model endpoint, and Docker on the host of
+    Reef for the rounds, no GPU;
+  - a harness whose tree has `rules.md`: pi (the example), opencode, claude, dsh, hermes or native. The rounds fail on
+    codex and python. The recipe runs no task, so Reef installs no pi.
 
-- Paper: [arXiv:2510.04618](https://arxiv.org/abs/2510.04618)
-- Upstream code, for reference only: [ace-agent/ace](https://github.com/ace-agent/ace). The method does not
-  depend on it, and its prompts are written for this method.
+## Run the example
 
-## Layout
+The recipe directory runs the method as a script in rounds, each in a Docker container. From the repository root, start
+Reef with a token:
 
-```text
-ace/
-  method.py              ACE (the Method), ACESettings, the playbook, and the merge
-  prompts/reflector.md   the Reflector's instructions
-  prompts/curator.md     the Curator's instructions
-  examples/serve.yaml    an online deployment on pi
-  examples/seed/         the deployment's first tree: a rules.md with base rules
+```bash
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+export REEF_TOKEN=$(cat ~/.reef-token) REEF_UPSTREAM_URL=http://127.0.0.1:8000
+reef serve -c recipes/ace/examples/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
 
-## How Reef runs ACE
+The two flags are for Linux ([Run the example](../minimal/README.md#run-the-example) of `minimal`): with Docker
+Desktop, leave them out. With them, other machines may reach Reef, so the first lines make a random token, in a file
+that only you can read.
 
-| ACE | Reef |
-| --- | --- |
-| Generator | The served agent. It reads the playbook in `rules.md`, which every session reads. |
-| Reflector | One model call per run that the step reads. It returns an error analysis, a key insight, and a tag (`helpful`, `harmful` or `neutral`) for each bullet that applies to the run. |
-| Curator | One model call per run that the step reads. It returns `ADD` operations, each one new bullet in one section. |
-| Merge, grow and refine | Code in `method.py`. It counts the tags, adds the bullets, and removes duplicates, harmful bullets and the bullets past the cap. |
+In another terminal, run the directory on a scenario, here `ace`:
 
-`state/playbook.json` holds the playbook: `next_number`, the number of the next bullet's id, and the bullets,
-each `{id, section, content, helpful, harmful, step}`. Each step renders the playbook into one block of
-`rules.md`, between two marker lines:
-
-```markdown
-<!-- ace playbook: begin -->
-## Playbook
-
-Lessons from earlier sessions: use the ones that fit your task. The counts say how often a review found a lesson helpful or harmful.
-
-### Strategies and insights
-- [ace-00001] helpful=2 harmful=0 :: Read the failing test before you edit the code.
-<!-- ace playbook: end -->
+```bash
+export REEF_TOKEN=$(cat ~/.reef-token)
+reef recipe run ace recipes/ace/recipe --model qwen3-8b
 ```
 
-The method keeps the text of `rules.md` outside the block. You can edit that text. Do not edit the block: the
-state holds the playbook, so the next step replaces the block.
+Then:
 
-### One step
+1. Connect pi to that scenario as [Connect an agent](../../docs/user-guide/connect-an-agent.rst#a-coding-agent) describes.
+2. After each session, post [a report](#the-report) with the receipt of the session's last model call.
 
-A step reads runs: the traces of its material that have a score or a reply. A trace with neither is a model
-call that ends on a tool call, in the middle of a run; the trace of the call that ends the run carries the
-whole run, so the step skips the middle one. For each run, in order, and at most `max_traces_per_step` runs:
+The first round gives the harness the base rules. Each later round learns from the next `job_samples` reports, imports
+the new `rules.md`, with its `## Playbook` block below the base rules, as a new version of the harness, and serves it.
+`reef recipe status ace` shows the runs, and `reef recipe stop ace RUN_ID` stops one.
 
-1. The Reflector reads the playbook and the trace. The trace shows the messages, the tool calls and their
-   results without the system prompt, and the score, the feedback and the failure when the trace has them.
-   The trace of a run (a run of an offline step) has no trajectory, so it shows its task and its
-   reply instead. A trace longer than 30,000 characters keeps its start and its end.
-2. Each tag adds 1 to the `helpful` or the `harmful` count of its bullet. A tag for an id that is not in the
-   playbook has no effect.
-3. The Curator reads the sections, the playbook, the reflection and the trace's task, and returns `ADD`
-   operations.
-4. Each `ADD` becomes a new bullet with the next id, with these exceptions:
-   - an operation that is not an `ADD`, names a section that is not configured, or has no text is ignored;
-   - a text with the shape of a credential or of an instruction override is refused, and so is a text that
-     holds a marker line of the block (`<!-- ace playbook: begin -->` or `<!-- ace playbook: end -->`), which
-     would end the block early when the next step reads `rules.md`;
-   - a text that a bullet already has, compared without case and extra spaces, is a duplicate and adds nothing.
+## What it trains
 
-Then the step removes each bullet whose `harmful` count exceeds its `helpful` count by `prune_margin` or more.
-When more than `max_bullets` bullets remain, it removes the bullets with the lowest `helpful` minus `harmful`
-count; of equal counts, the oldest bullet goes first. The step checks the new tree with `services.check`, and then
-writes `state/playbook.json` and `rules.md`. When the new tree fails the check, the step changes neither.
+The harness, and of its tree only the `rules` part: one marked block of the file `rules.md` holds the playbook. The
+method keeps the text outside the block, and it writes no skill, command, extension or config file.
 
-A Reflector reply that does not hold the asked JSON skips its trace. A Curator reply that does not hold it adds
-no bullet for its trace, but the reflection's tags still count. The step's notes name each skipped trace with
-the reason. The notes also count the tags, the operations (`added`, `duplicates`, `refused`, `ignored`), and the
-bullets removed by pruning and by the cap. A step that changes nothing in the tree publishes nothing.
+Each round learns from the reported runs that wait, those with a score or a reply. A score or feedback helps, but no
+correct answer is needed.
 
-ACE learns from traces only. A step that answers a training request learns from the traces that come with the
-request; the request's text reaches neither the Reflector nor the Curator.
+1. For each run, the Reflector analyses the run and tags the playbook's lessons (bullets) as helpful or harmful.
+2. The Curator writes new bullets.
+3. Code merges them: it counts the tags, adds the new bullets, and removes harmful bullets and the bullets past the
+   cap.
+
+### The report
+
+`POST /reef/report`, with the header `x-reef-scenario: ace`:
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `references` | list of strings | yes | The receipt of the last model call of each conversation of the session. The method learns from each call only once |
+| `score` | number | no | How well the session went, such as 1 or 0. Without a score, the session must end with a reply of the model |
+| `feedback` | string or object | no | What a person or a check says about the session. The Reflector reads it |
+
+```json
+{"references": ["<receipt>"], "score": 0, "feedback": "The test suite fails."}
+```
+
+[Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the whole route.
+
+## When to use it
+
+- To learn from live agent sessions, with a plain done or not-done score, or with no score at all.
+- When the lessons fit in one file that every session reads.
+
+To keep each lesson as a separate skill that the agent opens on demand, use [ReasoningBank](../reasoning_bank/README.md).
+To improve harness text on fixed tasks with a scorer, use [GEPA](../gepa/README.md).
 
 ## Configuration
 
-The keys go under `evolution.method.config`:
+Recipe directory (`config` of [`recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run` changes key by
+key):
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `model` | `served` | The model of the Reflector and the Curator: `served` (the model under test, as in the paper) or a name under `evolution.models`. |
-| `sections` | `Strategies and insights`, `Code and commands`, `Common mistakes to avoid`, `Others` | The sections of the playbook. The Curator puts each new bullet in one of them. |
-| `max_bullets` | `100` | The most bullets that the playbook keeps. |
-| `prune_margin` | `2` | Remove a bullet when its harmful count exceeds its helpful count by this many or more. |
-| `max_traces_per_step` | `0` | The most runs (traces with a score or a reply) that one step reads; 0 reads every run. Each run that the step reads costs two model calls. |
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `job_samples` | integer | 1 | The reported runs of one round, 1 to 1000 |
+| `max_traces_per_step` | integer | 0 | The most runs that one round learns from; each costs up to two model calls. 0 sets no limit. No later round reads the runs past it |
+| `sections` | list of strings | four names | The playbook's sections: `Strategies and insights`, `Code and commands`, `Common mistakes to avoid` and `Others` |
+| `max_bullets` | integer | 100 | The most bullets that the playbook keeps |
+| `prune_margin` | integer | 2 | Remove a bullet when its harmful count exceeds its helpful count by this many or more |
+| `base_rules` | string | one line of rules | The rules of a harness that has none; empty adds none. A harness whose rules a person removed gets them again with the next version of the run that serves |
+| `model` | string | `active` | The model of the Reflector and the Curator: `active` is the model that the scenario serves, as in the paper. Another value is a [name of `inference.models`](#a-model-outside-reef) |
+| `model_timeout_s` | number | 600 | The seconds of one call, at most 750, so that the two calls of a run end before Reef stops the round. The `timeout-s` of an entry of `inference.models`, 600 by default, also ends a call |
 
-## Deployment
+Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
+`harness.adapter`, and `reef.recipe-sources` and `reef.recipe-api-url`, which run recipe directories.
+`inference.models` names models outside Reef.
 
-### Online, on pi
+### A model outside Reef
 
-[examples/serve.yaml](examples/serve.yaml) evolves the rules of pi from live sessions, with
-`evaluation.policy: none`: Reef runs no task and publishes every new playbook that passes validation. Its
-seed, [examples/seed/rules.md](examples/seed/rules.md), holds base rules that the agent reads from the first
-release; the method adds its block below them. Run it from the repository root:
-
-```bash
-export REEF_UPSTREAM_URL=http://127.0.0.1:8000 REEF_UPSTREAM_MODEL=qwen3-8b
-reef serve -c recipes/ace/examples/serve.yaml
-```
-
-Point pi at this Reef as the client section of
-[Evolve your harness](../../docs/user-guide/evolve-your-harness.rst) describes. After each session, post one
-report with `POST /reef/report`: a `score`, optional `feedback`, and the receipts of the session's model calls in
-`references`. The score does not have to be a correct answer; a plain 1 for done and 0 for not done is enough.
-With the default `pipeline.sample2job.config.job_samples` of 1, each report starts one step. The step's record is under
-`recipes/ace/work/harness/<scenario>/harness/steps/<step>/`: the new tree in `harness/`, the playbook in
-`state/playbook.json`, each model call in `calls.json`, and the summary and notes in `output/`.
-
-To learn from recorded traffic without reports, name the inference stage in the deployment file. Then each
-recorded request is one trace, without a score:
+To use a model outside Reef, give it a name under `inference.models` in the
+[deployment file](../../docs/reference/configuration.rst). Its `api` is `openai`
+(the default), `responses` or `anthropic`. The recipe always sends Chat Completions to Reef, which converts the call.
+A name starts with a letter or a digit, has only
+letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with `reef.routing-manifest` serves none of
+these models. For example:
 
 ```yaml
-pipeline:
-  record2sample:
-    module: reef.record2sample.traces:InferenceSamples
+inference:
+  models:
+    strong:
+      url: https://api.example.com   # without /v1
+      model: big
+      api-key-env: STRONG_API_KEY
 ```
 
-To keep a basic check on each new playbook, use `evaluation.policy: floor` with a scorer and a health task: Reef
-publishes the playbook only when the agent still passes the task.
+Set the key's variable in the environment of `reef serve`. Reef adds the address and the key to each call, so the recipe
+directory needs no change. The rounds of every scenario of the deployment can call the model. An `http://` address sends
+the key and the prompts unencrypted: use one only in a network that you trust. Then name the model, for
+example with `--config`:
 
-### On a fixed task set
+```json
+{"model": "strong"}
+```
 
-Use `evaluation.policy: compare` with a scorer and evaluation tasks. Reef then publishes a new playbook only when
-it scores better than the served one on the same tasks. A rejected step keeps its playbook changes in `state/`,
-so the next candidate carries them with that step's changes.
+## Results
+
+No measured results.
 
 ## Differences from the paper
 
-- **Bullets used.** In the paper, the Generator names the bullets that it used, and the Reflector tags those. A
-  served agent does not name them, so the Reflector reads the whole playbook and tags the bullets that apply.
-- **One reflection per trace.** The paper lets the Reflector refine its analysis over several rounds, and its
-  offline runs regenerate the answer. Reef does not run the served agent again, so the Reflector answers once.
-- **De-duplication.** The method drops only exact duplicates, compared without case and extra spaces. The
-  paper's de-duplication by semantic embeddings, and the upstream model merge of similar bullets, are out of
-  scope.
-- **Refinement by counts.** The paper keeps the playbook within a token budget. This method removes bullets by
-  their counts (`prune_margin`) and keeps at most `max_bullets`.
-- **Offline epochs.** The paper revisits the training samples for several epochs and keeps the playbook with
-  the best validation score. In Reef, the evaluation policy decides which playbook is served.
-- **Screens.** The prompts fence trace text as data, and the merge refuses a bullet with the shape of a
-  credential or of an instruction override, or with a marker line of the block. The paper has none of these.
-- **No labels, weak signal.** The paper notes that without labels or reliable feedback, the playbook can learn
-  wrong lessons. The harmful counts and an evaluation policy limit that risk; they do not remove it.
+- The served agent does not name the bullets that it used, so the Reflector tags every bullet that applies.
+- The Reflector answers once per run. Reef does not run the agent again.
+- Only a bullet with the text of another bullet, compared without case and spacing, is dropped (no embedding
+  de-duplication). Counts and `max_bullets`, not a token budget, limit the playbook.
+- Each playbook that passes the tree check serves. No task runs and no offline epochs run, so there is no evaluation
+  policy.
+- Bullets with the shape of a credential or of an instruction override are refused.
+
+## How a run goes on
+
+- The playbook is that of the served `rules.md`, with a person's edits of the block.
+- When a person activates another harness while a round learns from a job, that harness goes on serving, and the lessons
+  of the job are lost. The next round learns from the next reports.
+- A model that does not answer loses no run: the next round tries again after five minutes. After 12 rounds in a row
+  without an answer, the job goes on without the run. Each round takes as long as its calls, up to `model_timeout_s` (600
+  seconds) for each. A run is skipped at once when the model refuses it, such as one that is too long for it, or when a
+  reply is empty or not the asked JSON.
+- A model that Reef does not know by its name, or a key that is refused, fails the round, with the reason.
+- Reef imports a harness of at most 16 MiB. The lessons past that go as those past `max_bullets` do.
+- The Reflector reads each message once, as the last call of the session sent it, and no mark for an image.
+- Settings that cannot run, such as an adapter without `rules.md`, fail the rounds and then the run, with the reason.
+- A report needs no score. A second report on a conversation teaches nothing more; the script remembers the last 2000
+  model calls for this.
+- A new run of the recipe reads every report that the scenario still keeps, also those that an earlier run learned from.
+
+## Files
+
+```text
+ace/
+  README.md              this page
+  recipe/                the recipe directory that reef recipe run uploads, and nothing else
+    recipe.yml           the manifest: the script, its config and what it may do
+    environment/Dockerfile  the image of each round
+    src/run.py           one round: learn from the next runs, and propose the harness with the new playbook
+    src/runs.py          what a report and its call say of a run
+    src/algorithm.py     the Reflector and the Curator
+    src/playbook.py      the playbook, the merge, and its block in rules.md
+    src/models.py        the calls to the model
+    src/prompts/         the Reflector's and the Curator's prompts
+  examples/serve.yaml    an online deployment on pi
+```
+
+The tests are in [`tests/recipes/ace/`](../../tests/recipes/ace/).

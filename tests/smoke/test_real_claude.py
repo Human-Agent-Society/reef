@@ -20,10 +20,11 @@ import pytest
 from tests.support.harness_render import write_layer
 
 from reef.harness.adapters import get_adapter
+from reef.harness.runs.model_binding import ModelBinding
+from reef.harness.runs.run import run_task
 from reef.harness.sync import layer_install
-from reef.harness.tasks.model_binding import ModelBinding
-from reef.harness.tasks.run import run_task
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 REAL_CLAUDE = os.environ.get("REEF_REAL_CLAUDE_BINARY", "")
 
@@ -54,11 +55,11 @@ class StubMessages(ThreadingHTTPServer):
     """A canned Anthropic Messages endpoint that records every request body it is sent."""
 
     def __init__(self) -> None:
-        super().__init__(("127.0.0.1", 0), StubHandler)
+        super().__init__(("127.0.0.1", 0), MessagesHandler)
         self.bodies: list[str] = []
 
 
-class StubHandler(BaseHTTPRequestHandler):
+class MessagesHandler(BaseHTTPRequestHandler):
     server: StubMessages
 
     def log_message(self, format: str, *args: Any) -> None:

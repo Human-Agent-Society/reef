@@ -1,68 +1,77 @@
-"""Shared setup for the tests of a scenario with one trainer per release component."""
+"""Shared setup for the tests of a scenario with one trainer per snapshot component: a scenario without a recipe on a
+deployment with a weights and a harness backend, whose trainers run the jobs of training requests."""
 
 from __future__ import annotations
 
+import time
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from tests.support._threshold_processor import ThresholdJobData, threshold_pipeline
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
+from tests.support.polling import became_true
+from tests.support.request_training import queue_request
+from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 
-from reef.artifact import DefaultStart, InMemoryRepositoryBackend, SnapshotRef
-from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
-from reef.core import AgentRecord, RequestType
-from reef.core.activation import ActivationRule
-from reef.dispatcher import Dispatcher
-from reef.evaluation.activation import AlwaysActivate
-from reef.execution.jobs import SupportsReceipt
-from reef.observability import ExperimentTracker, NullExperimentLogger
-from reef.pipeline_context import PipelineContext
-from reef.recipe import Recipe
-from reef.scenario import Scenario
-from reef.storage.samples import TrainerSamples
-from reef.storage.sql_coordination import open_coordination
-from reef.storage.sqlite import SQLiteScenarioStorage
-from reef.train import ComponentTrainer, Trainer
-from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob
-from reef.train.jobs import JobCommit, JobLoop, JobLoopState
-from reef.train.pipeline import TrainingPipeline
+from reef.artifact.backend import DefaultStart
+from reef.artifact.components import ComponentSpec, TextFileTree
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.live_objects import LiveObjects
+from reef.control.scenario.scenario import Scenario
+from reef.control.trainers.trainer_jobs import TrainerJobs
+from reef.core.snapshot import SnapshotRef
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.core.work.training import CHECKS_QUEUE
+from reef.observability.base import ExperimentTracker, NullExperimentLogger
+from reef.storage.data.training_job import TrainingJob
+from reef.storage.sql.coordination.store import open_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.train.service.job_queue import JobQueueComponent
+from reef.train.types.results import TrainingCommit
 
 WEIGHTS = "weights"
 HARNESS = "harness"
-from reef.execution.workers import SERVICE_COMPONENTS
 
 
 class ComponentJobs(StubTrainingComponent):
-    """The training component of one release component: its jobs run in ``submit``, on the trainer's own thread.
+    """The training component of one snapshot component, named as the component. A dispatcher's training worker
+    takes each job from the jobs queue and gives it to ``submit``, which runs it in that thread.
 
     Each job runs ``step``, which saves one checkpoint holding ``<component>.txt`` = ``<component> step <n>`` for the
     ``n``-th job, with the metrics ``{prepared}``. ``prepared`` counts the steps that started, a step that raised
-    included; a step that raises records no job, so ``submit`` raises as a refused job does and the trainer's cycle
-    fails. ``reject_next`` ends the next job without a checkpoint, with ``selected: False``. ``hold_next`` adds the
-    next checkpoint's release path to ``held_paths``, whose commit ``HeldJobLoop`` names as changing the ``HELD``
-    kind, which the test recipe's activation rule does not activate. ``started``
-    is the text of the last start that ``import_start`` took. A subclass blocks or fails a step in ``step``.
+    included; a step that raises fails the job. ``reject_next`` ends the next job without a checkpoint, with
+    ``selected: False``.
+    ``started`` is the text of the last start that ``import_start`` took. Its facts declare ``spec``; by default
+    the ``HARNESS`` component is a tree of text files, and another component declares no part. A new scenario starts from
+    ``<component>.txt`` = ``<component> seed``, or from no file when ``seeded`` is False. A subclass blocks or
+    fails a step in ``step``.
     """
 
-    def __init__(self, component: str, artifact_dir: Path) -> None:
-        super().__init__(artifact_dir, name=component, shares_scenarios=True, release_format=None)
+    def __init__(
+        self, component: str, artifact_dir: Path, *, seeded: bool = True, spec: ComponentSpec | None = None
+    ) -> None:
+        if spec is None and component == HARNESS:
+            spec = ComponentSpec(files=TextFileTree())
+        super().__init__(artifact_dir, name=component, shares_scenarios=True, artifact_format=None, spec=spec)
         self.component = component
         self.artifact_dir = artifact_dir
+        self.seeded = seeded
         self.prepared = 0
         self.reject_next = False
-        self.hold_next = False
-        self.held_paths: set[str] = set()
         self.started: str | None = None
 
     def unblock(self) -> None:
         """Let go of any step the test holds, so the dispatcher can close."""
 
-    def import_start(self, release: Path) -> str:
-        self.started = (release / f"{self.component}.txt").read_text(encoding="utf-8")
-        return super().import_start(release)
+    def stub_default_start(self) -> DefaultStart:
+        return seeded_start(self.component) if self.seeded else DefaultStart()
+
+    def import_start(self, artifact_dir: Path) -> str:
+        self.started = (artifact_dir / f"{self.component}.txt").read_text(encoding="utf-8")
+        return super().import_start(artifact_dir)
 
     def step(self, job: TrainingJob) -> JobStatus:
         """The job's end: a checkpoint of the component's file, or none when the step is rejected."""
@@ -75,41 +84,92 @@ class ComponentJobs(StubTrainingComponent):
         path.mkdir(parents=True)
         (path / f"{self.component}.txt").write_text(f"{self.component} step {number}", encoding="utf-8")
         checkpoint = SavedCheckpoint(0, str(path), str(path), {"prepared": self.prepared})
-        if self.hold_next:
-            self.held_paths.add(str(path))
-        self.hold_next = False
         return JobStatus(job.job_id, "finished", (checkpoint,))
 
     def submit(self, job: TrainingJob) -> None:
         if job.job_id in self.statuses:
             return
         self.prepared += 1
-        status = self.step(job)
+        try:
+            status = self.step(job)
+        except Exception as exc:
+            status = JobStatus(job.job_id, "failed", error=f"{type(exc).__name__}: {exc}")
         self.submitted.append(job)
         self.statuses[job.job_id] = status
 
 
-def finish_job(scenario: Scenario, component: str, checkpoint_metrics: Mapping[str, Any] | None = None) -> None:
-    """Commit the checkpoint and the end of ``component``'s running job, when its trainer's component is a
-    ``ComponentJobs``, whose jobs end in ``submit``: the commits that follow the job's submission. ``checkpoint_metrics``
-    join the checkpoint's commit. A job of another component runs in the training service, so it is left alone."""
+def checked_commit(
+    scenario: Scenario, component: str | None = None, *, seconds: float = 10.0
+) -> TrainingCommit | None:
+    """``scenario.next_commit(component)``, called again while the trainer's reserved job waits for the check of the
+    training service, as the trainer's worker polls. ``AssertionError`` when no answer comes within ``seconds``."""
+    deadline = time.monotonic() + seconds
+    while True:
+        result = scenario.next_commit(component)
+        if result is not None or not scenario.trainer_for(component).job_check_waits:
+            return result
+        assert time.monotonic() < deadline, "the training service did not check the job"
+        time.sleep(0.01)
+
+
+def wait_for_job_check(scenario: Scenario, component: str | None = None, *, seconds: float = 10.0) -> None:
+    """Ask the training service to check the next job of ``component``'s trainer, and wait for its answer: the
+    trainer's next cycle then submits the job. ``AssertionError`` when no answer comes within ``seconds``."""
     trainer = scenario.trainer_for(component)
-    if not isinstance(trainer.job_loop_required().component, ComponentJobs):
+    queued = trainer.job_loop_required().component
+    assert isinstance(queued, JobQueueComponent)
+    assert scenario.next_commit(component) is None and trainer.job_check_waits
+    request = trainer.job_data_required().next_request()
+    assert request is not None
+    prefix = f"job:{trainer.job_loop_required().job_id(request)}:"
+
+    def answered() -> bool:
+        checks = [item for item in queued.queue.items(CHECKS_QUEUE) if item.id.startswith(prefix)]
+        return bool(checks) and all(item.final for item in checks)
+
+    assert became_true(answered, timeout_seconds=seconds), "the training service did not check the job"
+
+
+def finish_job(
+    scenario: Scenario,
+    component: str | None = None,
+    checkpoint_metrics: Mapping[str, Any] | None = None,
+    *,
+    seconds: float = 10.0,
+) -> None:
+    """Commit the checkpoint and the end of ``component``'s running job, when the job's component is a
+    ``ComponentJobs``, whose jobs end as soon as the training worker submits them: the commits that follow the
+    job's submission, as the trainer's worker makes them once the training worker reported them in the jobs queue.
+    Then, in a scenario with a runtime, wait until the selected artifact serves, because the next job waits for it.
+    ``checkpoint_metrics`` join the checkpoint's commit. A job of another component ends when its test says so, so
+    it is left alone. ``AssertionError`` when the training worker reports nothing within ``seconds``."""
+    trainer = scenario.trainer_for(component)
+    queued = trainer.job_loop_required().component
+    assert isinstance(queued, JobQueueComponent) and isinstance(queued.facts, StubFacts)
+    if not isinstance(queued.facts.component, ComponentJobs):
         return
     while trainer.job_running:
-        result = scenario.prepare_training_step(component)
-        assert result is not None, "a job that ended in submit has its checkpoint and its end to commit"
+        deadline = time.monotonic() + seconds
+        while (result := scenario.next_commit(component)) is None:
+            assert time.monotonic() < deadline, "the training worker did not report the running job"
+            time.sleep(0.01)
         if checkpoint_metrics is not None and result.metrics["training_job"]["event"] == "checkpoint":
-            result = trainer.add_commit_metrics(result, checkpoint_metrics)
-        scenario.commit(result, component=component)
+            result = replace(result, metrics={**result.metrics, **checkpoint_metrics})
+            trainer.pending_commit = replace(trainer.pending_commit, result=result)
+        scenario.training_commits.commit(result, component=component)
+    if scenario.runtime is not None:
+        assert became_true(lambda: scenario.served_artifact_id() == scenario.serving_artifact_id())
 
 
 class WeightsJobComponent(StubTrainingComponent):
     """The stub training component whose ``n``-th job saves the weights tree ``weights.txt`` = ``weights job <n>``.
 
     The checkpoint also holds the stub's ``model.txt`` = ``w<n>``, the version
-    that ``StubInferenceRuntime`` serves it under.
+    that ``StubInferenceRuntime`` serves it under. A new scenario starts from ``weights.txt`` = ``weights seed``.
     """
+
+    def stub_default_start(self) -> DefaultStart:
+        return seeded_start(WEIGHTS)
 
     def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
         checkpoints = super().train(job)
@@ -119,142 +179,11 @@ class WeightsJobComponent(StubTrainingComponent):
         return checkpoints
 
 
-@dataclass(frozen=True)
-class Judgment(SupportsReceipt):
-    receipt: str
-
-
-class JudgedAtOnce:
-    """A judge worker whose every judgment is ready at the next poll."""
-
-    def __init__(self) -> None:
-        self.done: list[Judgment] = []
-
-    def submit(self, job: Judgment) -> bool:
-        self.done.append(job)
-        return True
-
-    def poll(self) -> list[Judgment]:
-        done, self.done = self.done, []
-        return done
-
-    def close(self) -> None:
-        return None
-
-
-class AutoOnlyThresholdJobData(ThresholdJobData):
-    """The same batches, without ``manual``: the stage takes no instruction."""
-
-    supported_training_modes = frozenset({"auto"})
-
-
-#: The node kind of a held artifact: the test recipe's activation rule does not activate it.
-HELD = "held"
-
-#: How many artifacts behind the served one a row may be and still train. A test appends rows before the jobs that
-#: it waits for move the served artifact, so its rows stay trainable until it ends.
-MAX_STALENESS = 100
-
-
-class HeldJobLoop(JobLoop):
-    """The ``JobLoop`` of a ``ComponentJobs``: the commit of a checkpoint that ``jobs`` held names the ``HELD``
-    kind, as a harness checkpoint names the parts that it changed (``HarnessJobLoop``)."""
-
-    def __init__(self, jobs: ComponentJobs, *, scenario: str) -> None:
-        super().__init__(jobs, scenario=scenario)
-        self.jobs = jobs
-
-    def publish(self, state: JobLoopState, checkpoint: SavedCheckpoint) -> JobCommit:
-        commit = super().publish(state, checkpoint)
-        if checkpoint.release_path not in self.jobs.held_paths:
-            return commit
-        return replace(commit, result=replace(commit.result, changed_kinds=frozenset({HELD})))
-
-
-@dataclass(frozen=True)
-class _TwoTrainerRecipe(Recipe):
-    """A scenario serving weights and a harness tree, each evolved by its own training component."""
-
-    backends: Mapping[str, ComponentJobs]
-    auto_only_components: frozenset[str] = frozenset()
-    #: The content of a new scenario's root release.
-    start: DefaultStart = field(default_factory=lambda: seeded_start((WEIGHTS, HARNESS)))
-
-    def activation_rule(self) -> ActivationRule:
-        return AlwaysActivate(frozenset({HELD}))
-
-    def default_start(self) -> DefaultStart:
-        return self.start
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        return ScenarioComponents(
-            components={
-                # A training component's weights load through the runtime, so train-from imports them as a start.
-                WEIGHTS: (ComponentSpec() if self.training_component is None else ComponentSpec(kind="model")),
-                HARNESS: ComponentSpec(files=TextFileTree()),
-            }
-        )
-
-    def pipeline_for(self, component: str, context: PipelineContext) -> TrainingPipeline:
-        if component in self.auto_only_components:
-            return threshold_pipeline(
-                context, sample2job=AutoOnlyThresholdJobData(context, None, 1), max_staleness=MAX_STALENESS
-            )
-        return threshold_pipeline(context, job_samples=1, max_staleness=MAX_STALENESS)
-
-    def build_trainers(
-        self,
-        scenario,
-        records,
-        *,
-        components,
-        algorithm_states,
-        experiment_logger=None,
-        task_storage=None,
-        releases=None,
-        samples=None,
-        root=None,
-    ):
-        def factory_for(component: str):
-            return lambda context: self.pipeline_for(component, context)
-
-        # Each trainer reads the samples as the component that its commits name; the only trainer names none.
-        alone = len(self.backends) + (self.training_component is not None) == 1
-
-        def samples_for(component: str) -> TrainerSamples | None:
-            return None if samples is None else TrainerSamples(samples, "" if alone else component)
-
-        trainers = tuple(
-            ComponentTrainer(
-                component,
-                Trainer.build(
-                    scenario,
-                    records,
-                    pipeline_factory=factory_for(component),
-                    job_loop=HeldJobLoop(backend, scenario=scenario),
-                    algorithm_state=algorithm_states.get(component),
-                    experiment_logger=experiment_logger,
-                    samples=samples_for(component),
-                    root=root,
-                ),
-            )
-            for component, backend in self.backends.items()
-        )
-        training = self.training_component
-        if training is None:
-            return trainers
-        # The weights trainer submits jobs to the training component; it comes first, as the local weights trainer does.
-        weights = Trainer.build(
-            scenario,
-            records,
-            pipeline_factory=factory_for(WEIGHTS),
-            job_loop=JobLoop(training, scenario=scenario),
-            algorithm_state=algorithm_states.get(WEIGHTS),
-            experiment_logger=experiment_logger,
-            samples=samples_for(WEIGHTS),
-            root=root,
-        )
-        return (ComponentTrainer(WEIGHTS, weights), *trainers)
+def two_trainer_live(backends: Mapping[str, StubTrainingComponent]) -> LiveObjects:
+    """The live objects of a deployment that trains two components: ``backends[WEIGHTS]`` as the training component
+    and ``backends[HARNESS]`` as the harness component, and a stub runtime that serves the weights. A component
+    that ``backends`` does not name is left out."""
+    return LiveObjects(runtime=StubInferenceRuntime(), training=backends.get(WEIGHTS), harness=backends.get(HARNESS))
 
 
 class _RecordingTracker(ExperimentTracker):
@@ -279,54 +208,53 @@ class _RecordingTracker(ExperimentTracker):
         pass
 
 
-def _records(step: int, artifact_id: str, scenario: str = "agent") -> tuple[AgentRecord, AgentRecord]:
-    """One inference, answered by the artifact ``artifact_id``, and the report on it; rows of scenarios other than
-    ``agent`` carry the scenario's name."""
-    prefix = "" if scenario == "agent" else f"{scenario}-"
-    inference = AgentRecord.create(
-        scenario=scenario,
-        request_type=RequestType.INFERENCE,
-        payload={"tokens": [1, 2], "loss_mask": [0, 1], "rollout_log_probs": [-0.2], "artifact_id": artifact_id},
-        agent_record_id=f"{prefix}i{step}",
-    )
-    report = AgentRecord.create(
-        scenario=scenario,
-        request_type=RequestType.REPORT,
-        payload={"score": 1.0, "references": [f"{prefix}i{step}"]},
-        agent_record_id=f"{prefix}r{step}",
-        references=(f"{prefix}i{step}",),
-    )
-    return inference, report
+def _scenario(dispatcher: Dispatcher, *, name: str = "agent") -> Scenario:
+    """The scenario ``name``, created or loaded on first use.
 
-
-def _append_records(scenario: Scenario, *steps: int) -> None:
-    """Append each step's rows, answered by the artifact that ``scenario`` serves now, to the store directly, so the
-    test, not a worker, owns when a trainer prepares."""
-    for step in steps:
-        for record in _records(step, scenario.serving_artifact_id(), scenario.name):
-            scenario.records.append(record)
-
-
-def _scenario(dispatcher: Dispatcher, *steps: int, name: str = "agent") -> Scenario:
-    """The scenario, created or loaded on first use, with each step's rows appended.
-
-    Loading a scenario wakes its workers. The call that loads it stops them
-    again before the rows land, so the test, not a worker, decides when a
-    trainer prepares. An accepted record, ``local_workers.start`` or
-    ``preload_scenarios`` starts them again.
+    Loading a scenario wakes its workers. The call that loads it stops them again, so the test, not a worker, decides
+    when a trainer prepares. A filed request, ``local_workers.start`` or ``preload_scenarios`` starts them again.
     """
-    loads = dispatcher.registry.get_optional(name) is None
-    scenario = dispatcher.get_or_create_scenario(name)
-    assert scenario is not None
+    loads = dispatcher.lifecycle.registry.get_optional(name) is None
+    scenario, _ = dispatcher.lifecycle.create_scenario(name)
     if loads:
         stop_workers(dispatcher, name)
-    _append_records(scenario, *steps)
     return scenario
+
+
+def submit_request(scenario: Scenario, component: str, *item_ids: str, **fields: Any) -> str:
+    """Queue a training request for ``component`` (``queue_request``) and commit its job's submission; the request's
+    ID. No older request of the component waits."""
+    request_id = queue_request(scenario, *item_ids, component=component, **fields)
+    commit_submission(scenario, component)
+    return request_id
+
+
+def commit_submission(scenario: Scenario, component: str) -> str | None:
+    """Commit the submission of ``component``'s next job; the ID of the request that it trains, or None when no
+    request waits."""
+    result = checked_commit(scenario, component)
+    if result is None:
+        return None
+    assert result.metrics["training_job"]["event"] == "submitted"
+    request = scenario.trainer_for(component).pending_request
+    assert request is not None
+    scenario.training_commits.commit(result, component=component)
+    return request.id
+
+
+def train(
+    scenario: Scenario, component: str, *item_ids: str, checkpoint_metrics: Mapping[str, Any] | None = None
+) -> str:
+    """Train ``component`` on a new request (``submit_request``) and commit its job to the end (``finish_job``); the
+    request's ID."""
+    request_id = submit_request(scenario, component, *item_ids)
+    finish_job(scenario, component, checkpoint_metrics)
+    return request_id
 
 
 def stop_workers(dispatcher: Dispatcher, scenario: str) -> None:
     """Stop the workers of ``scenario`` and wait for them to end; a wake starts new ones."""
-    workers = dispatcher.local_workers
+    workers = dispatcher.lifecycle.local_workers
     with workers.lock:
         running = [worker for key, worker in workers.workers.items() if key[0] == scenario]
     workers.remove(scenario)
@@ -334,9 +262,10 @@ def stop_workers(dispatcher: Dispatcher, scenario: str) -> None:
         worker.thread.join(10)
 
 
-def seeded_start(components: tuple[str, ...]) -> DefaultStart:
-    """A default start that seeds ``<component>/<component>.txt``, ``<component> seed``, for each of ``components``."""
-    return DefaultStart(files={f"{component}/{component}.txt": f"{component} seed" for component in components})
+def seeded_start(component: str) -> DefaultStart:
+    """The default start of one component: ``<component>.txt`` = ``<component> seed``. A snapshot of several components keeps
+    the file under the component's directory."""
+    return DefaultStart(files={f"{component}.txt": f"{component} seed"})
 
 
 def _repository(tmp_path: Path):
@@ -345,7 +274,7 @@ def _repository(tmp_path: Path):
 
 
 def component_files(scenario: Scenario, ref: SnapshotRef) -> dict[str, str]:
-    """The text of each component's ``<component>.txt`` in the release ``ref``."""
+    """The text of each component's ``<component>.txt`` in the snapshot ``ref``."""
     head = scenario.repository.materialize(ref)
     return {
         component: (TextFileTree().read_files(head.component(component)) or {})[f"{component}.txt"]
@@ -353,58 +282,70 @@ def component_files(scenario: Scenario, ref: SnapshotRef) -> dict[str, str]:
     }
 
 
-def _local_pair(tmp_path: Path) -> dict[str, ComponentJobs]:
-    return {component: ComponentJobs(component, tmp_path / "candidates") for component in (WEIGHTS, HARNESS)}
-
-
 def _dispatcher(
     tmp_path: Path,
     *,
-    backends: dict[str, ComponentJobs] | None = None,
-    recipe: Recipe | None = None,
-    auto_only_components: frozenset[str] = frozenset(),
+    backends: Mapping[str, StubTrainingComponent] | None = None,
     training: StubTrainingComponent | None = None,
     records_dir: Path | None = None,
     backend_factory: Any = None,
-    experiment_tracker: ExperimentTracker | None = None,
-    hold_local_cycles: bool = False,
-    components: frozenset[str] = frozenset(SERVICE_COMPONENTS),
-    start: DefaultStart | None = None,
-) -> tuple[Dispatcher, dict[str, ComponentJobs]]:
-    """A dispatcher over the two trainer recipe of ``backends``, or over ``recipe`` when one is given. ``start`` is the
-    two trainer recipe's default start, one seed file per component by default. ``components`` are the services that
-    it runs; without ``samples``, only the test makes samples (``make_samples``)."""
+    live: LiveObjects | None = None,
+    harness_spec: ComponentSpec | None = None,
+    **assembly: Any,
+) -> tuple[Dispatcher, dict[str, Any]]:
+    """A dispatcher of scenarios without a recipe, which have one trainer for ``WEIGHTS`` and one for ``HARNESS``, and
+    the training components of its deployment by scenario component.
+
+    ``backends`` gives the training component of ``WEIGHTS`` and the harness component of ``HARNESS``; each one
+    that it leaves out is a ``ComponentJobs``. ``training`` is another way to give the component of ``WEIGHTS``.
+    ``harness_spec`` is the component that the facts of the ``HARNESS`` ``ComponentJobs`` declare, by default a tree
+    of text files. ``live`` replaces the live objects that ``backends`` give (``two_trainer_live``). The dispatcher's
+    own training worker runs the jobs of both components from the jobs queue. ``assembly`` holds more arguments of
+    ``assemble_dispatcher``, such as ``hold_local_cycles``, or ``components``, the services that it runs."""
     repository = _repository(tmp_path) if backend_factory is None else backend_factory
-    seeds = {} if start is None else {"start": start}
-    if recipe is not None:
-        backends = {} if backends is None else backends
-    elif training is None:
-        backends = _local_pair(tmp_path) if backends is None else backends
-        recipe = _TwoTrainerRecipe(backends=backends, auto_only_components=auto_only_components, **seeds)
-    else:
-        # A training component binds the scenario: a process trains one scenario on it. It trains the weights; the
-        # harness keeps its local backend.
-        backends = {HARNESS: ComponentJobs(HARNESS, tmp_path / "candidates")} if backends is None else backends
-        recipe = _TwoTrainerRecipe(
-            backends=backends,
-            auto_only_components=auto_only_components,
-            runtime=StubInferenceRuntime(),
-            training_component=training,
-            **seeds,
-        )
+    built = {
+        WEIGHTS: ComponentJobs(WEIGHTS, tmp_path / "candidates") if training is None else training,
+        HARNESS: ComponentJobs(HARNESS, tmp_path / "candidates", spec=harness_spec),
+        **({} if backends is None else backends),
+    }
+    live = two_trainer_live(built) if live is None else live
     records = tmp_path / "records" if records_dir is None else records_dir
-    dispatcher = Dispatcher(
-        recipe,
+    storage = SQLiteScenarioStorage(records)
+    dispatcher = assemble_dispatcher(
         repository,
+        live=replace(live, data_store=storage.data),
         local_artifact_dir=tmp_path / "staged",
-        scenario_storage=SQLiteScenarioStorage(records),
-        experiment_tracker=experiment_tracker,
-        hold_local_cycles=hold_local_cycles,
+        scenario_storage=storage,
         # The work queues live beside the records, so a restarted dispatcher finds the running job, as in a deployment.
         coordination=open_coordination("sqlite", agent_record_dir=str(records), record_database_url=None),
-        components=components,
-    )
-    return dispatcher, backends
+        **assembly,
+    ).start()
+    return dispatcher, built
+
+
+class Dispatchers:
+    """Opens a test's dispatchers over its directory and closes each at teardown, letting held backends go first."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp_path = tmp_path
+        self.opened: list[tuple[Dispatcher, Mapping[str, Any]]] = []
+
+    def make(self, **options: Any) -> tuple[Dispatcher, dict[str, Any]]:
+        """``_dispatcher`` over the test's directory."""
+        return _dispatcher(self.tmp_path, **options)
+
+    def open(self, **options: Any) -> tuple[Dispatcher, dict[str, Any]]:
+        """``make`` with ``options``, closed at teardown."""
+        dispatcher, backends = self.make(**options)
+        self.opened.append((dispatcher, backends))
+        return dispatcher, backends
+
+    def close(self) -> None:
+        for dispatcher, backends in reversed(self.opened):
+            for backend in backends.values():
+                if isinstance(backend, ComponentJobs):
+                    backend.unblock()
+            dispatcher.close()
 
 
 def component_id(scenario: Scenario, revision: str, component: str) -> str:
@@ -413,4 +354,15 @@ def component_id(scenario: Scenario, revision: str, component: str) -> str:
     if selection is not None:
         return selection.components[component]
     ref = scenario.repository.backend.resolve_snapshot(revision)
-    return scenario.repository.resolve(ref).component(component).artifact_id
+    return scenario.repository.materialize(ref).component(component).artifact_id
+
+
+def advance_job(jobs: TrainerJobs, *, train_from_artifact_id: str | None = None) -> TrainingCommit | None:
+    """Move the trainer's jobs forward and return the next commit, if any, as ``Scenario.next_commit`` does for one
+    trainer: the result that waits for its commit, else news of a running job (``poll_jobs``), else the submission of
+    the next job (``reserve_job``, ``submit_job``)."""
+    result = jobs.pending_result() or jobs.poll_jobs()
+    if result is not None or not jobs.trainer.trains:
+        return result
+    request = jobs.reserve_job()
+    return None if request is None else jobs.submit_job(request, train_from_artifact_id=train_from_artifact_id)

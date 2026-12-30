@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import sqlite3
 from contextlib import closing
 
 import pytest
-from sqlalchemy import select
 
+from reef.core.errors import ScenarioDeletedError
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import SnapshotRef
-from reef.storage.commits import CommitHistoryError, CommitRecord
-from reef.storage.postgres import POSTGRES_SCHEMA_VERSION, PostgresRecordDatabase, PostgresScenarioStorage
-from reef.storage.scenario import ScenarioSettings
-from reef.storage.sqlite import SQLiteScenarioStorage
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.scenario.commits import CommitHistoryError, CommitRecord
+from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
+from reef.storage.sql.scenario.schema import SCENARIO_FIRST_VERSION, SCENARIO_SCHEMA_STEPS
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 
 EVALUATION = {"harness": {"name": "terminus-2"}}
 
@@ -23,8 +26,8 @@ EVALUATION = {"harness": {"name": "terminus-2"}}
 def committed(step: int = 1) -> CommitRecord:
     return CommitRecord(
         scenario="math",
-        step=step,
-        snapshot=SnapshotRef(f"release:{step}", "base"),
+        commit_number=step,
+        snapshot=SnapshotRef(f"snapshot:{step}", "base"),
         checkpoint=True,
         algorithm_state={"step": step},
         consumed_ids=frozenset({f"record-{step}"}),
@@ -46,11 +49,30 @@ def open_storage(request, tmp_path):
     return lambda: memory
 
 
+def test_owner_progress_only_advances_the_matching_step(open_storage):
+    with closing(open_storage()) as storage:
+        reload = ScenarioSettings(owner="acme", owner_change_step="reload")
+        assert storage.advance_owner_change("math", reload) is None
+        storage.write_settings("math", reload)
+        storage.advance_owner_change("math", reload)
+        pending = ScenarioSettings(owner="acme", owner_change_step="copy")
+        assert storage.read_settings("math") == pending
+        updated = ScenarioSettings(owner="acme", owner_change_step="copy", artifact_evaluation=EVALUATION)
+        storage.write_settings("math", updated)
+        assert storage.advance_owner_change("math", reload) is None
+        other = ScenarioSettings(owner="other", owner_change_step="copy")
+        assert storage.advance_owner_change("math", other) is None
+        assert storage.read_settings("math") == updated
+        storage.advance_owner_change("math", pending)
+        assert storage.read_settings("math") == ScenarioSettings(owner="acme", artifact_evaluation=EVALUATION)
+
+
 def test_settings_default_replace_and_stay_per_scenario(open_storage):
     storage = open_storage()
     assert storage.read_settings("math") == ScenarioSettings()
     settings = ScenarioSettings(
-        training_mode="manual",
+        owner="acme",
+        owner_change_step="reload",
         artifact_evaluation=EVALUATION,
         activation={"module": "evaluated", "config": {"min_mean_score": 0.5}},
         serving_config=ServingConfig({"weights": {"temperature": 0.6, "min_replicas": 1}}),
@@ -58,38 +80,93 @@ def test_settings_default_replace_and_stay_per_scenario(open_storage):
     storage.write_settings("math", settings)
     assert open_storage().read_settings("math") == settings
     assert open_storage().read_settings("code") == ScenarioSettings()
-    storage.write_settings("math", ScenarioSettings(training_mode="auto"))
-    assert open_storage().read_settings("math") == ScenarioSettings(training_mode="auto")
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    assert open_storage().read_settings("math") == ScenarioSettings(owner="acme")
+
+
+def test_replacing_settings_retires_the_old_scenario_training_mode(tmp_path):
+    with closing(SQLiteScenarioStorage(tmp_path)) as storage:
+        storage.write_settings("math", ScenarioSettings(owner="acme"))
+    (database,) = tmp_path.glob("*.sqlite3")
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("INSERT INTO scenario_setting (name, value_json) VALUES ('training_mode', ?)", ('"auto"',))
+    with closing(SQLiteScenarioStorage(tmp_path)) as storage:
+        settings = storage.read_settings("math")
+        assert settings == ScenarioSettings(owner="acme")
+        storage.write_settings("math", settings)
+    with closing(sqlite3.connect(database)) as connection:
+        assert connection.execute("SELECT name FROM scenario_setting").fetchall() == [("owner",)]
+
+
+def test_opening_a_database_of_version_25_renames_the_sandbox_of_evaluations(durable):
+    request = ArtifactEvaluationRequest("r1", "weights", harness={"name": "terminus-2"}, sandbox="e2b")
+    settings = {"harness": {"name": "terminus-2"}, "sandbox": "modal"}
+    with closing(durable.open()) as storage:
+        storage.write_settings("math", ScenarioSettings(artifact_evaluation=settings))
+        with closing(storage.open("math")) as session:
+            session.evaluations.create(evaluation_id="e1", owner="service-a", request=request, created_at=10.0)
+    # A Reef before the rename stored the sandbox provider of an evaluation as environment.
+    durable.execute(
+        "UPDATE {prefix}artifact_evaluation SET request_json = REPLACE(request_json, 'sandbox', 'environment')"
+    )
+    durable.execute("UPDATE {prefix}scenario_setting SET value_json = REPLACE(value_json, 'sandbox', 'environment')")
+    assert all(
+        rows == [(1,)]
+        for rows in durable.execute(
+            "SELECT COUNT(*) FROM {prefix}artifact_evaluation WHERE request_json LIKE '%\"environment\"%'"
+        )
+    )
+    durable.set_version(25)
+
+    with closing(durable.open()) as storage:
+        assert storage.read_settings("math").artifact_evaluation == settings
+        with closing(storage.open("math")) as session:
+            stored = session.evaluations.read("e1")
+            assert stored is not None and stored.request == request
+    stored_json = [
+        value
+        for statement in (
+            "SELECT request_json FROM {prefix}artifact_evaluation",
+            "SELECT value_json FROM {prefix}scenario_setting",
+        )
+        for rows in durable.execute(statement)
+        for (value,) in rows
+    ]
+    assert len(stored_json) == 2 and not any("environment" in value for value in stored_json)
+    assert durable.versions() == {SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS)}
 
 
 def test_postgres_session_of_an_archived_scenario_refuses_commit_reads(postgres_config, tmp_path):
     url, schema = postgres_config
     with closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as storage:
         store = storage.open("math")
-        store.commit_step(expected_step=0, commit=committed())
+        store.append_commit(expected_commit_number=0, commit=committed())
         storage.archive("math")
         with pytest.raises(RuntimeError, match="archived"):
             store.history()
-        with pytest.raises(RuntimeError, match="archived"):
-            store.records.count("math")
+        # The records are record items, and the archive removed the scenario's uses of them.
+        assert store.records.count("math") == 0
         store.close()
 
 
 def test_archive_retires_settings_with_records_and_commits(open_storage):
     storage = open_storage()
     with closing(storage.open("math")) as store:
-        store.commit_step(expected_step=0, commit=committed())
+        store.append_commit(expected_commit_number=0, commit=committed())
     storage.write_settings("math", ScenarioSettings(artifact_evaluation=EVALUATION))
     storage.archive("math")
     assert storage.read_settings("math") == ScenarioSettings()
-    with closing(storage.open("math")) as store:
-        assert store.history() == ()
+    # A deleted scenario's ID is never opened again, also by a new storage.
+    for later in (storage, open_storage()):
+        with pytest.raises(ScenarioDeletedError):
+            later.open("math")
 
 
 def test_reading_settings_of_an_unknown_scenario_creates_nothing(tmp_path):
     storage = SQLiteScenarioStorage(tmp_path)
     assert storage.read_settings("math") == ScenarioSettings()
-    assert list(tmp_path.iterdir()) == []
+    # Only the storage's own data store is there.
+    assert [path.name for path in tmp_path.iterdir()] == ["data"]
 
 
 @pytest.mark.parametrize("value", [["not", "an", "object"], 3])
@@ -97,30 +174,21 @@ def test_settings_reject_values_of_the_wrong_type(value):
     with pytest.raises(ValueError):
         ScenarioSettings(artifact_evaluation=value)
     with pytest.raises(ValueError):
-        ScenarioSettings(training_mode=value)
+        ScenarioSettings(owner="acme", owner_change_step=value)
 
 
-def test_sqlite_upgrade_drops_a_stored_model_setting(tmp_path):
-    """A database of an older version keeps a ``model_config`` row; the next open deletes it and keeps the rest."""
-    SQLiteScenarioStorage(tmp_path).write_settings("math", ScenarioSettings(training_mode="manual"))
-    database = tmp_path / f"{hashlib.sha256(b'math').hexdigest()}.sqlite3"
-    with closing(sqlite3.connect(database)) as connection, connection:
-        connection.execute(
-            "INSERT INTO scenario_setting (name, value_json) VALUES ('model_config', ?)",
-            (json.dumps({"url": "http://model.example", "model": "served"}),),
-        )
-    assert SQLiteScenarioStorage(tmp_path).read_settings("math") == ScenarioSettings(training_mode="manual")
-    with closing(sqlite3.connect(database)) as connection:
-        assert connection.execute("SELECT name FROM scenario_setting").fetchall() == [("training_mode",)]
+def test_pending_owner_change_requires_an_owner():
+    with pytest.raises(ValueError, match="requires an owner"):
+        ScenarioSettings(owner_change_step="copy")
 
 
 def test_postgres_restart_on_an_empty_directory_finds_commits_and_settings(postgres_config, tmp_path):
     url, schema = postgres_config
-    settings = ScenarioSettings(artifact_evaluation=EVALUATION, training_mode="manual")
+    settings = ScenarioSettings(artifact_evaluation=EVALUATION, owner="acme", owner_change_step="copy")
     with closing(PostgresScenarioStorage(url, tmp_path / "first", schema=schema)) as storage:
         with closing(storage.open("math")) as store:
-            store.commit_step(expected_step=0, commit=committed())
-            store.commit_step(expected_step=1, commit=committed(2))
+            store.append_commit(expected_commit_number=0, commit=committed())
+            store.append_commit(expected_commit_number=1, commit=committed(2))
         storage.write_settings("math", settings)
     assert [path for path in (tmp_path / "first").rglob("*") if path.is_file()] == []
     with closing(PostgresScenarioStorage(url, tmp_path / "second", schema=schema)) as storage:
@@ -131,42 +199,34 @@ def test_postgres_restart_on_an_empty_directory_finds_commits_and_settings(postg
             assert store.recover(checkpoint=None) == committed(2)
 
 
-def test_postgres_upgrade_from_version_15_drops_a_stored_model_setting(postgres_config, tmp_path):
-    url, schema = postgres_config
-    with closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as storage:
-        storage.write_settings("math", ScenarioSettings(training_mode="manual"))
-    with closing(PostgresRecordDatabase(url, schema=schema)) as database:
-        settings = database.tables.settings
-        storage_id = database.active_storage_id("math")
-        with database.transaction() as connection:
-            # Write the row that version 15 kept for a scenario's model override.
-            connection.execute(
-                settings.insert().values(
-                    storage_id=storage_id,
-                    name="model_config",
-                    value_json=json.dumps({"url": "http://model.example", "model": "served"}),
-                )
-            )
-            version = settings.metadata.tables[f"{schema}.schema_version"]
-            connection.execute(version.update().values(version=15))
-    with closing(PostgresRecordDatabase(url, schema=schema)) as database, database.transaction() as connection:
-        names = connection.execute(select(database.tables.settings.c.name)).scalars().all()
-        version = database.tables.settings.metadata.tables[f"{schema}.schema_version"]
-        assert connection.execute(select(version.c.version)).scalar_one() == POSTGRES_SCHEMA_VERSION
-    assert names == ["training_mode"]
-    with closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as storage:
-        assert storage.read_settings("math") == ScenarioSettings(training_mode="manual")
-
-
 def test_postgres_commit_table_keeps_identical_retries_and_rejects_different_content(postgres_config, tmp_path):
     url, schema = postgres_config
     with (
         closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as storage,
         closing(storage.open("math")) as store,
     ):
-        store.commit_step(expected_step=0, commit=committed())
+        store.append_commit(expected_commit_number=0, commit=committed())
         commits = store.commit_history
         commits.append(CommitRecord.from_dict({**committed().to_dict(), "recorded_at": 5.0}))
         with pytest.raises(CommitHistoryError, match="conflicts with its existing record"):
             commits.append(CommitRecord.from_dict({**committed().to_dict(), "checkpoint": False}))
         assert commits.records() == (committed(),)
+
+
+def test_each_sqlite_database_syncs_every_commit_to_the_disk(tmp_path):
+    # With ``synchronous = NORMAL``, WAL can lose a committed transaction to a power loss.
+    with (
+        closing(SQLiteScenarioDatabase(tmp_path / "math.sqlite3")) as scenario,
+        closing(SQLiteCoordinationDatabase(tmp_path / "coordination")) as coordination,
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        closing(SQLiteDataStore(tmp_path / "data", files)) as data,
+    ):
+        for transaction in (
+            scenario._transaction(write=True),
+            coordination.connection(write=True),
+            data.transaction(),
+            data.transaction(read_only=True),
+        ):
+            with transaction as connection:
+                assert connection.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
+                assert connection.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2

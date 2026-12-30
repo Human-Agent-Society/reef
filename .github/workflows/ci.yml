@@ -52,16 +52,14 @@ jobs:
         run: python .github/scripts/check_community_files.py
       - name: Validate README translations
         run: python .github/scripts/check_readme_i18n.py
+      # The Go module proxy gives actionlint, and the Go checksum database checks it. A download from GitHub
+      # releases can fail with HTTP 504 for hours.
+      # The toolchain is pinned: without it, Go takes the newest patch release that the proxy lists, and the step
+      # fails with HTTP 404 while that release has no download yet.
       - name: Validate GitHub Actions workflows
-        run: |
-          archive=actionlint_1.7.12_linux_amd64.tar.gz
-          curl --fail --location --silent --show-error \
-            --output "$archive" \
-            https://github.com/rhysd/actionlint/releases/download/v1.7.12/$archive
-          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" \
-            | sha256sum --check --strict
-          tar --extract --gzip --file "$archive" actionlint
-          ./actionlint
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+        env:
+          GOTOOLCHAIN: go1.26.10
       - run: pipx run pre-commit run --all-files --show-diff-on-failure
         env:
           # These repository-wide checks have dedicated steps in this job.
@@ -75,16 +73,23 @@ jobs:
       # Type check the service package, including its training-runtime adapters.
       # huggingface_hub and harbor are declared core dependencies
       # (pyproject.toml); without them installed mypy degrades their call sites to Any.
-      - run: uv pip install --system --python python mypy aiohttp "alembic>=1.13,<2" pyyaml huggingface_hub "harbor>=0.20,<0.21" "sqlalchemy>=2.0,<3" tomli-w
+      - run: uv pip install --system --python python mypy aiohttp pyyaml huggingface_hub "harbor==0.30.0" "sqlalchemy>=2.0,<3" tomli-w
       - run: python -m mypy
 
+  # The suites start beside lint, not after it: lint takes about 1.5 minutes and fails rarely, so waiting for it
+  # delays every result more than it saves on the runs it fails. lint stays a required check of its own.
   select-tests:
-    needs: [lint]
     if: '!github.event.pull_request.draft'
     runs-on: ubuntu-latest
     timeout-minutes: 2
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     outputs:
       python-versions: ${{ steps.select.outputs.python-versions }}
+      # For a push only: the pull request run that passed on the same files. Empty when the suites must run.
+      tested-run: ${{ steps.tested.outputs.run }}
     steps:
       - name: Select routine or full validation
         id: select
@@ -104,9 +109,47 @@ jobs:
             fi
           fi
           echo "python-versions=$versions" >> "$GITHUB_OUTPUT"
+      # When main did not move after the last run of a pull request, its merge gives main the exact files that the run
+      # tested. The test job of a pull request names an artifact after that Git tree. Accept only a run of this
+      # workflow that passed completely, from a branch of this repository, on the last head of the pull request that
+      # this push merged. Another branch can run another workflow file, but not on that head. If a request fails or
+      # takes more than a minute, the suites run.
+      - name: Look for a pull request run that passed on the same files
+        id: tested
+        if: github.event_name == 'push'
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=
+          if tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" --jq .tree.sha) &&
+            MERGED_HEAD=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+              --jq 'map(select(.merge_commit_sha == env.GITHUB_SHA)) | .[0].head.sha // ""') &&
+            [ -n "$MERGED_HEAD" ] &&
+            candidates=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tested-tree-$tree" \
+              --jq '.artifacts[] | select(.expired | not) | .workflow_run.id'); then
+            export MERGED_HEAD
+            for candidate in $candidates; do
+              passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$candidate" --jq '
+                .path == ".github/workflows/ci.yml" and .event == "pull_request" and .conclusion == "success"
+                and .head_repository.full_name == .repository.full_name and .head_sha == env.MERGED_HEAD') ||
+                passed=false
+              if [ "$passed" = true ]; then
+                run=$candidate
+                break
+              fi
+            done
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ -n "$run" ]; then
+            echo "Run $run passed on the same files, so the source and sandbox suites do not run again:" \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   test-suites:
     needs: [select-tests]
+    if: github.event_name != 'push' || needs.select-tests.outputs.tested-run == ''
     name: ${{ matrix.suite }} tests (${{ matrix.python-version }})
     # Nested bubblewrap jails require the verified Ubuntu 24.04 runner configuration.
     runs-on: ${{ matrix.suite == 'sandbox' && 'ubuntu-24.04' || 'blacksmith-8vcpu-ubuntu-2404' }}
@@ -127,6 +170,10 @@ jobs:
       REEF_TEST_POSTGRES_URL: ${{ matrix.suite == 'source' && 'postgresql://reef:reef_test@localhost:5432/reef_test' || '' }}
       REEF_REQUIRE_SANDBOX: ${{ matrix.suite == 'sandbox' && '1' || '0' }}
       COVERAGE_FILE: .coverage.${{ matrix.suite }}
+      # sys.monitoring measures line coverage with less overhead than the default trace function. On the source
+      # suite it took coverage's cost from 35 s to 5 s and counted the same statements. Python 3.12 has no branch
+      # coverage with this core; coverage.py raises an error if a branch setting asks for it.
+      COVERAGE_CORE: sysmon
     strategy:
       fail-fast: false
       matrix:
@@ -144,8 +191,24 @@ jobs:
       # jail's loopback setup needs; lifting it is what makes the jail nest.
       # The sandbox suite requires the preflight to succeed; local runs can
       # still skip with its reason when the host cannot provide a nested jail.
+      # Keep the package file in the cache, so that a run does not need the Ubuntu
+      # archive, whose host names sometimes do not resolve on the runner. The
+      # runner image already has the libraries that bubblewrap depends on.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/bubblewrap-package
+          key: bubblewrap-package-${{ runner.os }}-${{ runner.arch }}-${{ matrix.suite == 'sandbox' && 'ubuntu-24.04' || 'blacksmith-ubuntu-2404' }}
       - run: |
-          sudo apt-get update -q && sudo apt-get install -y -q bubblewrap
+          if ! ls "$HOME"/bubblewrap-package/bubblewrap_*.deb >/dev/null 2>&1; then
+            # A mirror on another domain serves the same signed packages when the archive's name does not resolve.
+            if ! getent hosts azure.archive.ubuntu.com >/dev/null; then
+              printf 'http://mirrors.kernel.org/ubuntu/\tpriority:1\n' | sudo tee /etc/apt/apt-mirrors.txt
+            fi
+            sudo apt-get update -q
+            mkdir -p "$HOME/bubblewrap-package"
+            (cd "$HOME/bubblewrap-package" && apt-get download -q bubblewrap)
+          fi
+          sudo dpkg -i "$HOME"/bubblewrap-package/bubblewrap_*.deb
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -173,7 +236,10 @@ jobs:
       # for the CEO-Bench harness tests, the OpenTelemetry SDK for the
       # record tracing exporter; keeping them here avoids expanding
       # Reef's minimal service dependencies.
-      - run: uv pip install --system --python python pytest pytest-cov "coverage==$COVERAGE_VERSION" pytest-xdist==3.8.0 aiohttp "alembic>=1.13,<2" pyyaml huggingface_hub "harbor>=0.20,<0.21" "sqlalchemy>=2.0,<3" tomli-w numpy ray httpx openai "psutil>=5.9" "psycopg[binary]>=3.1,<4" "opentelemetry-sdk>=1.25" "opentelemetry-exporter-otlp-proto-http>=1.25"
+      # The E2B tests skip without the E2B SDK. Harbor's e2b extra, e2b and
+      # connectrpc are here at the bounds of Reef's own e2b extra
+      # (pyproject.toml), so those tests run.
+      - run: uv pip install --system --python python pytest pytest-cov "coverage==$COVERAGE_VERSION" pytest-xdist==3.8.0 aiohttp pyyaml huggingface_hub "harbor[e2b]==0.30.0" "e2b>=2.56" "connectrpc>=0.11.1,<0.14" "sqlalchemy>=2.0,<3" tomli-w numpy ray httpx openai "psutil>=5.9" "psycopg[binary]>=3.1,<4" "opentelemetry-sdk>=1.25" "opentelemetry-exporter-otlp-proto-http>=1.25"
       # Install the pinned training runtime without its GPU dependencies: the
       # tests need it importable, not its GPU stack, and the
       # full requirements pull CUDA torch and the nvidia wheels, which
@@ -191,8 +257,35 @@ jobs:
       # dependency of the Reef wheel. Production Torch remains owned by the
       # Slime image.
       - run: uv pip install --system --python python torch --index-url https://download.pytorch.org/whl/cpu
-      # Both suites collect tests/ and use complementary markers so new tests
-      # cannot be silently dropped from CI. Nothing is ignored today — what
+      # A missing E2B SDK must fail here: pytest would skip the E2B tests.
+      - name: Require the E2B SDK
+        run: python -c "import connectrpc.errors, dockerfile_parse, e2b"
+      # Missing training packages must fail here: pytest would skip the modules that need them.
+      - name: Require the training packages
+        run: python -c "import ray, slime, torch"
+      # Pytest rewrites the assertions of each test file and keeps the result beside the file. In a fresh checkout,
+      # every worker repeats that for every file before its first test. Pytest 9.2 stores a hash of the source in the
+      # result and ignores a result that does not match, so an old cache costs time but cannot hide a changed test.
+      # Only main saves the cache, at most once an hour: half of the test files can change in a day. A pull request
+      # only reads it.
+      - name: Name this hour's cache of rewritten tests
+        id: rewrite-hour
+        if: matrix.suite == 'source'
+        run: echo "hour=$(date -u +%FT%H)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: rewrite-cache
+        if: matrix.suite == 'source'
+        with:
+          path: tests/**/__pycache__/*-pytest-*.pyc
+          key: pytest-rewrites-${{ matrix.python-version }}-${{ steps.rewrite-hour.outputs.hour }}
+          restore-keys: pytest-rewrites-${{ matrix.python-version }}-
+      # The suites use complementary markers so new tests cannot be silently
+      # dropped from CI. The source suite collects all of tests/. The sandbox
+      # suite collects only the test files that write pytest.mark.sandbox, as
+      # pytest would find them: it took a minute to collect every test for the
+      # few that it runs. The source suite
+      # fails when a test gets the marker in another way (tests/conftest.py).
+      # Nothing is ignored today — what
       # genuinely needs Megatron carries its own importorskip and reports as
       # skipped; any future exception must be an explicit --ignore here with a
       # comment saying why.
@@ -208,14 +301,41 @@ jobs:
       # one slow file cannot hold the run. The two sandbox tests run serially,
       # avoiding unnecessary worker startup.
       - name: Run tests with coverage
-        run: >
-          python -m pytest tests
-          -m "${{ matrix.suite == 'sandbox' && 'sandbox' || 'not sandbox' }}"
-          -n ${{ matrix.suite == 'sandbox' && '0' || '8' }} --dist worksteal
-          --cov --cov-report= --cov-fail-under=0
+        run: |
+          if [ "$SUITE" = sandbox ]; then
+            # Pytest applies norecursedirs and python_files only to the files that it finds, not to a file that the
+            # command names. So name only the test files that pytest would find.
+            sandbox_files=$(python - <<'PY'
+          import fnmatch
+          import tomllib
+          from pathlib import Path
+
+          options = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["pytest"]["ini_options"]
+          ignored = options["norecursedirs"]
+          test_files = options.get("python_files", ["test_*.py", "*_test.py"])
+          for path in sorted(Path("tests").rglob("*.py")):
+              in_ignored = any(fnmatch.fnmatchcase(part, name) for part in path.parent.parts for name in ignored)
+              is_test = any(fnmatch.fnmatchcase(path.name, pattern) for pattern in test_files)
+              if is_test and not in_ignored and "mark.sandbox" in path.read_text(encoding="utf-8"):
+                  print(path)
+          PY
+            )
+            mapfile -t test_paths <<< "$sandbox_files"
+            selection=(-m sandbox -n 0)
+          else
+            test_paths=(tests)
+            selection=(-m "not sandbox" -n 8 --dist worksteal)
+          fi
+          python -m pytest "${test_paths[@]}" "${selection[@]}" --cov --cov-report= --cov-fail-under=0
         env:
+          SUITE: ${{ matrix.suite }}
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_SYSTEM: /dev/null
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.suite == 'source' && github.event_name == 'push' && steps.rewrite-cache.outputs.cache-hit != 'true'
+        with:
+          path: tests/**/__pycache__/*-pytest-*.pyc
+          key: ${{ steps.rewrite-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.python-version == '3.12'
         with:
@@ -228,7 +348,11 @@ jobs:
   # The one required check per suite; Reef supports Python 3.12 only.
   test:
     needs: [select-tests, test-suites]
-    if: always() && !github.event.pull_request.draft
+    # On a push whose files a pull request run already tested, both suites and this job are skipped. That cannot
+    # happen on a pull request, where a skipped suite must fail this check.
+    if: >-
+      always() && !github.event.pull_request.draft
+      && (github.event_name != 'push' || needs.select-tests.outputs.tested-run == '')
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     strategy:
@@ -274,6 +398,20 @@ jobs:
           retention-days: 3
           path: coverage.xml
           if-no-files-found: error
+      # The push that merges this pull request looks for this name; see select-tests. This is the last step, so the
+      # artifact exists only when the suites and the coverage floor passed.
+      - name: Name the tested files
+        id: tree
+        if: github.event_name == 'pull_request'
+        run: echo "sha=$(git rev-parse 'HEAD^{tree}')" | tee tested-tree.txt >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: tested-tree-${{ steps.tree.outputs.sha }}
+          retention-days: 1
+          path: tested-tree.txt
+          if-no-files-found: error
+          overwrite: true
 
   package:
     needs: [select-tests]
@@ -294,6 +432,24 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+      # The installed-wheel contracts repeat source-suite tests against the wheel. A pull request runs them when a
+      # change can make the wheel differ from the source tree (see the script); main pushes and manual runs always
+      # run them. Every other step of this job runs on every change.
+      - name: Select the installed-wheel contracts
+        id: wheel-suite
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # The contract steps run unless this step writes suite=skip, so a failure here cannot skip them.
+        run: |
+          set -o pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            if ! python .github/scripts/select_wheel_suite.py "$BASE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"; then
+              echo "::warning::The selection failed; running every installed-wheel contract."
+              echo "suite=full" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "suite=full" >> "$GITHUB_OUTPUT"
+          fi
       # Cache uv itself as well as packages; only a cold cache needs pip.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: uv-cache
@@ -321,6 +477,7 @@ jobs:
           python - <<'PY'
           import importlib.util
           import os
+          import subprocess
           from importlib.metadata import distribution
           from pathlib import Path
 
@@ -344,16 +501,19 @@ jobs:
               if requirement.marker is None or requirement.marker.evaluate({"extra": ""})
           }
           # harbor and reef-eval are core: reef.execution.sandbox implements Harbor's environment contract, and task
-          # directory runs, the task player and the generator play Harbor tasks.
+          # directory runs and the task player play Harbor tasks.
           expected_core = {
               "aiohttp",
-              "alembic",
               "harbor",
+              "httpx",
               "huggingface-hub",
+              "litellm",
               "pyyaml",
               "reef-client",
               "reef-eval",
               "sqlalchemy",
+              "tenacity",
+              "tokenizers",
               "tomli-w",
           }
           assert core == expected_core, core
@@ -365,7 +525,6 @@ jobs:
           } - core
           assert slime == {
               "e2b",
-              "httpx",
               "memray",
               "omegaconf",
               "peft",
@@ -392,53 +551,53 @@ jobs:
           source_root = Path(os.environ["GITHUB_WORKSPACE"])
           expected_backend_files = {
               str(path.relative_to(source_root))
-              for directory in ("reef/train/slime_backend", "reef/inference/sglang")
+              for directory in ("reef/train/slime_backend", "reef/inference/engines/sglang")
               for path in (source_root / directory).rglob("*")
               if path.suffix in {".cu", ".md", ".py"}
           }
           expected_backend_files.add("reef/train/__init__.py")
           expected_backend_files.add("reef/inference/__init__.py")
           installed_files = {str(path) for path in reef.files or ()}
+          # The selection of the installed-wheel contracts relies on this check (.github/scripts/select_wheel_suite.py).
+          tracked_files = set(
+              subprocess.run(
+                  ["git", "ls-files", "-z", "reef"], cwd=source_root, check=True, capture_output=True, text=True
+              ).stdout.split("\0")
+          ) - {""}
+          shipped_files = {path for path in installed_files if path.startswith("reef/") and "__pycache__" not in path}
+          assert shipped_files == tracked_files, sorted(shipped_files ^ tracked_files)
           assert expected_backend_files <= installed_files
           assert not any(path.startswith("reef/runtime/") for path in installed_files)
           assert {
-              "reef/inference/interfaces.py", "reef/inference/registry.py", "reef/inference/serving.py",
+              "reef/inference/contracts.py", "reef/inference/registry.py", "reef/inference/serving.py",
               "reef/inference/http.py", "reef/inference/null.py", "reef/inference/remote/runtime.py",
-              "reef/train/component.py", "reef/train/jobs.py", "reef/train/local_jobs.py",
+              "reef/train/component.py", "reef/control/trainers/job_loop.py", "reef/train/local_jobs.py",
               "reef/train/slime_backend/component.py", "reef/execution/executor/base.py",
           } <= installed_files
           assert not any(path.startswith("reef/train/slime_backend/reef_adapters/sglang/") for path in installed_files)
           assert {
               entry.value for entry in reef.entry_points
               if entry.group == "sglang.srt.plugins" and entry.name == "reef"
-          } == {"reef.inference.sglang.plugin:install_sglang_plugin"}
+          } == {"reef.inference.engines.sglang.plugin:install_sglang_plugin"}
           inference = {
               canonicalize_name(requirement.name)
               for requirement in requirements
               if requirement.marker is not None
               and requirement.marker.evaluate({"extra": "sglang"})
           } - core
-          assert inference == {"httpx", "psutil", "ray", "requests", "sglang-router"}, inference
+          assert inference == {"psutil", "ray", "requests", "sglang-router"}, inference
           PY
       # Run outside the repo so `import reef` resolves to the installed wheel,
       # not the source tree. Proves the wheel is complete: core modules import,
-      # cookbook methods and named configs do not ship, entrypoint answers.
+      # the recipe cookbook does not ship, entrypoint answers.
       - run: |
           python -c "
-          import importlib.util, pathlib
-          import reef, reef.service.deploy
+          import importlib.util
+          import reef, reef.assembly
           import reef_client
-          import reef.recipe as rp
-          from reef.recipe import Recipe
-          from reef.recipe.registry import recipe_class_for
+          import reef.core.recipe_rounds.manifest
           assert importlib.util.find_spec('reef.train.slime_backend') is not None
           assert importlib.util.find_spec('recipes') is None
-          assert not hasattr(rp, 'register_kind')
-          assert recipe_class_for('recipe') is Recipe
-          assert recipe_class_for('sao') is None
-          leftover = sorted(p.name for p in (pathlib.Path(rp.__file__).parent / 'configs').glob('*.yaml'))
-          assert not leftover, f'named recipe configs are deployment data and must not ship: {leftover}'
-          print('core recipe:', recipe_class_for('recipe'))
           "
           reef --help
         working-directory: ${{ runner.temp }}
@@ -469,14 +628,37 @@ jobs:
           trap - EXIT
       # Select wheel-compatible contracts across their owner directories.
       # Stay outside the repo so the source tree cannot shadow the wheels.
-      - run: uv pip install --system --python python pytest pytest-xdist==3.8.0 "psutil>=5.9"
+      # The steps above checked the installation without extras. The E2B
+      # contracts skip without the E2B SDK, so it is installed only now, at
+      # the bounds of Reef's own e2b extra (pyproject.toml).
+      - if: steps.wheel-suite.outputs.suite != 'skip'
+        run: uv pip install --system --python python pytest pytest-xdist==3.8.0 "psutil>=5.9" "harbor[e2b]==0.30.0" "e2b>=2.56" "connectrpc>=0.11.1,<0.14"
+      # A missing E2B SDK must fail here: pytest would skip the E2B contracts.
+      - name: Require the E2B SDK
+        if: steps.wheel-suite.outputs.suite != 'skip'
+        run: python -c "import connectrpc.errors, dockerfile_parse, e2b"
+        working-directory: ${{ runner.temp }}
       # Exercise the repository cookbook as an external consumer of the
       # installed Reef wheel. Link recipes and test support without exposing
       # the source reef/ package on sys.path.
-      - run: |
+      - if: steps.wheel-suite.outputs.suite != 'skip'
+        run: |
           ln -s "$GITHUB_WORKSPACE/recipes" "$RUNNER_TEMP/recipes"
           ln -s "$GITHUB_WORKSPACE/tests" "$RUNNER_TEMP/tests"
+      # The source suite of main saves this cache; see the test-suites job.
+      - name: Name this hour's cache of rewritten tests
+        id: rewrite-hour
+        if: steps.wheel-suite.outputs.suite != 'skip'
+        run: echo "hour=$(date -u +%FT%H)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: rewrite-cache
+        if: steps.wheel-suite.outputs.suite != 'skip'
+        with:
+          path: tests/**/__pycache__/*-pytest-*.pyc
+          key: pytest-rewrites-${{ matrix.python-version }}-${{ steps.rewrite-hour.outputs.hour }}
+          restore-keys: pytest-rewrites-${{ matrix.python-version }}-
       - name: Run installed-wheel contracts
+        if: steps.wheel-suite.outputs.suite != 'skip'
         run: |
           mapfile -t wheel_tests < "$GITHUB_WORKSPACE/tests/packaging/wheel-tests.txt"
           python -m pytest "${wheel_tests[@]/#/$GITHUB_WORKSPACE/}" \

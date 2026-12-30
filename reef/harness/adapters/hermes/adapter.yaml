@@ -14,13 +14,19 @@ name: hermes
 binary: hermes
 # The vendor's channel is a git checkout installed editable into a venv:
 # PyPI is stale and upstream refuses wheel builds. Harness evolution startup
-# installs it for the runs unless evolution.binary names a binary.
+# installs it for the runs unless harness.binary names a binary.
 install:
   kind: git
   package: hermes-agent
   version: "0.21.0"
   repository: "https://github.com/NousResearch/hermes-agent"
   ref: "v2026.8.31"
+  # Without this extra, hermes ignores mcp_servers and reports no error.
+  extras: [mcp]
+  # hermes-agent v2026.8.31 pins Pillow==12.3.0, which publishes no manylinux_2_17
+  # wheels; with --no-build, uv keeps 12.3.0 on manylinux_2_28+/musl and picks
+  # 12.2.0 on manylinux_2_17 containers (such as glibc 2.17-2.27).
+  overrides: ["pillow>=12.2.0,<13"]
   binary_path: "venv/bin/hermes"
 renderer: reef.harness.adapters.hermes.render:HermesAdapterRenderer
 # What Reef may evolve: each kind of file, at the path where hermes reads it. A config/<target>.json
@@ -72,6 +78,17 @@ model:
 run:
   task:
     argv: ["chat", "-Q", "--oneshot", "-q", "{task}"]
+    # Where the skills of a Harbor task go (environment.skills_dir): the agent's own skills directory.
+    # The tree's skills render there too, and the tree's skill wins on one name.
+    skills: hermes/skills
+    # How the agent reads the MCP servers of a Harbor task (environment.mcp_servers): the config key, and the
+    # entry of a server of each transport.
+    mcp:
+      target: primary
+      key: mcp_servers
+      stdio: {command: "{command}", args: "{args}"}
+      sse: {url: "{url}"}
+      streamable-http: {url: "{url}"}
 # The config files the agent reads, with the defaults Reef merges first and the checks the merged
 # file must pass. A tree's config/<target>.json merges into one of them. The defaults and checks
 # are optional: a new adapter can start with the paths alone.

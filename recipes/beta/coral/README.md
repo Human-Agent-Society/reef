@@ -1,177 +1,228 @@
-# CORAL test-time training through Reef and Slime
+# Coral
 
-**Status: beta.** CORAL TTT and its `coral_demo` example remain under
-`recipes/beta/coral/` until complete, reproducible learning results are
-published. The integration and smoke tests below validate the wiring; they
-do not establish learning performance. See
-[issue #422](https://github.com/Human-Agent-Society/reef/issues/422) for this
-classification and [issue #3](https://github.com/Human-Agent-Society/reef/issues/3)
-for the experiment.
+Test-time training of the served model on a [CORAL](https://github.com/Human-Agent-Society/CORAL) task. CORAL's
+coding agents work on one problem in git worktrees, and every model call goes through Reef. The graded attempts train
+the model, and later attempts run on the new weights. The recipe is beta
+([issue #422](https://github.com/Human-Agent-Society/reef/issues/422));
+[issue #3](https://github.com/Human-Agent-Society/reef/issues/3) tracks the experiment.
 
-Runs a real CORAL task with fully attributable inference: CORAL's own runtime
-(agent worktrees, gateway, grader daemon) drives coding-agent CLIs whose every
-call flows through Reef, evaluator scores return as training data, weights
-update, and later attempts serve from the new revision. Implements
-[issue #3](https://github.com/Human-Agent-Society/reef/issues/3).
+- **You will:** connect your CORAL run to Reef, and train a LoRA of the served model on the scores of its attempts.
+- **You need**, from a Reef checkout:
+  - The [Reef GPU image](../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  started with the [command for recipe rounds](../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image),
+    with four GPUs: two to train the model and two to serve it.
+  - Docker on the host of Reef, for the rounds.
+  - CORAL at the commit that the adapter is written against, the CLI of a CORAL agent runtime on `PATH`, such as
+    `opencode`, and a CORAL task.
 
-Pinned upstream: [CORAL](https://github.com/Human-Agent-Society/CORAL) commit `0123dfb`.
+## Run the example
 
-## Quickstart (2 GPUs)
+There is no example task: you bring a CORAL task of your own. `recipe/` is a recipe directory, whose script Reef runs
+in rounds. `examples/` holds the deployment file, and the side that you run: it connects CORAL to Reef and reports its
+attempts.
+
+### 1. Start Reef
+
+[`examples/serve.yaml`](examples/serve.yaml) trains a LoRA of Qwen3-8B with Slime on two GPUs, and serves it on two
+others. No run has tested its GPU settings yet. Make a random token once, in a file that only you can read, and start
+Reef with it. The two flags are for Linux: with Docker Desktop, leave them out
+([minimal](../../minimal/README.md#run-the-example) explains them).
 
 ```bash
-cd recipes/beta/coral/examples/coral_demo
-pip install -e .[coral]        # demo deps + CORAL at the pinned commit
-npm install -g opencode-ai     # or any CORAL runtime CLI; select with --runtime
-./run.sh
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+export REEF_TOKEN=$(cat ~/.reef-token)
+export REEF_CORAL_STATE_DIR="$PWD/work/coral"
+reef serve -c recipes/beta/coral/examples/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
 
-`run.sh` boots the Reef training stack (`serve.yaml`: `CoralRecipe`, Qwen3-8B
-LoRA), then `run.py` builds CORAL's `AgentManager` from the real task in
-`task/` — CORAL spawns its agent runtimes over `task/seed`, starts its LiteLLM
-gateway from `task/litellm_config.yaml` (whose only upstream is the Reef
-service), and grades `coral eval` submissions with the packaged grader in
-`task/grader`. The reef correlation layer is spliced under the gateway before
-any agent spawns; an attempt watcher reports every finalized attempt to Reef
-for training. The run auto-stops at its attempt budget
-(`--max-attempts`) and writes `work/coral-demo/bundle.json`.
+### 2. Start the recipe
 
-The adapter tests need neither GPU nor CORAL: `python -m pytest tests/test_coral_*.py`.
+When `/healthz` answers, open a second terminal. Start the recipe on the scenario of the CORAL run, from the root of the
+checkout:
 
-## Verifying without GPUs
-
-`examples/coral_demo/smoke/run_smoke.sh` runs `run.py` unmodified against the
-production Reef service with a canned inference backend
-(`smoke/echo_reef_service.py`) and a scriptable CORAL runtime
-(`smoke/scripted_runtime.py`). Every wire interaction — worktrees, gateway
-key swap, header stamping, receipt capture into the journal, grader-daemon
-scoring in the grader venv, exactly-once reporting, the result bundle — is
-the real code path; only the model's answers and the agent's "intelligence"
-are canned. `coral validate task/` separately proves the task package is a
-well-formed CORAL task.
-
-## How the pieces line up
-
-```
-CORAL AgentManager (real runtime: worktrees, agent CLIs, per-agent proxy keys,
-   |               grader daemon, heartbeats, restarts, attempt budget)
-   v
-CORAL gateway (identity: x-coral-agent-id, x-coral-session-id)
-   v
-recipes.beta.coral.middleware      stamps x-reef-scenario + x-reef-tag-coral-{run,agent,commit},
-   v                          captures reef receipts -> journal
-LiteLLM -> reef serve         stores INFERENCE records with tags,
-   v                          answers with x-reef-agent-record-id / receipt SSE frame
-CORAL grader daemon finalizes the attempt (.coral/**/attempts/*.json)
-   -> recipes.beta.coral.watcher: resolves the attempt's captured references,
-      POST /reef/report {score, references, metadata.coral}, exactly once
-   -> CoralGrouping groups siblings of one parent commit -> CoralJobData -> Slime LoRA step
-   -> new revision served to the next attempts
+```bash
+export REEF_TOKEN=$(cat ~/.reef-token)    # the token of step 1
+reef recipe run coral-demo recipes/beta/coral/recipe --model Qwen/Qwen3-8B \
+  --config @recipes/beta/coral/examples/config.json
 ```
 
-One discovery problem is one reef scenario; agent and worktree identity live in
-tags, so parallel agents share the evolving policy without fragmenting the
-scenario.
+[`config.json`](examples/config.json) holds Slime's options of each job. They train one group of four attempts in each
+job, the recipe's defaults. `tttd` needs a `kl-coef` above 0. The command also creates the scenario. Do this before
+CORAL starts: the inference routes serve only a scenario that exists.
 
-## Correlation model
+### 3. Connect CORAL
 
-The `coral-agent`/`coral-commit` tags reef stores with each INFERENCE record
-are the primary correlation key and survive any proxy behavior. The journal
-additionally captures reef's response receipts, so reports reference exact
-record ids; a stripped receipt degrades to tag-only correlation and is never
-fatal. Reports carry a deterministic client-supplied id, so a reporter retry
-or crash-replay dedups server-side.
+Install CORAL and Reef's client in the environment that runs CORAL:
 
-CORAL's gateway stamps each call with the worktree's HEAD at call time — the
-*parent* commit the agent was editing, not the commit `coral eval` creates
-afterwards. The watcher therefore resolves an attempt's references at the
-(agent, parent) coordinate, claiming journal records in order so consecutive
-attempts from the same parent (a revert, a retried eval) never share a
-reference.
+```bash
+pip install reef-client \
+  "coral @ git+https://github.com/Human-Agent-Society/CORAL.git@0123dfb939b35228cf2c1fde224cd0561e727408"
+```
 
-## What gets reported
+In `task.yaml` of your CORAL task, send the agents' calls through CORAL's gateway:
 
-Real attempts, in their first terminal state, exactly once. CORAL's
-`grader_error` attempts (the eval machinery broke, no policy signal) and
-`tune` attempts (config sweeps CORAL itself excludes from budgets) are
-skipped; archived attempts are ignored.
+```yaml
+agents:
+  runtime: opencode
+  model: openai/reef-policy
+  gateway:
+    enabled: true
+    port: 8091
+    config: "./litellm_config.yaml"
+run:
+  stop:
+    max_real_attempts: 32    # CORAL stops the run after this many attempts; a group needs four of one parent
+```
 
-## How a training step works
+[`litellm_config.yaml`](examples/litellm_config.yaml) makes Reef the only upstream of the gateway. Its
+`return_response_headers` lets the adapter read Reef's receipts.
 
-The training side treats CORAL's attempt tree as the grouping structure for
-grouped relative-reward training. Every attempt names the commit it started
-from (`parent_hash`), so the scored siblings of one parent are a set of
-rollouts that began from the same code and diverged, which is exactly the
-comparison set a relative-reward step needs. First-generation attempts have no parent
-and are grouped together: they all diverged from the task seed.
+[`run_coral.py`](examples/run_coral.py) runs CORAL's `AgentManager` with the adapter and the watcher, in place of
+`coral start`. Copy both files into the directory of your task, beside `task.yaml`:
 
-From a report to a gradient:
+```bash
+cp recipes/beta/coral/examples/{litellm_config.yaml,run_coral.py} /path/to/your/task/
+cd /path/to/your/task
+```
 
-1. **Grouping.** The record-to-sample stage, `CoralSamples`, files each
-   report under its `parent_hash` with `CoralGrouping`. A group is ready once
-   `group_size` scored siblings accrue. Reef then stores the group's samples,
-   and the group is fixed: later siblings of the same parent form a new
-   group. The default is 4; the demo's `serve.yaml` sets 2:
+Its constants name the address of Reef, the scenario and the run: give each run a new `RUN_ID`. It keeps its files in
+`work/coral`.
 
-   ```yaml
-   pipeline:
-     record2sample:
-       config:
-         group_size: 2
-   ```
+Run it with a [client token](../../../docs/user-guide/production.rst#give-a-client-a-token) of the scenario, which you
+make in the environment of Reef. It opens only the calls, reports and reads of `coral-demo`, so the agents' gateway
+does not hold the token of the deployment. `PYTHONPATH` names the Reef checkout, which holds `recipes/`:
 
-   Parents that never accrue enough scored children never train. The barrier
-   is a recipe setting, not a CORAL invariant. Reef refuses `group-size` in
-   `recipe.config` and names its new place.
-2. **Sample assembly.** The report's ordered inference references become
-   one ATIF trajectory. The training component renders it with the model's
-   chat template into tokens and a loss mask, and the actor computes the
-   old-policy log probabilities at the step's start. An attempt is a
-   multi-call trajectory, so `CoralSamples` turns multi-turn assembly on by
-   default (`pipeline.record2sample.config.accept_multi_turn_policy_samples`).
-3. **Version guards.** An attempt whose calls span a weight update is
-   rejected: its calls were sampled by two policies, so one importance ratio
-   cannot describe them. A group whose members trained on different
-   revisions is discarded whole, because relative rewards only compare
-   fairly within one policy version. A malformed attempt raises an explicit training data error; discarded
-   groups are visible in the processor's `status()` (`discarded_groups`).
-4. **The step.** A ready group trains in one job. The recipe
-   reuses the `tttd` training objective (grouped leave-one-out advantages) and
-   the `tttd` Slime loss family, CORAL sibling groups have the same shape
-   as TTT-Discover steps, so the recipe adds only the group barrier. A group
-   where every sibling scored the same still trains as a well-defined
-   zero-gradient step rather than starving the barrier.
-5. **The loop closes.** The step updates the served LoRA (the demo:
-   Qwen3-8B, rank-32 LoRA on `linear_qkv`/`linear_proj`, trained with the
-   old-policy log probs and a KL term against the base model, see
-   `examples/coral_demo/serve.yaml`). Reef serves the new revision, and
-   later attempts both run on it and are attributed to it.
+```bash
+export REEF_TOKEN=$(cat ~/.reef-token)    # the token of step 1
+CLIENT_TOKEN=$(reef token create coral-demo --expires-in 30d)
+REEF_TOKEN=$CLIENT_TOKEN PYTHONPATH=/path/to/reef python run_coral.py
+```
 
-The design rationale lives next to the code: `processor.py` (the stages,
-grouping, and guards), `recipe.py` (the stage binding, and why `tttd` is
-reused), `serve.yaml` (deployment knobs).
+- The launcher puts `ReefGatewayMiddleware` inside CORAL's gateway. The middleware names the scenario, the agent and
+  the commit on each model call, and writes the call's receipt to the journal, `calls.jsonl`.
+- The watcher reads the attempts that CORAL has graded, and reports each one once: its score, its calls from the
+  journal, and its commit and parent commit. `reported.json` keeps what it reported, so a restart repeats nothing.
+  An attempt that got no score, such as one that crashed, cannot train: the watcher sends no report for it.
+- If your code builds CORAL's `GatewayManager` itself, call `attach_reef_adapter` between its construction and its
+  `start()` instead.
 
-## The task
+Read the runs of the scenario, and stop one:
 
-`task/` is an ordinary CORAL task — `coral validate task/` accepts it. The
-demo problem (implement a stable two-list merge, scored by fraction of checks
-passed) is deliberately small so the loop turns over quickly on a 2-GPU
-serving stack; swap in any CORAL task by editing `task/` — the wiring does not
-change. `task/litellm_config.yaml` is the one reef-specific piece: the
-gateway's only upstream is the Reef service, so the served policy is the
-agents' only model.
+```bash
+reef recipe status coral-demo
+reef recipe stop coral-demo RUN_ID
+```
 
-## Known limitations
+## What it trains
 
-- `attach_reef_adapter_to_agent_manager` splices under the middleware CORAL's
-  manager builds internally. CORAL's gateway now exposes a `header_provider`
-  hook, but the reef layer also mirrors headers into request bodies and
-  captures response receipts — outside a request-header hook's reach — so the
-  splice stays until CORAL grows a response-side hook.
-- LiteLLM builds a fresh upstream request, so the middleware mirrors the
-  scenario and tags into the body's `extra_headers`; receipt headers are
-  matched by suffix because a forwarding proxy prefixes them. Both behaviors
-  came out of live GPU runs.
-- The demo defaults to the `opencode` runtime; any runtime CLI CORAL registers
-  works (`--runtime claude_code`, `codex`, ...), but the CLI must be installed
-  and must accept an OpenAI-compatible gateway endpoint for a locally served
-  model.
+The served model's weights. The feedback is CORAL's grader score of each attempt.
+
+### The report
+
+The watcher sends one `POST /reef/report` for each graded attempt, with these fields. A client of your own must send
+the required ones:
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `references` | list of strings | yes | The receipt of the last call of each conversation of the attempt |
+| `score` | number | yes | The grader's score of the attempt. While the recipe runs, Reef answers 400 to a report without it |
+| `metadata.coral.commit_hash` | string | yes | The commit of the attempt. Its first report counts |
+| `metadata.coral.parent_hash` | string or null | no | The commit that the attempt started from, which names its group; null for the root |
+| `metadata.coral.agent_id`, `status`, `run_id` | string | no | Where the attempt comes from; the recipe does not read them |
+| `feedback` | string or object | no | The grader's feedback; the recipe does not read it |
+
+### The rounds
+
+The scored attempts that start from one parent commit form a group, and each group trains with the built-in `tttd`
+algorithm, TTT-Discover's: grouped leave-one-out advantages, with a KL penalty to the base model. Later attempts run on
+the new weights.
+
+Each round:
+
+1. Reads the reports after the last job. A report is one graded attempt, with `metadata.coral`.
+2. Puts the attempts of one parent commit (of no parent: the root) in groups of `group_size`, the first report of a
+   commit counting; a parent's later siblings form a new group. A complete group trains when one artifact served all
+   its calls, and that artifact is not stale (`max_artifact_lag`); another group is left as a whole.
+3. Once complete groups hold `job_samples` attempts, registers them (each attempt's calls one sample, the score its
+   reward), each group one comparison set (the record's `calls` and `group` in `register_set`), and trains `tttd`. The
+   next round proposes the trained artifact, and the recipe, which has no tests, serves it. That round starts no job.
+
+An attempt whose calls have different `tools` does not train, and does not count for its group: one sample has one list
+of tools.
+
+A group that is not complete when a job trains is left: its later siblings would run on the new version. Without
+enough complete groups, a round waits for more reports.
+
+## When to use it
+
+- A CORAL task: several coding agents, graded attempts on one problem, and a model that Reef serves and trains.
+
+For one problem without CORAL's runtime, use [TTT-Discover](../../tttd/README.md).
+
+Known limitations:
+
+- A parent commit with fewer than `group_size` scored attempts never trains.
+- The adapter reads and replaces internal parts of CORAL's gateway
+  ([`gateway_launcher.py`](examples/adapter/gateway_launcher.py)). It is written against CORAL commit `0123dfb`.
+
+## Configuration
+
+Recipe config, the keys of `config` in [`recipe/recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run`
+changes:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `group_size` | integer | 4 | The scored attempts of one parent that make a group, at least 3: `tttd` has no finite advantages for a group of two |
+| `job_samples` | integer | 4 | The attempts of one job, in complete groups: a multiple of `group_size` |
+| `max_artifact_lag` | integer | 0 | How many versions older than the serving one the version that ran a group may be |
+| `job_parameters` | object | `{}` | The parameters of each job. On Slime, `options` holds the training hyperparameters, such as `lr` and `kl-coef` |
+
+- **`max_artifact_lag`.** CORAL's agents work on while a job trains: with 0, a group with an attempt of an older version
+  does not train. The versions that a round of this run found serving count, not one that served only between two rounds.
+- **The batch on Slime.** Set `global-batch-size` to `job_samples`, `n-samples-per-prompt` to `group_size`, and
+  `rollout-batch-size` to the groups of one job, `job_samples` divided by `group_size`.
+- **Large groups.** A group whose attempts have more than 10000 calls together, the limit of one `register_set`, does not
+  train.
+
+Deployment file (`serve.yaml`, [the deployment file](../../../docs/reference/configuration.rst)):
+
+- `reef.recipe-sources` and `reef.recipe-api-url`: the two keys that run recipe directories.
+- `training.options`: the other Slime options, such as the GPUs and the LoRA rank.
+- `inference.options.tool-call-parser` and `inference.handler-config.tool_call_parser`: the format of the model's tool
+  calls, which CORAL's agents need.
+
+See the [settings reference](../../../docs/reference/configuration-settings.rst) for the shared settings.
+
+## Results
+
+No measured results. The tests check the wiring, not learning.
+
+## Files
+
+```text
+coral/
+  recipe/                the recipe directory that reef recipe run uploads, and nothing else
+    recipe.yml           the manifest: the script, the config, and the actions and objective that it may use
+    report.schema.json   what Reef requires of a report: a score
+    environment/
+      Dockerfile         the image of each round: Python and reef-client
+    src/
+      run.py             one round: propose the finished job's artifact, then train tttd on complete sibling groups
+  examples/              the deployment and the side that you run, which Reef does not upload
+    serve.yaml           a deployment on four GPUs
+    config.json          the Slime job parameters, for --config of reef recipe run
+    litellm_config.yaml  CORAL's gateway with Reef as its upstream; copy it into your task
+    run_coral.py         runs CORAL with the adapter and the watcher; copy it into your task
+    adapter/             the package that run_coral.py imports
+      middleware.py        ReefGatewayMiddleware: Reef scenario and tag headers on the gateway's calls, and receipts
+      gateway_launcher.py  puts the middleware inside CORAL's gateway
+      journal.py           CallJournal: the append-only journal of the gateway's calls
+      watcher.py           AttemptWatcher: reports each finalized attempt once
+      reporter.py          AttemptReport: one attempt as a POST /reef/report
+```
+
+The tests are in [`tests/recipes/coral/`](../../../tests/recipes/coral/). `test_coral_round_script.py` runs the round
+script against a Reef app with a stub trainer, and checks the groups, rewards and calls that its job trains.
+`test_coral_examples.py` checks the files of `examples/`. The other tests run the adapter without CORAL.

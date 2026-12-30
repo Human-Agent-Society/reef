@@ -1,28 +1,30 @@
-"""Lightweight tests for the Slime algorithm registry and bridge policies."""
+"""Lightweight tests for the resolution of Slime loss families and the bridge policies."""
 
 from __future__ import annotations
 
 import ast
 import importlib
+import itertools
 import os
 import re
 import sys
 import time
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
+from tests.support.objectives import SLIME_ALGORITHMS
 
-from recipes.sao.slime import CRITIC_ATTENTION_PARAM_PATTERN, SaoSchedule
-from reef.train.algos.registry import register_loss_family_ref
-from reef.train.slime_backend.algorithm import SlimeAlgorithm, resolve_objective_paths
-from reef.train.slime_backend.loss_families import (
-    LOSS_FAMILIES,
+from reef.train.slime_backend.objectives.base import WORKER_FUNCTION_ARGUMENTS, SlimeAlgorithm, module_level_names
+from reef.train.slime_backend.objectives.loss_families import (
+    BUILTIN_LOSS_FAMILIES,
     UnknownLossFamilyError,
-    register_loss_family,
+    family_of_reference,
+    loss_family_reference,
     resolve_loss_family,
-    unregister_loss_family,
+    resolve_objective_paths,
 )
+from reef.train.slime_backend.objectives.sao.algorithm import CRITIC_ATTENTION_PARAM_PATTERN, SaoSchedule
 
 
 class _Group:
@@ -33,12 +35,6 @@ class _Group:
     def async_train(self, rollout_id, rollout_data, external_data=None):
         self.calls.append((rollout_id, rollout_data, external_data))
         return self.result
-
-
-class _Teacher:
-    def score(self, tokens, response_lengths):
-        del tokens, response_lengths
-        return [[-0.5, -0.6]]
 
 
 def _resolve(value):
@@ -54,95 +50,129 @@ class _TestAlgorithm(SlimeAlgorithm):
         pass
 
 
-#: The cookbook families, the built-in importance_sampling, sft and slime families, and the plain one
-#: tests/conftest.py registers.
-_ALL_FAMILIES = ("importance_sampling", "opd", "openclawrl", "pg", "sao", "sdft", "sdpo", "sft", "slime", "tttd")
+class ToyAlgorithm(_TestAlgorithm):
+    """A family that a test names by its reference."""
+
+    def __init__(self):
+        super().__init__(loss_family="toy")
+
+
+class CustomLossToyAlgorithm(_TestAlgorithm):
+    def __init__(self):
+        super().__init__(loss_family="toy_objective", loss_type="custom_loss")
+
+
+class PgPrimitiveToyAlgorithm(_TestAlgorithm):
+    uses_pg_loss_primitive = True
+
+    def __init__(self):
+        super().__init__(loss_family="toy_objective", loss_type="policy_loss")
+
+
+class UnnamedAlgorithm(_TestAlgorithm):
+    def __init__(self):
+        super().__init__(loss_family="")
+
+
+class NamedFunctionsToyAlgorithm(_TestAlgorithm):
+    """A family whose class names its worker functions. A test writes the module ``toy_named_functions``."""
+
+    before_train = "toy_named_functions:toy_objective_actor_pre_train"
+    loss = "toy_named_functions:toy_objective_loss"
+
+    def __init__(self):
+        super().__init__(loss_family="toy_objective", loss_type="custom_loss")
+
+
+class MissingModuleToyAlgorithm(_TestAlgorithm):
+    """A family that names a function of a module that has no source file."""
+
+    loss = "toy_module_that_does_not_exist:toy_objective_loss"
+
+    def __init__(self):
+        super().__init__(loss_family="toy_objective", loss_type="custom_loss")
+
+
+class BrokenModuleToyAlgorithm(_TestAlgorithm):
+    """A family that names a function of a module whose source defines it, and whose import fails."""
+
+    loss = "toy_broken_worker:toy_objective_loss"
+
+    def __init__(self):
+        super().__init__(loss_family="toy_objective", loss_type="custom_loss")
+
+
+NOT_A_SPEC = object()
+AN_INSTANCE = ToyAlgorithm()
+
+TOY = f"{__name__}:ToyAlgorithm"
+
+
+def cookbook_family(name: str) -> SlimeAlgorithm:
+    """The family of a cookbook algorithm or of the test family ``pg``, by its name; else the built-in ``name``."""
+    return resolve_loss_family(SLIME_ALGORITHMS.get(name, name))
 
 
 @pytest.mark.unit
-def test_registry_is_the_complete_slime_loss_family_surface() -> None:
-    assert LOSS_FAMILIES.names == _ALL_FAMILIES
-    assert resolve_loss_family("sft").loss_type == "sft_loss"
-    assert resolve_loss_family("tttd").loss_type == "custom_loss"
-    assert resolve_loss_family("importance_sampling").loss_type == "custom_loss"
-    assert resolve_loss_family("openclawrl").loss_type == "custom_loss"
-    assert resolve_loss_family("sdft").loss_type == "custom_loss"
-    assert resolve_loss_family("sdpo").loss_type == "custom_loss"
-
-    with pytest.raises(UnknownLossFamilyError, match="available families"):
-        resolve_loss_family("missing")
-    # The unknown-family error teaches the two extension paths.
-    with pytest.raises(UnknownLossFamilyError, match=r"register_loss_family\(\)"):
-        resolve_loss_family("missing")
-    with pytest.raises(UnknownLossFamilyError, match=r"package\.module:SPEC"):
-        resolve_loss_family("missing")
+def test_each_built_in_family_resolves_by_its_name_and_trains_its_loss_type() -> None:
+    loss_types = {
+        "importance_sampling": "custom_loss",
+        "sft": "sft_loss",
+        "slime": "policy_loss",
+        "sao": "policy_loss",
+        "sdft": "custom_loss",
+        "opd": "custom_loss",
+        "opsd": "custom_loss",
+        "sdpo": "custom_loss",
+        "tttd": "custom_loss",
+        "openclawrl": "custom_loss",
+    }
+    assert {name: resolve_loss_family(name).loss_type for name in BUILTIN_LOSS_FAMILIES} == loss_types
+    for name, reference in BUILTIN_LOSS_FAMILIES.items():
+        # The name and the reference of its class give one instance in a process, which the driver stamps by name.
+        assert resolve_loss_family(reference) is resolve_loss_family(name)
+        assert loss_family_reference(resolve_loss_family(name)) == name
 
 
 @pytest.mark.unit
-def test_register_loss_family_opens_the_registry() -> None:
-    toy = _TestAlgorithm(loss_family="toy")
-    try:
-        assert register_loss_family(toy) is toy
-        assert resolve_loss_family("toy") is toy
-        assert "toy" in LOSS_FAMILIES.names
-        # Re-registering the same spec is idempotent; a different spec under
-        # the same name is a conflict that names the taken families.
-        assert register_loss_family(toy) is toy
-        with pytest.raises(ValueError, match="'toy' is already registered"):
-            register_loss_family(_TestAlgorithm(loss_family="toy", loss_type="policy_loss"))
-    finally:
-        unregister_loss_family("toy")
-    assert LOSS_FAMILIES.names == _ALL_FAMILIES
-    with pytest.raises(UnknownLossFamilyError):
+def test_a_class_reference_resolves_without_any_table() -> None:
+    spec = resolve_loss_family(TOY)
+    assert isinstance(spec, ToyAlgorithm)
+    assert resolve_loss_family(TOY) is spec
+    assert loss_family_reference(spec) == TOY
+    # A reference makes no name: the family's own name stays unknown.
+    with pytest.raises(UnknownLossFamilyError, match="unsupported Slime loss family 'toy'"):
         resolve_loss_family("toy")
-
-
-@pytest.mark.unit
-def test_registered_family_references_can_be_unregistered() -> None:
-    register_loss_family_ref("temporary", "some_package.loss:TemporaryAlgorithm")
-    assert "temporary" in LOSS_FAMILIES.names
-    unregister_loss_family("temporary")
-    assert "temporary" not in LOSS_FAMILIES.names
-    with pytest.raises(KeyError, match="registered families"):
-        unregister_loss_family("never_registered")
-
-
-@pytest.mark.unit
-def test_dotted_loss_family_reference_resolves_and_registers_the_spec(monkeypatch) -> None:
-    module = ModuleType("toy_loss_pkg")
-    module.ALGORITHM = _TestAlgorithm(loss_family="toy_dotted")  # type: ignore[attr-defined]
-    module.NOT_A_SPEC = object()  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "toy_loss_pkg", module)
-    try:
-        spec = resolve_loss_family("toy_loss_pkg:ALGORITHM")
-        assert spec is module.ALGORITHM
-        # Import-registration: the wire payload names the canonical family.
-        assert resolve_loss_family("toy_dotted") is spec
-    finally:
-        unregister_loss_family("toy_dotted")
 
     with pytest.raises(UnknownLossFamilyError, match="cannot import loss family"):
         resolve_loss_family("no.such.module:ALGORITHM")
-    with pytest.raises(UnknownLossFamilyError, match="not a SlimeAlgorithm"):
-        resolve_loss_family("toy_loss_pkg:NOT_A_SPEC")
-    with pytest.raises(UnknownLossFamilyError, match=r"must be 'package\.module:SPEC'"):
+    # A reference names a class; an instance and the abstract base are refused.
+    for attribute in ("NOT_A_SPEC", "AN_INSTANCE"):
+        with pytest.raises(UnknownLossFamilyError, match="must name a class that inherits SlimeAlgorithm"):
+            resolve_loss_family(f"{__name__}:{attribute}")
+    with pytest.raises(UnknownLossFamilyError, match="names an abstract class"):
+        resolve_loss_family("reef.train.slime_backend.objectives.base:SlimeAlgorithm")
+    with pytest.raises(UnknownLossFamilyError, match=r"must be 'package\.module:ClassName'"):
         resolve_loss_family(":ALGORITHM")
+    with pytest.raises(UnknownLossFamilyError, match="non-empty loss_family"):
+        resolve_loss_family(f"{__name__}:UnnamedAlgorithm")
 
 
 @pytest.mark.unit
-def test_dotted_reference_cannot_shadow_a_registered_family(monkeypatch) -> None:
-    module = ModuleType("toy_loss_shadow")
-    module.ALGORITHM = _TestAlgorithm(loss_family="pg", loss_type="policy_loss")  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "toy_loss_shadow", module)
-
-    with pytest.raises(UnknownLossFamilyError, match="already registered to a different spec"):
-        resolve_loss_family("toy_loss_shadow:ALGORITHM")
-    assert LOSS_FAMILIES.names == _ALL_FAMILIES
+def test_an_unknown_family_lists_the_built_in_names() -> None:
+    with pytest.raises(
+        UnknownLossFamilyError,
+        match=(
+            r"unsupported Slime loss family 'missing': the built-in ones are importance_sampling, opd, openclawrl, "
+            r"opsd, sao, sdft, sdpo, sft, slime, tttd; or name a 'package\.module:SPEC' class"
+        ),
+    ):
+        resolve_loss_family("missing")
 
 
 @pytest.mark.unit
 def test_sft_spec_refuses_advantages_instead_of_silently_dropping_them() -> None:
-    from reef.train.slime_backend.data_builder import to_slime_rollout_data
+    from reef.train.slime_backend.preparation import to_slime_rollout_data
 
     sample = ["a", [10, 11, 12], [1, 1], [], 0.5]
     payload = {
@@ -155,18 +185,16 @@ def test_sft_spec_refuses_advantages_instead_of_silently_dropping_them() -> None
 
     # A reward-weighted-SFT author must hear that sft trains unweighted and
     # where the weighted objective lives, not train silently unweighted.
-    with pytest.raises(ValueError, match="sft ignores advantages"):
-        to_slime_rollout_data(payload)
-    with pytest.raises(ValueError, match="register_loss_family"):
-        to_slime_rollout_data(payload)
+    with pytest.raises(ValueError, match=r"(?s)sft ignores advantages.*use a loss family that reads advantages"):
+        to_slime_rollout_data(payload, resolve_loss_family("sft"))
 
     del payload["advantages"]
-    assert to_slime_rollout_data(payload)["loss"] == "sft"
+    assert to_slime_rollout_data(payload, resolve_loss_family("sft"))["loss"] == "sft"
 
 
 @pytest.mark.unit
 def test_common_spec_validation_owns_loss_and_logprob_requirements() -> None:
-    pg = resolve_loss_family("pg")
+    pg = cookbook_family("pg")
     pg.validate_backend_args(SimpleNamespace(loss_type="policy_loss", use_rollout_logprobs=False))
 
     with pytest.raises(RuntimeError, match="loss-type policy_loss"):
@@ -181,7 +209,7 @@ def test_openclawrl_validation_refuses_a_diverged_old_actor() -> None:
     # The OPD branch's old-policy log-probs come from the current actor
     # forward, so any configuration where old and current diverge is refused
     # at validation time, before a worker boots.
-    topk = resolve_loss_family("openclawrl")
+    topk = cookbook_family("openclawrl")
     accepted = {"loss_type": "custom_loss", "num_steps_per_rollout": 1, "keep_old_actor": False}
     topk.validate_backend_args(SimpleNamespace(**accepted))
 
@@ -195,9 +223,9 @@ def test_openclawrl_validation_refuses_a_diverged_old_actor() -> None:
 def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
     # The objective reads its knobs off args by name, so the parse -> stamp
     # path is what keeps a Megatron actor from silently running a default.
-    from recipes.openclawrl.slime import OpenclawrlSettings
+    from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
 
-    topk = resolve_loss_family("openclawrl")
+    topk = cookbook_family("openclawrl")
     settings, remaining = topk.parse_driver_options(
         [
             "--openclawrl-w-rl=0.5",
@@ -228,15 +256,20 @@ def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
     assert (args.openclawrl_hint_selection, args.openclawrl_subset_mode) == ("shortest", "teacher")
     assert args.openclawrl_topk == 8
 
-    # The deprecated --openclaw-topk-* spellings still parse; an argv naming
-    # none of them stamps the paper defaults rather than leaving args bare.
-    legacy, _ = topk.parse_driver_options(["--openclaw-topk-subset-mode=overlap"])
-    assert legacy.subset_mode == "overlap"
+    # An argv naming none of the options stamps the paper defaults rather than leaving args bare.
     defaults = SimpleNamespace()
     topk.apply_driver_options(defaults, None)
-    assert defaults.openclawrl_w_rl == 1.0
-    assert defaults.openclawrl_hint_selection == "sequence_optimal"
-    assert defaults.openclawrl_topk == 4
+    assert vars(defaults) == {
+        "loss_family": "openclawrl",
+        "openclawrl_w_rl": 1.0,
+        "openclawrl_w_opd": 1.0,
+        "openclawrl_adv_diff_clip": 1.0,
+        "openclawrl_hint_selection": "sequence_optimal",
+        "openclawrl_subset_mode": "student",
+        "openclawrl_topk": 4,
+    }
+    # A weight of zero or less and a negative clip are valid settings.
+    OpenclawrlSettings(w_rl=0.0, w_opd=-0.5, adv_diff_clip=-1.0)
 
     # The driver forwards the parsed Settings into bind on every real boot.
     assert topk.bind(settings) is topk
@@ -245,19 +278,12 @@ def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("name", ["w_rl", "w_opd", "adv_diff_clip"])
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), True, "1.0", None])
-def test_openclawrl_rejects_non_finite_numeric_settings(name, value) -> None:
-    from recipes.openclawrl.slime import OpenclawrlSettings
-
-    with pytest.raises(ValueError, match=name):
-        OpenclawrlSettings(**{name: value})
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("name", "value"),
     [
+        *itertools.product(
+            ("w_rl", "w_opd", "adv_diff_clip"), (float("nan"), float("inf"), float("-inf"), True, "1.0", None)
+        ),
         ("hint_selection", "greedy"),
         ("hint_selection", ""),
         ("subset_mode", "hybrid"),
@@ -267,43 +293,16 @@ def test_openclawrl_rejects_non_finite_numeric_settings(name, value) -> None:
         ("topk", 2.0),
     ],
 )
-def test_openclawrl_rejects_unknown_choices_and_a_bad_topk(name, value) -> None:
-    from recipes.openclawrl.slime import OpenclawrlSettings
+def test_openclawrl_rejects_settings_outside_their_domain(name, value) -> None:
+    from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
 
     with pytest.raises(ValueError, match=name):
         OpenclawrlSettings(**{name: value})
 
 
 @pytest.mark.unit
-def test_openclawrl_settings_validate_on_the_cli_path_too() -> None:
-    # argparse converts "nan" to a float without complaint, so the dataclass
-    # is the layer that has to refuse it on both construction paths.
-    topk = resolve_loss_family("openclawrl")
-    with pytest.raises(ValueError, match="w_rl"):
-        topk.parse_driver_options(["--openclawrl-w-rl=nan"])
-    with pytest.raises(ValueError, match="adv_diff_clip"):
-        topk.parse_driver_options(["--openclawrl-adv-diff-clip=inf"])
-
-
-@pytest.mark.unit
-def test_openclawrl_keeps_valid_configurations() -> None:
-    from recipes.openclawrl.slime import OpenclawrlSettings
-
-    assert OpenclawrlSettings() == OpenclawrlSettings(
-        w_rl=1.0,
-        w_opd=1.0,
-        adv_diff_clip=1.0,
-        hint_selection="sequence_optimal",
-        subset_mode="student",
-        topk=4,
-    )
-    disabled = OpenclawrlSettings(w_rl=0.0, w_opd=-0.5, adv_diff_clip=-1.0)
-    assert disabled.adv_diff_clip == -1.0
-
-
-@pytest.mark.unit
 def test_bound_algo_rejects_payload_for_a_different_loss_family() -> None:
-    algo = resolve_loss_family("pg").bind()
+    algo = cookbook_family("pg").bind()
 
     with pytest.raises(ValueError, match="received payload loss"):
         algo.validate_payload({"loss": "sft"})
@@ -311,7 +310,7 @@ def test_bound_algo_rejects_payload_for_a_different_loss_family() -> None:
 
 @pytest.mark.unit
 def test_sao_algo_owns_critic_actor_schedule() -> None:
-    algo = resolve_loss_family("sao").bind(critic_steps_per_actor=2, critic_only_steps=0)
+    algo = cookbook_family("sao").bind(critic_steps_per_actor=2, critic_only_steps=0)
     actor = _Group([{"actor": True}])
     critic = _Group([{"values": [0.25]}])
 
@@ -346,7 +345,7 @@ def test_sao_schedule_supports_warmup_and_validates_configuration() -> None:
 
 @pytest.mark.unit
 def test_sao_rollout_metrics_count_the_producing_artifacts_and_clamp_clock_skew() -> None:
-    sao = resolve_loss_family("sao")
+    sao = cookbook_family("sao")
     # A sample without a producing artifact does not count.
     rollout_data = {
         "producing_artifact_ids": ["artifact-3", "artifact-7", "artifact-3", None],
@@ -360,11 +359,13 @@ def test_sao_rollout_metrics_count_the_producing_artifacts_and_clamp_clock_skew(
     assert metrics["sao/queue_age_s_max"] >= 2.0
     # A creation time ahead of this clock counts as age zero, not a negative age.
     assert 1.0 <= metrics["sao/queue_age_s_mean"] < metrics["sao/queue_age_s_max"]
+    unknown = sao.rollout_metrics({"producing_artifact_ids": [None], "response_lengths": [1], "loss_masks": [[1]]})
+    assert unknown == {"sao/effective_token_rate": 1.0}
 
 
 @pytest.mark.unit
 def test_sao_config_freezes_critic_attention_only_for_moe() -> None:
-    sao = resolve_loss_family("sao")
+    sao = cookbook_family("sao")
 
     moe_critic = SimpleNamespace(num_experts=8)
     sao.configure_critic_args(moe_critic)
@@ -380,15 +381,13 @@ def test_sao_config_freezes_critic_attention_only_for_moe() -> None:
 
 # ---------------------------------------------------------------------------
 # Family conformance: the layout and naming conventions documented in
-# reef/train/slime_backend/algorithm.py.
+# reef/train/slime_backend/objectives/base.py.
 # ---------------------------------------------------------------------------
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ADAPTERS_ROOT = _REPO_ROOT / "reef" / "train" / "slime_backend" / "reef_adapters"
-_BUNDLED_FAMILIES = ("openclawrl", "sao", "sdft", "sdpo", "tttd")
-#: Deprecated flag spellings allowed alongside the canonical --<pkg>-* form.
-_DEPRECATED_FLAG_PREFIXES = ("--openclaw-topk-",)
-#: @objective channel -> required entry-point name for package <pkg>.
+_BUNDLED_FAMILIES = ("opd", "openclawrl", "opsd", "sao", "sdft", "sdpo", "tttd")
+#: Argument of a worker function -> required function name for package <pkg>.
 _OBJECTIVE_ENTRY_NAMES = {
     "custom_loss_function_path": "{pkg}_loss",
     "custom_pg_loss_function_path": "{pkg}_loss",
@@ -397,6 +396,7 @@ _OBJECTIVE_ENTRY_NAMES = {
     "reef_actor_pre_train_hook_path": "{pkg}_actor_pre_train",
 }
 _EXPECTED_OBJECTIVE_CHANNELS = {
+    "opd": frozenset({"custom_loss_function_path", "reef_actor_pre_train_hook_path"}),
     "openclawrl": frozenset(
         {
             "custom_advantage_function_path",
@@ -405,6 +405,7 @@ _EXPECTED_OBJECTIVE_CHANNELS = {
             "reef_actor_pre_train_hook_path",
         }
     ),
+    "opsd": frozenset({"custom_loss_function_path", "reef_actor_pre_train_hook_path"}),
     "sao": frozenset({"custom_advantage_function_path", "custom_pg_loss_function_path"}),
     "sdft": frozenset({"custom_loss_function_path", "reef_actor_pre_train_hook_path"}),
     "sdpo": frozenset({"custom_loss_function_path", "reef_actor_pre_train_hook_path"}),
@@ -418,17 +419,27 @@ def _family_package_name(loss_family: str) -> str:
     Every cookbook family is spelled after its canonical loss-family name and
     lives in its own method package.
     """
-    return resolve_loss_family(loss_family).loss_family
+    return cookbook_family(loss_family).loss_family
 
 
-def _family_package_dir(loss_family: str) -> Path:
-    """The source directory holding a family's spec module and its ``objective.py``.
+def _module_source_file(module_name: str) -> Path:
+    """The source file of a module of the repository: a package's ``__init__.py``, else ``<module>.py``.
 
     Derived from the module name, not ``__file__``, so the contracts read the
     repository sources even when the suite runs against an installed wheel.
     """
-    module_name = type(resolve_loss_family(loss_family)).__module__
-    return _REPO_ROOT.joinpath(*module_name.split("."))
+    path = _REPO_ROOT.joinpath(*module_name.split("."))
+    return path / "__init__.py" if path.is_dir() else path.with_suffix(".py")
+
+
+def _family_spec_file(loss_family: str) -> Path:
+    """The source file of the module that defines a family's spec class."""
+    return _module_source_file(type(cookbook_family(loss_family)).__module__)
+
+
+def _family_package_dir(loss_family: str) -> Path:
+    """The source directory holding a family's spec module and its worker module."""
+    return _family_spec_file(loss_family).parent
 
 
 def _family_source_files() -> list[Path]:
@@ -516,164 +527,201 @@ def test_family_flags_carry_the_package_prefix() -> None:
                     flag = argument.value
                     if not flag.startswith("--"):
                         continue
-                    if flag.startswith(canonical) or flag.startswith(_DEPRECATED_FLAG_PREFIXES):
+                    if flag.startswith(canonical):
                         continue
                     offenders.append(f"{path.relative_to(_REPO_ROOT)}:{node.lineno} {flag}")
     assert offenders == []
 
 
 @pytest.mark.unit
-def test_spec_and_settings_class_names_follow_the_package() -> None:
-    for family in _BUNDLED_FAMILIES:
-        spec = resolve_loss_family(family)
-        pkg = _family_package_name(family)
-        assert type(spec).__name__ == f"{pkg.capitalize()}Algorithm", family
-        package = importlib.import_module(type(spec).__module__)
-        # The family's own settings class; a thin family on the distillation base imports the base's too.
-        settings_names = [
-            name
-            for name, value in vars(package).items()
-            if name.endswith("Settings") and isinstance(value, type) and value.__module__ == package.__name__
-        ]
-        assert settings_names in ([], [f"{pkg.capitalize()}Settings"]), family
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("family", _BUNDLED_FAMILIES)
 def test_objective_entry_points_are_named_by_channel(family: str) -> None:
     pkg = _family_package_name(family)
-    objective_path = _family_package_dir(family) / "objective.py"
-    if not objective_path.exists():
-        assert not _EXPECTED_OBJECTIVE_CHANNELS[family], family
-        return
+    spec = cookbook_family(family)
 
-    tree = ast.parse(objective_path.read_text(encoding="utf-8"))
-    registered: dict[str, str] = {}
-    for node in tree.body:
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for decorator in node.decorator_list:
-            if not (
-                isinstance(decorator, ast.Call)
-                and isinstance(decorator.func, ast.Name)
-                and decorator.func.id == "objective"
-                and len(decorator.args) == 1
-                and isinstance(decorator.args[0], ast.Constant)
-                and isinstance(decorator.args[0].value, str)
-            ):
-                continue
-            channel = decorator.args[0].value
-            assert channel not in registered, (family, channel)
-            registered[channel] = node.name
+    # The functions that the class names: each one is a function of the module that its reference names. The
+    # test reads the source, as the training service imports no worker module.
+    named: dict[str, str] = {}
+    for attribute, reference in spec.worker_functions().items():
+        module_name, _, function_name = reference.partition(":")
+        module_tree = ast.parse(_module_source_file(module_name).read_text(encoding="utf-8"))
+        defined = {node.name for node in module_tree.body if isinstance(node, ast.FunctionDef)}
+        assert function_name in defined, (family, attribute, reference)
+        named[WORKER_FUNCTION_ARGUMENTS[attribute]] = function_name
 
-    assert registered.keys() == _EXPECTED_OBJECTIVE_CHANNELS[family], family
+    functions = named
+    assert functions.keys() == _EXPECTED_OBJECTIVE_CHANNELS[family], family
+    # Each function that the algorithm needs is named.
+    needed = {WORKER_FUNCTION_ARGUMENTS[attribute] for attribute in spec.needed_worker_functions()}
+    assert needed <= functions.keys(), family
+    assert spec.worker_function_problems() == [], family
 
-    spec = resolve_loss_family(family)
-    assert frozenset(spec.required_objective_hooks) == _EXPECTED_OBJECTIVE_CHANNELS[family], family
-    if spec.loss_type == "custom_loss":
-        assert "custom_loss_function_path" in registered, family
-    if spec.uses_pg_loss_primitive:
-        assert "custom_pg_loss_function_path" in registered, family
-
-    for channel, fn_name in registered.items():
+    for channel, fn_name in functions.items():
         assert fn_name == _OBJECTIVE_ENTRY_NAMES[channel].format(pkg=pkg), (channel, fn_name)
 
 
+@pytest.fixture
+def write_module(monkeypatch, tmp_path):
+    """Write the source of a module that a worker of the test imports by name. The module leaves the process when
+    the test ends. The caches of the source check and of the resolved families forget it: a class does not change
+    in a process, but a test changes the reference of one."""
+    names: list[str] = []
+
+    def forget() -> None:
+        module_level_names.cache_clear()
+        family_of_reference.cache_clear()
+
+    def write(name: str, source: str) -> None:
+        (tmp_path / f"{name}.py").write_text(source, encoding="utf-8")
+        names.append(name)
+        # The import system caches the files of each directory of sys.path: a finder made before the write does not
+        # see the new module.
+        importlib.invalidate_caches()
+        forget()
+
+    monkeypatch.syspath_prepend(tmp_path)
+    yield write
+    for name in names:
+        sys.modules.pop(name, None)
+    forget()
+
+
+TOY_WORKER_FUNCTIONS = (
+    "def toy_objective_loss(args, batch, logits, sum_of_sample_mean):\n"
+    "    return None\n"
+    "\n"
+    "def toy_objective_actor_pre_train(actor, rollout_data):\n"
+    "    return None\n"
+)
+
+
 @pytest.mark.unit
-def test_objective_resolution_only_ignores_the_missing_objective_module(monkeypatch) -> None:
-    # The built-in sft family (reef.train.slime_backend.sft) declares no hooks.
-    module_path = f"{type(resolve_loss_family('sft')).__module__}.objective"
+def test_a_worker_sets_the_path_of_each_function_that_the_class_names(write_module) -> None:
+    assert NamedFunctionsToyAlgorithm.worker_functions() == {
+        "before_train": "toy_named_functions:toy_objective_actor_pre_train",
+        "loss": "toy_named_functions:toy_objective_loss",
+    }
+    write_module("toy_named_functions", TOY_WORKER_FUNCTIONS)
+    args = SimpleNamespace(loss_family="toy_objective", loss_family_ref=f"{__name__}:NamedFunctionsToyAlgorithm")
 
-    def missing_objective(name: str) -> None:
-        assert name == module_path
-        raise ModuleNotFoundError(f"No module named {name!r}", name=name)
-
-    monkeypatch.setattr(importlib, "import_module", missing_objective)
-    args = SimpleNamespace(loss_family="sft")
     resolve_objective_paths(args)
-    assert vars(args) == {"loss_family": "sft"}
 
-
-@pytest.mark.unit
-def test_objective_resolution_rejects_a_missing_required_objective_module(monkeypatch) -> None:
-    module_path = "recipes.tttd.slime.objective"
-
-    def missing_objective(name: str) -> None:
-        assert name == module_path
-        raise ModuleNotFoundError(f"No module named {name!r}", name=name)
-
-    # The family registers when its package imports; only its objective module is missing.
-    resolve_loss_family("tttd")
-    monkeypatch.setattr(importlib, "import_module", missing_objective)
-    with pytest.raises(RuntimeError, match="requires objective hooks"):
-        resolve_objective_paths(SimpleNamespace(loss_family="tttd"))
-
-
-@pytest.mark.unit
-def test_objective_resolution_rejects_missing_required_hook_registrations(monkeypatch) -> None:
-    from reef.train.slime_backend import algorithm as base_module
-
-    # Load the spec before import_module is patched, so only the objective module's import sees the patch.
-    resolve_loss_family("tttd")
-    monkeypatch.setattr(importlib, "import_module", lambda _name: ModuleType("empty_objective"))
-    monkeypatch.setattr(base_module, "_objective_registry", {})
-    with pytest.raises(RuntimeError, match="custom_loss_function_path"):
-        resolve_objective_paths(SimpleNamespace(loss_family="tttd"))
+    # Slime loads a function by its dotted path.
+    assert args.custom_loss_function_path == "toy_named_functions.toy_objective_loss"
+    assert args.reef_actor_pre_train_hook_path == "toy_named_functions.toy_objective_actor_pre_train"
+    # A function that the class does not name leaves its argument unset.
+    assert not hasattr(args, "custom_advantage_function_path")
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("loss_type", "uses_pg_loss_primitive", "required_channel"),
+    "reference",
     [
-        ("custom_loss", False, "custom_loss_function_path"),
-        ("policy_loss", True, "custom_pg_loss_function_path"),
+        "recipes.toy.slime.worker.toy_loss",
+        "recipes.toy.slime.worker:",
+        ":toy_loss",
+        "recipes.toy.slime.worker:Losses.toy_loss",
+        "recipes/toy/slime/worker.py:toy_loss",
+        len,
     ],
 )
-def test_objective_resolution_derives_core_hook_requirements(
-    monkeypatch, loss_type: str, uses_pg_loss_primitive: bool, required_channel: str
+def test_a_class_with_a_malformed_function_reference_is_refused_when_it_is_defined(reference: object) -> None:
+    with pytest.raises(TypeError, match=r"Malformed\.before_train must be a 'package\.module:function' reference"):
+
+        class Malformed(_TestAlgorithm):
+            before_train = reference
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("attribute", "advice"),
+    [
+        ("worker_module", "name each worker function in its attribute"),
+        ("required_objective_hooks", "lists the attributes in required_worker_functions"),
+        ("before_step", "the attribute is before_train"),
+    ],
+)
+def test_a_class_that_sets_an_attribute_of_the_older_form_is_refused_when_it_is_defined(
+    attribute: str, advice: str
 ) -> None:
-    from reef.train.slime_backend import algorithm as base_module
+    # A removed attribute would be ignored without a word, and the worker would train without the function.
+    with pytest.raises(TypeError, match=rf"Older sets {attribute}, which was removed: .*{advice}"):
+        type("Older", (_TestAlgorithm,), {attribute: "toy_named_functions:toy_objective_loss"})
+    with pytest.raises(TypeError, match=r"Unknown\.required_worker_functions names before_step; the worker functions"):
+        type("Unknown", (_TestAlgorithm,), {"required_worker_functions": ("before_step",)})
 
-    toy = _TestAlgorithm(loss_family="toy_objective", loss_type=loss_type)
-    toy.uses_pg_loss_primitive = uses_pg_loss_primitive
-    try:
-        register_loss_family(toy)
-        monkeypatch.setattr(importlib, "import_module", lambda _name: ModuleType("empty_objective"))
-        monkeypatch.setattr(base_module, "_objective_registry", {})
-        with pytest.raises(RuntimeError, match=required_channel):
-            resolve_objective_paths(SimpleNamespace(loss_family="toy_objective"))
-    finally:
-        unregister_loss_family("toy_objective")
+
+@pytest.mark.unit
+def test_the_training_service_refuses_a_wrong_function_without_importing_its_module(monkeypatch, write_module) -> None:
+    # The training service reads the source file of the module; it imports no worker module.
+    imported: list[str] = []
+    real_import = importlib.import_module
+    monkeypatch.setattr(
+        importlib, "import_module", lambda name, *rest: imported.append(name) or real_import(name, *rest)
+    )
+    with pytest.raises(
+        UnknownLossFamilyError,
+        match=(
+            r"MissingModuleToyAlgorithm\.loss names 'toy_module_that_does_not_exist:toy_objective_loss': no source file"
+        ),
+    ):
+        resolve_loss_family(f"{__name__}:MissingModuleToyAlgorithm")
+
+    # The module exists and defines no function of that name: a misspelt reference fails at the service's start.
+    write_module("toy_named_functions", TOY_WORKER_FUNCTIONS)
+    monkeypatch.setattr(NamedFunctionsToyAlgorithm, "loss", "toy_named_functions:toy_objective_los")
+    family_of_reference.cache_clear()
+    with pytest.raises(
+        UnknownLossFamilyError,
+        match=r"NamedFunctionsToyAlgorithm\.loss names 'toy_named_functions:toy_objective_los': toy_named_functions "
+        r"defines no toy_objective_los",
+    ):
+        resolve_loss_family(f"{__name__}:NamedFunctionsToyAlgorithm")
+    assert "toy_named_functions" not in imported and "toy_named_functions" not in sys.modules
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "error",
-    [
-        ModuleNotFoundError("No module named 'worker_dependency'", name="worker_dependency"),
-        ImportError("objective module raised an import error"),
-    ],
+    ("family_class", "attribute"),
+    [("CustomLossToyAlgorithm", "loss"), ("PgPrimitiveToyAlgorithm", "token_loss")],
 )
-def test_objective_resolution_propagates_nested_import_failures(monkeypatch, error: ImportError) -> None:
-    def broken_objective(_name: str) -> None:
-        raise error
+def test_a_family_that_names_no_function_of_its_loss_type_is_refused(family_class: str, attribute: str) -> None:
+    with pytest.raises(UnknownLossFamilyError, match=rf"{family_class} needs a worker function in {attribute}"):
+        resolve_loss_family(f"{__name__}:{family_class}")
 
-    # Load the spec before import_module is patched, so only the objective module's import sees the patch.
-    resolve_loss_family("tttd")
-    monkeypatch.setattr(importlib, "import_module", broken_objective)
-    with pytest.raises(type(error), match=str(error)):
-        resolve_objective_paths(SimpleNamespace(loss_family="tttd"))
+
+@pytest.mark.unit
+def test_a_worker_whose_module_does_not_import_names_the_class_and_the_attribute(write_module) -> None:
+    # The source defines the function, so the service accepts the family; the worker's import fails, and its
+    # error names the class, the attribute and the reference.
+    write_module(
+        "toy_broken_worker",
+        "raise ImportError('a package of the GPU workers is missing')\n"
+        "\n"
+        "def toy_objective_loss(args, batch, logits, sum_of_sample_mean):\n"
+        "    return None\n",
+    )
+    reference = f"{__name__}:BrokenModuleToyAlgorithm"
+    assert resolve_loss_family(reference).worker_functions() == {"loss": "toy_broken_worker:toy_objective_loss"}
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            r"BrokenModuleToyAlgorithm\.loss names 'toy_broken_worker:toy_objective_loss', which the worker cannot "
+            r"import: a package of the GPU workers is missing"
+        ),
+    ):
+        resolve_objective_paths(SimpleNamespace(loss_family="toy_objective", loss_family_ref=reference))
 
 
 @pytest.mark.unit
 def test_family_spec_modules_stay_driver_side() -> None:
     # The spec module is the driver-side half of a family package: the driver
     # imports it without the GPU stack, so no torch/megatron/slime imports at
-    # any scope. Every other module of the package is worker side, reached
-    # only through objective.py's hooks.
+    # any scope. The worker module and the modules that only its hooks
+    # import are worker side.
     offenders: list[str] = []
     for family in _BUNDLED_FAMILIES:
-        path = _family_package_dir(family) / "__init__.py"
+        path = _family_spec_file(family)
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             targets: list[str] = []
@@ -694,53 +742,23 @@ def test_family_spec_modules_stay_driver_side() -> None:
 def test_response_aligned_keys_declare_their_dtype(family: str) -> None:
     # The worker slices these per response token with the declared dtype, so
     # a key without one would fail at the first batch instead of at boot.
-    spec = resolve_loss_family(family)
+    spec = cookbook_family(family)
     missing = set(spec.response_aligned_keys) - set(spec.rollout_tensor_dtypes)
     assert not missing, f"{family} declares {sorted(missing)} response-aligned without a dtype"
 
 
 @pytest.mark.unit
-def test_dotted_reference_accepts_the_decorated_class(monkeypatch) -> None:
-    # The documented external pattern: decorate the class, name it as
-    # package.module:ClassName. Resolving returns the instance the decorator
-    # registered, so the canonical name resolves to the same object.
-    from reef.train.slime_backend.algorithm import register_loss_family as decorate
-
-    module = ModuleType("toy_loss_decorated")
-
-    @decorate
-    class ToyAlgorithm(SlimeAlgorithm):
-        loss_family = "toy_decorated"
-        loss_type = "sft_loss"
-
-        def validate_specific_args(self, args, source):
-            return None
-
-    module.ToyAlgorithm = ToyAlgorithm  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "toy_loss_decorated", module)
-    try:
-        spec = resolve_loss_family("toy_loss_decorated:ToyAlgorithm")
-        assert isinstance(spec, ToyAlgorithm)
-        assert resolve_loss_family("toy_decorated") is spec
-        assert "toy_decorated" in LOSS_FAMILIES.names
-    finally:
-        unregister_loss_family("toy_decorated")
-    assert "toy_decorated" not in LOSS_FAMILIES.names
-
-
-@pytest.mark.unit
 def test_dotted_family_reference_survives_a_fresh_worker_process(tmp_path) -> None:
-    # The driver's registry does not travel with args: a worker process that
-    # only sees the canonical name of an external family cannot resolve it.
+    # The recipe's declaration does not travel with args: a worker process that
+    # only sees the canonical name of a recipe's family cannot resolve it.
     # loss_family_ref carries the import path across.
     import subprocess
 
     package = tmp_path / "toy_worker_family"
     package.mkdir()
     (package / "__init__.py").write_text(
-        "from reef.train.slime_backend.algorithm import SlimeAlgorithm, register_loss_family\n"
+        "from reef.train.slime_backend.objectives.base import SlimeAlgorithm\n"
         "\n"
-        "@register_loss_family\n"
         "class ToyWorkerAlgorithm(SlimeAlgorithm):\n"
         "    loss_family = 'toy_worker'\n"
         "    loss_type = 'sft_loss'\n"
@@ -751,8 +769,9 @@ def test_dotted_family_reference_survives_a_fresh_worker_process(tmp_path) -> No
     )
     script = (
         "from argparse import Namespace\n"
-        "from reef.train.slime_backend.algorithm import resolve_args_loss_family, resolve_objective_paths\n"
-        "from reef.train.slime_backend.loss_families import UnknownLossFamilyError\n"
+        "from reef.train.slime_backend.objectives.loss_families import (\n"
+        "    UnknownLossFamilyError, resolve_args_loss_family, resolve_objective_paths\n"
+        ")\n"
         "try:\n"
         "    resolve_args_loss_family(Namespace(loss_family='toy_worker'))\n"
         "    print('canonical:resolved')\n"

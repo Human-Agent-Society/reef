@@ -1,85 +1,57 @@
-Reef: continual learning for AI agents
-======================================
+Reef: Infrastructure for continually self-improving agents
+==========================================================
 
-Reef is a continual learning infrastructure. It sits between your agent's
-harness and the model that harness calls. It records each request, its
-response, and the feedback about the response. Reef then use these signal to
-produce a better version of the model weights or of the agent's harness.
+Reef is a server between an agent and its model. It records the agent's model calls and your feedback on them, trains
+a new version of the model or of the agent's harness from that feedback, and serves it on the same endpoint.
+
+The **harness** is the code, prompts, rules, skills and tools that run a task and call the model. A **recipe** decides
+which feedback trains, and which new version serves. Reef names the version that answered each call.
 
 .. figure:: ../assets/reef-overview-light.svg
-   :alt: Reef between the harness and the model: requests and feedback in, answers and a new harness tree back; inference and new weights to the model
+   :alt: Reef encompasses the agent: its harness and its model. The harness sends model calls and feedback to Reef, and gets answers and a new harness back. Reef runs inference on the model and loads new weights into it.
 
-   Reef serves the model, loads new weights into the engine, and sends a new
-   harness tree to the agent.
+Start here
+----------
 
-Why Reef
---------
+Follow the `five-minute quickstart <quickstart.rst>`__ to record a model call and a report
+on your laptop. No GPU is required. It starts Reef with one command, in front of a model that you already use:
 
-AI agents constantly accumulate valuable feedback, from passing tests to user
-thumbs-downs and rubric scores. Traditionally, turning these signals into a
-smarter agent requires a cumbersome offline pipeline: exporting logs, building
-datasets, retraining, evaluating, and redeploying.
+.. code:: bash
 
-Reef eliminates this friction. By integrating continual learning directly into
-the serving lifecycle, Reef drastically reduces the complexity of maintaining
-offline pipelines.
+   reef serve --provider openai
 
-.. container:: flow
+Then read `How Reef works <concepts.rst>`__ to see how the call, report and recipe fit together. On a Reef
+that also trains, this command starts a recipe on the scenario ``demo``:
 
-   Serve
-       forward the request and keep the exchange
+.. code:: bash
 
-   Record
-       store the release that produced the response
+   reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen3-8B
 
-   **Learn**
-       the recipe uses records to create a candidate version
+Choose a task
+-------------
 
-   Publish
-       an accepted candidate becomes the active release
+- `Connect an agent <../user-guide/connect-an-agent.rst>`__ to collect calls and feedback from a model endpoint.
+- `Use Reef <../user-guide/use-reef.rst>`__ to train and serve a model, then
+  `evolve the model <../user-guide/evolve-your-model.rst>`__ from demonstrations.
+- `Evolve a harness <../user-guide/evolve-your-harness.rst>`__ to improve a coding agent's rules and skills
+  with a model endpoint and Docker, and no training GPU.
+- `Choose a recipe <../user-guide/recipes.rst>`__ for your feedback and compute budget.
+- `Run Reef in production <../user-guide/production.rst>`__ and `operate the deployment <../user-guide/operate.rst>`__.
 
-   :Loop: the next request is served by the new version
+Build a learning method
+-----------------------
 
-Existing inference engines and RL frameworks cover parts of that loop, but not
-the whole thing:
+- `Write a recipe <../developer-guide/write-a-recipe.rst>`__ to decide which runs train and which version serves.
+- `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__ to change how the model learns from them.
+- `Python protocols <../reference/python-protocols.rst>`__ gives the Python types that an algorithm reads: a job and its
+  samples.
 
-+----------------------------+-------------+---------------+----------+
-| Ability                    | Inference   | RL training   | **Reef** |
-|                            | engine      | framework     |          |
-|                            | (vLLM,      | (slime, veRL, |          |
-|                            | SGLang, …)  | AReaL, …)     |          |
-+============================+=============+===============+==========+
-| Serves live traffic        | ✓           | ✗             | ✓        |
-+----------------------------+-------------+---------------+----------+
-| Trains weights             | ✗           | ✓             | ✓        |
-+----------------------------+-------------+---------------+----------+
-| Versions what it served    | ✗           | ✗             | ✓        |
-+----------------------------+-------------+---------------+----------+
-| Stays live through updates | ✗           | ✗             | ✓        |
-+----------------------------+-------------+---------------+----------+
-| Evolves beyond weights     | ✗           | ✗             | ✓        |
-| (skills, harness)          |             |               |          |
-+----------------------------+-------------+---------------+----------+
+Look things up
+--------------
 
-What Reef evolves
---------------------
-
-Reef is capable of evolve both the model weights and the `harness tree
-<../reference/glossary.rst#harness-tree>`__, controlled by a `recipe
-<../reference/glossary.rst#recipe>`__.
-
-- **Model weights.** Reef runs the training step and hot-swaps the result
-  into the serving engine. See `Evolve your model
-  <../user-guide/evolve-your-model.rst>`__.
-- **The harness tree.** Reef proposes an edit, runs the current and proposed
-  versions on your tasks, and keeps the winner. Adapters cover pi, opencode,
-  Claude Code, Codex, DeepSeek Harness, Hermes Agent, Terminus 2, and Reef's
-  own native harness, whose tools, hook listeners, and loop graph evolve too.
-  See `Evolve your harness <../user-guide/evolve-your-harness.rst>`__.
-
-Start using Reef
-----------------
-
-Follow the `inference and feedback quickstart <quickstart.rst>`__ to run
-Reef locally and submit your first report. Then `choose a learning recipe
-<../user-guide/recipes.rst>`__ for your workload and compute budget.
+- `Install Reef <installation.rst>`__ on a laptop or GPU server, or install the client alone.
+- Use the `HTTP API <../reference/http-api.rst>`__ or `Reef CLI <../reference/cli.rst>`__ to control a deployment.
+- Configure `the deployment <../reference/configuration.rst>`__ and
+  `the recipe directory <../user-guide/recipes/recipe-directory.rst>`__.
+  Look up individual keys in `Settings <../reference/configuration-settings.rst>`__.
+- Look up a term in the `glossary <../reference/glossary.rst>`__.

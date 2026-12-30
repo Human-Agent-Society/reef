@@ -1,73 +1,31 @@
 from __future__ import annotations
 
-import importlib.util
-import sys
 import types
-from pathlib import Path
 
 import pytest
+from tests.support.stub_engine import bare_worker
 
 from reef.execution.executor.delegating import DelegatingExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
-from reef.inference.sglang.config import SGLangConfig
-from reef.inference.sglang.launch import SGLangModel
+from reef.inference.engines.sglang.config import SGLangSettings
 
 torch = pytest.importorskip("torch")
+ray = pytest.importorskip("ray", reason="requires the optional Ray runtime")
+pytest.importorskip("slime")
+
+from slime.utils import dp_schedule, misc
+
+from reef.inference.engines.sglang import worker as sglang_worker
+from reef.train.slime_backend.reef_adapters import batches
 
 
-def _install_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stand in for Ray, SGLang and the Slime modules the batch processor imports."""
-    ray = types.ModuleType("ray")
-    ray.get = lambda handles, **_kwargs: handles  # type: ignore[attr-defined]
-    ray.kill = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
-    ray.remote = lambda value: value  # type: ignore[attr-defined]
-    ray.__path__ = []  # type: ignore[attr-defined]
-    ray_util = types.ModuleType("ray.util")
-    ray_util.__path__ = []  # type: ignore[attr-defined]
-    scheduling = types.ModuleType("ray.util.scheduling_strategies")
-    scheduling.PlacementGroupSchedulingStrategy = type(  # type: ignore[attr-defined]
-        "PlacementGroupSchedulingStrategy", (), {}
-    )
-    monkeypatch.setitem(sys.modules, "ray", ray)
-    monkeypatch.setitem(sys.modules, "ray.util", ray_util)
-    monkeypatch.setitem(sys.modules, "ray.util.scheduling_strategies", scheduling)
-
-    sglang = types.ModuleType("sglang")
-    sglang.__path__ = []  # type: ignore[attr-defined]
-    srt = types.ModuleType("sglang.srt")
-    srt.__path__ = []  # type: ignore[attr-defined]
-    constants = types.ModuleType("sglang.srt.constants")
-    constants.GPU_MEMORY_TYPE_CUDA_GRAPH = "cuda_graph"  # type: ignore[attr-defined]
-    constants.GPU_MEMORY_TYPE_KV_CACHE = "kv_cache"  # type: ignore[attr-defined]
-    constants.GPU_MEMORY_TYPE_WEIGHTS = "weights"  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "sglang", sglang)
-    monkeypatch.setitem(sys.modules, "sglang.srt", srt)
-    monkeypatch.setitem(sys.modules, "sglang.srt.constants", constants)
-
-    def stub(name: str, **attributes: object) -> None:
-        module = types.ModuleType(name)
-        for attribute, value in attributes.items():
-            setattr(module, attribute, value)
-        monkeypatch.setitem(sys.modules, name, module)
-
-    # The batch processor's Slime imports.
-    stub("slime.utils.dp_schedule", build_dp_schedule=lambda *_args, **_kwargs: None)
-    stub("slime.utils.misc", Box=type("Box", (), {}))
-    stub("slime.utils.types", Sample=type("Sample", (), {}))
-
-
-def _load_manager_module(monkeypatch: pytest.MonkeyPatch, *, serving: bool = False):
-    _install_stubs(monkeypatch)
-    path = Path(__file__).parents[2] / "reef" / "train" / "slime_backend" / "reef_adapters" / "batches.py"
-    if serving:
-        path = Path(__file__).parents[2] / "reef" / "inference" / "sglang" / "worker.py"
-    name = "reef.train.slime_backend.reef_adapters._rollout_manager_recovery_test"
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, name, module)
-    spec.loader.exec_module(module)
-    return module
+@pytest.fixture
+def killed(monkeypatch: pytest.MonkeyPatch) -> list[tuple[object, dict[str, object]]]:
+    """Answer each Ray call in this process, and record the target and the options of each ``ray.kill``."""
+    killed: list[tuple[object, dict[str, object]]] = []
+    monkeypatch.setattr(ray, "get", lambda handles, **_kwargs: handles)
+    monkeypatch.setattr(ray, "kill", lambda target, **options: killed.append((target, options)))
+    return killed
 
 
 class _RecordingRolloutExecutor(DelegatingExecutor):
@@ -90,11 +48,11 @@ class _RecordingRolloutExecutor(DelegatingExecutor):
         self._rpc = UniProcExecutor.from_workers([Worker()], owned=True)
 
 
-def test_rollout_manager_routes_entire_serving_lifecycle_through_custom_executor(monkeypatch):
-    from reef.inference.sglang.control import SGLangControl
+def test_rollout_manager_routes_entire_serving_lifecycle_through_custom_executor():
+    from reef.inference.engines.control import EngineControl
 
-    args = SGLangConfig("model", 1, 1, 1, executor=_RecordingRolloutExecutor)
-    manager = SGLangControl(args, "placement")
+    args = SGLangSettings("model", 1, 1, 1, executor=_RecordingRolloutExecutor)
+    manager = EngineControl(args, "placement")
     executor = manager._serving
     assert executor.config.options == {"config": args, "pg": "placement"}
     methods = [
@@ -118,80 +76,39 @@ def test_rollout_manager_routes_entire_serving_lifecycle_through_custom_executor
     assert executor.closed
 
 
-def test_rollout_init_failure_releases_already_launched_engines(monkeypatch):
-    module = _load_manager_module(monkeypatch, serving=True)
+def test_rollout_init_failure_releases_already_launched_engines(monkeypatch, killed):
     engine = types.SimpleNamespace(shutdown=_RemoteMethod("shutdown"))
-    server = types.SimpleNamespace(server_groups=[types.SimpleNamespace(all_engines=[engine])])
 
     class Cluster:
         def __init__(self, config, pg):
-            self.servers = {"actor": server}
+            self.group = types.SimpleNamespace(all_engines=[engine])
             self.routers = []
 
         def start(self):
             raise RuntimeError("failed init")
 
-    monkeypatch.setattr(module, "SGLangCluster", Cluster)
-    monkeypatch.setattr(
-        module.ray, "get", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("failed init"))
-    )
-    killed = []
-    monkeypatch.setattr(module.ray, "kill", lambda worker, **kwargs: killed.append(worker))
-    args = SGLangConfig("model", 1, 1, 1)
+    monkeypatch.setattr(sglang_worker, "SGLangCluster", Cluster)
+    args = SGLangSettings("model", 1, 1, 1)
     with pytest.raises(RuntimeError, match="failed init"):
-        module.SGLangWorker(args, "borrowed-placement")
-    assert killed == [engine]
+        sglang_worker.SGLangWorker(args, "borrowed-placement")
+    assert [target for target, _ in killed] == [engine]
 
 
-def test_rollout_shutdown_of_external_engines_is_idempotent(monkeypatch):
-    module = _load_manager_module(monkeypatch, serving=True)
-    worker = object.__new__(module.SGLangWorker)
-    worker.config = SGLangConfig("model", 1, 1, 1, external_engines=({},))
-    worker._closed = False
-    worker._health_monitors = []
-    worker._routers = []
-    worker.servers = {"borrowed": types.SimpleNamespace(server_groups=[])}
-    killed = []
-    monkeypatch.setattr(module.ray, "kill", lambda target, **kwargs: killed.append(target))
-    worker.shutdown()
-    worker.shutdown()
-    assert killed == []
-    assert worker.servers == {}
-
-
-def _attach_control(module, worker) -> None:
-    """Give a bare serving worker the inference control its constructor builds."""
-    from reef.inference.recovery import InferenceControl
-
-    worker._control = InferenceControl(module._SGLangEngineGroup(worker), module._SGLangInferenceMonitor(worker))
+def _worker(group, config=None):
+    """A bare serving worker over ``group``, with the inference control its constructor builds."""
+    config = SGLangSettings("model", 1, 1, 1) if config is None else config
+    cluster = types.SimpleNamespace(group=group, routers=[])
+    return bare_worker(sglang_worker.SGLangWorker, "SGLang", config.pause_mode, config=config, cluster=cluster)
 
 
 class _ServerGroup:
-    def __init__(self, engines: list[object | None], *, num_new_engines: int) -> None:
+    def __init__(self, engines: list[object | None]) -> None:
         self.all_engines = engines
-        self.num_new_engines = num_new_engines
-        self.worker_type = "regular"
-        self.external = False
-        self.needs_offload = False
-        self.num_gpus_per_engine = 1
-        self.gpu_offset = 0
-        self.start_calls = 0
+        self.recover_calls = 0
 
-    @property
-    def engines(self):
-        return self.all_engines
-
-    def parallel_config(self):
-        return {"tp_size": 1, "pp_size": 1, "ep_size": 1, "moe_dp_size": 1}
-
-    def start_engines(self, port_cursors):
-        self.start_calls += 1
-        dead_indices = [i for i, engine in enumerate(self.all_engines) if engine is None]
-        for index in dead_indices:
-            self.all_engines[index] = object()
-        self.num_new_engines = len(dead_indices)
-        # Engines that are ready at once: nothing for the startup to wait on.
-        return {}
+    def recover(self):
+        self.recover_calls += 1
+        self.all_engines[:] = [engine or object() for engine in self.all_engines]
 
 
 class _RemoteMethod:
@@ -203,42 +120,19 @@ class _RemoteMethod:
 
 
 @pytest.mark.unit
-def test_healthy_recovery_preserves_pending_initial_engine_count(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_stubs(monkeypatch)
-    from reef.inference.sglang.worker import recover_server
+def test_recovery_starts_only_dead_engines(killed) -> None:
+    healthy = _ServerGroup([object(), object()])
+    assert _worker(healthy).recover_updatable_engines() == 0
+    assert healthy.recover_calls == 0
 
-    group = _ServerGroup([object(), object()], num_new_engines=2)
-    server = SGLangModel(server_groups=[group])
-
-    recover_server(server)
-
-    assert group.start_calls == 0
-    assert group.num_new_engines == 2
-
-
-@pytest.mark.unit
-def test_recovery_still_starts_dead_engines(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_stubs(monkeypatch)
-    from reef.inference.sglang.worker import recover_server
-
-    # The relaunched engines are ready at once; nothing reaches Ray.
-    monkeypatch.setattr("reef.inference.sglang.launch.ray", types.SimpleNamespace(get=lambda refs: refs))
-
-    group = _ServerGroup([object(), None], num_new_engines=0)
-    server = SGLangModel(server_groups=[group])
-
-    recover_server(server)
-
-    assert group.start_calls == 1
-    assert group.num_new_engines == 1
+    group = _ServerGroup([object(), None])
+    assert _worker(group).recover_updatable_engines() == 1
+    assert group.recover_calls == 1
     assert all(engine is not None for engine in group.all_engines)
 
 
 @pytest.mark.unit
-def test_reef_external_fields_are_tensorized_without_patching_slime(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_stubs(monkeypatch)
-    from reef.train.slime_backend.reef_adapters.batches import tensorize_external_fields
-
+def test_reef_external_fields_are_tensorized_without_patching_slime() -> None:
     data = {
         "action_masks": [[1, 0]],
         "advantages": [[0.5, -0.25]],
@@ -246,15 +140,17 @@ def test_reef_external_fields_are_tensorized_without_patching_slime(monkeypatch:
         "prm_teacher_topk_log_probs_cand": [[[[-0.1, -0.2], [-0.3, -0.4]]]],
     }
 
-    from reef.train.slime_backend.loss_families import LOSS_FAMILIES
+    from tests.support.objectives import SLIME_ALGORITHMS
+
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     # Each family declares its own columns; the manager applies whatever the
     # active family declared. Both sets here, so one call covers the table.
     declared = {
-        **LOSS_FAMILIES.resolve("sao").rollout_tensor_dtypes,
-        **LOSS_FAMILIES.resolve("openclawrl").rollout_tensor_dtypes,
+        **resolve_loss_family(SLIME_ALGORITHMS["sao"]).rollout_tensor_dtypes,
+        **resolve_loss_family("openclawrl").rollout_tensor_dtypes,
     }
-    tensorize_external_fields(data, declared)
+    batches.tensorize_external_fields(data, declared)
 
     assert data["action_masks"][0].dtype == torch.int32
     assert data["advantages"][0].dtype == torch.float32
@@ -263,61 +159,22 @@ def test_reef_external_fields_are_tensorized_without_patching_slime(monkeypatch:
 
 
 @pytest.mark.unit
-def test_uncertain_weight_update_synchronously_retires_managed_engine_handles(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from reef.inference.sglang.launch import SGLangModel
-
-    module = _load_manager_module(monkeypatch, serving=True)
+def test_uncertain_weight_update_synchronously_retires_engine_handles(killed) -> None:
     engines = [
         types.SimpleNamespace(shutdown=_RemoteMethod("shutdown-0")),
         types.SimpleNamespace(shutdown=_RemoteMethod("shutdown-1")),
     ]
-    group = _ServerGroup(list(engines), num_new_engines=0)
-    server = SGLangModel(server_groups=[group])
-    pauses: list[str] = []
-    manager = object.__new__(module.SGLangWorker)
-    _attach_control(module, manager)
-    manager.config = SGLangConfig("model", 1, 1, 1, pause_mode="retract")
-    manager.servers = {"actor": server}
-    manager._health_monitors = [types.SimpleNamespace(pause=lambda: pauses.append("pause"))]
-    killed = []
-    monkeypatch.setattr(module.ray, "kill", lambda engine, **kwargs: killed.append((engine, kwargs)))
+    group = _ServerGroup(list(engines))
+    manager = _worker(group, SGLangSettings("model", 1, 1, 1, pause_mode="retract"))
 
     assert manager.terminate_updatable_engines() == 2
     assert group.all_engines == [None, None]
     assert [engine for engine, _ in killed] == engines
     assert all(kwargs == {"no_restart": True} for _, kwargs in killed)
-    assert pauses == ["pause"]
 
 
 @pytest.mark.unit
-def test_uncertain_weight_update_keeps_deployment_owned_external_engines(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    module = _load_manager_module(monkeypatch, serving=True)
-    engine = types.SimpleNamespace(shutdown=_RemoteMethod("shutdown"))
-    server = types.SimpleNamespace(
-        update_weights=True, server_groups=[types.SimpleNamespace(all_engines=[engine])], engines=[engine]
-    )
-    manager = object.__new__(module.SGLangWorker)
-    _attach_control(module, manager)
-    manager.config = SGLangConfig("model", 1, 1, 1, external_engines=({},))
-    manager.servers = {"actor": server}
-    manager._health_monitors = []
-    killed = []
-    monkeypatch.setattr(module.ray, "kill", lambda actor, **kwargs: killed.append((actor, kwargs)))
-
-    assert manager.terminate_updatable_engines() == 0
-    assert server.engines == [engine]
-    assert killed == []
-
-
-@pytest.mark.unit
-def test_recovered_engine_is_paused_before_an_in_place_update_continues(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    module = _load_manager_module(monkeypatch, serving=True)
+def test_recovered_engine_is_paused_before_an_in_place_update_continues(killed) -> None:
     lifecycle: list[str] = []
 
     class RecordingRemote:
@@ -328,32 +185,22 @@ def test_recovered_engine_is_paused_before_an_in_place_update_continues(
             lifecycle.append(f"{self.event}:{','.join(map(str, args))}")
             return self.event
 
-    engine = types.SimpleNamespace(pause_generation=RecordingRemote("pause"))
-    group = _ServerGroup([engine], num_new_engines=1)
-    server = SGLangModel(server_groups=[group])
-    monitor = types.SimpleNamespace(
-        pause=lambda: lifecycle.append("monitor_pause"),
-        resume=lambda: lifecycle.append("monitor_resume"),
-    )
-    manager = object.__new__(module.SGLangWorker)
-    _attach_control(module, manager)
-    manager.config = SGLangConfig("model", 1, 1, 1)
-    manager.servers = {"actor": server}
-    manager._health_monitors = [monitor]
-    manager._control.paused = True
+    class DeadServerGroup(_ServerGroup):
+        def recover(self):
+            self.all_engines[:] = [types.SimpleNamespace(pause_generation=RecordingRemote("pause"))]
+
+    manager = _worker(DeadServerGroup([None]))
+    manager.control.paused = True
 
     manager.recover_updatable_engines()
 
-    assert lifecycle == ["monitor_pause", "pause:in_place"]
+    assert lifecycle == ["pause:in_place"]
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("pause_mode", ["retract", "in_place"])
-def test_retracting_pause_clears_the_shared_cache_before_a_publication(
-    monkeypatch: pytest.MonkeyPatch, pause_mode: str
-) -> None:
-    """Nothing the previous weights built may survive into the next ones."""
-    module = _load_manager_module(monkeypatch, serving=True)
+def test_a_pause_before_a_publication_reaches_each_live_engine_in_the_configured_mode(killed, pause_mode: str) -> None:
+    """Each engine actor clears its own cache in a retracting pause (``tests/inference/engines/sglang/test_sglang_engine.py``)."""
     calls: list[str] = []
 
     class RecordingRemote:
@@ -364,32 +211,22 @@ def test_retracting_pause_clears_the_shared_cache_before_a_publication(
             calls.append(":".join((self.event, *map(str, args))))
             return self.event
 
-    engines = [
-        types.SimpleNamespace(pause_generation=RecordingRemote("pause"), flush_cache=RecordingRemote("flush"))
-        for _ in range(2)
-    ]
-    group = _ServerGroup([*engines, None], num_new_engines=0)
-    manager = object.__new__(module.SGLangWorker)
-    _attach_control(module, manager)
-    manager.config = SGLangConfig("model", 1, 1, 1, pause_mode=pause_mode)
-    manager.servers = {"actor": SGLangModel(server_groups=[group])}
-    manager._health_monitors = []
+    engines = [types.SimpleNamespace(pause_generation=RecordingRemote("pause")) for _ in range(2)]
+    # The dead slot recovers later; the pause fences the engines that survive.
+    group = _ServerGroup([*engines, None])
+    manager = _worker(group, SGLangSettings("model", 1, 1, 1, pause_mode=pause_mode))
 
     manager.pause_generation_for_update()
 
-    if pause_mode == "retract":
-        assert calls == ["pause:retract", "pause:retract", "flush", "flush"]
-    else:
-        assert calls == ["pause:in_place", "pause:in_place"], "an engine that keeps in-flight KV keeps its cache"
+    assert calls == [f"pause:{pause_mode}"] * 2
 
 
 @pytest.mark.unit
 def test_dp_packaging_preserves_producing_artifact_ids_per_partition(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    module = _load_manager_module(monkeypatch)
     monkeypatch.setattr(
-        sys.modules["slime.utils.dp_schedule"],
+        dp_schedule,
         "build_dp_schedule",
         lambda *_args, **_kwargs: (
             [[0], [1]],
@@ -398,8 +235,8 @@ def test_dp_packaging_preserves_producing_artifact_ids_per_partition(
             [2],
         ),
     )
-    monkeypatch.setattr(module.ray, "put", lambda value, **_kwargs: value, raising=False)
-    monkeypatch.setattr(sys.modules["slime.utils.misc"], "Box", lambda value: value)
+    monkeypatch.setattr(ray, "put", lambda value, **_kwargs: value)
+    monkeypatch.setattr(misc, "Box", lambda value: value)
 
     args = types.SimpleNamespace(
         global_batch_size=2,
@@ -407,7 +244,7 @@ def test_dp_packaging_preserves_producing_artifact_ids_per_partition(
         custom_rollout_data_keys=("producing_artifact_ids",),
         reef_rollout_tensor_dtypes={},
     )
-    manager = module.TrainingBatchProcessor(args, {"dp_size": 2})
+    manager = batches.TrainingBatchProcessor(args, {"dp_size": 2})
     packed = manager._split_train_data_by_dp(
         {
             "tokens": [[10], [20]],
@@ -429,17 +266,16 @@ def _round_robin_dp_schedule(_args, config, total_lengths, *, global_batch_size,
 
 
 def _manager_for_schedule(monkeypatch: pytest.MonkeyPatch, *, global_batch_size: int):
-    module = _load_manager_module(monkeypatch)
-    monkeypatch.setattr(sys.modules["slime.utils.dp_schedule"], "build_dp_schedule", _round_robin_dp_schedule)
-    monkeypatch.setattr(module.ray, "put", lambda value, **_kwargs: value, raising=False)
-    monkeypatch.setattr(sys.modules["slime.utils.misc"], "Box", lambda value: value)
+    monkeypatch.setattr(dp_schedule, "build_dp_schedule", _round_robin_dp_schedule)
+    monkeypatch.setattr(ray, "put", lambda value, **_kwargs: value)
+    monkeypatch.setattr(misc, "Box", lambda value: value)
     args = types.SimpleNamespace(
         global_batch_size=global_batch_size,
         rollout_data_transport="object-store",
         custom_rollout_data_keys=(),
         reef_rollout_tensor_dtypes={},
     )
-    return module.TrainingBatchProcessor(args, {"dp_size": 2})
+    return batches.TrainingBatchProcessor(args, {"dp_size": 2})
 
 
 @pytest.mark.unit
@@ -469,120 +305,50 @@ def test_dp_packaging_splices_reef_step_sizes_with_a_partial_tail(monkeypatch: p
 
 
 @pytest.mark.unit
-def test_dp_packaging_trains_a_partial_last_step(monkeypatch: pytest.MonkeyPatch) -> None:
-    manager = _manager_for_schedule(monkeypatch, global_batch_size=2)
-    data = {"tokens": [[1], [2], [3], [4], [5]], "rollout_ids": [0, 1, 2, 3, 4]}
+def test_packing_many_steps_visits_each_rollout_row_a_bounded_number_of_times(monkeypatch: pytest.MonkeyPatch) -> None:
+    class RolloutIds(list[int]):
+        """An ordered list of integer rollout IDs, with repeats allowed.
 
-    packed = manager._split_train_data_by_dp({**data, "external_step_sizes": [2, 2, 1]})
-    assert packed[0]["global_batch_sizes"] == [2, 2, 1]
-    assert packed[0]["num_microbatches"] == [1, 1, 1]
-    assert [rank["partition"] for rank in packed] == [[0, 2, 4], [1, 3]]
+        Each instance starts with zero visits. Each iterator yields IDs in list order and increments
+        the same instance counter once per ID yielded, including on repeated or partial traversals.
+        """
 
+        visits = 0
 
-def test_batch_processor_has_no_actor_or_inference_lifecycle(monkeypatch):
-    module = _load_manager_module(monkeypatch)
-    processor = module.TrainingBatchProcessor(
-        types.SimpleNamespace(custom_rollout_data_keys=(), reef_rollout_tensor_dtypes={}), {"dp_size": 1}
+        def __iter__(self):
+            for rollout_id in super().__iter__():
+                self.visits += 1
+                yield rollout_id
+
+    # The second row of each rollout comes after all the first rows.
+    rollouts = RolloutIds([*range(64), *range(64)])
+    processor = _manager_for_schedule(monkeypatch, global_batch_size=2)
+    ranks = processor.prepare_external_train_data(
+        {
+            "tokens": [[index] for index in range(len(rollouts))],
+            "rollout_ids": rollouts,
+            "external_step_sizes": [2] * 32,
+        }
     )
-    assert processor.train_parallel_config == {"dp_size": 1}
-    for name in ("inference_url", "pause_generation_for_update", "dispose", "shutdown"):
-        assert not hasattr(processor, name)
+
+    assert ranks[0]["partition"] == [row for index in range(0, 64, 2) for row in (index, index + 64)]
+    assert ranks[1]["partition"] == [row for index in range(1, 64, 2) for row in (index, index + 64)]
+    assert rollouts.visits <= 4 * len(rollouts)
 
 
-def test_legacy_monitor_resume_cannot_bypass_pending_generation_pause(monkeypatch):
-    module = _load_manager_module(monkeypatch, serving=True)
-    worker = object.__new__(module.SGLangWorker)
-    _attach_control(module, worker)
-    worker._control.paused = True
-    resumed = []
-    worker._health_monitors = [types.SimpleNamespace(resume=lambda: resumed.append(True))]
-
-    worker.health_monitoring_resume()
-
-    assert resumed == []
-
-
-def test_shutdown_drain_failure_preserves_engines_and_allows_retry(monkeypatch):
-    module = _load_manager_module(monkeypatch, serving=True)
-    worker = object.__new__(module.SGLangWorker)
-    worker.config = SGLangConfig("model", 1, 1, 1, pause_mode="retract")
-    worker._closed = False
-    worker._routers = []
+def test_shutdown_retires_the_engines_and_the_router_once(killed):
     engine = types.SimpleNamespace(shutdown=_RemoteMethod("shutdown"))
-    worker.servers = {"actor": types.SimpleNamespace(server_groups=[types.SimpleNamespace(all_engines=[engine])])}
-    calls = []
-
-    class Monitor:
-        def __init__(self, name, stuck):
-            self.name, self.stuck = name, stuck
-
-        def stop(self):
-            calls.append(self.name)
-            if self.stuck:
-                raise TimeoutError("in-flight probe")
-
-    stuck, drained = Monitor("stuck", True), Monitor("drained", False)
-    worker._health_monitors = [stuck, drained]
-    killed = []
-    monkeypatch.setattr(module.ray, "kill", lambda target, **kwargs: killed.append(target))
-    with pytest.raises(TimeoutError, match="in-flight"):
-        worker.shutdown()
-    assert not worker._closed
-    assert worker._health_monitors == [stuck]
-    assert calls == ["stuck", "drained"]
-    assert killed == []
-    assert worker.servers
-    stuck.stuck = False
+    group = _ServerGroup([engine])
+    worker = _worker(group, SGLangSettings("model", 1, 1, 1, pause_mode="retract"))
+    stopped = []
+    router = types.SimpleNamespace(
+        is_alive=lambda: False,
+        terminate=lambda: stopped.append("terminate"),
+        join=lambda timeout: stopped.append("join"),
+    )
+    worker.cluster.routers.append(router)
     worker.shutdown()
     worker.shutdown()
-    assert worker._closed
-    assert worker._health_monitors == []
-    assert calls == ["stuck", "drained", "stuck"]
-    assert killed == [engine]
-
-
-def test_serving_worker_installs_reef_monitor_with_native_timings(monkeypatch):
-    from reef.inference.recovery import EngineHealthMonitor, HealthMonitorConfig
-
-    module = _load_manager_module(monkeypatch, serving=True)
-    group = types.SimpleNamespace(all_engines=[], nodes_per_engine=1)
-    server = types.SimpleNamespace(server_groups=[group])
-    monkeypatch.setattr(
-        module,
-        "SGLangCluster",
-        lambda config, pg: types.SimpleNamespace(servers={"actor": server}, routers=[], start=lambda: None),
-    )
-    configs = []
-
-    class RecordingMonitor(EngineHealthMonitor):
-        def __init__(self, checks, config):
-            configs.append(config)
-            super().__init__(checks, config)
-
-    monkeypatch.setattr(module, "EngineHealthMonitor", RecordingMonitor)
-    args = SGLangConfig(
-        "model", 1, 1, 1, health_enabled=True, health_interval=10, health_timeout=2, health_first_wait=60
-    )
-    worker = module.SGLangWorker(args, None)
-    try:
-        assert configs == [HealthMonitorConfig(interval=10, timeout=2, first_wait=60)]
-        assert len(worker._health_monitors) == 1
-        assert worker._health_monitors[0].is_checking_enabled()
-        worker.health_monitoring_pause()
-        assert not worker._health_monitors[0].is_checking_enabled()
-    finally:
-        worker.shutdown()
-
-
-def test_publication_pause_fences_surviving_engines_before_dead_slots_recover(monkeypatch):
-    module = _load_manager_module(monkeypatch, serving=True)
-    paused = []
-    engine = types.SimpleNamespace(
-        pause_generation=types.SimpleNamespace(remote=lambda mode: paused.append(mode)),
-        flush_cache=types.SimpleNamespace(remote=lambda: paused.append("flush")),
-    )
-    worker = types.SimpleNamespace(
-        config=SGLangConfig("model", 1, 1, 1, pause_mode="retract"), updatable_rollout_engines=[None, engine]
-    )
-    module._SGLangEngineGroup(worker).pause()
-    assert paused == ["retract", "flush"]
+    assert [target for target, _ in killed] == [engine]
+    assert group.all_engines == [None]
+    assert stopped == ["join"] and worker.cluster.routers == []

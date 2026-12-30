@@ -1,16 +1,29 @@
 """SDK call-order tests without credentials, model downloads, or GPU dependencies."""
 
+import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from reef_client.provider_protocol import fold_stream, stream_events
+from tests.support.tokenizers import TemplateTokenizer
 
 from reef.core.errors import UpstreamStatusError
-from reef.tinker.sampling import TinkerSDKSampler
-from reef.train.tinker_backend.checkpoint import TinkerCheckpoint
+from reef.core.reasoning import ClosingTagWarning
+from reef.core.trajectory.rendering import normalize_messages_for_template
+from reef.inference.tinker import chat_stream
+from reef.integration.tinker.sampling import (
+    DEFAULT_MAX_TOKENS,
+    SampleResult,
+    TinkerSampler,
+    TinkerSDKSampler,
+    sample_chat,
+)
+from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerSDKClient
-from reef.train.tinker_backend.config import TinkerConfig
-from reef.train.tinker_backend.losses import ImportanceSamplingLoss, TinkerCustomLoss, TokenRow
+from reef.train.tinker_backend.objectives.base import MatrixInput, TinkerCustomLoss, TokenRow
+from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, ImportanceSamplingLoss
+from reef.train.tinker_backend.settings import TinkerSettings
 
 
 class Future:
@@ -62,6 +75,68 @@ class Trainer:
         return Future(SimpleNamespace(path="tinker://next/sampler"))
 
 
+class TrackedFuture(Future):
+    """The future of one tracked request.
+
+    ``order`` is the list of events that the trainer shares with all its futures. ``label`` names the request, as
+    ``TrackedTrainer.track`` makes it. ``value`` is the result. ``failing`` is true for the one request whose result
+    is an error.
+
+    Each read of ``result`` appends ``wait:<label>`` to ``order``, and then returns ``value``, or raises
+    ``TimeoutError`` when ``failing`` is true. A future that is never read adds nothing.
+    """
+
+    def __init__(self, order: list[str], label: str, value: object, *, failing: bool = False) -> None:
+        super().__init__(value)
+        self.order, self.label, self.failing = order, label, failing
+
+    def result(self, timeout: float | None = None) -> object:
+        self.order.append(f"wait:{self.label}")
+        if self.failing:
+            raise TimeoutError(f"{self.label} did not end in {timeout} s")
+        return self.value
+
+
+class TrackedTrainer(Trainer):
+    """A trainer that records the order of its requests and of the waits for their results.
+
+    ``events`` is the list of ``Trainer``: each request appends its event there as before. ``order`` starts empty.
+    Each request appends ``submit:<label>``, and each read of its result appends ``wait:<label>``, so ``order`` holds
+    the events in the order in which they happened, with no entry removed. A label is the name of the request, one
+    space, and the number of that request among the requests of that name, from 1. So no two requests have the same
+    label. ``failing`` is ``None``, or the label of the one request whose result raises ``TimeoutError``.
+    ``forward_backward_custom`` counts as a request named ``forward_backward``.
+    """
+
+    def __init__(self, events: list[tuple[object, ...]], order: list[str], *, failing: str | None = None) -> None:
+        super().__init__(events)
+        self.order, self.failing = order, failing
+
+    def track(self, name: str, future: Future) -> TrackedFuture:
+        """Append ``submit:<label>`` for the next request of ``name`` and return its future with ``future``'s value."""
+        label = f"{name} {sum(entry.startswith(f'submit:{name} ') for entry in self.order) + 1}"
+        self.order.append(f"submit:{label}")
+        return TrackedFuture(self.order, label, future.value, failing=label == self.failing)
+
+    def forward(self, data, loss_fn):
+        return self.track("forward", super().forward(data, loss_fn))
+
+    def forward_backward(self, data, loss_fn, loss_fn_config=None):
+        return self.track("forward_backward", super().forward_backward(data, loss_fn, loss_fn_config))
+
+    def forward_backward_custom(self, data, loss_fn):
+        return self.track("forward_backward", super().forward_backward_custom(data, loss_fn))
+
+    def optim_step(self, adam_params):
+        return self.track("optim_step", super().optim_step(adam_params))
+
+    def save_state(self, name, ttl_seconds):
+        return self.track("save_state", super().save_state(name, ttl_seconds))
+
+    def save_weights_for_sampler(self, name, ttl_seconds):
+        return self.track("save_weights_for_sampler", super().save_weights_for_sampler(name, ttl_seconds))
+
+
 class Sampler:
     def __init__(self, events):
         self.events = events
@@ -88,14 +163,20 @@ class Sampler:
 class Service:
     close_refusal: Exception | None = None
 
-    def __init__(self, events, *, fail=False):
+    def __init__(self, events, *, fail=False, trainer=None):
         self.events = events
         self.fail = fail
+        self.trainer = trainer
         self.sampler = Sampler(events)
         self.weights_info_paths: list[str] = []
 
     def create_rest_client(self):
         return self
+
+    def get_server_capabilities(self):
+        self.events.append(("capabilities",))
+        models = [SimpleNamespace(model_name="Qwen/Qwen3-8B", max_context_length=40960)]
+        return SimpleNamespace(supported_models=models)
 
     def get_weights_info_by_tinker_path(self, path):
         self.weights_info_paths.append(path)
@@ -109,7 +190,7 @@ class Service:
 
     def create_training_client_from_state_with_optimizer(self, path):
         self.events.append(("restore_with_optimizer", path))
-        return Trainer(self.events, fail=self.fail)
+        return self.trainer or Trainer(self.events, fail=self.fail)
 
     def create_lora_training_client(self, *, base_model, rank, seed):
         self.events.append(("initialize", base_model, rank, seed))
@@ -152,37 +233,31 @@ class SDK:
     def __init__(self):
         self.events = []
         self.fail = False
+        self.trainer = None
 
     def ServiceClient(self, **kwargs):  # noqa: N802
         self.events.append(("session",))
-        return Service(self.events, fail=self.fail)
+        return Service(self.events, fail=self.fail, trainer=self.trainer)
 
 
 @pytest.fixture
-def client(tmp_path):
-    # Bypass only SDK discovery, so these boundary tests also run on Python 3.10.
-    value = object.__new__(TinkerSDKClient)
-    value._sdk = SDK()
-    value._model = "Qwen/Qwen3-8B"
-    value._config = TinkerConfig(state_dir=str(tmp_path), train_timeout_s=10)
-    value._lora_rank = 32
-    value._seed = 0
-    value._api_key = "test-only"
-    value._service = Service(value._sdk.events)
-    value.base_client = Sampler(value._sdk.events)
+def client(tmp_path, monkeypatch):
+    sdk = SDK()
+    monkeypatch.setattr("reef.train.tinker_backend.client.tinker_sdk", lambda: sdk)
+    monkeypatch.setattr("reef.integration.tinker.sampling.tinker_sdk", lambda: sdk)
+    settings = TinkerSettings(state_dir=str(tmp_path), train_timeout_s=10)
+    value = TinkerSDKClient("Qwen/Qwen3-8B", settings, "test-only", lora_rank=32, seed=0)
+    value.base_client = Sampler(sdk.events)
+    # Each test reads the events of its own calls.
+    sdk.events.clear()
     return value
 
 
 @pytest.fixture
 def sampler(client):
-    value = object.__new__(TinkerSDKSampler)
-    value._sdk = client._sdk
-    value._model = client._model
-    value._timeout_s = 10
-    value._service = client._service
-    value.base_client = client.base_client
-    value.tokenizer = None
-    value.clients = {}
+    value = TinkerSDKSampler(client._model, api_key="test-only", timeout_s=10)
+    value._service, value.base_client = client._service, client.base_client
+    client._sdk.events.clear()
     return value
 
 
@@ -215,6 +290,25 @@ def test_training_restores_optimizer_then_saves_both_durable_snapshots(client):
     assert events[-1] == ("close", "success")
 
 
+def test_each_slice_scores_its_missing_log_probabilities_at_its_own_start(client):
+    """A slice reads the log probabilities of the weights at its start, so a recovery that resumes at the second
+    slice gives it the same inputs as a job that ran without a stop."""
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    first = TokenRow((10, 11, 20), (1,), (), 1.0)
+    second = TokenRow((10, 12, 21), (1,), (), 1.0)
+    slices = list(
+        client.train_slices(base, [[[first]], [[second]]], ImportanceSamplingLoss(), [[1e-4], [5e-5]], kl_coef=0.0)
+    )
+    assert len(slices) == 2
+    kinds = [event[0] for event in client._sdk.events]
+    # The second slice is scored after the first slice's optimizer step and save, on the same live client.
+    assert kinds.count("restore_with_optimizer") == 1
+    second_score = [index for index, kind in enumerate(kinds) if kind == "forward"][1]
+    assert kinds.index("optim_step") < kinds.index("save_state") < second_score
+    (scored,) = client._sdk.events[second_score][1]
+    assert scored.loss_fn_inputs["target_tokens"] == [12, 21]
+
+
 def test_rows_without_log_probabilities_take_those_of_the_starts_weights(client):
     base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
     rendered = TokenRow((10, 11, 20, 21), (1, 1), (), 2)
@@ -224,10 +318,32 @@ def test_rows_without_log_probabilities_take_those_of_the_starts_weights(client)
     # The start's weights score every row without log probabilities before the first optimizer step.
     assert [event[0] for event in events][1:5] == ["restore_with_optimizer", "forward", "forward", "forward_backward"]
     (scored,) = events[2][1]
-    assert scored.loss_fn_inputs["target_tokens"].data == [11, 20, 21] and events[2][2] == "cross_entropy"
+    assert scored.loss_fn_inputs == {"target_tokens": [11, 20, 21], "weights": [1.0, 1.0, 1.0]}
+    assert events[2][2] == "cross_entropy"
     first_step = next(event for event in events if event[0] == "forward_backward")[1]
     assert first_step[0].loss_fn_inputs["logprobs"] == pytest.approx([0.0, -0.2, -0.3])
     assert first_step[1].loss_fn_inputs["logprobs"] == pytest.approx([-0.25]), "a recorded row keeps its own"
+
+
+@pytest.mark.unit
+def test_a_loss_that_reads_no_log_probabilities_scores_no_row(client):
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    rendered = TokenRow((10, 11, 20, 21), (1, 1), (), 0)
+    client.train(base, [[rendered]], CrossEntropyLoss(), [1e-4], kl_coef=0.0)
+    kinds = [event[0] for event in client._sdk.events]
+    assert "forward_backward" in kinds and "forward" not in kinds
+
+
+@pytest.mark.unit
+def test_a_datum_holds_a_matrix_input_as_a_tensor_of_its_shape_and_a_list_as_it_is(client):
+    row = TokenRow((10, 20, 21), (1, 1), (-0.25, -0.5), 1)
+    heads = MatrixInput(((7, 3, 1), (9, 5, 2)), "int64")
+    datum = client.datum(row, {"weights": [0.0, 1.0], "sampler_topk_token_ids": heads})
+    assert datum.model_input == (10, 20)
+    assert datum.loss_fn_inputs == {
+        "weights": [0.0, 1.0],
+        "sampler_topk_token_ids": SimpleNamespace(data=[7, 3, 1, 9, 5, 2], dtype="int64", shape=[2, 3]),
+    }
 
 
 @pytest.mark.unit
@@ -255,13 +371,18 @@ def test_custom_loss_routes_to_forward_backward_custom(client):
 
     base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
     row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
-    _, metrics = client.train(base, [[row]], Custom(), [1e-4], kl_coef=0.0)
+    order: list[str] = []
+    client._sdk.trainer = TrackedTrainer(client._sdk.events, order)
+    _, metrics = client.train(base, [[row], [row]], Custom(), [1e-4, 1e-4], kl_coef=0.0)
     names = [event[0] for event in client._sdk.events]
     assert "forward_backward_custom" in names and "forward_backward" not in names
     assert next(event for event in client._sdk.events if event[0] == "forward_backward_custom")[2] == pytest.approx(
         -0.3
     )
     assert metrics["custom:samples"] == 1.0
+    # A step of a custom loss ends before the next one starts: each request follows the result of the one before.
+    requests = [f"{name} {step}" for step in (1, 2) for name in ("forward_backward", "optim_step")]
+    assert order[:8] == [f"{action}:{request}" for request in requests for action in ("submit", "wait")]
 
 
 def test_initial_checkpoint_failure_closes_session_as_errored(client, monkeypatch):
@@ -354,6 +475,38 @@ def test_a_refused_sample_is_the_callers_400_and_an_overflow_names_the_context_l
         sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
 
 
+POISONED = (
+    "Error code: 400 - {'detail': 'This SamplingClient is poisoned. We cannot run further operations against it. "
+    "Please create a new SamplingClient if you wish to continue. Failure reason: sampling client was idle too long.'}"
+)
+
+
+@pytest.mark.unit
+def test_a_poisoned_sampling_client_is_replaced_and_the_sample_retried_once(client, sampler):
+    # Tinker poisons a client that sits idle too long, and refuses every later request on it.
+    sampler.base_client.refusal = BadRequestError(POISONED)
+    result = sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert result.tokens == (20, 21)
+    assert sampler.base_client is client._service.sampler
+    assert [event for event in client._sdk.events if event[0] == "base_sampler"] == [("base_sampler", "Qwen/Qwen3-8B")]
+
+    poisoned = Sampler(client._sdk.events)
+    poisoned.refusal = BadRequestError(POISONED)
+    sampler.clients["tinker://run/sampler"] = poisoned
+    assert sampler.sample("tinker://run/sampler", [10, 11], {"max_tokens": 2}, topk_logprobs=0).tokens == (20, 21)
+    assert sampler.clients["tinker://run/sampler"] is client._service.sampler
+
+
+@pytest.mark.unit
+def test_a_client_poisoned_again_is_the_callers_400_after_one_retry(client, sampler):
+    sampler.base_client.refusal = BadRequestError(POISONED)
+    client._service.sampler.refusal = BadRequestError(POISONED)
+    with pytest.raises(UpstreamStatusError, match="SamplingClient is poisoned") as refused:
+        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert refused.value.status == 400
+    assert len([event for event in client._sdk.events if event[0] == "sample"]) == 2
+
+
 def test_frozen_base_logprobs_align_to_response_and_reject_missing_values(client):
     rows = [TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)]
     assert client._base_logprobs(rows) == [[-0.5, -0.7]]
@@ -413,13 +566,13 @@ def test_installed_sdk_call_signatures_and_datum_without_network():
         (tinker.ServiceClient.create_training_client_from_state_with_optimizer, ("tinker://base/state",), {}),
         (tinker.ServiceClient.create_sampling_client, (), {"model_path": "tinker://base/sampler"}),
         (RestClient.get_weights_info_by_tinker_path, ("tinker://base/state",), {}),
-        (RestClient.get_external_weights_urls, ("tinker://next/external_weights/checkpoint",), {}),
+        (tinker.ServiceClient.get_server_capabilities, (), {}),
+        (tinker.TrainingClient.forward, ([],), {"loss_fn": "cross_entropy"}),
         (tinker.TrainingClient.forward_backward, ([],), {"loss_fn": "importance_sampling"}),
         (tinker.TrainingClient.forward_backward_custom, ([],), {"loss_fn": lambda data, logprobs: (None, {})}),
         (tinker.TrainingClient.optim_step, (tinker.AdamParams(learning_rate=1e-4),), {}),
         (tinker.TrainingClient.save_state, ("checkpoint",), {"ttl_seconds": None}),
         (tinker.TrainingClient.save_weights_for_sampler, ("checkpoint",), {"ttl_seconds": None}),
-        (tinker.TrainingClient.save_weights_external, ("checkpoint",), {"ttl_seconds": None}),
         (tinker.SamplingClient.get_base_model, (), {}),
         (tinker.SamplingClient.get_tokenizer, (), {}),
         (tinker.SamplingClient.compute_logprobs, (tinker.ModelInput.from_ints([10, 11]),), {}),
@@ -430,6 +583,7 @@ def test_installed_sdk_call_signatures_and_datum_without_network():
                 "prompt": tinker.ModelInput.from_ints([10]),
                 "num_samples": 1,
                 "sampling_params": tinker.SamplingParams(max_tokens=1),
+                "topk_sample_logprobs": 2,
             },
         ),
     ]
@@ -443,6 +597,26 @@ def test_installed_sdk_call_signatures_and_datum_without_network():
     assert datum.model_input.length == 3
     assert datum.loss_fn_inputs["target_tokens"].data == [11, 20, 21]
     assert datum.loss_fn_inputs["advantages"].data == [0, 2, 0]
+    scored = tinker.Datum(
+        model_input=tinker.ModelInput.from_ints([10, 11]),
+        loss_fn_inputs={"target_tokens": [11, 20], "weights": [1.0, 1.0]},
+    )
+    assert [(value.dtype, value.shape) for value in scored.loss_fn_inputs.values()] == [
+        ("int64", [2]),
+        ("float32", [2]),
+    ]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="tinker 0.38 removed the archive download that TinkerSamplerWeights.download calls, so Reef's engines "
+    "cannot load a Tinker adapter with the pinned SDK",
+)
+def test_the_installed_sdk_gives_the_archive_that_the_engines_weights_download():
+    pytest.importorskip("tinker")
+    from tinker.lib.public_interfaces.rest_client import RestClient
+
+    assert hasattr(RestClient, "get_checkpoint_archive_url_from_tinker_path")
 
 
 def test_an_imported_manifest_is_checked_by_its_state_path_alone(client):
@@ -477,3 +651,307 @@ def test_the_metrics_of_several_optimizer_steps_combine_by_their_suffixes():
         "seed": 2.0,
     }
     assert combined_step_metrics([{"loss:mean": 1.0}, {"loss:mean": 3.0}]) == {"loss:mean": 2.0}
+
+
+class TextSampler(TinkerSampler):
+    """Renders a fixed prompt and samples fixed tokens; each token id decodes to its text in ``VOCABULARY``."""
+
+    VOCABULARY = {
+        1: "<|im_start|>assistant\n",
+        2: "<think>\n",
+        3: "<think>\n\n</think>\n\n",
+        10: "plan",
+        11: "</think>",
+        12: '\n\n{"commands": []}',
+    }
+
+    def __init__(self, prompt, reply, window):
+        self.prompt, self.reply, self.window = prompt, reply, window
+        self.params = None
+
+    def render(self, messages, *, template_kwargs):
+        return list(self.prompt)
+
+    def decode(self, tokens, *, skip_special_tokens=True):
+        return "".join(self.VOCABULARY[token] for token in tokens)
+
+    def sample(self, sampler_path, prompt, params, *, topk_logprobs):
+        self.params = dict(params)
+        return SampleResult(tuple(self.reply), tuple(-0.1 for _ in self.reply), "stop")
+
+    def close(self):
+        return
+
+    def context_window(self):
+        return self.window
+
+
+def chat(sampler, **options):
+    payload = {"model": "m", "messages": [{"role": "user", "content": "go"}], **options}
+    return sample_chat(
+        sampler, None, payload, model="m", runtime_load_id="start", closing_tag_warning=ClosingTagWarning()
+    )
+
+
+@pytest.mark.unit
+def test_a_request_without_max_tokens_may_use_the_rest_of_the_context_window():
+    # An agent such as terminus-2 sends no max_tokens, and a fixed limit would cut its longer replies off.
+    sampler = TextSampler([1, 3], [12], window=4096)
+    chat(sampler)
+    assert sampler.params["max_tokens"] == 4096 - 2
+    chat(sampler, max_tokens=50)
+    assert sampler.params["max_tokens"] == 50, "a request's own limit wins"
+    unknown = TextSampler([1, 3], [12], window=None)
+    chat(unknown)
+    assert unknown.params["max_tokens"] == DEFAULT_MAX_TOKENS, "the default limit, when the window is unknown"
+
+
+@pytest.mark.unit
+def test_a_prompt_that_fills_the_context_window_is_a_context_length_error():
+    with pytest.raises(UpstreamStatusError, match=r"^context_length_exceeded") as refused:
+        chat(TextSampler([1, 3, 3, 3], [12], window=4))
+    assert refused.value.status == 400
+
+
+@pytest.mark.unit
+def test_the_sdk_sampler_reads_the_models_context_window_once(sampler):
+    assert sampler.context_window() == 40960
+    assert sampler.context_window() == 40960
+    assert [event for event in sampler._service.events if event[0] == "capabilities"] == [("capabilities",)]
+
+
+@pytest.mark.unit
+def test_the_sdk_client_reads_the_models_context_window_from_its_service_once(client):
+    # Each job asks for the window, and the service answers only the first time.
+    assert client.context_window() == 40960
+    assert client.context_window() == 40960
+    assert [event for event in client._service.events if event[0] == "capabilities"] == [("capabilities",)]
+    client._model = "Qwen/Qwen3-30B"
+    assert client.context_window() is None, "a model that the service states no window for has none"
+
+
+@pytest.mark.unit
+def test_thinking_rides_reasoning_content_and_the_answer_is_the_content():
+    thinking = chat(TextSampler([1, 2], [10, 11, 12], window=4096))
+    message = thinking["choices"][0]["message"]
+    assert message == {"role": "assistant", "content": '{"commands": []}', "reasoning_content": "plan"}
+    assert thinking["training"]["tokens"] == [1, 2, 10, 11, 12], "the capture keeps every sampled token"
+    assert thinking["training"]["response_message"] == message
+    direct = chat(TextSampler([1, 3], [12], window=4096))["choices"][0]["message"]
+    assert direct == {"role": "assistant", "content": '\n\n{"commands": []}'}, "thinking off: no reasoning field"
+
+
+@pytest.mark.unit
+def test_a_client_can_send_back_an_answer_with_its_reasoning_content():
+    # terminus-2 with interleaved thinking, and an OpenAI client that appends the returned message, both do this.
+    sampler = TextSampler([1, 2], [10, 11, 12], window=4096)
+    answer = chat(sampler)["choices"][0]["message"]
+    history = [{"role": "user", "content": "go"}, answer, {"role": "user", "content": "next"}]
+    again = chat(sampler, messages=history)
+    assert again["training"]["request_messages"][1] == answer
+    with pytest.raises(UpstreamStatusError, match="system/user/assistant messages"):
+        chat(sampler, messages=[{"role": "user", "content": "go", "reasoning_content": "plan"}])
+
+
+@pytest.mark.unit
+def test_the_sampled_prompt_folds_the_leading_system_messages_as_training_does():
+    rendered = []
+
+    class RenderedMessages(TextSampler):
+        def render(self, messages, *, template_kwargs):
+            rendered.append(messages)
+            return super().render(messages, template_kwargs=template_kwargs)
+
+    sent = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "system", "content": "Answer in French."},
+        {"role": "user", "content": "go"},
+    ]
+    answer = chat(RenderedMessages([1, 2], [12], window=4096), messages=sent)
+    assert rendered == [normalize_messages_for_template(sent)]
+    assert rendered[0][0]["content"] == "Be brief.\n\nAnswer in French."
+    # The capture keeps the messages as the client sent them.
+    assert answer["training"]["request_messages"] == sent
+
+
+class TemplateSampler(TinkerSampler):
+    """Renders the prompt text of a real chat template for the request's last message and samples ``reply``.
+
+    ``prompts`` maps the content of the request's last message to the text that the template renders for it; tokens
+    are ``TemplateTokenizer``'s."""
+
+    def __init__(self, prompts, reply):
+        self.prompts, self.tokenizer = prompts, TemplateTokenizer({})
+        self.reply = tuple(self.tokenizer.encode(reply))
+
+    def render(self, messages, *, template_kwargs):
+        return self.tokenizer.encode(self.prompts[messages[-1]["content"]])
+
+    def decode(self, tokens, *, skip_special_tokens=True):
+        return self.tokenizer.decode(tokens)
+
+    def sample(self, sampler_path, prompt, params, *, topk_logprobs):
+        return SampleResult(self.reply, tuple(-0.1 for _ in self.reply), "stop")
+
+    def close(self):
+        return
+
+    def context_window(self):
+        return 4096
+
+
+# What Qwen3's chat template renders: for "go" the generation prompt, which opens no <think>; for an assistant
+# prefill, with continue_final_message, the prefill after an empty think block or with its reasoning in one.
+QWEN3_RENDERS = {
+    "go": "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n",
+    "<think>\nLet me check the": (
+        "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<think>\nLet me check the"
+    ),
+}
+# GLM-4.7's template keeps a closed prefill as it is; Qwen3's moves its reasoning out, which transformers refuses.
+GLM_4_7_RENDERS = {"<think>a</think>The": "[gMASK]<sop><|user|>go<|assistant|><think>a</think>The"}
+# Qwen3.5's template opens <think> for the reply, and renders a plain prefill after an empty think block.
+QWEN3_5_RENDERS = {
+    "go": "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "Sure": "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nSure",
+}
+
+
+def buffered_and_streamed(sampler, messages, warning):
+    """The message of one Tinker chat answer, and the message that a client folds from its stream."""
+    payload = {"model": "m", "messages": messages}
+    response = sample_chat(sampler, None, payload, model="m", runtime_load_id="start", closing_tag_warning=warning)
+
+    async def frames():
+        return [frame async for frame in chat_stream(response, {**payload, "stream": True}).chunks]
+
+    streamed = fold_stream(stream_events(asyncio.run(frames())))
+    return response, response["choices"][0]["message"], streamed["choices"][0]["message"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("renders", "prefill", "reply", "message"),
+    [
+        (
+            QWEN3_RENDERS,
+            "<think>\nLet me check the",
+            " x</think>answer",
+            {"content": "answer", "reasoning_content": "x"},
+        ),
+        (QWEN3_RENDERS, "<think>\nLet me check the", " x", {"content": "", "reasoning_content": "x"}),
+        (GLM_4_7_RENDERS, "<think>a</think>The", " cat.</think>", {"content": " cat.</think>"}),
+        (QWEN3_5_RENDERS, "Sure", ", here.", {"content": ", here."}),
+    ],
+)
+def test_an_assistant_prefill_decides_whether_the_continuation_starts_in_reasoning(renders, prefill, reply, message):
+    messages = [{"role": "user", "content": "go"}, {"role": "assistant", "content": prefill}]
+    sampler = TemplateSampler(renders, reply)
+    response, buffered, streamed = buffered_and_streamed(sampler, messages, ClosingTagWarning())
+    assert buffered == {"role": "assistant", **message}
+    assert streamed == buffered
+    training = response["training"]
+    assert training["tokens"][training["prompt_length"] :] == list(sampler.reply), "the split leaves the tokens"
+    assert training["loss_mask"] == [1] * len(sampler.reply)
+
+
+@pytest.mark.unit
+def test_tinker_keeps_a_closing_tag_that_opened_no_reasoning_in_the_answer_with_a_warning(caplog):
+    warning = ClosingTagWarning()
+    sampler = TemplateSampler(QWEN3_RENDERS, "plan</think>answer")
+    with caplog.at_level("WARNING", logger="reef.core.reasoning"):
+        response, buffered, streamed = buffered_and_streamed(sampler, [{"role": "user", "content": "go"}], warning)
+        buffered_and_streamed(sampler, [{"role": "user", "content": "go"}], warning)
+    assert buffered == streamed == {"role": "assistant", "content": "plan</think>answer"}
+    assert len(caplog.records) == 1 and response["id"] in caplog.text
+
+
+@pytest.mark.unit
+def test_the_next_step_is_submitted_while_a_step_runs_and_none_runs_at_a_save(client):
+    order: list[str] = []
+    client._sdk.trainer = TrackedTrainer(client._sdk.events, order)
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    row = TokenRow((10, 20), (1,), (-0.25,), 1)
+    steps, rates = [[row]] * 3, [1e-4, 2e-4, 3e-4]
+    checkpoints = client.train_slices(
+        base, [steps, steps[:1]], ImportanceSamplingLoss(), [rates, rates[:1]], kl_coef=0.0
+    )
+    _, metrics = next(checkpoints)
+    assert order == [
+        *("submit:forward_backward 1", "submit:optim_step 1"),
+        *("submit:forward_backward 2", "submit:optim_step 2", "wait:forward_backward 1", "wait:optim_step 1"),
+        *("submit:forward_backward 3", "submit:optim_step 3", "wait:forward_backward 2", "wait:optim_step 2"),
+        *("wait:forward_backward 3", "wait:optim_step 3"),
+        *("submit:save_state 1", "submit:save_weights_for_sampler 1"),
+        *("wait:save_state 1", "wait:save_weights_for_sampler 1"),
+    ]
+    assert metrics == {"loss:sum": -6.0}
+    assert [event[1].learning_rate for event in client._sdk.events if event[0] == "optim_step"] == rates
+    checkpoints.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failing", ["forward_backward 2", "optim_step 2"])
+def test_a_failed_step_saves_no_checkpoint_and_stops_the_steps_after_the_next_one(client, failing):
+    order: list[str] = []
+    client._sdk.trainer = TrackedTrainer(client._sdk.events, order, failing=failing)
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    row = TokenRow((10, 20), (1,), (-0.25,), 1)
+    with pytest.raises(TimeoutError, match=f"{failing} did not end in 10 s"):
+        client.train(base, [[row]] * 5, ImportanceSamplingLoss(), [1e-4] * 5, kl_coef=0.0)
+    # The step after the failed one was already submitted. Its weights are lost with the attempt's own trainer.
+    assert [entry for entry in order if entry.startswith("submit:")][-1] == "submit:optim_step 3"
+    assert not any("save" in entry for entry in order)
+    assert client._sdk.events[-1] == ("close", "errored")
+
+
+@pytest.mark.unit
+def test_sdk_client_submits_futures_before_waiting_and_reuses_lora_session(client):
+    order: list[str] = []
+    client._sdk.trainer = TrackedTrainer(client._sdk.events, order)
+
+    class PipelinedSampler(Sampler):
+        def compute_logprobs(self, prompt):
+            order.append("submit:base_logprobs")
+            return TrackedFuture(order, "base_logprobs", [None, *([-0.2] * (len(prompt) - 1))])
+
+    client.base_client = PipelinedSampler(client._sdk.events)
+
+    class KlLoss(ImportanceSamplingLoss):
+        needs_base_logprobs = True
+
+        def check_kl_coef(self, kl_coef: float) -> None:
+            return
+
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    row_a = TokenRow((10, 11, 20), (1,), (), 1.0)
+    row_b = TokenRow((10, 12, 21), (1,), (), 1.0)
+    slices = list(
+        client.train_slices(
+            base,
+            [[[row_a, row_b]], [[row_b]]],
+            KlLoss(),
+            [[1e-4], [5e-5]],
+            kl_coef=0.1,
+        )
+    )
+    assert len(slices) == 2
+    assert [event[0] for event in client._sdk.events if event[0] in {"session", "restore_with_optimizer"}] == [
+        "session",
+        "restore_with_optimizer",
+    ]
+    assert order.index("submit:forward 1") < order.index("wait:forward 1")
+    # Both base_logprobs in slice 1 submit before the first result wait.
+    first_wait_base = order.index("wait:base_logprobs")
+    assert order[:first_wait_base].count("submit:base_logprobs") == 2
+    assert order.index("submit:optim_step 1") < order.index("wait:forward_backward 1")
+    assert order.index("submit:save_weights_for_sampler 1") < order.index("wait:save_state 1")
+
+    # Full-parameter clients keep one train() session per slice.
+    full_calls: list[list[TokenRow]] = []
+    client._lora_rank = None
+    client.train = lambda start, steps, loss, rates, *, kl_coef: (  # type: ignore[method-assign]
+        full_calls.append(list(steps[0])) or (base, {})
+    )
+    list(client.train_slices(base, [[[row_a]], [[row_b]]], ImportanceSamplingLoss(), [[1e-4], [5e-5]], kl_coef=0.0))
+    assert len(full_calls) == 2

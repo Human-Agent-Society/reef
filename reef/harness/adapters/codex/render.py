@@ -6,7 +6,7 @@ frontmatter. ``process_skill`` adds it when an evolved skill omits it. A
 command is a skill in the same root (its ``parts``), so it gets the same
 frontmatter.
 
-A release is the plugin ``reef`` in ``plugin/``, in the local marketplace
+A snapshot is the plugin ``reef`` in ``plugin/``, in the local marketplace
 ``reef`` at the root. Codex loads skills only from a plugin it installed,
 and it reads the plugin from a copy in its cache. So ``finalize_render``
 writes the plugin's manifest and the marketplace, and, for a run, what
@@ -29,8 +29,7 @@ import tomli_w
 
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
-from reef.harness.adapters.descriptor import AdapterRenderer
-from reef.harness.tree.render import RenderError
+from reef.harness.adapters.descriptor import AdapterRenderer, RenderError
 
 CONFIG = "codex/config.toml"
 MODELS = "codex/models.json"

@@ -1,2596 +1,681 @@
-HTTP API: inference, feedback, and releases
-===========================================
+HTTP API
+========
 
-Reef serves the provider's own inference routes: OpenAI Chat Completions at
-``/v1/chat/completions``, OpenAI Responses at ``/v1/responses``, and Anthropic
-at ``/v1/messages``. It forwards each
-request to the runtime unchanged. It adds a small set of ``/reef/*`` routes for
-feedback, scenarios, artifacts, and status.
+Use HTTP to call a model, send feedback or manage a deployment. Reef accepts OpenAI Chat Completions, OpenAI Responses
+and Anthropic Messages. Its own operations are under ``/reef/``.
 
-The service accepts request bodies up to 64 MiB so coding agents can send
-large contexts. Record import routes accept request bodies up to 10 MiB.
+This page holds what all routes share, then `every route <#routes>`__ with a link to its entry. `Connect an agent
+<../user-guide/connect-an-agent.rst>`__ walks through a model call and its report. The scripts of a recipe use
+Python in place of these routes: `Recipe script API <recipe-script-api.rst>`__.
 
-For a complete request, receipt, and feedback example, start with the
-`inference and feedback quickstart <../getting-started/quickstart.rst>`__.
-To put the release routes into practice, follow the `agent harness tutorial
-<../user-guide/evolve-your-harness.rst>`__ or the `model weight training guide
-<../user-guide/evolve-your-model.rst>`__.
+A first call
+------------
+
+With `a running Reef <../getting-started/quickstart.rst>`__, this call creates a scenario that serves a model of the
+provider:
 
 .. code:: bash
 
-   export REEF_TOKEN=reef-local
-   curl -f http://127.0.0.1:8900/healthz     # {"ok": true}
+   export REEF_URL=http://127.0.0.1:8900
+   curl -sS -X POST "$REEF_URL/reef/scenarios" \
+     -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+     -d '{"name": "hello-reef", "model": "gpt-4o-mini"}'
 
-Routes
-------
+.. code:: json
 
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| Route                                                                            | Response                                          |
-+==================================================================================+===================================================+
-| ``GET /healthz``                                                                 | readiness; the only unauthenticated route         |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /v1/chat/completions``                                                    | OpenAI-format inference                           |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /v1/responses``                                                           | OpenAI Responses-format inference                 |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /v1/messages``                                                            | Anthropic-format inference                        |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /v1/messages/count_tokens``                                               | count request tokens; recorded like any inference |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios/{scenario}/v1/{route}``                                   | one of the inference routes above, with the       |
-|                                                                                  | scenario in the path instead of a header: served  |
-|                                                                                  | and recorded as the same call to ``/v1/{route}``; |
-|                                                                                  | what a client install's model binding calls       |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios/{scenario}/evaluation/v1/{route}``                        | one of the inference routes above, answered by    |
-|                                                                                  | the scenario's active model and kept by nobody:   |
-|                                                                                  | what a recipe's evaluation rollouts call. The     |
-|                                                                                  | answer has no ``training`` block. 404 for an      |
-|                                                                                  | unknown scenario or one that serves no model      |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios/{scenario}/components/{component}/evaluation/v1/{route}`` | the same, for a candidate of one component of a   |
-|                                                                                  | composed release                                  |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route}``           | one of the inference routes above, answered and   |
-|                                                                                  | recorded by an artifact that the scenario serves  |
-|                                                                                  | beside its active release; 404 for any other      |
-|                                                                                  | artifact. The same prefix with                    |
-|                                                                                  | ``/evaluation/v1/{route}`` makes the same call    |
-|                                                                                  | without a record                                  |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/records``                                                           | import one existing inference or report           |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/records/batch``                                                     | atomically import a batch of records              |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/namespaces/{owner}/data``                                           | create record and artifact items                  |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/namespaces/{owner}/data/trajectories``                              | create trajectory items from JSON Lines           |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/namespaces/{owner}/data/tasks``                                     | create task items from a tar.gz of Harbor tasks   |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/namespaces/{owner}/data``                                            | the owner's items, in arrival order               |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/namespaces/{owner}/data/groups/{key}``                               | the owner's items grouped by a metadata value     |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/namespaces/{owner}/data/{id}``                                       | one item, with its content                        |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/namespaces/{owner}/data/metadata``                                  | patch the metadata of items                       |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``DELETE /reef/namespaces/{owner}/data/{id}``                                    | delete one item                                   |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/namespaces/{owner}/data/{id}/archive``                               | one item to download: a task's files as tar.gz,   |
-|                                                                                  | another item's content as JSON                    |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/namespaces/{owner}/data/imports``                                   | import the files at a URI as items                |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/namespaces/{owner}/data/imports/{id}``                               | the status of one import                          |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/namespaces/{owner}/data/exports``                                   | export items to a tar.gz at a URI                 |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/namespaces/{owner}/data/exports/{id}``                               | the status of one export                          |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/report``                                                            | submit feedback about one or more trajectories    |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/train``                                                             | enqueue one training instruction                  |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios``                                                          | scenario selections and harness adapter           |
-|                                                                                  | adapter                                           |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios``                                                         | create a scenario explicitly                      |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/inference/status``                              | artifact startup state; ``?model=active`` by      |
-|                                                                                  | default                                           |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios/{scenario}/update``                                       | update a scenario's settings                      |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/settings``                                      | read a scenario's settings                        |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/contract``                                      | what this scenario accepts                        |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/records``                                       | retained record metadata                          |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/commits``                                       | compatibility route for operation history         |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/operations``                                    | paginated operation history and selections        |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/records/{record_id}``                           | one retained record and its trace payload         |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/artifacts``                                     | ``{scenario, artifacts}``, newest first           |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/artifacts/{artifact_id}/files``                 | an artifact's file list, or one file with         |
-|                                                                                  | ``?path=``                                        |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios/{scenario}/artifacts``                                    | import a directory as a new artifact              |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios/{scenario}/activate``                                     | make an existing artifact the one that serves     |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios/{scenario}/restore``                                      | restore the complete selection at an earlier step |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios/{scenario}/train-from``                                   | set the artifact a trainer starts its next job or |
-|                                                                                  | step from                                         |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios/{scenario}/serve``                                        | serve an artifact beside the active release       |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios/{scenario}/stop-serving``                                 | stop serving an artifact beside the active        |
-|                                                                                  | release                                           |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/tasks``                                         | the tasks the scenario uses, which trained        |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/jobs``                                          | the scenario's training jobs in the jobs queue    |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios/{scenario}/jobs/{job_id}/cancel``                         | cancel one training job of the scenario           |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/samples``                                       | the scenario's training samples, in store order   |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/sample-processing``                             | the scenario's sample processing tasks and counts |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/sample-processing/{task_id}``                   | one sample processing task of the scenario        |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/buffer``                                        | the samples that the next job trains              |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios/{scenario}/buffer/insert``                                | add samples to the manual buffer; manual mode     |
-|                                                                                  | only                                              |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios/{scenario}/buffer/remove``                                | remove samples from the manual buffer; manual     |
-|                                                                                  | mode only                                         |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/scenarios/{scenario}/evaluations``                                  | evaluate one artifact of a release                |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/evaluations``                                   | artifact evaluations, newest first                |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}``                   | one evaluation: its state and result              |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts``          | the rollouts of one evaluation, as they run       |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``DELETE /reef/scenarios/{scenario}``                                            | remove a scenario; its state is archived          |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/harness``                                                            | the harness tree of the active release, rendered  |
-|                                                                                  | for the adapter, as its source tree, or bound for |
-|                                                                                  | a client install                                  |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``POST /reef/harness/import``                                                    | merge a person's harness files onto the newest    |
-|                                                                                  | head and commit them as a sync                    |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/harness/artifacts``                                                  | harness artifact catalog, oldest first            |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/harness/releases``                                                   | legacy harness operation catalog, oldest first    |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/harness/releases/{step}/page``                                       | one HTML page per catalog step: why, the method's |
-|                                                                                  | summary, what changed, result, the method's       |
-|                                                                                  | notes, setup, chain                               |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/harness/requests/{record_id}/page``                                  | one HTML page per filed harness request: its      |
-|                                                                                  | step's state, then the result; reloads itself     |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/harness/requests/{record_id}/progress``                              | the same reading as JSON: the step's phase, for a |
-|                                                                                  | client with no browser to open the page           |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/harness/releases/{step}/records``                                    | retained raw step file inventory or file body     |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/harness/adapters``                                                   | every harness adapter this process resolves       |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
-| ``GET /reef/status``                                                             | training, serving, and storage state              |
-+----------------------------------------------------------------------------------+---------------------------------------------------+
+   {"scenario": "hello-reef", "owner": "hello-reef", "components": {"records": "artifact:a1"},
+    "artifact_id": "artifact:a1"}
 
-In the split layout, the harness service answers ``GET /reef/harness``,
-``POST /reef/harness/import``, ``GET /reef/harness/releases`` and
-``GET /reef/harness/adapters``; control answers the other harness routes (`Run
-the services in separate processes
-<../user-guide/operate.rst#run-the-services-in-separate-processes>`__).
+- **Base URL.** The default is ``http://127.0.0.1:8900``, which the examples use. ``reef.port`` changes the port.
+- **Bodies.** A request body is one JSON object, and so is a response, except for a file, a page, a stream or an error.
+  A body can hold 64 MiB. A record import can hold 10 MiB, and a recipe source 5 MiB.
+- **Example IDs.** The examples shorten IDs, such as ``artifact:a1`` for an artifact and ``7d21`` for a receipt.
+- **Services.** ``reef serve`` runs every `service <services.rst>`__ in one process. In a deployment that runs them
+  apart, **Served by** in each entry names the services that answer the route.
+
+Authentication
+--------------
+
+Send ``Authorization: Bearer <token>``. A client that cannot send this header sends the token in ``x-api-key``.
+``reef.tokens`` sets the accepted **service tokens** (`Server settings <configuration-settings.rst#server>`__); without
+one, authentication is off. A service token opens every route except the `round routes
+<http-api-recipe-runs.rst#the-round-routes>`__, which take a round token. Give a client a **client token** instead, which
+opens one scenario. Put a gateway in front of Reef for permissions of single users.
+
+``/healthz``, ``/readyz`` and CORS preflights need no token. A missing or wrong token returns 401 ``invalid service
+token``, and so does a credential on a route that it does not open. A client token gets 403 there, with the reason. Reef
+never reads a token from a query.
+
+Five other credentials open fewer routes:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 16 34 50
+
+   * - Credential
+     - Who gets it
+     - What it opens
+   * - Client token
+     - A client, from ``reef token create`` (`reef token create <cli.rst#reef-token-create>`__)
+     - The `client routes <#client-tokens>`__ of one scenario, until the token expires
+   * - Evaluation token
+     - Reef's own evaluation calls
+     - The ``POST`` `evaluation calls <http-api-inference.rst#post-reef-scenarios-scenario-evaluation-v1-route>`__:
+       ``/reef/scenarios/{scenario}/evaluation/v1/*``, and the same path after ``components/{component}`` or
+       ``artifacts/{artifact_id}``
+   * - Round token
+     - Each script of a recipe's round
+     - The `round routes <http-api-recipe-runs.rst>`__ of its scenario, while its round runs the script. The token of
+       ``src`` also opens the ``POST`` calls ``/reef/scenarios/{scenario}/evaluation/v1/*`` of its scenario
+       (`Call the served model <http-api-recipe-runs.rst#call-the-served-model>`__) and
+       ``/reef/scenarios/{scenario}/models/{model}/v1/*`` (`Call a named model
+       <http-api-inference.rst#call-a-named-model>`__)
+   * - Page key
+     - The ``key`` of a returned ``page_path``
+     - The two `harness pages <http-api-harness.rst#get-reef-harness-artifacts-step-page>`__ of one scenario
+   * - Signed URL
+     - A download with ``?signed=1`` returns it
+     - That download, until the URL expires (`archive
+       <http-api-data-items.rst#get-reef-namespaces-owner-data-item-id-archive>`__)
+
+Client tokens
+~~~~~~~~~~~~~
+
+A client token names one scenario and the time at which it expires. It opens these routes for that scenario:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 74
+
+   * - Use
+     - Routes
+   * - Call the model
+     - ``POST /v1/*``, ``POST /reef/scenarios/{scenario}/v1/*``,
+       ``POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/*``
+   * - Report
+     - ``POST /reef/report``
+   * - Read the scenario
+     - ``GET /reef/scenarios/{scenario}/records``, ``/records/{record_id}``, ``/artifacts``, ``/operations``,
+       ``/commits``, ``/contract`` and ``/inference/status``
+
+- **Scenario.** ``/v1/*`` and ``/reef/report`` need one ``x-reef-scenario`` header with the token's scenario. A missing,
+  repeated or other scenario returns 403.
+- **Records.** The token cannot turn recording off: a call with ``x-reef-rollout`` or ``x-reef-client-records-cut``
+  returns 403. As with a service token, a call that is not streamed may have no record when the client disconnects before the
+  answer, though the engine may have done work.
+- **Reads.** The token reads every record of its scenario, also those of other clients. Clients that must not read each other's calls
+  need separate scenarios.
+- **Bound calls.** The call with a binding, ``.../v1/chat/completions/attempt``, needs a service token, as the read of
+  the binding does.
+- **Creation.** The token never creates a scenario: a report to a scenario that does not exist returns 404. An
+  inference replica beside an external router reads the scenario's registration in the artifact store before each call
+  with a client token. It returns 503 when it cannot read it. ``/readyz`` does not check that read.
+- **End.** An expired token returns 401 ``the client token expired``. To end a token earlier, remove the service token
+  that signed it from ``reef.tokens`` (`Give a client a token
+  <../user-guide/production.rst#give-a-client-a-token>`__).
+- **Name.** The token names the scenario, not its creation. It also opens a scenario that is created again with the same
+  name.
 
 Headers
 -------
 
-+-----------------------------------+---------------------------------------------------------+
-| Header                            | Required for                                            |
-+===================================+=========================================================+
-| ``x-reef-scenario``               | inference, report, harness manifest, releases and       |
-|                                   | import. Names the workload a record belongs to.         |
-+-----------------------------------+---------------------------------------------------------+
-| ``Authorization: Bearer <token>`` | every route except ``GET /healthz``, when auth is       |
-|                                   | configured; with no Authorization header, ``x-api-key`` |
-|                                   | carries the token. The evaluation routes also accept    |
-|                                   | the token the service issues the recipe at startup.     |
-+-----------------------------------+---------------------------------------------------------+
-| ``x-reef-artifact-id``            | response only: the artifact that answered inference or  |
-|                                   | supplied the harness tree. To pull a specific harness   |
-|                                   | artifact, use ``?artifact_id=``.                        |
-+-----------------------------------+---------------------------------------------------------+
-| ``x-reef-tag-<name>``             | optional on inference: context stored under             |
-|                                   | ``metadata.tags``; see `Client release tags`_ below.    |
-+-----------------------------------+---------------------------------------------------------+
-| ``x-reef-rollout: 1``             | optional on inference: a call of a rollout that Reef    |
-|                                   | runs itself. It is served like any other call, but no   |
-|                                   | record is kept. The response has no ``training`` block; |
-|                                   | ``x-reef-release-id`` names the artifact that answered. |
-|                                   | The call must not stream (HTTP 400). Only the service   |
-|                                   | token opens it.                                         |
-+-----------------------------------+---------------------------------------------------------+
+Request headers:
 
-Client artifact tags
-~~~~~~~~~~~~~~~~~~~~
+.. container:: config
 
-``x-reef-tag-artifact_id`` identifies the harness artifact installed by the native client.
-Reef stores it under ``metadata.tags`` like any other tag, so a processor can
-read which harness artifact made the call. Older clients can send ``x-reef-tag-release``.
-The tag does not change which artifact
-serves inference, and it does not change the record's ``artifact_id``: the
-record names the artifact that answered. This tag is separate
-from ``x-reef-artifact-id``, the response header that names the model artifact.
+   ``x-reef-scenario`` : string
+       The scenario, when the path does not name it. Model requests, reports, record imports, training requests and
+       harness routes need it (else 400).
 
-Import records for cold-start learning
---------------------------------------
+   ``x-reef-session-key`` : string
+       Your ID of a conversation. It keeps the conversation in one bucket of a `traffic split
+       <http-api-inference.rst#how-a-request-selects-its-artifact>`__. The artifact of the bucket can change: with the
+       weights, or while the artifact has no route and the active one answers.
 
-``POST /reef/records`` accepts an existing inference or report without calling
-an inference provider. It uses the usual Bearer token and ``x-reef-scenario``
-header. Submit one record per request and use a stable ``agent_record_id``:
+       Send the same key on each turn. The record holds its digest in ``metadata.session_key_sha256``.
+       Calls with a key can only extend calls with the same key. Different branches and rewritten histories
+       can still give one conversation several trajectories.
 
-.. code:: bash
+   ``x-reef-tag-<name>`` : string
+       A tag of the inference record, stored in ``metadata.tags``. A recipe can read it. ``x-reef-tag-artifact_id``
+       names the client's harness.
 
-   curl -f http://127.0.0.1:8900/reef/records \
-     -H "Authorization: Bearer $REEF_TOKEN" \
-     -H 'x-reef-scenario: my-agent' \
-     -H 'Content-Type: application/json' \
-     -d '{
-       "agent_record_id": "offline-0001",
-       "request_type": "inference",
-       "payload": {
-         "model": "example-model",
-         "messages": [{"role": "user", "content": "What is 2 + 2?"}],
-         "response": {"choices": [{"message": {"role": "assistant", "content": "4"}}]}
-       }
-     }'
+       A proxy can set ``x-reef-tag-trajectory-scope`` to a stable opaque caller ID. Override client values on
+       every call. The tag partitions trajectory matching within a scenario, including calls with a session key.
+       Without a session key or a valid parent, a scoped call must resend a previous reply immediately after
+       the earlier request. Reef uses the longest such request. If two calls still match, it starts a new path.
+       Calls without either scope or key retain the original prefix and retry rules.
 
-The response is ``{"agent_record_id":"offline-0001","scenario":"my-agent",
-"request_type":"inference"}``. HTTP 200 acknowledges record admission; it does
-not mean a training step has finished. Identical retries return the existing
-receipt, including after capacity eviction; reusing the ID with different content
-returns HTTP 409. Authentication failures return 401 and invalid envelopes,
-report schemas or references return 400. Scenario selection comes only from
-headers; envelope fields other than the three shown above are rejected.
+   ``x-reef-parent`` : string
+       The receipt of the earlier call of the same scenario that this model call follows, stored in ``metadata.parent``
+       of the inference record. Reef links the call to that call when the scope and session match and the
+       earlier request is a prefix. Otherwise it
+       links the call by its messages, as without the header. A recipe can read it as the order of the turns, also when
+       the messages do not continue, such as after an agent rewrote its transcript.
 
-``request_type`` may be ``inference`` or ``report``. Inference payloads follow
-the selected recipe's recorded-input contract: native provider request fields
-with an existing ``response``, or another complete example that its processor
-understands. Import does not run inference or assign the active artifact to
-externally generated examples. Training reads no token IDs or log
-probabilities from an imported record: the training component renders the
-recorded exchange with the model's chat template.
-Reports use the same schema and reference validation as ``POST /reef/report``;
-import referenced inferences first. Training instructions use ``POST /reef/train``.
-To train on ATIF trajectories that are already complete, see `Data items
-<#data-items>`__.
+   ``x-reef-rollout`` : ``1`` or ``true``
+       A call of Reef's own rollouts, without a record. A stream returns 400.
 
-For existing datasets, use the batch endpoint and resumable JSONL importer
-below. Both endpoints accept request bodies up to 10 MiB.
+   ``x-reef-client-records-cut`` : ``1`` or ``true``
+       The client itself appends the record of a stream that it cuts (`POST /reef/records
+       <http-api-records.rst#post-reef-records>`__), such as a gateway that ends the stream with its own text. Reef then
+       keeps no record of a stream that the client cut. It still records a stream that fails for another reason, and a
+       stream that the client cuts while the receipt goes out.
 
-Imported records enter the same scenario storage and wake the same training
-worker as live traffic. Keep the same scenario header when subsequently calling
-``POST /v1/chat/completions``: its records continue through the existing
-processor, with no processor replacement or end-of-dataset signal. A processor
-that needs reward/report feedback still needs it for both imported and live
-records; submit each example's feedback promptly so completed jobs can drain.
-For example, feedback for the imported record can be sent as:
+Response headers:
 
-.. code:: json
+.. container:: config
 
-   {"agent_record_id": "offline-score-0001", "request_type": "report",
-    "payload": {"references": ["offline-0001"], "score": 1.0}}
+   ``x-reef-agent-record-id`` : string
+       The receipt of a model request.
 
-Job size, buffering, retention and training policy remain owned by the selected
-recipe and processor. Uploading can overlap training; this API adds no dataset
-epochs, cold-start completion barrier, or automatic algorithm switch. To start
-chat traffic after cold-start training has finished, use the recipe's progress
-and commit status to determine when its imported examples have been consumed.
+   ``x-reef-artifact-id`` : string
+       The artifact that answered, or the artifact of a harness tree.
 
-Batch imports and resume
-~~~~~~~~~~~~~~~~~~~~~~~~
-
-``POST /reef/records/batch`` accepts ``{"records": [record, ...]}``, where each
-record uses the same three-field envelope as ``POST /reef/records``. The batch
-must contain 1 to 1000 records and fit within the 10 MiB request-body limit.
-All records share the request's scenario, release and tag headers. Put an
-inference before reports that reference it, including within the same batch.
-
-Reef validates the entire batch and persists it in one database transaction.
-Malformed records or missing references return 400; conflicting IDs return
-409. Neither failure persists any new records from the batch. Identical retries
-are accepted, including after training or capacity eviction. Oversized requests return
-413. The response is ``{"records": [receipt, ...]}``, in input order, with the
-same receipt fields as the single-record endpoint. A successful import wakes
-the existing consumer once after commit. Atomicity applies to one request,
-not the entire dataset or subsequent training.
-
-On the user machine, install the standalone ``reef-client`` package; no Reef
-service or training dependencies are needed. For a large local dataset, save
-one envelope per line in an immutable UTF-8 JSONL file. Keep original record IDs
-and report references; the importer does not generate new IDs or convert
-arbitrary dataset schemas.
-
-.. code:: bash
-
-   # Authentication is read from REEF_TOKEN when set.
-   reef-client import records.jsonl --url http://127.0.0.1:8900 --scenario my-agent
-
-The CLI reads incrementally and sends batches limited by both ``--batch-size``
-(default 128 records) and ``--max-batch-bytes`` (default 524288 bytes). Only a
-bounded batch and one look-ahead record are buffered. The defaults are starting
-settings, not throughput guarantees. A single JSONL line must fit the byte
-limit; increase it, below 1048576, for larger records.
-
-Progress is saved to ``records.jsonl.reef-import.json``, or ``--progress PATH``.
-It contains the destination, scenario, source checksum and last acknowledged
-byte offset/count; it contains no token or record payloads. Each invocation
-first hashes the complete file with bounded memory to verify its identity,
-then seeks to the saved offset. The source must remain unchanged during import.
-A local file lock prevents simultaneous use of the same checkpoint.
-
-Run the same command after interruption to continue. Transient connection
-failures and HTTP 408, 429, 500, 502, 503 or 504 are retried up to ``--retries``
-(default 3) with backoff and unchanged IDs. If a reply is lost after commit,
-server deduplication prevents the replayed batch from being inserted again.
-Permanent errors stop without advancing that batch's checkpoint. Earlier
-acknowledged batches remain stored. A modified source or different destination
-requires a separate progress file; existing IDs still deduplicate at the server.
-The reported count includes every acknowledged source row, including retries
-of records already present, and does not count completed training samples.
-
-This importer supports local JSONL on platforms with POSIX file locking, including
-Linux and macOS. Parquet/Hugging Face schema conversion and server-side S3 import
-jobs are not part of this interface. Import completion acknowledges storage;
-use the scenario's training progress before treating cold-start learning as done.
-
-The upload buffer limit does not bound processor memory. Report-based processors
-may retain inference records while waiting for feedback; placing all inferences
-before all reports can therefore build a large in-memory backlog. Where possible,
-place reports close to their referenced inferences. Large-dataset throughput and
-end-to-end memory use require measurement with the selected recipe.
-
-Data items
-----------
-
-Reef keeps the data that scenarios train on as data items, in one data store
-for the deployment (RFC #1028). An item is content and metadata:
-
-- The content is an ATIF trajectory, a Harbor task directory, a record, or a
-  reference to the files of an artifact. It never changes. To change data,
-  create a new item.
-- The metadata is a JSON object. Reef reads ``kind`` (``trajectory``,
-  ``task``, ``record`` or ``artifact``), ``owner``, ``scenarios`` and
-  ``origin``: the scenario that made a record or an artifact. ``kind``,
-  ``owner`` and ``origin`` never change. You can add other keys.
-
-Each item belongs to one owner. The routes have the owner in the path:
-``/reef/namespaces/{owner}/data``. ``scenarios`` maps each scenario that uses
-the item to its split, ``train`` or ``eval``. A trajectory is always
-``train``. An artifact item has no ``scenarios``: a scenario uses it by
-importing it (`Artifact items`_).
-
-The data service answers the data routes. A one-process ``reef serve`` runs
-it with the other services. When the services run in separate processes,
-send the data routes to the data service: control does not answer them (`Run
-the services in separate processes
-<../user-guide/operate.rst#run-the-services-in-separate-processes>`__).
-
-A scenario uses only the items of its owner. A scenario's owner is the
-scenario's name, or the ``owner`` that ``POST /reef/scenarios`` gave when it
-created the scenario. Reef refuses an item that names a scenario of another
-owner. Archiving a scenario does not delete its items. It removes the
-scenario from their ``scenarios``, except from the record items that the
-scenario made.
-
-Training reads the items in the scenario's sample store: Reef copies each item
-that a scenario uses into it, and removes the copy when the item leaves the
-scenario. Each trajectory counts as one sample toward ``job_samples`` and
-``buffer_size``. Job data takes the samples in the order they joined the
-scenario. A train task trains like a trajectory. In ``sft`` it trains only in
-``manual`` mode, for an instruction that gives the job's parameters (see
-`Manual training <#manual-training>`__). For the recipe side, see `Uploaded
-trajectories <../developer-guide/processors.rst#uploaded-trajectories>`__.
-
-After each write that adds items to a scenario or removes them, the data
-service asks control to sync the scenarios that the write touched. It waits up
-to 30 seconds for the syncs. Each create, update and delete response has
-``synced``: true when every sync ended, false when one still waits. A sync that
-waits runs when control takes it, or when the scenario loads.
-
-Create trajectory items
-~~~~~~~~~~~~~~~~~~~~~~~
-
-Send trajectories as JSON Lines to ``POST
-/reef/namespaces/{owner}/data/trajectories`` with ``Content-Type:
-application/x-ndjson`` (or ``application/jsonl``). Each line is one ATIF
-document, and Reef skips blank lines. A document must have an ``ATIF-v``
-``schema_version``, an ``agent`` object, one or more steps, and a
-``session_id``, which is the item's ID. One request holds 1 to 1000
-trajectories, two of which never share a ``session_id``, and at most 10 MiB.
-The query parameter ``metadata`` is the JSON metadata of every trajectory of
-the request; its ``kind`` is ``trajectory``:
-
-.. code:: bash
-
-   curl -f "http://127.0.0.1:8900/reef/namespaces/my-agent/data/trajectories" \
-     --get --data-urlencode 'metadata={"scenarios": {"my-agent": "train"}}' \
-     -X POST \
-     -H "Authorization: Bearer $REEF_TOKEN" \
-     -H 'Content-Type: application/x-ndjson' \
-     --data-binary @trajectories.jsonl
-
-The response has status 201: ``{"owner", "items": [{"id", "sequence",
-"digest", "metadata"}], "synced"}``. Reef stores all of the items in one transaction,
-or none. An identical retry changes nothing. The same ID with other content
-returns 409. A line that is not an ATIF document returns 400 and names the
-line. ``POST /reef/namespaces/{owner}/data`` refuses a trajectory; it creates
-record items only.
-
-Before Reef stores the items, it checks each scenario that they name. The
-scenario must have the owner, and its recipe must train on the items:
-
-- A trajectory needs a recipe that accepts uploaded trajectories, and the
-  recipe must turn it into a training sample. The SFT recipe trains every
-  agent turn, except the steps marked ``is_copied_context: true`` (`SFT
-  <../user-guide/recipes/sft.rst#train-on-whole-conversations>`__). This
-  check is structural; the training component renders the trajectory with
-  the model's chat template when a job trains it, and leaves out one that
-  cannot render.
-- A task in the ``train`` split needs a recipe that trains imported tasks
-  (``Sample2Job.accepts_imported_tasks``), such as ``sft``, the
-  generated-task recipe, or harness evolution that runs offline (`Offline runs
-  on uploaded tasks
-  <../user-guide/evolve-your-harness.rst#offline-runs-on-uploaded-tasks>`__).
-  The ``eval`` split takes tasks for any recipe,
-  because an `artifact evaluation <#evaluate-an-artifact>`__ runs them.
-
-A refusal returns 400, names the item, and stores nothing. Reef checks a
-scenario that does not exist yet when the scenario opens.
-
-Create task items
-~~~~~~~~~~~~~~~~~
-
-Send a gzip-compressed tar archive to ``POST
-/reef/namespaces/{owner}/data/tasks`` with ``Content-Type:
-application/gzip``. Each top-level entry is one Harbor task directory, named
-by its task name: a lowercase letter or a digit, then lowercase letters,
-digits, ``.``, ``_`` and ``-``. The task name is the item's ID. The query
-parameter ``metadata`` is the JSON metadata of every task of the archive:
-
-.. code:: bash
-
-   tar -czf tasks.tar.gz -C /data/benchmark/tasks sum-391 sort-17
-   curl -f "http://127.0.0.1:8900/reef/namespaces/my-agent/data/tasks" \
-     --get --data-urlencode 'metadata={"scenarios": {"my-agent": "train"}}' \
-     -X POST \
-     -H "Authorization: Bearer $REEF_TOKEN" \
-     -H 'Content-Type: application/gzip' \
-     --data-binary @tasks.tar.gz
-
-The response is the same as for trajectory items, in name order. Reef
-returns:
-
-- 400, and stores nothing, for an archive that is not tar.gz, a link or a
-  device in it, a path outside its task directories, a file at the top level,
-  a name that is not a task name, more than 1000 tasks or 10,000 entries, more
-  than 256 MiB unpacked, a directory that Harbor's task loader refuses, or
-  metadata that is not a JSON object of kind ``task``;
-- 413 for a body larger than 256 MiB;
-- 409, and stores nothing, for a task name that the owner holds with other
-  files. To change a task, give it a new name;
-- 415 for another content type.
-
-Record items
-~~~~~~~~~~~~
-
-Reef makes a record item from each inference call and report of a scenario.
-A training instruction gets no item. The item belongs to the scenario's
-owner:
-
-- Its ID is ``<scenario>/<agent_record_id>``.
-- Its content is ``{"agent_record_id", "request_type", "payload",
-  "created_at", "references", "artifact_id"}``: the record as the scenario
-  stores it.
-- Its metadata is ``{"kind": "record", "scenarios": {"<scenario>": "train"},
-  "origin": {"scenario", "artifact_id"}}``. ``artifact_id`` names the artifact
-  that answered the call, or is null when the record names none.
-
-New record items store ``artifact_id`` directly. Older archives containing
-``artifact_ref`` remain readable and retain their original content hashes.
-When copying an old record, Reef uses its recorded component ID when present.
-Older ``origin.release_id`` input is accepted but adds no public identity.
-
-The data service makes the items after the records are stored, so an item
-can arrive a short time after its record. When a scenario loads for the first
-time after an upgrade, the data service also makes items from its older
-records, in pages. The scenario serves while it copies them.
-
-The scenario that made a record trains on its own record store, as before.
-To train another scenario of the same owner on a record, add that scenario to
-the item's ``scenarios``. Reef then appends a copy of the record to the other
-scenario's record store, with the item ID as its record ID. Each reference
-``x`` of a report becomes ``<origin scenario>/x``, so add a report together
-with the inferences that it references. The copy is not the other scenario's
-own traffic: its recipe decides whether it trains on it. For example, ``sft``
-trains on it, and an on-policy recipe skips an inference that another runtime
-load served.
-
-A record store keeps what it holds. When an item leaves a scenario that
-holds its copy, the copy stays and can still train. The scenario that made a
-record always uses its item: a patch that removes it returns 400.
-
-You can also create record items with ``POST /reef/namespaces/{owner}/data``,
-for example records that you keep from an older system. The content must have
-the keys above, ``request_type`` must be ``inference`` or ``report``, and the
-ID must be ``<origin scenario>/<agent_record_id>``. Otherwise Reef returns 400.
-
-Artifact items
-~~~~~~~~~~~~~~
-
-The artifact items of an owner are its artifact library: the artifacts of all
-of its scenarios, also of scenarios in other deployments that share the data
-store, and artifacts whose files you stored yourself. An artifact item is a
-reference. Its content says where the files are; the files stay there. The
-content is ``{source_uri, kind, component}``:
-
-- ``source_uri``: the directory of the files, as an import reads it (`Import
-  an artifact`_), or null when there is none.
-- ``kind``: the artifact's kind, such as ``model`` or ``model_adapter``, or
-  null.
-- ``component``: the component of the scenario that made the artifact, or null
-  for your own item.
-
-Use the item's ``origin.artifact_id`` to identify a Reef artifact. Older items
-may include ``content_id``; readers accept that field but do not use it as an
-artifact identity. New writes discard it. A retry of an older item preserves
-its original content and digest when every other content field matches.
-
-The data service makes an item for each artifact that a scenario lists
-(``GET /reef/scenarios/{scenario}/artifacts``), after each commit. Its ID is
-``<scenario>/<artifact_id>``, and its ``origin`` is ``{scenario, artifact_id}``.
-Its ``source_uri`` comes from the artifact backend: a backend
-that keeps releases where other deployments can read them, such as an object
-store, gives the URI of the release's directory. The built-in ``git_lfs``
-backend gives none, so its items have a null ``source_uri``.
-
-To add files that you stored, such as an upload to an S3 prefix, create an
-item with ``POST /reef/namespaces/{owner}/data``, ``metadata`` ``{"kind":
-"artifact"}`` and no ``origin``. Its content needs a ``source_uri`` and a null
-``component``.
-
-To use an artifact item in a scenario, import it:
-``POST /reef/scenarios/{scenario}/artifacts`` with ``{"item": "<id>"}``. The
-scenario must belong to the item's owner. Reef reads the item's
-``source_uri`` and imports the files as a new artifact of the scenario; the
-import's ``source`` names the item. An item without a ``source_uri`` returns
-400. A new scenario can also start from an artifact item: see `Create a
-scenario`_.
-
-Read, query, update and delete items
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-- ``GET /reef/namespaces/{owner}/data?kind=&scenario=&after=&limit=&content=``
-  lists the owner's items in the order they arrived: ``{"owner", "items",
-  "next"}``. ``kind`` and ``scenario`` filter the items. ``after`` is the
-  ``sequence`` of the last item of the previous page, 0 by default. ``limit``
-  is 1 to 1000, 1000 by default. ``next`` is the ``after`` of the next page,
-  or null after the last item. With ``content=1``, each item has its
-  ``content``, as a read of the item gives it; the default ``content=0``
-  leaves it out. Use it with ``kind=artifact`` to read the artifact library's
-  kinds and sources in one page; a page of trajectories with content can be
-  large.
-- ``GET /reef/namespaces/{owner}/data/groups/{key}?kind=&before=&limit=``
-  groups the owner's items of ``kind`` by the string under ``key`` in their
-  metadata, for example the trajectories of each uploaded file by
-  ``set_id``: ``{"owner", "groups", "next"}``. Each group is ``{"value",
-  "item_count", "first_sequence", "last_sequence", "metadata"}``. ``value`` is
-  null for the items without a string under ``key``. ``metadata`` is that of
-  the group's first item. The groups come newest first, by
-  ``first_sequence``. ``kind`` is required. ``key`` is 1 to 64 letters, digits
-  and underscores. ``before`` returns only the groups whose
-  ``first_sequence`` is lower. ``limit`` is 1 to 1000, 1000 by default.
-  ``next`` is the ``before`` of the next page, or null after the last group.
-  To read the items of one group, page with ``after`` from its
-  ``first_sequence`` and stop after its ``last_sequence``.
-- ``GET /reef/namespaces/{owner}/data/{id}`` returns one item with its
-  ``content``. A task's ``content`` is null.
-- ``POST /reef/namespaces/{owner}/data/metadata`` takes ``{"ids": [...],
-  "patch": {...}}``. Reef applies the JSON merge patch (RFC 7386) to the
-  metadata of each item, all or none. A null value removes a key. For
-  example, ``{"scenarios": {"my-agent": null}}`` removes the items from
-  ``my-agent``, and ``{"scenarios": {"my-agent": "eval"}}`` moves tasks to the
-  ``eval`` split. Reef checks the new uses as for a create call. A patch that
-  changes ``kind``, ``owner`` or ``origin`` returns 400. The response is
-  ``{"owner", "items", "synced"}``, without content.
-- ``DELETE /reef/namespaces/{owner}/data/{id}`` deletes one item and returns
-  ``{"owner", "id", "deleted": true, "synced"}``. The scenarios that used a
-  trajectory or a task lose its copy. A record stays in each record store that
-  holds it. The item of an artifact that a scenario made returns 400 while
-  the scenario exists, because the next copy would make it again.
-
-An unknown ID returns 404. A deployment without a data store returns 503.
-An item that leaves a scenario keeps its train counts there, so ``auto`` does
-not train it again if it comes back.
-
-``GET /reef/scenarios/{scenario}/tasks`` returns ``{"scenario", "tasks":
-[{"name", "split", "files_digest", "trained"}]}``: the tasks that the
-scenario uses, in the order they joined it. ``trained`` is true once a
-committed task job of any trainer of the scenario trained the task.
-
-Two GET routes come before the item routes, because an item ID can hold
-``/``. A GET of ``.../data/<id>/archive`` downloads the item ``<id>``, and a
-GET of ``.../data/imports/<x>`` or ``.../data/exports/<x>`` reads a transfer.
-So GET cannot read an item whose ID ends in ``/archive``, or whose ID is
-``imports/<x>`` or ``exports/<x>`` with ``<x>`` one path segment. Give such
-items other IDs.
-
-Download an item
-~~~~~~~~~~~~~~~~
-
-``GET /reef/namespaces/{owner}/data/{id}/archive`` downloads one item as an
-attachment, named after the last segment of its ID:
-
-- A task downloads as ``<name>.tar.gz`` (``application/gzip``), with its files
-  in the directory ``<name>``.
-- Another item downloads as ``<name>.json`` (``application/json``): its
-  content.
-
-An unknown ID returns 404. To let a browser or another service download the
-item without the token, ask for a `signed download URL
-<#signed-download-urls>`__.
-
-Import and export items
-~~~~~~~~~~~~~~~~~~~~~~~
-
-An import stores the files at a URI as items of the owner. An export writes
-items of the owner to a tar.gz at a URI. Each runs in the background on a
-data service worker:
-
-- ``POST /reef/namespaces/{owner}/data/imports`` and ``POST
-  /reef/namespaces/{owner}/data/exports`` start one and return 202 with its
-  status. A body that is not valid returns 400.
-- ``GET /reef/namespaces/{owner}/data/imports/{id}`` and ``GET
-  /reef/namespaces/{owner}/data/exports/{id}`` read the status. An unknown
-  ID, or the ID of another owner's transfer, returns 404.
-
-The status is ``{"id", "kind", "state", "request", "result", "error"}``:
-
-- ``kind`` is ``data_import`` or ``data_export``.
-- ``state`` is ``queued``, ``assigned``, ``running``, ``finished`` or
-  ``failed``.
-- ``request`` is the body that started the transfer.
-- ``result`` is set when the transfer finished: ``{"items"}``, the item count,
-  for an import, and ``{"items", "bytes"}`` for an export.
-- ``error`` tells why a run failed.
-
-An import body is ``{"uri", "metadata"}``. Every item gets ``metadata``, whose
-``kind`` is ``task`` or ``trajectory``. The data service reads the URI with
-the readers of `artifact imports <#import-an-artifact>`__: ``hf://``,
-``s3://``, ``file://`` and the schemes that ``storage.artifact-sources``
-adds. It finds the items as follows:
-
-- ``task``: when the URI's root holds ``task.toml``, the root is one task,
-  named after the last segment of the URI's path. Otherwise each directory
-  directly under the root that holds ``task.toml`` is one task, named after
-  the directory.
-- ``trajectory``: each ``*.jsonl`` file at the root holds one ATIF document a
-  line, as the upload takes them. Each document's ``session_id`` is its item
-  ID; two documents of the import never share one. Reef stores the items in
-  transactions of at most 1000, so an import that fails can leave the items of
-  its earlier transactions. Reef reads no other file.
-
-The import checks and stores the items as the create routes do. It does not
-wait for the syncs of the scenarios that it touched.
-
-.. code:: bash
-
-   curl -f http://127.0.0.1:8900/reef/namespaces/my-agent/data/imports \
-     -H "Authorization: Bearer $REEF_TOKEN" \
-     -H 'Content-Type: application/json' \
-     -d '{"uri": "s3://my-bucket/benchmark/tasks/",
-          "metadata": {"kind": "task", "scenarios": {"my-agent": "eval"}}}'
-
-An export body is ``{"uri"}`` and one of these selections:
-
-- ``ids``: 1 to 1000 item IDs. An unknown ID fails the export.
-- ``kind`` and ``scenario``, each optional: the items that match, as for the
-  list route. With neither, the export writes every item of the owner.
-
-The archive holds ``manifest.jsonl``, one line ``{"id", "kind", "metadata",
-"path"}`` for each item, in export order. The content of a trajectory or a
-record is at ``items/<n>.json``, and the files of a task are under
-``items/<n>/``, where ``<n>`` counts the items from 0. The export writes these
-URIs:
-
-- ``file:///absolute/path``: a new file on the data service's machine. The
-  parent directory must exist. The export never replaces a file: when the file
-  exists, the export fails.
-- ``s3://bucket/key``: one object, written with boto3's standard credentials.
-  It needs the ``s3`` extra (``uv pip install 'reef-infra[s3]'``).
-
-Another scheme fails the export.
-
-Signed download URLs
-~~~~~~~~~~~~~~~~~~~~
-
-Add ``?signed=1`` to ``GET /reef/namespaces/{owner}/data/{id}/archive`` or to
-``GET /reef/scenarios/{scenario}/artifacts/{artifact_id}/files`` (`Artifacts`_)
-to get a URL that opens the download without the token. The response is
-``{"url", "expires_at"}``:
-
-- ``url`` is the path and query of the download on the same service. It
-  carries ``expires`` and a ``signature``, which Reef computes from the token
-  that the request presented.
-- ``expires_at`` is the time, in Unix seconds, after which the URL returns 401.
-
-``expires_in`` sets the life of the URL in seconds: 1 to 86400, 3600 by
-default. Another value returns 400. Send the URL with GET and without an
-Authorization header. It keeps the request's ``path`` and ``component``
-queries, and it opens only that download: another path, or another ``path`` or
-``component`` query, returns 401. When the service no longer accepts the token that
-signed it, the URL returns 401. A service without tokens returns the URL
-without a signature, because the download needs none.
-
-Choose the samples that train
------------------------------
-
-Every training sample of a scenario is in its sample store: the uploaded
-trajectories, the imported tasks, and the samples that a trainer's record
-stages made. ``GET /reef/scenarios/{scenario}/samples`` lists them in store
-order, at most ``limit`` (default and maximum 1000) after the sequence
-``after`` (default 0):
-
-.. code:: json
-
-   {"scenario": "my-agent", "next": null, "samples": [
-     {"sample_id": "trajectory-0001", "sequence": 1, "kind": "trajectory", "split": "train",
-      "component": null, "group": null, "train_counts": {}},
-     {"sample_id": "report-17:0", "sequence": 2, "kind": "trajectory", "split": "train",
-      "component": "", "group": null, "train_counts": {"": 1}}]}
-
-``component`` is the trainer that made the sample from records (``""`` for the
-only trainer of a scenario), or ``null`` for an upload or an imported task.
-Samples that share a ``group`` train together. ``train_counts`` holds, for each
-trainer, the number of committed jobs that trained the sample. ``next`` is the
-``after`` of the next page, or ``null`` after the last one.
-
-``GET /reef/scenarios/{scenario}/buffer`` returns the buffer: the samples that
-the next job trains, in store order, with the trainer's ``training_mode``. In
-``auto`` it is the buffer that the pipeline computes; in ``manual`` it is the
-manual buffer. Each sample has ``sample_id``, ``kind``, ``group``,
-``component``, the trainer's ``train_count``, and ``stale``, true when the
-staleness check finds the data of a record sample too many artifacts behind.
-A scenario of several components needs ``?component=<name>``.
-
-In ``manual``, ``POST /reef/scenarios/{scenario}/buffer/insert`` adds samples
-to the manual buffer, and ``POST /reef/scenarios/{scenario}/buffer/remove``
-removes them. Both take ``{"sample_ids": [...]}``, 1 to 1000 IDs, and an
-optional ``component``, and return the buffer as the ``GET`` does:
-
-.. code:: bash
-
-   curl -sS http://127.0.0.1:8900/reef/scenarios/my-agent/buffer/insert \
-     -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-     -d '{"sample_ids": ["trajectory-0001", "report-17:0"]}'
-
-- Both return 409 while the trainer trains in ``auto``.
-- An insert returns 400, and changes nothing, for an ID that the store does
-  not hold, a sample that the trainer cannot train (an eval or an imported
-  task, an upload that its recipe does not take, another trainer's sample),
-  or samples of another kind than the buffer's: the buffer holds trajectories
-  or tasks, not both.
-- A sample that trained before can be inserted again; it trains again.
-  Staleness does not remove a sample from the manual buffer: remove a stale
-  sample by hand.
-
-The next instruction trains the whole manual buffer, and its commit removes
-the trained samples from it in the same transaction.
-
-Evaluate an artifact
---------------------
-
-Use these routes to score one artifact of a scenario on the scenario's eval
-tasks. An artifact is one component of one of the scenario's artifacts, such
-as the ``weights`` of a model checkpoint. A policy is a harness and a model,
-and the artifact is one side of it, so the request configures the other side.
-Reef runs the rollouts itself and stores the result with the scenario. The
-evaluation never changes what the scenario serves, and its model calls are not
-records. A scenario can also hold settings that Reef evaluates each new
-artifact with (`Automatic evaluation`_).
-
-This version evaluates a model artifact (a ``model`` or ``model_adapter``
-component) with a Harbor agent, on a runtime that serves any artifact on
-request: the Tinker runtime. Reef refuses a harness artifact, a model artifact
-on another runtime, and a scenario whose artifacts also hold a harness, with
-400.
-
-First create the tasks as task items in the scenario's ``eval`` split
-(`Create task items <#create-task-items>`__). Then start the evaluation:
-
-.. code:: bash
-
-   curl -f http://127.0.0.1:8900/reef/scenarios/my-agent/evaluations \
-     -H "Authorization: Bearer $REEF_TOKEN" \
-     -H 'Content-Type: application/json' \
-     -d '{"artifact_id": "8f3c...", "harness": {"name": "terminus-2"}, "rollouts_per_task": 2}'
-
-The body takes these fields:
-
-- ``artifact_id`` (required): one of the scenario's artifacts, by the
-  ``artifact_id`` that ``GET /reef/scenarios/{scenario}/artifacts`` lists.
-- ``component``: the component to evaluate. Leave it out when the artifacts
-  hold one component with a kind.
-- ``harness``: the Harbor agent that runs a model artifact. ``{"name":
-  "terminus-2"}`` runs Reef's default terminus-2 configuration. Any other
-  agent is its whole Harbor configuration, with ``{model}``, ``{base_url}``
-  and ``{api_key}`` where Reef fills them in, as the Tinker job parameter
-  ``rollout.agent`` takes it.
-- ``model``: the model binding that a harness artifact runs on. A request
-  sets exactly one of ``harness`` and ``model``.
-- ``task_names``: the eval tasks to run. Leave it out to run every eval task.
-- ``rollouts_per_task``: the rollouts of each task, 1 by default.
-- ``environment``: the Harbor environment type, ``docker`` by default.
-
-The answer is 202 with the stored evaluation, whose ``state`` is ``running``.
-``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}`` returns it as
-it runs and after it ends:
-
-.. code:: json
-
-   {"evaluation_id": "1d0e...", "state": "finished",
-    "request": {"artifact_id": "8f3c...", "component": "weights", "harness": {"name": "terminus-2"},
-                "model": null, "task_names": [], "rollouts_per_task": 2, "environment": "docker"},
-    "created_at": 1793169552.2, "finished_at": 1793169840.7,
-    "policy_evaluation": {"harness": {"base": "terminus-2", "plugin": {}},
-                          "model": {"name": "Qwen/Qwen3-8B", "adapter": "tinker://.../sampler"},
-                          "scores": [{"task": "sum-391", "scores": [1.0, 0.0]}]},
-    "mean_score": 0.5, "error": null}
-
-``state`` is ``queued``, ``running``, ``finished`` or ``failed``. A finished
-evaluation holds its ``policy_evaluation``: the harness and the model that its
-rollouts ran, and each rollout's score by task (see `Rollout
-<glossary.rst#rollout>`__). A failed one holds its ``error``. An evaluation
-that was queued or running when the service stopped reads as ``failed``; Reef
-does not resume it. ``GET /reef/scenarios/{scenario}/evaluations`` lists the
-evaluations, newest first, at most ``limit`` (50 by default).
-
-``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts``
-shows the progress of an evaluation while it runs. It answers ``{scenario,
-evaluation_id, rollouts}``: each rollout in task and repeat order, as
-``{task, task_index, repeat, state, attempt_count, score, error}``.
-
-- ``state`` is the rollout's state in the evaluations queue: ``queued``,
-  ``assigned``, ``running``, ``finished`` or ``failed``.
-- ``score`` is the rollout's score once it finished, else null.
-- ``error`` is the reason that a failed rollout failed, else null.
-
-An unknown evaluation returns 404.
-
-Reef returns:
-
-- 400, and runs nothing, for a request that the scenario cannot run: an
-  unknown field or task, the wrong side configured, a component that is no
-  side of a policy, an artifact or a runtime that this version refuses, or no
-  eval task;
-- 404 for an unknown scenario, artifact or evaluation.
-
-Reef sets no limit on the evaluations that run at once: the evaluations queue
-holds the rollouts that wait.
-
-Automatic evaluation
-~~~~~~~~~~~~~~~~~~~~
-
-``POST /reef/scenarios/{scenario}/update`` with ``artifact_evaluation`` stores
-the settings that Reef evaluates each new artifact of the scenario with. The
-settings are the body of an evaluation request without ``artifact_id``:
-
-.. code:: bash
-
-   curl -f http://127.0.0.1:8900/reef/scenarios/my-agent/update \
-     -H "Authorization: Bearer $REEF_TOKEN" \
-     -H 'Content-Type: application/json' \
-     -d '{"artifact_evaluation": {"harness": {"name": "terminus-2"}, "rollouts_per_task": 2}}'
-
-Reef checks the settings against the scenario's active artifact, as it checks
-a request, but the eval tasks may still be missing. The answer holds the
-stored settings, or 400 for settings that the scenario cannot run. Send
-``"artifact_evaluation": null`` to stop the automatic evaluations.
-
-Each training step that publishes a checkpoint is a new artifact. Reef then
-stores an evaluation of it in the ``queued`` state and runs it when fewer than
-two evaluations run. The evaluations routes list it like any other. An
-automatic evaluation that cannot run, for example because the eval split holds
-no task, is not stored; the service logs why.
-
-Manual training
----------------
-
-``POST /reef/train`` queues one training instruction for a scenario in
-``data.training_mode: manual``; in harness evolution, every method takes it.
-An instruction is not a record: it waits in the deployment's instructions queue
-until a training commit consumes it, and the commit keeps it in its
-``training_request`` metrics. It takes the user's ``text``,
-originating ``session`` and ``artifact_id``. These fields identify the session
-and release the request came from. The backend operates on the current
-committed state; it does not restore the originating release. The API
-requires no inference receipts or score.
-
-A request may also carry ``requires``: what the change needs where the
-harness runs, at most 8 ``{name, kind, check, prompt}`` items, default none.
-``kind`` is one of these:
-
-- ``permission``: an OS permission the person grants.
-- ``env``: a variable the person sets. The extension reads it from the
-  environment, and its value never enters a request or the tree.
-- ``service``: an account or endpoint the person connects.
-- ``binary``: a program the person installs. Its ``name`` is the program,
-  looked for on the PATH.
-
-``name`` matches ``^[A-Za-z0-9][A-Za-z0-9._-]*$``, and the pages list the
-item under it. ``check`` is optional. For ``env`` it is the variable name;
-for the other kinds it is a shell command whose exit status zero means
-satisfied. For ``env`` the variable named (the check, else the name) is a
-shell identifier, ``^[A-Za-z_][A-Za-z0-9_]*$``. ``prompt`` is optional: one
-sentence telling the person what to enter or grant, at most 200 characters,
-stripped and dropped when blank; the pages show it beside the item. The
-credential and directive screens run over every ``name``, ``check`` and
-``prompt`` as they run over ``text``, with the same HTTP 400 and a reason
-that names the rule. A malformed list is HTTP 400 naming the first bad item.
-
-The method may add items of its own (an extension that reads a variable,
-say) in its step's result. The backend runs the same credential and directive screens
-over each added item, and merges the ones that pass by name after the
-person's items into the commit's ``training_request.requires``, so the
-releases row and the manifest carry what the person named and what the change
-added. An added item with a person's item's name is dropped: the person's copy
-wins. ``training_request.refused_requires`` lists each item a screen refused
-as ``{"item": <the item as written>, "reason": "..."}``; the key is absent
-when nothing was refused. A step whose merged list holds more than 8 items is
-skipped. Reef never runs a check: the
-client runs the checks where the harness runs, after the person read them.
-
-The two modes differ in what starts a step and what it trains. ``auto``, the
-default, trains on traffic when the buffer holds ``job_samples`` samples, and
-refuses an instruction with HTTP 400. ``manual`` starts a step only for an
-instruction, oldest first, one per step. The step trains the manual buffer:
-the samples that a client chose (`Choose the samples that train
-<#choose-the-samples-that-train>`__), whatever ``job_samples``. New samples do
-not join the manual buffer by themselves, in any recipe:
-
-- A weight recipe waits until the manual buffer holds a sample, then trains
-  the whole buffer. The instruction is the request to train; its ``text``
-  goes into the commit's ``training_request`` metrics.
-- Harness evolution runs the instruction at once, with the traces of the
-  manual buffer, possibly none. The method reads the request next to them.
-
-A weight recipe's instruction can set the parameters of its training job with
-``parameters``, a JSON object of at most 16 KiB. Reef merges it into the
-recipe's parameters for the kind of the buffer's samples: nested objects merge
-key by key, and every other value of the instruction wins, lists included. An
-instruction cannot remove a key that the recipe sets. Reef does not read them: the
-training component checks them, as it checks the recipe's. A refused job fails
-the instruction with the component's reason. For example, after an SFT job on
-uploaded trajectories, put uploaded train tasks in the manual buffer and run an
-RL job on them:
-
-.. code:: bash
-
-   curl -sS http://127.0.0.1:8900/reef/train \
-     -H "Authorization: Bearer $REEF_TOKEN" \
-     -H "x-reef-scenario: coding" \
-     -H "Content-Type: application/json" \
-     -d '{"agent_record_id":"rl-001","text":"RL on the uploaded tasks","session":"session-1","artifact_id":"artifact-1",
-          "parameters":{"method":{"objective":"task_group"},"rollout":{"rollouts_per_task":4}}}'
-
-The Tinker component takes ``method``, ``scheduling``, ``batch_size``,
-``learning_rate``, ``kl_coef``, ``save_interval`` and ``rollout``; ``rollout``
-only on a job of tasks. Slime takes ``method``, ``scheduling`` and
-``save_interval``, and trains no tasks.
-
-.. code:: bash
-
-   curl -sS http://127.0.0.1:8900/reef/train \
-     -H "Authorization: Bearer $REEF_TOKEN" \
-     -H "x-reef-scenario: coding" \
-     -H "Content-Type: application/json" \
-     -d '{"agent_record_id":"change-001","text":"Add a skill that runs tests before answering", "session":"session-1", "artifact_id":"artifact-1"}'
-
-The response is ``{agent_record_id, scenario, request_type: "train"}``,
-plus ``page_path``, the request's page with the query a browser opens it by
-(see Request page).
-An optional top-level ``agent_record_id`` names the instruction: an identical
-resend returns the queued instruction, and the same ID with another body is
-HTTP 409. HTTP 200 acknowledges durable acceptance, not successful training. Requests
-are executed one at a time by the normal training worker; later requests
-do not change a step already in flight. A step that fails with an
-instruction (a method error, for one) is not retried: the next step
-consumes the instruction with a committed row whose ``skipped`` reads
-``instruction failed`` and whose ``error`` carries the failure, and the
-queue moves on. Send the instruction again to run it again. That row
-consumes the instruction alone: the units that rode beside it
-stay held for the next job, so no failing trace is consumed unread. The
-``evolution.max_steps`` and ``evolution.max_failure_streak`` budgets count
-every step, instruction steps included, and stop automatic steps only; an
-instruction still runs past them. The existing evaluation and publication
-rules still determine whether the result becomes served.
-``GET /reef/status`` reports ``training_mode``. Processors that take
-instructions also report ``buffered_requests`` (the instructions that the
-trainer holds since its last step) and ``pending_instructions`` (accepted
-instructions that no commit consumed yet, read from the queue).
-Committed step metrics include ``training_request`` with the instruction
-id, text, session, release id and ``requires``; the releases row of a step
-that answered a request carries, for example:
-
-.. code:: json
-
-   {"training_request": {"id": "change-001", "text": "Text me when the run is blocked",
-                         "session": "session-1", "artifact_id": "artifact-1",
-                         "requires": [{"name": "TWILIO_SID", "kind": "env", "check": "TWILIO_SID",
-                                       "prompt": "The Twilio account SID"}]}}
-
-The method also says what its step did. The commit metrics keep its summary
-as ``method_summary``, plain text, and its notes as ``method_notes``, the
-JSON object it returned. Reef clips their long text and redacts
-credential-shaped literals in them, and never reads them to decide. Each is
-present only when the method returned it non-empty, and each method chooses
-its own note keys.
-
-An optional ``client`` reports the requesting machine, so a method builds
-for it rather than for the sandbox it evaluates in: ``platform``,
-``arch`` and ``release`` (short words) and ``commands``, a map of command
-names to whether each is on the machine's PATH (at most 64). A client fills
-``commands`` by looking each name up on the PATH; it runs nothing.
-It only informs the method: what does not fit that shape is dropped, never
-a reason to refuse the request, and ``training_request.client`` carries what
-was kept.
-
-Supply ``agent_record_id`` to retry safely: an identical request is accepted
-without another step, including after capacity eviction; reusing the id with
-different content returns HTTP 409. Without it, each submission gets a fresh
-id. Empty text, text longer than 4000 characters, missing or non-string
-session/release fields, or a request to an ``auto`` scenario returns HTTP 400.
-Text that carries a credential shaped literal or an instruction override
-phrasing is refused with HTTP 400 and a reason that names the rule, never
-the text; nothing is stored. The scenario must exist: an unknown scenario
-answers HTTP 404 and creates nothing, whatever the implicit-scenario-creation
-setting says. The normal bearer authentication applies.
-
-Scenarios
----------
-
-A scenario isolates the records, trainer, and release chain for one workload.
-Create it with ``POST /reef/scenarios`` before you send inference requests to
-it. An inference request never creates a scenario: for an unknown scenario, it
-answers HTTP 404. The first report or imported record carrying a new
-``x-reef-scenario`` also creates the scenario, and a harness install without
-``x-reef-scenario`` creates one with a generated name. Reef creates every scenario with
-the deployment's configured recipe. Requests never select a recipe.
-
-.. code:: bash
-
-   curl -sS -X POST http://127.0.0.1:8900/reef/scenarios \
-     -H "Authorization: Bearer $REEF_TOKEN" \
-     -H "Content-Type: application/json" \
-     -d '{"name": "hello-reef"}'
-
-   curl -sS -i http://127.0.0.1:8900/v1/chat/completions \
-     -H "Authorization: Bearer $REEF_TOKEN" \
-     -H "x-reef-scenario: hello-reef" \
-     -H "Content-Type: application/json" \
-     -d '{"model": "m", "messages": [{"role": "user", "content": "fix it"}]}'
-
-The bindings never change; a request naming a different recipe with the same
-scenario returns HTTP 409. This means the components, runtime, inference backend,
-and optional report schema chosen when the recipe is constructed are fixed with
-it.
-
-A deployment can limit its scenarios. See `Limit the scenarios a service holds
-<../user-guide/operate.rst#limit-the-scenarios-a-service-holds>`__. A request
-that would create a scenario past ``reef.max_scenarios`` returns HTTP 409.
-A request can also need to load a scenario when the service already holds
-``reef.max_loaded_scenarios`` loaded scenarios. If none of them is idle, the
-request returns HTTP 503 with a ``Retry-After`` header.
-
-Create a scenario
-~~~~~~~~~~~~~~~~~
-
-``POST /reef/scenarios`` takes the object ``{"name", "owner"?,
-"artifact_id"?, "component"?}``. Any other key is HTTP 400, and the message
-names the keys that the route takes:
-
-- ``name``: the scenario's name, a non-empty string.
-- ``owner``: the owner whose `data items <#data-items>`__ the scenario uses.
-  Without it, the owner is the scenario's name. A scenario gets its owner when
-  Reef creates it. A later call with another ``owner`` returns 400 for a
-  scenario that already uses data items.
-- ``artifact_id``: an `artifact item <#artifact-items>`__ of the owner that
-  the new scenario uses as its starting artifact. Without it, Reef uses the
-  deployment's default start (`Starting artifacts
-  <../user-guide/operate.rst#starting-artifacts>`__).
-- ``component``: the component that holds the item. Leave it out when the
-  scenario has one component. It needs ``artifact_id``.
-
-Reef stores the starting artifacts and registers the scenario with their
-component mapping. With ``artifact_id``, Reef reads the item's files and checks
-them as ``POST /reef/scenarios/{scenario}/artifacts`` with ``{"item": "<id>"}``
-does (`Import an artifact`_), by reference or as a copy. Each other component
-uses its default start. These are the initial active selections and training
-starts. Their artifact rows have ``operation: creation``; ``source`` names
-the selected item or default configuration. When Reef cannot read the item, or the
-check refuses it, Reef registers no scenario. It answers with the status of
-the refusal, such as 400 for a directory without the component's layout or 404
-for an item that the owner does not store.
-
-The answer is ``{scenario, owner, components}``. ``components`` maps each
-component name to its selected ``artifact_id``. A scenario with one component
-also returns that value as ``artifact_id``. The status is 201 for a new
-scenario. An existing scenario returns 200 with its current selections and
-ignores the requested ``artifact_id`` and ``component``.
-
-.. code:: bash
-
-   curl -sS -X POST http://127.0.0.1:8900/reef/scenarios \
-     -H "Authorization: Bearer $REEF_TOKEN" \
-     -H "Content-Type: application/json" \
-     -d '{"name": "hello-reef-2", "owner": "acme", "artifact_id": "hello-reef/<artifact_id>"}'
-
-Scenario routes
-~~~~~~~~~~~~~~~
-
-If the deployment sets ``reef.allow_implicit_scenario_creation: false``, a
-report, a record import or a harness install for an unknown scenario also
-returns HTTP 404, and you create the scenario first:
-
-+---------------------------------------------+---------------------------------------------+
-| Route                                       | Body and response                           |
-+=============================================+=============================================+
-| ``POST /reef/scenarios``                    | ``{"name", "owner"?, "artifact_id"?,        |
-|                                             | "component"?}`` → ``{scenario, owner,       |
-|                                             | components, artifact_id?}``;                |
-|                                             | 201 created, 200 already existed            |
-+---------------------------------------------+---------------------------------------------+
-| ``GET /reef/scenarios``                     | every known scenario, its selections        |
-|                                             | once loaded and, for a harness recipe, the  |
-|                                             | ``adapter`` its tree is rendered for, also  |
-|                                             | while the scenario loads                    |
-+---------------------------------------------+---------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/contract`` | ``{scenario, processor,                     |
-|                                             | required_request_types, training_mode,      |
-|                                             | status, capabilities}``                     |
-+---------------------------------------------+---------------------------------------------+
-| ``DELETE /reef/scenarios/{scenario}``       | → ``{scenario, archived}``; 404 unknown     |
-+---------------------------------------------+---------------------------------------------+
-| ``GET /reef/scenarios/{scenario}/jobs``     | → ``{scenario, jobs}``: the scenario's      |
-|                                             | training jobs in the jobs queue, oldest     |
-|                                             | first, each a job object (see below). Read  |
-|                                             | only, from the data service; 404 unknown    |
-+---------------------------------------------+---------------------------------------------+
-
-A job object has these keys. A time is an ISO 8601 string in UTC, such as
-``2026-10-31T08:15:00.250000+00:00``.
-
-- ``id``: the job ID.
-- ``state``: ``queued``, ``assigned``, ``running``, ``finished`` or
-  ``failed``. The last two are final.
-- ``attempt_count``: how many times a training worker took the job, an
-  integer from 0.
-- ``checkpoints``: the saved checkpoints that the job reported, in step
-  order, each ``{step, path, release_path, metrics}``.
-- ``result``: ``{"state": "finished", "metrics": {...}}`` once the job
-  finished, else ``null``.
-- ``error``: the error of a failed job, or the last retryable error of a
-  queued job, else ``null``.
-- ``parameters``: the job's parameters, a JSON object: the recipe's
-  parameters for the kind of the job's samples, with the instruction's
-  parameters merged in. They hold the training ``method`` and the
-  ``scheduling`` when the recipe or the instruction gives them.
-- ``sample_count``: the number of samples that the job trains, an integer
-  from 0.
-- ``sample_kind``: ``trajectory`` or ``task``, the kind of the job's samples.
-  It is ``null`` for a job with no sample.
-- ``instruction``: ``{id, text, parameters}`` of the training instruction
-  (``POST /reef/train``) that the job trains. ``parameters`` is what the
-  instruction gave, ``{}`` when it gave none. It is ``null`` for a job that
-  the ``auto`` training mode made.
-- ``created_at``: when control added the job.
-- ``started_at``: when a training worker first took the job; ``null`` until
-  then. A job that a store kept from before Reef recorded this time also has
-  ``null``.
-- ``ended_at``: when the job finished or failed; ``null`` until then.
-- ``experiment``: ``{tracker, project, entity, run_id, url}`` of the
-  experiment run that records the job, such as ``{"tracker": "wandb", ...}``.
-  Control writes it when its tracker records the first commit of the job.
-  ``entity`` and ``url`` are ``null`` when the tracker does not know them.
-  It is ``null`` until then, and always ``null`` without an experiment
-  tracker. See `Configuration <configuration.rst>`__, "Commit correlation",
-  for how W&B gives the run's URL.
-
-For example:
-
-.. code-block:: json
-
-   {
-     "id": "4f2a9c1e",
-     "state": "finished",
-     "attempt_count": 1,
-     "checkpoints": [
-       {"step": 1, "path": "/jobs/4f2a9c1e/step-1",
-        "release_path": "/jobs/4f2a9c1e/step-1/release", "metrics": {"loss": 0.41}}
-     ],
-     "result": {"state": "finished", "metrics": {"loss": 0.41}},
-     "error": null,
-     "parameters": {"method": {"objective": "sft"}, "learning_rate": 1e-05},
-     "sample_count": 8,
-     "sample_kind": "trajectory",
-     "instruction": {"id": "train-1", "text": "Prefer tests first",
-                     "parameters": {"learning_rate": 1e-05}},
-     "created_at": "2026-10-31T08:15:00.250000+00:00",
-     "started_at": "2026-10-31T08:15:01.020000+00:00",
-     "ended_at": "2026-10-31T08:21:44.900000+00:00",
-     "experiment": {"tracker": "wandb", "project": "reef", "entity": "acme",
-                    "run_id": "0d4c3b2a19f8e7d6c5b4a39281706f5e",
-                    "url": "https://wandb.ai/acme/reef/runs/0d4c3b2a19f8e7d6c5b4a39281706f5e"}
-   }
-
-``POST /reef/scenarios/{scenario}/jobs/{job_id}/cancel`` cancels one training
-job of the scenario. It answers ``{scenario, job}``, with the job as ``GET
-/reef/scenarios/{scenario}/jobs`` lists it after the cancel:
-
-- A queued job fails at once, with the error ``cancelled by request``.
-- A running job fails the same way, and its training worker cancels the run
-  at its next poll.
-- A job that ended stays as it is, so a second cancel changes nothing.
-
-The trainer reads the failed job and records its end. An unknown scenario, or
-a job that the scenario does not have, returns 404. Control answers this
-route.
-
-The contract's ``capabilities`` tell a client which artifact operations the
-scenario can run, so that it offers only those:
-
-- ``serve_beside``: whether ``POST /reef/scenarios/{scenario}/serve`` can
-  serve an artifact beside the active selection. It is false when the runtime
-  answers only from the release that it has loaded, or when the store keeps
-  no durable commit history.
-- ``evaluate``: the components whose artifacts ``POST
-  /reef/scenarios/{scenario}/evaluations`` can evaluate. It is empty when the
-  runtime cannot serve an artifact on request, or when the artifacts hold a
-  harness.
-- ``train_from``: the components whose trainer ``POST
-  /reef/scenarios/{scenario}/train-from`` can start from an artifact. A Slime
-  component, which continues only from its own checkpoints, is not in it.
-
-An operation that the capabilities allow can still refuse one artifact, for
-example a release whose weights the training component cannot import.
-
-Deleting a scenario
--------------------
-
-``DELETE /reef/scenarios/{scenario}`` removes the scenario from the running
-service and frees its name. Nothing is destroyed: the record store and commit
-log move under ``<agent_record_dir>/archived/``, the recipe's own directories
-(a harness scenario's history and step records) move under an
-``archived/`` sibling, and the
-scenario's ref in the artifact repository is renamed into
-``refs/reef/archived/``, so every release it published stays reachable. A
-later create of the same name writes a new root release. A local step in flight for the scenario ends without a
-commit. Only a local artifact repository can be archived; a remote one
-answers 501.
-
-For a scenario that trains weights, the delete also cancels the scenario's
-running training job at its training component, since nothing would read the
-job's checkpoints afterwards. On a runtime that serves per-scenario adapters,
-the scenario's adapter stays resident in the serving engines until the
-adapter residency evicts it.
-
-Scenario updates
-~~~~~~~~~~~~~~~~
-
-``POST /reef/scenarios/{scenario}/update`` updates an existing scenario. The
-body holds one or more of these settings. Reef rejects other fields:
-
-- ``training_mode``: the mode of the data processor, below.
-- ``artifact_evaluation``: the settings that Reef evaluates each new artifact
-  with (`Automatic evaluation`_).
-- ``activation``: the scenario's activation rule, below.
-- ``serving_config``: the serving fields that the scenario sets over the
-  deployment's values (`Serving config`_).
-
-The response holds the scenario name and each setting that the request
-changed. To change the data processor's mode:
-
-.. code:: json
-
-   {"training_mode": "manual"}
-
-HTTP 200 returns ``{"scenario": "agents", "training_mode": "manual"}``.
-The values are ``auto`` and ``manual``: ``"auto"`` starts a job whenever
-the buffer holds ``job_samples`` samples, and ``"manual"`` starts one only for
-an instruction, on the manual buffer. The change selects subsequent job data;
-job data already reserved or running completes in its original mode. A switch
-from ``auto`` to ``manual`` puts the samples that the next automatic job would
-take into the manual buffer. A switch back leaves the manual buffer stored, and
-automatic jobs train the samples that no job trained, including those collected
-while manual was selected. Accepted instructions wait for manual, including
-instructions not yet read when the selector changes to auto.
-
-A Reef process runs at most one scenario that trains full weights, on a single
-thread, so preparation, remote execution, and commit never interleave. It may
-run any number of scenarios that produce no updates or that update text
-artifacts in process. Each one grows and commits on its own background thread,
-so record acceptance never waits for artifact evolution.
-
-Unknown scenarios return ``404`` without implicit creation; invalid payloads
-return ``400``. A processor that does not support the requested mode returns
-``501`` without changing its state.
-
-``GET /reef/status`` reports the selected ``training_mode``. Reef stores the
-mode with the scenario's settings, so a reload and a restart keep it.
-
-The ``activation`` setting selects the rule that decides whether Reef
-activates each new artifact of this scenario. It replaces the deployment's
-`activation section <configuration.rst#the-activation-section>`__ for this
-scenario. Send one of the built-in rules:
-
-.. code:: json
-
-   {"activation": {"module": "evaluated", "config": {"min_mean_score": 0.8}}}
-
-The ``module`` is one of these rules:
-
-- ``always``: ``config`` takes ``review_kinds``.
-- ``never``: there is no ``config``.
-- ``evaluated``: ``config`` takes ``min_mean_score``.
-
-The response holds the stored rule. Send ``"activation": null`` to follow the
-deployment's rule again. The setting names only built-in rules. Reef answers
-HTTP 400 for a ``package.module:ClassName`` rule, because a client must not
-choose the code that the service imports. Set such a rule in the deployment's
-``activation`` section.
-
-The ``evaluated`` rule activates an artifact only after an evaluation of it.
-Thus it needs ``artifact_evaluation``. Reef checks the two settings together,
-and stores both or neither. Reef answers HTTP 400 when, after the request, the
-rule that applies is ``evaluated`` and the scenario has no
-``artifact_evaluation``. Thus a request can set both at once, or set
-``artifact_evaluation`` first. Reef also refuses a request that clears
-``artifact_evaluation`` under ``evaluated``.
-
-A new rule applies to the artifacts that training makes after the change. It
-never activates an existing artifact. Under ``evaluated``, Reef activates an
-artifact when an evaluation of it finishes after the change with a
-``mean_score`` of at least ``min_mean_score``.
-
-Serving config
-~~~~~~~~~~~~~~
-
-The ``serving_config`` setting changes how the scenario is served while it
-serves, without a restart or an activation. It maps a component name to the
-fields that the scenario sets for that component:
-
-.. code:: json
-
-   {"serving_config": {"weights": {"temperature": 0.6, "top_p": 0.95}}}
-
-Reef merges the request into the stored config field by field. A value sets
-the field. ``null`` removes the field, so the field takes the deployment's
-value again. Fields that the request leaves out keep their stored values. The
-response holds the stored ``serving_config`` and the
-``effective_serving_config``, as `Read the settings`_ describes.
-
-Only the component that the inference runtime serves has serving fields. The
-runtime and its request handler define the fields and check their values. Reef
-answers HTTP 400 and stores nothing for a field that they do not have, for a
-value that a field does not take, or for another component. The token-native
-chat handlers have ``temperature``, ``top_p`` and ``top_k``
-(`native backend options <configuration.rst#native-backend-options>`__). A runtime can
-add engine fields, such as a number of replicas.
-
-Inference applies a change within a few seconds. Each inference replica sends
-the request fields with each later request. The runtime applies its engine
-fields to the engine that serves the scenario and to each engine that starts
-for it later. A field that takes effect only when an engine starts, such as a
-GPU type, stays in the deployment configuration. Reef stores the config with
-the scenario's settings, so a reload and a restart keep it. A stored field that
-the deployment no longer accepts is ignored with a warning, and the scenario
-serves with the deployment's values until a person changes the config.
-
-Read the settings
-~~~~~~~~~~~~~~~~~
-
-``GET /reef/scenarios/{scenario}/settings`` returns the settings of an existing
-scenario:
-
-.. code:: json
-
-   {
-     "scenario": "agents",
-     "training_mode": "auto",
-     "artifact_evaluation": {"harness": {"name": "terminus-2"}, "rollouts_per_task": 2},
-     "activation": {"module": "evaluated", "config": {"min_mean_score": 0.8}},
-     "effective_activation": {"module": "evaluated", "config": {"min_mean_score": 0.8}},
-     "serving_config": {"weights": {"temperature": 0.6}},
-     "effective_serving_config": {"weights": {"temperature": 0.6, "top_p": 0.95}},
-     "job_parameters": {"trajectory": {"method": {"objective": "reef.recipe.sft:SftObjective", "learning_rate_schedule": null}, "save_interval": 50}}
-   }
-
-- ``training_mode`` is what the scenario runs.
-- ``artifact_evaluation`` and ``activation`` are the stored settings, or null.
-- ``effective_activation`` is the rule that applies: the scenario's
-  ``activation``, else the deployment's. When the deployment names a rule
-  class of its own, ``module`` is the ``package.module:ClassName`` of that class.
-- ``serving_config`` is the stored `serving config <#serving-config>`__, ``{}``
-  when the scenario sets no field.
-- ``effective_serving_config`` maps the served component to each of its serving
-  fields that has a value: the scenario's value, else the deployment's.
-- ``job_parameters`` maps a sample kind (``trajectory`` or ``task``) to the
-  recipe's parameters of a job of that kind. A training instruction's
-  ``parameters`` merge into them. A kind that the recipe gives no parameters is
-  absent.
-
-An unknown scenario returns ``404``.
-
-Inference
----------
-
-Startup status
-~~~~~~~~~~~~~~
-
-Scenario creation and activation select an artifact without waiting for its
-engine to start. The inference service loads the artifact and publishes its
-route after startup succeeds. Read its state with:
-
-.. code:: bash
-
-   curl -sS http://127.0.0.1:8900/reef/scenarios/hello-reef/inference/status \
-     -H "Authorization: Bearer $REEF_TOKEN"
-
-.. code:: json
-
-   {"artifact_id": "release-1", "state": "starting", "error": null}
-
-``model`` defaults to ``active``. It can also name an active artifact alias
-or an artifact selected for serving beside the active one. An unknown name
-returns 404.
-
-* ``pending``: no worker has taken the startup work.
-* ``starting``: inference has taken it. Downloads, conversion, loading, and
-  retries are part of this state.
-* ``ready``: startup succeeded and inference published the route.
-* ``failed``: startup ended with an error. ``error`` gives a safe message;
-  the service logs hold the diagnostic details. Control retries a failed
-  startup by itself: 60 seconds after the failure, and then after a wait that
-  doubles at each failed retry, up to one hour. A retry returns the state to
-  ``pending``. Activate the active artifact again to retry at once.
-
-``error`` is null in every other state. The status describes the selected
-artifact, even while an older route still serves requests. It is a startup
-result, not a continuous health check. Reading it starts no work.
-No startup work returns 404. An unreadable state store returns 503.
-The route requires the same bearer token as inference.
-
-Without a usable route, a pending or starting artifact returns HTTP 503
-with error type ``inference_starting`` and ``Retry-After: 30``.
-A failed startup returns HTTP 503 with type ``inference_start_failed``.
-Both errors use ``{"error": {"type", "message"}}``.
-Control and data operations remain available during startup.
-
-Request
-~~~~~~~
-
-Send the same body you would send to the provider. Reef never touches your
-sampling parameters, and no artifact adds to the request.
-
-Reef answers the request from the scenario's row in ``served_models``. The
-request's ``model`` selects the row of an artifact served beside the active
-release when it names one; any other ``model`` selects the active row. Reef
-keeps that row for the whole request. It sends the request to the engine at
-the row's URL under the row's model name, and records the release of the row's
-artifact, even if an activation completes mid-request. `Run the services in
-separate processes
-<../user-guide/operate.rst#run-the-services-in-separate-processes>`__ gives the
-status codes of an inference request.
-
-On a weight-serving deployment, the engine handler adds its bookkeeping keys:
-``lora_path`` to address the served adapter and ``return_meta_info`` so the
-record shows which weights answered. It replaces a ``lora_path`` that the body
-names. Set ``"stream": true`` and read the SSE response for streaming.
-
-The receipt identifies the stored record:
-
-+---------------+-----------------------------------------------------------+
-| Response kind | Where the receipt is                                      |
-+===============+===========================================================+
-| non-streaming | the ``x-reef-agent-record-id`` response header            |
-+---------------+-----------------------------------------------------------+
-| OpenAI SSE    | ``reef.agent_record_id`` in a final empty-``choices``     |
-|               | chunk, immediately before ``data: [DONE]``                |
-+---------------+-----------------------------------------------------------+
-| Anthropic SSE | the same field on ``message_stop``                        |
-+---------------+-----------------------------------------------------------+
-
-Streams carry it only after the record is stored. A stream that ends without
-its terminal event carries no receipt. A stream from Reef's SGLang or vLLM
-backend that the engine aborts also carries no receipt, because Reef cannot
-restart a stream after it sent frames. In both cases a harness that reports by
-receipt does not reference the record. Reef stores it as an incomplete delivery
-record and preserves the provider response.
-The record-to-record stage excludes aborted records from sample creation and
-training, including when a report references their IDs directly or retained
-records are replayed after a restart.
-
-Every inference response also carries ``x-reef-release-id``: the ID of the
-artifact that answered. It does not report harness releases. A client learns
-of a new harness release from the harness routes (`Harness artifacts`_).
-
-A composite recipe's evaluation calls come through these routes; a recipe of
-one component calls its runtime's endpoint directly, as before composites.
-The evaluation calls do not present a service token. When auth is configured,
-the service issues a random token at startup that opens the evaluation routes
-alone, and hands it to the recipe. The evaluation runs, which run candidate code, and
-the method's calls to the served model use it: they can sample the active
-release but reach no other route. A restart issues a new one.
-
-Artifact of a recorded response
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-An inference record holds the provider exchange and ``artifact_id``, the
-artifact that answered: the same ID as ``x-reef-release-id``. The staleness
-check reads it (see `Staleness
-<../developer-guide/processors.rst#staleness>`__). Serving returns no training
-tensors. Reef removes any ``training`` block that an engine handler returns
-from the record, from the client's answer, and from rollout and evaluation
-answers. The training component renders each recorded call and computes the
-log probabilities that it needs.
-
-Report
+Errors
 ------
 
-Reef stores four fields and drops other top-level keys. Put harness-specific
-data inside ``metadata`` or ``feedback``.
-
-.. list-table::
-   :header-rows: 1
-
-   * - Field
-     - Type
-     - Required
-     - Notes
-   * - ``score``
-     - number
-     - no
-     - Must be finite; booleans are rejected.
-   * - ``feedback``
-     - string or object
-     - no
-     - Opaque feedback interpreted by the recipe.
-   * - ``references``
-     - list of strings
-     - no
-     - Unique existing inference receipts in this scenario: the last call of
-       each trajectory that the report scores, usually one. Reef expands each
-       reference to the calls of its trajectory. Reported-feedback processors
-       require at least one reference.
-   * - ``metadata``
-     - object
-     - no
-     - Recipe metadata; ``training.eligible`` is not supported. ``metadata.task``
-       (``name``, with ``path`` and ``digest`` when known) or
-       ``metadata.harbor.task_name`` names the Harbor task the rollout ran;
-       the assembled training sample carries it as ``task``, so a recipe can
-       group samples by task.
-
-It answers ``{agent_record_id, scenario, request_type}``.
-
-.. code:: python
-
-   client.report("hello-reef", {
-       "agent_record_id": "myharness:run42:trial7",
-       "score": 1.0,
-       "references": ["abc123"],
-       "metadata": {"harbor": {"trial_id": "run42:7"}},
-   })
-
-The optional top-level ``agent_record_id`` makes posting retry-safe: Reef uses
-it as the report's own record id, so an identical resend returns the stored
-record instead of reprocessing it, while the same id with different content is
-HTTP 409. It is not a receipt. Receipts go in ``references``.
-
-A recipe may declare a report schema. `tttd
-<../user-guide/recipes/tttd.rst#the-report-contract>`__ declares one. In that case, Reef
-validates the declared ``score`` and ``metadata`` fields at ingress and answers
-HTTP 400 on a violation; ``feedback`` and undeclared ``metadata`` keys pass
-through, except the removed ``metadata.training.eligible`` field, which is
-rejected with HTTP 400 regardless of its value. Reports cannot opt out of training.
-
-Every supplied reference must identify an already stored inference record in the
-same scenario, and no reference may lie inside the trajectory of another: a
-report references only the last call of each trajectory. Missing, foreign,
-non-inference, duplicate, or inner references produce HTTP 400 without
-persisting the report. Reef does not wait for future records;
-the producer may resubmit after the referenced inference has been stored.
-Identical retries of previously accepted reports retain their original behavior
-after reference cleanup; they do not restart training.
-
-Record
-------
-
-Reef stores every exchange of inference and every report as ``AgentRecord``.
-These records are referenced via a record id. In ``/reef/train`` and
-``/reef/report`` API calls, users can provide an optional ``agent_record_id``
-field for retry-safety. Appending the same id with different content returns a
-conflict rather than overwriting. Reef keeps track of consumed records so
-retried reports and late reports whose references already trained are not
-counted twice.
-
-Training records remain readable after consumption. Storage evicts the oldest
-bodies only when the shared capacity budget is exceeded (20 GiB by default),
-with warnings and durable loss totals. Audit endpoints expose retained requests,
-responses and references. Per-step ``consumed_ids`` records processed
-inputs, including intentional skips, rather than proving a model update.
-See `Configuration <configuration.rst>`__ and `Python API <python-api.rst>`__.
-
-
-Receiving an update
--------------------
-
-For weight-training scenarios there is nothing to do: keep calling the same
-inference endpoint and it serves the active selection. The artifact
-lives in the inference runtime, so requests reach the new release directly.
-
-A scenario whose artifact is the harness tree works the other way: the client
-pulls. It fetches the tree of the active selection with ``GET /reef/harness``,
-writes the files where its agent reads them, binds the agent's model to this
-Reef, and runs the agent on that release. The release it runs is then the one
-whose receipts it reports against. ``reef-client harness`` is that client (see
-`Use a published tree
-<../user-guide/evolve-your-harness.rst#use-a-published-tree>`__).
-
-Harness artifacts
-~~~~~~~~~~~~~~~~~
-
-+--------------------------------+---------------------------------------------------------------+
-| Route                          | Response                                                      |
-+================================+===============================================================+
-| ``GET /reef/harness``          | ``{artifact_id, parent_artifact_id, files, evaluation,        |
-|                                | requires}``, plus ``components`` (component name to           |
-|                                | artifact ID) for several components;                          |
-|                                | ``x-reef-artifact-id`` identifies the tree                    |
-+--------------------------------+---------------------------------------------------------------+
-| ``GET /reef/harness/artifacts``| ``{scenario, artifacts}``, oldest first, containing only      |
-|                                | artifacts of the harness component; see `Artifacts`_          |
-+--------------------------------+---------------------------------------------------------------+
-| ``GET /reef/harness/releases`` | ``{scenario, releases}``, oldest first: the creation and      |
-|                                | every training step, also a step that published nothing       |
-|                                | (``checkpoint: false``). Each row has ``artifact_id``,        |
-|                                | ``component``, ``active`` (true on exactly one row, the       |
-|                                | active release) and ``activated`` (true when the row's        |
-|                                | artifact has been active at some time); each training row     |
-|                                | carries the evaluation metrics of its step and ``page_path``, |
-|                                | its step's page with the query a browser opens it by          |
-+--------------------------------+---------------------------------------------------------------+
-| ``GET /reef/harness/adapters`` | ``{adapters}`` — every harness adapter this process resolves, |
-|                                | each with ``name``, ``binary``, ``trajectory_format``,        |
-|                                | ``model_bindings``, the pinned ``install`` spec, ``roots``    |
-|                                | (each render root to its ``variable`` and ``default``         |
-|                                | directory on a person's machine) and ``files`` (the render    |
-|                                | paths of the harness's files, ``{name}`` for one path         |
-|                                | segment); both are empty for an adapter that does not sync    |
-+--------------------------------+---------------------------------------------------------------+
-| ``POST /reef/harness/import``  | ``{artifact_id, parent_artifact_id, changed, merged, files,   |
-|                                | ignored}``, with ``x-reef-artifact-id``; see                  |
-|                                | `Importing a harness`_                                        |
-+--------------------------------+---------------------------------------------------------------+
-
-The manifest and catalog reads take ``x-reef-scenario`` and never create a
-scenario. An unknown scenario or one without a harness tree answers HTTP 404.
-
-The older ``/reef/harness/releases`` catalog and the harness fields
-``release_id`` and ``parent_release_id`` remain for pinned
-clients. New callers use the artifact catalog and artifact fields. Inference
-responses retain ``x-reef-release-id`` as an alias of ``x-reef-artifact-id``.
-Harness responses retain the older snapshot revision in ``x-reef-release-id``.
-Neither header selects an artifact on a request.
-
-``?form=`` chooses what ``files`` holds, path to text:
-
-- ``rendered`` (the default): the release rendered for the scenario's
-  adapter. These are the paths the agent reads, with the adapter's enforced
-  config defaults merged in (see `Rendering
-  <../developer-guide/harness-adapters.rst#rendering>`__).
-- ``source``: the source tree the release stores. These are the tree paths
-  that the adapter's parts take, the ones a patch names (see `Tree parts
-  <../developer-guide/harness-adapters.rst#tree-parts>`__). A client that
-  renders the tree itself reads this form.
-- ``client``: the release as a layer over a person's own configuration,
-  for an install at ``root``, bound to
-  ``<service_url>/reef/scenarios/<scenario>``. Both query parameters are
-  required: ``service_url`` is the address the client reaches Reef at, and
-  ``root`` is the directory the client installs the files in. The binding
-  asks for the served model, and its key is the literal
-  ``REEF_TOKEN_PLACEHOLDER``, which the client replaces with its own token.
-  This form adds ``run``, the command that runs the agent on the files
-  (``binary``, ``args`` and ``env``; ``env`` may hold the placeholder too),
-  the agent's own commands that record the install and remove it
-  (``register`` and ``unregister``, each a list of argument lists, empty for
-  most agents), the agent's pinned ``install``,
-  and ``synced``, the render templates of the files the client sends back,
-  ``{name}`` standing for one path segment. An adapter without a ``layer``
-  is HTTP 400.
-
-Another value is HTTP 400. In the other forms, a config file may hold
-``{root}``: write the directory that holds the render roots there. The first two forms carry no endpoint and no
-credential: the client writes its own model binding where its agent reads
-it. A new scenario's starting artifact holds ``evolution.seed``, so a
-client can pull before any step publishes. A recipe whose seed is empty
-serves HTTP 404 until a step publishes a tree.
-
-``requires`` describes what the harness needs where it runs. It merges the
-``training_request.requires`` items from the artifact's training history by
-name, with the newest definition winning. A later request that adds no items
-does not remove earlier requirements. One request's cap of 8 does not bound
-the combined list. Reef runs no check: the client checks each item before it
-runs the artifact. `Manual training <#manual-training>`__ gives the shape.
-
-Use ``?artifact_id=`` to request a specific harness artifact, in any form.
-An unknown or unrestorable artifact returns HTTP 404. ``?release_id=`` remains
-an alias for older clients. Send either ``artifact_id`` or ``release_id``;
-sending both returns HTTP 400, even when their values are equal.
-
-Catalog and manifest reads do not wait for an evolve step's method or
-evaluation runs: they continue serving the existing artifacts while a
-candidate is being prepared. Reads still serialize with publication and
-activation so a manifest's artifact and evaluation metrics come from the same
-artifact: reads do not interleave with a change of the active selection and its
-commit-history update.
-
-Importing a harness
-~~~~~~~~~~~~~~~~~~~
-
-``POST /reef/harness/import`` commits the harness files of a person's agent
-as a sync, with ``x-reef-scenario``. A sync is a commit operation of its own:
-the merged tree becomes a new artifact. That operation selects the artifact
-for serving and as the harness trainer's start.
+A refused request gets a JSON body that says what is wrong:
 
 .. code:: bash
 
-   curl -sS -X POST -H "Authorization: Bearer $REEF_TOKEN" \
-     -H "x-reef-scenario: code-repair" -H "Content-Type: application/json" \
-     -d '{"files": {"plugin/rules.md": "Run the tests first.\n"},
-          "base_artifact_id": "artifact-12"}' \
-     "$REEF_URL/reef/harness/import"
-
-- ``files`` maps each file's render path (``roots`` and ``files`` of
-  ``GET /reef/harness/adapters``) to its text: every harness file of the
-  install, changed or not. Reef maps each file back to the tree path of the
-  part that renders there. A path that no part renders to is ignored and
-  listed in ``ignored``. A file of the base that ``files`` lacks is one the
-  person removed. Config files are not read: the model binding owns them.
-- ``base_artifact_id`` is required: the artifact the client installed.
-  Older clients can send ``base_release_id`` as a compatibility alias.
-- The head here is the active selection, not the training start: a sync
-  serves its result at once, so it never carries a kept tree that the
-  activation rule left inactive.
-- Reef puts the client's changes since the base on the head, file by file. A
-  file that only the client changed takes the client's text; a file that
-  only the head changed keeps the head's. A file that both changed merges as
-  its part's ``merge`` says: ``lines`` keeps each side's changed lines, and
-  ``file`` keeps neither. What cannot merge is HTTP 409, which names the
-  file at its render path. An empty file counts as no file. The answer's
-  ``merged`` is true when the head had moved on from the base.
-- The merged tree must pass the adapter's validation, as a method's
-  candidate does; a problem is HTTP 400 naming it. Reef does not evaluate
-  the tree.
-- A sync that changes nothing answers ``changed: false`` and commits
-  nothing. Otherwise the commit's operation is ``sync``, and its metrics
-  carry ``sync`` (with ``base_artifact_id``), ``patch`` and
-  ``patch_parts``. The release serves at once, without the activation rule,
-  and the next step trains from it.
-- A sync while a step holds job data is HTTP 409; send it again when the
-  step ends. So is a sync that another commit overtook.
-
-Harness requests
-~~~~~~~~~~~~~~~~
-
-A client submits a person's request for a harness change through
-``POST /reef/train``, described under `Manual training <#manual-training>`__.
-Set ``data.training_mode: manual``, or switch an existing scenario with
-``POST /reef/scenarios/{scenario}/update``. The client sends ``text``,
-``session`` and the ``artifact_id`` it runs. HTTP 200 acknowledges durable
-acceptance and returns ``agent_record_id`` and ``page_path``. A request needs
-no inference receipts, so the receipts a client captured stay free for
-feedback. A scenario in ``auto`` refuses the request; the client shows that
-error and leaves the mode switch to the person.
-
-The trainer runs the method's step on the request, then evaluates and
-publishes under the same policy as automatic evolution. Its commit metrics
-carry ``training_request: {id, text, session, artifact_id, requires}`` (with
-``client`` when the request sent one) and the method's ``method_summary`` and
-``method_notes``, all visible through the release catalog.
-
-Artifacts
-~~~~~~~~~
-
-An artifact is one immutable output of a component, such as checkpoint
-weights or a harness tree. Training, import and harness sync create
-artifacts. Scenario creation makes each component's starting artifact from
-the default configuration or a selected artifact item.
-
-``artifact_id`` is the only public artifact identity. It is an opaque string:
-callers must not derive a repository revision or component name from it.
-An unchanged component keeps its artifact ID through another component's
-update. Activation and serving existing artifacts append operations and
-change scenario selections; they create no artifacts or repository revisions.
-
-``GET /reef/scenarios/{scenario}/artifacts`` answers ``{scenario,
-artifacts}``, **newest first**. Each row is one artifact of one component:
-
-+-----------------------+------------------------------------------------------+
-| Field                 | Meaning                                              |
-+=======================+======================================================+
-| ``artifact_id``       | the artifact                                         |
-+-----------------------+------------------------------------------------------+
-| ``component``         | the component whose content it is                    |
-+-----------------------+------------------------------------------------------+
-| ``parent_artifact_id``| the artifact this one derives from, or null          |
-+-----------------------+------------------------------------------------------+
-| ``operation``         | ``creation`` for the creation artifact,              |
-|                       | ``training``, ``import``, ``sync``, or ``recovery``  |
-|                       | for the artifact that a store without a durable      |
-|                       | commit log served at a restart                       |
-+-----------------------+------------------------------------------------------+
-| ``recorded_at``       | the commit time, ``null`` for the creation artifact  |
-+-----------------------+------------------------------------------------------+
-| ``active``            | true for the active artifact of each component       |
-+-----------------------+------------------------------------------------------+
-| ``activated``         | true when the artifact has been active at some time  |
-+-----------------------+------------------------------------------------------+
-| ``served``            | true when the scenario serves the artifact beside    |
-|                       | its active selection (`Serve an artifact beside the  |
-|                       | active selection`_)                                  |
-+-----------------------+------------------------------------------------------+
-| ``metrics``,          | training rows only: the step's metrics and the       |
-| ``record_progress``   | record high-water mark that the step consumed        |
-+-----------------------+------------------------------------------------------+
-| ``source``            | import rows: ``{uri, version}`` that the import      |
-|                       | read. The creation row: ``{kind: "default",          |
-|                       | inputs}`` or ``{kind: "item", item, uri, version}``  |
-+-----------------------+------------------------------------------------------+
-
-``parent_artifact_id`` describes derivation within the scenario. A training
-output follows that component's training start; a harness sync follows its
-previously active artifact. Creation and ordinary imports have no local
-parent, so the field is null. The import source remains in ``source``,
-including ``source.item`` when importing an artifact-library item; importing
-from another scenario does not create a cross-scenario parent link.
-
-The list holds artifacts only. A training step that made no artifact, such
-as a rejected or skipped step, a job submission or a job's end, has no row;
-``GET /reef/scenarios/{scenario}/operations`` holds its record (see `Record and
-commit history`_). Activations, train-from operations and serves have no rows
-either.
-
-``GET /reef/scenarios/{scenario}/artifacts/{artifact_id}/files`` answers
-``{scenario, artifact_id, files}``: each file of the artifact as ``{path,
-bytes, url, url_expires_at}``, in path order.
-
-- When the repository backend signs URLs of its files, ``url`` opens the file
-  in the backend's storage, without a Reef token, until ``url_expires_at``
-  (Unix seconds). Reef then lists the files without copying the artifact to
-  its own disk. ``?expires_in=`` sets the life of these URLs in seconds: 1 to
-  86400, 3600 by default. Download a large artifact through these URLs, so
-  that its bytes do not pass through Reef.
-- With a backend that signs no URLs, such as ``git_lfs``, both fields are
-  null, and the data service serves the files itself.
-
-With ``?path=<path>``, the route downloads that file. In a
-scenario of several components, name the component with ``?component=``. An
-artifact that the scenario does not list, or a path that is not one of its
-files, returns 404. ``?signed=1`` returns a `signed download URL
-<#signed-download-urls>`__ of the list or the file. The data service answers
-this route.
-
-Import an artifact
-~~~~~~~~~~~~~~~~~~
-
-``POST /reef/scenarios/{scenario}/artifacts?component=<name>`` makes a new
-artifact from the directory that a URI names. Leave out ``component`` when
-the scenario has one component. The body is ``{"source": "<uri>"}``, or
-``{"item": "<id>"}`` for an `artifact item <#artifact-items>`__ of the
-scenario's owner, whose ``source_uri`` Reef reads. Reef checks the layout
-below on the source, and then copies the directory from one of these URIs:
-
-- ``hf://org/model@revision``: a Hugging Face snapshot. When ``revision`` is a
-  full 40-digit commit SHA and the component holds model weights, Reef keeps a
-  reference to the revision instead of a copy (see below).
-- ``s3://bucket/prefix/``: every object under the prefix. Empty folder
-  markers, keys that end in ``/``, are skipped.
-- ``file:///absolute/path``: a directory on the service's file system,
-  percent encoded as ``Path.as_uri()`` writes it. Its files are copied.
-- A scheme that ``storage.artifact-sources`` adds.
-
-To import a directory from your own machine, put it in one of these places
-first, for example an S3 prefix.
-
-.. code:: bash
-
-   curl -sS -X POST -H "Authorization: Bearer $REEF_TOKEN" \
-     -H "Content-Type: application/json" \
-     -d '{"source": "s3://my-bucket/adapters/run-7/"}' \
-     "$REEF_URL/reef/scenarios/code-repair/artifacts"
-
-The answer is HTTP 201 with ``{scenario, component, artifact_id}``.
-Each import creates a new artifact, even when another artifact contains the
-same files. Storage can reuse equal content without changing either ID.
-
-An import of ``hf://org/model@<commit>`` with a full commit SHA into a
-component of model weights stores only a reference, ``hf-reference.json``.
-Any other component, such as a harness, stores a copy, because its readers
-read the files themselves. Reef checks the layout from the revision's
-file list and its small files, and takes each weight file's SHA-256 from the
-Hub, so it downloads no weights. The repo must stay on the Hub while Reef serves or trains
-the artifact. A private repo needs a token that the service reads in Hugging
-Face's standard way, such as ``HF_TOKEN``. A revision that does not resolve for
-that token answers HTTP 400.
-
-The directory must have the layout of the releases that the scenario's
-component makes. The training backend and its configuration decide it:
-
-+-----------------------------+------------------------------------------------+------------------+
-| Component                   | The directory holds                            | Other files      |
-+=============================+================================================+==================+
-| Full weights (Slime)        | ``config.json`` and ``*.safetensors`` or       | allowed          |
-|                             | ``*.bin`` at the root                          |                  |
-+-----------------------------+------------------------------------------------+------------------+
-| LoRA adapter (Slime)        | ``adapter/adapter_config.json`` and            | allowed          |
-|                             | ``adapter/adapter_model.safetensors`` or       |                  |
-|                             | ``.bin``; ``r`` is at most the configured      |                  |
-|                             | rank, and ``target_modules`` is a list within  |                  |
-|                             | the configured modules                         |                  |
-+-----------------------------+------------------------------------------------+------------------+
-| Tinker                      | ``tinker-checkpoint.json`` of the configured   | allowed          |
-|                             | model, rank and service; its ``state_path``    |                  |
-|                             | resolves on that service as a LoRA of that     |                  |
-|                             | model and rank                                 |                  |
-+-----------------------------+------------------------------------------------+------------------+
-| Harness                     | a source tree whose files are UTF-8 text and   | refused: a path  |
-|                             | pass validation for the adapter, the files a   | off the harness  |
-|                             | harness release stores                         | layout fails     |
-|                             |                                                | validation       |
-+-----------------------------+------------------------------------------------+------------------+
-
-A component without a layout, such as the records of a trainer that serves
-nothing, takes no import.
-
-Reef stores the new artifact and appends an ``import`` operation. Serving
-selections and training starts stay unchanged, and the activation rule does
-not run. Activate the artifact or train from it as from any other artifact.
-The answer comes after the artifact is durable, so give a large import a
-long client timeout.
-
-+--------+--------------------------------------------------------------------+
-| Status | Cause                                                              |
-+========+====================================================================+
-| 201    | the artifact is imported                                           |
-+--------+--------------------------------------------------------------------+
-| 400    | a malformed body or URI; a URI of an unknown scheme or of nothing  |
-|        | to read; an unknown ``component``, or ``component`` is missing in  |
-|        | a scenario with several components; the component takes no         |
-|        | import (Reef reads nothing for these three); the directory does    |
-|        | not have the component's layout, or its admission check refuses it |
-+--------+--------------------------------------------------------------------+
-| 404    | unknown scenario; Reef reads nothing then                          |
-+--------+--------------------------------------------------------------------+
-| 409    | a training result waits for its commit; send the request again     |
-+--------+--------------------------------------------------------------------+
-| 503    | the source failed, for example S3 refused the read                 |
-+--------+--------------------------------------------------------------------+
-
-Activate an artifact
-~~~~~~~~~~~~~~~~~~~~
-
-Pulling an older artifact changes only your local copy. A scenario keeps
-one selected ``artifact_id`` per component. ``GET /reef/harness`` serves the
-selected harness tree. Inference serves the last selection that completed
-startup.
-To select another artifact, send ``POST /reef/scenarios/{scenario}/activate``:
-
-.. code:: bash
-
-   curl -sS -X POST -H "Authorization: Bearer $REEF_TOKEN" \
-     -H "Content-Type: application/json" \
-     -d '{"artifact_id": "<id>"}' \
-     "$REEF_URL/reef/scenarios/code-repair/activate"
-
-The body is ``{"artifact_id": "<id>", "component": "<name>"}``. Leave out
-``component`` when the scenario has one component. The answer is
-``{scenario, component, artifact_id}``: the selected artifact and its
-component.
-
-The response accepts the selection. Poll `Startup status`_ before sending
-requests that require the new artifact. A repeated activation retries a
-failed startup at once without writing another activation record, and sets
-the wait of the automatic retries back to 60 seconds.
-
-Activation atomically replaces the selected artifact of ``component`` and
-appends an ``activate`` operation with the complete component mapping.
-Other components keep their IDs. It creates no artifact or repository
-revision, whether the scenario has one component or several.
-
-Activating the active artifact changes nothing. Activation never changes a
-trainer's training start. A full-weight serving runtime that activates the
-root release after it served a checkpoint loads the root's files.
-
-Restore a scenario selection
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-To restore every component's active artifact together, send
-``POST /reef/scenarios/{scenario}/restore`` with ``{"step": 12}``.
-The step names an existing operation. Reef restores the active selection
-as it stood after that step. Use ``{"step": 0}`` for the starting artifacts.
-
-The answer is ``{scenario, components}``, where ``components`` maps every
-component name to its restored ``artifact_id``. A changed selection appends
-a ``restore`` operation. It creates no artifact or repository revision and
-leaves each trainer's start and separately served artifacts unchanged.
-Restoring the current selection is a no-op. Poll `Startup status`_ before
-using the restored inference artifact.
-
-The body must contain only a non-negative integer ``step``. An invalid or
-unknown step, or a step whose selection cannot be reconstructed from the
-retained history, returns HTTP 400; an unknown scenario returns 404. A pending
-training commit returns 409. Artifact validation and runtime capabilities
-still apply.
-
-Train from an artifact
-~~~~~~~~~~~~~~~~~~~~~~
-
-Each trainer has a training start: the artifact that its next training job
-(a weight trainer) or evolve step (a harness trainer) starts from. A new
-trainer starts from its component's creation artifact. After each job or step, the
-trainer moves its training start to its own newest output.
-A harness sync (`Importing a harness`_) also moves the harness trainer's
-training start, to the artifact that the sync made.
-``POST /reef/scenarios/{scenario}/train-from`` sets the start to an existing
-artifact and cancels the running job:
-
-.. code:: bash
-
-   curl -sS -X POST -H "Authorization: Bearer $REEF_TOKEN" \
-     -H "Content-Type: application/json" \
-     -d '{"artifact_id": "<id>"}' \
-     "$REEF_URL/reef/scenarios/code-repair/train-from"
-
-The body is ``{"artifact_id": "<id>", "component": "<name>"}``.
-``component`` names the trainer's component. Leave it out when the scenario
-has one component; a scenario with several components requires it. The
-answer is ``{scenario, component, artifact_id}``. Train-from never changes
-the active selection.
-
-Whether a trainer can start from an artifact depends on the trainer:
-
-- The Tinker component imports the artifact's checkpoint manifest, which
-  names the saved training state with the optimizer state.
-- The Slime component refuses every artifact, because its workers continue
-  from their own latest checkpoint.
-- A harness trainer starts its next evolve step from the artifact's tree.
-
-A weight artifact without optimizer state, such as a root release made from
-the default start, starts training with a new optimizer state.
-
-Both routes answer these statuses:
-
-+--------+--------------------------------------------------------------------+
-| Status | Cause                                                              |
-+========+====================================================================+
-| 200    | the artifact is active (``activate``) or is the trainer's start    |
-|        | (``train-from``)                                                   |
-+--------+--------------------------------------------------------------------+
-| 400    | a malformed body; the artifact has no durable bytes; an unknown    |
-|        | ``component``, or ``component`` is missing in a scenario with      |
-|        | several components; ``activate``: the runtime cannot serve the     |
-|        | artifact; ``train-from``: the trainer cannot start from the        |
-|        | artifact                                                           |
-+--------+--------------------------------------------------------------------+
-| 404    | unknown scenario or artifact                                       |
-+--------+--------------------------------------------------------------------+
-| 409    | a training result waits for its commit; send the request again     |
-|        | after the commit                                                   |
-+--------+--------------------------------------------------------------------+
-
-`Activate an artifact <../user-guide/operate.rst#activate-an-artifact>`__
-explains when Reef activates a new artifact automatically. `Go back to an
-older artifact <../user-guide/operate.rst#go-back-to-an-older-artifact>`__
-explains how to go back to an older one for good.
-
-Serve an artifact beside the active selection
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-The default inference routes answer from the active selection. Serve an
-artifact beside the active selection to:
-
-- keep an older artifact answering while a newer one is active;
-- try a new artifact before it is active.
-
-.. code:: bash
-
-   curl -sS -X POST -H "Authorization: Bearer $REEF_TOKEN" \
-     -H "Content-Type: application/json" \
-     -d '{"artifact_id": "<id>"}' \
-     "$REEF_URL/reef/scenarios/code-repair/serve"
-
-The body and answer are as for ``activate``: ``{scenario, component,
-artifact_id}``. Reef records the served selection without creating an
-artifact or repository revision. In a scenario with several components, the
-other selected artifacts stay bound to this served selection, including after
-a later activation.
-
-A served artifact answers at its own URL. Send an inference call to
-``/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route}``, where
-``{route}`` is ``chat/completions``, ``responses``, ``messages`` or
-``messages/count_tokens``. The call needs no ``x-reef-scenario`` header and
-never creates a scenario. Reef records it like a call to ``/v1/{route}``,
-and the record names the ``artifact_id`` that answered. A call to ``/v1/{route}``
-whose ``model`` is the ``artifact_id`` of a served artifact is answered by that
-artifact too. An artifact that is not served beside the active selection has no
-URL: its calls answer HTTP 404.
-
-A serve appends a ``serve`` record, so the artifact stays served after a
-restart. It changes neither the active selection, nor the chain tip, nor a
-training start. An activation does not change what is served: serve the
-active artifact first to keep it answering after you activate another one.
-Serving a served artifact changes nothing. Training continues from each
-trainer's independently selected training start.
-The staleness check of a recipe counts only the artifacts that the scenario
-served as active, so it refuses the records of a served artifact that was not
-active within ``max_staleness`` artifacts.
-
-``POST /reef/scenarios/{scenario}/stop-serving`` with ``{"artifact_id":
-"<id>"}`` ends the serve and appends a ``stop_serving`` record. It answers
-``{scenario, component, artifact_id}``. The artifact's URL
-answers HTTP 404 afterwards.
-
-The runtime must answer each call from the artifact that the call names.
-The Tinker runtime does, so a Tinker scenario can serve any of its
-artifacts. A runtime that loads weights into engines answers only from the
-release it has loaded, so Reef refuses a serve there. A scenario whose
-components load nothing into a runtime, such as a harness scenario, can serve
-any of its artifacts. A store without a durable commit history also refuses
-a serve.
-
-+--------+--------------------------------------------------------------------+
-| Status | Cause                                                              |
-+========+====================================================================+
-| 200    | the artifact is served (``serve``) or no longer served beside the  |
-|        | active release (``stop-serving``)                                  |
-+--------+--------------------------------------------------------------------+
-| 400    | a malformed body; ``serve``: the artifact has no durable bytes, an |
-|        | unknown ``component`` or a missing one in a scenario of several    |
-|        | components, the runtime answers only from the release it has       |
-|        | loaded, or the store keeps no durable commit history;              |
-|        | ``stop-serving``: the body names a ``component``                   |
-+--------+--------------------------------------------------------------------+
-| 404    | unknown scenario or artifact; ``stop-serving``: the scenario does  |
-|        | not serve the artifact beside its active release                   |
-+--------+--------------------------------------------------------------------+
-| 409    | a training result waits for its commit; send the request again     |
-|        | after the commit                                                   |
-+--------+--------------------------------------------------------------------+
-
-Inactive artifacts
-~~~~~~~~~~~~~~~~~~
-
-The deployment's activation rule can leave a new tree inactive, for example
-a tree whose patch changes a file of a kind listed in the ``always`` rule's
-``review_kinds``, or of a kind that is always reviewed (native's
-``native_loop``). The step creates an artifact but does not activate it. Its row carries ``active: false`` and
-``activated: false``. The manifest keeps serving the active selection, and
-``?artifact_id=`` pulls the inactive tree for a trial run. To make it serve,
-send the row's ``artifact_id`` to ``POST /reef/scenarios/{scenario}/activate``.
-
-``GET /reef/harness/artifacts`` lists only the harness component's artifacts.
-A weights update does not create another harness artifact. Each row's
-``parent_artifact_id`` identifies the artifact from which it derives, when known.
-Every listed artifact can be requested through ``?artifact_id=``.
-
-The older ``/reef/harness/releases`` catalog also includes training steps
-that created no artifact. Its release and composed-release fields are
-compatibility fields for existing clients, not additional artifact identities.
-
-Version page
-~~~~~~~~~~~~
-
-``GET /reef/harness/releases/{step}/page`` answers one self-contained HTML
-page (``text/html``) for one catalog row. ``step`` is the row's position in
-``GET /reef/harness/releases``, oldest first, with the creation row as 0. A
-rejected step creates no artifact. The step number therefore identifies the
-page independently of its artifact.
-
-The page shows why the step ran (the request, or a failure in the job data),
-``method_summary``, the patch against the artifact the step ran on,
-the evaluation's numbers, ``method_notes`` and ``requires``. It also links
-the parent step and later training or sync operations. The selected artifact's
-page retains the legacy ``Active release`` label. A step that made an artifact that was never activated
-(``activated: false``) reads ``Waiting for activation``. The row itself is in
-a ``<script type="application/json">`` block at the end of the page. A step
-outside the catalog, or one that is not a number of at most nine digits, is
-HTTP 404.
-
-.. code:: bash
-
-   curl -sS -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: code-repair" \
-     "$REEF_URL/reef/harness/releases/3/page" > harness-step-3.html
-
-Request page
-~~~~~~~~~~~~
-
-``GET /reef/harness/requests/{record_id}/page`` answers one self-contained
-HTML page (``text/html``, ``Cache-Control: no-store``) for a harness request
-filed through ``POST /reef/train``; ``record_id`` is the ``agent_record_id``
-that the request answered, and its ``page_path`` links this page. Until a
-step settles the request, the page reloads every five seconds and shows the
-request's state and the step's activity (its latest 80 lines). The catalog row
-whose ``metrics.training_request.id`` is the record id settles the page: it
-then shows the result, the next action (``GET /reef/harness`` for an active
-release, the activate request for an inactive one), ``method_summary``, the
-patch with each file's kind of the harness tree (from the row's
-``patch_parts``), and ``method_notes``. An unknown id, or one that is not a
-training instruction, is HTTP 404.
-
-``GET /reef/harness/requests/{record_id}/progress`` answers the same state as
-JSON (``Cache-Control: no-store``) for a client that polls:
-
-- ``request_id`` and ``settled``;
-- ``step``: the step the row landed as once it settles, else ``null``;
-- ``state``: ``queued`` (no step has taken the request), ``proposing`` (the
-  method makes the candidate), ``evaluating`` (the candidate's rollouts run),
-  ``running`` (the trainer holds the request and reports no phase), or the
-  settled row's result, ``failed`` included;
-- ``meaning``: the words the page prints beside the state, ``null`` once
-  settled;
-- while a step holds the request: ``started_at``, ``runs_total``,
-  ``step_record`` and ``activity``, the activity lines oldest first, each
-  ``{at, kind, text}`` with ``failed: true`` on a failed line. ``kind`` is
-  ``model`` for a model call, ``evaluate`` for the method's rollouts, or a
-  kind that the method notes itself.
-
-This route reads the headers alone; a ``?key=`` is HTTP 401. An unknown id is
-HTTP 404.
-
-Page links
-~~~~~~~~~~
-
-A browser sends no header, so the two pages also take the scenario and a
-credential as query parameters, ``?scenario=<name>&key=<page key>``; a header
-wins when present. Clients never build these links: ``POST /reef/train``
-answers ``page_path`` for the request page, and ``GET /reef/harness/releases``
-one per row for its step's page. A client prints its service URL followed by
-that path.
+   curl -sS -i "$REEF_URL/reef/scenarios/missing/settings" -H "Authorization: Bearer $REEF_TOKEN"
 
 .. code:: text
 
-   $REEF_URL/reef/harness/requests/<record_id>/page?scenario=<scenario>&key=<page key>
+   HTTP/1.1 404 Not Found
+   Content-Type: application/json; charset=utf-8
+   X-Request-ID: 4f0c2a9e8d1b4c7e9a3f5b6d2e1c0a98
+   Cache-Control: no-store
 
-The path holds a page key only when the request presented a service token;
-an evaluation token gets none, and with authentication off the query names
-the scenario alone. The key is an HMAC SHA-256 of the scenario, keyed by the
-token's digest. It opens these two pages of that one scenario and no other
-route, and the token cannot be read back from it, so a client may print the
-links where a session's model reads them. A request whose
-``x-reef-scenario`` header names another scenario is HTTP 401. The token
-itself is never read from a query: ``?token=`` is HTTP 401 on every route, and
-``?key=`` is HTTP 401 on every route but the two pages.
+   {"error": {"code": "scenario_not_found", "message": "unknown scenario 'missing'", "retryable": false,
+              "details": {}},
+    "request_id": "4f0c2a9e8d1b4c7e9a3f5b6d2e1c0a98"}
 
-Retained step files
-~~~~~~~~~~~~~~~~~~~
+.. container:: config
 
-``GET /reef/harness/releases/{step}/records`` returns the raw file inventory
-of the same catalog step's record directory, authenticated and
-scenario-scoped like the version page. The response is
-``{"status": "retained", "files": [{"path": "calls.json", "bytes": 123}]}``.
-Add ``?path=calls.json`` (or another inventory path, such as ``output/notes.json``
-or ``material/traces/0/trace.json``) to read
-``{"status": "retained", "path": "...", "text": "..."}``. The service does not
-interpret model replies or agent events. A console can render those persisted
-formats without changing their learning semantics. The evaluation runs
-are in the scenario's history, not in the step directory, so this route does
-not serve them.
+   ``error.code`` : string
+       The failure, in lower-case words joined by ``_``. Act on the code. The message is for a person and can change.
 
-The backend reads only the step directory referenced by the selected catalog
-row under the scenario's ``steps/`` directory. Absolute paths, traversal and
-symlinks are rejected. Only JSON and JSONL files are exposed; inventories are
-limited to 1000 filesystem entries and individual files to 4 MiB. Exceeding
-these limits returns HTTP 400 instead of silently truncating records. A missing
-file or catalog step is HTTP 404. A step whose row names no record directory
-returns ``status: not_recorded``, and an absent directory returns
-``status: missing``. These states carry an empty files list. All successful
-reads use ``Cache-Control: no-store``.
+   ``error.message`` : string
+       What is wrong.
 
-``calls.json`` holds the recorded messages and replies of the method's model
-calls. A run's native session log, in the history, retains request
-headers, assistant messages and tool events; reconstructed inputs are not
-exact provider request bodies. It does not retain provider response IDs, and a
-compaction event may prevent complete input reconstruction. Reads neither copy
-records into another store nor change retention. Step files remain separate
-from online record-body capacity eviction.
+   ``error.retryable`` : boolean
+       Whether the same request can pass later without a change, such as after ``commit_pending``, ``model_not_ready`` or
+       an unavailable store. When Reef knows the wait, the answer also has ``Retry-After``.
 
-Status
-------
+   ``error.details`` : object
+       The fields of some failures: ``max_body_bytes`` of a 413, the ``key`` of a refused JSON value, and the
+       ``upstream_status`` of a failed engine. An empty object for the others.
 
-Read ``GET /reef/status`` when inference is still serving an older release while
-a training job runs or an update is being published.
+   ``request_id`` : string
+       The ID of the failure in Reef's log, also in the ``X-Request-ID`` header.
 
-.. code:: json
+The answer has ``Cache-Control: no-store``, so that no cache repeats it.
 
-   {
-     "error": null,
-     "loaded_scenarios": 1,
-     "preload_errors": {},
-     "scenarios": {
-       "hello-reef": {
-         "scenario_step": 3,
-         "artifact_head_sync": {"state": "synchronized", "error": null},
-         "last_committed_step": {
-           "step": 3,
-           "recorded_at": 1756400000.0,
-           "metrics": {"selected": false, "selection": {"reason": "candidate lost"}}
-         },
-         "served_artifact_id": "5e1c...",
-         "job_data_ready": false,
-         "training_mode": "auto",
-         "processor": {"...": "..."},
-         "inference_admission": {"...": "..."},
-         "artifacts": {"weights": {"active": "5e1c...", "training_start": "5e1c..."}},
-         "training_job": {"job_id": "9c41...", "backend": "slime", "checkpoints_handled": 0},
-         "finished_jobs": 2
-       }
-     },
-     "serving": {"...": "..."}
-   }
+**Model routes.** ``/v1/*`` and the routes below ``/reef/scenarios/{scenario}`` that end in ``/v1/...`` answer as a model
+provider does: with the message as text, or with a JSON body that the entry names. A read of the inference status is
+not a model route.
 
-``error`` and ``preload_errors`` report asynchronous training and preload
-failures. ``loaded_scenarios`` counts the scenarios loaded in this process.
-``served_artifact_id`` is the ``artifact_id`` of the artifact that answers
-the scenario's requests now, the one that ``served_models`` names: the active
-artifact of the weight trainer's component, or of the only component.
-It is null before inference publishes a route.
-``job_data_ready`` says whether the processor has a job's data waiting.
-``artifacts`` gives two ``artifact_id`` values for each component: its
-active artifact and its trainer's training start. A value is ``null`` when
-Reef does not know it. Both values start at the creation artifact.
+These statuses mean the same on every route. The code is the one of the table when a failure has no more specific one:
 
-``processor`` includes ``ready_samples``, the untrained samples that the next
-job takes (the buffer), from recorded traffic and uploaded trajectories;
-``job_samples``, the samples that automatic job data needs
-(``pipeline.sample2job.config.job_samples``); and ``buffer_size``, the most
-samples that one job takes from the buffer, beside the rest of a group.
+.. list-table::
+   :header-rows: 1
+   :widths: 22 46 32
 
-A scenario that trains weights also reports its training job.
-``training_job`` is the job that the scenario's training component runs. It
-holds the ``job_id``, the ``backend`` that runs the job, and
-``checkpoints_handled``. ``checkpoints_handled`` is the number of the job's
-saved checkpoints that Reef has evaluated and committed. ``training_job`` is
-``null`` while no job runs. ``finished_jobs`` counts the jobs of the scenario
-that ended, finished or failed. A runtime that serves each scenario its own
-adapter adds ``adapter_runtime_load_id``. It is the runtime load ID of the
-scenario's served adapter, or ``null`` while the scenario samples the base
-model.
+   * - Status
+     - When
+     - What to do
+   * - 400 ``invalid_request``
+     - An invalid body, query or header, or a value that Reef or its store refuses.
+     - Correct the request.
+   * - 401 ``unauthenticated``
+     - A missing or wrong credential, or one that does not open the route.
+     - Check the token.
+   * - 403 ``forbidden``
+     - An origin that ``reef.console-origins`` does not list, a round route without a round token, or a round token
+       whose round is over or that does not allow the call. Also a client token on another route or scenario.
+     - Use an allowed origin. For a client token, see `Client tokens`_. For a round route, see `Round errors <http-api-recipe-runs.rst#round-errors>`__.
+   * - 404 ``not_found``
+     - An unknown scenario, artifact, item, evaluation or route.
+     - Check the ID.
+   * - 409 ``conflict``
+     - A known ID with other content, a change while a training commit waits, a deleted scenario's name,
+       ``reef.max-scenarios`` reached, or two aborted attempts.
+     - Read ``code``: use a new ID, or try again later.
+   * - 413 ``limit_exceeded``
+     - A body over its limit.
+     - Send less in one request.
+   * - 422 ``invalid_request``
+     - A recipe source whose bytes do not match its digest.
+     - Compute the digest again.
+   * - 500 ``internal_error``
+     - An internal fault of Reef.
+     - Read the service's log.
+   * - 501 ``not_implemented``
+     - An operation that the store or backend does not support.
+     - Change the deployment.
+   * - 502 ``bad_gateway``
+     - An engine that failed or returned no JSON object.
+     - Try again, and read the engine's log.
+   * - 503 ``unavailable``
+     - A store, engine or route that is not available, a record that Reef cannot write, or a full scenario cache.
+     - Try again, after ``Retry-After`` seconds when it is there.
+   * - 504 ``upstream_timeout``
+     - An engine that did not answer within ``inference.timeout-s``.
+     - Try again.
 
-A scenario whose recipe runs one trainer per recipe component adds a
-``components`` object. For each recipe component, it holds the component's
-own ``job_data_ready``, ``training_mode``, ``processor`` status and
-``last_committed_step``. The scenario-wide ``job_data_ready``, ``training_mode``
-and ``processor`` describe the first trainer that trains, else the first
-trainer. The scenario-wide ``last_committed_step`` is the latest commit of
-any recipe component.
+**Engine errors.** An engine's 4xx keeps its message. Reef keeps 400, 401, 402, 403, 404, 408, 409, 422 and 429, with
+the engine's ``Retry-After``, and returns 400 for other 4xx. The code is ``upstream_error``, or
+``rate_limit``, ``payment_required`` or ``access_denied`` when the engine names that limit. For such a limit, a
+model route answers with the JSON body ``{"error": {"message": "...", "code": "..."}}``; for another engine 4xx, it
+answers the message as plain text. An engine's 5xx becomes 502.
 
-Every row of ``GET /reef/scenarios/{scenario}/artifacts`` names the
-``component`` whose artifact it is.
+Pagination
+----------
 
-``last_committed_step`` reports the latest durable training step number,
-commit time, and its recipe-owned metrics; it is ``null`` before the first
-training commit. This distinguishes a step still in flight from a completed
-step that skipped or rejected its candidate. An activation, a train-from, an
-import or a sync advances ``scenario_step`` without replacing the latest
-training outcome.
-
-``serving`` is runtime-wide but recipe-shaped, keyed by recipe name. A runtime
-that serves per-scenario adapters reports the engines' shared adapter
-residency there, under ``adapters``.
-
-Status codes
-------------
-
-+--------+-------------------------------------------------------------+
-| Status | Cause                                                       |
-+========+=============================================================+
-| 400    | malformed body, a missing or empty ``x-reef-scenario`` on a |
-|        | scenario-scoped route, a report violating the recipe's      |
-|        | declared schema, or an activation or a train-from naming an |
-|        | artifact that Reef cannot serve or train from               |
-+--------+-------------------------------------------------------------+
-| 401    | missing or wrong bearer token, or ``x-api-key`` when no     |
-|        | Authorization header is sent; the two harness pages also    |
-|        | read ``?key=`` (see Request page)                           |
-+--------+-------------------------------------------------------------+
-| 403    | never issued by Reef: an unaccepted token is 401, and       |
-|        | per-scenario authorization belongs to the gateway in front  |
-|        | of Reef.                                                    |
-+--------+-------------------------------------------------------------+
-| 404    | unknown scenario (on inference, on ``POST /reef/train``,    |
-|        | or with implicit creation off), a scenario that serves no   |
-|        | model, unknown release or artifact, unknown adapter, no     |
-|        | configured harness recipe, or a scenario that serves no     |
-|        | files                                                       |
-+--------+-------------------------------------------------------------+
-| 409    | a record id resent with different content, an activation or |
-|        | a train-from while a training result waits for its commit,  |
-|        | or an engine that answered under another model name or      |
-|        | aborted the request on both attempts                        |
-+--------+-------------------------------------------------------------+
-| 502    | the engine failed or could not be reached; the body carries |
-|        | the engine's status and message                             |
-+--------+-------------------------------------------------------------+
-| 503    | the artifact store is unreachable, no loaded scenario is    |
-|        | idle at ``reef.max_loaded_scenarios`` (with                 |
-|        | ``Retry-After``), ``served_models`` cannot be read, or the  |
-|        | record store does not take an inference record              |
-+--------+-------------------------------------------------------------+
-| 504    | the engine did not answer within ``inference.timeout-s``    |
-+--------+-------------------------------------------------------------+
+A list returns a page and a cursor. Send the cursor back in the query parameter that the route names, such as
+``after``. A null cursor ends the list. Some routes also give a cursor with a full last page: the page after it is then
+empty. Pages can change between reads.
 
 Browser consoles
 ----------------
 
-A browser console sends requests to this HTTP API directly, as every other
-client does. The browser must be able to open the service URL. To let a console
-connect, add ``reef.console-origins`` to the serve YAML. List each trusted
-console origin explicitly, with no path, trailing slash, credentials, or
-wildcard:
+``reef.console-origins`` lists the exact origins that may call Reef from a browser, with ``GET``, ``POST`` and
+``DELETE`` and the headers ``Authorization``, ``Content-Type``, ``If-Match`` and ``x-reef-scenario``. They can read
+``ETag``, ``x-reef-agent-record-id`` and ``x-reef-artifact-id``. Without the setting, Reef sends no CORS headers; other origins
+get 403.
 
-.. code-block:: yaml
+Routes
+------
 
-   reef:
-     console-origins:
-       - "https://api.reefinfra.ai"
-       - "http://localhost:3000"
+Each route links to its entry.
 
-Restart the service after changing the configuration. Without this option, Reef
-does not add CORS headers. With it, unlisted browser origins are rejected before
-a route runs. CORS preflight requests from listed origins do not need a service
-token; actual requests retain the configured Bearer authentication. Browser
-requests may use GET, POST or DELETE with Authorization, Content-Type and
-x-reef-scenario headers. Cookies are not enabled through CORS.
+Inference
+~~~~~~~~~
 
-CORS headers also cover errors and streamed responses, exposing
-``x-reef-agent-record-id``, ``x-reef-release-id`` and ``x-reef-artifact-version``
-to the browser. Clients without an Origin header keep their existing behavior.
-A browser can also require local network permission or HTTPS. An origin that
-Reef allows does not override browser policy.
+Model calls in the OpenAI Chat Completions, OpenAI Responses and Anthropic Messages formats, and the calls of evaluation
+rollouts.
 
-A connected console acts with the existing permissions of the service token.
-Its requests operate on the scenarios of this service. The CORS connection
-does not create a cloud deployment or upload history.
+.. list-table::
+   :header-rows: 1
+   :widths: 66 34
 
-Record and commit history
--------------------------
+   * - Route
+     - What it does
+   * - `POST /v1/chat/completions <http-api-inference.rst#post-v1-chat-completions>`__
+     - Create a chat completion
+   * - `POST /v1/responses <http-api-inference.rst#post-v1-responses>`__
+     - Create a response
+   * - `POST /v1/messages <http-api-inference.rst#post-v1-messages>`__
+     - Create a message
+   * - `POST /v1/messages/count_tokens <http-api-inference.rst#post-v1-messages-count-tokens>`__
+     - Count message tokens
+   * - `POST /reef/scenarios/{scenario}/v1/{route} <http-api-inference.rst#post-reef-scenarios-scenario-v1-route>`__
+     - Call a model with the scenario in the path
+   * - `POST /reef/scenarios/{scenario}/evaluation/v1/{route} <http-api-inference.rst#post-reef-scenarios-scenario-evaluation-v1-route>`__
+     - Make an evaluation call
+   * - `POST /reef/scenarios/{scenario}/models/{model}/v1/{route} <http-api-inference.rst#post-reef-scenarios-scenario-models-model-v1-route>`__
+     - Call a named model
+   * - `POST /reef/scenarios/{scenario}/components/{component}/evaluation/v1/{route} <http-api-inference.rst#post-reef-scenarios-scenario-components-component-evaluation-v1-route>`__
+     - Make a component's evaluation call
+   * - `POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route} <http-api-inference.rst#post-reef-scenarios-scenario-artifacts-artifact-id-v1-route>`__
+     - Call one artifact
+   * - `POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/{route} <http-api-inference.rst#post-reef-scenarios-scenario-artifacts-artifact-id-evaluation-v1-route>`__
+     - Make an evaluation call to one artifact
+   * - `GET /reef/scenarios/{scenario}/inference/target <http-api-inference.rst#get-reef-scenarios-scenario-inference-target>`__
+     - Read a serving binding
+   * - `POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/chat/completions/attempt <http-api-inference.rst#post-reef-scenarios-scenario-artifacts-artifact-id-v1-chat-completions-attempt>`__
+     - Run a bound chat call
+   * - `POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/chat/completions/attempt <http-api-inference.rst#post-reef-scenarios-scenario-artifacts-artifact-id-evaluation-v1-chat-completions-attempt>`__
+     - Run a bound evaluation call
+   * - `GET /reef/scenarios/{scenario}/inference/status <http-api-inference.rst#get-reef-scenarios-scenario-inference-status>`__
+     - Read inference startup status
 
-``GET /reef/scenarios/{scenario}/records`` reads retained record metadata,
-including consumed records. ``after_sequence`` defaults to 0 and ``limit``
-defaults to 50 (1 to 100). ``request_type`` (``inference``, ``report`` or
-``train``) lists one type only; another value is HTTP 400. Records are oldest
-first; ``next_after_sequence`` is null at the end. Each row contains
-``sequence``, ``agent_record_id``, ``request_type``, ``created_at``,
-``references``, ``artifact_id`` and the payload's ``score`` field.
-``artifact_id`` names the artifact that answered an inference call, or is
-null when the record names none. No record payload or learning classification
-is included.
+Records
+~~~~~~~
 
-``GET /reef/scenarios/{scenario}/records/{record_id}`` returns that metadata
-and the stored ``payload``. A missing body returns 404: it may have expired or
-never been retained. Reading never reactivates records or changes retention.
+Reports about earlier calls, stored records and the operation history.
 
-``GET /reef/scenarios/{scenario}/operations`` returns ``{scenario,
-operations, next_after_step}``, oldest first. ``after_step`` defaults to 0;
-``limit`` defaults to 50 and accepts 1–100. ``next_after_step`` is null at
-the end. ``/commits`` remains an alias with the array named ``commits``.
+.. list-table::
+   :header-rows: 1
+   :widths: 66 34
 
-Repeat ``record_id`` to filter operations whose ``consumed_ids`` contain any
-requested ID (at most 100 IDs of 1–256 characters). This tests exact set
-membership, not whether a record was eligible for training.
+   * - Route
+     - What it does
+   * - `POST /reef/report <http-api-records.rst#post-reef-report>`__
+     - Report feedback
+   * - `POST /reef/records <http-api-records.rst#post-reef-records>`__
+     - Store a record
+   * - `POST /reef/records/batch <http-api-records.rst#post-reef-records-batch>`__
+     - Store records in a batch
+   * - `GET /reef/scenarios/{scenario}/records <http-api-records.rst#get-reef-scenarios-scenario-records>`__
+     - List records
+   * - `GET /reef/scenarios/{scenario}/records/{record_id} <http-api-records.rst#get-reef-scenarios-scenario-records-record-id>`__
+     - Read a record
+   * - `GET /reef/scenarios/{scenario}/operations <http-api-records.rst#get-reef-scenarios-scenario-operations>`__
+     - List operations
+   * - `GET /reef/scenarios/{scenario}/commits <http-api-records.rst#get-reef-scenarios-scenario-commits>`__
+     - List commits (older name)
 
-Each row exposes ``step``, ``operation``, ``operation_verified``,
-``recorded_at``, ``components``, ``component``, ``activated``,
-``consumed_ids`` and ``metrics``. ``components`` maps component names to
-artifact IDs associated with the operation. ``component`` identifies the
-changed component when present. Private storage locators, algorithm state
-and checkpoint recovery data are excluded. Operations remain readable after
-trace bodies expire.
+Scenarios
+~~~~~~~~~
 
-The operations are:
+Create, list, change, restore, redeploy and archive scenarios, and keep recipe sources.
 
-- ``training``: a training outcome, including steps that create no artifact.
-  ``activated`` reports whether the step selected its new artifact to serve.
-- ``activate``: select an existing artifact for one component.
-- ``restore``: restore the complete active selection from an earlier step.
-- ``train_from``: change one trainer's starting artifact.
-- ``import``: create an artifact from an external source.
-- ``sync``: create a harness artifact and select it for serving and training
-  in one operation. Its ``activated`` value is true.
-- ``serve`` and ``stop_serving``: add or remove a separately served artifact.
+.. list-table::
+   :header-rows: 1
+   :widths: 66 34
 
-Activation, restore and serving do not create artifacts or repository
-revisions. An import or training step can create an artifact without changing
-what serves. Recovery replays serving selections and training starts
-independently. Restore appends a new operation; it does not remove or rewind
-history.
+   * - Route
+     - What it does
+   * - `POST /reef/scenarios <http-api-scenarios.rst#post-reef-scenarios>`__
+     - Create a scenario
+   * - `GET /reef/scenarios <http-api-scenarios.rst#get-reef-scenarios>`__
+     - List scenarios
+   * - `GET /reef/scenarios/{scenario}/settings <http-api-scenarios.rst#get-reef-scenarios-scenario-settings>`__
+     - Read settings
+   * - `GET /reef/scenarios/{scenario}/contract <http-api-scenarios.rst#get-reef-scenarios-scenario-contract>`__
+     - Read the client contract
+   * - `POST /reef/scenarios/{scenario}/update <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__
+     - Update settings
+   * - `POST /reef/scenarios/{scenario}/restore <http-api-scenarios.rst#post-reef-scenarios-scenario-restore>`__
+     - Restore a commit
+   * - `PUT /reef/recipe-sources/{sha256} <http-api-scenarios.rst#put-reef-recipe-sources-sha256>`__
+     - Keep a recipe source
+   * - `GET /reef/recipe-sources/{sha256} <http-api-scenarios.rst#get-reef-recipe-sources-sha256>`__
+     - Read whether control keeps a recipe source
+   * - `POST /reef/scenarios/{scenario}/redeploy <http-api-scenarios.rst#post-reef-scenarios-scenario-redeploy>`__
+     - Redeploy serving
+   * - `DELETE /reef/scenarios/{scenario} <http-api-scenarios.rst#delete-reef-scenarios-scenario>`__
+     - Archive a scenario
 
-The existing ``GET /reef/scenarios/{scenario}/contract`` also reports
-``training_mode`` and processor ``status`` alongside ``processor`` and
-``required_request_types``. These are live runtime facts, not policy versions
-or historical rule decisions.
+Artifacts
+~~~~~~~~~
 
-All these reads require service authentication and return
-``Cache-Control: no-store``. Payloads and recorded metrics can contain request
-content. A platform must bind the upstream scenario to the authenticated
-workspace. Each response is a live read; concurrent training and retention
-can change subsequent pages. Reading commit pages may scan the scenario's
-cached commit history; the response is bounded, not a new persisted index.
+List artifacts, read their files and import new ones.
 
-Reef does not join these endpoints into learning links or assign learning
-states, human-readable explanations, policy capability flags, or evaluation
-results. The console owns that interpretation. Consumption is not proof that a
-release made from the records serves.
+.. list-table::
+   :header-rows: 1
+   :widths: 66 34
 
+   * - Route
+     - What it does
+   * - `GET /reef/scenarios/{scenario}/artifacts <http-api-artifacts.rst#get-reef-scenarios-scenario-artifacts>`__
+     - List artifacts
+   * - `GET /reef/scenarios/{scenario}/artifacts/{artifact_id}/files <http-api-artifacts.rst#get-reef-scenarios-scenario-artifacts-artifact-id-files>`__
+     - List or download artifact files
+   * - `POST /reef/scenarios/{scenario}/artifacts <http-api-artifacts.rst#post-reef-scenarios-scenario-artifacts>`__
+     - Import an artifact
 
-Sample processing tasks
------------------------
+Training
+~~~~~~~~
 
-``GET /reef/scenarios/{scenario}/sample-processing`` reads the samples queue through the data service.
-The scenario must exist. It does not start processing.
+Training requests, jobs, the training start and samples.
 
-Optional query parameters are ``state``, ``before`` and ``limit``.
-``state`` is ``queued``, ``assigned``, ``running``, ``finished`` or ``failed``.
-``before`` excludes creation sequences at or above its positive integer value.
-``limit`` is 1 to 100, with default 50. Tasks appear newest first.
+.. list-table::
+   :header-rows: 1
+   :widths: 66 34
 
-The response includes ``scenario``, ``enabled``, ``read_at``, ``retention_seconds``, ``counts``, ``tasks`` and ``next``.
-``enabled`` means the scenario has a trainer that generates samples.
-It does not report worker health. ``counts`` covers all retained tasks, independent of pagination and state filters.
-``next`` is the next page's ``before`` value, or null.
-Reads of the page and counts are separate snapshots; tasks can change between them.
+   * - Route
+     - What it does
+   * - `POST /reef/train <http-api-training.rst#post-reef-train>`__
+     - Request training
+   * - `GET /reef/scenarios/{scenario}/jobs <http-api-training.rst#get-reef-scenarios-scenario-jobs>`__
+     - List jobs
+   * - `GET /reef/scenarios/{scenario}/jobs/{job_id} <http-api-training.rst#get-reef-scenarios-scenario-jobs-job-id>`__
+     - Read a job
+   * - `GET /reef/scenarios/{scenario}/requests <http-api-training.rst#get-reef-scenarios-scenario-requests>`__
+     - List training requests
+   * - `POST /reef/scenarios/{scenario}/jobs/{job_id}/cancel <http-api-training.rst#post-reef-scenarios-scenario-jobs-job-id-cancel>`__
+     - Cancel a job
+   * - `POST /reef/scenarios/{scenario}/requests/{request_id}/cancel <http-api-training.rst#post-reef-scenarios-scenario-requests-request-id-cancel>`__
+     - Cancel a training request
+   * - `POST /reef/scenarios/{scenario}/train-from <http-api-training.rst#post-reef-scenarios-scenario-train-from>`__
+     - Set the training start
+   * - `GET /reef/scenarios/{scenario}/samples <http-api-training.rst#get-reef-scenarios-scenario-samples>`__
+     - List samples
 
-``GET /reef/scenarios/{scenario}/sample-processing/{task_id}`` returns one task.
-An unknown task, or a task of another scenario, returns 404.
+Evaluation
+~~~~~~~~~~
 
-Each task has ``id``, ``component``, ``state``, ``attempt_count``, ``created_at``, ``started_at``,
-``ended_at``, ``available_at``, ``error``, ``changed``, ``background``, ``records_read`` and ``samples_created``.
-Times are Unix seconds. Unavailable fields are null.
-``started_at`` is the first attempt's start. ``error`` can describe a queued task's previous failed attempt.
+Start, read, cancel, retry and resume evaluations; read their rollouts, calls and trajectories.
 
-Processing counts describe the completed attempt only; they exclude earlier failed attempts.
-``records_read`` includes records that replay read but the pipeline ignored.
-``samples_created`` counts new inserts, excluding duplicate writes.
-Legacy results report null counts.
-``changed`` can also mean a new training instruction, without new samples.
-``background=true`` means work remained active when the task finished; later tasks check it.
+.. list-table::
+   :header-rows: 1
+   :widths: 66 34
 
-Control removes ended tasks after ``storage.work_retention_s``, which defaults to seven days.
-This removes task history, not stored samples. Active tasks do not expire through this retention policy.
+   * - Route
+     - What it does
+   * - `POST /reef/scenarios/{scenario}/evaluations <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__
+     - Start an evaluation
+   * - `GET /reef/scenarios/{scenario}/evaluation-capabilities <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluation-capabilities>`__
+     - Read evaluation capabilities
+   * - `GET /reef/scenarios/{scenario}/evaluations <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluations>`__
+     - List evaluations
+   * - `GET /reef/scenarios/{scenario}/evaluations/{evaluation_id} <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluations-evaluation-id>`__
+     - Read an evaluation
+   * - `GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluations-evaluation-id-rollouts>`__
+     - List rollouts
+   * - `GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/calls <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluations-evaluation-id-rollouts-task-index-repeat-calls>`__
+     - List a rollout's calls
+   * - `GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/calls/{attempt}/{index} <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluations-evaluation-id-rollouts-task-index-repeat-calls-attempt-index>`__
+     - Read a call
+   * - `GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/trajectories <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluations-evaluation-id-rollouts-task-index-repeat-trajectories>`__
+     - Build a rollout's trajectories
+   * - `GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/trajectories <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluations-evaluation-id-trajectories>`__
+     - Stream an evaluation's trajectories
+   * - `POST /reef/scenarios/{scenario}/evaluations/{evaluation_id}/cancel <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations-evaluation-id-cancel>`__
+     - Cancel an evaluation
+   * - `POST /reef/scenarios/{scenario}/evaluations/{evaluation_id}/retry <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations-evaluation-id-retry>`__
+     - Retry failed rollouts
+   * - `POST /reef/scenarios/{scenario}/evaluations/{evaluation_id}/resume <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations-evaluation-id-resume>`__
+     - Resume an evaluation
+
+Harness
+~~~~~~~
+
+Harness trees, harness artifacts and adapters, and the pages of steps and training requests.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 66 34
+
+   * - Route
+     - What it does
+   * - `GET /reef/harness <http-api-harness.rst#get-reef-harness>`__
+     - Read a harness tree
+   * - `POST /reef/harness/import <http-api-harness.rst#post-reef-harness-import>`__
+     - Import installed harness files
+   * - `GET /reef/harness/artifacts <http-api-harness.rst#get-reef-harness-artifacts>`__
+     - List harness artifacts
+   * - `GET /reef/harness/adapters <http-api-harness.rst#get-reef-harness-adapters>`__
+     - List harness adapters
+   * - `GET /reef/harness/artifacts/{step}/page <http-api-harness.rst#get-reef-harness-artifacts-step-page>`__
+     - Open a step page
+   * - `GET /reef/harness/artifacts/{step}/records <http-api-harness.rst#get-reef-harness-artifacts-step-records>`__
+     - Read a step's kept files
+   * - `GET /reef/harness/requests/{record_id}/page <http-api-harness.rst#get-reef-harness-requests-record-id-page>`__
+     - Open a training request page
+   * - `GET /reef/harness/requests/{record_id}/progress <http-api-harness.rst#get-reef-harness-requests-record-id-progress>`__
+     - Read training request progress
+
+Data items
+~~~~~~~~~~
+
+Read, change and delete items; deleted items, collections and the sets that a scenario holds.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 66 34
+
+   * - Route
+     - What it does
+   * - `GET /reef/namespaces/{owner}/data <http-api-data-items.rst#get-reef-namespaces-owner-data>`__
+     - List items
+   * - `POST /reef/namespaces/{owner}/data/count <http-api-data-items.rst#post-reef-namespaces-owner-data-count>`__
+     - Count items
+   * - `GET /reef/namespaces/{owner}/data/{item_id} <http-api-data-items.rst#get-reef-namespaces-owner-data-item-id>`__
+     - Read an item
+   * - `POST /reef/namespaces/{owner}/data/read <http-api-data-items.rst#post-reef-namespaces-owner-data-read>`__
+     - Read many items
+   * - `POST /reef/namespaces/{owner}/data/metadata <http-api-data-items.rst#post-reef-namespaces-owner-data-metadata>`__
+     - Change item metadata
+   * - `POST /reef/namespaces/{owner}/data/metadata/lists <http-api-data-items.rst#post-reef-namespaces-owner-data-metadata-lists>`__
+     - Add and remove list values
+   * - `DELETE /reef/namespaces/{owner}/data/{item_id} <http-api-data-items.rst#delete-reef-namespaces-owner-data-item-id>`__
+     - Delete an item
+   * - `GET /reef/namespaces/{owner}/data/{item_id}/archive <http-api-data-items.rst#get-reef-namespaces-owner-data-item-id-archive>`__
+     - Download an item
+   * - `GET /reef/namespaces/{owner}/data/groups/{key} <http-api-data-items.rst#get-reef-namespaces-owner-data-groups-key>`__
+     - Group items by a metadata key
+   * - `GET /reef/namespaces/{owner}/data/sets/{kind} <http-api-data-items.rst#get-reef-namespaces-owner-data-sets-kind>`__
+     - List sets
+   * - `POST /reef/namespaces/{owner}/data/sets/{kind} <http-api-data-items.rst#post-reef-namespaces-owner-data-sets-kind>`__
+     - Create a stored set
+   * - `GET /reef/namespaces/{owner}/data/sets/{kind}/{name} <http-api-data-items.rst#get-reef-namespaces-owner-data-sets-kind-name>`__
+     - Read a stored set
+   * - `PUT /reef/namespaces/{owner}/data/sets/{kind}/{name} <http-api-data-items.rst#put-reef-namespaces-owner-data-sets-kind-name>`__
+     - Update a stored set
+   * - `GET /reef/scenarios/{scenario}/tasks <http-api-data-items.rst#get-reef-scenarios-scenario-tasks>`__
+     - List a scenario's tasks
+   * - `GET /reef/namespaces/{owner}/deleted-items <http-api-data-items.rst#get-reef-namespaces-owner-deleted-items>`__
+     - List deleted items
+   * - `POST /reef/namespaces/{owner}/deleted-items/restore <http-api-data-items.rst#post-reef-namespaces-owner-deleted-items-restore>`__
+     - Restore deleted items
+   * - `DELETE /reef/namespaces/{owner}/deleted-items/{item_id} <http-api-data-items.rst#delete-reef-namespaces-owner-deleted-items-item-id>`__
+     - Remove a deleted item for good
+   * - `GET /reef/namespaces/{owner}/collections <http-api-data-items.rst#get-reef-namespaces-owner-collections>`__
+     - List collections
+   * - `PUT /reef/namespaces/{owner}/collections/{name} <http-api-data-items.rst#put-reef-namespaces-owner-collections-name>`__
+     - Create or replace a collection
+   * - `GET /reef/namespaces/{owner}/collections/{name} <http-api-data-items.rst#get-reef-namespaces-owner-collections-name>`__
+     - Read a collection
+   * - `DELETE /reef/namespaces/{owner}/collections/{name} <http-api-data-items.rst#delete-reef-namespaces-owner-collections-name>`__
+     - Delete a collection
+   * - `POST /reef/namespaces/{owner}/collections/{name}/scenarios <http-api-data-items.rst#post-reef-namespaces-owner-collections-name-scenarios>`__
+     - Hold a collection's benchmarks
+   * - `GET /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks <http-api-data-items.rst#get-reef-namespaces-owner-scenarios-scenario-benchmarks>`__
+     - List held benchmarks
+   * - `PUT /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name} <http-api-data-items.rst#put-reef-namespaces-owner-scenarios-scenario-benchmarks-name>`__
+     - Hold a benchmark
+   * - `DELETE /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name} <http-api-data-items.rst#delete-reef-namespaces-owner-scenarios-scenario-benchmarks-name>`__
+     - End a benchmark hold
+   * - `GET /reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets <http-api-data-items.rst#get-reef-namespaces-owner-scenarios-scenario-trajectory-sets>`__
+     - List held trajectory sets
+   * - `PUT /reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets/{name} <http-api-data-items.rst#put-reef-namespaces-owner-scenarios-scenario-trajectory-sets-name>`__
+     - Hold a trajectory set
+   * - `DELETE /reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets/{name} <http-api-data-items.rst#delete-reef-namespaces-owner-scenarios-scenario-trajectory-sets-name>`__
+     - End a trajectory set hold
+
+Data uploads
+~~~~~~~~~~~~
+
+Upload trajectories, tasks, records and artifacts; background imports and exports.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 66 34
+
+   * - Route
+     - What it does
+   * - `POST /reef/namespaces/{owner}/data/trajectories <http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__
+     - Upload trajectories
+   * - `POST /reef/namespaces/{owner}/data/tasks <http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__
+     - Upload tasks
+   * - `PUT /reef/namespaces/{owner}/data/tasks/{item_id} <http-api-data-upload.rst#put-reef-namespaces-owner-data-tasks-item-id>`__
+     - Replace a task's files
+   * - `POST /reef/namespaces/{owner}/data <http-api-data-upload.rst#post-reef-namespaces-owner-data>`__
+     - Upload records and artifacts
+   * - `POST /reef/namespaces/{owner}/data/imports <http-api-data-upload.rst#post-reef-namespaces-owner-data-imports>`__
+     - Start an import
+   * - `GET /reef/namespaces/{owner}/data/imports/{transfer_id} <http-api-data-upload.rst#get-reef-namespaces-owner-data-imports-transfer-id>`__
+     - Read an import
+   * - `POST /reef/namespaces/{owner}/data/exports <http-api-data-upload.rst#post-reef-namespaces-owner-data-exports>`__
+     - Start an export
+   * - `GET /reef/namespaces/{owner}/data/exports/{transfer_id} <http-api-data-upload.rst#get-reef-namespaces-owner-data-exports-transfer-id>`__
+     - Read an export
+
+Recipe runs
+~~~~~~~~~~~
+
+Start, read and stop a scenario's recipe run; what the scripts of its rounds read and write with their round token.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 66 34
+
+   * - Route
+     - What it does
+   * - `POST /reef/scenarios/{scenario}/recipe-runs <http-api-recipe-runs.rst#post-reef-scenarios-scenario-recipe-runs>`__
+     - Start a recipe run
+   * - `GET /reef/scenarios/{scenario}/recipe-runs <http-api-recipe-runs.rst#get-reef-scenarios-scenario-recipe-runs>`__
+     - List the recipe runs
+   * - `GET /reef/scenarios/{scenario}/recipe-runs/{run_id} <http-api-recipe-runs.rst#get-reef-scenarios-scenario-recipe-runs-run-id>`__
+     - Read a recipe run
+   * - `GET /reef/scenarios/{scenario}/recipe-runs/{run_id}/rounds/{round}/output <http-api-recipe-runs.rst#get-reef-scenarios-scenario-recipe-runs-run-id-rounds-round-output>`__
+     - Read the output of a round
+   * - `POST /reef/scenarios/{scenario}/recipe-runs/{run_id}/stop <http-api-recipe-runs.rst#post-reef-scenarios-scenario-recipe-runs-run-id-stop>`__
+     - Stop a recipe run
+   * - `GET /reef/scenarios/{scenario}/rounds/v1/round <http-api-recipe-runs.rst#get-reef-scenarios-scenario-rounds-v1-round>`__
+     - Read the round
+   * - `GET /reef/scenarios/{scenario}/rounds/v1/state/{owner} <http-api-recipe-runs.rst#get-reef-scenarios-scenario-rounds-v1-state-owner>`__
+     - List the keys of a state
+   * - `GET /reef/scenarios/{scenario}/rounds/v1/state/{owner}/{key} <http-api-recipe-runs.rst#get-reef-scenarios-scenario-rounds-v1-state-owner-key>`__
+     - Read a state value
+   * - `PUT /reef/scenarios/{scenario}/rounds/v1/state/{owner}/{key} <http-api-recipe-runs.rst#put-reef-scenarios-scenario-rounds-v1-state-owner-key>`__
+     - Write a state value
+   * - `DELETE /reef/scenarios/{scenario}/rounds/v1/state/{owner}/{key} <http-api-recipe-runs.rst#delete-reef-scenarios-scenario-rounds-v1-state-owner-key>`__
+     - Remove a state value
+   * - `POST /reef/scenarios/{scenario}/rounds/v1/propose <http-api-recipe-runs.rst#post-reef-scenarios-scenario-rounds-v1-propose>`__
+     - Propose a candidate
+   * - `GET /reef/scenarios/{scenario}/rounds/v1/records <http-api-recipe-runs.rst#get-reef-scenarios-scenario-rounds-v1-records>`__
+     - List the scenario's records
+   * - `GET /reef/scenarios/{scenario}/rounds/v1/records/{record_id} <http-api-recipe-runs.rst#get-reef-scenarios-scenario-rounds-v1-records-record-id>`__
+     - Read one record
+   * - `POST /reef/scenarios/{scenario}/rounds/v1/sets <http-api-recipe-runs.rst#post-reef-scenarios-scenario-rounds-v1-sets>`__
+     - Register a trajectory set
+   * - `GET /reef/scenarios/{scenario}/rounds/v1/sets/{key} <http-api-recipe-runs.rst#get-reef-scenarios-scenario-rounds-v1-sets-key>`__
+     - Read a trajectory set
+   * - `POST /reef/scenarios/{scenario}/rounds/v1/tasks <http-api-recipe-runs.rst#post-reef-scenarios-scenario-rounds-v1-tasks>`__
+     - Register tasks
+   * - `GET /reef/scenarios/{scenario}/rounds/v1/tasks <http-api-recipe-runs.rst#get-reef-scenarios-scenario-rounds-v1-tasks>`__
+     - List the tasks of a benchmark
+   * - `GET /reef/scenarios/{scenario}/rounds/v1/tasks/{item_id}/archive <http-api-recipe-runs.rst#get-reef-scenarios-scenario-rounds-v1-tasks-item-id-archive>`__
+     - Download a task
+   * - `POST /reef/scenarios/{scenario}/rounds/v1/train <http-api-recipe-runs.rst#post-reef-scenarios-scenario-rounds-v1-train>`__
+     - Train
+   * - `GET /reef/scenarios/{scenario}/rounds/v1/train/{key} <http-api-recipe-runs.rst#get-reef-scenarios-scenario-rounds-v1-train-key>`__
+     - Read a training
+   * - `POST /reef/scenarios/{scenario}/rounds/v1/evaluations <http-api-recipe-runs.rst#post-reef-scenarios-scenario-rounds-v1-evaluations>`__
+     - Evaluate
+   * - `GET /reef/scenarios/{scenario}/rounds/v1/evaluations/{key} <http-api-recipe-runs.rst#get-reef-scenarios-scenario-rounds-v1-evaluations-key>`__
+     - Read an evaluation
+   * - `GET /reef/scenarios/{scenario}/rounds/v1/evaluations/{key}/rollouts/{task_index}/{repeat} <http-api-recipe-runs.rst#get-reef-scenarios-scenario-rounds-v1-evaluations-key-rollouts-task-index-repeat>`__
+     - Read a rollout of an evaluation
+   * - `GET /reef/scenarios/{scenario}/rounds/v1/artifacts/{artifact_id}/tree <http-api-recipe-runs.rst#get-reef-scenarios-scenario-rounds-v1-artifacts-artifact-id-tree>`__
+     - Read the files of an artifact
+   * - `POST /reef/scenarios/{scenario}/rounds/v1/artifacts <http-api-recipe-runs.rst#post-reef-scenarios-scenario-rounds-v1-artifacts>`__
+     - Import an artifact
+   * - `POST /reef/scenarios/{scenario}/rounds/v1/resume <http-api-recipe-runs.rst#post-reef-scenarios-scenario-rounds-v1-resume>`__
+     - Set when the next round opens
+   * - `POST /reef/scenarios/{scenario}/rounds/v1/finish <http-api-recipe-runs.rst#post-reef-scenarios-scenario-rounds-v1-finish>`__
+     - Finish the run
+
+Status
+~~~~~~
+
+Liveness, readiness and the state of the deployment.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 66 34
+
+   * - Route
+     - What it does
+   * - `GET /healthz <http-api-status.rst#get-healthz>`__
+     - Check liveness
+   * - `GET /readyz <http-api-status.rst#get-readyz>`__
+     - Check readiness
+   * - `GET /reef/status <http-api-status.rst#get-reef-status>`__
+     - Read deployment status

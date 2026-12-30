@@ -1,71 +1,46 @@
-"""The serving runtimes: the control plane loads each published release into the serving engines."""
+"""The serving runtimes: the control plane loads each published snapshot into the serving engines."""
 
 from __future__ import annotations
 
 import json
+import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from tests.support.runtime_stubs import RunningEngines
+from tests.support.runtime_stubs import RunningEngines, StubInferenceRuntime
+from tests.support.serving import Engines
 
-from reef.artifact import REFERENCE_FILE, DownloadedSnapshot, HuggingFaceRevision, HuggingFaceSource
-from reef.artifact.artifact import Artifact, SnapshotRef
-from reef.core.errors import ReefError
+from reef.artifact.artifact import Artifact
+from reef.artifact.base_root import BASE_FILE, BaseRoot
+from reef.artifact.sources import REFERENCE_FILE, DownloadedSnapshot, HuggingFaceRevision, HuggingFaceSource
+from reef.core.http.remote import ENGINE_GROUP_NAME
+from reef.core.serving import ServedArtifact
+from reef.core.snapshot import SnapshotRef
 from reef.core.weight_layout import ADAPTER_DIR
+from reef.inference.contracts import InferenceHandler
 from reef.inference.deployment import InferenceService
-from reef.inference.interfaces import InferenceBackend, InferenceHandler, RuntimeContractError
-from reef.inference.residency import AdapterCapacityExhausted, AdapterResidencyError, adapter_name, parse_adapter_name
-from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime
+from reef.inference.engine_groups import (
+    EngineGroupLauncher,
+    EngineGroupsRuntime,
+    engine_group_model,
+    engine_group_name,
+)
+from reef.inference.residency import (
+    AdapterCapacityExhaustedError,
+    AdapterResidencyError,
+    adapter_name,
+    parse_adapter_name,
+)
+from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, OpenedEngines, ServingEngines
+from reef.inference.types import InferenceOwnerLostError, RuntimeContractError, full_weight_name
+from reef.protocol.base import ReefError
 
 
-class Engines(InferenceBackend):
-    """Serving engines that record each control call.
-
-    ``misreport`` names a version they report after a load; ``dead`` is the
-    number of engines the next ``recover`` replaces.
-    """
-
-    def __init__(self) -> None:
-        self.events: list = []
-        self.versions = ["boot"]
-        self.misreport: str | None = None
-        self.dead = 0
-
-    def load_weight_files(self, files, *, adapter_name, runtime_load_id):
-        self.events.append(("load", files.layout, adapter_name, runtime_load_id, files.path))
-        self.versions = [runtime_load_id if self.misreport is None else self.misreport]
-
-    def initialize_version(self, runtime_load_id):
-        self.events.append(("initialize", runtime_load_id))
-        self.versions = [runtime_load_id]
-
-    def inference_url(self):
-        return "http://component.example"
-
-    def runtime_load_ids(self):
-        return list(self.versions)
-
-    def pause(self):
-        self.events.append("pause")
-
-    def resume(self):
-        self.events.append("resume")
-
-    def recover(self):
-        replaced, self.dead = self.dead, 0
-        self.events.append(("recover", replaced))
-        return replaced
-
-    def abort(self):
-        self.events.append("abort")
-        self.dead = 2
-
-    def unload_adapter(self, name):
-        self.events.append(("unload", name))
-
-    def loads(self) -> list:
-        return [event for event in self.events if event[0] == "load"]
+def full(number: int) -> str:
+    """The name of the full-weight engine group ``number`` of the test model."""
+    return engine_group_name("full", number, "test-model")
 
 
 class ServiceEngines(RunningEngines):
@@ -74,10 +49,6 @@ class ServiceEngines(RunningEngines):
     def __init__(self, backend, service) -> None:
         super().__init__(backend)
         self.service = service
-
-    @property
-    def watched(self) -> bool:
-        return True
 
     def check_health(self) -> None:
         self.service.check_health()
@@ -100,10 +71,12 @@ class Handler(InferenceHandler):
 class Service(InferenceService):
     """The service that owns the engines; only ``close`` is reached."""
 
-    connection_protocol = "test-engines-v1"
-
     def __init__(self) -> None:
         self.closed = 0
+
+    @classmethod
+    def from_config(cls, config):
+        raise AssertionError("unused")
 
     def start(self, resources):
         raise AssertionError("unused")
@@ -134,8 +107,15 @@ def saved_full_weights(path: Path) -> Path:
     return path
 
 
-def release(path: Path, artifact_id: str) -> Artifact:
-    return Artifact(SnapshotRef(artifact_id, None), None, local_path=path)
+def saved_base_root(path: Path, model: str = "Qwen/Qwen3-8B") -> Path:
+    """A base root: the base file alone, which names the default start of ``model``."""
+    path.mkdir(parents=True)
+    (path / BASE_FILE).write_text(BaseRoot({"model": model, "lora_rank": "16"}).to_text())
+    return path
+
+
+def published_snapshot(path: Path, artifact_id: str) -> Artifact:
+    return Artifact(SnapshotRef(artifact_id, None), None, artifact_id=artifact_id, local_path=path)
 
 
 @pytest.fixture
@@ -160,66 +140,103 @@ def test_the_engines_start_serving_the_base_model_under_a_fresh_version(serving,
 
 def test_each_artifact_loads_under_a_new_version_and_the_same_artifact_loads_nothing(serving, engines, tmp_path):
     checkpoint = saved_adapter(tmp_path / "job-1")
-    version = serving.activate_checkpoint(release(checkpoint, "c1"), scenario="math")
-    assert engines.events[-4:] == [
+    # Before its activation, an artifact has no binding and so no route.
+    assert serving.served_artifact("c1", "math") is None
+    version = serving.activate_checkpoint(published_snapshot(checkpoint, "c1"), scenario="math")
+    assert engines.events[2:] == [
         "pause",
         ("recover", 0),
         ("load", "adapter", adapter_name("math", version), version, checkpoint / ADAPTER_DIR),
         "resume",
     ]
     assert serving.serving_adapter_runtime_load_id("math") == version
+    # The route names the activated artifact's resident adapter; no other artifact or scenario has one.
+    route = serving.served_artifact("c1", "math")
+    assert route == ServedArtifact("c1", "http://component.example", adapter_name("math", version))
+    assert serving.served_artifact("c2", "math") is None and serving.served_artifact("c1", "code") is None
     # Repeating the same artifact does not reload the adapter.
     calls = len(engines.events)
-    assert serving.activate_checkpoint(release(checkpoint, "c1"), scenario="math") == version
+    assert serving.activate_checkpoint(published_snapshot(checkpoint, "c1"), scenario="math") == version
     assert len(engines.events) == calls
-    newer = serving.activate_checkpoint(release(saved_adapter(tmp_path / "job-2"), "c2"), scenario="math")
+    newer = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "job-2"), "c2"), scenario="math")
     assert newer != version and serving.serving_adapter_runtime_load_id("math") == newer
+    # No engine died, so the first adapter does not load again.
+    assert [event if isinstance(event, str) else event[0] for event in engines.events[calls:]] == [
+        "pause",
+        "recover",
+        "load",
+        "resume",
+    ]
 
 
-def test_scenarios_serve_their_own_adapters_and_a_restart_loads_each_release_again(engines, tmp_path):
-    serving = opened(AdapterServingRuntime(RunningEngines(engines), Handler(), adapter_capacity=2))
-    math = serving.activate_checkpoint(release(saved_adapter(tmp_path / "math"), "m"), scenario="math")
-    code = serving.activate_checkpoint(release(saved_adapter(tmp_path / "code"), "c"), scenario="code")
-    assert (serving.serving_adapter_runtime_load_id("math"), serving.serving_adapter_runtime_load_id("code")) == (
-        math,
-        code,
+def test_a_base_root_serves_the_base_model_and_loads_no_adapter(engines, tmp_path):
+    serving = opened(
+        AdapterServingRuntime(RunningEngines(engines), Handler(), adapter_capacity=2, model_path="Qwen/Qwen3-8B")
     )
-    assert serving.adapter_residency_status()["counters"]["loads"] == 2
-    restarted = opened(AdapterServingRuntime(RunningEngines(Engines()), Handler(), adapter_capacity=2))
-    again = restarted.activate_checkpoint(release(tmp_path / "math", "m"), scenario="math")
-    # A new incarnation never reuses a version for other weights.
-    assert again.split(":")[0] != math.split(":")[0]
+    base = published_snapshot(saved_base_root(tmp_path / "base"), "base")
+    # The route of the base root names the base model's load, which the receiver admits; no other artifact has it.
+    base_route = ServedArtifact(
+        "base", "http://component.example", full_weight_name("Qwen/Qwen3-8B", serving.base_version)
+    )
+    calls = len(engines.events)
+    # Before any adapter: the engines serve the base model already, and nothing changes in them.
+    assert serving.activate_checkpoint(base, scenario="math") == serving.base_version
+    assert engines.events[calls:] == []
+    assert serving.served_artifact("base", "math") == base_route
+    assert serving.served_artifact("base", "code") is None
 
+    trained = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "job-1"), "j1"), scenario="math")
+    assert serving.served_artifact("base", "math") is None
+    other = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "code"), "c1"), scenario="code")
+    route = serving.served_artifact("j1", "math")
+    calls = len(engines.events)
+    # After an adapter: the scenario serves no adapter again. The requests that still name the adapter finish on
+    # it, so nothing unloads until its route stops, but no route names the adapter's artifact any more.
+    assert serving.activate_checkpoint(base, scenario="math") == serving.base_version
+    assert engines.events[calls:] == []
+    assert serving.serving_adapter_runtime_load_id("math") is None
+    assert serving.served_model_name("math") == base_route.model_name
+    assert serving.served_artifact("j1", "math") is None and serving.served_artifact("base", "math") == base_route
+    assert serving.serving_adapter_runtime_load_id("code") == other
+    serving.stop_serving(route)
+    assert engines.events[-1] == ("unload", adapter_name("math", trained))
+    # A recovery that replaces the engines loads the other scenario's adapter again and keeps the base root bound.
+    engines.dead = 1
+    serving.recover_engines()
+    assert engines.loads()[-1][2] == adapter_name("code", other)
+    assert serving.served_artifact("base", "math") == base_route
+    # The adapter loads again under a new version when the scenario selects it again.
+    again = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "job-1b"), "j1"), scenario="math")
+    assert again not in (trained, serving.base_version) and serving.served_model_name("math") == adapter_name(
+        "math", again
+    )
 
-def test_an_activation_loads_another_release_and_the_default_start_loads_as_any_adapter(serving, tmp_path):
-    first = serving.activate_checkpoint(release(saved_adapter(tmp_path / "job-1"), "j1"), scenario="math")
-    older = serving.activate_checkpoint(release(saved_adapter(tmp_path / "older"), "o"), scenario="math")
-    assert older != first and serving.serving_adapter_runtime_load_id("math") == older
-    # A root release made from the default start holds the untrained adapter, which loads under a version of its own.
-    base = serving.activate_checkpoint(release(saved_adapter(tmp_path / "untrained"), "base"), scenario="math")
-    assert base not in (first, older, serving.base_version)
-    assert serving.serving_adapter_runtime_load_id("math") == base
+    (tmp_path / "broken").mkdir()
+    (tmp_path / "broken" / BASE_FILE).write_text("{}")
+    with pytest.raises(ReefError, match="no readable base file"):
+        serving.activate_checkpoint(published_snapshot(tmp_path / "broken", "broken"), scenario="math")
+    assert serving.serving_adapter_runtime_load_id("math") == again
 
 
 def test_only_a_saved_adapter_of_a_named_scenario_is_served(serving, tmp_path):
     with pytest.raises(ReefError, match="named scenario"):
-        serving.activate_checkpoint(release(saved_adapter(tmp_path / "a"), "a"))
+        serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "a"), "a"))
     manifest_only = tmp_path / "manifest-only"
     manifest_only.mkdir()
     (manifest_only / "tinker-checkpoint.json").write_text("{}")
     with pytest.raises(ReefError, match="holds no PEFT adapter"):
-        serving.activate_checkpoint(release(manifest_only, "m"), scenario="math")
+        serving.activate_checkpoint(published_snapshot(manifest_only, "m"), scenario="math")
     assert serving.serving_adapter_runtime_load_id("math") is None
 
 
 def test_a_scenario_replaces_its_own_adapter_but_never_evicts_another_scenarios(engines, tmp_path):
     serving = opened(AdapterServingRuntime(RunningEngines(engines), Handler(), adapter_capacity=1))
-    first = serving.activate_checkpoint(release(saved_adapter(tmp_path / "m1"), "m1"), scenario="math")
+    first = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "m1"), "m1"), scenario="math")
     # Generation is paused during the load, so the scenario's current adapter makes room for its next one.
-    second = serving.activate_checkpoint(release(saved_adapter(tmp_path / "m2"), "m2"), scenario="math")
+    second = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "m2"), "m2"), scenario="math")
     assert ("unload", adapter_name("math", first)) in engines.events
-    with pytest.raises(AdapterCapacityExhausted, match="raise --max-loaded-loras"):
-        serving.activate_checkpoint(release(saved_adapter(tmp_path / "c1"), "c1"), scenario="code")
+    with pytest.raises(AdapterCapacityExhaustedError, match="raise --max-loaded-loras"):
+        serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "c1"), "c1"), scenario="code")
     assert engines.events[-1] == "resume"
     assert serving.serving_adapter_runtime_load_id("math") == second
     assert serving.serving_adapter_runtime_load_id("code") is None
@@ -228,36 +245,79 @@ def test_a_scenario_replaces_its_own_adapter_but_never_evicts_another_scenarios(
 def test_engines_that_report_another_version_after_an_adapter_load_fail_the_activation(serving, engines, tmp_path):
     engines.misreport = "stale:1"
     with pytest.raises(AdapterResidencyError, match="could not load") as raised:
-        serving.activate_checkpoint(release(saved_adapter(tmp_path / "a"), "a"), scenario="math")
+        serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "a"), "a"), scenario="math")
     assert isinstance(raised.value.__cause__, RuntimeContractError)
     assert "after loading" in str(raised.value.__cause__)
-    # The engines resume, the failed load is dropped, and the scenario serves nothing.
-    assert engines.events[-2:] == [("unload", adapter_name("math", engines.loads()[-1][3])), "resume"]
+    # The failed load is dropped and the scenario serves nothing. Generation stays paused until recovery.
+    assert engines.events[-1] == ("unload", adapter_name("math", engines.loads()[-1][3]))
+    assert serving.recovery_pending
     assert serving.serving_adapter_runtime_load_id("math") is None
     assert serving.adapter_residency_status()["resident"] == 0
 
 
-def test_a_failed_load_that_took_the_scenarios_own_slot_leaves_it_serving_no_adapter(engines, tmp_path):
+def test_a_failed_load_that_took_the_scenarios_own_slot_serves_nothing_until_recovery_restores_it(engines, tmp_path):
     serving = opened(AdapterServingRuntime(RunningEngines(engines), Handler(), adapter_capacity=1))
-    first = serving.activate_checkpoint(release(saved_adapter(tmp_path / "m1"), "m1"), scenario="math")
+    first = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "m1"), "m1"), scenario="math")
     engines.misreport = "stale:1"
     with pytest.raises(AdapterResidencyError, match="could not load"):
-        serving.activate_checkpoint(release(saved_adapter(tmp_path / "m2"), "m2"), scenario="math")
-    # The new adapter evicted the first one, so requests sample the base model rather than name a gone adapter.
+        serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "m2"), "m2"), scenario="math")
+    # The new adapter evicted the first one, so neither artifact may publish a route to the base model.
     assert ("unload", adapter_name("math", first)) in engines.events
     assert serving.serving_adapter_runtime_load_id("math") is None
-    # The first release is not served any more, so activating it again loads it under a new version.
+    assert serving.served_artifact("m1", "math") is None
+    assert serving.served_artifact("m2", "math") is None
+    assert engines.events[-1] != "resume" and serving.recovery_pending
+    # The next activation first restores the adapter that served before the failure, under its version.
     engines.misreport = None
-    again = serving.activate_checkpoint(release(tmp_path / "m1", "m1"), scenario="math")
-    assert again != first and serving.serving_adapter_runtime_load_id("math") == again
+    again = serving.activate_checkpoint(published_snapshot(tmp_path / "m1", "m1"), scenario="math")
+    assert again == first and serving.served_artifact("m1", "math") is not None
+    assert engines.events[-1] == "resume"
 
 
-def test_shutdown_closes_admission_and_the_service_that_owns_the_engines(engines):
+def test_a_base_root_stays_bound_until_the_scenarios_adapter_serves(engines, tmp_path, monkeypatch):
+    serving = opened(
+        AdapterServingRuntime(RunningEngines(engines), Handler(), adapter_capacity=2, model_path="Qwen/Qwen3-8B")
+    )
+    serving.activate_checkpoint(published_snapshot(saved_base_root(tmp_path / "base"), "base"), scenario="math")
+    base_route = serving.served_artifact("base", "math")
+    assert base_route is not None
+    trained = published_snapshot(saved_adapter(tmp_path / "job-1"), "j1")
+
+    def refuse_resume():
+        raise RuntimeError("the engines did not resume")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(engines, "resume", refuse_resume)
+        with pytest.raises(RuntimeError, match="did not resume"):
+            serving.activate_checkpoint(trained, scenario="math")
+    # The adapter loaded, but generation stays paused, so no artifact has a route until recovery.
+    assert serving.recovery_pending
+    assert serving.served_artifact("base", "math") is None and serving.served_artifact("j1", "math") is None
+    # Recovery restores what served before the activation: the base root, and not the adapter that never served.
+    serving.recover_engines()
+    assert serving.served_artifact("base", "math") == base_route
+    assert serving.served_artifact("j1", "math") is None and serving.serving_adapter_runtime_load_id("math") is None
+    # A second activation of the adapter serves it, which ends the binding of the base root.
+    version = serving.activate_checkpoint(trained, scenario="math")
+    assert serving.served_artifact("j1", "math") == ServedArtifact(
+        "j1", "http://component.example", adapter_name("math", version)
+    )
+    assert serving.served_artifact("base", "math") is None and serving.base_artifact_ids == {}
+
+
+def test_shutdown_closes_engines_after_version_initialization_fails(engines, monkeypatch):
     service = Service()
-    serving = opened(AdapterServingRuntime(ServiceEngines(engines, service), Handler(), adapter_capacity=1))
+    serving = AdapterServingRuntime(ServiceEngines(engines, service), Handler(), adapter_capacity=1)
+
+    def fail_version(version):
+        raise OSError("version unavailable")
+
+    monkeypatch.setattr(engines, "initialize_version", fail_version)
+    with pytest.raises(OSError, match="version unavailable"):
+        serving.open()
+    serving.shutdown()
     serving.shutdown()
     assert service.closed == 1
-    assert serving.inference_admission_status["open"] is False
 
 
 def test_full_weights_load_under_a_new_version_and_the_same_artifact_loads_nothing(engines, tmp_path):
@@ -265,15 +325,52 @@ def test_full_weights_load_under_a_new_version_and_the_same_artifact_loads_nothi
     initial = serving.base_version
     assert not serving.per_scenario_adapters and not serving.shared_by_training_scenarios
     assert serving.served_weight_kind == "model"
+    # It serves only the checkpoint that it has loaded.
+    assert not serving.serves_any_artifact and serving.served_artifact_capacity == 1
     weights = saved_full_weights(tmp_path / "step-1")
-    version = serving.activate_checkpoint(release(weights, "w1"))
+    # The engines start with the base model, which binds no artifact: no route before the first activation.
+    assert serving.served_artifact("w1", "math") is None
+    # The load first replaces the dead engines, while generation is paused.
+    engines.dead = 1
+    version = serving.activate_checkpoint(published_snapshot(weights, "w1"))
     assert version != initial
-    assert engines.events[-4:] == ["pause", ("recover", 0), ("load", "full", None, version, weights), "resume"]
+    assert engines.events[-4:] == ["pause", ("recover", 1), ("load", "full", None, version, weights), "resume"]
+    # The route names this load, so the receiver can refuse it once the engines serve another one.
+    assert serving.served_artifact("w1", "math") == ServedArtifact(
+        "w1", "http://component.example", full_weight_name("Qwen/Qwen3-8B", version)
+    )
     calls = len(engines.events)
-    assert serving.activate_checkpoint(release(weights, "w1")) == version
+    assert serving.activate_checkpoint(published_snapshot(weights, "w1")) == version
     assert len(engines.events) == calls
-    rolled_back = serving.activate_checkpoint(release(saved_full_weights(tmp_path / "step-0"), "w0"))
+    rolled_back = serving.activate_checkpoint(published_snapshot(saved_full_weights(tmp_path / "step-0"), "w0"))
     assert rolled_back not in (initial, version)
+    # Only the last activation has a route.
+    assert serving.served_artifact("w1", "math") is None and serving.served_artifact("w0", "math") is not None
+
+
+def test_a_base_root_loads_the_base_models_directory_as_full_weights(engines, tmp_path):
+    model = saved_full_weights(tmp_path / "model")
+    serving = opened(FullWeightServingRuntime(RunningEngines(engines), Handler(), model_path=str(model)))
+    trained = serving.activate_checkpoint(published_snapshot(saved_full_weights(tmp_path / "step-1"), "w1"))
+    base = published_snapshot(saved_base_root(tmp_path / "base", str(model)), "base")
+    version = serving.activate_checkpoint(base)
+    assert version not in (trained, serving.base_version)
+    assert engines.events[-4:] == ["pause", ("recover", 0), ("load", "full", None, version, model), "resume"]
+    calls = len(engines.events)
+    assert serving.activate_checkpoint(base) == version
+    assert len(engines.events) == calls
+    # Recovery loads the base model again under the same version.
+    engines.dead = 1
+    serving.recover_engines()
+    assert engines.loads()[-1] == ("load", "full", None, version, model)
+
+    # A model that is no directory on this host and no Hugging Face repository cannot be loaded again: the activation
+    # fails and changes nothing.
+    gone = str(tmp_path / "gone")
+    hub = opened(FullWeightServingRuntime(RunningEngines(Engines()), Handler(), model_path=gone))
+    with pytest.raises(ReefError, match="is no directory on this host"):
+        hub.activate_checkpoint(base)
+    assert hub.served_artifact_id is None
 
 
 @pytest.mark.parametrize("adapter", [False, True])
@@ -298,7 +395,7 @@ def test_weight_load_reuse_follows_artifact_identity_across_storage_snapshots(en
         serving.shutdown()
 
 
-def test_a_release_that_refers_to_a_revision_loads_the_revisions_snapshot(engines, tmp_path, monkeypatch):
+def test_a_snapshot_that_refers_to_a_revision_loads_the_revisions_snapshot(engines, tmp_path, monkeypatch):
     revision = HuggingFaceRevision("org/model", "0123456789abcdef0123456789abcdef01234567")
     reference = tmp_path / "reference"
     reference.mkdir()
@@ -312,54 +409,690 @@ def test_a_release_that_refers_to_a_revision_loads_the_revisions_snapshot(engine
 
     monkeypatch.setattr("reef.inference.serving.download_huggingface_snapshot", download)
     serving = opened(FullWeightServingRuntime(RunningEngines(engines), Handler()))
-    version = serving.activate_checkpoint(release(reference, "hf"))
+    version = serving.activate_checkpoint(published_snapshot(reference, "hf"))
     assert engines.events[-2] == ("load", "full", None, version, snapshot)
     assert downloaded == [HuggingFaceSource(revision.repo, revision.commit)]
     (reference / REFERENCE_FILE).write_text("{}")
     with pytest.raises(ReefError, match="no readable reference"):
-        serving.activate_checkpoint(release(reference, "bad"))
+        serving.activate_checkpoint(published_snapshot(reference, "bad"))
 
 
-def test_engines_that_report_another_version_after_a_full_load_fail_it_and_keep_the_served_version(engines, tmp_path):
-    serving = opened(FullWeightServingRuntime(RunningEngines(engines), Handler()))
-    initial = serving.base_version
-    engines.misreport = "stale:1"
-    weights = saved_full_weights(tmp_path / "step-1")
-    with pytest.raises(RuntimeContractError, match=r"report \['stale:1'\] after loading"):
-        serving.activate_checkpoint(release(weights, "w1"))
-    assert engines.events[-1] == "resume"
-    # The release is not recorded as served: a retry loads it again under a new version.
+class PartialFullWeightEngines(Engines):
+    """Two replicas whose first weight replacement can succeed before the load raises.
+
+    ``weights`` has one checkpoint path or None for each replica. ``paused`` prevents generation;
+    ``fail_load`` makes a load replace only the first replica while retaining both previous load IDs.
+    ``resumed`` is set after each resume, so a test can wait for background recovery.
+    Tests generate the resident paths to distinguish their contents from the reported load IDs.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.weights: tuple[Path | None, Path | None] = (None, None)
+        self.paused = False
+        self.fail_load = False
+        self.resumed = threading.Event()
+
+    def initialize_version(self, runtime_load_id):
+        super().initialize_version(runtime_load_id)
+        self.versions *= 2
+
+    def load_weight_files(self, files, *, adapter_name, runtime_load_id):
+        self.weights = (files.path, self.weights[1])
+        if self.fail_load:
+            raise RuntimeError("one replica changed weights before the load failed")
+        self.weights = (files.path, files.path)
+        super().load_weight_files(files, adapter_name=adapter_name, runtime_load_id=runtime_load_id)
+        self.versions *= 2
+
+    def pause(self):
+        super().pause()
+        self.paused = True
+
+    def resume(self):
+        super().resume()
+        self.paused = False
+        self.resumed.set()
+
+    def generate(self):
+        if self.paused:
+            raise RuntimeError("generation is paused")
+        return self.weights
+
+
+@pytest.mark.parametrize("failure", ["partial_load", "wrong_load_id"])
+@pytest.mark.parametrize("recovery", ["previous_artifact", "new_artifact", "explicit_recovery"])
+def test_full_weight_failure_blocks_generation_until_a_verified_reload(tmp_path, failure, recovery):
+    engines = PartialFullWeightEngines()
+    serving = opened(FullWeightServingRuntime(RunningEngines(engines), Handler(), model_path="test-model"))
+    previous = published_snapshot(saved_full_weights(tmp_path / "previous"), "previous")
+    candidate = published_snapshot(saved_full_weights(tmp_path / "candidate"), "candidate")
+    serving.activate_checkpoint(previous)
+    assert engines.generate() == (previous.local_path, previous.local_path)
+    assert serving.served_artifact("previous", "math") is not None
+    assert serving.served_artifact("candidate", "math") is None
+
+    engines.fail_load = failure == "partial_load"
+    engines.misreport = "stale:1" if failure == "wrong_load_id" else None
+    with pytest.raises((RuntimeError, RuntimeContractError), match=r"one replica changed|after loading"):
+        serving.activate_checkpoint(candidate)
+    with pytest.raises(RuntimeError, match="generation is paused"):
+        engines.generate()
+    assert serving.served_artifact("previous", "math") is None
+    assert serving.served_artifact("candidate", "math") is None
+
+    engines.fail_load = False
     engines.misreport = None
-    retried = serving.activate_checkpoint(release(weights, "w1"))
-    assert len(engines.loads()) == 2 and retried not in (initial, "stale:1")
+    if recovery == "previous_artifact":
+        serving.activate_checkpoint(previous)
+        expected = previous.local_path
+    elif recovery == "new_artifact":
+        serving.activate_checkpoint(candidate)
+        expected = candidate.local_path
+    else:
+        # Both engines are alive and can report the old ID after a partial load.
+        # A health retry must restore the contents even when recover() replaces none.
+        serving.recover_engines()
+        expected = previous.local_path
+    assert engines.generate() == (expected, expected)
+    expected_artifact = "candidate" if recovery == "new_artifact" else "previous"
+    assert serving.served_artifact(expected_artifact, "math") is not None
 
 
-def test_each_full_weight_load_first_replaces_the_dead_engines_while_they_are_paused(engines, tmp_path):
+def test_failed_full_weight_recovery_retries_even_when_all_engines_are_alive(tmp_path):
+    engines = PartialFullWeightEngines()
     serving = opened(FullWeightServingRuntime(RunningEngines(engines), Handler()))
+    previous = published_snapshot(saved_full_weights(tmp_path / "previous"), "previous")
+    serving.activate_checkpoint(previous)
     engines.dead = 1
-    serving.activate_checkpoint(release(saved_full_weights(tmp_path / "w1"), "c1"))
-    order = [event if isinstance(event, str) else event[0] for event in engines.events[2:]]
-    assert order == ["pause", "recover", "load", "resume"]
+    engines.fail_load = True
+    with pytest.raises(RuntimeError, match="one replica changed"):
+        serving.recover_engines()
+    assert engines.dead == 0
+    with pytest.raises(RuntimeError, match="generation is paused"):
+        engines.generate()
+    # The replacement survived, but its restoration did not. Retry the load, not just liveness.
+    with pytest.raises(RuntimeError, match="one replica changed"):
+        serving.recover_engines()
+    engines.fail_load = False
+    serving.recover_engines()
+    assert engines.generate() == (previous.local_path, previous.local_path)
 
 
-def test_a_replaced_engine_restarts_every_engine_and_reloads_each_scenarios_adapter(engines, tmp_path):
+def test_failed_first_full_weight_load_requires_an_explicit_activation(tmp_path):
+    engines = PartialFullWeightEngines()
+    serving = opened(FullWeightServingRuntime(RunningEngines(engines), Handler()))
+    candidate = published_snapshot(saved_full_weights(tmp_path / "candidate"), "candidate")
+    engines.fail_load = True
+    with pytest.raises(RuntimeError, match="one replica changed"):
+        serving.activate_checkpoint(candidate)
+    engines.fail_load = False
+    with pytest.raises(ReefError, match="no verified full-weight artifact"):
+        serving.recover_engines()
+    with pytest.raises(RuntimeError, match="generation is paused"):
+        engines.generate()
+    serving.activate_checkpoint(candidate)
+    assert engines.generate() == (candidate.local_path, candidate.local_path)
+
+
+def test_a_released_checkpoint_leaves_paused_engines_that_load_another_checkpoint(tmp_path):
+    engines = PartialFullWeightEngines()
+    serving = opened(FullWeightServingRuntime(RunningEngines(engines), Handler(), model_path="test-model"))
+    first = published_snapshot(saved_full_weights(tmp_path / "first"), "first")
+    second = published_snapshot(saved_full_weights(tmp_path / "second"), "second")
+    version = serving.activate_checkpoint(first)
+    calls = len(engines.events)
+    serving.release_checkpoint()
+    # The release only pauses. The engines keep the weights that they hold, and no route names them.
+    assert engines.events[calls:] == ["pause"]
+    assert serving.served_artifact_id is None and serving.awaits_first_activation and serving.recovery_pending
+    assert serving.served_artifact("first", "math") is None
+    with pytest.raises(RuntimeError, match="generation is paused"):
+        engines.generate()
+    # Nothing is left to restore, and a second release keeps the engines paused.
+    with pytest.raises(ReefError, match="no verified full-weight artifact"):
+        serving.recover_engines()
+    serving.release_checkpoint()
+    assert len(engines.loads()) == 1 and "resume" not in engines.events[calls:] and engines.paused
+    reused = serving.activate_checkpoint(second)
+    assert reused not in (serving.base_version, version)
+    load = ("load", "full", None, reused, second.local_path)
+    assert engines.events[-4:] == ["pause", ("recover", 0), load, "resume"]
+    assert engines.generate() == (second.local_path, second.local_path)
+    assert serving.served_artifact("first", "math") is None
+    assert serving.served_artifact("second", "math") == ServedArtifact(
+        "second", "http://component.example", full_weight_name("test-model", reused)
+    )
+
+
+def test_a_release_whose_pause_fails_keeps_the_checkpoint_as_the_recovery_target(tmp_path, monkeypatch):
+    engines = PartialFullWeightEngines()
+    serving = opened(FullWeightServingRuntime(RunningEngines(engines), Handler(), model_path="test-model"))
+    served = published_snapshot(saved_full_weights(tmp_path / "served"), "served")
+    serving.activate_checkpoint(served)
+    route = serving.served_artifact("served", "math")
+
+    def refuse_pause():
+        raise RuntimeError("the engines did not pause")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(engines, "pause", refuse_pause)
+        with pytest.raises(RuntimeError, match="did not pause"):
+            serving.release_checkpoint()
+    # The pause is unconfirmed, so the route is withheld until recovery loads the same checkpoint again.
+    assert serving.served_artifact_id == "served" and not serving.awaits_first_activation
+    assert serving.recovery_pending and serving.served_artifact("served", "math") is None
+    serving.recover_engines()
+    assert engines.generate() == (served.local_path, served.local_path)
+    assert route is not None and serving.served_artifact("served", "math") == route
+
+
+GROUPS_URL = "http://components.example"
+
+
+class GroupEngines(RunningEngines):
+    """The engines of the engine group at ``url``, which a test observes.
+
+    ``backend`` is a ``PartialFullWeightEngines``, so a test can make a load fail.
+    """
+
+    def __init__(self, url: str) -> None:
+        super().__init__(PartialFullWeightEngines())
+        self.url = url
+
+    @property
+    def base_url(self) -> str:
+        return self.url
+
+
+class GroupLauncher(EngineGroupLauncher):
+    """Engine groups of ``test-model`` at ``GROUPS_URL/groups/<name>``, of which ``capacity`` run at once.
+
+    ``engines`` maps the name of each group that started to its engines, and ``stopped`` lists the names of the
+    groups that stopped, in order. ``stops_of_all`` counts the calls of ``stop_all``. ``refuse_start`` makes a start
+    raise before it reaches an engine, and ``fail_loads`` makes every load of a group that starts later fail. ``fail_stops``
+    makes a stop raise before it reaches the engines.
+    """
+
+    def __init__(self, capacity: int = 2) -> None:
+        self._capacity = capacity
+        self.engines: dict[str, GroupEngines] = {}
+        self.stopped: list[str] = []
+        self.stops_of_all = 0
+        self.owner_sequence: int | None = None
+        self.refuse_start = False
+        self.fail_loads = False
+        self.fail_stops = False
+        self.handlers: dict[str, Handler] = {}
+
+    @property
+    def capacity(self) -> int:
+        return self._capacity
+
+    @property
+    def model_path(self) -> str:
+        return "test-model"
+
+    @property
+    def inference_timeout_s(self) -> float:
+        return 300.0
+
+    @property
+    def base_url(self) -> str:
+        return GROUPS_URL
+
+    @property
+    def inference_handler(self) -> InferenceHandler:
+        return self.handlers.setdefault(GROUPS_URL, Handler())
+
+    def handler_for(self, url: str) -> InferenceHandler | None:
+        if not url.startswith(f"{GROUPS_URL}/groups/"):
+            return None
+        return self.handlers.setdefault(url, Handler())
+
+    def set_owner_sequence(self, sequence: int) -> None:
+        self.owner_sequence = sequence
+
+    def stop_all(self) -> None:
+        self.stops_of_all += 1
+
+    def start_group(self, name: str, model: str) -> FullWeightServingRuntime:
+        if self.refuse_start:
+            raise ReefError("no GPUs are free")
+        url = f"{GROUPS_URL}/groups/{name}"
+        self.engines[name] = GroupEngines(url)
+        self.engines[name].backend.fail_load = self.fail_loads
+        group = FullWeightServingRuntime(self.engines[name], self.handler_for(url), model_path=model)
+        group.open()
+        return group
+
+    def stop_group(self, name: str, group: FullWeightServingRuntime) -> None:
+        if self.fail_stops:
+            raise OSError("the component does not answer")
+        self.stopped.append(name)
+        group.shutdown()
+
+
+def checkpoints(path: Path) -> list[Artifact]:
+    """The saved full-weight snapshots ``a``, ``b`` and ``c``."""
+    return [published_snapshot(saved_full_weights(path / name), name) for name in "abc"]
+
+
+def group_route(name: str, artifact_id: str, version: str) -> ServedArtifact:
+    return ServedArtifact(artifact_id, f"{GROUPS_URL}/groups/{name}", full_weight_name("test-model", version))
+
+
+def test_an_engine_group_name_carries_the_model_of_its_engines():
+    for model in ("toy", "Qwen/Qwen3-8B", "/models/qwen 3", "a" * 150):
+        name = engine_group_name("adapter", 12, model)
+        # The name is one URL path segment that the component accepts.
+        assert ENGINE_GROUP_NAME.fullmatch(name) and engine_group_model(name) == model
+    for name in ("default", "full-1", "full-x-dG95", "other-1-dG95", "full-1-!!", "full-01-dG95"):
+        assert engine_group_model(name) is None
+    for kind, number in (("shared", 1), ("full", 0), ("full", True)):
+        with pytest.raises(ValueError, match="kind full or adapter and a positive number"):
+            engine_group_name(kind, number, "toy")
+    with pytest.raises(ValueError, match="too long"):
+        engine_group_name("full", 1, "m" * 200)
+
+
+def test_engine_groups_start_each_checkpoint_on_engines_of_its_scenarios_model(tmp_path):
+    launcher = GroupLauncher()
+    serving = EngineGroupsRuntime(launcher)
+    a, b, _ = checkpoints(tmp_path)
+    serving.set_owner_sequence(7)
+    serving.open()
+    assert serving.serves_scenario_models
+    serving.set_scenario_model("code", "org/coder")
+    loaded_a = serving.activate_checkpoint(a, scenario="math")
+    loaded_b = serving.activate_checkpoint(b, scenario="code")
+    coder = engine_group_name("full", 2, "org/coder")
+    # The group's name carries its model, and the route names the load of that model.
+    assert list(serving.groups) == [full(1), coder]
+    assert serving.groups[coder].model_path == "org/coder"
+    assert serving.served_artifact("b", "code") == ServedArtifact(
+        "b", f"{GROUPS_URL}/groups/{coder}", full_weight_name("org/coder", loaded_b)
+    )
+    assert serving.served_artifact("a", "math") == group_route(full(1), "a", loaded_a)
+    # A scenario without a checkpoint answers with its model's name.
+    serving.set_scenario_model("chat", "org/chat")
+    assert serving.served_model_name("chat") == "org/chat" and serving.served_model_name("idle") == "test-model"
+    # A scenario that names no model any more uses the deployment's model again for its next group.
+    serving.set_scenario_model("chat", None)
+    assert serving.model_of("chat") == "test-model"
+    serving.shutdown()
+
+
+def test_engine_groups_serve_each_scenario_in_groups_of_its_own(tmp_path):
+    launcher = GroupLauncher()
+    serving = EngineGroupsRuntime(launcher)
+    a, b, c = checkpoints(tmp_path)
+    # A process that opens nothing finds a handler for each group's URL. Building the runtime touched no engine.
+    assert serving.handler_for(f"{GROUPS_URL}/groups/{full(1)}") is not None
+    assert serving.handler_for(f"http://other.example/groups/{full(1)}") is None
+    assert (serving.served_artifact_capacity, serving.serving_slots) == (2, 1)
+    assert serving.binds_per_scenario and serving.shared_by_training_scenarios and not serving.serves_any_artifact
+    with pytest.raises(ReefError, match="not open"):
+        serving.activate_checkpoint(a, scenario="math")
+    serving.set_owner_sequence(7)
+    serving.open()
+    assert (launcher.stops_of_all, launcher.owner_sequence, launcher.engines) == (1, 7, {})
+    with pytest.raises(ReefError, match="names its scenario"):
+        serving.activate_checkpoint(a)
+
+    # Two scenarios serve their checkpoints in two groups, each on its own engines.
+    loaded_a = serving.activate_checkpoint(a, scenario="math")
+    loaded_b = serving.activate_checkpoint(b, scenario="code")
+    route_a, route_b = group_route(full(1), "a", loaded_a), group_route(full(2), "b", loaded_b)
+    assert serving.served_artifact("a", "math") == route_a and serving.served_artifact("b", "code") == route_b
+    assert serving.served_artifact("a", "code") is None
+    assert (
+        serving.served_model_name("math") == route_a.model_name and serving.served_model_name("other") == "test-model"
+    )
+    assert launcher.engines[full(1)].backend.generate() == (a.local_path, a.local_path)
+    assert launcher.engines[full(2)].backend.generate() == (b.local_path, b.local_path)
+    # The GPUs hold two groups, so a third checkpoint gets none, and no group changes.
+    with pytest.raises(
+        ReefError, match=r"each of the 2 engine groups .* artifact 'c' of scenario 'math' has no group"
+    ):
+        serving.serve_artifact(c, scenario="math", serving_config={})
+    assert list(launcher.engines) == [full(1), full(2)] and launcher.stopped == []
+
+    # A new checkpoint of a scenario loads into its group in place; selecting it again loads nothing.
+    loaded_c = serving.activate_checkpoint(c, scenario="math")
+    loads = len(launcher.engines[full(1)].backend.loads())
+    assert serving.activate_checkpoint(c, scenario="math") == loaded_c
+    assert len(launcher.engines[full(1)].backend.loads()) == loads and list(launcher.engines) == [full(1), full(2)]
+    route_c = group_route(full(1), "c", loaded_c)
+    assert serving.served_artifact("c", "math") == route_c and serving.served_artifact("a", "math") is None
+    # Only the route of a group's last verified load releases the group: the route of the replaced load does nothing.
+    serving.stop_serving(route_a)
+    assert serving.idle == {} and serving.served_artifact("c", "math") == route_c
+
+    # A released group is idle: the active checkpoint of its scenario is gone, and its engines run paused.
+    released = launcher.engines[full(2)].backend
+    serving.stop_serving(route_b)
+    assert list(serving.idle) == [full(2)] and serving.served_model_name("code") == "test-model"
+    with pytest.raises(RuntimeError, match="paused"):
+        released.generate()
+    # The next checkpoint of the model loads into the idle group, under a new load ID and without an engine start.
+    route_beside = serving.serve_artifact(b, scenario="math", serving_config={})
+    assert route_beside is not None and route_beside.url == route_b.url
+    assert route_beside.model_name != route_b.model_name and released.generate() == (b.local_path, b.local_path)
+    assert serving.idle == {} and launcher.stopped == [] and list(launcher.engines) == [full(1), full(2)]
+    assert serving.served_model_name("math") == route_c.model_name
+
+
+def test_an_idle_group_stops_only_when_a_group_of_another_model_needs_its_gpus(tmp_path):
+    launcher = GroupLauncher(capacity=3)
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, c = checkpoints(tmp_path)
+    serving.set_scenario_model("code", "org/coder")
+    for artifact in (a, b):
+        serving.serve_artifact(artifact, scenario="math", serving_config={})
+    serving.release_unreferenced_artifacts([])
+    assert list(serving.idle) == [full(1), full(2)] and serving.groups == {}
+    # The GPUs have room for a third group, so both idle groups stay.
+    serving.activate_checkpoint(a, scenario="code")
+    assert launcher.stopped == [] and list(serving.groups) == [engine_group_name("full", 3, "org/coder")]
+    # Then the group that is idle for the longest time stops for the next one of the other model.
+    serving.serve_artifact(b, scenario="code", serving_config={})
+    assert launcher.stopped == [full(1)] and list(serving.idle) == [full(2)]
+    # The last idle group serves its model again, and a further checkpoint has no group.
+    serving.activate_checkpoint(c, scenario="math")
+    assert launcher.stopped == [full(1)] and serving.idle == {} and serving.active["math"] == full(2)
+    with pytest.raises(ReefError, match="each of the 3 engine groups"):
+        serving.serve_artifact(a, scenario="math", serving_config={})
+
+
+def test_a_group_that_did_not_stop_keeps_its_gpus_until_a_later_stop_succeeds(tmp_path):
+    launcher = GroupLauncher(capacity=1)
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    serving.set_scenario_model("code", "org/coder")
+    serving.stop_serving(group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math")))
+    launcher.fail_stops = True
+    for _ in range(2):
+        with pytest.raises(ReefError, match="did not stop"):
+            serving.activate_checkpoint(b, scenario="code")
+    # The group serves no checkpoint again, also not one of its own model.
+    with pytest.raises(ReefError, match="did not stop"):
+        serving.activate_checkpoint(a, scenario="math")
+    assert list(serving.retiring) == [full(1)] and serving.idle == {} and list(launcher.engines) == [full(1)]
+    launcher.fail_stops = False
+    serving.activate_checkpoint(b, scenario="code")
+    assert launcher.stopped == [full(1)] and serving.retiring == {}
+    assert list(serving.groups) == [engine_group_name("full", 2, "org/coder")]
+
+
+def test_a_stop_that_finds_another_owner_raises_and_keeps_the_group(tmp_path, monkeypatch):
+    launcher = GroupLauncher(capacity=1)
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    serving.set_scenario_model("code", "org/coder")
+    serving.stop_serving(group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math")))
+
+    def superseded(name, group):
+        raise InferenceOwnerLostError("another owner took the engines")
+
+    monkeypatch.setattr(launcher, "stop_group", superseded)
+    # The serving worker must see the loss to stop serving, so no other error replaces it.
+    with pytest.raises(InferenceOwnerLostError):
+        serving.activate_checkpoint(b, scenario="code")
+    assert list(serving.retiring) == [full(1)] and serving.idle == {}
+
+
+def test_a_release_that_finds_another_owner_raises_also_when_no_stop_reaches_the_engines(tmp_path, monkeypatch):
+    launcher = GroupLauncher()
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, _, _ = checkpoints(tmp_path)
+    route = group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math"))
+    launcher.fail_stops = True
+
+    def superseded():
+        raise InferenceOwnerLostError("another owner took the engines")
+
+    monkeypatch.setattr(launcher.engines[full(1)].backend, "pause", superseded)
+    with pytest.raises(InferenceOwnerLostError):
+        serving.stop_serving(route)
+    assert list(serving.retiring) == [full(1)] and serving.idle == {} and serving.bindings == {}
+
+
+def test_a_release_that_reaches_no_engines_raises_and_blocks_no_other_group(tmp_path, monkeypatch):
+    launcher = GroupLauncher()
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    route = group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math"))
+    launcher.fail_stops = True
+
+    def unreachable():
+        raise OSError("the component does not answer")
+
+    monkeypatch.setattr(launcher.engines[full(1)].backend, "pause", unreachable)
+    with pytest.raises(ReefError, match="neither paused nor stopped"):
+        serving.release_unreferenced_artifacts(())
+    # The next round of the worker goes on, and the other GPUs serve.
+    serving.release_unreferenced_artifacts(())
+    serving.activate_checkpoint(b, scenario="code")
+    assert list(serving.retiring) == [full(1)] and list(serving.groups) == [full(2)]
+    # A stop of the route that may still answer gives no success before the group stopped.
+    with pytest.raises(ReefError, match="may still answer"):
+        serving.stop_serving(route)
+    launcher.fail_stops = False
+    serving.stop_serving(route)
+    assert not serving.retiring and not serving.unconfirmed and launcher.stopped == [full(1)]
+    serving.stop_serving(route)
+
+
+class FailedStartLauncher(GroupLauncher):
+    """A launcher with ``failed_starts`` groups whose start and stop failed. A cleanup stops them all, and
+    ``cleanups`` counts the cleanups."""
+
+    def __init__(self, capacity: int) -> None:
+        super().__init__(capacity)
+        self.failed_starts = 1
+        self.cleanups = 0
+
+    @property
+    def unstarted_group_count(self) -> int:
+        return self.failed_starts
+
+    def stop_unstarted(self) -> None:
+        self.cleanups += 1
+        self.failed_starts = 0
+
+
+@pytest.mark.parametrize(
+    ("capacity", "released", "cleanups", "stopped"),
+    [
+        pytest.param(3, True, 0, [], id="free-gpus"),
+        pytest.param(2, True, 0, [full(1)], id="an-idle-group-stops"),
+        pytest.param(2, False, 1, [], id="no-idle-group"),
+    ],
+)
+def test_a_load_waits_for_the_cleanup_of_a_failed_start_only_when_nothing_else_frees_gpus(
+    tmp_path, capacity, released, cleanups, stopped
+):
+    launcher = FailedStartLauncher(capacity)
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    serving.set_scenario_model("code", "org/coder")
+    route = group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math"))
+    if released:
+        serving.stop_serving(route)
+    serving.activate_checkpoint(b, scenario="code")
+    assert (launcher.cleanups, launcher.stopped) == (cleanups, stopped)
+
+
+def test_a_group_that_fails_its_release_or_its_next_load_stops(tmp_path, monkeypatch):
+    launcher = GroupLauncher()
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    route_a = group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math"))
+    serving.stop_serving(route_a)
+    launcher.engines[full(1)].backend.fail_load = True
+    with pytest.raises(RuntimeError, match="one replica changed"):
+        serving.activate_checkpoint(b, scenario="math")
+    assert launcher.stopped == [full(1)] and serving.named_groups() == () and serving.active == {}
+    # The retry starts new engines.
+    route_b = group_route(full(2), "b", serving.activate_checkpoint(b, scenario="math"))
+
+    def refused_pause():
+        raise RuntimeError("the engines did not pause")
+
+    monkeypatch.setattr(launcher.engines[full(2)].backend, "pause", refused_pause)
+    serving.stop_serving(route_b)
+    assert launcher.stopped == [full(1), full(2)] and serving.named_groups() == () and serving.bindings == {}
+
+
+def test_a_load_that_fails_in_a_new_group_stops_the_group_and_binds_nothing(tmp_path):
+    launcher = GroupLauncher()
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    launcher.refuse_start = True
+    with pytest.raises(ReefError, match="no GPUs are free"):
+        serving.activate_checkpoint(a, scenario="math")
+    assert serving.groups == {} and serving.active == {}
+    launcher.refuse_start = False
+    serving.activate_checkpoint(a, scenario="math")
+    active = serving.active["math"]
+    # Each start takes a new name, also one that failed.
+    assert active == full(2)
+    launcher.fail_loads = True
+    with pytest.raises(RuntimeError, match="one replica changed"):
+        serving.serve_artifact(b, scenario="math", serving_config={})
+    # The failed group stopped, and the active checkpoint keeps its group.
+    assert launcher.stopped == [full(3)] and list(serving.groups) == [active]
+    assert serving.served_artifact("b", "math") is None and serving.served_artifact("a", "math") is not None
+
+
+def test_an_in_place_load_that_fails_keeps_the_last_verified_route_as_the_group_s_binding(tmp_path):
+    launcher = GroupLauncher()
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    route_a = group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math"))
+    launcher.engines[full(1)].backend.fail_load = True
+    with pytest.raises(RuntimeError, match="one replica changed"):
+        serving.activate_checkpoint(b, scenario="math")
+    # The group must restore a, so it gives no route, and a stays its active checkpoint and recovery target.
+    assert serving.served_artifact("a", "math") is None and serving.served_artifact("b", "math") is None
+    assert serving.bindings[full(1)].route == route_a and serving.active == {"math": full(1)}
+    serving.stop_serving(route_a)
+    assert list(serving.idle) == [full(1)] and serving.active == {}
+
+
+def test_engine_groups_release_only_the_groups_that_no_retained_route_uses(tmp_path):
+    launcher = GroupLauncher(capacity=3)
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, c = checkpoints(tmp_path)
+    route_a = group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math"))
+    route_b = serving.serve_artifact(b, scenario="math", serving_config={})
+    route_c = group_route(full(3), "c", serving.activate_checkpoint(c, scenario="code"))
+    assert route_b is not None
+    # A route uses a group through its URL and model name, whatever artifact it names.
+    serving.release_unreferenced_artifacts([ServedArtifact("alias", route_a.url, route_a.model_name), route_c])
+    assert list(serving.idle) == [full(2)] and serving.served_artifact("b", "math") is None
+    assert serving.served_artifact("a", "math") == route_a and serving.served_artifact("c", "code") == route_c
+
+
+def test_a_shutdown_shuts_every_group_down_and_starts_no_group_after_it(tmp_path):
+    launcher = GroupLauncher()
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    serving.activate_checkpoint(a, scenario="math")
+    serving.stop_serving(group_route(full(2), "b", serving.activate_checkpoint(b, scenario="code")))
+    serving.shutdown()
+    serving.shutdown()
+    # The groups shut down, also the idle one, and their engines keep running until the next owner stops them
+    # (``stop_all``).
+    assert launcher.stopped == [] and list(serving.idle) == [full(2)]
+    assert all(group.stopping.is_set() for _, group in serving.named_groups())
+    with pytest.raises(ReefError, match="shut down"):
+        serving.activate_checkpoint(a, scenario="other")
+    with pytest.raises(ReefError, match="shut down"):
+        serving.open()
+
+
+def test_shutdown_retries_only_groups_that_failed_to_close(tmp_path, monkeypatch):
+    serving = opened(EngineGroupsRuntime(GroupLauncher()))
+    a, b, _ = checkpoints(tmp_path)
+    serving.activate_checkpoint(a, scenario="math")
+    serving.activate_checkpoint(b, scenario="code")
+    first, second = serving.groups.values()
+    attempts = []
+
+    def interrupted():
+        attempts.append("first")
+        if attempts.count("first") == 1:
+            raise OSError("close interrupted")
+
+    monkeypatch.setattr(first.engines, "close", interrupted)
+    monkeypatch.setattr(second.engines, "close", lambda: attempts.append("second"))
+    with pytest.raises(OSError, match="close interrupted"):
+        serving.shutdown()
+    assert attempts == ["first", "second"]
+    serving.shutdown()
+    assert attempts == ["first", "second", "first"]
+
+
+def test_only_a_runtime_that_answers_from_any_artifact_has_unlimited_artifact_capacity():
+    runtime = StubInferenceRuntime()
+    assert runtime.served_artifact_capacity == 1
+    runtime.answers_each_artifact = True
+    assert runtime.served_artifact_capacity is None
+
+
+def test_a_new_full_weight_owner_does_not_resume_an_unverified_attached_group(tmp_path):
+    class AttachedEngines(RunningEngines):
+        """The test's existing backend, which ``open`` reports as attached engines and starts no new ones. A new
+        owner finds the engines so after a failed full-weight load, and must adopt no route and resume nothing."""
+
+        def open(self):
+            return OpenedEngines(self.backend, attached=True)
+
+    engines = PartialFullWeightEngines()
+    previous = published_snapshot(saved_full_weights(tmp_path / "previous"), "previous")
+    candidate = published_snapshot(saved_full_weights(tmp_path / "candidate"), "candidate")
+    first = opened(FullWeightServingRuntime(RunningEngines(engines), Handler(), model_path="test-model"))
+    first.activate_checkpoint(previous)
+    served = first.served_artifact("previous", "math")
+    assert served is not None
+    old_ids = engines.runtime_load_ids()
+    engines.fail_load = True
+    with pytest.raises(RuntimeError, match="one replica changed"):
+        first.activate_checkpoint(candidate)
+    assert engines.runtime_load_ids() == old_ids
+    first.shutdown()
+
+    restarted = opened(FullWeightServingRuntime(AttachedEngines(engines), Handler(), model_path="test-model"))
+    assert not restarted.adopt(served)
+    with pytest.raises(RuntimeError, match="generation is paused"):
+        engines.generate()
+    assert restarted.served_artifact("previous", "math") is None
+    engines.fail_load = False
+    restarted.activate_checkpoint(previous)
+    assert engines.generate() == (previous.local_path, previous.local_path)
+    assert restarted.served_artifact("previous", "math") is not None
+
+
+def test_replaced_engines_reload_each_scenarios_adapter_without_a_second_restart(engines, tmp_path):
     serving = opened(AdapterServingRuntime(RunningEngines(engines), Handler(), adapter_capacity=3))
-    math = serving.activate_checkpoint(release(saved_adapter(tmp_path / "m1"), "m1"), scenario="math")
+    math = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "m1"), "m1"), scenario="math")
     engines.dead = 1
-    code = serving.activate_checkpoint(release(saved_adapter(tmp_path / "c1"), "c1"), scenario="code")
+    code = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "c1"), "c1"), scenario="code")
     loads = [(adapter, version) for _, _, adapter, version, _ in engines.loads()]
-    # The restart loads math's current adapter again before code's new one.
+    # Recovery replaces every engine or none, so the runtime loads math's current adapter again before code's new one.
     assert loads == [
         (adapter_name("math", math), math),
         (adapter_name("math", math), math),
         (adapter_name("code", code), code),
     ]
-    assert "abort" in engines.events
+    assert "abort" not in engines.events
     assert serving.adapter_residency_status()["resident"] == 2
     assert serving.serving_adapter_runtime_load_id("math") == math
 
 
-def test_a_restart_that_cannot_load_one_scenarios_adapter_still_loads_the_others(engines, tmp_path):
+def test_a_restart_that_cannot_load_one_scenarios_adapter_still_loads_the_others(tmp_path):
     class FailingMath(Engines):
         def load_weight_files(self, files, *, adapter_name, runtime_load_id):
             if parse_adapter_name(adapter_name)[0] == "math" and "abort" in self.events:
@@ -368,18 +1101,12 @@ def test_a_restart_that_cannot_load_one_scenarios_adapter_still_loads_the_others
 
     engines = FailingMath()
     serving = opened(AdapterServingRuntime(RunningEngines(engines), Handler(), adapter_capacity=3))
-    serving.activate_checkpoint(release(saved_adapter(tmp_path / "m1"), "m1"), scenario="math")
-    code = serving.activate_checkpoint(release(saved_adapter(tmp_path / "c1"), "c1"), scenario="code")
+    serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "m1"), "m1"), scenario="math")
+    code = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "c1"), "c1"), scenario="code")
     with pytest.raises(AdapterResidencyError, match=r"scenarios \['math'\]"):
         serving.restart_engines()
     assert serving.serving_adapter_runtime_load_id("math") is None
     assert serving.serving_adapter_runtime_load_id("code") == code
-
-
-def test_a_load_without_dead_engines_restarts_nothing(serving, engines, tmp_path):
-    serving.activate_checkpoint(release(saved_adapter(tmp_path / "m1"), "m1"), scenario="math")
-    assert ("recover", 0) in engines.events
-    assert "abort" not in engines.events
 
 
 class RestartingEngines(Engines):
@@ -404,7 +1131,7 @@ class RestartingEngines(Engines):
 class WatchedService(Service):
     """The engines' service: ``restart`` makes the next health check fail as after a component restart."""
 
-    def __init__(self, engines: RestartingEngines, *, lost: int) -> None:
+    def __init__(self, engines: Engines, *, lost: int) -> None:
         super().__init__()
         self.engines = engines
         self.lost = lost
@@ -420,6 +1147,169 @@ class WatchedService(Service):
         self.restarted.set()
 
 
+def test_health_watcher_restores_an_unfinished_full_load_even_when_the_service_is_healthy(tmp_path):
+    engines = PartialFullWeightEngines()
+    service = WatchedService(engines, lost=0)
+    serving = opened(FullWeightServingRuntime(ServiceEngines(engines, service), Handler(), health_interval_s=0.01))
+    try:
+        previous = published_snapshot(saved_full_weights(tmp_path / "previous"), "previous")
+        candidate = published_snapshot(saved_full_weights(tmp_path / "candidate"), "candidate")
+        serving.activate_checkpoint(previous)
+        engines.resumed.clear()
+        engines.fail_load = True
+        with pytest.raises(RuntimeError, match="one replica changed"):
+            serving.activate_checkpoint(candidate)
+        assert not engines.resumed.is_set()
+        engines.fail_load = False
+        assert engines.resumed.wait(timeout=60)
+        assert engines.generate() == (previous.local_path, previous.local_path)
+    finally:
+        serving.shutdown()
+
+
+class CountedService(WatchedService):
+    """A watched service that counts its health checks, so that a test can wait for the watcher without a sleep.
+
+    ``checks`` is the number of health checks that have started. It starts at zero and never decreases.
+    ``checked`` is the condition that protects ``checks`` and notifies its waiters at each check.
+    The count lets a test wait until the watcher has finished a whole cycle: one check and the recovery after it.
+    ``restart`` and the failing check keep the ``WatchedService`` behavior.
+    """
+
+    def __init__(self, engines: Engines, *, lost: int) -> None:
+        super().__init__(engines, lost=lost)
+        self.checks = 0
+        self.checked = threading.Condition()
+
+    def check_health(self) -> None:
+        with self.checked:
+            self.checks += 1
+            self.checked.notify_all()
+        super().check_health()
+
+    def wait_for_a_whole_check(self) -> None:
+        """Return once the watcher has finished a check that began after this call, and the recovery that follows it.
+
+        The watcher begins a check only after it finished the one before, so two later checks show it.
+        """
+        with self.checked:
+            target = self.checks + 2
+            assert self.checked.wait_for(lambda: self.checks >= target, timeout=60)
+
+
+@pytest.mark.parametrize(
+    "state", ["new_engines", "failed_first_activation", "released_checkpoint", "lost_engine", "lost_after_release"]
+)
+def test_the_health_watcher_restores_nothing_before_the_first_verified_full_weight_activation(tmp_path, caplog, state):
+    engines = PartialFullWeightEngines()
+    service = CountedService(engines, lost=1)
+    watched = ServiceEngines(engines, service)
+    serving = opened(FullWeightServingRuntime(watched, Handler(), model_path="test-model", health_interval_s=0.01))
+    candidate = published_snapshot(saved_full_weights(tmp_path / "candidate"), "candidate")
+    try:
+        if state == "failed_first_activation":
+            engines.fail_load = True
+            with pytest.raises(RuntimeError, match="one replica changed"):
+                serving.activate_checkpoint(candidate)
+            engines.fail_load = False
+        elif state in ("released_checkpoint", "lost_after_release"):
+            # A released checkpoint is no recovery target: the runtime is as before its first activation.
+            serving.activate_checkpoint(published_snapshot(saved_full_weights(tmp_path / "released"), "released"))
+            serving.release_checkpoint()
+        calls = len(engines.events)
+        if state in ("lost_engine", "lost_after_release"):
+            service.restart()
+        service.wait_for_a_whole_check()
+        # No verified artifact exists. Healthy engines get no call; a lost engine is replaced, and nothing loads. After
+        # a release nothing starts engines, so a shutdown that needs the GPUs does not wait for a start.
+        assert engines.events[calls:] == (["pause", ("recover", 1)] if state == "lost_engine" else [])
+        # The log reports the failed health check only, and no failed recovery.
+        logged = [record.levelno for record in caplog.records if record.name == "reef.inference.serving"]
+        assert logged == ([logging.WARNING] if state in ("lost_engine", "lost_after_release") else [])
+        # Admission stays closed until a later explicit activation, which serves as usual.
+        assert serving.recovery_pending and serving.served_artifact("candidate", "math") is None
+        with pytest.raises(RuntimeError, match="generation is paused"):
+            engines.generate()
+        serving.activate_checkpoint(candidate)
+        assert engines.generate() == (candidate.local_path, candidate.local_path)
+        assert serving.served_artifact("candidate", "math") is not None
+        # The load itself replaced the engines that were lost after the release.
+        assert (("recover", 1) in engines.events) == (state in ("lost_engine", "lost_after_release"))
+    finally:
+        serving.shutdown()
+
+
+@pytest.mark.parametrize("shutdown_during_load", [False, True])
+def test_waiting_health_tick_does_not_run_after_activation_or_shutdown(tmp_path, shutdown_during_load):
+    class SlowLoadEngines(Engines):
+        """A load of ``blocked_path`` waits for ``release_load`` after setting ``entered_load``.
+
+        The shutdown case fails that load after mutation; other loads and operations record their calls normally.
+        """
+
+        def __init__(self, blocked_path):
+            super().__init__()
+            self.blocked_path = blocked_path
+            self.entered_load = threading.Event()
+            self.release_load = threading.Event()
+
+        def load_weight_files(self, files, *, adapter_name, runtime_load_id):
+            if files.path == self.blocked_path:
+                self.entered_load.set()
+                if not self.release_load.wait(60):
+                    raise TimeoutError("the test did not release the load")
+            super().load_weight_files(files, adapter_name=adapter_name, runtime_load_id=runtime_load_id)
+            if files.path == self.blocked_path and shutdown_during_load:
+                raise RuntimeError("load failed during shutdown")
+
+    class ObservedService(Service):
+        """Healthy checks wait for the blocked load, then signal ``during_load`` and ``next_tick`` in order."""
+
+        def __init__(self, engines):
+            super().__init__()
+            self.engines = engines
+            self.during_load = threading.Event()
+            self.next_tick = threading.Event()
+
+        def check_health(self):
+            self.engines.entered_load.wait(60)
+            if self.engines.entered_load.is_set():
+                if self.during_load.is_set():
+                    self.next_tick.set()
+                else:
+                    self.during_load.set()
+
+    engines = SlowLoadEngines(tmp_path / "candidate")
+    service = ObservedService(engines)
+    serving = opened(FullWeightServingRuntime(ServiceEngines(engines, service), Handler(), health_interval_s=0.01))
+    try:
+        serving.activate_checkpoint(published_snapshot(saved_full_weights(tmp_path / "previous"), "previous"))
+        engines.events.clear()
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            candidate = published_snapshot(saved_full_weights(tmp_path / "candidate"), "candidate")
+            loaded = executor.submit(serving.activate_checkpoint, candidate)
+            stopped = None
+            try:
+                assert engines.entered_load.wait(60)
+                assert service.during_load.wait(60)
+                if shutdown_during_load:
+                    stopped = executor.submit(serving.shutdown)
+                    assert serving.stopping.wait(60)
+            finally:
+                engines.release_load.set()
+            if shutdown_during_load:
+                with pytest.raises(RuntimeError, match="load failed during shutdown"):
+                    loaded.result(timeout=60)
+                stopped.result(timeout=60)
+            else:
+                loaded.result(timeout=60)
+                assert service.next_tick.wait(60)
+        assert engines.events.count("pause") == 1
+        assert len(engines.loads()) == 1
+    finally:
+        serving.shutdown()
+
+
 def test_a_failed_health_check_restarts_the_engines_and_loads_each_scenarios_adapter_again(tmp_path):
     engines = RestartingEngines()
     service = WatchedService(engines, lost=2)
@@ -427,18 +1317,18 @@ def test_a_failed_health_check_restarts_the_engines_and_loads_each_scenarios_ada
         AdapterServingRuntime(ServiceEngines(engines, service), Handler(), adapter_capacity=2, health_interval_s=0.01)
     )
     try:
-        math = serving.activate_checkpoint(release(saved_adapter(tmp_path / "math"), "m"), scenario="math")
-        code = serving.activate_checkpoint(release(saved_adapter(tmp_path / "code"), "c"), scenario="code")
+        math = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "math"), "m"), scenario="math")
+        code = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "code"), "c"), scenario="code")
         loaded = len(engines.loads())
         service.restart()
-        assert engines.recovered.wait(timeout=10)
+        assert engines.recovered.wait(timeout=60)
         reloaded = [(adapter, version) for _, _, adapter, version, _ in engines.loads()[loaded:]]
         assert reloaded == [(adapter_name("math", math), math), (adapter_name("code", code), code)]
-        assert engines.events[-1] == "resume" and "abort" in engines.events
+        assert engines.events[-1] == "resume" and "abort" not in engines.events
         assert serving.serving_adapter_runtime_load_id("math") == math
     finally:
         serving.shutdown()
-    assert service.closed == 1
+    assert service.closed == 1 and serving.inference_admission_status["open"] is False
 
 
 def test_a_failed_health_check_loads_the_served_full_weights_again_under_their_version(tmp_path):
@@ -447,10 +1337,10 @@ def test_a_failed_health_check_loads_the_served_full_weights_again_under_their_v
     serving = opened(FullWeightServingRuntime(ServiceEngines(engines, service), Handler(), health_interval_s=0.01))
     try:
         weights = saved_full_weights(tmp_path / "step-1")
-        version = serving.activate_checkpoint(release(weights, "w1"))
+        version = serving.activate_checkpoint(published_snapshot(weights, "w1"))
         calls = len(engines.events)
         service.restart()
-        assert engines.recovered.wait(timeout=10)
+        assert engines.recovered.wait(timeout=60)
         assert engines.events[calls:] == ["pause", ("recover", 1), ("load", "full", None, version, weights), "resume"]
         assert engines.runtime_load_ids() == [version]
     finally:
@@ -459,49 +1349,61 @@ def test_a_failed_health_check_loads_the_served_full_weights_again_under_their_v
 
 def test_recovery_that_replaces_no_engine_loads_nothing(engines, tmp_path):
     serving = opened(FullWeightServingRuntime(RunningEngines(engines), Handler()))
-    serving.activate_checkpoint(release(saved_full_weights(tmp_path / "step-1"), "w1"))
+    serving.activate_checkpoint(published_snapshot(saved_full_weights(tmp_path / "step-1"), "w1"))
     calls = len(engines.events)
     serving.recover_engines()
     assert engines.events[calls:] == ["pause", ("recover", 0), "resume"]
 
 
-def test_a_restarted_runtime_takes_over_the_adapter_the_engines_kept_and_stops_a_replaced_one(engines, tmp_path):
+def test_a_new_adapter_runtime_takes_over_no_adapter_and_stops_a_replaced_one(engines, tmp_path):
     first = opened(AdapterServingRuntime(RunningEngines(engines), Handler(), adapter_capacity=2))
-    checkpoint = saved_adapter(tmp_path / "math")
-    artifact = Artifact(SnapshotRef("release-m", None), None, local_path=checkpoint, artifact_id="artifact-m")
-    version = first.activate_checkpoint(artifact, scenario="math")
+    artifact = published_snapshot(saved_adapter(tmp_path / "math"), "artifact-m")
+    first.activate_checkpoint(artifact, scenario="math")
     served = first.served_artifact("artifact-m", "math")
-    assert served is not None and served.model_name == adapter_name("math", version)
+    assert served is not None
 
-    # Control restarts; the engines keep serving. The new runtime takes the adapter over and loads nothing.
+    # The engines' load IDs do not prove which adapters are resident, so a new runtime loads the artifact again.
     restarted = opened(AdapterServingRuntime(RunningEngines(engines), Handler(), adapter_capacity=2))
-    assert restarted.adopt(served)
+    assert not restarted.adopt(served)
     loads = len(engines.loads())
-    assert restarted.activate_checkpoint(artifact, scenario="math") == version
-    assert len(engines.loads()) == loads
-    assert restarted.served_model_name("math") == served.model_name
+    version = restarted.activate_checkpoint(artifact, scenario="math")
+    assert len(engines.loads()) == loads + 1
+    current = restarted.served_artifact("artifact-m", "math")
+    assert current is not None and current.model_name == adapter_name("math", version) != served.model_name
 
-    # A newer release replaces it; when its stop is due, the engines unload the old adapter.
-    restarted.activate_checkpoint(release(saved_adapter(tmp_path / "newer"), "n"), scenario="math")
-    restarted.stop_serving(served)
-    assert ("unload", served.model_name) in engines.events
+    # A newer snapshot replaces it; when its stop is due, the engines unload the old adapter.
+    newer = published_snapshot(saved_adapter(tmp_path / "newer"), "n")
+    restarted.activate_checkpoint(newer, scenario="math")
+    restarted.stop_serving(current)
+    assert ("unload", current.model_name) in engines.events
     # The current adapter never stops.
-    restarted.stop_serving(restarted.served_artifact("artifact-n", "math"))
+    assert restarted.served_artifact("wrong-artifact", "math") is None
+    restarted.stop_serving(restarted.served_artifact(newer.artifact_id, "math"))
     assert ("unload", restarted.served_model_name("math")) not in engines.events
 
 
-def test_a_value_the_engines_did_not_keep_loads_again(tmp_path):
-    first = opened(AdapterServingRuntime(RunningEngines(Engines()), Handler(), adapter_capacity=2))
-    artifact = Artifact(
-        SnapshotRef("release-m", None), None, local_path=saved_adapter(tmp_path / "m"), artifact_id="artifact-m"
-    )
-    first.activate_checkpoint(artifact, scenario="math")
-    served = first.served_artifact("artifact-m", "math")
-    fresh = Engines()  # new engines: they kept nothing
-    restarted = opened(AdapterServingRuntime(RunningEngines(fresh), Handler(), adapter_capacity=2))
-    assert not restarted.adopt(served)
-    restarted.activate_checkpoint(artifact, scenario="math")
-    assert len(fresh.loads()) == 1
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda engines: AdapterServingRuntime(engines, Handler(), adapter_capacity=1),
+        lambda engines: FullWeightServingRuntime(engines, Handler()),
+    ],
+    ids=["adapter", "full"],
+)
+def test_saved_weight_serving_refuses_engines_that_declare_no_request_protection(build):
+    class PlainEngines(ServingEngines):
+        """Engines of an integration that leaves ``request_pinning`` at its default."""
+
+        base_url = "http://component.example"
+
+        def open(self):
+            raise AssertionError("unused")
+
+        def check_health(self):
+            raise AssertionError("unused")
+
+    with pytest.raises(RuntimeContractError, match="request_pinning"):
+        build(PlainEngines())
 
 
 def test_a_runtime_that_control_did_not_open_changes_no_engine(engines, tmp_path):
@@ -509,6 +1411,89 @@ def test_a_runtime_that_control_did_not_open_changes_no_engine(engines, tmp_path
     serving = AdapterServingRuntime(RunningEngines(engines), Handler(), adapter_capacity=1)
     assert engines.events == []
     with pytest.raises(ReefError, match="not open"):
-        serving.activate_checkpoint(release(saved_adapter(tmp_path / "math"), "m"), scenario="math")
+        serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "math"), "m"), scenario="math")
     serving.shutdown()
     assert engines.events == []
+
+
+def test_a_shutdown_while_the_weights_are_sent_leaves_the_engines_alone(tmp_path, monkeypatch):
+    engines = Engines()
+    runtime = opened(FullWeightServingRuntime(RunningEngines(engines), Handler()))
+    stage = engines.stage_weight_files
+
+    def shut_down_meanwhile(files, *, runtime_load_id):
+        staged = stage(files, runtime_load_id=runtime_load_id)
+        runtime.shutdown()
+        return staged
+
+    monkeypatch.setattr(engines, "stage_weight_files", shut_down_meanwhile)
+    calls = len(engines.events)
+    with pytest.raises(ReefError, match="shut down while the weights were sent"):
+        runtime.activate_checkpoint(published_snapshot(saved_full_weights(tmp_path / "w1"), "w1"), scenario="math")
+    assert engines.events[calls:] == []
+    assert runtime.served_artifact("w1", "math") is None
+
+
+class SignallingLock:
+    """A lock that sets ``contended`` when a caller asks for it while another one holds it."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.contended = threading.Event()
+
+    def __enter__(self) -> None:
+        if not self.lock.acquire(blocking=False):
+            self.contended.set()
+            self.lock.acquire()
+
+    def __exit__(self, *error: object) -> None:
+        self.lock.release()
+
+
+@pytest.mark.parametrize("later", ["activate the served artifact", "release"])
+def test_the_later_call_decides_what_serves_while_an_activation_sends_its_files(tmp_path, monkeypatch, later):
+    engines = Engines()
+    runtime = opened(FullWeightServingRuntime(RunningEngines(engines), Handler(), model_path="toy"))
+    first = published_snapshot(saved_full_weights(tmp_path / "w1"), "w1")
+    second = published_snapshot(saved_full_weights(tmp_path / "w2"), "w2")
+    runtime.activate_checkpoint(first, scenario="math")
+    lock = runtime.activation_lock = SignallingLock()
+    stage = engines.stage_weight_files
+    sending, release = threading.Event(), threading.Event()
+
+    def held_stage(files, *, runtime_load_id):
+        sending.set()
+        assert release.wait(120)
+        return stage(files, runtime_load_id=runtime_load_id)
+
+    monkeypatch.setattr(engines, "stage_weight_files", held_stage)
+    try:
+        with ThreadPoolExecutor(3) as pool:
+            newer = pool.submit(runtime.activate_checkpoint, second, scenario="math")
+            try:
+                assert sending.wait(60)
+                last = pool.submit(runtime.activate_checkpoint, first, scenario="math")
+                assert lock.contended.wait(60)
+                assert not last.done()
+                if later == "release":
+                    # The release pauses the engines at once and does not wait for the files.
+                    pool.submit(runtime.release_checkpoint).result(timeout=60)
+                    assert not newer.done() and engines.events[-1] == "pause"
+            finally:
+                release.set()
+            if later == "release":
+                for ended in (newer, last):
+                    with pytest.raises(ReefError, match="a release of the checkpoint ended this activation"):
+                        ended.result(timeout=60)
+            else:
+                newer.result(timeout=60)
+                last.result(timeout=60)
+        assert runtime.served_artifact("w2", "math") is None
+        assert (runtime.served_artifact("w1", "math") is None) is (later == "release")
+        assert engines.events[-1] == ("pause" if later == "release" else "resume")
+        if later == "release":
+            runtime.activate_checkpoint(second, scenario="math")
+            assert runtime.served_artifact("w2", "math") is not None
+            assert engines.events[-1] == "resume"
+    finally:
+        runtime.shutdown()

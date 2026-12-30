@@ -17,7 +17,7 @@ from reef.train.slime_backend.reef_adapters.training_job import storage as check
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     CheckpointStorage,
     CheckpointStorageError,
-    RetentionConfig,
+    RetentionSettings,
     critic_checkpoint_due,
 )
 
@@ -45,6 +45,7 @@ def _storage(
     lora: bool = False,
     critic: bool = False,
     critic_save_interval: int = 1,
+    saves_optimizer: bool = True,
 ) -> CheckpointStorage:
     root = tmp_path / "checkpoints"
     source_hf, source_megatron = tmp_path / "source-hf", tmp_path / "source-megatron"
@@ -52,7 +53,7 @@ def _storage(
     _write_bytes(source_megatron / "iter_0000000", 90)
     (source_megatron / "latest_checkpointed_iteration.txt").write_text("0", encoding="utf-8")
     return CheckpointStorage(
-        RetentionConfig(policy=policy, max_storage_bytes=cap, min_free_space_bytes=min_free),
+        RetentionSettings(policy=policy, max_storage_bytes=cap, min_free_space_bytes=min_free),
         hf_template=str(root / "hf" / "{rollout_id}"),
         megatron_root=root / "megatron",
         source_hf=source_hf,
@@ -62,13 +63,14 @@ def _storage(
         lora=lora,
         critic_root=root / "megatron-critic" if critic else None,
         critic_save_interval=critic_save_interval,
+        saves_optimizer=saves_optimizer,
     )
 
 
 def enter_storage_lock(root: Path, attempting: Event, entered: Event) -> None:
     """Open the parent's checkpoint paths in a fresh process and signal lock acquisition."""
     storage = CheckpointStorage(
-        RetentionConfig(), hf_template=str(root / "hf" / "{rollout_id}"), megatron_root=root / "megatron"
+        RetentionSettings(), hf_template=str(root / "hf" / "{rollout_id}"), megatron_root=root / "megatron"
     )
     attempting.set()
     with storage._locked():
@@ -120,6 +122,28 @@ def test_complete_requires_the_critic_asset_only_on_its_save_commits(tmp_path: P
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("saves_optimizer", [True, False])
+def test_a_record_says_whether_its_checkpoint_holds_the_optimizer_state(tmp_path: Path, saves_optimizer: bool) -> None:
+    storage = _storage(tmp_path, saves_optimizer=saves_optimizer)
+    assert checkpoint_storage.checkpoint_has_optimizer_state(storage.megatron_root, 0) is None
+    _complete(storage, 0)
+    # The driver died before recording the rollout. A new save policy only applies to future saves.
+    restarted = _storage(tmp_path, saves_optimizer=not saves_optimizer)
+    restarted.complete("job-0", 0, reward=None)
+    assert checkpoint_storage.checkpoint_has_optimizer_state(storage.megatron_root, 0) is saves_optimizer
+
+    # A record written before records kept the field stays valid and cannot say.
+    record = durable_io.read_json(storage._record_path(0)) or {}
+    record.pop("has_optimizer_state")
+    durable_io.write_json(storage._record_path(0), record)
+    assert not storage.validate_capacity()["blocked"]
+    assert checkpoint_storage.checkpoint_has_optimizer_state(storage.megatron_root, 0) is None
+
+    durable_io.write_json(storage._record_path(0), {**record, "has_optimizer_state": "yes"})
+    assert "invalid checkpoint catalog record" in " ".join(storage.validate_capacity()["reasons"])
+
+
+@pytest.mark.unit
 def test_critic_checkpoint_cadence_counts_from_the_first_commit(tmp_path: Path) -> None:
     assert all(critic_checkpoint_due(rollout_id, 1) for rollout_id in range(4))
     assert [rollout_id for rollout_id in range(17) if critic_checkpoint_due(rollout_id, 8)] == [7, 15]
@@ -127,14 +151,77 @@ def test_critic_checkpoint_cadence_counts_from_the_first_commit(tmp_path: Path) 
         _storage(tmp_path, critic=True, critic_save_interval=0)
 
 
+def complete_with_critic(storage, rollout_id: int, *, critic_bytes: int | None = 10) -> None:
+    with storage.admit(rollout_id=rollout_id) as plan:
+        assert not plan["blocked"], plan
+        pair = storage.pair_paths(rollout_id)
+        for path, size in zip(pair, (40, 60), strict=True):
+            _write_bytes(path, size)
+        (storage.megatron_root / "latest_checkpointed_iteration.txt").write_text(str(rollout_id), encoding="utf-8")
+        if critic_bytes is not None and storage.critic_root is not None:
+            _write_bytes(storage.critic_root / f"iter_{rollout_id:07d}", critic_bytes)
+            (storage.critic_root / "latest_checkpointed_iteration.txt").write_text(str(rollout_id), encoding="utf-8")
+        storage.complete(f"job-{rollout_id}", rollout_id, reward=None)
+
+
+@pytest.mark.unit
+def test_storage_retention_deletes_the_critic_asset_with_its_pair(tmp_path) -> None:
+    # cap 1000 with a 110-byte reservation and 110-byte groups: admitting
+    # rollout 2 must reclaim rollout 0 — HF, Megatron, and critic assets alike
+    # — while the newest group (recovery pair + critic) stays protected.
+    storage = _storage(tmp_path, critic=True, cap=330)
+    complete_with_critic(storage, 0)
+    complete_with_critic(storage, 1)
+
+    complete_with_critic(storage, 2)
+
+    for path in storage.asset_paths(0):
+        assert not path.exists(), path
+    for path in storage.asset_paths(2):
+        assert path.is_dir(), path
+
+
+@pytest.mark.unit
+def test_storage_records_from_before_the_critic_root_stay_valid(tmp_path) -> None:
+    # Upgrade path: pairs recorded by an actor-only deployment have no critic
+    # asset. They must stay valid (the recovery-pair invariant is about the HF
+    # + Megatron pair) and reclaimable after a critic root is configured.
+    plain = _storage(tmp_path)
+    complete_with_critic(plain, 0)
+
+    upgraded = _storage(tmp_path, critic=True, cap=330)
+    complete_with_critic(upgraded, 1)
+    complete_with_critic(upgraded, 2)
+    complete_with_critic(upgraded, 3)
+
+    # Rollout 0 (pair-only) was reclaimed without tripping on the missing
+    # critic asset; the newest group survives whole.
+    for path in upgraded.pair_paths(0):
+        assert not path.exists(), path
+    for path in upgraded.asset_paths(3):
+        assert path.is_dir(), path
+
+
+@pytest.mark.unit
+def test_storage_flags_unknown_assets_in_the_critic_root(tmp_path) -> None:
+    storage = _storage(tmp_path, critic=True)
+    complete_with_critic(storage, 0)
+    _write_bytes(storage.critic_root / "not-a-checkpoint", 5)
+
+    plan = storage.validate_capacity()
+
+    assert plan["blocked"]
+    assert any("unowned" in reason for reason in plan["reasons"])
+
+
 @pytest.mark.unit
 class TestCheckpointStorage:
-    def test_retention_config_validates_fraction_budget(self) -> None:
-        assert RetentionConfig().capacity_bytes(1000) == 800
-        assert RetentionConfig().free_floor_bytes(1000) == 100
-        assert RetentionConfig(max_storage_bytes=950).capacity_bytes(1000) == 900
+    def test_retention_settings_validates_fraction_budget(self) -> None:
+        assert RetentionSettings().capacity_bytes(1000) == 800
+        assert RetentionSettings().free_floor_bytes(1000) == 100
+        assert RetentionSettings(max_storage_bytes=950).capacity_bytes(1000) == 900
         with pytest.raises(ValueError, match="must not exceed"):
-            RetentionConfig(max_storage_fraction=0.9, min_free_space_fraction=0.2)
+            RetentionSettings(max_storage_fraction=0.9, min_free_space_fraction=0.2)
 
     def test_admission_blocks_when_one_estimated_pair_cannot_fit(self, tmp_path: Path) -> None:
         assert _storage(tmp_path, cap=99).validate_capacity()["blocked"]
@@ -153,46 +240,23 @@ class TestCheckpointStorage:
         assert lora > 90  # still covers the base weights themselves
         assert full == 100  # unchanged full-training estimate
 
-    def test_lora_estimate_does_not_double_count_the_base_model(self, tmp_path: Path) -> None:
-        storage = _storage(tmp_path, lora=True)
-        _write_bytes(storage._source_megatron_checkpoint, 10)
-        assert storage.validate_capacity()["reservation_bytes"] == int(1.2 * 10)
-
-    def test_cold_start_estimates_from_the_hf_source_alone(self, tmp_path: Path) -> None:
-        # The first boot of a fresh deployment has saved nothing yet, and
-        # Slime clears --load when the load root holds no checkpoint, so the
-        # store is built with source_megatron unset. The HF source is enough:
-        # refusing here blocked every cold start of a training stack.
-        root, source_hf = tmp_path / "checkpoints", tmp_path / "source-hf"
-        _write_bytes(source_hf, 10)
-        storage = CheckpointStorage(
-            RetentionConfig(max_storage_bytes=1000, min_free_space_bytes=0),
-            hf_template=str(root / "hf" / "{rollout_id}"),
-            megatron_root=root / "megatron",
-            source_hf=source_hf,
-            source_megatron=None,
-            measure=_logical_bytes,
-            disk_usage=lambda path: Usage(1000, 0, 1000),
-        )
-
-        assert storage.validate_capacity()["reservation_bytes"] == 80
-
-    @pytest.mark.parametrize(("saves_optimizer", "reservation"), [(True, 80), (False, 20)])
-    def test_cold_start_reserves_the_optimizer_only_when_it_is_saved(
-        self, tmp_path: Path, saves_optimizer: bool, reservation: int
+    @pytest.mark.parametrize(("options", "reservation"), [({}, 80), ({"saves_optimizer": False}, 20)])
+    def test_cold_start_estimates_from_the_hf_source_alone(
+        self, tmp_path: Path, options: dict[str, bool], reservation: int
     ) -> None:
+        # The first boot has no Megatron source yet: refusing here blocked every cold start of a training stack.
         # With --no-save-optim a pair is the HF export and the Megatron model. An
         # estimate that included the optimizer blocked a 27B model on a 500 GB disk.
         root, source_hf = tmp_path / "checkpoints", tmp_path / "source-hf"
         _write_bytes(source_hf, 10)
         storage = CheckpointStorage(
-            RetentionConfig(max_storage_bytes=1000, min_free_space_bytes=0),
+            RetentionSettings(max_storage_bytes=1000, min_free_space_bytes=0),
             hf_template=str(root / "hf" / "{rollout_id}"),
             megatron_root=root / "megatron",
             source_hf=source_hf,
             measure=_logical_bytes,
             disk_usage=lambda path: Usage(1000, 0, 1000),
-            saves_optimizer=saves_optimizer,
+            **options,
         )
 
         assert storage.validate_capacity()["reservation_bytes"] == reservation
@@ -202,7 +266,7 @@ class TestCheckpointStorage:
         _write_bytes(source_megatron / "iter_0000000", 90)
         (source_megatron / "latest_checkpointed_iteration.txt").write_text("0", encoding="utf-8")
         storage = CheckpointStorage(
-            RetentionConfig(max_storage_bytes=1000, min_free_space_bytes=0),
+            RetentionSettings(max_storage_bytes=1000, min_free_space_bytes=0),
             hf_template=str(root / "hf" / "{rollout_id}"),
             megatron_root=root / "megatron",
             source_hf=None,
@@ -216,7 +280,7 @@ class TestCheckpointStorage:
     def test_capacity_refuses_only_when_no_source_can_size_a_pair(self, tmp_path: Path) -> None:
         root = tmp_path / "checkpoints"
         storage = CheckpointStorage(
-            RetentionConfig(max_storage_bytes=1000, min_free_space_bytes=0),
+            RetentionSettings(max_storage_bytes=1000, min_free_space_bytes=0),
             hf_template=str(root / "hf" / "{rollout_id}"),
             megatron_root=root / "megatron",
             source_hf=None,
@@ -229,13 +293,16 @@ class TestCheckpointStorage:
             storage.validate_capacity()
 
     def test_source_measurement_follows_nested_symlinks(self, tmp_path: Path) -> None:
-        target = tmp_path / "weights"
-        target.write_bytes(b"x" * 4096)
-        link = tmp_path / "link"
-        link.symlink_to(target)
-        assert checkpoint_storage._allocated_bytes(link, follow_symlinks=True) == checkpoint_storage._allocated_bytes(
-            target
-        )
+        # A Hugging Face snapshot holds links to blobs, and two names may share one blob.
+        blob = tmp_path / "blob"
+        blob.write_bytes(b"x" * 1_000_000)
+        nested = tmp_path / "snapshot" / "nested"
+        nested.mkdir(parents=True)
+        for name in ("weights", "same-weights"):
+            (nested / name).symlink_to(blob)
+        measured = checkpoint_storage._allocated_bytes(nested.parent, follow_symlinks=True)
+        blob_bytes = checkpoint_storage._allocated_bytes(blob)
+        assert blob_bytes <= measured < 2 * blob_bytes
 
     @pytest.mark.parametrize(
         ("policy", "metrics", "deleted"),
@@ -328,7 +395,7 @@ class TestCheckpointStorage:
         (root / "hf").symlink_to(outside, target_is_directory=True)
         with pytest.raises(ValueError, match="under one checkpoint root"):
             CheckpointStorage(
-                RetentionConfig(),
+                RetentionSettings(),
                 hf_template=str(root / "hf" / "{rollout_id}"),
                 megatron_root=root / "megatron",
             )
@@ -492,6 +559,7 @@ def test_preflight_checks_free_space_and_pins_actor_and_critic_paths(
     tmp_path: Path, monkeypatch, free_bytes: int
 ) -> None:
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(
         preflight,
         "CheckpointStorage",
@@ -499,17 +567,46 @@ def test_preflight_checks_free_space_and_pins_actor_and_critic_paths(
     )
     _write_bytes(tmp_path / "source-hf", 10)
     args = slime_args(
-        tmp_path, save="checkpoints/megatron", use_critic=True, hf_checkpoint=str(tmp_path / "source-hf")
+        tmp_path,
+        save="checkpoints/megatron",
+        save_hf="~/checkpoints/hf/{rollout_id}",
+        use_critic=True,
+        hf_checkpoint=str(tmp_path / "source-hf"),
     )
     if free_bytes == 0:
         with pytest.raises(RuntimeError, match="filesystem free-space floor"):
-            prepare_checkpoint_storage(args, RetentionConfig())
+            prepare_checkpoint_storage(args, RetentionSettings())
         return
-    storage = prepare_checkpoint_storage(args, RetentionConfig())
+    storage = prepare_checkpoint_storage(args, RetentionSettings())
     assert args.save == str(storage.megatron_root) == str(tmp_path / "checkpoints" / "megatron")
-    assert args.save_hf == storage.hf_template
+    assert args.save_hf == storage.hf_template == str(tmp_path / "checkpoints" / "hf" / "{rollout_id}")
     # A critic without --critic-save keeps its weights beside the policy's, so a restart resumes them.
     assert args.critic_save == str(storage.critic_root) == f"{args.save}-critic"
+
+
+@pytest.mark.unit
+def test_a_deployment_that_names_no_model_pins_its_paths_without_a_capacity_check(tmp_path: Path) -> None:
+    """Nothing estimates its checkpoint: each job's driver checks the storage with its scenario's model."""
+    args = slime_args(tmp_path)
+    with pytest.raises(ValueError, match="cannot estimate one paired checkpoint"):
+        prepare_checkpoint_storage(args, RetentionSettings())
+    storage = prepare_checkpoint_storage(args, RetentionSettings(), check_capacity=False)
+    assert args.save == str(storage.megatron_root) == str(tmp_path / "checkpoints" / "megatron")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("no_save_optim", [False, True])
+def test_the_storage_of_a_run_records_whether_it_saves_the_optimizer_state(
+    tmp_path: Path, monkeypatch, no_save_optim: bool
+) -> None:
+    monkeypatch.setattr(
+        preflight, "CheckpointStorage", partial(CheckpointStorage, disk_usage=lambda path: Usage(1 << 30, 0, 1 << 30))
+    )
+    _write_bytes(tmp_path / "source-hf", 10)
+    args = slime_args(tmp_path, hf_checkpoint=str(tmp_path / "source-hf"), no_save_optim=no_save_optim)
+    storage = prepare_checkpoint_storage(args, RetentionSettings())
+    _complete(storage, 0)
+    assert checkpoint_storage.checkpoint_has_optimizer_state(storage.megatron_root, 0) is (not no_save_optim)
 
 
 @pytest.mark.unit
@@ -520,4 +617,214 @@ def test_preflight_refuses_a_storage_that_cannot_hold_the_next_checkpoint(tmp_pa
     _write_bytes(unknown, 20)
     args = slime_args(tmp_path, save_hf=storage.hf_template, save=str(storage.megatron_root))
     with pytest.raises(RuntimeError, match=r"checkpoint storage preflight blocked Slime's start: .*operator-copy"):
-        prepare_checkpoint_storage(args, RetentionConfig())
+        prepare_checkpoint_storage(args, RetentionSettings())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("corruption", ["missing", "other count", "other critic"])
+def test_a_published_schedule_cannot_fall_back_to_a_rollout_estimate(tmp_path, corruption):
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import restore_scheduler_progress
+
+    storage = _storage(tmp_path, critic=True, saves_optimizer=False)
+    hf, actor, critic = storage.required_assets(3)
+    for path in (hf, actor, critic):
+        _write_bytes(path, 10)
+    # The actor skipped an update. The critic trained a partial final batch.
+    (actor / "reef_scheduler_samples.txt").write_text("0\n")
+    (critic / "reef_scheduler_samples.txt").write_text("49\n")
+    storage.complete("job", 3, reward=None)
+    for path, count in [(actor, 0), (critic, 49)]:
+        args = SlimeArguments(
+            load=str(path.parent), no_load_optim=True, finetune=False, ckpt_step=3, rollout_batch_size=16
+        )
+        increments = []
+        scheduler = SimpleNamespace(num_steps=0, step=lambda increment, log=increments: log.append(increment))
+        assert restore_scheduler_progress(args, 4, scheduler) == count
+        assert increments == ([count] if count else [])
+
+    path = critic if corruption == "other critic" else actor
+    record = path / "reef_scheduler_samples.txt"
+    if corruption == "missing":
+        record.unlink()
+    else:
+        record.write_text("0\n" if path == critic else "49\n")
+    args.load = str(path.parent)
+    increments.clear()
+    with pytest.raises(ValueError, match="scheduler"):
+        restore_scheduler_progress(args, 4, scheduler)
+    assert not increments
+    with pytest.raises(ValueError, match="scheduler"):
+        storage.complete("job", 3, reward=None)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("retry_samples", [None, 0])
+def test_staging_scheduler_progress_leaves_a_failed_native_save_retryable(tmp_path, retry_samples):
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    storage = _completed_storage(tmp_path, [None], saves_optimizer=False)
+    root = storage.megatron_root
+    with storage.admit(rollout_id=1):
+        save_scheduler_progress(root, 1, 16)
+        # The writer stops before Megatron creates its iteration directory.
+    with storage.admit(rollout_id=1) as plan:
+        assert not plan["blocked"]
+        # Some writers, including stateless Adam, do not stage a scheduler count.
+        if retry_samples is not None:
+            save_scheduler_progress(root, 1, retry_samples)
+        hf, iteration = storage.pair_paths(1)
+        _write_bytes(hf, 10)
+        _write_bytes(iteration, 10)
+        if retry_samples is not None:
+            with pytest.raises(ValueError, match="tracker"):
+                storage.complete("job", 1, reward=None)
+            assert not storage.check_rollout_owner("job", 1)
+        (root / checkpoint_storage.MEGATRON_TRACKER).write_text("1")
+        # A fresh worker can load the native save before the driver records its completion.
+        assert checkpoint_storage.saved_progress(root, 1) == (retry_samples, {})
+        storage.complete("job", 1, reward=None)
+        assert storage.check_rollout_owner("job", 1)
+        assert checkpoint_storage.saved_progress(root, 1)[0] == retry_samples
+    assert not storage.validate_capacity()["blocked"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("failure", "actor_samples", "critic_samples"),
+    [
+        ("tracker", 0, 17),
+        ("critic count", 0, 17),
+        ("lost acknowledgment", 0, 17),
+        ("lost acknowledgment", None, 17),
+        ("lost acknowledgment", 0, None),
+    ],
+)
+def test_recovery_checks_the_save_receipt_before_admitting_another_rollout(
+    tmp_path, monkeypatch, failure, actor_samples, critic_samples
+):
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    storage = _storage(tmp_path, critic=True)
+    complete = storage.complete
+
+    def interrupt(*args, **kwargs):
+        if failure == "lost acknowledgment":
+            complete(*args, **kwargs)
+        raise OSError("interrupted publication")
+
+    with storage.admit(rollout_id=1):
+        hf, actor, critic = storage.required_assets(1)
+        _write_bytes(hf, 10)
+        for path, samples in ((actor, actor_samples), (critic, critic_samples)):
+            if samples is not None:
+                save_scheduler_progress(path.parent, 1, samples)
+            _write_bytes(path, 10)
+            (path.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("1")
+        monkeypatch.setattr(storage, "complete", interrupt)
+        with pytest.raises(OSError, match="interrupted publication"):
+            storage.record_saved("job", 1, reward=0.75, schedule_state=None)
+
+    restarted = _storage(tmp_path, critic=True)
+    if failure == "lost acknowledgment":
+        record_path = storage._record_path(1)
+        record = durable_io.read_json(record_path)
+        for change in ({"has_optimizer_state": False}, {"schedule_state": {"completed_steps": 1}}):
+            durable_io.write_json(record_path, {**record, **change})
+            with pytest.raises(CheckpointStorageError, match="receipt"):
+                restarted.validate_capacity()
+        durable_io.write_json(record_path, record)
+    if failure == "tracker":
+        tracker = actor.parent / checkpoint_storage.MEGATRON_TRACKER
+        tracker.write_text("2")
+        with pytest.raises(CheckpointStorageError, match="tracker"):
+            restarted.validate_capacity()
+        tracker.write_text("1")
+    if failure == "critic count":
+        save_scheduler_progress(critic.parent, 1, 18)
+        with pytest.raises(CheckpointStorageError, match="receipt"):
+            restarted.validate_capacity()
+        save_scheduler_progress(critic.parent, 1, 17)
+    assert not restarted.validate_capacity()["blocked"]
+    assert restarted.check_rollout_owner("job", 1)
+    assert checkpoint_storage.saved_progress(actor.parent, 1)[0] == actor_samples
+    count, record = checkpoint_storage.saved_progress(critic.parent, 1)
+    assert count == critic_samples and record["reward"] == 0.75
+    assert not restarted.validate_capacity()["blocked"]
+
+    # A role that published no count cannot acquire one after the receipt was cleared.
+    if actor_samples is None or critic_samples is None:
+        missing = actor if actor_samples is None else critic
+        (missing / "reef_scheduler_samples.txt").write_text("0\n")
+        with pytest.raises(ValueError, match="scheduler"):
+            checkpoint_storage.saved_progress(missing.parent, 1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("published", [False, True])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ({"saves_optimizer": True}, {"saves_optimizer": False}),
+        ({"saves_optimizer": False}, {"saves_optimizer": True}),
+        ({"critic": True}, {"critic": False}),
+        ({"critic": True}, {"critic": True, "critic_save_interval": 3}),
+        ({"critic": False}, {"critic": True}),
+    ],
+)
+def test_a_new_driver_finishes_an_interrupted_save_with_the_settings_that_wrote_it(
+    tmp_path, monkeypatch, before, after, published
+):
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    storage = _storage(tmp_path, **before)
+    complete = storage.complete
+
+    def interrupt(*args, **kwargs):
+        if published:
+            complete(*args, **kwargs)
+        raise OSError("interrupted publication")
+
+    with storage.admit(rollout_id=1):
+        hf, *iterations = storage.required_assets(1)
+        _write_bytes(hf, 10)
+        for path in iterations:
+            save_scheduler_progress(path.parent, 1, 16)
+            _write_bytes(path, 10)
+            (path.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("1")
+        monkeypatch.setattr(storage, "complete", interrupt)
+        with pytest.raises(OSError, match="interrupted publication"):
+            storage.record_saved("job", 1, reward=0.75, schedule_state=None)
+
+    restarted = _storage(tmp_path, **after)
+    assert not restarted.validate_capacity()["blocked"]
+    assert not restarted.receipt_path.exists()
+    record = durable_io.read_json(storage._record_path(1))
+    assert record["has_optimizer_state"] is before.get("saves_optimizer", True)
+    # The record covers every role that the earlier driver saved, also one that this driver does not train.
+    assert record["scheduler_samples"] == {path.parent.name: 16 for path in iterations}
+    assert record["bytes"] == sum(_logical_bytes(path) for path in (hf, *iterations))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["other/iter_0000002", "../iter_0000001", "iter_0000001"])
+def test_a_save_receipt_cannot_name_an_asset_outside_the_rollout(tmp_path, name):
+    storage = _storage(tmp_path)
+    with storage.admit(rollout_id=1):
+        hf, actor = storage.pair_paths(1)
+        _write_bytes(hf, 10)
+        _write_bytes(actor, 10)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("1")
+    receipt = {
+        "job_id": "job",
+        "rollout_id": 1,
+        "has_optimizer_state": True,
+        "assets": {**storage.saved_assets(1, (hf, actor)), name: None},
+        "reward": None,
+        "schedule_state": None,
+    }
+    durable_io.write_json(storage.receipt_path, receipt)
+    with pytest.raises(CheckpointStorageError, match="receipt"):
+        storage.validate_capacity()
+    assert not storage.check_rollout_owner("job", 1)

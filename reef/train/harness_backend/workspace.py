@@ -1,23 +1,23 @@
-"""The workspace of one harness step: the directories a method reads and edits.
+"""The workspace of one harness job: the directories a method reads and edits.
 
-Each step gets one directory, which is kept afterwards as the step record::
+Each job gets one directory, which is kept afterwards as the job record::
 
     harness/      the head tree, which the method edits into the candidate
-    material/     what the step learns from, read-only:
+    material/     what the job learns from, read-only:
                     traces/<n>/trace.json        one trace (``Trace``): a client's request, or a run
                     traces/<n>/trajectory.json   the ATIF trajectory of a client's request
-                    request.json                 the instruction the step answers (instruction steps only)
-                    evaluation.json              the step's evaluation tasks and repeats
+                    request.json                 the request the job answers (request jobs only)
+                    evaluation.json              the job's evaluation tasks and repeats
                     host.json                    the adapter, the parts of its tree, and its config targets
-    state/        the method's own files, committed with the step
-    scratch/      temporary files, removed when the step ends
-    output/       files the method keeps with the step record, and what it says about its step:
-                    summary.md                   plain text for the step pages
+    state/        the method's own files, committed with the job
+    scratch/      temporary files, removed when the job ends
+    output/       files the method keeps with the job record, and what it says about its job:
+                    summary.md                   plain text for the job pages
                     notes.json                   a JSON object, the commit's method_notes
                     requires.json                what the change needs where the harness runs
 
 The scenario's history (``reef.evaluation.harness.history``) is beside the
-steps, at ``Workspace.history_dir``; a method reads it and never writes it.
+jobs, at ``Workspace.history_dir``; a method reads it and never writes it.
 Material is client data: a method treats its text as untrusted and wraps it
 with ``reef.core.prompts.untrusted_text`` before the text enters a prompt.
 """
@@ -33,15 +33,15 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from reef.core.job_data import TrajectorySample
-from reef.core.requirements import parse_requires
-from reef.core.tasks import task_instruction
+from reef.core.tasks.harbor import task_instruction
 from reef.core.training_request import TrainingRequest
-from reef.core.trajectories import source_record_id
-from reef.evaluation.harness import History, RunRecord
-from reef.evaluation.harness.tasks import client_of, prompt_of
+from reef.core.trajectory.atif import prompt_of, recorded_payload, reply_of, source_record_id
+from reef.evaluation.harness.history import History, RunRecord
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training import requests as learning
+from reef.protocol.training.requirements import parse_requires
 
 HARNESS_DIR = "harness"
 MATERIAL_DIR = "material"
@@ -54,11 +54,11 @@ TRAJECTORY_FILE = "trajectory.json"
 REQUEST_FILE = "request.json"
 EVALUATION_FILE = "evaluation.json"
 HOST_FILE = "host.json"
-#: In ``output/``: what a method says about its step. Each file is optional.
+#: In ``output/``: what a method says about its job. Each file is optional.
 SUMMARY_FILE = "summary.md"
 NOTES_FILE = "notes.json"
 REQUIRES_FILE = "requires.json"
-#: Where a trace came from: a client's request (``traffic``), or a run the step ran on a train task
+#: Where a trace came from: a client's request (``traffic``), or a run the job ran on a train task
 #: (``run``).
 TRACE_SOURCES = ("traffic", "run")
 #: The most bytes ``state/`` may hold: the commit record stores every file of it.
@@ -67,7 +67,7 @@ MAX_STATE_BYTES = 16 * 1024 * 1024
 
 @dataclass(frozen=True)
 class Trace:
-    """One trace of a step's material: a request a client sent, as served, or a run the step rolled out.
+    """One trace of a job's material: a request a client sent, as served, or a run the job rolled out.
 
     Values: ``source`` is one of ``TRACE_SOURCES``. ``directory`` holds
     ``trace.json``, and for traffic the request's ATIF ``trajectory.json``;
@@ -85,7 +85,7 @@ class Trace:
     or the history run of the run. ``client`` is the client's tag,
     ``"untagged"`` without one and for a run.
     Purpose: ``Workspace.create`` writes one per traffic sample and one per
-    rolled-out run of the step; ``Workspace.traces`` reads them for a
+    rolled-out run of the job; ``Workspace.traces`` reads them for a
     method.
     """
 
@@ -136,16 +136,16 @@ def json_object(value: Any) -> dict[str, Any]:
 
 
 @dataclass(frozen=True)
-class StepOutput:
-    """What a method said about its step, read back from its ``output/``.
+class JobOutput:
+    """What a method said about its job, read back from its ``output/``.
 
     Values: ``summary`` is the stripped text of ``summary.md``, empty without
     one. ``notes`` is the JSON object of ``notes.json``, and ``requires`` the
     ``reef.core.requirements`` items of ``requires.json``; each is empty
     without its file or when the file was refused. ``refused`` maps the name
     of each refused file to the reason.
-    Purpose: ``Workspace.read_output`` makes it after the method's step; the
-    backend keeps it with the step and the history.
+    Purpose: ``Workspace.read_output`` makes it after the method's job; the
+    backend keeps it with the job and the history.
     """
 
     summary: str = ""
@@ -161,13 +161,13 @@ class StepOutput:
 
 @dataclass(frozen=True)
 class Workspace:
-    """The directories of one harness step.
+    """The directories of one harness job.
 
     Values: ``root`` holds ``harness/``, ``material/``, ``state/``,
     ``scratch/`` and ``output/``; ``history_dir`` is the scenario's history
-    directory, which may be empty; ``step`` ≥ 1 is the step's number.
-    Purpose: the backend makes one per step with ``create`` and passes it to
-    ``Method.step``; the method reads and edits the directories, directly or
+    directory, which may be empty; ``step`` ≥ 1 is the job's number.
+    Purpose: the backend makes one per job with ``create`` and passes it to
+    ``HarnessAlgorithm.run``; the method reads and edits the directories, directly or
     through the readers below.
     """
 
@@ -213,10 +213,10 @@ class Workspace:
         task_directories: bool,
         samples: Sequence[TrajectorySample] = (),
         runs: Sequence[RunRecord] = (),
-        request: TrainingRequest | None = None,
+        request: learning.TrainingRequest | None = None,
         state_files: Mapping[str, str] | None = None,
     ) -> Workspace:
-        """Write a step's workspace under ``root``, which must be absent or empty.
+        """Write a job's workspace under ``root``, which must be absent or empty.
 
         ``tree`` goes to ``harness/`` and ``state_files`` (relative path to
         text) to ``state/``. ``material/`` gets one traffic trace per sample,
@@ -236,9 +236,9 @@ class Workspace:
         for index, record in enumerate(runs, start=len(samples)):
             write_run_trace(material / TRACES_DIR / str(index), record, task_directories)
         if request is not None:
-            write_json(material / REQUEST_FILE, {"id": request.id, **request.to_dict()})
-        write_json(material / EVALUATION_FILE, {"tasks": list(tasks), "repeats": repeats})
-        write_json(material / HOST_FILE, host_facts(descriptor, task_directories))
+            write_indented_json(material / REQUEST_FILE, {"id": request.id, **request.to_json()})
+        write_indented_json(material / EVALUATION_FILE, {"tasks": list(tasks), "repeats": repeats})
+        write_indented_json(material / HOST_FILE, host_facts(descriptor, task_directories))
         return workspace
 
     def tree(self) -> HarnessTree:
@@ -263,30 +263,27 @@ class Workspace:
         return tuple(traces)
 
     def request(self) -> TrainingRequest | None:
-        """The instruction this step answers, ``None`` for a step without one."""
+        """The request this job answers, ``None`` for a job without one."""
         path = self.material / REQUEST_FILE
         if not path.is_file():
             return None
         payload = json.loads(path.read_text(encoding="utf-8"))
-        return TrainingRequest.from_dict(payload, request_id=str(payload.get("id", "")))
+        return TrainingRequest.from_json(payload, request_id=str(payload.get("id", "")))
 
     def tasks(self) -> tuple[str, ...]:
-        """The tasks this step's evaluation runs, the seed tasks first."""
+        """The tasks this job's evaluation runs, the seed tasks first."""
         return tuple(json.loads((self.material / EVALUATION_FILE).read_text(encoding="utf-8"))["tasks"])
-
-    def evaluation_repeats(self) -> int:
-        """The runs the evaluation runs per task and tree; 0 when the deployment configured no scorer."""
-        return int(json.loads((self.material / EVALUATION_FILE).read_text(encoding="utf-8"))["repeats"])
 
     def host(self) -> Mapping[str, Any]:
         """The host facts: ``adapter``, ``parts`` (each part of the adapter's tree, with its ``path``, ``format``,
-        ``renders``, ``holds`` and ``review``), ``config_targets`` and ``tasks_are_directories``."""
+        ``renders`` and ``holds``), ``config_targets`` and ``tasks_are_directories``. The adapter's
+        ``TreeLayout`` is ``reef.harness.adapters.get_adapter(host()["adapter"]).layout``."""
         return json.loads((self.material / HOST_FILE).read_text(encoding="utf-8"))
 
     def history(self) -> History:
-        """The scenario's history as it was when the step started reading it.
+        """The scenario's history as it was when the job started reading it.
 
-        Records of this step's number or a later one come from an attempt of this step that did not commit;
+        Records of this job's number or a later one come from an attempt of this job that did not commit;
         a method that counts or compares what it tried skips them.
         """
         return History(self.history_dir)
@@ -294,23 +291,25 @@ class Workspace:
     def write_output(
         self, summary: str = "", notes: Mapping[str, Any] | None = None, requires: Sequence[Mapping[str, Any]] = ()
     ) -> None:
-        """Say what the step did: ``summary.md``, ``notes.json`` and ``requires.json`` in ``output/``.
+        """Say what the job did: ``summary.md``, ``notes.json`` and ``requires.json`` in ``output/``.
 
         An empty argument writes no file. ``ValueError``, before any file is
         written, when ``notes`` is not a JSON object or an item of
-        ``requires`` is not a requirement.
+        ``requires`` is not a requirement. The commit keeps the summary as
+        ``method_summary`` and the notes as ``method_notes``. Reef reads
+        ``requires`` on a request job only.
         """
-        checked = StepOutput(summary=summary, notes=notes or {}, requires=tuple(requires))
+        checked = JobOutput(summary=summary, notes=notes or {}, requires=tuple(requires))
         self.output.mkdir(parents=True, exist_ok=True)
         if summary.strip():
             (self.output / SUMMARY_FILE).write_text(summary.strip() + "\n", encoding="utf-8")
         if checked.notes:
-            write_json(self.output / NOTES_FILE, dict(checked.notes))
+            write_indented_json(self.output / NOTES_FILE, dict(checked.notes))
         if checked.requires:
-            write_json(self.output / REQUIRES_FILE, [dict(item) for item in checked.requires])
+            write_indented_json(self.output / REQUIRES_FILE, [dict(item) for item in checked.requires])
 
-    def read_output(self) -> StepOutput:
-        """What the method said about its step; a ``notes.json`` or ``requires.json`` that is not valid is refused."""
+    def read_output(self) -> JobOutput:
+        """What the method said about its job; a ``notes.json`` or ``requires.json`` that is not valid is refused."""
         summary = output_text(self.output / SUMMARY_FILE)
         notes: dict[str, Any] = {}
         requires: tuple[Mapping[str, Any], ...] = ()
@@ -325,7 +324,7 @@ class Workspace:
                 requires = tuple(parse_requires(json.loads(text)))
             except ValueError as exc:
                 refused[REQUIRES_FILE] = str(exc)
-        return StepOutput(summary, notes, requires, refused)
+        return JobOutput(summary, notes, requires, refused)
 
     def state_files(self) -> dict[str, str]:
         """Every file in ``state/`` as relative path to text.
@@ -340,7 +339,7 @@ class Workspace:
         size = sum(len(path.encode("utf-8")) + len(text.encode("utf-8")) for path, text in files.items())
         if size > MAX_STATE_BYTES:
             raise ValueError(
-                f"state/ cannot be committed: it holds {size} bytes, and a step commits at most {MAX_STATE_BYTES}"
+                f"state/ cannot be committed: it holds {size} bytes, and a job commits at most {MAX_STATE_BYTES}"
             )
         return files
 
@@ -350,10 +349,21 @@ def output_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace").strip() if path.is_file() else ""
 
 
-def write_json(path: Path, value: Any) -> None:
+def write_indented_json(path: Path, value: Any) -> None:
     """``value`` as indented JSON at ``path``, creating its directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
+
+
+def client_of(sample: TrajectorySample) -> str:
+    """The client a sample came from: its ``x-reef-tag-client`` tag, else its session tag, else ``"untagged"``."""
+    metadata = recorded_payload(sample).get("metadata")
+    tags = metadata.get("tags") if isinstance(metadata, Mapping) else None
+    for key in ("client", "session"):
+        value = tags.get(key) if isinstance(tags, Mapping) else None
+        if isinstance(value, str) and value.strip():
+            return value
+    return "untagged"
 
 
 def write_traffic_trace(directory: Path, sample: TrajectorySample) -> None:
@@ -375,8 +385,8 @@ def write_traffic_trace(directory: Path, sample: TrajectorySample) -> None:
         record=source_record_id(sample),
         client=client_of(sample),
     )
-    write_json(directory / TRACE_FILE, trace.to_json())
-    write_json(directory / TRAJECTORY_FILE, dict(sample.trajectory))
+    write_indented_json(directory / TRACE_FILE, trace.to_json())
+    write_indented_json(directory / TRAJECTORY_FILE, dict(sample.trajectory))
 
 
 def write_run_trace(directory: Path, record: RunRecord, task_directories: bool) -> None:
@@ -397,38 +407,13 @@ def write_run_trace(directory: Path, record: RunRecord, task_directories: bool) 
         record=record.run_id,
         client="untagged",
     )
-    write_json(directory / TRACE_FILE, trace.to_json())
-
-
-def reply_of(sample: TrajectorySample) -> str | None:
-    """The final assistant text of a trajectory, read from its last agent step that is not copied context.
-
-    ``None`` when there is no such step, or when that step calls a tool: then the trace ends in the middle of a
-    run (one model call of several), and no reply exists yet.
-    """
-    for step in reversed(sample.trajectory["steps"]):
-        if not isinstance(step, Mapping) or step.get("source") != "agent" or step.get("is_copied_context"):
-            continue
-        if step.get("tool_calls"):
-            return None
-        message = step.get("message")
-        if isinstance(message, str):
-            return message
-        if isinstance(message, list):
-            return "".join(str(part.get("text", "")) for part in message if isinstance(part, Mapping))
-        return None
-    return None
+    write_indented_json(directory / TRACE_FILE, trace.to_json())
 
 
 def host_facts(descriptor: AdapterDescriptor, task_directories: bool) -> dict[str, Any]:
     """What a method needs to know about the adapter: the parts of its tree, its config targets, and whether the
     tasks are Harbor task directories."""
-    return {
-        "adapter": descriptor.name,
-        "parts": {name: part.to_json() for name, part in descriptor.layout.parts.items()},
-        "config_targets": sorted(descriptor.config_targets),
-        "tasks_are_directories": task_directories,
-    }
+    return {**descriptor.tree_facts(), "tasks_are_directories": task_directories}
 
 
-__all__ = ["MAX_STATE_BYTES", "TRACE_SOURCES", "Trace", "Workspace", "host_facts", "reply_of"]
+__all__ = ["MAX_STATE_BYTES", "TRACE_SOURCES", "Trace", "Workspace", "host_facts"]

@@ -20,10 +20,11 @@ from tests.support.harness_render import write_layer
 from tests.support.openai_stub import MODEL, StubOpenAI
 
 from reef.harness.adapters import get_adapter
+from reef.harness.runs.model_binding import ModelBinding
+from reef.harness.runs.run import run_task
 from reef.harness.sync import layer_install
-from reef.harness.tasks.model_binding import ModelBinding
-from reef.harness.tasks.run import run_task
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 REAL_OPENCODE = os.environ.get("REEF_REAL_OPENCODE_BINARY", "")
 
@@ -62,7 +63,8 @@ def test_real_opencode_takes_every_part_of_a_tree_in_an_run_and_over_a_persons_o
     try:
         if form == "run":
             files = render_tree(HarnessTree(PARTS), descriptor, binding.config_overlays(descriptor))
-            command = replace(descriptor, argv=(*descriptor.argv[:-1], "--command", "ship", "{task}"))
+            # The option goes before the "--" that ends the options; the message follows it.
+            command = replace(descriptor, argv=(*descriptor.argv[:-2], "--command", "ship", *descriptor.argv[-2:]))
             result = run_task(command, files, "now", binary=REAL_OPENCODE, timeout=120.0)
             assert result.exit_code == 0, (result.stdout, result.stderr)
         else:

@@ -1,0 +1,237 @@
+"""Concurrency protocol tests for scenario commits (issue #78, phase 1).
+
+The version pointer (serving head + commit_number) must move under one
+concurrency protocol: per-scenario latches serialize the commit flow, and
+every serving-head move is fenced with the head the writer observed.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from tests.support.coordination import memory_coordination
+from tests.support.polling import wait_until
+from tests.support.request_training import file_request, trained_sessions
+from tests.support.runtime_stubs import StubTrainingComponent, live_objects
+
+from reef.artifact.artifact import Artifact, ArtifactConflictError
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.artifact.repository import Repository
+from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
+from reef.control.workers.serving import ServingWorker
+from reef.core.snapshot import SnapshotRef
+from reef.core.training_jobs import SavedCheckpoint
+from reef.storage.data.training_job import TrainingJob
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
+from reef.train.types.results import TrainingCommit
+
+
+class CountingComponent(StubTrainingComponent):
+    """A stub training component that counts the jobs it trains, across threads."""
+
+    def __init__(self, checkpoint_root: Path) -> None:
+        super().__init__(checkpoint_root)
+        self.lock = threading.Lock()
+        self.train_calls = 0
+
+    def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
+        with self.lock:
+            self.train_calls += 1
+        return super().train(job)
+
+
+def run_workers(thread_count: int, worker: Callable[[int], None]) -> None:
+    """Run ``worker(seed)`` in ``thread_count`` threads that start together; raise the first error of a worker."""
+    ready = threading.Barrier(thread_count)
+
+    def run(seed: int) -> None:
+        ready.wait(timeout=30)
+        worker(seed)
+
+    with ThreadPoolExecutor(max_workers=thread_count) as executor:
+        tuple(executor.map(run, range(thread_count)))
+
+
+#: The commits of one request: the job's submission, its one checkpoint and its end.
+COMMITS_PER_JOB = 3
+
+
+def wait_for_jobs(dispatcher: Dispatcher, expected: int) -> None:
+    """Wait until the scenario's trainer has finished ``expected`` jobs."""
+    wait_until(
+        lambda: dispatcher.lifecycle.registry.get_or_create("math").trainer.state["finished_jobs"] == expected,
+        timeout_seconds=60.0,
+        message=f"math did not finish exactly {expected} training jobs",
+    )
+
+
+def poll_jobs_quickly(dispatcher: Dispatcher) -> None:
+    """Poll each queue in the training path quickly.
+
+    Every request needs a job check before training, and the start of
+    the last checkpoint's serving. Leaving any of these queues at its production
+    interval adds a wait to each of the sequential jobs.
+    """
+    for worker in dispatcher.workers.snapshot():
+        if isinstance(worker, (ServingWorker, TrainingCheckWorker, TrainingJobWorker)):
+            worker.poll_seconds = 0.01
+
+
+@pytest.mark.unit
+def test_activate_requires_the_observed_head(tmp_path) -> None:
+    initial = tmp_path / "initial"
+    initial.mkdir()
+    backend = InMemoryRepositoryBackend("math", directory=tmp_path / "repository")
+    head = backend.register(Artifact.local(initial), metadata={})
+    repository = Repository(backend, head, current_artifact=head, checkpoint_artifact=head)
+
+    stale = SnapshotRef(revision="stale", parent_revision=None)
+    advanced = SnapshotRef(revision="live:proc:w1:1", parent_revision=head.revision)
+    with pytest.raises(ArtifactConflictError, match="active artifact moved"):
+        repository.activate(advanced, expected=stale)
+
+    assert repository.current_artifact == head
+
+    repository.activate(advanced, expected=head)
+    assert repository.current_artifact == advanced
+
+
+@pytest.mark.unit
+def test_concurrent_requests_train_and_commit_exactly_once_each(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
+    component = CountingComponent(tmp_path / "checkpoints")
+    requests_per_thread = 2
+    thread_count = 4
+    with closing(
+        assemble_dispatcher(
+            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            live=live_objects(component),
+            local_artifact_dir=tmp_path / "staged",
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+        ).start()
+    ) as dispatcher:
+        poll_jobs_quickly(dispatcher)
+        dispatcher.lifecycle.registry.get_or_create("math")
+
+        def worker(seed: int) -> None:
+            for offset in range(requests_per_thread):
+                # Accepts race with commits.
+                file_request(dispatcher, "math", f"t{seed * requests_per_thread + offset}")
+
+        run_workers(thread_count, worker)
+
+        total = requests_per_thread * thread_count
+        wait_for_jobs(dispatcher, total)
+        scenario = dispatcher.lifecycle.registry.get_or_create("math")
+        assert component.train_calls == total
+        assert len({job.job_id for job in component.submitted}) == total
+        assert sorted(session for job in component.submitted for session in trained_sessions(job)) == [
+            f"t{index}" for index in range(total)
+        ]
+        assert scenario.trainer.state["jobs"] == []
+        assert scenario.commit_number == COMMITS_PER_JOB * total
+        # Each job published one saved checkpoint; the head is the last one.
+        head = Path(scenario.repository.materialize(scenario.repository.require_current_artifact()).local_path)
+        assert (head / "model.txt").read_text() == f"w{total}"
+
+
+@pytest.mark.unit
+def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
+    with closing(
+        assemble_dispatcher(
+            backend_factory=InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            local_artifact_dir=tmp_path / "staged",
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+        ).start()
+    ) as dispatcher:
+        dispatcher.lifecycle.registry.get_or_create("chat")
+        commits_per_thread = 3
+        thread_count = 4
+
+        def worker(seed: int) -> None:
+            for offset in range(commits_per_thread):
+                index = seed * commits_per_thread + offset
+                candidate = tmp_path / f"candidate-{index}"
+                candidate.mkdir()
+                (candidate / "model.txt").write_text(f"v{index}")
+                dispatcher.lifecycle.registry.get("chat").training_commits.commit(
+                    TrainingCommit(state=None, artifact=Artifact.local(candidate))
+                )
+
+        run_workers(thread_count, worker)
+
+        total = commits_per_thread * thread_count
+        scenario = dispatcher.lifecycle.registry.get_or_create("chat")
+        assert scenario.commit_number == total
+
+        backend = scenario.repository.backend
+        assert backend.current() == scenario.repository.current_artifact
+        # Walk the durable snapshot chain: every publish linked exactly one parent, so
+        # the chain from the tip reaches the root snapshot in total + 1 hops, with no
+        # forks or skipped links.
+        node = backend.current()
+        nodes = 0
+        while True:
+            nodes += 1
+            if node.parent_revision is None:
+                break
+            node = backend.resolve_snapshot(node.parent_revision)
+        assert nodes == total + 1
+
+
+@pytest.mark.unit
+def test_scenario_readers_and_served_models_do_not_race_unload_or_reload(tmp_path) -> None:
+    from reef.control.operations import recipe_sets
+
+    with closing(
+        assemble_dispatcher(
+            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            local_artifact_dir=tmp_path / "staged",
+            scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+            coordination=memory_coordination(),
+        ).start()
+    ) as dispatcher:
+        dispatcher.lifecycle.registry.get_or_create("chat")
+        publisher = dispatcher.lifecycle.publisher
+        assert publisher is not None
+        stop = threading.Event()
+        errors: list[BaseException] = []
+
+        def reloader() -> None:
+            try:
+                while not stop.is_set():
+                    dispatcher.lifecycle.registry.reload("chat")
+            except BaseException as exc:
+                errors.append(exc)
+
+        def reader() -> None:
+            try:
+                for _ in range(15):
+                    publisher.desired("chat")
+                    recipe_sets.set_trajectories(dispatcher, "chat", ["missing"], {})
+                    current = dispatcher.lifecycle.registry.get_optional("chat")
+                    if current is not None:
+                        publisher.publish(current)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                stop.set()
+
+        t1 = threading.Thread(target=reloader)
+        t2 = threading.Thread(target=reader)
+        t1.start()
+        t2.start()
+        t2.join(timeout=15)
+        stop.set()
+        t1.join(timeout=15)
+        assert not t1.is_alive() and not t2.is_alive()
+        assert errors == []

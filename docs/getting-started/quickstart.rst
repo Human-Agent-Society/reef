@@ -1,194 +1,139 @@
-Quickstart: serve inference and report feedback
-===============================================
+Quickstart: your first record in five minutes
+=============================================
 
-Start Reef locally, send an inference request through a hosted provider,
-report feedback on the response, and inspect the release history. This
-quickstart needs no GPU; the final section links to recipes that learn
-from the records you collect.
+Run Reef on a laptop, send it one model call and one report, and read what it recorded. You need no GPU.
 
-A typical Reef workflow includes the following steps:
-
-1. **Request.** Harness sends a request with a *scenario*.
-2. **Response.** Reef forwards the response from the model to the harness, with
-   a *receipt* attached to it.
-3. **Report.** An entity provides a *report* containing feedback for the
-   response associated with the *receipt* to Reef.
-4. **Learn.** Reef runs the training / learning process against the reports in
-   training jobs according to its *recipe*.
-5. **Evolve.** Reef potentially creates a new version of the *artifact*, which
-   may become immediately effective (e.g. model evolution) or requires a pull
-   from the harness to take effect (e.g. harness evolution).
-6. **Update.** Harness can view the history of served artifacts (*release
-   chain*) and potentially pull a new harness tree.
-
-This workflow touches a few key concepts:
-
-- **scenario** - A specific type of workload. For example, a code reviewer, or a
-  math problem solver. Reef manages the training of each scenario separately,
-  i.e. records, training state and release chain.
-- **receipt** - The id of a recorded inference exchange. It identifies the
-  request, the response, and the release that produced it.
-- **report** - A feedback quoting one or more receipts.
-- **recipe** - How Reef use the report to evolve new versions of artifacts. A
-  deployment serves one recipe, and every scenario on it evolves under that
-  recipe.
-- **artifact** - The content a release selects: model weights, or a harness
-  tree of rules, prompts, skills, and config. Versioned.
-- **release** - One accepted publication in a scenario. The chain of them is
-  the scenario's history.
-
-We will explore these concepts in greater depth later. For now, it's time to
-get our hands dirty and experience these steps ourselves.
-
-Run the loop
-------------
-
-This runs the serving half of the loop against a hosted provider, on a laptop,
-with no GPU.
+- **You will:** see Reef store a model call and your feedback on it, linked by a receipt.
+- **You need:** `uv <https://docs.astral.sh/uv/>`__, ``git-lfs`` (``brew install git-lfs`` or
+  ``apt install git-lfs``), and an OpenAI API key, or
+  `Ollama <https://ollama.com>`__ with a model pulled. ``uv`` downloads Python 3.12 if the host does not have it.
+- **Time:** about five minutes, most of it the install.
 
 .. container:: steps
 
-   #. **Install.** Follow the laptop path in `Installation
-      <installation.rst>`__.
-
-   #. **Serve.** Connect an OpenAI-compatible provider and record what it
-      serves, without a YAML file or GPU.
+   #. Install Reef from a checkout, in a virtual environment with Python 3.12, and start it in front of OpenAI:
 
       .. code:: bash
 
-         export REEF_TOKEN=reef-local
-         export REEF_UPSTREAM_API_KEY=sk-...
+         git lfs install
+         git clone https://github.com/Human-Agent-Society/reef.git && cd reef
+         uv venv --python 3.12
+         source .venv/bin/activate
+         uv pip install -e .
+         export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
+         reef serve --provider openai
 
-         reef serve \
-           --inference.upstream-url https://api.openai.com \
-           --inference.upstream-model gpt-4o
+      With Ollama, run ``reef serve --provider ollama`` instead; it needs no key. ``reef serve`` stays in the
+      foreground. Run the next steps in a second terminal, with the same ``REEF_TOKEN``.
+      `Install Reef <installation.rst#install-reef-on-a-laptop>`__ gives the other install options.
 
-      Reef listens on ``127.0.0.1:8900`` and writes state under ``.reef/`` in
-      the directory where you run it. The upstream key and Reef token come
-      from the environment. Without ``-c``, no config file is read. To connect
-      another provider, change the URL and model. Existing deployments can
-      still use ``reef serve -c recipes/basic/external-provider.yaml``.
-
-      ``reef serve`` runs in the foreground and holds the terminal until
-      Ctrl-C. Leave it running and open a second terminal for everything below.
-
-      .. code:: bash
-
-         curl -f http://127.0.0.1:8900/healthz     # {"ok": true}
-
-   #. **Create a scenario.** Reef answers inference only for a scenario that
-      exists, and a request for an unknown scenario gets HTTP 404.
+   #. Create a scenario, ``hello``, with its model, and wait until it serves. A scenario keeps the records of one
+      workload, and names the model that serves it:
 
       .. code:: bash
 
-         curl -sS -X POST http://127.0.0.1:8900/reef/scenarios \
-           -H "Authorization: Bearer reef-local" \
-           -H "Content-Type: application/json" \
-           -d '{"name": "hello-reef"}'
+         H="Authorization: Bearer $REEF_TOKEN"
+         curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" \
+           -d '{"name": "hello", "model": "gpt-4o-mini"}'
+         until curl -fsS http://127.0.0.1:8900/reef/scenarios/hello/inference/status -H "$H" | grep -q '"state": "ready"'
+         do sleep 1; done
 
-   #. **Send a request and report on it.** The body is the provider's;
-      ``x-reef-scenario`` is the only thing Reef adds. The response header
-      ``x-reef-agent-record-id`` carries the **receipt**, which names the
-      stored exchange. Tests, a verifier, a rubric, a thumbs-down, or any other
-      grader you already have can report feedback against it.
+      With Ollama, use the name of a pulled model, such as ``"model": "llama3.2"``. The first request prints the new
+      scenario. The loop asks for its inference status each second, and ends without output when ``state`` is
+      ``ready``.
 
-      .. code:: python
-
-         import httpx
-
-         reef = httpx.Client(
-             base_url="http://127.0.0.1:8900",
-             headers={"Authorization": "Bearer reef-local", "x-reef-scenario": "hello-reef"},
-         )
-
-         response = reef.post(
-             "/v1/chat/completions",
-             json={"model": "gpt-4o", "messages": [{"role": "user", "content": "Return exactly: reef is ready"}]},
-         )
-         response.raise_for_status()
-         receipt = response.headers["x-reef-agent-record-id"]  # e.g. ee5aa401634b4567bf9dae21816abde4
-         matched = response.json()["choices"][0]["message"]["content"].strip() == "reef is ready"
-
-         report = reef.post(
-             "/reef/report",
-             json={"score": float(matched), "feedback": "matched" if matched else "wrong answer", "references": [receipt]},
-         )
-         print(report.json())
-         # {"agent_record_id": "cce17dd7...", "scenario": "hello-reef", "request_type": "report"}
-
-      Reports are records too, so the response carries the report's own record
-      id. Only inference-record ids are receipts, and they appear only
-      in ``references``.
-
-   #. **Or use the wire client.** Install the stdlib-only ``reef-client`` with
-      ``pip install reef-client``. It keeps the receipt for you.
-
-      .. code:: python
-
-         from reef_client import ReefClient
-
-         client = ReefClient("http://127.0.0.1:8900", token="reef-local")
-
-         body, receipt = client.inference_with_record(
-             "hello-reef",                                   # the scenario
-             "/v1/chat/completions",
-             {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
-         )
-         answer = body["choices"][0]["message"]["content"]
-
-         # ... whatever already judges your agent decides this score ...
-         client.report("hello-reef", {"score": 1.0}, references=[receipt])
-
-      With an OpenAI SDK instead, point ``base_url`` at
-      ``http://127.0.0.1:8900/v1``, send ``x-reef-scenario`` as a default
-      header, and read ``x-reef-agent-record-id`` off the raw response.
-
-      On the wire it is an ordinary provider request with one added header, and
-      the receipt comes back in a response header:
+   #. Call the model through Reef. The request is an ordinary OpenAI chat request, plus the header
+      ``x-reef-scenario``:
 
       .. code:: bash
 
-         curl -sS -D - -o /dev/null \
-           http://127.0.0.1:8900/v1/chat/completions \
-           -H "Authorization: Bearer reef-local" \
-           -H "x-reef-scenario: hello-reef" \
-           -H "Content-Type: application/json" \
-           -d '{"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}'
-         # x-reef-agent-record-id: ee5aa401634b4567bf9dae21816abde4
+         RECEIPT=$(curl -sS -i http://127.0.0.1:8900/v1/chat/completions -H "$H" -H "x-reef-scenario: hello" \
+           -H "content-type: application/json" \
+           -d '{"model": "active", "messages": [{"role": "user", "content": "Say: reef is ready"}]}' \
+           | tee /dev/stderr | awk 'tolower($1) == "x-reef-agent-record-id:" {print $2}' | tr -d '\r')
 
-   #. **Read the artifacts.**
+      The command shows the response: the model's answer and its headers. The header ``x-reef-agent-record-id`` is the
+      **receipt** of the call, and the command keeps it in ``RECEIPT``:
+
+      .. code:: text
+
+         x-reef-artifact-id: artifact:dda988c4d9fe435fb3cb4467c8ae67ee
+         x-reef-agent-record-id: b6eaa1721368498aa363f062b38991c2
+
+   #. Report how the call went. The report names the call by its receipt, in ``references``:
 
       .. code:: bash
 
-         curl -sS -H "Authorization: Bearer reef-local" \
-           http://127.0.0.1:8900/reef/scenarios/hello-reef/artifacts
-         # {"scenario": "hello-reef", "artifacts": [{"artifact_id": "...", "operation": "creation", "active": true, ...}]}
+         curl http://127.0.0.1:8900/reef/report -H "$H" -H "x-reef-scenario: hello" \
+           -H "content-type: application/json" -d "{\"score\": 1.0, \"references\": [\"$RECEIPT\"]}"
 
-      One artifact, and it will stay at one: this deployment's recipe is the
-      core ``recipe``, which records and trains nothing.
+      Reef stores the report as a record too, and returns its ID:
 
-To make the chain advance, bind a recipe that learns. To use a weight recipe,
-start from ``recipes/sao/examples/imo_answerbench/serve.yaml``. It selects
-``recipe.implementation: recipes.sao.recipe:SAORecipe`` and configures the
-Slime training workers and the serving engine.
-Weight recipes need GPUs (`Evolve your model
-<../user-guide/evolve-your-model.rst>`__).
+      .. code:: json
 
-A harness recipe runs on a laptop with only a model endpoint. Bind
-``reef.recipe.harness:HarnessEvolutionRecipe`` and give it a **preset**
-naming your method (``evolution.method``), the seed tree, and the evaluation's
-tasks and scorer (``evolution.evaluation``). ``tutorials/evolve-your-harness/run.sh`` wires the whole loop
-together. Run it, then read `Evolve your harness
-<../user-guide/evolve-your-harness.rst>`__ for an explanation of each piece.
+         {"agent_record_id": "0c1f6f0e7d5b4a2e9a3b8c7d6e5f4a3b", "scenario": "hello", "request_type": "report"}
 
-Choose your next step
----------------------
+   #. Read what Reef recorded:
 
-- `Compare learning recipes <../user-guide/recipes.rst>`__ to choose between
-  model training and harness evolution based on the feedback you have.
-- Try `GEPA harness optimization <../user-guide/recipes/gepa.rst>`__ for a
-  worked harness example, or `SAO rollout training
-  <../user-guide/recipes/sao.rst>`__ for a GPU training example with results.
-- Use the `HTTP API reference <../reference/http-api.rst>`__ when connecting
-  your own agent: it covers inference headers, feedback reports, and release
-  management.
+      .. code:: bash
+
+         curl http://127.0.0.1:8900/reef/scenarios/hello/records -H "$H"
+
+      You see two records: the call and your report. ``references`` of the report holds the receipt of the call. These
+      are the main fields:
+
+      .. code:: json
+
+         {"scenario": "hello", "records": [
+           {"agent_record_id": "b6eaa1721368498aa363f062b38991c2", "request_type": "inference", "score": null},
+           {"agent_record_id": "0c1f6f0e7d5b4a2e9a3b8c7d6e5f4a3b", "request_type": "report", "score": 1.0,
+            "references": ["b6eaa1721368498aa363f062b38991c2"]}
+         ]}
+
+What you did
+------------
+
+Your client sent its model call through Reef. Reef stored the call as a record and gave you its receipt. You sent a
+report on the call, and Reef linked it to the call by the receipt. These pairs of calls and reports are what Reef
+learns from.
+
+The scenario has no recipe yet, so Reef trains nothing. A **recipe** decides how a scenario learns from its reports.
+`How Reef works <concepts.rst>`__ explains the recipe and the rest of the model in five minutes.
+
+If a step fails
+---------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - You see
+     - Do this
+   * - ``reef serve`` asks for ``REEF_UPSTREAM_API_KEY``
+     - Export your OpenAI key in the terminal that starts Reef, or use ``--provider ollama``.
+   * - 401
+     - Export the same ``REEF_TOKEN`` in both terminals, and set ``H`` again.
+   * - The loop of step 2 does not end
+     - Run its status request alone. With ``"state": "failed"``, ``error`` says why.
+   * - 409 when you create the scenario
+     - ``hello`` exists with another model. Use another name, or start clean as below.
+   * - Step 3 returns an error of the provider
+     - Check the key and the model's name. With Ollama, check that it runs and that you pulled the model.
+
+Start again
+-----------
+
+Reef keeps its state in ``.reef/`` of the directory where ``reef serve`` runs: here, the checkout. If you run the
+steps again, the scenario keeps its earlier records, so you see more than two. To start clean, stop Reef, delete
+``.reef/``, and start Reef again.
+
+Next
+----
+
+- `How Reef works <concepts.rst>`__: the five ideas, and which file sets what.
+- `Connect an agent <../user-guide/connect-an-agent.rst>`__: point Claude Code, Codex, OpenCode or your own agent at
+  Reef.
+- `Use Reef <../user-guide/use-reef.rst>`__: run a recipe and watch Reef train and serve a new version (Docker, and two
+  GPUs or a Tinker key).
+- `Evolve a harness <../user-guide/evolve-your-harness.rst>`__: improve an agent's rules and skills with a model API
+  and Docker.

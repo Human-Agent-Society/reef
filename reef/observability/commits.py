@@ -16,17 +16,17 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from threading import Lock, Thread
 
+from reef.artifact.artifact import Artifact, ArtifactRepository
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.components import legacy_artifact_id
 from reef.observability.base import (
     ExperimentTracker,
     TrainFromExperimentEvent,
     TrainingExperimentContext,
     TrainingExperimentEvent,
 )
-from reef.storage.commits import CommitRecord
-from reef.storage.observer import ObservedScenarioStore, RecordObserver
-from reef.storage.scenario import ScenarioStore
+from reef.storage.scenario.commits import CommitRecord
+from reef.storage.scenario.observer import CommitObserver
+from reef.storage.scenario.store import ScenarioStore
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +35,12 @@ ExperimentEvent = TrainingExperimentEvent | TrainFromExperimentEvent
 
 @dataclass(frozen=True)
 class PreparedExperiment:
+    """What the committer knows before a training commit: its ``context``, and the scenario's ``repository``
+    when the commit publishes an artifact, else None. The observer makes it in ``prepare`` and reads it when the
+    commit lands."""
+
     context: TrainingExperimentContext
-    checkpoint_path: str | None
+    repository: ArtifactRepository | None
 
 
 class ExperimentReportQueue:
@@ -95,41 +99,36 @@ class ExperimentReportQueue:
             else:
                 self.tracker.record(event)
         except Exception:
-            logger.exception("experiment tracker failed to report a committed step")
+            logger.exception("experiment tracker failed to report a commit")
 
 
 def training_starts(source: ArtifactSelection, commit: CommitRecord) -> ArtifactSelection:
     """Apply one committed training-start change to a component-to-artifact mapping.
 
-    New records supply a selection. Older records supply component IDs, or
-    the historical snapshot identity for a flat scenario. Other operations
-    leave every training start unchanged.
+    The record supplies its component IDs. Other operations leave every training start unchanged.
     """
     if not commit.sets_training_start:
         return source
+    if commit.artifact_ids is None:
+        raise ValueError("a training-start change requires component artifact IDs")
     components = dict(source.components)
     if commit.component is not None:
         name = commit.component
     elif len(components) == 1:
         name = next(iter(components))
-    elif commit.artifact_ids is not None:
+    else:
         # A single trainer can train a complete multi-component snapshot.
         # Its records have no trainer component and replace the whole start.
         return ArtifactSelection(commit.artifact_ids)
-    else:
-        raise ValueError("a composite training-start change requires component artifact IDs")
     if name not in components:
         raise ValueError(f"unknown training component {name!r}")
-    components[name] = (
-        legacy_artifact_id(commit.snapshot.revision, None if len(components) == 1 else name)
-        if commit.artifact_ids is None
-        else commit.artifact_ids[name]
-    )
+    components[name] = commit.artifact_ids[name]
     return ArtifactSelection(components)
 
 
-class CommitExperimentObserver(RecordObserver):
-    """Observe serialized commits for one recovered scenario storage session."""
+class CommitExperimentObserver(CommitObserver):
+    """Observe serialized commits for one recovered scenario storage session: it adds itself to ``store``'s
+    observers (``ScenarioStore.observe``)."""
 
     def __init__(
         self,
@@ -138,7 +137,7 @@ class CommitExperimentObserver(RecordObserver):
         scenario: str,
         recipe: str,
         source_artifacts: ArtifactSelection,
-        scenario_step: int,
+        commit_number: int,
         store: ScenarioStore,
         reports: ExperimentReportQueue | None = None,
     ) -> None:
@@ -155,10 +154,10 @@ class CommitExperimentObserver(RecordObserver):
         self.start_artifacts = source_artifacts
         for record in records:
             self.start_artifacts = training_starts(self.start_artifacts, record)
-        self.last_reported_step = scenario_step
+        self.last_reported_commit_number = commit_number
         self.run_segment, self.run_step = store.training_run_position() if store.durable else (0, 0)
         self.durable = store.durable
-        self.store: ScenarioStore = ObservedScenarioStore(store, self)
+        store.observe(self)
         self.prepared: PreparedExperiment | None = None
         self.reports = reports if reports is not None else ExperimentReportQueue(tracker)
 
@@ -166,10 +165,11 @@ class CommitExperimentObserver(RecordObserver):
         self,
         context: TrainingExperimentContext,
         *,
-        checkpoint_path: str | None,
+        repository: ArtifactRepository | None,
     ) -> Mapping[str, object]:
-        """Keep the checkpoint's local path until the commit lands; tracking failures leave metrics alone."""
-        self.prepared = PreparedExperiment(context, checkpoint_path)
+        """Keep the context, and the repository of a commit that publishes an artifact, until the commit lands;
+        tracking failures leave metrics alone."""
+        self.prepared = PreparedExperiment(context, repository)
         try:
             return dict(self.tracker.correlation_metrics(context))
         except Exception:
@@ -177,23 +177,23 @@ class CommitExperimentObserver(RecordObserver):
             return {}
 
     def record_committed(self, commit: CommitRecord) -> None:
-        if commit.step <= self.last_reported_step:
+        if commit.commit_number <= self.last_reported_commit_number:
             return
         prepared = self.prepared
         source = self.start_artifacts
         run_segment, run_step = self.run_segment, self.run_step
         # Advance even when the provider fails: a storage retry must not rotate
         # the same run twice or report a training row twice in this session.
-        self.last_reported_step = commit.step
+        self.last_reported_commit_number = commit.commit_number
         self.prepared = None
         if commit.sets_training_start:
             self.start_artifacts = training_starts(self.start_artifacts, commit)
         if self.durable:
             if commit.operation == "train_from":
-                self.run_segment, self.run_step = commit.step, 0
+                self.run_segment, self.run_step = commit.commit_number, 0
             elif commit.operation == "training":
                 self.run_step += 1
-        if commit.operation in ("activate", "import", "sync", "serve", "stop_serving"):
+        if commit.operation in ("activate", "restore", "import", "sync", "serve", "stop_serving"):
             # These change what serves or what exists, not the training run: no tracker event.
             return
         if commit.operation == "train_from":
@@ -201,7 +201,7 @@ class CommitExperimentObserver(RecordObserver):
                 TrainFromExperimentEvent(
                     scenario=commit.scenario,
                     recipe=self.recipe,
-                    step=commit.step,
+                    commit_number=commit.commit_number,
                     run_segment=run_segment,
                     start_artifacts=self.start_artifacts,
                     component=commit.component,
@@ -210,14 +210,14 @@ class CommitExperimentObserver(RecordObserver):
             return
         # Storage can also receive a shipped-content update without a training
         # result. Its record supplies the event; runtime-only fields stay absent.
-        if prepared is not None and prepared.context.step == commit.step:
+        if prepared is not None and prepared.context.commit_number == commit.commit_number:
             context = prepared.context
         else:
             prepared = None
             context = TrainingExperimentContext(
                 scenario=self.scenario,
                 recipe=self.recipe,
-                step=commit.step,
+                commit_number=commit.commit_number,
                 source_artifacts=source,
                 run_segment=run_segment,
                 run_step=run_step,
@@ -231,6 +231,10 @@ class CommitExperimentObserver(RecordObserver):
                 metrics=metrics,
                 outcome="rejected" if metrics.get("selected") is False else "committed",
                 training_job_id=commit.training_job_id,
-                checkpoint_path=None if prepared is None else prepared.checkpoint_path,
+                checkpoint=(
+                    None
+                    if prepared is None or prepared.repository is None or not commit.checkpoint
+                    else Artifact(commit.snapshot, prepared.repository)
+                ),
             )
         )

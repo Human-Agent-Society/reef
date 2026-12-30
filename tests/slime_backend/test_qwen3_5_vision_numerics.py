@@ -16,8 +16,6 @@ Remove these tests with the module and the patch when the Slime pin has the chan
 from __future__ import annotations
 
 import importlib.util
-import shutil
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -87,21 +85,8 @@ def random_pixels(model, dtype):
     return torch.randn(rows, columns, generator=torch.Generator().manual_seed(1)).to(dtype)
 
 
-def test_patch_applies_to_the_slime_pin(tmp_path):
-    if importlib.util.find_spec("slime_plugins") is None:
-        pytest.skip("Slime is not installed")
-    installed = Path(importlib.util.find_spec("slime_plugins.models.qwen3_5_vl").origin)
-    if "match_sglang_vision_numerics" in installed.read_text():
-        # The image build already applied the patch.
-        patched = installed.read_text()
-    else:
-        shutil.copy(installed, tmp_path / "qwen3_5_vl.py")
-        subprocess.run(
-            ["git", "apply", "-p3", str(PATCH_DIR / "slime_qwen3_5_vl_vision_numerics.patch")],
-            cwd=tmp_path,
-            check=True,
-        )
-        patched = (tmp_path / "qwen3_5_vl.py").read_text()
+def test_patch_calls_the_module(patched_slime):
+    patched = (patched_slime / "slime_plugins/models/qwen3_5_vl.py").read_text()
     assert "from .qwen3_5_vision_numerics import match_sglang_vision_numerics" in patched
     assert "match_sglang_vision_numerics(vision_model)" in patched
 

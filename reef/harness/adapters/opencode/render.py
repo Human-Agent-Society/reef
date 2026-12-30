@@ -1,16 +1,17 @@
 """opencode adapter render steps: agent and command shapes, frontmatter, and Reef's plugin.
 
-A release is an opencode plugin in ``plugin/``. ``finalize_render`` adds
+A snapshot is an opencode plugin in ``plugin/``. ``finalize_render`` adds
 Reef's own plugin there (``index.ts`` and its ``package.json``), whose config
-hook merges the release's ``config.json`` over opencode's, adds
+hook merges the snapshot's ``config.json`` over opencode's, adds
 ``AGENTS.md`` to the instructions, the commands of ``commands.json`` (each
 command file, as opencode reads one) and the ``skill/`` directory, and which
 merges the hooks and tools of the modules in ``extensions/``.
 
-``process_config`` checks what the declaration cannot state: an agent must
-keep its own name and carry the fields opencode's schema types, a command
-names an agent the run has, and a tree with no ``default_agent`` must keep
-an agent that can start one.
+``finalize_render`` checks what the declaration cannot state against the
+merged run configuration (``opencode.json`` with ``plugin/config.json``
+merged over it): an agent must keep its own name and carry the fields
+opencode's schema types, a command names an agent the run has, and a tree
+with no ``default_agent`` must keep an agent that can start one.
 
 It also keeps the model Reef's. The descriptor sets ``enabled_providers`` to
 ``["reef"]``, so opencode offers no provider but the binding's, its own zen
@@ -58,16 +59,16 @@ from typing import Any, ClassVar
 
 import yaml
 
+from reef.core.values import deep_merge
 from reef.harness.adapters.common.frontmatter import skill_frontmatter
-from reef.harness.adapters.descriptor import AdapterRenderer
-from reef.harness.tree.render import RenderError
+from reef.harness.adapters.descriptor import AdapterRenderer, RenderError
 
-#: opencode's own opencode.json, which holds the model binding, and the release's config, which Reef's plugin merges.
+#: opencode's own opencode.json, which holds the model binding, and the snapshot's config, which Reef's plugin merges.
 AGENT_CONFIG = "opencode/opencode.json"
 TREE_CONFIG = "plugin/config.json"
 COMMAND_DIR = "plugin/command/"
 SKILL_DIR = "plugin/skill/"
-#: Reef's plugin: the release's parts through the config hook, and the merged hooks and tools of its extensions.
+#: Reef's plugin: the snapshot's parts through the config hook, and the merged hooks and tools of its extensions.
 PLUGIN_ENTRY = """\
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -111,11 +112,15 @@ export const ReefHarness = async (input: any) => {
 };
 """
 PLUGIN_PACKAGE = {"name": "reef-harness", "type": "module", "main": "index.ts"}
+# OpenCode waits for npm before it loads Reef's plugin. The audit adds a registry request and uses more memory.
+CONFIG_NPMRC = "fetch-retries=0\nfetch-timeout=5000\naudit=false\n"
 
-#: What the model binding writes: one ``reef`` provider holding these keys, its options, and empty model entries.
+#: What the model binding writes: one ``reef`` provider holding these keys, its options, and model entries that each
+#: hold only the model's ``limit``, with these keys.
 BINDING_PROVIDER = "reef"
 BINDING_PROVIDER_KEYS = frozenset({"models", "npm", "options"})
 BINDING_OPTION_KEYS = frozenset({"apiKey", "baseURL"})
+BINDING_LIMIT_KEYS = frozenset({"context", "output"})
 #: The agents opencode builds in, with their modes. Its title, summary and compaction agents are hidden: they hold
 #: the prompts of opencode's own calls, and a command may name one, but none starts a run.
 BUILTIN_AGENT_MODES = {
@@ -139,20 +144,26 @@ JS_YAML_RESOLVERS = (
     ("tag:yaml.org,2002:bool", r"^(?:true|True|TRUE|false|False|FALSE)$", tuple("tTfF")),
     (
         "tag:yaml.org,2002:int",
-        r"^[-+]?(?:0|0b[01_]*[01]|0x[0-9a-fA-F_]*[0-9a-fA-F]|0[0-7_]*[0-7]"
-        r"|[1-9](?:[0-9_]*[0-9])?|[1-9][0-9_]*(?::[0-5]?[0-9])+)$",
+        (
+            r"^[-+]?(?:0|0b[01_]*[01]|0x[0-9a-fA-F_]*[0-9a-fA-F]|0[0-7_]*[0-7]"
+            r"|[1-9](?:[0-9_]*[0-9])?|[1-9][0-9_]*(?::[0-5]?[0-9])+)$"
+        ),
         tuple("-+0123456789"),
     ),
     (
         "tag:yaml.org,2002:float",
-        r"^(?:[-+]?(?:0|[1-9][0-9_]*)(?:\.[0-9_]*)?(?:[eE][-+]?[0-9]+)?|\.[0-9_]+(?:[eE][-+]?[0-9]+)?"
-        r"|[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))(?<!_)$",
+        (
+            r"^(?:[-+]?(?:0|[1-9][0-9_]*)(?:\.[0-9_]*)?(?:[eE][-+]?[0-9]+)?|\.[0-9_]+(?:[eE][-+]?[0-9]+)?"
+            r"|[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))(?<!_)$"
+        ),
         tuple("-+0123456789."),
     ),
     (
         "tag:yaml.org,2002:timestamp",
-        r"^(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt]|[ \t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}"
-        r"(?:\.[0-9]*)?(?:[ \t]*(?:Z|[-+][0-9]{1,2}(?::[0-9]{2})?))?)$",
+        (
+            r"^(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt]|[ \t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}"
+            r"(?:\.[0-9]*)?(?:[ \t]*(?:Z|[-+][0-9]{1,2}(?::[0-9]{2})?))?)$"
+        ),
         tuple("0123456789"),
     ),
     ("tag:yaml.org,2002:merge", r"^(?:<<)$", ("<",)),
@@ -247,19 +258,24 @@ def check_binding_shape(config: Mapping[str, object]) -> None:
     options, models = reef["options"], reef["models"]
     if not isinstance(options, dict) or set(options) != BINDING_OPTION_KEYS or not isinstance(models, dict):
         raise RenderError(refusal)
-    if any(entry != {} for entry in models.values()):
-        raise RenderError(refusal)
+    for entry in models.values():
+        limit = entry.get("limit") if isinstance(entry, dict) and set(entry) == {"limit"} else None
+        if not isinstance(limit, dict) or set(limit) != BINDING_LIMIT_KEYS:
+            raise RenderError(refusal)
+        if any(isinstance(tokens, bool) or not isinstance(tokens, int) or tokens <= 0 for tokens in limit.values()):
+            raise RenderError(refusal)
     if not isinstance(model, str) or model.removeprefix(f"{BINDING_PROVIDER}/") not in models:
         raise RenderError("opencode harness tree must not set model: Reef's model binding chooses it")
 
 
-def check_agent_name(where: str, agent: object, agents: Collection[str]) -> None:
-    """``agent`` names an agent the run has."""
+def check_agent_name(where: str, agent: object, agents: Collection[str]) -> str:
+    """Return ``agent`` after verifying it is a string naming an agent the run has."""
     if not isinstance(agent, str):
         raise RenderError(f"opencode {where} must name an agent as a string, got {agent!r}")
     if agent not in agents:
         known = ", ".join(sorted(agents))
         raise RenderError(f"opencode {where} names agent {agent!r}, which the tree does not define (agents: {known})")
+    return agent
 
 
 def check_command(where: str, command: Mapping[object, object], agents: Collection[str]) -> None:
@@ -420,32 +436,32 @@ def configured_agents(config: Mapping[str, object]) -> tuple[dict[str, str], set
     return agents, hidden
 
 
-class OpencodeAdapterRenderer(AdapterRenderer):
-    @staticmethod
-    def process_config(path: str, config: dict[str, Any]) -> dict[str, Any]:
-        if path != TREE_CONFIG:
-            return config
-        agents, hidden = configured_agents(config)
-        if "default_agent" in config:
-            default_agent = config["default_agent"]
-            check_agent_name("default_agent", default_agent, agents)
-            if agents[default_agent] == "subagent" or default_agent in hidden:
-                raise RenderError(
-                    f"opencode default_agent names agent {default_agent!r}, a subagent or a hidden agent, which "
-                    "cannot start a run"
-                )
-        elif all(mode == "subagent" or name in hidden for name, mode in agents.items()):
-            # With no default_agent opencode starts a run with the first agent that is neither, and fails with none.
+def validate_merged_agents(config: Mapping[str, object]) -> dict[str, str]:
+    """Return the runnable agent modes of the merged runtime ``config`` after validating ``default_agent``,
+    runnable-agent availability, and inline ``command`` entries. Raises ``RenderError`` if opencode would fail
+    at startup or when running an inline command."""
+    agents, hidden = configured_agents(config)
+    if "default_agent" in config:
+        default_agent = check_agent_name("default_agent", config["default_agent"], agents)
+        if agents[default_agent] == "subagent" or default_agent in hidden:
             raise RenderError(
-                "opencode harness tree leaves no agent that can start a run: every agent it keeps is a subagent or "
-                "hidden"
+                f"opencode default_agent names agent {default_agent!r}, a subagent or a hidden agent, which "
+                "cannot start a run"
             )
-        commands = config.get("command")
-        for name, command in commands.items() if isinstance(commands, dict) else ():
-            if isinstance(command, dict):
-                check_command(f"command {name!r} in config.json", command, agents)
-        return config
+    elif all(mode == "subagent" or name in hidden for name, mode in agents.items()):
+        # With no default_agent opencode starts a run with the first agent that is neither, and fails with none.
+        raise RenderError(
+            "opencode harness tree leaves no agent that can start a run: every agent it keeps is a subagent or "
+            "hidden"
+        )
+    commands = config.get("command")
+    for name, command in commands.items() if isinstance(commands, dict) else ():
+        if isinstance(command, dict):
+            check_command(f"command {name!r} in config.json", command, agents)
+    return agents
 
+
+class OpencodeAdapterRenderer(AdapterRenderer):
     @staticmethod
     def process_skill(path: str, text: str) -> str:
         skill_name = path[len(SKILL_DIR) : -len("/SKILL.md")]
@@ -478,8 +494,9 @@ class OpencodeAdapterRenderer(AdapterRenderer):
 
     @staticmethod
     def finalize_render(files: dict[str, str]) -> dict[str, str]:
-        # A command file names agents, which only the config defines.
-        agents, _ = configured_agents(json.loads(files[TREE_CONFIG]))
+        # Validate agents and commands against the merged runtime config (opencode.json + plugin/config.json).
+        merged_config = deep_merge(json.loads(files[AGENT_CONFIG]), json.loads(files[TREE_CONFIG]))
+        agents = validate_merged_agents(merged_config)
         commands: dict[str, dict[str, object]] = {}
         for path, text in files.items():
             if path.startswith(COMMAND_DIR) and path.endswith(".md"):
@@ -497,6 +514,11 @@ class OpencodeAdapterRenderer(AdapterRenderer):
                 commands[command_name] = command_entry(where, text)
         return {
             **files,
+            "opencode/.npmrc": CONFIG_NPMRC,
+            "opencode/models.json": "{}\n",
+            "opencode/package.json": '{"private": true}\n',
+            "xdg-config/opencode/.npmrc": CONFIG_NPMRC,
+            "xdg-config/opencode/package.json": '{"private": true}\n',
             "plugin/index.ts": PLUGIN_ENTRY,
             "plugin/package.json": json.dumps(PLUGIN_PACKAGE, indent=2) + "\n",
             "plugin/commands.json": json.dumps(commands, indent=2, sort_keys=True) + "\n",

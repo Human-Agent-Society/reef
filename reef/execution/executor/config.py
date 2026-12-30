@@ -1,4 +1,8 @@
-"""Shared YAML executor selectors for services, training and rollout roles."""
+"""Shared YAML executor selectors for the roles of ``execution:``.
+
+The roles are ``services`` (the Reef server and the other processes that ``reef serve`` starts), ``training`` and
+``rollout`` (Slime) and ``evolution`` (harness evolution workers).
+"""
 
 from __future__ import annotations
 
@@ -16,8 +20,20 @@ from reef.execution.executor.requirements import ExecutionRequirements
 class WorkerResources:
     """Optional per-worker requests; None preserves component defaults."""
 
-    cpus_per_worker: float | None = config_option(None, help="CPU allocation per worker.")
-    gpus_per_worker: float | None = config_option(None, help="GPU allocation per worker.")
+    cpus_per_worker: float | None = config_option(
+        None,
+        help=(
+            "CPU allocation per worker, a finite number of at least 0. Omitted keeps the component's "
+            "default, normally 1."
+        ),
+    )
+    gpus_per_worker: float | None = config_option(
+        None,
+        help=(
+            "GPU allocation per worker, a finite number of at least 0 and not below the component's "
+            "declared need. Omitted keeps the component's default, normally 0."
+        ),
+    )
 
     def __post_init__(self) -> None:
         ExecutionRequirements(
@@ -28,11 +44,23 @@ class WorkerResources:
 
 @dataclass(frozen=True)
 class ExecutorSettings:
-    backend: str = config_option("auto", help="Built-in executor, import path, or named profile.")
+    backend: str = config_option(
+        "auto",
+        help=(
+            "Built-in executor (auto, uni, mp or ray) or package.module:ClassName. With Slime, "
+            "execution.training refuses uni and mp."
+        ),
+    )
     options: Mapping[str, Any] = field(
         default_factory=dict, metadata=config_metadata("Backend-owned executor options.")
     )
-    workers: int | None = config_option(None, help="Number of workers; omitted uses the component requirement.")
+    workers: int | None = config_option(
+        None,
+        help=(
+            "Number of workers, a positive integer; omitted uses the component requirement. training and "
+            "rollout refuse more than 1."
+        ),
+    )
     resources: WorkerResources = field(default_factory=WorkerResources)
 
     def __post_init__(self) -> None:
@@ -82,7 +110,7 @@ def select_executor(
     Training/rollout are Slime roles, whose built-in distributed backend is
     currently Ray. A single GPU does not make UniProcExecutor a Slime launcher.
     """
-    if role not in ("services", "training", "rollout", "evolution", "generator"):
+    if role not in ("services", "training", "rollout", "evolution"):
         raise ValueError(f"unknown executor role: {role!r}")
     if role == "evolution":
         return select_worker_executor(settings, requirements or ExecutionRequirements())
@@ -90,9 +118,8 @@ def select_executor(
         raise ValueError(
             f"execution.{role}.workers/resources are not supported by Slime; use its model topology configuration"
         )
-    # The generator is one service controller like the rest; its role only lets a deployment place it apart.
-    if role in ("services", "generator") and settings.workers not in (None, 1):
-        raise ValueError(f"execution.{role}.workers must be 1; service replication is not supported")
+    if role == "services" and settings.workers not in (None, 1):
+        raise ValueError("execution.services.workers must be 1; process replication is not supported")
     requires_resources = requires_resources or settings.resources != WorkerResources()
     if settings.backend != "auto":
         return ExecutorSelection(settings, "explicit backend/profile selection")
@@ -101,13 +128,13 @@ def select_executor(
     elif local_cuda and (requires_resources or settings.options):
         raise ValueError("auto cannot combine local CUDA visibility with cluster resource options")
     elif local_cuda:
-        backend, reason = "uni", "one service controller with local CUDA visibility"
+        backend, reason = "uni", "one process with local CUDA visibility"
     elif requires_resources or settings.options:
-        backend, reason = "ray", "service requests cluster resource/worker options"
+        backend, reason = "ray", "the process requests cluster resource/worker options"
     elif in_ray_placement_group:
-        backend, reason = "ray", "service is running inside a Ray placement group"
+        backend, reason = "ray", "the process runs inside a Ray placement group"
     else:
-        backend, reason = "uni", "one service controller with no cluster placement requirements"
+        backend, reason = "uni", "one process with no cluster placement requirements"
     return ExecutorSelection(replace(settings, backend=backend), reason)
 
 
@@ -181,7 +208,7 @@ def local_gpu_assignments(requirements: ExecutionRequirements) -> tuple[tuple[st
 
 
 def executor_settings(config: Mapping[str, Any], selection: Any) -> ExecutorSettings:
-    """Resolve a built-in/import path, inline object, or named executors profile."""
+    """Resolve a built-in name or ``package.module:ClassName``, an inline object, or a named executors profile."""
     profiles = config.get("executors", {})
     if not isinstance(profiles, Mapping):
         raise ValueError("executors must be an object")
@@ -222,7 +249,7 @@ def role_executor_settings(config: Mapping[str, Any], role: str, default: str = 
     execution = config.get("execution", {})
     if not isinstance(execution, Mapping):
         raise ValueError("execution must be an object")
-    unknown = set(execution) - {"services", "training", "rollout", "evolution", "generator"}
+    unknown = set(execution) - {"services", "training", "rollout", "evolution"}
     if unknown:
         raise ValueError(f"unknown execution roles: {sorted(unknown)}")
     return executor_settings(config, execution.get(role, default))

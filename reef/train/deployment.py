@@ -9,9 +9,10 @@ from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
 from reef.core.errors import DeployConfigError, RuntimeConfigError
-from reef.core.weight_layout import ReleaseFormat, ReleaseWeights
+from reef.core.plugins import PluginConfigError
+from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
 from reef.execution.executor.arguments import normalize_native_options
-from reef.train.component import training_component_factory_for
+from reef.train.component import TrainingComponentFactory
 
 #: The ``inference.backend`` that runs no engine: no weights leave the trainer and no request is served.
 NO_INFERENCE_BACKEND = "none"
@@ -22,21 +23,21 @@ DefaultServing = Literal["engines", "trainer"]
 
 @dataclass(frozen=True)
 class EngineWeights:
-    """How Reef's engines serve releases that hold no weight files: what they load, and the plugin that fetches it.
+    """How Reef's engines serve snapshots that hold no weight files: what they load, and the plugin that fetches it.
 
-    Values: ``release_format`` is the format of the files that ``weights`` gives for each release. ``weights`` is a
-    ``ReleaseWeights`` plugin reference, ``package.module:ClassName`` or a module and config. Purpose: a training
+    Values: ``artifact_format`` is the format of the files that ``weights`` gives for each snapshot. ``weights`` is a
+    ``ArtifactWeights`` plugin reference, ``package.module:ClassName`` or a module and config. Purpose: a training
     deployment returns it from ``engine_weights``; the serving assembly writes both into the engine runtime's
     config.
     """
 
-    release_format: ReleaseFormat
+    artifact_format: ArtifactFormat
     weights: str | Mapping[str, Any]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.release_format, ReleaseFormat):
-            raise TypeError("EngineWeights.release_format must be a ReleaseFormat")
-        ReleaseWeights.reference(self.weights, setting="EngineWeights.weights")
+        if not isinstance(self.artifact_format, ArtifactFormat):
+            raise TypeError("EngineWeights.artifact_format must be a ArtifactFormat")
+        ArtifactWeights.reference(self.weights, setting="EngineWeights.weights")
 
 
 class TrainingDeployment(ABC):
@@ -45,9 +46,16 @@ class TrainingDeployment(ABC):
     ``default_serving`` is the serving of a deployment that names none and
     sets no engine setting: ``engines`` or ``trainer``. A subclass that sets
     another value is refused when the class is defined.
+    ``requires_local_model`` is whether the host needs the model on disk when
+    no local engine serves it. A hosted integration sets False, and deployment
+    resolution then keeps the model identifier as written.
+    ``trains_scenario_models`` is whether the integration trains each scenario's own model, which the scenario
+    names. ``configured_model`` is the one model that the training options name, such as Spindle's ``base``: the
+    deployment's model (``ServiceSettings.model_path``). An integration that trains no scenario's model needs one.
     """
 
     requires_local_model: bool = True
+    trains_scenario_models: bool = False
     supports_teacher_engine: bool = False
     default_serving: DefaultServing = "engines"
 
@@ -61,28 +69,32 @@ class TrainingDeployment(ABC):
 
     @abstractmethod
     def prepare(self, config: dict[str, Any], settings: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
-        """Validate integration inputs and describe dependencies of the HTTP process.
+        """Validate integration inputs and describe the processes that the Reef server depends on.
 
         Bind derived component values in config, using existing process definitions
         for any children. Return an empty tuple for an in-process runtime.
         """
 
     @abstractmethod
-    def component_config(self, settings: Mapping[str, Any], *, loss_family: str) -> dict[str, Any]:
+    def component_config(self, settings: Mapping[str, Any]) -> dict[str, Any]:
         """Describe the training component for ``build_training_component``, without constructing it.
 
-        The config's ``type`` is the dotted reference of the component's ``TrainingComponentFactory``.
-
-        ``loss_family`` is the recipe's startup loss family, which a backend
-        that starts its workers with one loss family reads.
+        The config's ``type`` is the dotted reference of the component's ``TrainingComponentFactory``. The config
+        names no algorithm: each job's parameters name the algorithm that trains it.
         """
 
-    def http_environment(self, settings: Mapping[str, Any]) -> Mapping[str, str]:
-        """Variables the HTTP service process gets, where the training component runs.
+    def configured_model(self, settings: Mapping[str, Any]) -> str | None:
+        """The model that the training options in ``settings`` name, or None, the default, for options that name
+        none. Deployment resolution sets ``inference.model-path`` to it when the deployment names no model, and
+        refuses another ``inference.model-path``."""
+        return None
 
-        Values may name ``${endpoints.<service>}`` of a service that
+    def http_environment(self, settings: Mapping[str, Any]) -> Mapping[str, str]:
+        """Variables the Reef server process gets, where the training component runs.
+
+        Values may name ``${endpoints.<process>}`` of a process that
         :meth:`prepare` returned; ``reef serve`` resolves them before it starts
-        the HTTP service.
+        the Reef server.
         """
         return {}
 
@@ -91,10 +103,10 @@ class TrainingDeployment(ABC):
         return None
 
     def engine_weights(self, settings: Mapping[str, Any]) -> EngineWeights | None:
-        """How Reef's engines (``inference.serving: engines``) get weights for releases that hold none, or None.
+        """How Reef's engines (``inference.serving: engines``) get weights for snapshots that hold none, or None.
 
-        Reef asks only when the training component's ``release_format`` is ``None``. The default is None: engines
-        cannot serve such releases.
+        Reef asks only when the training component's ``artifact_format`` is ``None``. The default is None: engines
+        cannot serve such snapshots.
         """
         return None
 
@@ -115,14 +127,14 @@ class InProcessTrainingDeployment(TrainingDeployment):
                 "in-process training owns its execution; remove Ray and training executor settings"
             )
         try:
-            factory = training_component_factory_for(self.component_type)
+            factory = TrainingComponentFactory.named(self.component_type)
             # Use the component's schema for both CLI and YAML options, without a model.
-            factory.parse_config(self.component_config(settings, loss_family=""), os.environ)
-        except RuntimeConfigError as exc:
+            factory.parse_config(self.component_config(settings), os.environ)
+        except (PluginConfigError, RuntimeConfigError) as exc:
             raise DeployConfigError(str(exc)) from exc
         return ()
 
-    def component_config(self, settings: Mapping[str, Any], *, loss_family: str) -> dict[str, Any]:
+    def component_config(self, settings: Mapping[str, Any]) -> dict[str, Any]:
         options = {
             key.replace("-", "_"): value
             for key, value in normalize_native_options(settings["training_backend_options"]).items()

@@ -2,7 +2,7 @@ import Link from "next/link";
 import { ArrowLeft, ArrowRight, PencilLine } from "lucide-react";
 import type { Doc, NavGroup, NavItem } from "@/lib/docs";
 import { siteConfig } from "@/lib/site";
-import { ReStructuredText } from "./markdown";
+import { DocContent } from "./markdown";
 import { Sidebar } from "./sidebar";
 import { TableOfContents } from "./table-of-contents";
 
@@ -29,10 +29,10 @@ export function DocsPage({ doc, navigation, previous, next }: { doc: Doc; naviga
           </p>
         )}
         <article className="markdown-body">
-          <ReStructuredText content={doc.content} sourcePath={doc.sourcePath} />
+          <DocContent content={doc.content} sourcePath={doc.sourcePath} />
         </article>
         <div className="edit-row">
-          <a href={`${siteConfig.repository}/edit/main/docs/${doc.sourcePath}`} target="_blank" rel="noreferrer"><PencilLine size={14} /> Edit this page on GitHub</a>
+          <a href={`${siteConfig.repository}/edit/main/${doc.sourcePath}`} target="_blank" rel="noreferrer"><PencilLine size={14} /> Edit this page on GitHub</a>
         </div>
         <nav className="pager" aria-label="Previous and next pages">
           {previous ? <PagerLink item={previous} direction="previous" /> : <span />}

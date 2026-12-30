@@ -10,24 +10,12 @@ function read(path) {
   return readFileSync(resolve(repoRoot, path), "utf8").replace(/\r\n/g, "\n");
 }
 
-const configSource = read("recipes/basic/local-sglang.yaml");
-const routesDirectory = resolve(repoRoot, "reef/service/routes");
+const configSource = read("recipes/basic/examples/arithmetic/serve-sglang.yaml");
 const homeSource = read("docs/site/app/page.tsx");
-const wireGuide = read("docs/reference/http-api.rst");
+const httpApiPages = readdirSync(resolve(repoRoot, "docs/reference"))
+  .filter((name) => /^http-api.*\.rst$/.test(name))
+  .map((name) => `docs/reference/${name}`);
 const rootReadme = read("README.md");
-
-function readRouteFiles(directory) {
-  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const path = resolve(directory, entry.name);
-    if (entry.isDirectory()) {
-      return readRouteFiles(path);
-    }
-    if (entry.isFile() && entry.name.endsWith(".py")) {
-      return [path];
-    }
-    return [];
-  });
-}
 
 const documentationExtensions = new Set([".md", ".mdx", ".rst", ".tsx", ".svg"]);
 const sourceExtensions = new Set([".py"]);
@@ -55,32 +43,22 @@ function readTerminologyFiles(directory, extensions) {
   });
 }
 
-// The routes of every app, and the routes that every app shares (``reef/service/web.py``: ``/healthz``).
-const routeFiles = [...readRouteFiles(routesDirectory), resolve(repoRoot, "reef/service/web.py")];
-const routeSource = routeFiles.map(read).join("\n");
-
 const serviceConfig = configSource.match(/^reef:\s*\n((?:[ \t]+.*\n?)*)/m)?.[1];
 const port = serviceConfig?.match(/^[ \t]+port:\s*["']?(\d+)/m)?.[1];
 if (!port) {
-  throw new Error("Could not derive the Reef port from recipes/basic/local-sglang.yaml");
+  throw new Error("Could not derive the Reef port from recipes/basic/examples/arithmetic/serve-sglang.yaml");
 }
 
-// A raw string route with a matcher, {step:\d{1,9}}, is the docs row's {step}.
-// A signed download (``add_signed_download(app, "...", handler)``) is a GET route too.
-const routes = [
-  ...routeSource.matchAll(/app\.router\.add_(get|post)\(r?"([^"]+)"/g),
-  ...[...routeSource.matchAll(/add_signed_download\(app, r?"([^"]+)"/g)].map(([match, path]) => [match, "get", path]),
-].map(([, method, path]) => ({
-  method: method.toUpperCase(),
-  path: path.replace(/\{(\w+):(?:[^{}]|\{[^{}]*\})*\}/g, "{$1}"),
-}));
-if (!routes.length) throw new Error("Could not derive aiohttp routes from reef/service/routes");
+// The service reference generator expands each operation into its documented paths.
+// Python tests also check the running apps, including routes supplied by the model provider.
+const routes = JSON.parse(read("docs/reference/http-routes.json"));
+if (!routes.length) throw new Error("The public HTTP route list is empty");
 
 const health = routes.find(({ method, path }) => method === "GET" && path.includes("health"))?.path;
 if (!health) throw new Error("Could not derive the Reef health route");
 
 const failures = [];
-if (!homeSource.includes("reef serve -c recipes/basic/local-sglang.yaml")) {
+if (!homeSource.includes("reef serve -c recipes/basic/examples/arithmetic/serve-sglang.yaml")) {
   failures.push("docs/site/app/page.tsx must start Reef with the bundled config");
 }
 if (!homeSource.includes(`localhost:${port}${health}`)) {
@@ -89,15 +67,17 @@ if (!homeSource.includes(`localhost:${port}${health}`)) {
 if (!rootReadme.includes(`127.0.0.1:${port}${health}`)) {
   failures.push(`README.md must use 127.0.0.1:${port}${health}`);
 }
-// Scoped to the Routes table, not the whole page: a route named only in the
-// prose of a later section still leaves the table an incomplete index.
-const routesTable = wireGuide.match(/\nRoutes\n-+\n([\s\S]*?)\n[A-Z][^\n]*\n-{3,}\n/)?.[1];
-if (!routesTable) {
-  throw new Error("Could not find the Routes table in docs/reference/http-api.rst");
-}
+// Each route opens one section of an HTTP API page: an endpoint block holding ``METHOD /path`` under its title.
+const endpointHeadings = new Set(
+  httpApiPages.flatMap((page) =>
+    [...read(page).matchAll(/^\.\. container:: endpoint\n\n   ``((?:GET|POST|PUT|DELETE) \/[^`\s]*)``$/gm)].map(
+      ([, endpoint]) => endpoint,
+    ),
+  ),
+);
 for (const { method, path } of routes) {
-  if (!routesTable.includes(`\`${method} ${path}\``)) {
-    failures.push(`docs/reference/http-api.rst Routes table is missing the ${method} ${path} route`);
+  if (!endpointHeadings.has(`${method} ${path}`)) {
+    failures.push(`no docs/reference/http-api*.rst endpoint block names \`\`${method} ${path}\`\``);
   }
 }
 
@@ -147,8 +127,7 @@ const droppedIdentifiers = [
   // Earlier surface-runtime spellings stay removed.
   ["SurfaceRuntime", /\bSurfaceRuntime\b/],
   ["TrainingSurfaceRuntime", /\bTrainingSurfaceRuntime\b/],
-  // The old pairing interlock base's candidate type; the reported-feedback
-  // processor replaced it (recipe processor class names survive as adapters).
+  // The old pairing interlock base's candidate type.
   ["PairedCandidate", /\bPairedCandidate\b/],
   // The online_grpo example arm is gone. This scan covers reef/**.py only, so the
   // identifier stays mentionable in docs and benchmark history notes.
@@ -184,23 +163,29 @@ const preservedModelPrompts = new Map([
     /(^[ \t]*"(?:base_instructions|persistent_instructions|instructions_template|classifier_instructions|policy|policy_template)": ")((?:[^"\\\n]|\\.)*)(")/gm,
   ],
   [
-    "recipes/openclawrl/prm.py",
-    /(^_JUDGE_SYSTEM_PROMPT = \(\n)((?:[ \t]+(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')[ \t]*\n)+)(\))/gm,
-  ],
-  [
-    "recipes/meta_harness/results/reef_harness.py",
-    /(^[ \t]+_REVIEW_GATE = """)([\s\S]*?)(""")/gm,
+    "recipes/openclawrl/recipe/src/prm.py",
+    /(^JUDGE_SYSTEM_PROMPT = \(\n)((?:[ \t]+(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')[ \t]*\n)+)(\))/gm,
   ],
 ]);
 
 function terminologySource(path, source) {
-  // The naming policy must list the words it restricts; keep the rest of the
-  // instructions checked, including wording outside this explicit example list.
-  if (path === "AGENTS.md" || path === "CLAUDE.md") {
-    source = source.replace(
-      /(^In particular, avoid terms such as:\n\n)((?:- [^\n]+\n)+)/gm,
-      (_, prefix, examples) => prefix + examples.replace(/[^\n]/g, " "),
-    );
+  // Harbor calls this exact ACP method. Check all other names and prose in the adapter.
+  if (path === "reef/harness/harbor/release_agent.py") {
+    source = source.replace(/^(    def )_source_provenance(?=\(self\))/m, "$1_source_metadata");
+  }
+  // Exempt only the imported Harbor symbol. Its local alias and all call sites remain checked.
+  if (path === "reef/evaluation/service/harnesses.py") {
+    source = source.replace(/^( +from harbor\.models\.task\.artifacts import )sidecar_services(?= as )/m, "$1artifact_services");
+  }
+  // Preserve SR's JSON field spelling only at its wire boundary and in its tests.
+  // Surrounding text and identifiers still follow the repository's terminology.
+  if ([
+    "reef/routing/preview.py",
+    "tests/routing/routing_fakes.py",
+    "tests/routing/test_routing_preview.py",
+    "tests/routing/test_routing.py",
+  ].includes(path)) {
+    source = source.replace(/(["'])selection_provenance(?=\1|\.)/g, "$1selection_metadata");
   }
   const prompt = preservedModelPrompts.get(path);
   if (!prompt) return source;
@@ -242,10 +227,8 @@ const glossaryTerms = [
   "Report",
   "Feedback",
   "Recipe",
-  "Recipe reference",
-  "Loss family",
-  "Training objective",
-  "Release chain",
+  "Algorithm",
+  "Snapshot chain",
   "Artifact",
   "Component",
   "Harness",

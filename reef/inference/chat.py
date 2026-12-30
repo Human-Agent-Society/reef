@@ -14,8 +14,11 @@ native request and parses the native response into a
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import math
+import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -23,53 +26,108 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.values import JsonValue
-from reef.inference.anthropic import NATIVE_REQUEST_KEYS, anthropic_request, anthropic_response
-from reef.inference.http import HttpInferenceHandler, RequestHeadersFactory
-from reef.inference.interfaces import InferenceArtifact, InferenceStream
-from reef.inference.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
+import jinja2
+
+from reef.core.errors import UpstreamStatusError
+from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
+from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
+from reef.core.trajectory.rendering import merge_leading_system
+from reef.inference.anthropic import anthropic_request, anthropic_response
+from reef.inference.chat_streaming import ChatStreamRelay, _AnthropicEventWriter, _OpenAIChunkWriter, _StreamWriter
+from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
+from reef.inference.types import (
+    REQUEST_SESSION_KEY,
+    EngineAnswerError,
+    InferenceArtifact,
+    InferenceStream,
+    parse_full_weight_name,
+)
+from reef.protocol.base import JsonValue
+
+logger = logging.getLogger(__name__)
 
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 ANTHROPIC_MESSAGES_PATH = "/v1/messages"
 ANTHROPIC_COUNT_TOKENS_PATH = "/v1/messages/count_tokens"
-
-# ``<think>`` and the newline after it can be several tokens; the end of a
-# rendered prompt this long is enough to read an open tag.
-PROMPT_TAIL_TOKEN_COUNT = 8
-# The reasoning tags and the tool-call start that SGLang's Qwen3 reasoning
-# parser reads; a tool call that starts before ``</think>`` ends the reasoning.
-THINK_START = "<think>"
-THINK_END = "</think>"
-TOOL_CALL_START = "<tool_call>"
 
 
 @dataclass(frozen=True)
 class CapturedGeneration:
     """One request's exact engine output.
 
-    ``token_runtime_load_ids`` names the weight version that produced each
-    sampled token; a request paused for a weight update and resumed spans two.
+    Values: ``output_ids`` holds the sampled token IDs. ``rollout_log_probs`` holds one finite log probability per
+    sampled token, or None when the request did not ask for log probabilities or the engine did not return them.
     ``text`` is the engine's own decoding when it provides one; ``None`` makes
     the handler decode the ids with its tokenizer. ``public_meta`` is the
     engine metadata exposed to clients as ``choice["meta_info"]``; it must not
     carry tensors.
+    Purpose: a ``NativeGenerateClient.parse`` or streaming capture returns it for ``TokenNativeChatHandler`` to build
+    the provider response.
     """
 
     output_ids: list[int]
-    rollout_log_probs: list[float]
-    token_runtime_load_ids: list[str]
+    rollout_log_probs: list[float] | None
     finish_reason: str
     text: str | None
     public_meta: dict[str, Any]
 
     def __post_init__(self) -> None:
         count = len(self.output_ids)
-        if len(self.rollout_log_probs) != count or len(self.token_runtime_load_ids) != count:
+        if self.rollout_log_probs is not None and len(self.rollout_log_probs) != count:
             raise ValueError("captured response tensors have inconsistent lengths")
         if not count and self.finish_reason != "abort":
             raise ValueError("captured response has no sampled tokens")
         if self.finish_reason not in {"stop", "length", "abort"}:
             raise ValueError(f"captured finish reason must be stop, length or abort, got {self.finish_reason!r}")
+
+
+def requests_logprobs(request: Mapping[str, Any]) -> bool:
+    """Whether a chat ``request`` asks the engine for sampled token log probabilities.
+
+    Returns True when ``logprobs`` is True, False when ``logprobs`` is False, and otherwise True only when
+    ``top_logprobs`` is a positive integer (excluding booleans).
+    """
+    logprobs = request.get("logprobs")
+    if logprobs is True:
+        return True
+    if logprobs is False:
+        return False
+    top_logprobs = request.get("top_logprobs")
+    return isinstance(top_logprobs, int) and not isinstance(top_logprobs, bool) and top_logprobs > 0
+
+
+def response_json_schema(request: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The JSON schema that ``request``'s ``response_format`` asks the engine to hold the reply to, or None.
+
+    Returns None when the request sets no response format or asks for plain text. ``json_object`` asks for any object. Raises ``ValueError`` naming
+    ``response_format`` for an unsupported or malformed format.
+    """
+    response_format = request.get("response_format")
+    if response_format is None:
+        return None
+    if not isinstance(response_format, Mapping):
+        raise ValueError("response_format must be an object")
+    kind = response_format.get("type")
+    if kind == "text":
+        return None
+    if kind == "json_object":
+        return {"type": "object"}
+    if kind != "json_schema":
+        raise ValueError(f"response_format type {kind!r} is not supported; json_object and json_schema are")
+    shape = response_format.get("json_schema")
+    if not isinstance(shape, Mapping):
+        raise ValueError("response_format.json_schema must be an object")
+    schema = shape.get("schema")
+    if not isinstance(schema, Mapping):
+        raise ValueError("response_format.json_schema.schema must be an object")
+    return schema
+
+
+def engine_request_id(meta: Mapping[str, Any]) -> str | None:
+    """The engine's ID of a request in its public metadata ``meta`` (``CapturedGeneration.public_meta``): SGLang's
+    ``id`` or vLLM's ``request_id``, as a string; None when ``meta`` names neither."""
+    value = meta.get("id") or meta.get("request_id")
+    return None if value is None else str(value)
 
 
 class NativeGenerateClient(ABC):
@@ -93,11 +151,15 @@ class NativeGenerateClient(ABC):
         *,
         stream: bool,
     ) -> dict[str, Any]:
-        """The native request body for ``prompt_ids``, asking for the sampled tokens' log-probs."""
+        """The native request body for ``prompt_ids``, asking for the sampled tokens' log-probs only when the request
+        asks for them."""
 
     @abstractmethod
-    def parse(self, artifact: InferenceArtifact, response: Mapping[str, Any]) -> CapturedGeneration:
-        """Validate one buffered native response and read the exact sample out of it."""
+    def parse(self, response: Mapping[str, Any]) -> CapturedGeneration:
+        """Validate one buffered native response and read the exact sample out of it.
+
+        Raise ``EngineAnswerError`` when the answer lacks the sample or another field that the handler
+        reads from it. Raise no other ``ValueError`` for data that the engine supplied."""
 
     @abstractmethod
     def tool_parser(self, tools: list[dict[str, Any]], parser_name: str, tokenizer: Any) -> Any:
@@ -109,377 +171,6 @@ class NativeGenerateClient(ABC):
         also supports incremental streaming. ``tokenizer`` is the handler's,
         for parsers that need one.
         """
-
-
-async def sse_json_events(chunks: AsyncIterator[bytes]) -> AsyncIterator[dict[str, Any]]:
-    """Decode arbitrarily chunked SSE bytes into JSON data events, up to the ``[DONE]`` event.
-
-    An event without data is skipped. An event whose data is not a JSON object,
-    or that reports an ``error``, raises :class:`ValueError`.
-    """
-
-    def decode_event(payload: str) -> dict[str, Any]:
-        value = json.loads(payload)
-        if not isinstance(value, dict):
-            raise ValueError("native stream event must be a JSON object")
-        if isinstance(value.get("error"), Mapping):
-            raise ValueError(f"native stream failed: {value['error'].get('message', value['error'])}")
-        return value
-
-    decoder = SSEFrameDecoder()
-    async for chunk in chunks:
-        for frame in decoder.feed(chunk):
-            payload = frame_data(frame)
-            if payload == SSE_DONE:
-                return
-            if payload:
-                yield decode_event(payload)
-
-    payload = frame_data(decoder.finish())
-    if payload and payload != SSE_DONE:
-        yield decode_event(payload)
-
-
-class ReasoningStreamSplitter:
-    """Split sampled thinking tags without waiting for the full completion.
-
-    Follows SGLang's Qwen3 reasoning parser: the first ``<think>`` starts
-    reasoning and is dropped, the first ``</think>`` or ``<tool_call>`` ends
-    it, and a stream that ends inside it is reasoning. A slice that may be
-    the start of one of these tags is held until the next delta.
-    """
-
-    def __init__(self, *, enabled: bool, force_reasoning: bool) -> None:
-        self._enabled = enabled
-        self._in_reasoning = enabled and force_reasoning
-        self._stripped_think_start = False
-        self._buffer = ""
-
-    @staticmethod
-    def _held_suffix(value: str, delimiter: str) -> int:
-        for size in range(min(len(value), len(delimiter) - 1), 0, -1):
-            if delimiter.startswith(value[-size:]):
-                return size
-        return 0
-
-    def feed(self, delta: str) -> list[tuple[str, str]]:
-        if not delta:
-            return []
-        if not self._enabled:
-            return [("text", delta)]
-        self._buffer += delta
-        if any(
-            tag.startswith(self._buffer) and tag != self._buffer for tag in (THINK_START, THINK_END, TOOL_CALL_START)
-        ):
-            return []
-        if not self._stripped_think_start and THINK_START in self._buffer:
-            self._buffer = self._buffer.replace(THINK_START, "", 1)
-            self._stripped_think_start = True
-            self._in_reasoning = True
-        if not self._in_reasoning:
-            value, self._buffer = self._buffer, ""
-            return [("text", value)]
-
-        before, separator, after = self._buffer.partition(THINK_END)
-        if separator:
-            self._buffer = ""
-            self._in_reasoning = False
-            parts = [("thinking", before)] if before else []
-            visible = after.lstrip("\n")
-            if visible:
-                parts.append(("text", visible))
-            return parts
-        tool_start = self._buffer.find(TOOL_CALL_START)
-        if tool_start != -1:
-            before, after = self._buffer[:tool_start], self._buffer[tool_start:]
-            self._buffer = ""
-            self._in_reasoning = False
-            return [("thinking", before), ("text", after)] if before else [("text", after)]
-        held_tags = (
-            [THINK_END, TOOL_CALL_START] if self._stripped_think_start else [THINK_START, THINK_END, TOOL_CALL_START]
-        )
-        held = max(self._held_suffix(self._buffer, tag) for tag in held_tags)
-        if held:
-            value = self._buffer[:-held]
-            self._buffer = self._buffer[-held:]
-        else:
-            value, self._buffer = self._buffer, ""
-        return [("thinking", value)] if value else []
-
-    def finish(self) -> list[tuple[str, str]]:
-        if not self._buffer:
-            return []
-        value, self._buffer = self._buffer, ""
-        if self._in_reasoning:
-            value = value.removeprefix(THINK_START)
-            return [("thinking", value)] if value else []
-        return [("text", value)]
-
-
-def _sse_data(event: Mapping[str, Any]) -> bytes:
-    """One OpenAI-style SSE frame: a bare ``data:`` line."""
-    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
-
-
-def _sse_event(event: Mapping[str, Any]) -> bytes:
-    """One Anthropic-style SSE frame: the event type names the payload's ``type``."""
-    return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
-
-
-def _new_call_id() -> str:
-    return f"call_{uuid.uuid4().hex[:24]}"
-
-
-class _StreamedToolCalls:
-    """Tool calls seen so far in one stream: their ids, names and the argument text already sent."""
-
-    def __init__(self) -> None:
-        self.ids: dict[int, str] = {}
-        self.names: dict[int, str] = {}
-        self.arguments: dict[int, str] = {}
-
-    def announce(self, index: int, name: Any) -> bool:
-        """Record a call's name on first sight; returns whether this chunk carried the name."""
-        if name:
-            self.ids.setdefault(index, _new_call_id())
-            self.names[index] = str(name)
-        if index not in self.ids:
-            raise ValueError("tool stream emitted arguments before the tool name")
-        return bool(name)
-
-    def add_arguments(self, index: int, arguments: str) -> None:
-        self.arguments[index] = self.arguments.get(index, "") + arguments
-
-
-class _StreamWriter(ABC):
-    """Encode one protocol's streamed events; the relay decides what to send and when."""
-
-    @abstractmethod
-    def start(self) -> list[bytes]: ...
-
-    @abstractmethod
-    def thinking(self, value: str) -> list[bytes]: ...
-
-    @abstractmethod
-    def text(self, value: str) -> list[bytes]: ...
-
-    @abstractmethod
-    def tool_call(self, index: int, call_id: str, name: str, arguments: str, *, announced: bool) -> list[bytes]:
-        """Send tool-call progress; ``announced`` marks the chunk that first named the call."""
-
-    def logprobs(self, content: list[dict[str, Any]]) -> list[bytes]:
-        return []
-
-    @abstractmethod
-    def finish(self, response: Mapping[str, Any], *, output_tokens: int) -> list[bytes]:
-        """Close the stream with the protocol's own view of the completed response."""
-
-
-class _OpenAIChunkWriter(_StreamWriter):
-    """``chat.completion.chunk`` events sharing one id, model and timestamp."""
-
-    def __init__(self, common: Mapping[str, Any]) -> None:
-        self._common = dict(common)
-
-    def _chunk(self, delta: Mapping[str, Any], **choice_fields: Any) -> bytes:
-        finish_reason = choice_fields.pop("finish_reason", None)
-        choice = {"index": 0, "delta": delta, "finish_reason": finish_reason, **choice_fields}
-        return _sse_data({**self._common, "choices": [choice]})
-
-    def start(self) -> list[bytes]:
-        return [self._chunk({"role": "assistant"})]
-
-    def thinking(self, value: str) -> list[bytes]:
-        return [self._chunk({"reasoning_content": value})]
-
-    def text(self, value: str) -> list[bytes]:
-        return [self._chunk({"content": value})]
-
-    def tool_call(self, index: int, call_id: str, name: str, arguments: str, *, announced: bool) -> list[bytes]:
-        tool_delta: dict[str, Any] = {"index": index, "function": {"arguments": arguments}}
-        if announced:
-            tool_delta.update(id=call_id, type="function")
-            tool_delta["function"]["name"] = name
-        return [self._chunk({"tool_calls": [tool_delta]})]
-
-    def logprobs(self, content: list[dict[str, Any]]) -> list[bytes]:
-        return [self._chunk({}, logprobs={"content": content})]
-
-    def finish(self, response: Mapping[str, Any], *, output_tokens: int) -> list[bytes]:
-        choice = response["choices"][0]
-        return [
-            self._chunk({}, finish_reason=choice["finish_reason"], meta_info=choice["meta_info"]),
-            b"data: [DONE]\n\n",
-        ]
-
-
-class _AnthropicEventWriter(_StreamWriter):
-    """Anthropic Messages events; content blocks open and close as the sampled text changes kind."""
-
-    def __init__(self, message_id: str, *, model: str, input_tokens: int) -> None:
-        self._message_id = message_id
-        self._model = model
-        self._input_tokens = input_tokens
-        self._block_index = 0
-        self._open_block: tuple[str, int | None] | None = None
-
-    def start(self) -> list[bytes]:
-        return [
-            _sse_event(
-                {
-                    "type": "message_start",
-                    "message": {
-                        "id": self._message_id,
-                        "type": "message",
-                        "role": "assistant",
-                        "model": self._model,
-                        "content": [],
-                        "stop_reason": None,
-                        "stop_sequence": None,
-                        "usage": {"input_tokens": self._input_tokens, "output_tokens": 0},
-                    },
-                }
-            )
-        ]
-
-    def _open(self, key: tuple[str, int | None], content_block: Mapping[str, Any]) -> list[bytes]:
-        if self._open_block == key:
-            return []
-        output = self._close()
-        output.append(
-            _sse_event({"type": "content_block_start", "index": self._block_index, "content_block": content_block})
-        )
-        self._open_block = key
-        return output
-
-    def _close(self) -> list[bytes]:
-        if self._open_block is None:
-            return []
-        output = [_sse_event({"type": "content_block_stop", "index": self._block_index})]
-        self._block_index += 1
-        self._open_block = None
-        return output
-
-    def _delta(self, delta: Mapping[str, Any]) -> bytes:
-        return _sse_event({"type": "content_block_delta", "index": self._block_index, "delta": delta})
-
-    def thinking(self, value: str) -> list[bytes]:
-        output = self._open(("thinking", None), {"type": "thinking", "thinking": "", "signature": ""})
-        output.append(self._delta({"type": "thinking_delta", "thinking": value}))
-        return output
-
-    def text(self, value: str) -> list[bytes]:
-        output = self._open(("text", None), {"type": "text", "text": ""})
-        output.append(self._delta({"type": "text_delta", "text": value}))
-        return output
-
-    def tool_call(self, index: int, call_id: str, name: str, arguments: str, *, announced: bool) -> list[bytes]:
-        output = self._open(("tool", index), {"type": "tool_use", "id": call_id, "name": name, "input": {}})
-        if arguments:
-            output.append(self._delta({"type": "input_json_delta", "partial_json": arguments}))
-        return output
-
-    def finish(self, response: Mapping[str, Any], *, output_tokens: int) -> list[bytes]:
-        return [
-            *self._close(),
-            _sse_event(
-                {
-                    "type": "message_delta",
-                    "delta": {"stop_reason": response["stop_reason"], "stop_sequence": response["stop_sequence"]},
-                    "usage": {"output_tokens": output_tokens},
-                }
-            ),
-            _sse_event({"type": "message_stop"}),
-        ]
-
-
-class ChatStreamRelay:
-    """Turn one request's sampled deltas into client frames and remember what was sent.
-
-    Tool markers are parsed out of the visible text as it streams; at the end
-    :meth:`reconcile` compares the canonical parse of the full sample with
-    what already went out and sends only the difference.
-    """
-
-    def __init__(self, writer: _StreamWriter, stream_tool_parser: Any) -> None:
-        self.writer = writer
-        self._parser = stream_tool_parser
-        self._tools = _StreamedToolCalls()
-        self._reasoning = ""
-        self._text = ""
-
-    def piece(self, kind: str, value: str, *, parse_tools: bool = True) -> list[bytes]:
-        if not value:
-            return []
-        if kind == "thinking":
-            self._reasoning += value
-            return self.writer.thinking(value)
-        normal_text, calls = value, []
-        if self._parser is not None and parse_tools:
-            parse = getattr(self._parser, "parse_stream_chunk", None)
-            if parse is None:
-                # Third-party test/fallback parsers without an incremental
-                # API cannot safely distinguish a partial tool marker from
-                # visible text. Reconciliation emits the final parsed tool
-                # call at stream end.
-                normal_text = ""
-            else:
-                normal_text, calls = parse(value)
-        output: list[bytes] = []
-        if normal_text:
-            self._text += normal_text
-            output.extend(self.writer.text(normal_text))
-        for fallback_index, call in enumerate(calls):
-            index = getattr(call, "tool_index", fallback_index)
-            index = fallback_index if index is None else int(index)
-            announced = self._tools.announce(index, getattr(call, "name", None))
-            arguments = _argument_text(getattr(call, "parameters", ""))
-            self._tools.add_arguments(index, arguments)
-            output.extend(
-                self.writer.tool_call(
-                    index, self._tools.ids[index], self._tools.names[index], arguments, announced=announced
-                )
-            )
-        return output
-
-    def reconcile(self, message: dict[str, Any]) -> list[bytes]:
-        """Send what the canonical parse of the full sample holds beyond what streamed.
-
-        The message's tool calls are also given the ids the stream already
-        announced, so the recorded response and the streamed one agree.
-        """
-        tool_calls = message.get("tool_calls") or []
-        for index, call in enumerate(tool_calls):
-            if not isinstance(call, dict):
-                continue
-            call["id"] = self._tools.ids.setdefault(index, str(call.get("id") or _new_call_id()))
-            function = call.get("function")
-            if isinstance(function, Mapping):
-                self._tools.names.setdefault(index, str(function.get("name", "")))
-        output: list[bytes] = []
-        final_reasoning = message.get("reasoning_content")
-        if isinstance(final_reasoning, str) and final_reasoning.startswith(self._reasoning):
-            output.extend(self.piece("thinking", final_reasoning[len(self._reasoning) :], parse_tools=False))
-        final_text = message.get("content")
-        if isinstance(final_text, str) and final_text.startswith(self._text):
-            output.extend(self.piece("text", final_text[len(self._text) :], parse_tools=False))
-        for index, call in enumerate(tool_calls):
-            function = call.get("function") if isinstance(call, Mapping) else None
-            if not isinstance(function, Mapping):
-                continue
-            arguments = _argument_text(function.get("arguments", ""))
-            emitted = self._tools.arguments.get(index, "")
-            missing = arguments[len(emitted) :] if arguments.startswith(emitted) else arguments
-            if not missing and index in self._tools.arguments:
-                continue
-            output.extend(
-                self.writer.tool_call(index, self._tools.ids[index], self._tools.names[index], missing, announced=True)
-            )
-        return output
-
-
-def _argument_text(arguments: Any) -> str:
-    return arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False)
 
 
 @dataclass(frozen=True)
@@ -524,8 +215,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
     clients that requested a stream still receive a valid one.
     """
 
-    # A harness that parses raw thinking tags itself opts out by overriding
-    # this class attribute.
+    #: A harness that parses raw thinking tags itself opts out by overriding
+    #: this class attribute with False, which keeps the tags in the content.
     SPLIT_REASONING = True
     # Set when the chat template pre-opens ``<think>``: the sample then
     # carries only the closing tag, so a sample with no ``</think>`` is
@@ -553,20 +244,33 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         sampling_defaults: Mapping[str, Any] | None = None,
         force_reasoning: bool | None = None,
         chat_template_kwargs: Mapping[str, Any] | None = None,
-        request_headers: RequestHeadersFactory | None = None,
+        request_headers: UpstreamRequestHeaders | None = None,
     ) -> None:
         super().__init__(
-            upstream_url, request_headers=request_headers, timeout_s=timeout_s, error_label=client.error_label
+            upstream_url,
+            request_headers=request_headers,
+            timeout_s=timeout_s,
+            error_label=client.error_label,
+            native_apis=("openai", "anthropic"),
         )
-        if tokenizer is None and not model_path:
-            raise ValueError("token-native chat requires model_path")
+        # A handler without a model answers its serving fields; it tokenizes nothing (``load_tokenizers``).
         self._client = client
         self._model_path = model_path
         self._tokenizer = tokenizer
+        # Guards the load of the tokenizers and the calls of the one that renders prompts (apply_chat_template
+        # mutates backend truncation/padding state before encoding, which is not thread-safe on Rust tokenizers).
+        self.tokenizer_lock = threading.Lock()
+        # A second tokenizer with a lock of its own, so that a long prompt render does not stop the live streams.
+        # Nothing changes its state after the load, so the prompt encoder shares its backend without a lock.
+        # A supplied tokenizer does both under one lock: not every tokenizer can be copied, and a copy can lose state
+        # that changes the IDs, such as how added tokens match.
+        self.decoding_tokenizer = tokenizer
+        self.decoding_lock = threading.Lock() if tokenizer is None else self.tokenizer_lock
+        self.prompt_encoder: PromptEncoder | None = None
         self._tool_call_parser = tool_call_parser.strip() if tool_call_parser else None
         # Sampling values applied when the client omits a parameter. Native
         # generate routes have engine defaults (temperature 1.0), NOT the
-        # model generation_config the chat endpoint would use — a recipe
+        # model generation_config the chat endpoint would use — a deployment
         # that reproduces a reference run pins its effective temperature
         # here (e.g. OpenClaw-RL: 0.6/0.95/20).
         self._sampling_defaults = dict(sampling_defaults or {})
@@ -575,6 +279,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         # Chat template arguments for a request that omits them, for example
         # {"enable_thinking": false}. A request's own chat_template_kwargs win key by key.
         self._chat_template_kwargs = template_kwargs_of(chat_template_kwargs, "chat_template_kwargs")
+        self.closing_tag_warning = ClosingTagWarning()
+        self._token_text_cache: dict[int, tuple[str, list[int]]] = {}
 
     @property
     def client(self) -> NativeGenerateClient:
@@ -620,11 +326,25 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                 body[name] = serving_config[name]
         return body
 
+    def post_arguments(self, artifact: InferenceArtifact | None, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Forward ``REQUEST_SESSION_KEY`` to token-native engines for session-aware routing."""
+        arguments = super().post_arguments(artifact, path, payload)
+        session_key = REQUEST_SESSION_KEY.get()
+        if session_key:
+            headers = dict(arguments["headers"])
+            headers.setdefault("x-session-id", session_key)
+            headers.setdefault("x-reef-session-key", session_key)
+            arguments["headers"] = headers
+        return arguments
+
     def address_model(self, payload: Mapping[str, Any], model_name: str) -> dict[str, Any]:
         """The engine serves the base model under its path and each adapter under its own name, which a native
         request names in ``lora_path``."""
+        pinned = parse_full_weight_name(model_name)
+        if pinned is not None:
+            model_name = self.model_path
         addressed = {key: value for key, value in payload.items() if key != "lora_path"}
-        if model_name == self._model_path:
+        if model_name == self.model_path:
             return {**addressed, "model": model_name}
         return {**addressed, "model": model_name, "lora_path": model_name}
 
@@ -632,13 +352,13 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         if path == ANTHROPIC_COUNT_TOKENS_PATH:
-            return self._anthropic_count_tokens(artifact, payload)
+            return await asyncio.to_thread(self._anthropic_count_tokens, artifact, payload)
         if path not in {CHAT_COMPLETIONS_PATH, ANTHROPIC_MESSAGES_PATH}:
             raise ValueError(
                 "chat training inference supports only "
                 f"{CHAT_COMPLETIONS_PATH}, {ANTHROPIC_MESSAGES_PATH}, and {ANTHROPIC_COUNT_TOKENS_PATH}"
             )
-        call = self._chat_call(path, payload)
+        call = await asyncio.to_thread(self._chat_call, path, payload)
         response, provider_response = await self._complete(artifact, call)
         return provider_response if call.anthropic else response
 
@@ -649,11 +369,24 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             self._client.generate_path,
             self._client.payload(call.request, call.prompt_ids, call.sampling_params, stream=False),
         )
-        captured = self._client.parse(artifact, native)
-        response = self._response_from_capture(call, captured, call.tool_parser)
-        if not call.anthropic:
-            return response, response
-        return response, anthropic_response(call.payload, response)
+        try:
+            captured = self._client.parse(native)
+            if requests_logprobs(call.request) and captured.rollout_log_probs is None:
+                raise EngineAnswerError("response lacks log probabilities")
+            response = await asyncio.to_thread(self._response_from_capture, call, captured, call.tool_parser)
+            if not call.anthropic:
+                return response, response
+            return response, anthropic_response(call.payload, response)
+        except EngineAnswerError as exc:
+            # The engine answered without a usable sample or another field that the handler reads: its
+            # failure, which a 400 would lay on the caller's request.
+            raise UpstreamStatusError(
+                f"the engine's answer is not usable: {exc}", status=502, is_unusable_answer=True
+            ) from exc
+
+    def build_stream_response(self, call: ChatCall, captured: CapturedGeneration) -> dict[str, Any]:
+        """Parse the completed stream sample with a fresh tool parser; run off the event loop."""
+        return self._response_from_capture(call, captured, self._configured_tool_parser(call.request))
 
     def _chat_call(self, path: str, payload: dict[str, Any]) -> ChatCall:
         """Normalize the provider request and render the prompt once for either endpoint."""
@@ -661,6 +394,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         request = anthropic_request(payload) if anthropic else dict(payload)
         if request.get("n", 1) != 1:
             raise ValueError("token-native chat requires n=1")
+        refused_choice = refused_tool_choice(request)
+        if refused_choice is not None:
+            raise ValueError(refused_choice)
         return ChatCall(
             anthropic=anthropic,
             payload=payload,
@@ -674,12 +410,22 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         """The OpenAI-shaped response of one exact sample."""
         text = captured.text
         if text is None:
-            text = self._require_tokenizer().decode(captured.output_ids, skip_special_tokens=True)
-        message, parsed_tool_calls = self._assistant_message(
-            text, tool_parser, force_reasoning=self.reasoning_is_pre_opened(call.prompt_ids)
-        )
-        # Tool parsing must not hide an engine abort from the service's abort check.
-        if parsed_tool_calls and captured.finish_reason != "abort":
+            self.load_tokenizers()
+            tokenizer = self.decoding_tokenizer
+            with self.decoding_lock:
+                text = tokenizer.decode(captured.output_ids, skip_special_tokens=True)
+        pre_opened = self.reasoning_is_pre_opened(call.prompt_ids)
+        message, parsed_tool_calls = self._assistant_message(text, tool_parser, force_reasoning=pre_opened)
+        response_id = f"chatcmpl-{uuid.uuid4().hex}"
+        if self.SPLIT_REASONING:
+            self.closing_tag_warning.check(
+                text, pre_opened=pre_opened, request_id=engine_request_id(captured.public_meta) or response_id
+            )
+        # ``tool_calls`` replaces ``stop`` only: a tool parser also reads a call that the token limit cut short,
+        # and the client must see ``length`` for that reply instead of running half of a call. As the serving
+        # engines do (SGLang's ``serving_chat``, vLLM's ``resolve_finish_reason``), an engine abort keeps its own
+        # reason too, so tool parsing does not hide it from the service's abort check.
+        if parsed_tool_calls and captured.finish_reason == "stop":
             finish_reason = "tool_calls"
         else:
             finish_reason = captured.finish_reason
@@ -690,9 +436,19 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             "meta_info": dict(captured.public_meta),
         }
         if call.request.get("logprobs") is True:
+            if captured.rollout_log_probs is None:
+                raise UpstreamStatusError(
+                    "the engine's answer is not usable: response lacks log probabilities",
+                    status=502,
+                    is_unusable_answer=True,
+                )
             choice["logprobs"] = {"content": self._openai_logprobs(captured.output_ids, captured.rollout_log_probs)}
-        return {
-            "id": f"chatcmpl-{uuid.uuid4().hex}",
+        # vLLM's ``return_token_ids`` extension: the rendered prompt's ids and the sampled ids, as the client asked.
+        return_token_ids = call.request.get("return_token_ids") is True
+        if return_token_ids:
+            choice["token_ids"] = list(captured.output_ids)
+        response: dict[str, Any] = {
+            "id": response_id,
             "object": "chat.completion",
             "created": int(time.time()),
             "model": str(call.request.get("model", self._model_path)),
@@ -703,6 +459,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                 "total_tokens": len(call.prompt_ids) + len(captured.output_ids),
             },
         }
+        if return_token_ids:
+            response["prompt_token_ids"] = list(call.prompt_ids)
+        return response
 
     # -- Streaming --------------------------------------------------------------
 
@@ -722,13 +481,12 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                 model=str(call.payload.get("model", self._model_path)),
                 input_tokens=len(call.prompt_ids),
             )
+        options = call.request.get("stream_options")
         return _OpenAIChunkWriter(
-            {
-                "id": chat_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": str(call.request.get("model", self._model_path)),
-            }
+            chat_id,
+            model=str(call.request.get("model", self._model_path)),
+            created=created,
+            include_usage=isinstance(options, Mapping) and options.get("include_usage") is True,
         )
 
     def _finish_frames(
@@ -739,14 +497,40 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         chat_id: str,
         message_id: str,
         created: int,
+        *,
+        engine_finish_reason: str | None = None,
     ) -> tuple[dict[str, Any], list[bytes]]:
-        """Reconcile the canonical response with what streamed; return the record and closing frames."""
+        """Reconcile the canonical response with what streamed; return the record and closing frames.
+
+        A reconcile failure is logged as a warning that names the stream's ``chat_id`` and the engine's request ID,
+        then raised: the stream ends without its terminal event."""
         response["id"] = chat_id
         response["created"] = created
-        frames = relay.reconcile(response["choices"][0]["message"])
+        choice = response["choices"][0]
+        try:
+            # A reply the engine cut inside its output may have announced a tool call its whole-text parse
+            # keeps no closed call for, even after an earlier closed call rewrote the public finish_reason
+            # to ``tool_calls``. Prefer the engine's original finish reason when deciding whether that is an error.
+            frames = relay.reconcile(
+                choice["message"],
+                finish_reason=engine_finish_reason or choice.get("finish_reason") or "stop",
+            )
+        except ValueError as exc:
+            logger.warning(
+                "the stream %s (engine request %s) does not reconcile with its completed response: %s",
+                chat_id,
+                engine_request_id(response["choices"][0]["meta_info"]),
+                exc,
+            )
+            raise
         output_tokens = response["usage"]["completion_tokens"]
         if call.anthropic:
-            provider_response = anthropic_response(call.payload, response)
+            try:
+                provider_response = anthropic_response(call.payload, response)
+            except EngineAnswerError as exc:
+                raise UpstreamStatusError(
+                    f"the engine's answer is not usable: {exc}", status=502, is_unusable_answer=True
+                ) from exc
             provider_response["id"] = message_id
         else:
             provider_response = response
@@ -763,7 +547,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         in the stream format it asked for.
         """
         self._validate_stream_path(path)
-        call = self._chat_call(path, payload)
+        call = await asyncio.to_thread(self._chat_call, path, payload)
         response, _ = await self._complete(artifact, call)
         chat_id, message_id, created = stream_ids()
         relay = ChatStreamRelay(self._stream_writer(call, chat_id, message_id, created), None)
@@ -795,37 +579,63 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     # -- Prompt rendering and tool parsing -------------------------------------
 
-    def _require_tokenizer(self):
-        if self._tokenizer is None:
+    def load_tokenizers(self) -> None:
+        """Load the two tokenizers of the model and make the prompt encoder at the first call. A handler with a
+        supplied tokenizer loads nothing and has no prompt encoder. After this call, ``_tokenizer`` renders prompts
+        under ``tokenizer_lock`` and a tool parser gets it, and ``decoding_tokenizer`` decodes under
+        ``decoding_lock``."""
+        if self.decoding_tokenizer is not None:
+            return
+        with self.tokenizer_lock:
+            if self.decoding_tokenizer is not None:
+                return
+            if not self._model_path:
+                raise ValueError("token-native chat needs a model_path or a tokenizer to render a request")
             from transformers import AutoTokenizer
 
-            self._tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
-        return self._tokenizer
+            tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+            # A second load costs less than a copy, and gives the state that the first load gave.
+            decoding_tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+            self.prompt_encoder = prompt_encoder(decoding_tokenizer)
+            self._tokenizer = tokenizer
+            # Set last: the check without the lock reads it.
+            self.decoding_tokenizer = decoding_tokenizer
 
     def _render_prompt(self, payload: Mapping[str, Any]) -> list[int]:
         messages = payload.get("messages")
         if not isinstance(messages, list) or not messages:
             raise ValueError("chat training requests require a non-empty messages list")
-        if any(
-            not isinstance(message, Mapping)
-            or not isinstance(message.get("role"), str)
-            or (message.get("content") is not None and not isinstance(message.get("content"), str))
-            for message in messages
-        ):
-            raise ValueError("exact chat capture currently requires text-only message content")
         template_kwargs = template_kwargs_of(payload.get("chat_template_kwargs"), "chat_template_kwargs")
         template_messages = self._template_messages(messages)
         tools = self._request_tools(payload)
         render_kwargs = {**self._chat_template_kwargs, **template_kwargs}
         if tools is not None and payload.get("tool_choice") != "none":
             render_kwargs["tools"] = tools
-        tokenizer = self._require_tokenizer()
-        rendered = tokenizer.apply_chat_template(
-            template_messages,
-            tokenize=True,
-            add_generation_prompt=True,
-            **render_kwargs,
-        )
+        self.load_tokenizers()
+        tokenizer = self._tokenizer
+        encoder = self.prompt_encoder
+        if encoder is not None and not shapes_only_text(tokenizer.apply_chat_template, render_kwargs):
+            encoder = None
+        with self.tokenizer_lock:
+            try:
+                rendered = tokenizer.apply_chat_template(
+                    template_messages,
+                    tokenize=encoder is None,
+                    add_generation_prompt=True,
+                    **render_kwargs,
+                )
+            except jinja2.TemplateSyntaxError:
+                raise  # The deployed template is broken, which no change of the messages repairs.
+            except jinja2.TemplateError as exc:
+                # A template that refuses the messages raises, as the transformers one does: the caller's messages are
+                # the fault, so the reason of the template goes to the caller as a 400.
+                raise ValueError(f"the model's chat template refuses these messages: {exc}") from exc
+        if encoder is not None:
+            # The encoder gives a list of ints, so the checks below, which read each ID of a long prompt, are not needed.
+            prompt_ids = encoder.encode(rendered)
+            if not prompt_ids:
+                raise ValueError("chat template input_ids must be a non-empty integer list")
+            return prompt_ids
         if isinstance(rendered, Mapping):
             rendered = rendered.get("input_ids")
         if hasattr(rendered, "tolist"):
@@ -844,7 +654,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             raise ValueError(
                 "tool calls require inference_handler_config.tool_call_parser to match the engine's configuration"
             )
-        return self._client.tool_parser(tools, self._tool_call_parser, self._require_tokenizer())
+        self.load_tokenizers()
+        return self._client.tool_parser(tools, self._tool_call_parser, self._tokenizer)
 
     @staticmethod
     def _request_tools(request: Mapping[str, Any]) -> list[dict[str, Any]] | None:
@@ -857,9 +668,19 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     @staticmethod
     def _template_messages(messages: list[Any]) -> list[dict[str, Any]]:
+        """The request's messages as the chat template takes them: ``content`` of text parts as one string, and
+        tool-call arguments as objects. ``ValueError``: a message is not an object with a string role, or its
+        content holds anything but text."""
         normalized: list[dict[str, Any]] = []
         for message in messages:
+            if not isinstance(message, Mapping) or not isinstance(message.get("role"), str):
+                raise ValueError("each message must be an object with a string role")
             entry = dict(message)
+            if "content" in entry:
+                entry["content"] = text_only_content(entry["content"])
+            if entry.get("role") == "developer":
+                # Chat templates know system, not developer; training renders developer as system too.
+                entry["role"] = "system"
             tool_calls = entry.get("tool_calls")
             if isinstance(tool_calls, list):
                 normalized_calls = []
@@ -878,24 +699,30 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                     normalized_calls.append(normalized_call)
                 entry["tool_calls"] = normalized_calls
             normalized.append(entry)
-        return normalized
+        # The same fold that training's normalizer applies, so a served prompt and its sample's prompt agree.
+        return merge_leading_system(normalized)
 
     def reasoning_is_pre_opened(self, prompt_ids: list[int]) -> bool:
-        """Whether the rendered prompt ends with an open ``<think>`` for the model.
+        """Whether the reply to the rendered prompt ``prompt_ids`` starts in reasoning.
 
-        Some templates end the generation prompt with ``<think>``: Qwen3.5 and
-        Qwen3.8 by default, Qwen3-*-Thinking always. The sample then carries
-        only the closing tag, so a sample without one is truncated reasoning.
-        Hybrid templates close the tag at once for ``enable_thinking: false``,
-        so a sample without a tag is then the answer. The check reads the
-        request's own prompt, so it follows its ``chat_template_kwargs``,
-        tools and messages. An explicit ``force_reasoning`` in the handler
-        config wins.
+        ``force_reasoning`` decides when the handler config sets it. Otherwise
+        the result is ``is_reasoning_pre_opened`` of the prompt's last
+        ``PROMPT_TAIL_TOKEN_COUNT`` tokens: true when the prompt ends with an
+        open ``<think>``, as Qwen3.5, Kimi-K2.5, GLM-4.7 and MiniMax-M2 render
+        it by default. The sample then carries only the closing tag, so a
+        sample without one is cut reasoning. A template that closes the tag
+        (``enable_thinking: false``) or opens none (Qwen3, GLM-4.5) starts the
+        reply in its answer. The check reads the request's own prompt, so it
+        follows its ``chat_template_kwargs``, tools and messages. This handler
+        renders no assistant prefill, so the tail decides alone.
         """
         if self.force_reasoning is not None:
             return self.force_reasoning
-        tail = self._require_tokenizer().decode(prompt_ids[-PROMPT_TAIL_TOKEN_COUNT:], skip_special_tokens=False)
-        return tail.rstrip().endswith("<think>")
+        self.load_tokenizers()
+        tokenizer = self.decoding_tokenizer
+        with self.decoding_lock:
+            tail = tokenizer.decode(prompt_ids[-PROMPT_TAIL_TOKEN_COUNT:], skip_special_tokens=False)
+        return is_reasoning_pre_opened(tail)
 
     @classmethod
     def _assistant_message(
@@ -905,37 +732,10 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         *,
         force_reasoning: bool = False,
     ) -> tuple[dict[str, Any], bool]:
-        # Thinking-template models emit reasoning before </think>. The
-        # opening tag is often inserted by the chat template, so it is
-        # usually absent from the sampled text. OpenAI-shaped clients render
-        # content verbatim, so reasoning must ride the standard
-        # reasoning_content field — otherwise every consumer downstream
-        # (agents, judges, user simulators) sees chain-of-thought as the
-        # reply. Training tensors are captured from the raw token stream and
-        # are unaffected by this presentation split. The split follows
-        # SGLang's Qwen3 reasoning parser. SGLang forces reasoning whenever
-        # enable_thinking is not false, so a closing tag also starts the
-        # split: it only appears when thinking is on.
-        reasoning: str | None = None
-        if cls.SPLIT_REASONING and (force_reasoning or THINK_START in text or THINK_END in text):
-            body = text
-            while body.startswith(THINK_START):
-                body = body[len(THINK_START) :]
-            head, separator, tail = body.partition(THINK_END)
-            tool_start = body.find(TOOL_CALL_START)
-            if separator:
-                reasoning, text = head, tail.lstrip("\n")
-            elif tool_start != -1:
-                # A tool call that starts before </think> ends the reasoning.
-                reasoning, text = body[:tool_start], body[tool_start:]
-            else:
-                # No closing tag: the generation hit its token cap
-                # mid-thought. The whole sample is reasoning, so fail closed
-                # — handing it back as content is exactly the
-                # chain-of-thought-as-reply this split exists to prevent, and
-                # a judge scoring it scores the wrong text.
-                reasoning, text = body, ""
-            reasoning = reasoning.strip()
+        # The rule of ``split_reasoning``, which the live stream follows too.
+        reasoning = ""
+        if cls.SPLIT_REASONING:
+            reasoning, text = split_reasoning(text, pre_opened=force_reasoning)
         message: dict[str, Any] = {"role": "assistant", "content": text}
         if reasoning:
             message["reasoning_content"] = reasoning
@@ -963,14 +763,26 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         message["tool_calls"] = tool_calls
         return message, True
 
+    def _token_logprob_cache_ready(self, token_ids: list[int]) -> bool:
+        return all(token_id in self._token_text_cache for token_id in token_ids)
+
     def _openai_logprobs(self, token_ids: list[int], log_probs: list[float]) -> list[dict[str, Any]]:
-        tokenizer = self._require_tokenizer()
+        self.load_tokenizers()
+        tokenizer = self.decoding_tokenizer
+        cache = self._token_text_cache
+        missing = [token_id for token_id in dict.fromkeys(token_ids) if token_id not in cache]
+        if missing:
+            with self.decoding_lock:
+                for token_id in missing:
+                    if token_id not in cache:
+                        token = tokenizer.decode([token_id], skip_special_tokens=False)
+                        cache[token_id] = (token, list(token.encode("utf-8")))
         values = []
         for token_id, log_prob in zip(token_ids, log_probs, strict=True):
-            token = tokenizer.decode([token_id], skip_special_tokens=False)
+            token, token_bytes = cache[token_id]
             selected = {
                 "token": token,
-                "bytes": list(token.encode("utf-8")),
+                "bytes": list(token_bytes),
                 "logprob": log_prob,
             }
             values.append(
@@ -982,12 +794,48 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         return values
 
 
+def refused_tool_choice(request: Mapping[str, Any]) -> str | None:
+    """Why a request's ``tool_choice`` cannot be served by a token-native engine, or None when it can.
+
+    The engine's own generate route takes no tool choice, so nothing holds its reply to the tool that ``tool_choice``
+    requires: a request would reach the engine as if the choice were ``auto`` and the client would get text with a
+    200. ``"auto"``, ``"none"`` and an absent choice leave the model free and are served; ``"required"``, a named
+    function and any other shape of the field are refused, with a message that names the field.
+    """
+    choice = request.get("tool_choice")
+    if choice is None or choice in ("auto", "none"):
+        return None
+    return (
+        "token-native chat serves tool_choice 'auto' or 'none' only: this engine's generate route takes no tool "
+        f"choice, so {choice!r} would be dropped. Send 'auto' and let the model choose, or omit tool_choice"
+    )
+
+
+def text_only_content(content: JsonValue) -> str | None:
+    """``content`` of a message as one string, when it is text alone.
+
+    A string stays as it is and None stays None. A non-empty list of text parts becomes one string, with the parts
+    joined by a line break as ``chat_messages`` joins them. Anything else, such as a part that holds an image, is
+    refused because the sample could not be captured exactly."""
+    if content is None or isinstance(content, str):
+        return content
+    if isinstance(content, list) and content:
+        texts = [
+            part.get("text") if isinstance(part, Mapping) and part.get("type") == "text" else None for part in content
+        ]
+        kept = [text for text in texts if isinstance(text, str)]
+        if len(kept) == len(content):
+            return "\n".join(kept)
+    raise ValueError("exact chat capture currently requires text-only message content")
+
+
 def integer_tokens(value: Any, label: str) -> list[int]:
     """Validate a non-empty list of token ids."""
     if (
         not isinstance(value, list)
         or not value
-        or any(not isinstance(token, int) or isinstance(token, bool) for token in value)
+        # A prompt has many tokens and one type of token, so check each type once.
+        or any(not issubclass(token_type, int) or token_type is bool for token_type in set(map(type, value)))
     ):
         raise ValueError(f"{label} must be a non-empty integer list")
     return list(value)
@@ -1025,17 +873,17 @@ __all__ = [
     "ANTHROPIC_COUNT_TOKENS_PATH",
     "ANTHROPIC_MESSAGES_PATH",
     "CHAT_COMPLETIONS_PATH",
-    "NATIVE_REQUEST_KEYS",
     "CapturedGeneration",
     "ChatCall",
-    "ChatStreamRelay",
     "NativeGenerateClient",
-    "ReasoningStreamSplitter",
     "TokenNativeChatHandler",
     "finite_log_prob",
     "integer_tokens",
     "normalize_finish_reason",
     "positive_max_tokens",
-    "sse_json_events",
+    "refused_tool_choice",
+    "requests_logprobs",
+    "response_json_schema",
     "stream_ids",
+    "text_only_content",
 ]
