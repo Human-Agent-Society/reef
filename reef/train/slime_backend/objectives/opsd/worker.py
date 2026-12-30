@@ -138,12 +138,9 @@ def process_anchor_weights(checkpoint: str) -> StartingWeights:
 def anchor_checkpoint(args: Namespace) -> str:
     """The checkpoint of the anchor: the one that ``anchor-checkpoint`` names, else the first start of the scenario.
 
-    The first start holds the weights before any job, and every job's workers can load it. It is the reference
-    model (``--ref-load``) when the arguments name one, else the model of the scenario (``--hf-checkpoint``):
-    the same order as the first load of a Megatron Bridge start (``use_megatron_bridge_first_start_load``). A
-    process that runs one job outside a Reef service can set ``--hf-checkpoint`` to the start of that job, and it
-    then names the first start as the reference model. Empty, without any of the three: the anchor is the weights
-    that the worker starts with.
+    Use the reference model (``--ref-load``) when present. Otherwise use the model of the scenario
+    (``--hf-checkpoint``). A standalone job can load a trained actor and keep the original reference as its
+    anchor. Without a checkpoint for the anchor, copy the weights that the worker starts with.
     """
     return args.distill_anchor_checkpoint.strip() or args.ref_load or args.hf_checkpoint or ""
 

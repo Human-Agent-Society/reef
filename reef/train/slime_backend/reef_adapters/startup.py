@@ -67,6 +67,14 @@ def prepare_slime_arguments(
     configure_executors(args, execution, remaining)
     validate_tracking_args(args)
     use_megatron_bridge_first_start_load(args)
+    # Slime can replace an unsupported HF actor with --ref-load before Reef sees its namespace.
+    requested = option_values(remaining, "--load")
+    if (
+        requested
+        and (Path(requested[-1]) / "config.json").is_file()
+        and (not args.load or Path(args.load).resolve() != Path(requested[-1]).resolve())
+    ):
+        raise ValueError("Slime did not select the explicit actor in --load")
     validate_slime_args(args, None)
     # The workers get the Ray cluster's environment, usually this process's; each worker checks its own again
     # (ReefMegatronTrainRayActor.init).
@@ -201,18 +209,20 @@ def validate_tracking_args(args: SlimeArguments) -> None:
 
 
 def use_megatron_bridge_first_start_load(args: SlimeArguments) -> None:
-    """Load the Hugging Face checkpoint on a Megatron Bridge first start, and the save directory after it.
+    """Keep the checkpoint Slime recognized. Supply a fallback for an empty save root.
 
-    ``--load`` always names the persistent save directory. On a first start it
-    has no checkpoint tracker, and Slime's parse normalizes such a ``--load`` to
-    ``ref_load``, ``None`` here; the HF checkpoint is then the source. Without
-    ``--ref-load`` and ``--hf-checkpoint`` the arguments are a deployment's that
-    names no model, and ``--load`` stays.
+    Slime can select an explicit Hugging Face actor even when the KL reference
+    is a different model. Only a first start without such a selection needs
+    the reference or the deployment's Hugging Face model.
     """
     if args.megatron_to_hf_mode != "bridge":
         return
     load = args.load
-    if isinstance(load, str) and load.strip() and (Path(load) / MEGATRON_TRACKER).is_file():
+    if (
+        isinstance(load, str)
+        and load.strip()
+        and ((Path(load) / MEGATRON_TRACKER).is_file() or (Path(load) / "config.json").is_file())
+    ):
         return
     first_start_load = args.ref_load or args.hf_checkpoint
     if not isinstance(first_start_load, str) or not first_start_load.strip():
