@@ -242,6 +242,8 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
             hf_checkpoint=None,
             ref_load=None,
             save=str(root / "megatron"),
+            rank=0,
+            debug_rollout_only=False,
             ckpt_step=loaded_rollout,
             no_load_optim=not is_restored,
             finetune=False,
@@ -324,12 +326,70 @@ def test_full_weight_save_delegates_without_reopening_slimes_timer(monkeypatch: 
 
     monkeypatch.setattr(base, "save_model", base_save_model, raising=False)
     actor = object.__new__(module.ReefMegatronTrainRayActor)
-    actor.args = object()
+    actor.args = Namespace(debug_rollout_only=False)
+    actor.opt_param_scheduler = None
 
     actor.save_model(7, force_sync=True)
 
     assert saved == [(7, True)]
     assert _StubTimer.started == ["save_model"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "rank,stateless,save_optim,expected",
+    [(0, False, False, True), (0, False, True, True), (1, False, False, False), (0, True, False, False)],
+)
+def test_save_persists_scheduler_samples_before_native_publication(
+    tmp_path, monkeypatch, rank, stateless, save_optim, expected
+):
+    module = _load_train_actor(monkeypatch)
+    from reef.train.slime_backend.reef_adapters.training_job.storage import saved_progress
+
+    root = tmp_path / "megatron"
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.args = Namespace(
+        save=str(root),
+        no_save_optim=not save_optim,
+        debug_rollout_only=False,
+        rank=rank,
+        use_stateless_adam=stateless,
+    )
+    actor.opt_param_scheduler = Namespace(num_steps=49)
+
+    def publish(self, rollout_id, force_sync):
+        assert rollout_id == 7 and force_sync
+        iteration = root / "iter_0000007"
+        iteration.mkdir(parents=True)
+        (iteration / "weights.distcp").write_bytes(b"weights")
+        (root / "latest_checkpointed_iteration.txt").write_text("7")
+        assert saved_progress(root, 7)[0] == (49 if expected else None)
+        raise OSError("interrupted native save")
+
+    monkeypatch.setattr(module.ReefMegatronTrainRayActor.__mro__[1], "save_model", publish, raising=False)
+    with pytest.raises(OSError, match="interrupted native save"):
+        actor.save_model(7, force_sync=True)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("role, samples, expected", [("actor", 49, 49), ("actor", 0, 0), ("critic", 49, 0)])
+def test_fresh_export_actor_uses_only_its_explicit_scheduler_progress(monkeypatch, role, samples, expected):
+    module = _load_train_actor(monkeypatch)
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    monkeypatch.setattr(module.ReefMegatronTrainRayActor.__mro__[1], "init", lambda *args, **kwargs: 1, raising=False)
+    scheduler = Namespace(num_steps=0)
+    scheduler.step = lambda increment: setattr(scheduler, "num_steps", scheduler.num_steps + increment)
+    actor.opt_param_scheduler = scheduler
+    args = SlimeArguments(
+        offload_train=False,
+        train_env_vars={},
+        finetune=True,
+        no_load_optim=True,
+        reef_startup_scheduler_samples=samples,
+        loss_family="sft",
+    )
+    assert actor.init(args, role) == 1
+    assert scheduler.num_steps == expected
 
 
 @pytest.mark.unit

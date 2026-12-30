@@ -731,6 +731,8 @@ def test_a_job_names_an_objective_whose_loss_family_slime_trains(tmp_path) -> No
             )
     finally:
         stack.component.close()
+    plan = stack.storage.validate_capacity()
+    assert not plan["blocked"], plan["reasons"]
 
 
 class FakeManager:

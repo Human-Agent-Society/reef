@@ -127,6 +127,9 @@ def test_a_record_says_whether_its_checkpoint_holds_the_optimizer_state(tmp_path
     storage = _storage(tmp_path, saves_optimizer=saves_optimizer)
     assert checkpoint_storage.checkpoint_has_optimizer_state(storage.megatron_root, 0) is None
     _complete(storage, 0)
+    # The driver died before recording the rollout. A new save policy only applies to future saves.
+    restarted = _storage(tmp_path, saves_optimizer=not saves_optimizer)
+    restarted.complete("job-0", 0, reward=None)
     assert checkpoint_storage.checkpoint_has_optimizer_state(storage.megatron_root, 0) is saves_optimizer
 
     # A record written before records kept the field stays valid and cannot say.
@@ -615,3 +618,144 @@ def test_preflight_refuses_a_storage_that_cannot_hold_the_next_checkpoint(tmp_pa
     args = slime_args(tmp_path, save_hf=storage.hf_template, save=str(storage.megatron_root))
     with pytest.raises(RuntimeError, match=r"checkpoint storage preflight blocked Slime's start: .*operator-copy"):
         prepare_checkpoint_storage(args, RetentionSettings())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("corruption", ["missing", "other count", "other critic"])
+def test_a_published_schedule_cannot_fall_back_to_a_rollout_estimate(tmp_path, corruption):
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import restore_scheduler_progress
+
+    storage = _storage(tmp_path, critic=True, saves_optimizer=False)
+    hf, actor, critic = storage.required_assets(3)
+    for path in (hf, actor, critic):
+        _write_bytes(path, 10)
+    # The actor skipped an update. The critic trained a partial final batch.
+    (actor / "reef_scheduler_samples.txt").write_text("0\n")
+    (critic / "reef_scheduler_samples.txt").write_text("49\n")
+    storage.complete("job", 3, reward=None)
+    for path, count in [(actor, 0), (critic, 49)]:
+        args = SlimeArguments(
+            load=str(path.parent), no_load_optim=True, finetune=False, ckpt_step=3, rollout_batch_size=16
+        )
+        increments = []
+        scheduler = SimpleNamespace(num_steps=0, step=lambda increment, log=increments: log.append(increment))
+        assert restore_scheduler_progress(args, 4, scheduler) == count
+        assert increments == ([count] if count else [])
+
+    path = critic if corruption == "other critic" else actor
+    record = path / "reef_scheduler_samples.txt"
+    if corruption == "missing":
+        record.unlink()
+    else:
+        record.write_text("0\n" if path == critic else "49\n")
+    args.load = str(path.parent)
+    increments.clear()
+    with pytest.raises(ValueError, match="scheduler"):
+        restore_scheduler_progress(args, 4, scheduler)
+    assert not increments
+    with pytest.raises(ValueError, match="scheduler"):
+        storage.complete("job", 3, reward=None)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("retry_samples", [None, 0])
+def test_staging_scheduler_progress_leaves_a_failed_native_save_retryable(tmp_path, retry_samples):
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    storage = _completed_storage(tmp_path, [None], saves_optimizer=False)
+    root = storage.megatron_root
+    with storage.admit(rollout_id=1):
+        save_scheduler_progress(root, 1, 16)
+        # The writer stops before Megatron creates its iteration directory.
+    with storage.admit(rollout_id=1) as plan:
+        assert not plan["blocked"]
+        # Some writers, including stateless Adam, do not stage a scheduler count.
+        if retry_samples is not None:
+            save_scheduler_progress(root, 1, retry_samples)
+        hf, iteration = storage.pair_paths(1)
+        _write_bytes(hf, 10)
+        _write_bytes(iteration, 10)
+        if retry_samples is not None:
+            with pytest.raises(ValueError, match="tracker"):
+                storage.complete("job", 1, reward=None)
+            assert not storage.check_rollout_owner("job", 1)
+        (root / checkpoint_storage.MEGATRON_TRACKER).write_text("1")
+        # A fresh worker can load the native save before the driver records its completion.
+        assert checkpoint_storage.saved_progress(root, 1) == (retry_samples, {})
+        storage.complete("job", 1, reward=None)
+        assert storage.check_rollout_owner("job", 1)
+        assert checkpoint_storage.saved_progress(root, 1)[0] == retry_samples
+    assert not storage.validate_capacity()["blocked"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("failure", "actor_samples", "critic_samples"),
+    [
+        ("tracker", 0, 17),
+        ("critic count", 0, 17),
+        ("lost acknowledgment", 0, 17),
+        ("lost acknowledgment", None, 17),
+        ("lost acknowledgment", 0, None),
+    ],
+)
+def test_recovery_checks_the_save_receipt_before_admitting_another_rollout(
+    tmp_path, monkeypatch, failure, actor_samples, critic_samples
+):
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    storage = _storage(tmp_path, critic=True)
+    complete = storage.complete
+
+    def interrupt(*args, **kwargs):
+        if failure == "lost acknowledgment":
+            complete(*args, **kwargs)
+        raise OSError("interrupted publication")
+
+    with storage.admit(rollout_id=1):
+        hf, actor, critic = storage.required_assets(1)
+        _write_bytes(hf, 10)
+        for path, samples in ((actor, actor_samples), (critic, critic_samples)):
+            if samples is not None:
+                save_scheduler_progress(path.parent, 1, samples)
+            _write_bytes(path, 10)
+            (path.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("1")
+        monkeypatch.setattr(storage, "complete", interrupt)
+        with pytest.raises(OSError, match="interrupted publication"):
+            storage.record_saved("job", 1, reward=0.75, schedule_state=None)
+
+    restarted = _storage(tmp_path, critic=True)
+    if failure == "lost acknowledgment":
+        record_path = storage._record_path(1)
+        record = durable_io.read_json(record_path)
+        for change in ({"has_optimizer_state": False}, {"schedule_state": {"completed_steps": 1}}):
+            durable_io.write_json(record_path, {**record, **change})
+            with pytest.raises(CheckpointStorageError, match="receipt"):
+                restarted.validate_capacity()
+        durable_io.write_json(record_path, record)
+    if failure == "tracker":
+        tracker = actor.parent / checkpoint_storage.MEGATRON_TRACKER
+        tracker.write_text("2")
+        with pytest.raises(CheckpointStorageError, match="tracker"):
+            restarted.validate_capacity()
+        tracker.write_text("1")
+    if failure == "critic count":
+        save_scheduler_progress(critic.parent, 1, 18)
+        with pytest.raises(CheckpointStorageError, match="receipt"):
+            restarted.validate_capacity()
+        save_scheduler_progress(critic.parent, 1, 17)
+    assert not restarted.validate_capacity()["blocked"]
+    assert restarted.check_rollout_owner("job", 1)
+    assert checkpoint_storage.saved_progress(actor.parent, 1)[0] == actor_samples
+    count, record = checkpoint_storage.saved_progress(critic.parent, 1)
+    assert count == critic_samples and record["reward"] == 0.75
+    assert not restarted.validate_capacity()["blocked"]
+
+    # A role that published no count cannot acquire one after the receipt was cleared.
+    if actor_samples is None or critic_samples is None:
+        missing = actor if actor_samples is None else critic
+        (missing / "reef_scheduler_samples.txt").write_text("0\n")
+        with pytest.raises(ValueError, match="scheduler"):
+            checkpoint_storage.saved_progress(missing.parent, 1)
