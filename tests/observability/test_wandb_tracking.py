@@ -916,7 +916,7 @@ def test_failed_init_retries_after_backoff_and_logs_subsequent_metrics(monkeypat
     assert tracker.experiment_run(context) is None
 
     # Within the retry backoff window, neither training commits nor namespace metrics retry init.
-    now[0] += wandb_module._INIT_RETRY_BACKOFF_SECONDS - 1.0
+    now[0] += wandb_module.INIT_RETRY_BACKOFF_SECONDS - 1.0
     tracker.record(_event(commit_number=1, run_step=0))
     scenario_logger.log({"training/queue": 1}, namespace="operations")
     assert len(client.init_calls) == 1
@@ -965,7 +965,7 @@ def test_failed_define_metric_finishes_partial_run_and_retries_after_backoff(
     assert len(client.runs) == 1
     assert client.runs[0].finished is True
 
-    now[0] += wandb_module._INIT_RETRY_BACKOFF_SECONDS
+    now[0] += wandb_module.INIT_RETRY_BACKOFF_SECONDS
     tracker.record(_event(commit_number=2, run_step=1))
     assert len(client.runs) == 2
     assert client.runs[1].finished is False
@@ -1013,7 +1013,7 @@ def test_failed_component_init_defines_component_metrics_after_recovery(
     tracker.record(first_event)
     assert tracker.run_components == {}
 
-    now[0] += wandb_module._INIT_RETRY_BACKOFF_SECONDS
+    now[0] += wandb_module.INIT_RETRY_BACKOFF_SECONDS
     tracker.record(second_event)
 
     recovered = client.runs[-1]
@@ -1038,14 +1038,21 @@ def test_release_failed_run_id_uses_current_process_service_connection(monkeypat
             finished.append(run_id)
 
     fake_setup = types.ModuleType("wandb.sdk.wandb_setup")
-    fake_setup._singleton = types.SimpleNamespace(_pid=os.getpid(), _connection=FakeConnection())  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        fake_setup, "_singleton", types.SimpleNamespace(_pid=os.getpid(), _connection=FakeConnection()), raising=False
+    )
     monkeypatch.setitem(sys.modules, "wandb.sdk.wandb_setup", fake_setup)
 
     wandb_module.release_failed_run_id("run-123")
     assert finished == ["run-123"]
 
     # Stale singleton from a parent process after fork must be ignored.
-    fake_setup._singleton = types.SimpleNamespace(_pid=os.getpid() + 1, _connection=FakeConnection())  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        fake_setup,
+        "_singleton",
+        types.SimpleNamespace(_pid=os.getpid() + 1, _connection=FakeConnection()),
+        raising=False,
+    )
     wandb_module.release_failed_run_id("run-456")
     assert finished == ["run-123"]
 
@@ -1115,7 +1122,7 @@ def test_failed_init_recovers_with_real_wandb_sdk_after_backoff(
         assert client.starts == 1
         assert client.runs == []
 
-        now[0] += wandb_module._INIT_RETRY_BACKOFF_SECONDS
+        now[0] += wandb_module.INIT_RETRY_BACKOFF_SECONDS
         tracker.record(_event(scenario="retry-sdk", commit_number=1, run_step=0))
         scenario_logger.log({"training/queue": 1}, namespace="operations")
 
