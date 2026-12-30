@@ -509,6 +509,13 @@ def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_a
         b'{"deps":[{}]}',
         b'{"deps":["rg","rg"]}',
         b'{"deps":["/tmp/rg"]}',
+        b'{"deps":["../rg"]}',
+        b'{"deps":["./rg"]}',
+        b'{"deps":["rg; exit"]}',
+        b'{"deps":["rg\\n"]}',
+        b'{"deps":["RG"]}',
+        b'{"deps":["-rf"]}',
+        b'{"deps":["' + b"a" * 65 + b'"]}',
         b'{"deps":["rg"],"install":"anything"}',
         b'{"deps":[],"deps":["rg"]}',
         b" " * 4097,
@@ -517,6 +524,10 @@ def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_a
 def test_artifact_deps_refuse_untrusted_install_instructions(value: bytes) -> None:
     with pytest.raises(ValueError):
         artifact_deps(value)
+
+
+def test_artifact_deps_accept_any_command_name() -> None:
+    assert artifact_deps(b'{"deps":["rg","python3","nuclei","nmap-7.9"]}') == ("rg", "python3", "nuclei", "nmap-7.9")
 
 
 def test_dependency_upload_uses_the_sandbox_cpu_and_checks_the_cache(
@@ -560,7 +571,7 @@ def test_dependency_upload_uses_the_sandbox_cpu_and_checks_the_cache(
         asyncio.run(install_deps(RecordingEnvironment(), ["rg"]))
     with pytest.raises(ValueError, match="architecture"):
         asyncio.run(install_deps(RecordingEnvironment(platform="unknown"), ["rg"]))
-    with pytest.raises(ValueError, match="supported commands"):
+    with pytest.raises(ValueError, match="command names"):
         asyncio.run(install_deps(sandbox, ["rg; exit"]))
 
 
@@ -2018,3 +2029,49 @@ def test_populate_context_post_run_does_not_follow_a_link_left_in_the_sessions(t
     document = json.loads((logs / "trajectory.json").read_text())
     assert document["steps"][-1]["message"] == "READY"
     assert "pulled" not in json.dumps(document)
+
+
+@pytest.mark.parametrize("name", ["ghidra", "tshark", "nuclei"])
+@pytest.mark.parametrize(("machine", "cpu"), [("aarch64", "arm64"), ("x86_64", "x64")])
+def test_operator_dependency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, machine: str, cpu: str
+) -> None:
+    index = tmp_path / "index.json"
+    monkeypatch.setenv("REEF_DEP_ARCHIVES", str(tmp_path))
+    image = RecordingEnvironment(platform=machine)
+    asyncio.run(install_deps(image, [name]))
+    assert not image.uploads
+    sandbox = RecordingEnvironment(platform=machine, missing=(name,))
+    with pytest.raises(ValueError, match="Missing archive index"):
+        asyncio.run(install_deps(sandbox, [name]))
+    digest = hashlib.sha256(b"pack").hexdigest()
+    index.write_text(json.dumps({name: {cpu: digest}}))
+    with pytest.raises(ValueError, match="Missing worker archive"):
+        asyncio.run(install_deps(sandbox, [name]))
+    archive = tmp_path / f"{name}-{cpu}-{digest}.tar.gz"
+    archive.write_text("corrupt")
+    with pytest.raises(ValueError, match="Wrong SHA"):
+        asyncio.run(install_deps(sandbox, [name]))
+    assert not sandbox.uploads
+    archive.write_text("pack")
+    asyncio.run(install_deps(sandbox, [name]))
+    assert list(sandbox.uploads.values()) == ["pack"]
+    assert f"ln -sf /opt/reef/deps/{name}/runtime/bin/{name} {DEP_DIR}/{name}" in sandbox.commands
+    with pytest.raises(ValueError, match="musl"):
+        asyncio.run(install_deps(RecordingEnvironment(platform=machine, missing=(name,), musl=True), [name]))
+
+
+def test_operator_dependency_index_problems(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An index that does not name the command and its CPU uploads nothing and fails the setup."""
+    monkeypatch.setenv("REEF_DEP_ARCHIVES", str(tmp_path))
+    sandbox = RecordingEnvironment(missing=("nuclei",))
+    index = tmp_path / "index.json"
+    index.write_text("{")
+    with pytest.raises(ValueError, match="Unreadable archive index"):
+        asyncio.run(install_deps(sandbox, ["nuclei"]))
+    digest = hashlib.sha256(b"pack").hexdigest()
+    for entry in ({"nuclei": {"arm64": digest}}, {"nuclei": {"x64": "not-a-digest"}}, {"nuclei": digest}):
+        index.write_text(json.dumps(entry))
+        with pytest.raises(ValueError, match="no SHA-256 for nuclei on Linux x64"):
+            asyncio.run(install_deps(sandbox, ["nuclei"]))
+    assert not sandbox.uploads

@@ -1235,7 +1235,7 @@ def test_deps_do_not_depend_on_the_install_kind(tmp_path, adapter: str) -> None:
     data["deps"] = ["rg"]
     assert load_descriptor(write_descriptor(tmp_path, data)).deps == ("rg",)
     data["deps"] = ["../rg"]
-    with pytest.raises(DescriptorError, match="supported commands"):
+    with pytest.raises(DescriptorError, match="command names"):
         load_descriptor(write_descriptor(tmp_path, data))
 
 

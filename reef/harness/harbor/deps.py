@@ -1,8 +1,9 @@
 """Provide checked dependencies to the agent without a package manager in the sandbox.
 
-A dependency is one static executable (``DEP_BUILDS``) or a directory of files, such as Python (``DEP_RUNTIMES``).
-The agent finds the dependencies that its harness declares on its PATH. The runtimes that only Reef's own configuration
-needs, such as the Python of an MCP server, stay off the PATH in ``PRIVATE_DEP_DIR``.
+A dependency is one static executable (``DEP_BUILDS``), a directory of files that Reef provides, such as Python
+(``DEP_RUNTIMES``), or an archive that the deployment keeps for any other command. The agent finds the dependencies
+that its harness declares on its PATH. The runtimes that only Reef's own configuration needs, such as the Python of
+an MCP server, stay off the PATH in ``PRIVATE_DEP_DIR``.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import asyncio
 import hashlib
 import io
 import os
+import re
 import shlex
 import tarfile
 import tempfile
@@ -21,6 +23,7 @@ from pathlib import Path
 
 from harbor.environments.base import BaseEnvironment
 
+from reef.core.values import strict_json_object
 from reef.harness.deps import DEP_BUILDS, DEP_RUNTIMES, dependency_names
 from reef.harness.harbor.node_runtime import MACHINES, MUSL_CHECK
 from reef.harness.harbor.uv_runtime import relay_python_archive, uv_cache_directory
@@ -30,6 +33,13 @@ DEP_DIR = f"{DEP_ROOT}/bin"
 DEP_PATH = f'export PATH="{DEP_DIR}:$PATH"'
 #: One launcher for each runtime that Reef's own configuration names, under the name of its command.
 PRIVATE_DEP_DIR = f"{DEP_ROOT}/private"
+#: The directory in which the deployment keeps the archives of the dependencies that Reef does not provide itself.
+DEP_ARCHIVES = "REEF_DEP_ARCHIVES"
+DEFAULT_DEP_ARCHIVES = "/opt/reef/archives"
+#: The file of that directory that gives the SHA-256 of the archive of each command and CPU.
+ARCHIVE_INDEX = "index.json"
+#: The directory of such an archive that holds the command.
+ARCHIVE_ROOT = "runtime"
 download_lock = threading.Lock()
 
 
@@ -64,17 +74,56 @@ def dependency_binary(name: str, cpu: str) -> Path:
         return target
 
 
+def operator_archive(name: str, cpu: str) -> Path:
+    """The checked archive of the operator dependency ``name`` for ``cpu``.
+
+    The deployment chooses both the file and its expected digest: the index of the archive directory names a command
+    and gives the SHA-256 of its archive for each CPU. No artifact supplies a path, a URL or a digest.
+    """
+    root = Path(os.environ.get(DEP_ARCHIVES, DEFAULT_DEP_ARCHIVES))
+    index = root / ARCHIVE_INDEX
+    hint = f"Preinstall {name} in the task image or add an archive for it to {index}"
+    try:
+        entry = strict_json_object(index.read_bytes()).get(name)
+    except FileNotFoundError:
+        raise ValueError(f"Missing archive index {index}. {hint}") from None
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Unreadable archive index {index}: {error}. {hint}") from None
+    expected = entry.get(cpu) if isinstance(entry, dict) else None
+    if not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected):
+        raise ValueError(f"{index} has no SHA-256 for {name} on Linux {cpu}. {hint}")
+    archive = root / f"{name}-{cpu}-{expected}.tar.gz"
+    if not archive.is_file():
+        raise ValueError(f"Missing worker archive for {name} on Linux {cpu}: {archive}")
+    with archive.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+            raise ValueError(f"Wrong SHA-256 for {name} on Linux {cpu}")
+    return archive
+
+
 def runtime_archive(name: str, machine: str, musl: bool) -> Path:
     """The checked archive of the runtime ``name`` for a sandbox's machine and C library, from the host's cache."""
     if name == "python3":
         return relay_python_archive(machine, musl, uv_cache_directory())
-    raise ValueError(f"Reef has no archive of the runtime {name!r}")
+    cpu = MACHINES.get(machine)
+    if musl or cpu is None:
+        raise ValueError(f"No {name} archive for this Linux platform ({machine}, musl={musl})")
+    return operator_archive(name, cpu)
 
 
 def runtime_command(name: str) -> str:
     """The path in the sandbox of the executable of the runtime ``name`` that Reef uploads."""
-    runtime = DEP_RUNTIMES[name]
-    return f"{DEP_ROOT}/{name}/{runtime.root}/{runtime.command}"
+    if name in DEP_RUNTIMES:
+        runtime = DEP_RUNTIMES[name]
+        return f"{DEP_ROOT}/{name}/{runtime.root}/{runtime.command}"
+    return f"{DEP_ROOT}/{name}/{ARCHIVE_ROOT}/bin/{name}"
+
+
+def runtime_check(name: str) -> str:
+    """The shell command that succeeds when the sandbox has a build of its own that serves."""
+    if name in DEP_RUNTIMES:
+        return DEP_RUNTIMES[name].check
+    return f"command -v {name} >/dev/null && {name} --version >/dev/null 2>&1"
 
 
 async def run_as_root(environment: BaseEnvironment, command: str, failure: str) -> None:
@@ -87,7 +136,7 @@ async def upload_runtime(environment: BaseEnvironment, name: str, machine: str) 
     """Unpack the runtime ``name`` under ``DEP_ROOT`` and check that it starts."""
     musl = (await environment.exec(command=MUSL_CHECK)).return_code == 0
     archive = await asyncio.to_thread(runtime_archive, name, machine, musl)
-    packed = f"/tmp/reef-dep-{name}.tar.gz"
+    packed = f"{DEP_ROOT}/reef-dep-{name}.tar.gz" if name != "python3" else f"/tmp/reef-dep-{name}.tar.gz"
     await environment.upload_file(archive, packed)
     target = f"{DEP_ROOT}/{name}"
     await run_as_root(
@@ -116,14 +165,14 @@ async def install_deps(environment: BaseEnvironment, deps: Sequence[str], privat
         raise ValueError(f"unsupported harness dependency architecture {reported.stdout!r}")
     await run_as_root(environment, f"mkdir -p {DEP_DIR} {PRIVATE_DEP_DIR}", f"cannot create {DEP_DIR}")
     for name in names:
-        if name in DEP_RUNTIMES:
+        if name not in DEP_BUILDS:
             continue
         binary = await asyncio.to_thread(dependency_binary, name, cpu)
         target = f"{DEP_DIR}/{name}"
         await environment.upload_file(binary, target)
         await run_as_root(environment, f"chmod 755 {target}", f"cannot install harness dependency {name}")
-    for name in dict.fromkeys((*(name for name in names if name in DEP_RUNTIMES), *private)):
-        own = (await environment.exec(command=DEP_RUNTIMES[name].check)).return_code == 0
+    for name in dict.fromkeys((*(name for name in names if name not in DEP_BUILDS), *private)):
+        own = (await environment.exec(command=runtime_check(name))).return_code == 0
         if not own:
             await upload_runtime(environment, name, machine)
             if name in names:

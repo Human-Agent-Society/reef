@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import NamedTuple
 
 from reef.core.values import strict_json_object
@@ -34,6 +35,8 @@ class DependencyRuntime(NamedTuple):
 
 
 DEP_MANIFEST = "reef-deps.json"
+#: The name of a command that a harness can ask for. The grammar keeps a name safe in a sandbox path and as a shell word.
+DEP_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 #: The trusted Linux archives and SHA-256 checksums by command and CPU. Only Reef chooses the source and member.
 DEP_BUILDS = {
     "rg": {
@@ -59,16 +62,20 @@ DEP_RUNTIMES = {
         root="python",
         command="bin/python3",
         check="python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 7))'",
-    )
+    ),
 }
-#: Every command that a harness can ask for.
-DEP_COMMANDS = (*DEP_BUILDS, *DEP_RUNTIMES)
+#: The commands that Reef provides itself. Any other name is an operator dependency: ``reef.harness.harbor.deps``
+#: serves it from an archive that the deployment keeps, or fails the setup before the agent runs.
+BUILTIN_COMMANDS = (*DEP_BUILDS, *DEP_RUNTIMES)
 
 
 def dependency_names(value: object) -> tuple[str, ...]:
     """Validate the complete list before using any command in a sandbox path or shell."""
-    if not isinstance(value, list) or not all(isinstance(name, str) and name in DEP_COMMANDS for name in value):
-        raise ValueError(f"deps must be a list of supported commands ({', '.join(DEP_COMMANDS)})")
+    if not isinstance(value, list) or not all(isinstance(name, str) and DEP_NAME.fullmatch(name) for name in value):
+        raise ValueError(
+            "deps must be a list of command names, each 1 to 64 characters of a-z, 0-9, dot, dash and underscore, "
+            "starting with a letter or a digit"
+        )
     if len(set(value)) != len(value):
         raise ValueError("deps must not repeat a command")
     return tuple(value)
