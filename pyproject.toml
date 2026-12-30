@@ -26,7 +26,7 @@ dependencies = [
     "huggingface_hub",
     # Harbor's environment contract backs reef.execution.sandbox; task directory rollouts, the task player and the
     # generator service play Harbor tasks with reef-eval.
-    "harbor==0.30.0",
+    "harbor==0.31.0",
     "httpx",  # The Data Service client (reef.data.client) and the scenario stores that read through it.
     # Converts Messages and Responses calls to Chat Completions (reef.inference.dialects). Before 1.109.5 it loses text
     # of a stream when the model writes "[DONE]" (BerriAI/litellm#47832). From 1.115.0 it gives its logging worker an
@@ -49,7 +49,7 @@ vllm = ["requests", "ray[default]", "psutil>=5.9"]
 tinker = [
     "tinker==0.43.0",
     # Converts Tinker checkpoints into PEFT adapters for a local engine (pulls torch).
-    "tinker-cookbook==0.8.2",
+    "tinker-cookbook==0.9.0",
     "jinja2>=3.1.0",
 ]
 postgres = ["psycopg[binary]>=3.1,<4"]
@@ -59,8 +59,8 @@ s3 = ["boto3>=1.40.27"]
 # Cloud sandboxes for evaluation rollouts and the Reefine agent: E2B, and Modal. Harbor's extra of each
 # environment adds what its sandbox needs to build a task's image (dockerfile-parse).
 # e2b 2.61 adds the idempotency key of a sandbox create call, which the environment sends.
-e2b = ["harbor[e2b]==0.30.0", "e2b>=2.61", "connectrpc>=0.11.1,<0.15"]
-modal = ["harbor[modal]==0.30.0", "modal>=1.7"]
+e2b = ["harbor[e2b]==0.31.0", "e2b>=2.61", "connectrpc>=0.11.1,<0.15"]
+modal = ["harbor[modal]==0.31.0", "modal>=1.7"]
 # Provider-neutral experiment tracking. Non-Slime training backends can opt in
 # without installing the Slime/GPU dependency stack.
 wandb = [

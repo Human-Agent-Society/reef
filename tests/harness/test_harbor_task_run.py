@@ -282,9 +282,17 @@ def test_the_hermes_adapter_uploads_standalone_python_and_a_host_built_git_bundl
         return archive
 
     def fake_git_bundle(
-        repository: str, ref: str, binary: str, pip_platform: str, cache: Path, *, extras: tuple[str, ...]
+        repository: str,
+        ref: str,
+        binary: str,
+        pip_platform: str,
+        cache: Path,
+        *,
+        extras: tuple[str, ...],
+        overrides: tuple[str, ...] = (),
     ) -> Path:
         assert extras == ("mcp",)
+        assert overrides == ("pillow>=12.2.0,<13",)
         git_bundles.append((repository, ref, binary, pip_platform))
         archive = tmp_path / f"git-{pip_platform}.tar.gz"
         archive.write_text(f"the {pip_platform} git bundle")
@@ -769,6 +777,7 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
 ) -> None:
     uv_bin = tmp_path / "host-uv"
     runs: list[list[str]] = []
+    override_contents: list[str] = []
 
     def fake_run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
         runs.append(command)
@@ -783,6 +792,8 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
             return subprocess.CompletedProcess(command, 0, "", "")
         if "broken-uv" in command:
             raise subprocess.CalledProcessError(1, command, stderr="error: no wheel found")
+        if "--override" in command:
+            override_contents.append(Path(command[command.index("--override") + 1]).read_text(encoding="utf-8"))
         prefix = Path(command[command.index("--prefix") + 1])
         editable_source = Path(command[command.index("--editable") + 1].removesuffix("[mcp]"))
         site_packages = prefix / "lib" / "python3.12" / "site-packages"
@@ -818,7 +829,8 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
         "v2026.8.31",
         repo,
     ]
-    assert uv_cmd[:4] == [str(uv_bin), "pip", "install", "--no-config"]
+    assert uv_cmd[:5] == [str(uv_bin), "pip", "install", "--no-config", "--no-build"]
+    assert "--override" not in uv_cmd
     assert uv_cmd[uv_cmd.index("--python-version") + 1] == "3.12"
     assert uv_cmd[uv_cmd.index("--python-platform") + 1] == "x86_64-manylinux_2_39"
 
@@ -866,6 +878,18 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
         repo, "v2026.8.31", "hermes", "x86_64-manylinux_2_39", tmp_path / "cache", extras=("mcp",)
     )
     assert extra != bundle and runs[-1][-1].endswith("/git/src[mcp]")
+    # An archive without overrides must not answer a request with overrides, and uv gets an overrides file.
+    overridden = git_agent_bundle(
+        repo,
+        "v2026.8.31",
+        "hermes",
+        "x86_64-manylinux_2_17",
+        tmp_path / "cache",
+        extras=("mcp",),
+        overrides=("pillow>=12.2.0,<13",),
+    )
+    assert overridden not in (bundle, musl, extra) and "--override" in runs[-1]
+    assert override_contents == ["pillow>=12.2.0,<13\n"]
 
     with pytest.raises(AgentBundleError, match="git cannot clone broken-repo@v1: fatal: repository not found"):
         git_agent_bundle("broken-repo", "v1", "hermes", "x86_64-manylinux_2_39", tmp_path / "cache")
@@ -873,7 +897,9 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
         git_agent_bundle(repo, "v2", "hermes", "broken-uv", tmp_path / "cache")
     with pytest.raises(AgentBundleError, match="installed no 'hermes' executable"):
         git_agent_bundle(repo, "v3", "hermes", "missing-bin", tmp_path / "cache")
-    assert sorted(path.name for path in (tmp_path / "cache").iterdir()) == sorted([bundle.name, musl.name, extra.name])
+    assert sorted(path.name for path in (tmp_path / "cache").iterdir()) == sorted(
+        [bundle.name, musl.name, extra.name, overridden.name]
+    )
 
 
 @pytest.mark.parametrize("adapter", ["claude", "codex", "dsh", "opencode", "pi"])
@@ -1725,6 +1751,7 @@ def test_prebaked_runtime_skips_uploads_and_unpack_when_manifest_matches(
         packages=agent.packages,
         commands=agent.commands,
         extras=agent.extras,
+        overrides=agent.overrides,
     )
 
     class PrebakedEnvironment(RecordingEnvironment):

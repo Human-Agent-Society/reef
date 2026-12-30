@@ -53,7 +53,11 @@ from reef.train.slime_backend.objectives.openclawrl.distillation import (
     distillation_term,
 )
 from reef.train.slime_backend.objectives.openclawrl.vocab_parallel import gather_student_raw_logits_at_indices
-from reef.train.slime_backend.vocab_parallel import split_response_rows, vocab_parallel_global_lse
+from reef.train.slime_backend.vocab_parallel import (
+    split_response_rows,
+    subtract_log_normalizer,
+    vocab_parallel_global_lse,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -240,14 +244,14 @@ def openclawrl_loss(
             all_rows = logits.new_zeros((0, logits.size(-1)))
             all_sampled = logits.new_zeros((0,), dtype=torch.long)
         if all_rows.size(0) > 0:
-            shared_global_lse = vocab_parallel_global_lse(all_rows, tp_group)
+            shared_global_lse = vocab_parallel_global_lse(all_rows, tp_group, keep_shift=True)
             if all_sampled.size(0) == all_rows.size(0):
                 all_sampled_raw = gather_student_raw_logits_at_indices(
                     all_rows,
                     all_sampled.to(device=all_rows.device, dtype=torch.long)[:, None],
                     tp_group,
                 ).float()
-                new_log_probs = (all_sampled_raw - shared_global_lse).squeeze(-1)
+                new_log_probs = subtract_log_normalizer(all_sampled_raw, shared_global_lse).squeeze(-1)
             else:
                 _, log_probs_and_entropy = get_log_probs_and_entropy(
                     logits,
@@ -343,7 +347,7 @@ def openclawrl_loss(
         loss = loss + kl_loss_coef * kl_loss
 
     if new_log_probs.numel() == 0:
-        loss = loss + 0 * logits.sum()
+        loss = loss + logits[..., :0].sum()
 
     # 6. The metrics of the micro-batch.
     train_rollout_logprob_abs_diff = None
