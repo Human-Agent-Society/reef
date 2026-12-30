@@ -16,7 +16,6 @@ from pathlib import Path
 from reef.artifact.backend import ArtifactBackend, RepositoryBackend
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository
-from reef.control.recipe.errors import RecipeConfigError
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.factory_recovery import (
     RecoveredTrainerState,
@@ -49,7 +48,7 @@ from reef.control.training_requests import TrainingRequestQueue
 from reef.core.activation import ActivationRule
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import RECORDS_COMPONENT, WEIGHTS_COMPONENT, SnapshotComponents, snapshot_components
-from reef.core.errors import ScenarioDeletedError
+from reef.core.errors import DeployConfigError, ScenarioDeletedError
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.snapshot import SCENARIO_METADATA_KEY, RootSource, SnapshotRef
 from reef.core.trainer_stores import TrainerStores
@@ -470,7 +469,7 @@ class ScenarioFactory:
         ``root_artifacts`` on. The root snapshot is ``start_artifact`` of ``repository``, made from ``root_source``;
         it is read after the trainer specs, so a config error comes before a failed read of the root.
 
-        Raise ``RecipeConfigError`` for trainers that do not build: a ``PluginConfigError`` of ``build_trainers``
+        Raise ``DeployConfigError`` for trainers that do not build: a ``PluginConfigError`` of ``build_trainers``
         becomes one.
         """
         training_artifacts = root_artifacts
@@ -509,7 +508,7 @@ class ScenarioFactory:
                 training_slot=self.training_slot,
             )
         except PluginConfigError as exc:
-            raise RecipeConfigError(str(exc)) from exc
+            raise DeployConfigError(str(exc)) from exc
 
     def scenario_binding(
         self, settings: ScenarioSettings, components: ScenarioComponents, requested: tuple[str, ...]

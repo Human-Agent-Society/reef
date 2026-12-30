@@ -1,6 +1,6 @@
 """SQLite scenario databases and scenario storage.
 
-Each scenario has one database file for its commits, settings, task stores, training state and evaluations. Its
+Each scenario has one database file for its commits, settings, state documents, training state and evaluations. Its
 records are record items in the storage's data store (RFC #1219).
 """
 
@@ -27,11 +27,12 @@ from reef.core.errors import ScenarioDeletedError
 from reef.core.trainer_stores import TrainerStores
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import TaskFileStore, TaskReads
+from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.item_storage import ItemScenarioStorage
 from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.record_items import ItemRecordStore
+from reef.storage.scenario.state_documents import StateStorageReads
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.data.store import SQLiteDataStore
@@ -54,11 +55,13 @@ from reef.storage.sql.scenario.schema import (
     RECIPE_SETTING,
     SCENARIO_ADDED_INDEXES,
     SCENARIO_FIRST_VERSION,
+    SCENARIO_RETIRED_TABLES,
     SCENARIO_SCHEMA_STEPS,
     SCENARIO_VERSION_TABLE,
     create_added_indexes,
+    drop_retired_tables,
 )
-from reef.storage.sql.scenario.tasks import SQLTaskStorage, task_tables
+from reef.storage.sql.scenario.state_documents import SQLStateStorage, state_document_table
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import configure_sqlite_wal
 from reef.storage.sql.tables import ScopedTable
@@ -74,7 +77,7 @@ _SCENARIO_SETTING = Table(
     Column("name", Text, primary_key=True),
     Column("value_json", Text, nullable=False),
 )
-TASK_TABLES = task_tables(_METADATA)
+STATE_DOCUMENT_TABLE = state_document_table(_METADATA)
 STAGE_RECORD_TABLE = ScopedTable(stage_record_table(_METADATA))
 stage_record_log_table(_METADATA)
 EVALUATION_TABLE = ScopedTable(evaluation_table(_METADATA))
@@ -212,21 +215,23 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         )
 
     def is_current(self) -> bool:
-        """Whether ``upgrade_schema`` and ``create_added_indexes`` have nothing to do: every table of this Reef and every
-        index in ``SCENARIO_ADDED_INDEXES`` exists, and the stored version is the current one. The database answers this
+        """Whether an open has nothing to do: every table of this Reef and every index in ``SCENARIO_ADDED_INDEXES``
+        exists, no table of ``SCENARIO_RETIRED_TABLES`` does, and the stored version is the current one. The database answers this
         at each open, since another process can replace the file or upgrade it. It takes no write lock.
 
         A table that exists is taken to have the columns and the other indexes of the stored version: a change of a
         table needs a ``SchemaStep``, and only a new table or an added index comes without one."""
         names = (*_METADATA.tables, SCENARIO_VERSION_TABLE, *ADDED_INDEX_NAMES)
         placeholders = ", ".join("?" * len(names))
+        retired = ", ".join("?" * len(SCENARIO_RETIRED_TABLES))
         with self._transaction(write=False) as connection:
             # Tables and indexes share one namespace in sqlite_master, so one count checks both.
-            present_count = connection.exec_driver_sql(
-                f"SELECT count(*) FROM sqlite_master WHERE type IN ('table', 'index') AND name IN ({placeholders})",
-                names,
-            ).scalar_one()
-            if present_count < len(names):
+            present_count, retired_count = connection.exec_driver_sql(
+                f"SELECT count(*) FILTER (WHERE name IN ({placeholders})), count(*) FILTER (WHERE name IN ({retired}))"
+                " FROM sqlite_master WHERE type IN ('table', 'index')",
+                (*names, *SCENARIO_RETIRED_TABLES),
+            ).one()
+            if present_count < len(names) or retired_count:
                 return False
             stored = connection.exec_driver_sql(f"SELECT version FROM {SCENARIO_VERSION_TABLE}").scalar_one_or_none()
             return stored == SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS)
@@ -257,6 +262,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
                     first_version=SCENARIO_FIRST_VERSION,
                 )
                 create_added_indexes(self._connection, _METADATA)
+                drop_retired_tables(self._connection, None)
 
     def data_version(self) -> int:
         """SQLite's ``PRAGMA data_version`` of the connection: a number that changes when another connection, of this
@@ -310,9 +316,9 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
     ) -> bool:
         return connection.execute(table.insert().prefix_with("OR IGNORE"), values).rowcount > 0
 
-    def task_storage(self, files: TaskFileStore, scenario: str) -> SQLTaskStorage:
-        """Open the task stores of ``scenario`` in this database, with their task files in ``files``."""
-        return SQLTaskStorage(self, TASK_TABLES, files, scenario)
+    def state_storage(self) -> SQLStateStorage:
+        """Open the stores of state documents in this database."""
+        return SQLStateStorage(self, STATE_DOCUMENT_TABLE)
 
     def training_state(self) -> SQLTrainingState:
         """Open the training state of the scenario in this database."""
@@ -362,18 +368,18 @@ MAX_CACHED_SETTINGS_DATABASES = 64
 class SQLiteScenarioStorage(ItemScenarioStorage):
     """Open hashed SQLite database paths and manage their lifecycle.
 
-    Each scenario has one database file for its commits, settings, task stores, training state and evaluations.
+    Each scenario has one database file for its commits, settings, state documents, training state and evaluations.
     Its records are record items in ``data`` (``ItemRecordStore``). Without a directory, all state is in memory and
     lasts for the storage: every session of one scenario reads and writes the same memory database, as the services
     of one process share the store.
-    ``task_files`` keeps the files of published tasks. The default is a ``LocalTaskFileStore`` in
+    ``task_files`` keeps the files of tasks. The default is a ``LocalTaskFileStore`` in
     ``directory/task-files``; without a directory, it uses a temporary directory. ``data`` is the data store. The
     default is a ``SQLiteDataStore`` in ``directory/data``, or in memory without a directory; the storage closes a
     default data store with itself.
 
     Values: ``settings_databases`` maps each cached scenario key (at most ``MAX_CACHED_SETTINGS_DATABASES`` entries,
     ordered from least to most recently used) to ``((st_dev, st_ino), database)``, where ``database`` is an open
-    ``SQLiteScenarioDatabase`` created for ``task_reads`` and for settings reads and writes on that file. Entries are
+    ``SQLiteScenarioDatabase`` created for ``state_reads`` and for settings reads and writes on that file. Entries are
     closed and removed on LRU eviction, file removal or replacement, ``ensure_current()`` failure, ``archive()``, and
     ``close()``.
     """
@@ -459,8 +465,8 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
             return None if settings is None else self.item_records(scenario, settings)
 
     @contextmanager
-    def task_reads(self, scenario: str) -> Iterator[TaskReads]:
-        """Read the task stores in the cached settings database, under the lock of the storage. A scenario without a
+    def state_reads(self, scenario: str) -> Iterator[StateStorageReads]:
+        """Read the state documents in the cached settings database, under the lock of the storage. A scenario without a
         database file is opened."""
         with self._lock:
             self._ensure_open()
@@ -468,9 +474,9 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
                 key = self._scenario_key(scenario)
                 opened = self.cached_settings_database(key, self._directory / f"{key}.sqlite3")
                 if opened is not None:
-                    yield opened.task_storage(self.task_files, scenario)
+                    yield opened.state_storage()
                     return
-        with super().task_reads(scenario) as reads:
+        with super().state_reads(scenario) as reads:
             yield reads
 
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
@@ -608,7 +614,7 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
                     scenario,
                     self.item_records(scenario, settings),
                     database.commit_history(),
-                    tasks=database.task_storage(self.task_files, scenario),
+                    states=database.state_storage(),
                     training_state=database.training_state(),
                     evaluations=database.evaluation_store(),
                     database=database,

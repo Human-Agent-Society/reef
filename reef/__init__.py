@@ -3,9 +3,9 @@
 ``reef`` holds every shared mechanism
 (records and their storage, the services and their deployment, scenario control,
 inference, artifacts and their components, the training
-loop with the candidate evaluation a recipe configures, and the recipe
-contract a method implements). Learning methods are separate packages selected
-through dotted class references; importing ``reef`` never imports method code.
+loop with the evaluation of its candidates, and the rounds that run a recipe
+directory). A learning method is a recipe directory; importing ``reef`` never
+imports its scripts.
 The repository's sibling ``recipes`` tree is a cookbook and is not part of the
 installed Reef package.
 """

@@ -246,6 +246,49 @@ def test_a_job_trains_one_rollout_and_saves_it_as_the_start_of_the_next_job(tmp_
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("interval", [1, 2, 4, 7, 20])
+def test_checkpoint_slices_do_not_copy_the_trained_prefix(tmp_path, stacks, monkeypatch, interval) -> None:
+    class StepSizes(list):
+        copied = 0
+
+        def __getitem__(self, index):
+            result = super().__getitem__(index)
+            if isinstance(index, slice):
+                self.copied += len(result)
+            return result
+
+    sizes = StepSizes()
+    prepare = slime_runner.prepare_slime_job
+
+    def track_sizes(*args, **kwargs):
+        prepared = prepare(*args, **kwargs)
+        sizes.extend(prepared.payload["external_step_sizes"])
+        return replace(prepared, payload={**prepared.payload, "external_step_sizes": sizes})
+
+    monkeypatch.setattr(slime_runner, "prepare_slime_job", track_sizes)
+    stack = stacks(tmp_path, global_batch_size=2)
+    stack.component.submit(
+        TrainingJob(
+            "job-0",
+            "slime",
+            stack.component.base_start,
+            job_data_ref(batch_for(0, rewards=(1.0,) * 5)),
+            {**parameters("sft"), "save_interval": interval, "scheduling": {"epochs": 3}},
+            scenario="s",
+        )
+    )
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    expected = [2, 2, 1] * 3
+    assert sizes == expected
+    assert [call["external_step_sizes"] for call in stack.processor.calls] == [
+        expected[i : i + interval] for i in range(0, len(expected), interval)
+    ]
+    # Allow one copy of the plan and one of each emitted step, regardless of the number of saves.
+    assert sizes.copied <= 2 * len(sizes)
+
+
+@pytest.mark.unit
 def test_a_save_interval_trains_each_run_of_steps_as_its_own_rollout_and_checkpoint(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     job = TrainingJob(
@@ -455,6 +498,30 @@ def test_each_rollout_of_a_job_records_the_schedule_progress_up_to_it(tmp_path, 
 
     progress = [SlimeStart.read(Path(checkpoint.path)).schedule_state for checkpoint in status.checkpoints]
     assert progress == [LearningRateScheduleState(WARMUP, 1), LearningRateScheduleState(WARMUP, 2)]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("saved", [False, True])
+def test_a_finite_reward_mean_survives_an_interrupted_sft_save(tmp_path, stacks, saved) -> None:
+    jobs = tmp_path / "reef-jobs" / "job-0"
+    write_json(
+        jobs / "job.json",
+        {
+            "scenario": "s",
+            "start": str(tmp_path / "reef-starts" / "base"),
+            "data": submitted_data(batch_for(0, rewards=(1e308, 1e308))),
+            "parameters": parameters("sft"),
+        },
+    )
+    write_json(jobs / ROLLOUT_FILE, {"rollout_id": 0, "step": 2})
+    if saved:
+        (tmp_path / "hf" / "0").mkdir(parents=True)
+        (tmp_path / "megatron" / "iter_0000000").mkdir(parents=True)
+    stack = stacks(tmp_path, start_rollout_id=int(saved))
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    assert len(stack.group.train_calls) == int(not saved)
+    assert read_json(stack.storage._record_path(0))["reward"] == 1e308
 
 
 @pytest.mark.unit
@@ -1213,7 +1280,7 @@ def test_a_schedule_advances_by_optimizer_steps_and_continues_after_a_restart(tm
 @pytest.mark.parametrize(
     ("rank_counts", "accepted"), [((1, 1), True), ((2, 1), False), ((1, None), False), ((1,), False)]
 )
-def test_recipe_progress_requires_one_matching_update_count_per_actor_rank(tmp_path, stacks, rank_counts, accepted):
+def test_schedule_progress_requires_one_matching_update_count_per_actor_rank(tmp_path, stacks, rank_counts, accepted):
     stack = stacks(tmp_path)
     stack.group.world_size = 2
     stack.group.rank_metrics = [{} if count is None else {"_reef_optimizer_updates": count} for count in rank_counts]
@@ -2315,6 +2382,37 @@ def test_the_component_stamps_a_dotted_family_reference_for_the_workers() -> Non
 
 
 @pytest.mark.unit
+def test_bridge_keeps_the_actor_when_slime_recognizes_its_hf_weights(tmp_path: Path) -> None:
+    actor = tmp_path / "actor"
+    actor.mkdir()
+    (actor / "config.json").write_text('{"model_type": "qwen3"}')
+    reference = str(tmp_path / "reference")
+    args = SimpleNamespace(
+        megatron_to_hf_mode="bridge", load=str(actor), ref_load=reference, hf_checkpoint=str(actor), start_rollout_id=0
+    )
+    startup.use_megatron_bridge_first_start_load(args)
+    assert (args.load, args.ref_load, args.start_rollout_id) == (str(actor), reference, 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["bridge", "raw"])
+def test_reject_a_reference_substituted_for_an_explicit_actor_before_workers_start(tmp_path, build_calls, mode):
+    job, directory = first_job(tmp_path)
+    actor = tmp_path / "actor"
+    actor.mkdir()
+    (actor / "config.json").write_text('{"model_type": "unsupported"}')
+    args = build_calls["args"]
+    args.megatron_to_hf_mode = mode
+    args.hf_checkpoint = str(actor)
+    args.load = args.ref_load = str(tmp_path / "reference")
+    with pytest.raises(ValueError, match="explicit actor"):
+        start_slime_runner(
+            settings(f"--load={actor}", f"--hf-checkpoint={actor}", f"--ref-load={args.ref_load}"), job, directory
+        )
+    assert "start" not in build_calls["events"]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("resumable", "ref_load", "expected_load", "expected_rollout_id"),
     [
@@ -2529,3 +2627,241 @@ def test_sao_options_are_stripped_from_slimes_arguments_and_projected_onto_args(
     defaults = SimpleNamespace()
     spec.apply_driver_options(defaults, None)
     assert (defaults.sao_length_adaptive_lambda, defaults.sao_lambda_alpha) == (False, 1.5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("updates", [0, 1, 2])
+def test_recover_confirmed_updates_when_the_native_save_precedes_its_record(tmp_path, stacks, monkeypatch, updates):
+    stack = stacks(tmp_path, rank_metrics=[{"_reef_optimizer_updates": updates}])
+    job = TrainingJob(
+        "job-0",
+        "slime",
+        stack.component.base_start,
+        job_data_ref(batch_for(0)),
+        parameters("sft", WARMUP),
+        scenario="s",
+    )
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("stop after native save")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stack.storage, "complete", interrupt)
+        with pytest.raises(RuntimeError, match="stop after native save"):
+            stack.component.run(job, directory)
+    assert stack.group.saved == [(0, True)]
+    stack.component.close()
+
+    restarted = stacks(tmp_path, start_rollout_id=1)
+    plan = restarted.storage.validate_capacity()
+    assert not plan["blocked"], plan["reasons"]
+    metrics = restarted.component.run(job, directory)
+    assert metrics["resumed"] == 1
+    assert restarted.group.train_calls == []
+    (checkpoint,) = restarted.component.saved(directory)
+    assert SlimeStart.read(Path(checkpoint.path)).schedule_state == LearningRateScheduleState(WARMUP, updates)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("offset", [0, 1, 2, 3])
+def test_trajectory_input_offset_keeps_the_original_horizon(tmp_path, stacks, offset):
+    stack = stacks(tmp_path)
+    job = TrainingJob(
+        "job-0",
+        "slime",
+        stack.start,
+        job_data_ref(batch_for(0)),
+        {**parameters("sft"), "resume_step": offset, "save_interval": 1},
+        scenario="s",
+    )
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    if offset > 2:
+        with pytest.raises(ValueError, match="exceeds"):
+            stack.component.run(job, directory)
+        assert not stack.group.train_calls
+        return
+    metrics = stack.component.run(job, directory)
+    assert metrics["trained_steps"] == 2
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == list(range(offset + 1, 3))
+    assert [call["producing_artifact_ids"] for call in stack.processor.calls] == [
+        [f"artifact-{i}"] for i in range(offset, 2)
+    ]
+    assert len(stack.group.saved) == 2 - offset
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("invalid", [True, False, -1, 1.0, "1", None])
+def test_input_offset_requires_a_nonnegative_integer(tmp_path, stacks, invalid):
+    with pytest.raises(ValueError, match="resume_step"):
+        stacks(tmp_path).component.job_parameters({"objective": "sft", "resume_step": invalid})
+
+
+@pytest.mark.unit
+def test_offset_inside_an_interval_keeps_checkpoint_steps_separate_from_native_ids(tmp_path, stacks):
+    stack = stacks(tmp_path, start_rollout_id=7)
+    SlimeStart(6, None, {}, None).write(Path(stack.start))
+    job = TrainingJob(
+        "job-0",
+        "slime",
+        stack.start,
+        job_data_ref(batch_for(0, rewards=(1.0,) * 5)),
+        {**parameters("sft"), "resume_step": 1, "save_interval": 3},
+        scenario="s",
+    )
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    metrics = stack.component.run(job, directory)
+    assert metrics["trained_steps"] == 5
+    assert [item.step for item in stack.component.saved(directory)] == [3, 5]
+    assert [item["producing_artifact_ids"] for item in stack.processor.calls] == [
+        ["artifact-1", "artifact-2"],
+        ["artifact-3", "artifact-4"],
+    ]
+    assert stack.group.saved == [(7, True), (8, True)]
+
+
+@pytest.mark.unit
+def test_startup_samples_do_not_override_a_later_local_save(tmp_path, build_calls):
+    job, directory = first_job(tmp_path)
+    SlimeStart(None, None, {}, None, 49).write(Path(job.start))
+    actor = tmp_path / "actor"
+    actor.mkdir()
+    (actor / "config.json").write_text("{}")
+    args = build_calls["args"]
+    args.load = args.hf_checkpoint = str(actor)
+    args.ref_load = str(tmp_path / "reference")
+    args.megatron_to_hf_mode = "bridge"
+    first = start_slime_runner(settings(), job, directory)
+    try:
+        assert first.args.reef_startup_scheduler_samples == 49
+        assert first.args.load == str(actor)
+    finally:
+        first.close()
+    (tmp_path / "megatron" / "iter_0000007").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "megatron" / "latest_checkpointed_iteration.txt").write_text("7")
+    write_json(directory / ROLLOUT_FILE, {"step": 2, "rollout_id": 7})
+    resumed = start_slime_runner(settings(), job, directory)
+    try:
+        assert resumed.args.ckpt_step == 7
+        assert resumed.args.reef_startup_scheduler_samples is None
+    finally:
+        resumed.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("updates", [None, 0, 1])
+def test_continuing_an_input_plan_cannot_reset_the_recipe_schedule(tmp_path, stacks, updates):
+    stack = stacks(tmp_path, rank_metrics=[{"_reef_optimizer_updates": 1}])
+    job, directory = first_job(tmp_path)
+    job = replace(job, parameters={**parameters("sft", WARMUP), "resume_step": 1})
+    if updates is None:
+        terminal = replace(job, parameters={**job.parameters, "resume_step": 2})
+        assert stack.component.run(terminal, directory)["trained_steps"] == 2
+        assert not stack.component.saved(directory)
+        with pytest.raises(ValueError, match="original recipe"):
+            stack.component.run(job, directory)
+        assert not stack.group.train_calls
+        return
+    state = LearningRateScheduleState(WARMUP, updates)
+    SlimeStart(None, None, {}, state, updates).write(Path(job.start))
+    stack.component.run(job, directory)
+    assert stack.worker_switch(0)["learning_rate_schedule_state"] == state.to_dict()
+    (saved,) = stack.component.saved(directory)
+    assert saved.step == 2
+    assert saved.metrics["learning_rate"] == pytest.approx(WARMUP.learning_rate(updates))
+    assert SlimeStart.read(Path(saved.path)).schedule_state == state.advanced(1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("skip", [set(), {0, 2}])
+def test_fresh_trajectory_workers_replay_inputs_and_confirmed_schedule(tmp_path, stacks, monkeypatch, skip):
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+    from reef.train.slime_backend.single_job import SaveRoot
+
+    data = batch_for(0, rewards=(1.0,) * 49)
+
+    def attempt(name, offset, stop, progress):
+        stack = stacks(tmp_path / name, global_batch_size=16)
+        root = SaveRoot(stack.root, stack.storage.megatron_root)
+        start = root.write_base_start(schedule_progress=progress)
+        samples = SlimeStart.read(start).scheduler_samples or 0
+        train = stack.group.async_train
+        save = stack.group.save_model
+
+        def train_step(*args, **kwargs):
+            nonlocal samples
+            index = offset + len(stack.group.train_calls)
+            applied = int(index not in skip)
+            stack.group.rank_metrics = [{"_reef_optimizer_updates": applied}]
+            [size] = stack.processor.calls[-1]["external_step_sizes"]
+            samples += size * applied
+            return train(*args, **kwargs)
+
+        def checkpoint(rollout_id, force_sync):
+            save_scheduler_progress(root.megatron_root, rollout_id, samples)
+            save(rollout_id, force_sync)
+
+        monkeypatch.setattr(stack.group, "async_train", train_step)
+        monkeypatch.setattr(stack.group, "save_model", checkpoint)
+        monkeypatch.setattr(stack.component, "stopping", lambda directory: offset + len(stack.group.saved) == stop)
+        options = {
+            **parameters("sft", WARMUP),
+            "save_interval": 1,
+            "resume_step": offset,
+            "scheduling": {"remainder": "partial"},
+        }
+        job = TrainingJob("job", "slime", str(start), job_data_ref(data), options, scenario="s")
+        directory = stack.component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+        assert stack.component.run(job, directory)["trained_steps"] == stop
+        trace = []
+        for call, item in zip(stack.processor.calls, stack.component.saved(directory), strict=True):
+            rollout_id = SlimeStart.read(Path(item.path)).rollout_id
+            progress = root.schedule_progress(rollout_id)
+            trace.append((item.step, call["producing_artifact_ids"], item.metrics.get("learning_rate"), progress))
+        return trace, progress
+
+    expected, end = attempt("reference", 0, 4, None)
+    assert end["scheduler_samples"] == 49 - 16 * len(skip)
+    assert end["schedule_state"]["completed_steps"] == 4 - len(skip)
+    assert [len(row[1]) for row in expected] == [16, 16, 16, 1]
+    progress = None
+    actual = []
+    for offset in range(5):
+        trace, progress = attempt(str(offset), offset, min(offset + 1, 4), progress)
+        actual.extend(trace)
+    assert actual == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["bridge", "raw"])
+@pytest.mark.parametrize("samples", [0, 49])
+def test_startup_schedule_refuses_slime_fallback_to_the_reference(tmp_path, build_calls, mode, samples):
+    job, directory = first_job(tmp_path)
+    SlimeStart(None, None, {}, None, samples).write(Path(job.start))
+    args = build_calls["args"]
+    args.megatron_to_hf_mode = mode
+    args.load = args.ref_load = str(tmp_path / "reference")
+    args.hf_checkpoint = str(tmp_path / "actor")
+    Path(args.load).mkdir()
+    (Path(args.load) / "config.json").write_text("{}")
+    with pytest.raises(ValueError, match="startup schedule"):
+        start_slime_runner(settings(), job, directory)
+    assert "start" not in build_calls["events"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("source", ["missing", "tracker", "iter_0000007"])
+def test_startup_schedule_requires_an_hf_actor(tmp_path, source):
+    actor = tmp_path / source
+    actor.mkdir()
+    if source != "missing":
+        (actor / "config.json").write_text("{}")
+    if source == "tracker":
+        (actor / "latest_checkpointed_iteration.txt").write_text("7")
+    args = start_args(tmp_path, load=str(actor), hf_checkpoint=str(actor))
+    with pytest.raises(ValueError, match="startup schedule"):
+        startup.set_startup_schedule(args, 0)

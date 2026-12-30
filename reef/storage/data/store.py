@@ -289,6 +289,14 @@ class DataStore(ABC):
     @abstractmethod
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem: ...
 
+    def deactivate_many(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+        """Atomically withdraw items from every live index, retaining their original rows and sequences."""
+        raise NotImplementedError("this store cannot deactivate items")
+
+    def read_reference(self, owner: str, item_id: str) -> StoredItem | None:
+        """Resolve a historical reference. Never use for admission, enumeration or training."""
+        return self.read(owner, item_id)
+
     @abstractmethod
     def delete(self, owner: str, item_id: str) -> bool: ...
 
@@ -510,7 +518,8 @@ class DataStore(ABC):
         purge the items deleted ``DELETED_ITEM_TTL_SECONDS`` ago or earlier."""
         now = time.time()
         self.job_directories.delete_unused(now - self.job_directories.ttl_seconds)
-        self.deleted_items.purge_before(now - DELETED_ITEM_TTL_SECONDS)
+        if self.deleted_items.lifecycle is None:
+            self.deleted_items.purge_before(now - DELETED_ITEM_TTL_SECONDS)
 
     #: The job data directories of the store.
     job_directories: JobDirectories

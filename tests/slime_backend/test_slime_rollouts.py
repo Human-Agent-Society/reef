@@ -13,6 +13,8 @@ import json
 import math
 import os
 import re
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -431,6 +433,19 @@ def test_calls_that_do_not_assemble_are_a_removed_sample(tmp_path) -> None:
 
 
 @pytest.mark.unit
+def test_importing_job_validation_does_not_load_the_harbor_loop_workers() -> None:
+    # Other tests already use the workers. Check the startup path in a fresh interpreter.
+    script = """
+import sys
+import reef.train.slime_backend.jobs
+
+assert "reef.harness.harbor.event_loops" not in sys.modules
+assert "litellm" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=120)
+
+
+@pytest.mark.unit
 def test_a_session_lets_a_lab_of_its_own_run_trials_on_several_loops(tmp_path, monkeypatch) -> None:
     # A lab of the deployment can run Harbor's trials without reef-eval's lab, which installs the same objects.
     monkeypatch.setattr(DockerEnvironment, "_image_build_locks", {})
@@ -544,7 +559,7 @@ def test_a_job_without_an_agent_runs_terminus_2_that_ends_at_a_full_context_and_
     # Without summarization, a full context raises Harbor's context error, which the agent's run turns into its end.
     assert "name" not in default_agent and default_agent["kwargs"]["enable_summarize"] is False
     assert default_agent["model_name"] == "openai//models/m"
-    # The class is the harness's own, so training imports no part of the task generator.
+    # The class is the harness's own.
     agent_class = import_class(default_agent["import_path"])
     assert agent_class is ContextEndedTerminus2 and issubclass(agent_class, Terminus2)
     # A named agent keeps its own configuration, and with it its own handling of a full context.

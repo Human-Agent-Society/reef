@@ -1,4 +1,4 @@
-"""Trajectory and task samples. Generator requests and rollout results live in ``generator``."""
+"""Trajectory and task samples. The result of a task rollout lives in ``generator``."""
 
 from __future__ import annotations
 

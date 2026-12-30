@@ -3,7 +3,7 @@
 A plugin setting is either ``"package.module:ClassName"`` or a mapping with
 ``module`` (that reference) and an optional ``config`` mapping. The class must
 inherit the plugin's abstract base class. Loading a setting imports and checks
-the class only; the recipe builds the plugin later with the class method
+the class only; its owner builds the plugin later with the class method
 ``from_config``, so loading configuration allocates nothing.
 
 Each plugin base declares its own ``from_config`` with the arguments that
@@ -33,8 +33,6 @@ from reef.core.errors import ConfigError
 
 # Resolve stored class paths only at import. Changing the stored parameters can change a retry's job ID.
 OLDER_PLUGIN_CLASSES = {
-    "reef.core.reports:ScoredRolloutReport": "reef.core.reports.scored_rollout:ScoredRolloutReport",
-    "reef.core.reports:TeacherContextReport": "reef.core.reports.teacher_context:TeacherContextReport",
     "reef.evaluation.harness:ComparePolicy": "reef.evaluation.harness.policy:ComparePolicy",
     "reef.evaluation.harness:EvaluationPolicy": "reef.evaluation.harness.policy:EvaluationPolicy",
     "reef.evaluation.harness:FloorPolicy": "reef.evaluation.harness.policy:FloorPolicy",

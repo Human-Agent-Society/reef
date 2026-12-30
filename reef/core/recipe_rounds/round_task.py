@@ -163,6 +163,8 @@ def write_round_task(
     network: RoundNetwork,
     destination: Path,
     carried: Mapping[PurePosixPath, Path] | None = None,
+    *,
+    image: str | None = None,
 ) -> RoundTask:
     """Write the Harbor task of one round of the recipe in ``recipe_directory`` to the new directory ``destination``.
 
@@ -176,7 +178,8 @@ def write_round_task(
       container, and collects the ``carry`` paths after the round.
 
     ``carried`` maps each ``carry`` path that the previous round left to its copy on this machine; a path the
-    manifest does not carry is refused. ``destination`` must not exist.
+    manifest does not carry is refused. ``image`` names an image that the runner builds from ``environment/`` before
+    Harbor starts; without it, Harbor builds one. ``destination`` must not exist.
     """
     if destination.exists():
         raise RoundTaskError(f"the round task directory {destination} already exists")
@@ -212,12 +215,15 @@ def write_round_task(
     (destination / "instruction.md").write_text(
         f"Run round {context.round} of the recipe {manifest.name} {manifest.version}.\n"
     )
-    (destination / "task.toml").write_text(tomli_w.dumps(task_config(manifest, context, network)))
+    (destination / "task.toml").write_text(tomli_w.dumps(task_config(manifest, context, network, image)))
     return RoundTask(destination, manifest.tests is not None)
 
 
-def task_config(manifest: RecipeManifest, context: RoundContext, network: RoundNetwork) -> dict[str, object]:
-    """The ``task.toml`` of a round, as a TOML table."""
+def task_config(
+    manifest: RecipeManifest, context: RoundContext, network: RoundNetwork, image: str | None = None
+) -> dict[str, object]:
+    """The ``task.toml`` of a round, as a TOML table. Both containers of the round start from ``image`` when it is
+    given, and Harbor builds none."""
 
     def script_env(root: str, token_variable: str) -> dict[str, str]:
         return {
@@ -233,6 +239,8 @@ def task_config(manifest: RecipeManifest, context: RoundContext, network: RoundN
         "storage_mb": manifest.environment.storage_mb,
     }
     environment = network.policy() | {key: value for key, value in resources.items() if value is not None}
+    if image is not None:
+        environment["docker_image"] = image
     src_env = script_env("/solution", SRC_TOKEN_VARIABLE) | {name: f"${{{name}}}" for name in manifest.src.secrets}
     # The tests' token opens no model call, so only src gets the addresses.
     src_env["REEF_MODELS_URL"] = network.models_url

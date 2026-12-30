@@ -41,7 +41,6 @@ from reef.control.api.app import get_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.scenario_files import artifact_directory
-from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.rounds.loop import RoundActivation, RoundLoop
 from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.scenario.live_objects import LiveObjects, close_runtimes, scenario_components
@@ -53,6 +52,7 @@ from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.store_changes import ROUNDS_PER_READ, StoreChanges, StoreChangesWatcher
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
+from reef.core.errors import DeployConfigError
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
@@ -793,9 +793,9 @@ def test_the_inference_service_serves_an_activated_artifact_without_a_training_c
     runtimes: list[StubInferenceRuntime] = []
     build_runtime = LocalServingFactory.__call__
 
-    def keep_runtime(factory, config, model_path, recipe_config, environ):
+    def keep_runtime(factory, config, model_path, environ):
         # The deployment names no model, and the stub runtime serves one: the model of the facts' default start.
-        runtimes.append(build_runtime(factory, config, model_path or "stub", recipe_config, environ))
+        runtimes.append(build_runtime(factory, config, model_path or "stub", environ))
         return runtimes[-1]
 
     monkeypatch.setattr(LocalServingFactory, "__call__", keep_runtime)
@@ -840,9 +840,9 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
     training = {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state"), "lora-rank": 16}}
     inference = {"backend": "sglang", "num-gpus": 2, "remote": {"url": "https://gpu.example"}}
     deployment = weight_settings(tmp_path, training, inference)
-    from reef.deploy.server import startup_recipes
+    from reef.deploy.server import startup_objects
 
-    live = startup_recipes.deployment_objects(deployment, {}, runs_training=False)
+    live = startup_objects.deployment_objects(deployment, {}, runs_training=False)
     try:
         assert built == [] and live.training_component is None
         assert isinstance(live.training_facts, TinkerFacts)
@@ -872,7 +872,7 @@ def test_live_objects_hold_the_facts_of_the_training_backend_with_or_without_its
     assert facts_alone.job_components() == ()
     with pytest.raises(TypeError, match="training must be a TrainingComponent or TrainingBackendFacts"):
         LiveObjects(training=object())  # type: ignore[arg-type]
-    with pytest.raises(RecipeConfigError, match="inference runtime"):
+    with pytest.raises(DeployConfigError, match="inference runtime"):
         scenario_components(LiveObjects(training=LocalFacts()))
     from_facts = scenario_components(LiveObjects(runtime=runtime(), training=LocalFacts()))
     from_component = scenario_components(live_objects())

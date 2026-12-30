@@ -19,12 +19,12 @@ from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import TaskReads, TaskStorage
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore
 from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.records import AppendResult, RecordStore
 from reef.storage.scenario.samples import SampleStore, TrainingState
+from reef.storage.scenario.state_documents import StateStorage, StateStorageReads
 
 
 class ScenarioStoreConflictError(ReefError):
@@ -127,11 +127,10 @@ class ScenarioStore(ABC):
 
     @property
     @abstractmethod
-    def tasks(self) -> TaskStorage:
-        """Opens the generated task stores of this scenario.
+    def states(self) -> StateStorage:
+        """Opens the stores of state documents of this scenario.
 
-        The stores close
-        with this session. They survive a restart if ``durable`` is true.
+        The stores close with this session. They survive a restart if ``durable`` is true.
         """
 
     @property
@@ -205,9 +204,9 @@ class ScenarioStorage(ABC):
     shared resources only; sessions remain owned by their scenarios.
 
     Every piece of per-scenario state that Reef owns goes through this
-    interface: records, commits, task stores, training state and evaluations through sessions, settings
-    through ``read_settings``, ``write_settings`` and ``advance_owner_change``. ``task_reads`` and ``append_record``
-    serve a caller that needs the task stores or the records alone, once. Archiving a scenario
+    interface: records, commits, state documents, training state and evaluations through sessions, settings
+    through ``read_settings``, ``write_settings`` and ``advance_owner_change``. ``state_reads`` and ``append_record``
+    serve a caller that needs the state documents or the records alone, once. Archiving a scenario
     retires all of it. Reef keeps scenarios in SQLite or PostgreSQL (``storage.record_backend``).
     """
 
@@ -246,12 +245,12 @@ class ScenarioStorage(ABC):
         that ``archive`` archived, so that no late writer makes a new store of a deleted scenario."""
 
     @contextmanager
-    def task_reads(self, scenario: str) -> Iterator[TaskReads]:
-        """The reads of the task stores of ``scenario``, valid until the block ends. Each block reads the stored
-        state, and fails as ``open`` does. The default opens a session; a storage that reads the stores without one
+    def state_reads(self, scenario: str) -> Iterator[StateStorageReads]:
+        """The reads of the state documents of ``scenario``, valid until the block ends. Each block reads the stored
+        state, and fails as ``open`` does. The default opens a session; a storage that reads the documents without one
         overrides it."""
         with closing(self.open(scenario)) as session:
-            yield session.tasks
+            yield session.states
 
     def append_record(self, record: AgentRecord) -> AppendResult:
         """Append ``record`` to the records of its scenario (``RecordStore.append_result``), and fail as ``open``

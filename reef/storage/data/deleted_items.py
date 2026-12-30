@@ -15,12 +15,30 @@ from reef.core.work.data import MAX_QUERY_LIMIT, ItemKind
 from reef.storage.data.items import DeletedItem, StoredItem
 
 
+class ItemLifecycle(ABC):
+    """A deployment's policy for control-plane removal. Install before starting service workers.
+
+    With a policy, store.delete and store.delete_many permanently remove live rows, inactive IDs stay
+    reserved, and maintenance leaves reclamation to the deployment. Without one the legacy API is unchanged.
+    """
+
+    @abstractmethod
+    def archive(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+        """Withdraw items atomically, returning their metadata for scenario synchronization."""
+
+    @abstractmethod
+    def purge_at(self, item: DeletedItem) -> float | None:
+        """The scheduled purge time, or None when no automatic purge is scheduled."""
+
+
 class DeletedItems(ABC):
     """The deleted items of the owners of one data store (``DataStore.deleted_items``).
 
     Each operation names its owner, except ``purge_before``, which works across owners. An invalid owner, kind,
     cursor or limit is a ``ValueError``.
     """
+
+    lifecycle: ItemLifecycle | None = None
 
     @abstractmethod
     def page(

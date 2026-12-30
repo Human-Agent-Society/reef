@@ -97,16 +97,15 @@ Shared building blocks that the layers above use.
     It also provides web server setup, authentication, CORS and error responses.
   - `work/`: internal messages and queue declarations, grouped by domain. `queue.py` defines work items,
     kinds and contracts. Data and the service reference share the index in `catalog.py`.
-  - `reports/`: shared report subclasses.
   - `tasks/`: data types of Harbor tasks.
   - `recipe_rounds/`: a recipe directory in the format `reef.recipe/1`: its manifest, the JSON Schema of the
     reports that it takes, the Harbor task of one round, and the result of the round's tests.
   - `trajectory/`: agent trajectories in ATIF, and the rules that link and render them.
 - **`protocol/`**: learning contracts for recipes and algorithms. These modules import only each other
-  and the standard library. `records.py` describes recorded requests. `reports.py` defines
-  the `Report` base class, its validation rules and its schema.
+  and the standard library. `records.py` describes recorded requests. `reports.py` holds
+  the rules that every report keeps.
   - `evaluation/`: rollout scores, paired comparisons and acceptance rules.
-  - `samples/`: trajectories, tasks, and generator inputs and outputs.
+  - `samples/`: trajectories, tasks, and the results of task rollouts.
   - `training/`: input selectors, requests, job data and outcomes.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
   - `scenario/`: commit records, recovery and record access for one scenario.

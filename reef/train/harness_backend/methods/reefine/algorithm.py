@@ -36,8 +36,7 @@ class ReefineMethod(HarnessAlgorithm):
     """Reefine's job: a request answered with a change, or one skill learned from the job's failing traces.
 
     Values: ``trial_timeout_s`` > 0 bounds each trial of the coding agent. It
-    is the one key of the method's config (``parameters.algorithm_options`` of a training request, or
-    ``evolution.method.config`` of a recipe file).
+    is the one key of the method's config (``parameters.algorithm_options`` of a training request).
     The method runs the deployment's coding agent (``runs_agent``) on a
     request job on pi, and answers every request with the served model's
     text when the deployment configures no agent (``runs_without_agent``).
@@ -59,7 +58,7 @@ class ReefineMethod(HarnessAlgorithm):
     def from_config(cls, config: Mapping[str, Any]) -> Self:
         if "multimodal" in config:
             raise PluginConfigError(
-                "evolution.method.config.multimodal is a setting of the deployment, not of the recipe: remove it, and "
+                "algorithm_options.multimodal is a setting of the deployment, not of the job: remove it, and "
                 "set harness.multimodal in the deployment file"
             )
         unknown = sorted(str(key) for key in config if key != "trial_timeout_s")

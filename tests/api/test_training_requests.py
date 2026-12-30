@@ -789,46 +789,38 @@ def test_a_trainer_skips_a_failed_request_instead_of_submitting_it_again(tmp_pat
         assert [source_record_id(sample) for sample in component.submitted[-1].data.read().samples] == ["a"]
 
 
-def test_the_evaluation_collects_the_prompts_of_the_samples_that_each_request_names(tmp_path, open_dispatcher):
+def test_each_harness_job_gets_the_samples_that_its_request_names(tmp_path, open_dispatcher):
     calls = []
 
     def method(workspace, services):
         calls.append(asked(workspace))
 
-    jobs, live = harness_jobs(tmp_path, method, evaluation={"collect_failures": True})
+    jobs, live = harness_jobs(tmp_path, method)
     dispatcher = open_dispatcher(live)
     create_harness_scenario(dispatcher, "s")
 
-    def evaluation_rows():
-        """Each step's traces, its evaluation's task count (the seed task and the collected ones) and whether it
-        answered a request, newest first."""
+    def job_rows():
+        """Each step's count of traces and whether it answered a request, newest first."""
         rows = catalog(dispatcher.lifecycle.registry.get_or_create("s"))
-        return [
-            (metrics["traces"], metrics["evaluation_task_count"], "training_request" in metrics)
-            for row in rows
-            if (metrics := row.get("metrics"))
-        ]
+        return [(metrics["traces"], "training_request" in metrics) for row in rows if (metrics := row.get("metrics"))]
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher))) as client:
-            # The step takes the sample that the request names and collects its prompt.
             upload(dispatcher, "fails-1", "fails-2", "fails-3")
             selection = {"parameters": jobs.parameters, **select_set(dispatcher, "fails1", "fails-1")}
             body = {"agent_record_id": "ask-1", **selection, **train_body("do it")}
             response = await client.post("/reef/train", headers={"x-reef-scenario": "s"}, json=body)
             assert response.status == 200, await response.text()
-            assert await asyncio.to_thread(became_true, lambda: len(evaluation_rows()) == 1)
+            assert await asyncio.to_thread(became_true, lambda: len(job_rows()) == 1)
             assert calls == [("do it", ("fails-1",))]
-            assert evaluation_rows() == [(1, 2, True)]
-            # The next request step takes the two samples that it names and grows the evaluation on top of the
-            # collected one.
+            assert job_rows() == [(1, True)]
             selection = {"parameters": jobs.parameters, **select_set(dispatcher, "fails2", "fails-2", "fails-3")}
             body = {"agent_record_id": "ask-2", **selection, **train_body("again")}
             response = await client.post("/reef/train", headers={"x-reef-scenario": "s"}, json=body)
             assert response.status == 200, await response.text()
-            assert await asyncio.to_thread(became_true, lambda: len(evaluation_rows()) == 2)
+            assert await asyncio.to_thread(became_true, lambda: len(job_rows()) == 2)
             # Newest first: the second request step's row, then the first one's.
-            assert evaluation_rows() == [(2, 4, True), (1, 2, True)]
+            assert job_rows() == [(2, True), (1, True)]
             assert calls[1] == ("again", ("fails-2", "fails-3"))
 
     asyncio.run(run())

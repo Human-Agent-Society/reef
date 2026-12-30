@@ -58,7 +58,7 @@ DEFAULT_CRITIC_STEPS_PER_ACTOR = 2
 
 @dataclass(frozen=True)
 class SaoSettings:
-    """SAO's options, parsed from the ``--sao-*`` flags, which a recipe file sets in the job parameter
+    """SAO's options, parsed from the ``--sao-*`` flags, which a training request sets in the job parameter
     ``algorithm_options``.
 
     Values: ``length_adaptive_lambda`` and ``freeze_critic_attention`` are bools; ``lambda_alpha`` and

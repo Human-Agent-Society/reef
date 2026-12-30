@@ -1,5 +1,5 @@
 """The round script of the continual environments recipe directory, run as Reef runs it: the sessions that go to the
-generation service, the checks of its tasks, and the jobs that train them, as the recipe classes do it."""
+generation service, the checks of its tasks, and the jobs that train them."""
 
 from __future__ import annotations
 

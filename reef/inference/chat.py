@@ -240,7 +240,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         self._tool_call_parser = tool_call_parser.strip() if tool_call_parser else None
         # Sampling values applied when the client omits a parameter. Native
         # generate routes have engine defaults (temperature 1.0), NOT the
-        # model generation_config the chat endpoint would use — a recipe
+        # model generation_config the chat endpoint would use — a deployment
         # that reproduces a reference run pins its effective temperature
         # here (e.g. OpenClaw-RL: 0.6/0.95/20).
         self._sampling_defaults = dict(sampling_defaults or {})

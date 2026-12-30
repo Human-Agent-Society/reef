@@ -20,6 +20,7 @@ from reef.harness.adapters.descriptor import (
     ADAPTER_KEYS,
     ENTRY_POINT_GROUP,
     INSTALL_KINDS,
+    INSTALL_OVERRIDE_PATTERN,
     WHOLE_FILE_KEY,
     AdapterDescriptor,
     AdapterLayer,
@@ -365,6 +366,13 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         isinstance(extra, str) and _INSTALL_EXTRA_PATTERN.fullmatch(extra) for extra in extras
     ):
         raise DescriptorError(f"{where} install 'extras' must be a list of names of optional dependency groups")
+    overrides = raw.get("overrides", [])
+    if overrides and kind != "git":
+        raise DescriptorError(f"{where} install 'overrides' is only for the git kind")
+    if not isinstance(overrides, list) or not all(
+        isinstance(spec, str) and INSTALL_OVERRIDE_PATTERN.fullmatch(spec) for spec in overrides
+    ):
+        raise DescriptorError(f"{where} install 'overrides' must be a list of versioned package requirements")
     packages = raw.get("packages", [])
     commands = raw.get("commands", {})
     if (packages or commands) and kind != "npm":
@@ -394,6 +402,7 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         packages=tuple(packages),
         commands=dict(commands),
         extras=tuple(extras),
+        overrides=tuple(overrides),
     )
 
 

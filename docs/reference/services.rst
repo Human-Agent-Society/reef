@@ -124,7 +124,7 @@ data
 
 Stores the data items of each user: uploads, imports and exports, sets and collections. It also answers the read routes of each scenario.
 
-- **HTTP:** The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files, the scenario read routes and the recipe snapshot and command queue. Split services use the optional REST APIs under ``/internal/v1``.
+- **HTTP:** The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files and the scenario read routes. Split services use the optional REST APIs under ``/internal/v1``.
 - **Takes work from:** `data`_
 - **Adds work to:** `data`_, `data_sync`_
 - **Stores:**
@@ -134,7 +134,7 @@ Stores the data items of each user: uploads, imports and exports, sets and colle
   - artifact repository: reads artifact files
 
 - **What a recipe adds:** Nothing.
-- **Control lease:** No control lease. Queuing a recipe command does not wait for Control. Data writes that sync a scenario wait up to 30 seconds for Control.
+- **Control lease:** No control lease. Data writes that sync a scenario wait up to 30 seconds for Control.
 - **Scaling:** Any number of replicas.
 
 harness
@@ -563,6 +563,7 @@ Metadata keys:
 - ``retry_stop_reason``: on the first rollout item and each rollout item that a retry of a decided stop ran again, the stop reason that left unstarted rollouts waiting for a resume; false or missing otherwise (defaults to failure_stop when RETRY_STOP_METADATA is set). Control writes it, reads it, and sets it to false on a resume.
 - ``failure_cause``: {attempt, cause}: the last attempt, from 1, that failed with a known cause, and the cause, a name of ROLLOUT_FAILURE_CAUSES; the evaluation worker sets it in the change that fails the attempt, and control reads it for a failed rollout whose last attempt is that attempt and that control did not end for lost rollouts.
 - ``agent_calls``: an object of each attempt, as a decimal string, to the number of agent calls that it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls check them against it (agent_calls_kept).
+- ``attempts``: an object of each ended attempt, as a decimal string from 1, to its RolloutAttempt JSON object ({outcome, error, cause, score, trial_exception, started_at, ended_at}); the evaluation worker writes it when an attempt fails or is given back, control archives a final attempt before retrying or resuming it, and evaluation reads expose per-attempt outcomes.
 - ``sandbox_requeue_count``: number of times the worker requeued this rollout at the sandbox provider's request without consuming a retry. Defaults to 0.
 - ``sandbox_stop_record``: provider record used to stop the attempt's sandboxes and confirm they are gone before the rollout runs again. Null or absent when no stop is pending.
 
@@ -759,6 +760,51 @@ Run one attempt of one round of a recipe run as a Harbor trial: src, then the te
        the decision of the tests (``RoundCheckResult``), or null for a recipe without tests or a failed round.
    ``carry`` : string or null
        the base64 of the gzip tar of the files that the round carries to the next, at most ``MAX_CARRY_CHARACTERS`` characters; null when it carries none.
+   ``output`` : object
+       the end of what each script printed (``RoundOutput``), at most ``MAX_OUTPUT_BYTES`` bytes for each script, also of a failed round. Left out when Harbor stored none.
+
+``recipe_round_isolated`` items
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Run one attempt of one round, as recipe_round, in a cloud sandbox of its own: only a worker with sandbox.recipe-rounds takes it.
+
+**Payload**
+
+.. container:: config
+
+   ``run_id`` : string
+       the ID of the recipe run, 32 lowercase hexadecimal digits.
+   ``round`` : integer
+       the round, from 0.
+   ``attempt`` : integer
+       the attempt of the round, from 1.
+   ``source`` : string
+       the SHA-256 of the recipe source that holds the recipe directory, as 64 lowercase hexadecimal digits.
+   ``config`` : object
+       the recipe's config with the run's config merged in.
+   ``start_artifact`` : string or null
+       the training start when the attempt opens: the artifact that a training without ``train_from`` continues, also when it does not serve; null while the runtime has none.
+   ``serving_artifact`` : string or null
+       the active artifact when the attempt opens, also while its runtime is stopped; null while the scenario has none.
+   ``history`` : list of object
+       a summary of each earlier decided round, in increasing order of ``round`` (``RoundSummary``, with its metrics and reason).
+   ``carry`` : string or null
+       the base64 of the gzip tar of the files that the previous round carried, at most ``MAX_CARRY_CHARACTERS`` characters; null when it carried none.
+   ``expires_at`` : integer
+       the Unix time in whole seconds after which the round's tokens open nothing.
+
+**Result**
+
+.. container:: config
+
+   ``error`` : string or null
+       why the round failed: ``src`` exited with an error, or Harbor ran no trial; null when ``src`` ran to its end.
+   ``check`` : object or null
+       the decision of the tests (``RoundCheckResult``), or null for a recipe without tests or a failed round.
+   ``carry`` : string or null
+       the base64 of the gzip tar of the files that the round carries to the next, at most ``MAX_CARRY_CHARACTERS`` characters; null when it carries none.
+   ``output`` : object
+       the end of what each script printed (``RoundOutput``), at most ``MAX_OUTPUT_BYTES`` bytes for each script, also of a failed round. Left out when Harbor stored none.
 
 ``scenario_deletes``
 ~~~~~~~~~~~~~~~~~~~~

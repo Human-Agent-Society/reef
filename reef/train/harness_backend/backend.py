@@ -6,8 +6,8 @@ component (``reef.train.harness_backend.component``):
 ``prepare_job``
     Read the head tree, which the job names, and the job's evaluation tasks.
     The job data is the job's material: the traces of
-    traffic, and on an offline job the train tasks, which the job rolls
-    out on the head tree first. Write them to a fresh ``Workspace``, then
+    traffic, and the train tasks of a job that names tasks, which the job
+    rolls out on the head tree first. Write them to a fresh ``Workspace``, then
     ``propose`` runs the method in it:
 
     1. Call ``HarnessAlgorithm.run`` once with the job's services, and keep its
@@ -25,7 +25,7 @@ component (``reef.train.harness_backend.component``):
     ``HarnessTaskEvaluator`` (``reef.evaluation.harness``), which reuses
     the scores the history holds.
 ``settle_job``
-    Fold the decision into the state and the history. A selected tree is
+    Add the decision to the history. A selected tree is
     the job's kept tree: an ``Artifact.local`` of its source tree, which the
     component saves as the job's checkpoint and the scenario committer stores
     as a git commit. The scenario's activation rule
@@ -50,7 +50,6 @@ from reef.core.evaluation.selection import EvaluationResult, SelectionDecision, 
 from reef.core.requirements import merge_requires
 from reef.evaluation.harness.evaluator import HarnessCandidate, HarnessCandidateEvaluator, HarnessTaskEvaluator
 from reef.evaluation.harness.history import DecisionRecord, History, RunRecord
-from reef.evaluation.harness.tasks import EvaluationTasks
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree.checks import clip_record_text, clip_record_value, directive_shaped, secret_shaped
@@ -66,12 +65,11 @@ from reef.train.harness_backend.job_values import ArtifactTextFiles, PreparedHar
 from reef.train.harness_backend.multimodal import MultimodalSettings
 from reef.train.harness_backend.records import CALLS_FILE, JobRecord
 from reef.train.harness_backend.services import JobServices
-from reef.train.harness_backend.settings import JobLimits
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import JobOutput, Workspace
 from reef.train.types.results import TrainingCommit
 
-#: The phases of a running job, in order; only an offline job, which rolls out train tasks, has the first.
+#: The phases of a running job, in order; only a job that rolls out train tasks has the first.
 JOB_PHASES = ("running tasks", "proposing", "evaluating")
 
 
@@ -81,7 +79,7 @@ class JobProgress:
 
     Values: ``request_id`` names the request the job answers, ``None``
     for a job without one. ``phase`` is one of
-    ``JOB_PHASES``: ``"running tasks"`` while an offline job runs the head
+    ``JOB_PHASES``: ``"running tasks"`` while a job runs the head
     tree on its train tasks, ``"evaluating"`` while the evaluation's
     tasks run, and ``"proposing"`` at any other time from the moment the
     job claims its record directory until a candidate exists.
@@ -144,9 +142,8 @@ class HarnessBackend(HarnessCandidateEvaluator):
     subclass the backend. ``models`` are the scenario's model bindings for every job. ``agent`` is the
     deployment's coding agent, ``None`` when it configured none or the method
     does not run it. ``multimodal`` is the deployment's multimodal gateway
-    settings, ``None`` for none. ``evaluator`` is ``None`` when the deployment configured
-    no scorer; then no task runs. ``task_directories`` says
-    that the tasks are Harbor task directories.
+    settings, ``None`` for none. ``evaluator`` is ``None`` when the job has
+    no scorer; then no task runs. ``tasks`` are the evaluation tasks of a job that names none.
     Purpose: ``HarnessTrainingComponent.build_backend`` makes one per scenario
     component; the harness training component (``reef.train.harness_backend.component``) runs each job.
     """
@@ -158,12 +155,10 @@ class HarnessBackend(HarnessCandidateEvaluator):
         method: HarnessAlgorithm,
         agent: AgentExecution | None,
         evaluator: HarnessTaskEvaluator | None,
-        tasks: EvaluationTasks,
+        tasks: tuple[str, ...],
         history: History,
         models: ModelBindings,
-        limits: JobLimits,
         records: JobRecord,
-        task_directories: bool,
         multimodal: MultimodalSettings | None = None,
     ) -> None:
         self.descriptor = descriptor
@@ -174,9 +169,7 @@ class HarnessBackend(HarnessCandidateEvaluator):
         self.tasks = tasks
         self.history = history
         self.models = models
-        self.limits = limits
         self.records = records
-        self.task_directories = task_directories
         # The selected tree of the job in flight, until the committer stored it.
         self.pending_artifact: Artifact | None = None
         #: Written by the training thread, read by the request page: each write is one assignment of a frozen value.
@@ -201,7 +194,7 @@ class HarnessBackend(HarnessCandidateEvaluator):
         seed_tasks: tuple[str, ...] | None = None,
     ) -> PreparedHarnessJob:
         """The candidate of job ``commit_number + 1``, or its skip, on ``head``. ``seed_tasks`` replaces the
-        evaluation's seed tasks for this job when it is set."""
+        evaluation tasks of the backend for this job when it is set."""
         self.progress = None
         self.failed_job = {}
         try:
@@ -228,28 +221,20 @@ class HarnessBackend(HarnessCandidateEvaluator):
         seed_tasks: tuple[str, ...] | None,
     ) -> PreparedHarnessJob:
         """The candidate of job ``step`` on ``head``, or the skip and its reason; ``seed_tasks`` as ``prepare_job``."""
-        # The job's material: the traces of traffic, and on an offline job the train tasks it rolls out.
+        # The job's material: the traces of traffic, and the train tasks that the job rolls out.
         samples = tuple(sample for sample in data.samples if isinstance(sample, TrajectorySample))
         train_tasks = tuple(str(sample.task_path) for sample in data.samples if isinstance(sample, TaskSample))
         metrics: dict[str, Any] = {"traces": len(samples)}
         if train_tasks:
             metrics["runs"] = len(train_tasks)
-        automatic = data.request is None
-        if automatic and self.limits.max_steps and step > self.limits.max_steps:
-            return skipped(state, metrics, f"step budget of {self.limits.max_steps} exhausted")
-        if automatic and self.limits.max_failure_streak and state.failure_streak >= self.limits.max_failure_streak:
-            return skipped(state, metrics, f"failure streak of {state.failure_streak} rejections")
         head_tree = HarnessTree(head.files)
         metrics["head_checksum"] = head_tree.checksum()
         self.history.add_candidate(head_tree, step=step, origin="release" if self.history.candidates else "seed")
-        job_tasks = self.tasks.for_job(samples, state.collected_tasks, state.collected_clients, seed=seed_tasks)
-        state = replace(
-            state, collected_tasks=job_tasks.collected_tasks, collected_clients=job_tasks.collected_clients
-        )
-        metrics.update({"evaluation_task_count": len(job_tasks.tasks), "screened_tasks": job_tasks.screened})
+        evaluation_tasks = self.tasks if seed_tasks is None else seed_tasks
+        metrics["evaluation_task_count"] = len(evaluation_tasks)
         job_dir = self.records.claim(step)
         metrics["step_record"] = str(job_dir)
-        calls = JobCalls(self.limits.max_model_calls_per_step, [])
+        calls = JobCalls([])
         self.job_calls = calls
         self.progress = JobProgress(
             request_id=None if data.request is None else data.request.id,
@@ -264,8 +249,8 @@ class HarnessBackend(HarnessCandidateEvaluator):
             step=step,
             tree=head_tree,
             descriptor=self.descriptor,
-            task_directories=self.task_directories,
-            tasks=job_tasks.tasks,
+            task_directories=self.descriptor.takes_task_directory,
+            tasks=evaluation_tasks,
             repeats=0 if self.evaluator is None else self.evaluator.task_repeats,
             samples=samples,
             runs=task_runs,
@@ -275,7 +260,7 @@ class HarnessBackend(HarnessCandidateEvaluator):
         return self.propose(
             workspace,
             head=head_tree,
-            evaluation_tasks=job_tasks.tasks,
+            evaluation_tasks=evaluation_tasks,
             data=data,
             state=state,
             calls=calls,
@@ -307,7 +292,6 @@ class HarnessBackend(HarnessCandidateEvaluator):
             head=head.checksum(),
             models=self.models,
             job_calls=calls,
-            max_runs=self.limits.max_runs_per_step,
             agent=self.agent,
             multimodal=self.multimodal,
         )
@@ -371,13 +355,14 @@ class HarnessBackend(HarnessCandidateEvaluator):
         return output
 
     def run_train_tasks(self, head: HarnessTree, tasks: Sequence[str], step: int) -> tuple[RunRecord, ...]:
-        """One run record of ``head`` on each of an offline job's train ``tasks``, in task order.
+        """One run record of ``head`` on each of the job's train ``tasks``, in task order.
 
         The runs go through the score cache, as an evaluation's do: a run of the same tree, task and
         evaluation context that the history holds is reused. ``RuntimeError`` without a scorer.
         """
         if self.evaluator is None:
-            raise RuntimeError("an offline job rolls out its train tasks, which needs evolution.evaluation.scorer")
+            # A job that an earlier Reef accepted can resume without the check (``check_task_jobs``).
+            raise RuntimeError("the job rolls out its train tasks, which needs a scorer (JobObjects.scorer)")
         if self.progress is not None:
             self.progress = replace(self.progress, phase="running tasks", runs_total=len(tasks))
         records = self.evaluator.runs(head, tasks, repeats=1, step=step)
@@ -388,14 +373,14 @@ class HarnessBackend(HarnessCandidateEvaluator):
     def evaluate(self, candidate: UpdateCandidate, *, sides: Sequence[str] = EVALUATION_SIDES) -> EvaluationResult:
         harness_candidate = require_harness_candidate(candidate)
         if self.evaluator is None:
-            raise RuntimeError("the deployment configured no evolution.evaluation.scorer, so no run can run")
+            raise RuntimeError("the job has no scorer, so no run can run")
         if self.progress is not None:
             total = self.evaluator.run_count(harness_candidate, len(tuple(sides)))
             self.progress = replace(self.progress, phase="evaluating", runs_total=total)
         return self.evaluator.evaluate(harness_candidate, sides=sides)
 
     def settle_job(self, prepared: PreparedHarnessJob, decision: SelectionDecision) -> TrainingCommit:
-        """Fold ``decision`` into the state and the history; a selected tree is the job's kept tree.
+        """Add ``decision`` to the history; a selected tree is the job's kept tree.
 
         The head the job prepared against is ``prepared.metrics["head_checksum"]``; no activation, new training
         start, import or sync moves it while a job runs. The commit keeps the evaluation's sums, not its score
@@ -407,8 +392,6 @@ class HarnessBackend(HarnessCandidateEvaluator):
         """
         self.progress = None
         candidate = require_harness_candidate(prepared.candidate)
-        state = HarnessState.from_json(prepared.state)
-        state = replace(state, failure_streak=0 if decision.selected else state.failure_streak + 1)
         self.history.add_decision(
             DecisionRecord(
                 step=candidate.step,
@@ -447,14 +430,14 @@ class HarnessBackend(HarnessCandidateEvaluator):
             },
         }
         if not decision.selected:
-            return TrainingCommit(state.to_json(), metrics)
+            return TrainingCommit(dict(prepared.state), metrics)
         directory = Path(tempfile.mkdtemp(prefix="reef-harness-"))
         candidate.candidate_tree.write(directory)
         artifact = Artifact.local(directory)
         if self.pending_artifact is not None:
             self.pending_artifact.discard()
         self.pending_artifact = artifact
-        return TrainingCommit(state.to_json(), metrics, artifact=artifact)
+        return TrainingCommit(dict(prepared.state), metrics, artifact=artifact)
 
     def abort_job(self, prepared: PreparedHarnessJob) -> None:
         self.progress = None

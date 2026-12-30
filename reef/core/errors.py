@@ -145,8 +145,8 @@ class ScenarioCapacityFullError(ServiceUnavailableError):
 class ConfigError(ReefError, ValueError):
     """A configuration cannot be loaded or is invalid.
 
-    Each subclass names the configuration: a deployment, a ``runtime`` section or training component, a recipe, or
-    a plugin setting. It is a ``ValueError``, so code that reads a config value can refuse it in one way. Its code is
+    Each subclass names the configuration: a deployment, a ``runtime`` section or training component, or a
+    plugin setting. It is a ``ValueError``, so code that reads a config value can refuse it in one way. Its code is
     ``invalid_config``.
     """
 

@@ -1,8 +1,8 @@
-"""The model-call budget, record and live activity of one harness job.
+"""The record and the live activity of the model calls of one harness job.
 
 Every model call a method makes in a job goes through ``JobCalls``: the
-bindings it receives in ``Services.models`` are ``BudgetedBinding`` wrappers,
-and a gateway that serves an agent process spends from the same object. The
+bindings it receives in ``Services.models`` are ``RecordedBinding`` wrappers,
+and a gateway that serves an agent process records in the same object. The
 calls land in the job's ``calls.json``, and the activity lines feed the
 request page while the job runs.
 """
@@ -24,34 +24,27 @@ MAX_ACTIVITY = 300
 
 
 class JobCalls(ModelCalls):
-    """One job's model-call budget, record and live activity, shared by the budgeted bindings and an agent's gateway.
+    """One job's model-call record and live activity, shared by the job's bindings and an agent's gateway.
 
-    Values: ``cap`` ≥ 0 is the job's call budget, 0 for none, and ``spent``
-    ≤ ``cap`` when ``cap`` > 0 counts the calls so far. ``entries`` is the
+    Values: ``entries`` is the
     list the job writes to ``calls.json``, one mapping per call in call
     order, each redacted and clipped as ``clip_record_value`` makes it.
     ``lines`` holds the latest ``MAX_ACTIVITY`` activity lines, each
     ``{at, kind, text}`` with ``failed`` on a line that went wrong, its text
     redacted.
     Purpose: the backend makes one per job and hands it out as
-    ``Services.calls``; the budgeted bindings and an agent's gateway spend and
+    ``Services.calls``; the bindings and an agent's gateway
     record through it, and the request page reads :meth:`activity` from
     another thread.
     """
 
-    def __init__(self, cap: int, record: list[dict[str, Any]]) -> None:
-        self.cap = cap
-        self.spent = 0
+    def __init__(self, record: list[dict[str, Any]]) -> None:
         self.entries = record
         self.lines: deque[dict[str, Any]] = deque(maxlen=MAX_ACTIVITY)
         self.lock = threading.Lock()
 
     def spend(self) -> None:
-        # A method may call models from several threads; the count and the check go together.
-        with self.lock:
-            if self.cap and self.spent >= self.cap:
-                raise RuntimeError(f"model call budget of {self.cap} per evolve job exhausted")
-            self.spent += 1
+        """Allow the call: a harness job has no budget of model calls."""
 
     def record(self, entry: Mapping[str, Any]) -> None:
         # Every caller's entry, a gateway's too, is redacted and clipped before the record keeps it.
@@ -73,14 +66,14 @@ class JobCalls(ModelCalls):
             return tuple(dict(line) for line in self.lines)
 
 
-class BudgetedBinding(ModelBinding):
-    """A ModelBinding that delegates ``chat`` and ``complete`` to a wrapped binding under the job's call budget.
+class RecordedBinding(ModelBinding):
+    """A ModelBinding that delegates ``chat`` and ``complete`` to a wrapped binding and records each call.
 
     Values: ``inner`` is the binding the calls go to, and ``job_calls`` the
     job's ``JobCalls``; the endpoint fields repeat ``inner``'s. Every
-    binding of one job shares one ``JobCalls``, so they spend one budget.
-    Purpose: ``budgeted_bindings`` wraps every binding a method receives.
-    Each call spends from the budget first, then lands in the job record:
+    binding of one job shares one ``JobCalls``.
+    Purpose: ``recorded_bindings`` wraps every binding a method receives.
+    Each call lands in the job record:
     one entry with the model, the request, the reply or the error, the
     provider response when available, the seconds it took and the ``usage``
     (input and output tokens), every text cut at the record cap. A subclass,
@@ -104,7 +97,6 @@ class BudgetedBinding(ModelBinding):
         object.__setattr__(self, "job_calls", calls)
 
     def chat(self, messages: Sequence[Mapping[str, Any]], *, timeout_s: float | None = None, **params: Any) -> str:
-        self.job_calls.spend()
         self.job_calls.note("model", f"asking {self.model}")
         kwargs: dict[str, Any] = dict(params)
         if timeout_s is not None:
@@ -155,8 +147,7 @@ class BudgetedBinding(ModelBinding):
         self.job_calls.note("model", f"{self.model} answered in {seconds:g} s{tokens}")
 
     def complete(self, body: Mapping[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
-        """A method's raw request goes through the same budget and record as ``chat``: ``body`` in, ``response`` out."""
-        self.job_calls.spend()
+        """A method's raw request goes to the same record as ``chat``: ``body`` in, ``response`` out."""
         self.job_calls.note("model", f"asking {self.model}")
         kwargs: dict[str, Any] = {} if timeout_s is None else {"timeout_s": timeout_s}
         entry: dict[str, Any] = {"model": self.model, "body": body, "params": kwargs}
@@ -189,16 +180,11 @@ def call_tokens(record: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
     )
 
 
-def budgeted_bindings(models: ModelBindings, calls: JobCalls) -> ModelBindings:
-    """The method's view: every ``chat`` shares the job's budget and lands in its record.
-
-    The bindings are wrapped whatever the cap, so the record sees every call;
-    with a cap of 0 nothing is refused. ``calls`` is per prepare_job call,
-    so a cap bounds one job's model bill, never the campaign's.
-    """
+def recorded_bindings(models: ModelBindings, calls: JobCalls) -> ModelBindings:
+    """The method's view: every call of the job's models lands in the job's record, ``calls``."""
 
     def wrap(binding: ModelBinding) -> ModelBinding:
-        return BudgetedBinding(binding, calls)
+        return RecordedBinding(binding, calls)
 
     return ModelBindings(
         served=wrap(models.served),
@@ -206,4 +192,4 @@ def budgeted_bindings(models: ModelBindings, calls: JobCalls) -> ModelBindings:
     )
 
 
-__all__ = ["BudgetedBinding", "JobCalls", "budgeted_bindings", "call_tokens"]
+__all__ = ["JobCalls", "RecordedBinding", "call_tokens", "recorded_bindings"]

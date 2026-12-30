@@ -203,6 +203,11 @@ class RequestJobData:
             )
         untrainable = sorted(entry.sample_id for entry in listed if not self.trains(entry))
         if untrainable:
+            if not self.inputs.imported_tasks and any(entry.kind == "task" for entry in listed):
+                raise RequestDataError(
+                    f"this trainer cannot train the samples {untrainable}: its requests take trajectories, not tasks. "
+                    "Name trajectories, or name trajectory sets in sets"
+                )
             raise RequestDataError(
                 f"this trainer cannot train the samples {untrainable}; an eval task, and a sample that another "
                 "component made, train in no job of it. Send a request without them"

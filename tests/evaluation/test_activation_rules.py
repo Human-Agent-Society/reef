@@ -114,7 +114,7 @@ def test_a_rule_that_reads_scores_decides_in_activates_evaluated() -> None:
     for rule in (AlwaysActivate(), NeverActivate(), EvaluatedActivation(0.5), ScoredRule()):
         check_rule_can_activate(rule)
     assert ScoredRule().activates_evaluated("a1", evaluation(1.0, 0.0))
-    # A harness job asks the accepts of its recipe's evaluation, so the same class is valid there.
+    # A harness job asks the accepts of its policy class, so the same class is valid there.
     policy = EvaluationPolicy(cast(HarnessCandidateEvaluator, None), AcceptsOnlyRule())
     assert policy.accepts(VersionScores(candidate=evaluation(1.0).scores))
 

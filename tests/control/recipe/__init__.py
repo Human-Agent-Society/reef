@@ -1,1 +1,1 @@
-"""Tests for shared recipe contracts and built-in recipes in reef.control.recipe."""
+"""Tests for the runs and the rounds of recipe directories in reef.control.recipe."""
