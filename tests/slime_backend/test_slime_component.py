@@ -458,6 +458,30 @@ def test_each_rollout_of_a_job_records_the_schedule_progress_up_to_it(tmp_path, 
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("saved", [False, True])
+def test_a_finite_reward_mean_survives_an_interrupted_sft_save(tmp_path, stacks, saved) -> None:
+    jobs = tmp_path / "reef-jobs" / "job-0"
+    write_json(
+        jobs / "job.json",
+        {
+            "scenario": "s",
+            "start": str(tmp_path / "reef-starts" / "base"),
+            "data": submitted_data(batch_for(0, rewards=(1e308, 1e308))),
+            "parameters": parameters("sft"),
+        },
+    )
+    write_json(jobs / ROLLOUT_FILE, {"rollout_id": 0, "step": 2})
+    if saved:
+        (tmp_path / "hf" / "0").mkdir(parents=True)
+        (tmp_path / "megatron" / "iter_0000000").mkdir(parents=True)
+    stack = stacks(tmp_path, start_rollout_id=int(saved))
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    assert len(stack.group.train_calls) == int(not saved)
+    assert read_json(stack.storage._record_path(0))["reward"] == 1e308
+
+
+@pytest.mark.unit
 def test_a_restarted_job_continues_after_its_last_saved_rollout(tmp_path, stacks) -> None:
     jobs = tmp_path / "reef-jobs" / "job-0"
     job_parameters = {**parameters("sft"), "save_interval": 1}
