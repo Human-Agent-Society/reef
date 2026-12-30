@@ -60,7 +60,7 @@ def answer_present(reply: str, answer: str) -> bool:
     normalized_answer = str(answer).replace(",", "").strip()
     if not normalized_answer:
         return False
-    return re.search(rf"(?<![\d.]){re.escape(normalized_answer)}(?![\d.])", normalized_reply) is not None
+    return re.search(rf"(?<![\d.]){re.escape(normalized_answer)}(?:\.0+)?(?!\d|\.\d)", normalized_reply) is not None
 
 
 class StudentSession:
