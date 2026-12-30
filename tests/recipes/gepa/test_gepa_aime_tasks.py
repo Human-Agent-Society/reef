@@ -92,15 +92,17 @@ def test_the_verifier_reads_the_answer_from_the_last_reply(
     assert ("### 42" in verifier.last_reply(logs)) == reply
 
 
-@pytest.mark.parametrize(("exit_code", "reward"), [(None, 1), (0, 1), (1, 0)])
-def test_a_run_whose_command_failed_scores_0(
-    verifier: ModuleType, tmp_path: Path, exit_code: int | None, reward: int
+@pytest.mark.parametrize(
+    ("command", "reward"), [(None, 0), ({"exit_code": None}, 0), ({"exit_code": 0}, 1), ({"exit_code": 1}, 0)]
+)
+def test_only_a_run_whose_command_ended_without_an_error_scores(
+    verifier: ModuleType, tmp_path: Path, command: dict[str, int | None] | None, reward: int
 ) -> None:
     logs = tmp_path / "logs"
     logs.mkdir()
     (logs / "trajectory.json").write_text(json.dumps({"steps": [{"source": "agent", "message": "### 42"}]}))
-    if exit_code is not None:
-        (logs / COMMAND_FILE).write_text(json.dumps({"exit_code": exit_code, "stdout": "", "stderr": ""}))
+    if command is not None:
+        (logs / COMMAND_FILE).write_text(json.dumps({**command, "stdout": "", "stderr": ""}))
     assert verifier.reward_of(logs, "### 42") == reward
 
 
@@ -133,6 +135,7 @@ def test_the_verifier_compares_the_integer_after_the_last_marker(
     verifier: ModuleType, tmp_path: Path, answer: str, reply: str, reward: int
 ) -> None:
     (tmp_path / "trajectory.json").write_text(json.dumps({"steps": [{"source": "agent", "message": reply}]}))
+    (tmp_path / COMMAND_FILE).write_text(json.dumps({"exit_code": 0, "stdout": "", "stderr": ""}))
     assert verifier.reward_of(tmp_path, answer) == reward
 
 

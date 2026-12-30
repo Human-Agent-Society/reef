@@ -743,6 +743,10 @@ class AdapterAgent(BridgedAgent):
             # Harbor cancels the run at the task's time limit, so the lines after the command do not run. Collect
             # the run's files anyway, so the verifier still reads only Reef's ATIF files.
             try:
+                # The record replaces one that the agent may have left, so the verifier reads that the run did not end.
+                write_new_text(
+                    self.logs_dir / COMMAND_FILE, json.dumps({"exit_code": None, "stdout": "", "stderr": ""}) + "\n"
+                )
                 async with asyncio.timeout(FAILED_RUN_COLLECT_SECONDS):
                     await self.collect_run_files(environment)
             except Exception:

@@ -1183,6 +1183,7 @@ def test_a_run_cancelled_at_the_time_limit_still_collects_its_files_and_removes_
     logs = tmp_path / "logs"
     logs.mkdir()
     (logs / "trajectory.json").write_text('{"steps": []}', encoding="utf-8")
+    (logs / COMMAND_FILE).write_text('{"exit_code": 0, "stdout": "", "stderr": ""}\n', encoding="utf-8")
     environment = TimedOutContainer(logs)
     agent = AdapterAgent(logs, **adapter_agent_kwargs(pi, pi.install, tmp_path / "files", 60.0))
 
@@ -1199,7 +1200,8 @@ def test_a_run_cancelled_at_the_time_limit_still_collects_its_files_and_removes_
     assert [source for source, _ in environment.downloads] == [f"{CONTAINER_ROOT}/{pi.trajectory_path}"]
     assert (logs / SESSIONS_DIR / "session.jsonl").is_file()
     assert any(f"rm -f /logs/agent/{TRAJECTORY_FILES}" in command for command in environment.commands)
-    assert not (logs / COMMAND_FILE).exists()
+    # The record says that the command did not end, also when the agent left a record of its own.
+    assert json.loads((logs / COMMAND_FILE).read_text(encoding="utf-8"))["exit_code"] is None
 
 
 def test_a_run_cancelled_at_the_time_limit_keeps_the_cancellation_when_the_collection_fails(
@@ -2003,6 +2005,15 @@ def test_agent_command_exit_does_not_follow_a_link_left_in_the_trial_directory(t
     outside = tmp_path / "outside.json"
     outside.write_text(json.dumps({"exit_code": 2, "stdout": "pulled", "stderr": ""}))
     (trial / "agent" / "command.json").symlink_to(outside)
+    assert agent_command_exit(trial.as_uri()) == ""
+
+
+def test_agent_command_exit_names_no_exit_for_a_command_that_did_not_end(tmp_path: Path) -> None:
+    trial = tmp_path / "trial"
+    (trial / "agent").mkdir(parents=True)
+    (trial / "agent" / COMMAND_FILE).write_text(
+        json.dumps({"exit_code": None, "stdout": "", "stderr": ""}), encoding="utf-8"
+    )
     assert agent_command_exit(trial.as_uri()) == ""
 
 
