@@ -26,6 +26,18 @@ from reef.data.wire import claim_for, verify_claim, verify_log_claim
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 
+ROUND: dict[str, JsonValue] = {
+    "run_id": "a" * 32,
+    "round": 0,
+    "attempt": 1,
+    "source": "b" * 64,
+    "config": {"lr": 1e-5},
+    "start_artifact": "M0",
+    "serving_artifact": "M0",
+    "history": [],
+    "carry": None,
+    "expires_at": 2_000_000_000,
+}
 MESSAGES: list[dict[str, JsonValue]] = [
     {
         "kind": "serve",
@@ -164,21 +176,8 @@ MESSAGES: list[dict[str, JsonValue]] = [
         "kind": "harness_sync",
         "payload": {"files": {"rules.md": "Use concise answers."}, "base_artifact_id": "artifact-h1"},
     },
-    {
-        "kind": "recipe_round",
-        "payload": {
-            "run_id": "a" * 32,
-            "round": 0,
-            "attempt": 1,
-            "source": "b" * 64,
-            "config": {"lr": 1e-5},
-            "start_artifact": "M0",
-            "serving_artifact": "M0",
-            "history": [],
-            "carry": None,
-            "expires_at": 2_000_000_000,
-        },
-    },
+    {"kind": "recipe_round", "payload": ROUND},
+    {"kind": "recipe_round_isolated", "payload": ROUND},
     {"kind": "scenario_delete", "payload": {}},
     {"kind": "serve", "payload": {}},
     {"kind": "training_check:tinker", "payload": {"check": "artifact", "names": {"model": "example/model"}}},
@@ -251,6 +250,29 @@ def test_registered_messages_cross_the_http_boundary(tmp_path: Path, message: di
             assert item == queue.read(contract.name, item.id)
             assert assignment["lease"]["incarnation"] == task_incarnation(item)
             assert len(assignment["lease"]["token"]) == 64
+
+    asyncio.run(run())
+
+
+def test_a_round_request_or_claim_that_names_no_operation_is_for_any_worker(tmp_path: Path) -> None:
+    """The requests of a release that knew one kind of round: they never touch a round that needs a sandbox."""
+
+    async def run() -> None:
+        async with queue_server(tmp_path / "coordination") as (server, queue), ClientSession() as client:
+            path = server.make_url("/internal/v1/recipes/rounds")
+            for item_id, operation in (("isolated", {"operation": "run_isolated"}), ("plain", {})):
+                response = await client.post(
+                    path,
+                    headers=headers("control", f"submit-{item_id}"),
+                    json={**ROUND, "scenario": item_id, "round_id": item_id, **operation},
+                )
+                assert response.status == 202, await response.text()
+            claimed = await client.post(
+                f"{path}/claim", headers=headers("evaluation", "claim"), json={"worker_id": "worker-1", "limit": 2}
+            )
+            assert [item["round_id"] for item in (await claimed.json())["assignments"]] == ["plain"]
+            assert queue.read("recipe_rounds", "plain").kind == "recipe_round"
+            assert queue.read("recipe_rounds", "isolated").state == "queued"
 
     asyncio.run(run())
 

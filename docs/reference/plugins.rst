@@ -170,7 +170,7 @@ Import from ``reef.plugins.data_store``.
 
 **Other classes and values**
 
-``DataStore``, ``DeletedItem``, ``DeletedItems``, ``Dispatcher``, ``EvaluationCallTotalStore``, ``EvaluationCallTotals``, ``FilesDigest``, ``ItemFilter``, ``ItemGroup``, ``ItemUse``, ``ItemUses``, ``JobDataReader``, ``JobDataRef``, ``JobDirectories``, ``JobDirectoryUses``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``ListChange``, ``ListedSet``, ``LocalJobData``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PostgresDataStore``, ``RecordLink``, ``RecordLoss``, ``RecordRetentionStore``, ``RunCallStore``, ``SQLiteDataStore``, ``SampleBatches``, ``ScenarioHold``, ``ScenarioHolds``, ``ScenarioUses``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``StoredSets``, ``TaskCollection``, ``TaskCollectionStore``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TaskLimitChecker``, ``TaskLimitError``, ``TrainingJob``.
+``DataStore``, ``DeletedItem``, ``DeletedItems``, ``Dispatcher``, ``EvaluationCallTotalStore``, ``EvaluationCallTotals``, ``FilesDigest``, ``ItemFilter``, ``ItemGroup``, ``ItemLifecycle``, ``ItemUse``, ``ItemUses``, ``JobDataReader``, ``JobDataRef``, ``JobDirectories``, ``JobDirectoryUses``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``ListChange``, ``ListedSet``, ``LocalJobData``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PostgresDataStore``, ``RecordLink``, ``RecordLoss``, ``RecordRetentionStore``, ``RunCallStore``, ``SQLiteDataStore``, ``SampleBatches``, ``ScenarioHold``, ``ScenarioHolds``, ``ScenarioUses``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``StoredSets``, ``TaskCollection``, ``TaskCollectionStore``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TaskLimitChecker``, ``TaskLimitError``, ``TrainingJob``.
 
 **Constants**
 
@@ -347,7 +347,7 @@ Import from ``reef.plugins.recipe_host``.
 sandbox
 -------
 
-A rollout runs its agent and its task in sandboxes of a provider. A trial of a Harbor task on E2B runs in an ``E2BTrialEnvironment``: a deployment on another E2B-compatible service subclasses it and overrides the methods that its docstring names, and tags its sandboxes with ``trial_sandbox_metadata`` as the base class does. ``SandboxHandoff`` lets a deployment follow the sandboxes of each attempt of a rollout (``AttemptSandboxes``) and stop or recover them when the worker that ran the attempt is gone. The run of a harness job, or its coding agent, runs in the ``RemoteSession`` that ``RemoteExecutor.open`` starts. ``sandbox.harness-runs.provider`` and ``sandbox.harness-agent.provider`` name a ``RemoteExecutor`` class. A session's ``launch`` runs the process in a jail: the command of ``protected_command`` for the result of ``remote_command``. On E2B, the session is an ``E2BSession`` that ``E2BExecutor.open`` starts. A deployment on another E2B-compatible service subclasses ``E2BExecutor`` and overrides the methods that ``open`` calls, in this order: ``sandbox_options`` for the extra arguments of ``Sandbox.create``, ``check_sandbox`` to refuse a new sandbox, and ``new_session`` to return its own subclass of ``E2BSession``. Their docstrings give the rules.
+A rollout runs its agent and its task in sandboxes of a provider. A trial of a Harbor task on E2B runs in an ``E2BTrialEnvironment``: a deployment on another E2B-compatible service subclasses it and overrides the methods that its docstring names, and tags its sandboxes with ``trial_sandbox_metadata`` as the base class does. ``SandboxHandoff`` lets a deployment follow the sandboxes of each attempt of a rollout (``AttemptSandboxes``) and stop or recover them when the worker that ran the attempt is gone. The run of a harness job, or its coding agent, runs in the ``RemoteSession`` that ``RemoteExecutor.open`` starts. ``sandbox.harness-runs.provider`` and ``sandbox.harness-agent.provider`` name a ``RemoteExecutor`` class. ``sandbox.recipe-rounds.provider`` names one that sets ``limits_network``, and each recipe round then runs in a session of its own. A session's ``launch`` runs the process in a jail: the command of ``protected_command`` for the result of ``remote_command``. On E2B, the session is an ``E2BSession`` that ``E2BExecutor.open`` starts. A deployment on another E2B-compatible service subclasses ``E2BExecutor`` and overrides the methods that ``open`` calls, in this order: ``sandbox_options`` for the extra arguments of ``Sandbox.create``, ``check_sandbox`` to refuse a new sandbox, and ``new_session`` to return its own subclass of ``E2BSession``. Their docstrings give the rules.
 
 Import from ``reef.plugins.sandbox``.
 
@@ -372,7 +372,7 @@ Import from ``reef.plugins.sandbox``.
 
 **Other classes and values**
 
-``E2BTrialEnvironment``, ``PreflightState``, ``PreparedImage``, ``ProcessOutcome``, ``ProcessScope``, ``ProgramExecutor``, ``SandboxProgram``.
+``E2BTrialEnvironment``, ``PreflightState``, ``PreparedImage``, ``ProcessOutcome``, ``ProcessScope``, ``ProgramExecutor``, ``RelayDestination``, ``SandboxProgram``.
 
 **Constants**
 
@@ -438,7 +438,7 @@ Import from ``reef.plugins.work_queue``.
 
 **Built-in classes to build on or to select**
 
-``DataWorker``, ``EvaluationRolloutWorker``, ``TaskTemplateWorker``.
+``DataWorker``, ``EvaluationRolloutWorker``, ``RoundTrialWorker``, ``TaskTemplateWorker``.
 
 **Functions**
 

@@ -60,6 +60,18 @@ def importance_weight(ratio: torch.Tensor, weight: PolicyGradientWeight) -> torc
     return torch.ones_like(ratio)
 
 
+def tail_mass(log_probs: torch.Tensor, probabilities: torch.Tensor) -> torch.Tensor:
+    """Subtract the other candidates from the complement of the largest log probability.
+
+    Even float64 exp can round the largest probability to one before we take its complement.
+    """
+    if log_probs.size(-1) == 1:
+        return -log_probs[:, 0].expm1()
+    largest, index = log_probs.max(dim=-1, keepdim=True)
+    others = probabilities.scatter(-1, index, 0.0)
+    return -largest[:, 0].expm1() - others.sum(dim=-1)
+
+
 def centering_term(
     trainer_head_log_probs: torch.Tensor,
     sampler_head_log_probs: torch.Tensor,
@@ -88,16 +100,23 @@ def centering_term(
     with torch.no_grad():
         sampler_log_probs = sampler_head_log_probs.to(accumulate)
         sampler_head_probs = sampler_log_probs.exp()
-        trainer_head_probs = trainer_head.detach().to(accumulate).exp()
+        trainer_log_probs = trainer_head.detach().to(accumulate)
+        trainer_head_probs = trainer_log_probs.exp()
         sampler_head_mass = sampler_head_probs.sum(dim=-1)
         trainer_head_mass = trainer_head_probs.sum(dim=-1)
-        sampler_tail = 1.0 - sampler_head_mass
-        trainer_tail = 1.0 - trainer_head_mass
+        # If the floor exceeds sqrt(eps), rounding a mass near one costs at most sqrt(eps)
+        # in relative precision at the floor. Keep the usual reduction on that path.
+        if min_tail_mass >= torch.finfo(accumulate).eps ** 0.5:
+            sampler_tail = 1.0 - sampler_head_mass
+            trainer_tail = 1.0 - trainer_head_mass
+        else:
+            sampler_tail = tail_mass(sampler_log_probs, sampler_head_probs)
+            trainer_tail = tail_mass(trainer_log_probs, trainer_head_probs)
         tail_clipped = (sampler_tail < min_tail_mass) | (trainer_tail < min_tail_mass)
         tail_ratio = sampler_tail.clamp(min=min_tail_mass) / trainer_tail.clamp(min=min_tail_mass)
         # A tail token's ratio p / q is 1 / rho under the q = rho p approximation.
         alpha = tail_ratio * importance_weight(1.0 / tail_ratio, weight)
-        head_weight = importance_weight((trainer_head.detach().to(accumulate) - sampler_log_probs).exp(), weight)
+        head_weight = importance_weight((trainer_log_probs - sampler_log_probs).exp(), weight)
         coefficients = (sampler_head_probs * head_weight - alpha[:, None] * trainer_head_probs).to(dtype)
     return CenteringTerm(
         term=advantages.to(dtype) * (coefficients * trainer_head).sum(dim=-1),
@@ -122,8 +141,8 @@ def score_centering_term(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """The reduced term of one micro-batch and its metrics, as sums of per-sample means.
 
-    When ``responses`` is supplied it is reused instead of calling ``get_responses``. When ``global_lse`` (``[sum(R)]``)
-    is supplied it is reused by ``gather_log_probs_at_ids`` instead of running another full-vocabulary reduction.
+    When ``responses`` is supplied it is reused instead of calling ``get_responses``. When ``global_lse``
+    is supplied, ``gather_log_probs_at_ids`` reuses the per-row total or two-column cache without another reduction.
     """
     from megatron.core import mpu
     from slime.backends.megatron_utils.loss import get_responses
