@@ -497,7 +497,7 @@ def test_vllm_live_anthropic_stream_emits_error_frame_for_unusable_tool_call(arg
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("finish_reason", ["stop", "abort"])
+@pytest.mark.parametrize("finish_reason", ["stop", "abort", "length"])
 def test_vllm_tool_call_parser_adapts_vllm_extraction(finish_reason: str) -> None:
     class FakeVLLMParser:
         def __init__(self) -> None:
@@ -539,7 +539,9 @@ def test_vllm_tool_call_parser_adapts_vllm_extraction(finish_reason: str) -> Non
         assert [call["function"] for call in message["tool_calls"]] == [
             {"name": "read", "arguments": '{"path":"README.md"}'}
         ]
-        expected_finish_reason = "abort" if finish_reason == "abort" else "tool_calls"
+        # A parser reads a call that the token limit cut short too: only ``stop`` becomes ``tool_calls``, so the
+        # client hears ``length`` and does not run half of a call.
+        expected_finish_reason = "tool_calls" if finish_reason == "stop" else finish_reason
         assert response["choices"][0]["finish_reason"] == expected_finish_reason
         assert "training" not in response
 
@@ -557,7 +559,8 @@ def test_vllm_tool_call_parser_adapts_vllm_extraction(finish_reason: str) -> Non
         frames = [frame async for frame in stream.chunks]
         assert b"message_stop" in frames[-1]
         assert "training" not in stream.record_response
-        assert stream.record_response["stop_reason"] == ("end_turn" if finish_reason == "abort" else "tool_use")
+        expected_stop_reason = {"stop": "tool_use", "abort": "end_turn", "length": "max_tokens"}[finish_reason]
+        assert stream.record_response["stop_reason"] == expected_stop_reason
         assert inference_aborted(stream.record_response) is (finish_reason == "abort")
         assert stream.record_response["content"][0]["type"] == "tool_use"
 
@@ -1240,8 +1243,9 @@ def test_incremental_token_decoder_bounds_window_on_long_whitespace_runs() -> No
 
     # ``push_now`` is ``push`` while the lock is free, and changes nothing while another thread holds it.
     lock = threading.Lock()
-    waiting, pushed = IncrementalTokenDecoder(TrackingByteTokenizer(), lock), IncrementalTokenDecoder(
-        TrackingByteTokenizer(), threading.Lock()
+    waiting, pushed = (
+        IncrementalTokenDecoder(TrackingByteTokenizer(), lock),
+        IncrementalTokenDecoder(TrackingByteTokenizer(), threading.Lock()),
     )
     for token in b"a \xe2\x82\xac b":
         with lock:
