@@ -117,8 +117,7 @@ def build_slime_payload(
         "rollout_ids": list(schedule.rollout_ids),
         "loss": family.loss_family,
         # Each wire row's producing artifact, in the schedule's row order: a schedule may repeat (epochs) and
-        # reorder (shuffle) rows. It is training metadata, not a check; the samples class dropped stale
-        # samples before the data formed.
+        # reorder (shuffle) rows. It is training metadata, not a check.
         "producing_artifact_ids": [samples[row].artifact_id for row in schedule.row_indices],
     }
     if advantages is not None:
@@ -129,20 +128,27 @@ def build_slime_payload(
     return payload
 
 
-def slime_payload_steps(payload: Mapping[str, Any], first: int, last: int) -> dict[str, Any]:
+def slime_payload_steps(
+    payload: Mapping[str, Any], first: int, last: int, *, rollout_offsets: Sequence[int] | None = None
+) -> dict[str, Any]:
     """The payload of optimizer steps ``first`` up to ``last`` (exclusive) of ``payload``, as one rollout trains it.
 
     ``payload`` is a payload that ``build_slime_payload`` made. The result
     holds the rows of those steps in order, with rollout ids that start at 0,
     the sizes of those steps, and every field that is not per row. Raise
     ``ValueError`` unless ``0 <= first < last`` and ``last`` is at most the
-    payload's step count.
+    payload's step count. When slicing a job repeatedly, pass the cumulative
+    step sizes (starting at zero) as ``rollout_offsets`` to avoid scanning all
+    preceding steps for every checkpoint.
     """
     step_sizes = payload["external_step_sizes"]
     if isinstance(first, bool) or isinstance(last, bool) or not 0 <= first < last <= len(step_sizes):
         raise ValueError(f"steps {first} to {last} are not a range of the payload's {len(step_sizes)} steps")
     # Step k holds the rollouts numbered from sum(step_sizes[:k]), and the rows carry the ids in order.
-    lowest, highest = sum(step_sizes[:first]), sum(step_sizes[:last])
+    if rollout_offsets is None:
+        lowest, highest = sum(step_sizes[:first]), sum(step_sizes[:last])
+    else:
+        lowest, highest = rollout_offsets[first], rollout_offsets[last]
     rollout_ids = payload["rollout_ids"]
     begin, end = bisect.bisect_left(rollout_ids, lowest), bisect.bisect_left(rollout_ids, highest)
     steps = {

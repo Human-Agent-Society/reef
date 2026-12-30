@@ -467,7 +467,7 @@ class ItemSets(SchemaStep):
 
     The ``set_id`` of a trajectory's metadata, when it is a non-empty string, becomes ``trajectory_sets``, a list of
     that one name, and leaves the metadata. A trajectory sample that a scenario's stage made from its records
-    (``origin`` with a ``component``) joins the set ``samples:<scenario>`` (``record_samples_key``).
+    (``origin`` with a ``component``) joins the set ``samples:<scenario>``.
     ``data_item_set`` then gets one row for each set of each task and trajectory: the names of its ``benchmarks`` or
     ``trajectory_sets``. The step reads the items a page at a time, and parses only the metadata whose text has one
     of these keys.
@@ -666,8 +666,7 @@ class CurrentNames(SchemaStep):
       content gives it. An artifact's content is always in ``content_json``, never in a segment.
     * The trajectory set ``samples:<scenario>`` of an owner, which has items in ``data_item_set`` or deleted
       trajectories in ``data_deleted_item`` that a restore puts in it, and is the set of the samples that the
-      stages of the scenario made before RFC #2047, gets that name as its source key, as ``record_samples_set``
-      reads it. When the owner has a stored set of this source key, nothing changes. Else a stored set of this
+      stages of the scenario made before RFC #2047, gets that name as its source key. When the owner has a stored set of this source key, nothing changes. Else a stored set of this
       name without a source key gets the key. Else a new stored set of this name and key gets the attributes
       ``{source: {kind: "record_samples", scenario}}``, unless these attributes are longer than
       ``MAX_SET_ATTRIBUTES_BYTES``: then no stored set is made. A stored set of this name with another source key
@@ -794,7 +793,7 @@ class CurrentNames(SchemaStep):
                 continue
             attributes = {"source": {"kind": "record_samples", "scenario": key[len(prefix) :]}}
             if named is None and len(canonical_json(attributes).encode("utf-8")) > MAX_SET_ATTRIBUTES_BYTES:
-                # No stored set can have these attributes; ``record_samples_set`` refuses this scenario too.
+                # No stored set can have these attributes.
                 continue
             if named is None:
                 connection.execute(

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -153,7 +153,7 @@ def check_registered_components(
     """
     if components.single:
         if registered_components is not None and not registered_components.single:
-            # A flat recipe would serve the composed root as its one tree, and its next step would publish a head
+            # A flat deployment would serve the composed root as its one tree, and its next step would publish a head
             # without the other components.
             raise ReefError(
                 f"scenario {name!r} was registered with components {list(registered_components.names)}; "
@@ -172,15 +172,15 @@ def check_registered_components(
     if missing:
         raise ReefError(
             f"scenario {name!r} was registered with components {list(registered_components.names)}; "
-            f"the recipe also serves {missing}"
+            f"the deployment also serves {missing}"
         )
     unserved = [component for component in registered_components.names if component not in components.names]
     if unserved:
-        # A step carries forward the components that the recipe serves. A component that it does not serve would
-        # be missing from every later snapshot, and the head would then refuse the recipe that registered it.
+        # A step carries forward the components that the deployment serves. A component that it does not serve
+        # would be missing from every later snapshot, and the head would then refuse the deployment that registered it.
         raise ReefError(
             f"scenario {name!r} was registered with components {list(registered_components.names)}; "
-            f"the recipe does not serve {unserved}"
+            f"the deployment does not serve {unserved}"
         )
 
 
@@ -188,31 +188,28 @@ def check_registered_components(
 class RecoveredTrainerState:
     """What one component's trainer recovers from its own commits: state and consumed rows.
 
-    ``committed_ids`` holds the IDs that its commits named. ``consumed_ids`` holds those and the records that
-    its stored samples consumed.
+    ``consumed_ids`` holds the IDs that its commits named: requests, and ``sample:<id>`` for each sample.
     """
 
     algorithm_state: Mapping[str, Any] | None
     consumed_ids: frozenset[str]
-    committed_ids: frozenset[str]
 
 
 def decided_trainer_stores(
-    records: Sequence[CommitRecord], trained: tuple[str, ...], *, named: bool, unnamed_data: bool
+    records: Sequence[CommitRecord], trained: tuple[str, ...], *, unnamed_data: bool
 ) -> tuple[TrainerStores, bool]:
     """The ``TrainerStores`` of a scenario of several components that stored none, and whether they are certain.
 
-    ``records`` is its commit history, ``trained`` the components that its trainers train now, and ``named`` whether
-    a composite recipe gives each trainer its name. ``unnamed_data`` is whether a trainer with the key ``""`` left
-    samples or consumed records (``SampleStore.holds_unnamed``). It counts only without a history that tells the owner
-    (``told_owner``).
+    ``records`` is its commit history, and ``trained`` the components that its trainers train now. ``unnamed_data`` is
+    whether a trainer with the key ``""`` left samples or consumed records (``SampleStore.holds_unnamed``). It counts
+    only without a history that tells the owner (``told_owner``).
 
     - When the history tells the owner, it is that one. It keeps the key that its newest training commit used, or
       ``""`` without such a commit.
     - Otherwise, when a commit or ``unnamed_data`` has no component, the owner is unknown: the trainers of now do not
-      tell which trainer of an earlier recipe left it. The value is not certain, so control does not store it.
+      tell which earlier trainer left it. The value is not certain, so control does not store it.
     - Otherwise nothing is unnamed, so no trainer can get the data of another one: the owner is the one component that
-      the scenario trains, or ``weights``. Its key is ``""``, or the name with ``named`` or when its commits name it.
+      the scenario trains, or ``weights``. Its key is ``""``, or the name when its commits name it.
       The value is certain when a trainer trains: a process without the training backends stores nothing.
     """
     owner = told_owner(records)
@@ -228,7 +225,7 @@ def decided_trainer_stores(
     for record in reversed(records):
         if record.operation == "training" and record_component(record, stores) == owner:
             return TrainerStores(owner, record.component or ""), certain
-    return TrainerStores(owner, owner if named else ""), certain
+    return TrainerStores(owner), certain
 
 
 def told_owner(records: Sequence[CommitRecord]) -> str | None:
@@ -256,38 +253,32 @@ def unnamed_owner(records: Sequence[CommitRecord], index: int) -> str | None:
 
 
 def recovered_trainer_states(
-    store: ScenarioStore,
     records: Sequence[CommitRecord],
-    trainer_keys: Mapping[str, str],
+    trained: Iterable[str],
     stores: TrainerStores | None,
 ) -> dict[str, RecoveredTrainerState]:
     """What each trainer of the scenario recovers from its own commits in ``records`` (``committed_records``), by
-    the component that the trainer binds. ``trainer_keys`` maps the component of each trainer to its key in the
-    scenario's stores, and ``stores`` says which component owns the commits that name none.
+    the component that the trainer binds. ``trained`` holds the component of each trainer, and ``stores`` says which component owns the commits that name none.
 
     In a scenario of one component, where ``stores`` is None, the only trainer owns every training commit. In a
     scenario of several, a trainer continues the state of its own component's commits alone, also after another
-    recipe trained the scenario (``record_component``). A trainer of no served component (``RECORDS_COMPONENT``)
+    trainer trained the scenario (``record_component``). A trainer of no served component (``RECORDS_COMPONENT``)
     only reads the records, and takes the newest state.
     Activations and new training starts carry no trainer state, so no
-    trainer recovers from them. The records that a trainer's stored samples
-    consumed (``TrainingState.consumed_record_ids``) count as consumed too, so a
-    replay never makes their samples again.
+    trainer recovers from them.
 
-    Rehydration must skip consumed rows: retention may keep a consumed row
-    stored (audit-only retention is contract-legal), and pushing one again would
-    train it twice. Consumption is permanent, so the union over the whole log
+    A request in ``consumed_ids`` never trains again. Consumption is permanent, so the union over the whole log
     is the exclusion set. In a scenario of several components each trainer keeps
-    its own share, the rows of its own commits, also while it is the only trainer.
+    its own share, the IDs of its own commits, also while it is the only trainer.
     """
     states: dict[str, RecoveredTrainerState] = {}
-    for component, key in trainer_keys.items():
+    for component in trained:
         own = [
             record
             for record in records
             if stores is None or component == RECORDS_COMPONENT or record_component(record, stores) == component
         ]
-        # A record that a commit of an unknown trainer consumed counts for each trainer: none may train it twice.
+        # What a commit of an unknown trainer consumed counts for each trainer: no request may train twice.
         committed = frozenset(
             consumed
             for record in records
@@ -299,8 +290,7 @@ def recovered_trainer_states(
         last = next((record for record in reversed(own) if record.operation == "training"), None)
         states[component] = RecoveredTrainerState(
             algorithm_state=None if last is None else last.algorithm_state,
-            consumed_ids=store.training_state.consumed_record_ids(key) | committed,
-            committed_ids=committed,
+            consumed_ids=committed,
         )
     return states
 
@@ -334,6 +324,7 @@ def recovered_repository(
     The backend's head is then moved to the chain tip (``Repository.synchronize_checkpoint``), which raises
     the artifact errors of that move.
     """
+    backend_head = checkpoint_head
     if store.durable:
         checkpoint_commit_number = 0 if checkpoint is None else checkpoint.commit_number
         checkpoints = [
@@ -350,6 +341,7 @@ def recovered_repository(
         checkpoint_artifact=checkpoint_head,
         local_dir=local_dir,
     )
+    repository.backend_head = backend_head
     active_selection = registration.get("active_selection")
     if active_selection is not None:
         repository.remember_selection(served_at_head, ArtifactSelection.from_dict(active_selection))

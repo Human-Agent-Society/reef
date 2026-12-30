@@ -121,7 +121,8 @@ def holds_service_token(request: web.Request) -> bool:
 
     A service token is the admin credential of a deployment. Each other credential (an evaluation token, a page key,
     a download signature, a round token, or a non-admin ``Caller``) opens only its own routes, and a route that
-    changes what the control process runs, such as the mount of a recipe, refuses a request without admin access."""
+    changes what the control process runs, such as the start of a recipe run, refuses a request without admin access.
+    """
     caller = request.get(CALLER)
     if caller is not None:
         return caller.admin
@@ -276,6 +277,7 @@ def read_signed_claims(prefix: str, context: bytes, credential: str, accepted: t
 
 #: What a round token's HMAC covers before its claims, so the token is good only for what ``round_token_opens`` allows.
 ROUND_TOKEN_CONTEXT = b"reef-recipe-round\n"
+#: How each round token starts. Reef makes no other credential that starts so.
 ROUND_TOKEN_PREFIX = "reef-round."
 RoundPhase = Literal["src", "tests"]
 
@@ -931,6 +933,7 @@ __all__ = [
     "REGISTERED_ROUTES",
     "ROUND_MODEL_ROUTES",
     "ROUND_ROUTES",
+    "ROUND_TOKEN_PREFIX",
     "SERVICE_CREDENTIAL",
     "SIGNED_DOWNLOADS",
     "BearerTokenAuthorizer",

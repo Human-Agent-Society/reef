@@ -7,7 +7,7 @@ item with a message list, per owner (RFC #1054): the node keeps the payload as A
 its parent's, and the item's content keeps an empty payload. The tables are written in one transaction. Task directories are
 in the task file store, in each owner's partition.
 
-With a segment store, the content of a trajectory item, and the content of a trajectory node, can live in a segment
+With a segment store, the content of a trajectory item, a record or a trajectory node, can live in a segment
 line instead (``reef.storage.data.segments``). ``create`` writes the content of new trajectory items as one segment
 when it is at least ``writes.CREATE_SEGMENT_BYTES``. ``maintain`` moves the rest into segments once an owner has
 ``compaction.PACK_BYTES`` of it, merges the segments of small writes (``SegmentCompaction.merge_small_segments``),
@@ -202,8 +202,17 @@ class SQLDataStore(DataStore, SQLDataDatabase):
                 found = ()
         return listed_sets(kind, groups, {each.name: each for each in found}, limit)
 
-    def create(self, owner: str, items: Sequence[NewItem], *, generation: str | None = None) -> tuple[StoredItem, ...]:
-        return self.item_writes.create(owner, items, generation=generation)
+    def create(
+        self,
+        owner: str,
+        items: Sequence[NewItem],
+        *,
+        generation: str | None = None,
+        expected_instance_ids: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> tuple[StoredItem, ...]:
+        return self.item_writes.create(
+            owner, items, generation=generation, expected_instance_ids=expected_instance_ids
+        )
 
     def replace_trajectories(self, owner: str, items: Iterable[NewItem], previous_ids: Sequence[str]) -> None:
         return self.item_writes.replace_trajectories(owner, items, previous_ids)
@@ -232,6 +241,15 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
         return self.holds.benchmark_item_ids(owner, benchmarks)
 
+    def benchmark_counts(self, owner: str, benchmarks: Sequence[str]) -> dict[str, int]:
+        return self.holds.benchmark_counts(owner, benchmarks)
+
+    def collection_task_counts(self, owner: str, collections: Mapping[str, Sequence[str]]) -> dict[str, int]:
+        return self.holds.collection_task_counts(owner, collections)
+
+    def collection_counts(self, owner: str, benchmarks: Sequence[str]) -> tuple[dict[str, int], int]:
+        return self.holds.collection_counts(owner, benchmarks)
+
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:
         return self.item_writes.update(owner, item_ids, patch)
 
@@ -255,11 +273,20 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem:
         return self.item_writes.replace_trajectory(owner, item_id, content)
 
+    def read_reference(self, owner: str, item_id: str) -> StoredItem | None:
+        current = self.read(owner, item_id)
+        if current is not None or self.deleted_items.lifecycle is None:
+            return current
+        return self.deleted_items.reference(owner, item_id)
+
+    def deactivate_many(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+        return self.deleted_items.delete_many(owner, item_ids)
+
     def delete(self, owner: str, item_id: str) -> bool:
-        return self.deleted_items.delete(owner, item_id)
+        return self.deleted_items.delete(owner, item_id, permanent=self.deleted_items.lifecycle is not None)
 
     def delete_many(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
-        return self.deleted_items.delete_many(owner, item_ids)
+        return self.deleted_items.delete_many(owner, item_ids, permanent=self.deleted_items.lifecycle is not None)
 
     def maintain(self) -> None:
         super().maintain()
@@ -268,6 +295,9 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def record_links(self, owner: str, item_ids: Sequence[str]) -> dict[str, RecordLink]:
         return self.item_reads.record_links(owner, item_ids)
+
+    def record_trajectories(self, owner: str, item_ids: Sequence[str]) -> dict[str, tuple[tuple[str, int], ...]]:
+        return self.item_reads.record_trajectories(owner, item_ids)
 
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
         # SQLAlchemy has no ON CONFLICT construct for every dialect: each dialect's insert has its own.

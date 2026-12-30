@@ -3,7 +3,7 @@
 A plugin setting is either ``"package.module:ClassName"`` or a mapping with
 ``module`` (that reference) and an optional ``config`` mapping. The class must
 inherit the plugin's abstract base class. Loading a setting imports and checks
-the class only; the recipe builds the plugin later with the class method
+the class only; its owner builds the plugin later with the class method
 ``from_config``, so loading configuration allocates nothing.
 
 Each plugin base declares its own ``from_config`` with the arguments that
@@ -33,22 +33,13 @@ from reef.core.errors import ConfigError
 
 # Resolve stored class paths only at import. Changing the stored parameters can change a retry's job ID.
 OLDER_PLUGIN_CLASSES = {
-    "reef.core.reports:AnyComponentReport": "reef.core.reports.any_component:AnyComponentReport",
-    "reef.core.reports:ScoredRolloutReport": "reef.core.reports.scored_rollout:ScoredRolloutReport",
-    "reef.core.reports:TeacherContextReport": "reef.core.reports.teacher_context:TeacherContextReport",
     "reef.evaluation.harness:ComparePolicy": "reef.evaluation.harness.policy:ComparePolicy",
     "reef.evaluation.harness:EvaluationPolicy": "reef.evaluation.harness.policy:EvaluationPolicy",
     "reef.evaluation.harness:FloorPolicy": "reef.evaluation.harness.policy:FloorPolicy",
     "reef.evaluation.harness:NoEvaluationPolicy": "reef.evaluation.harness.policy:NoEvaluationPolicy",
     "reef.evaluation.harness:VerifierRewardScorer": "reef.evaluation.harness.scoring:VerifierRewardScorer",
-    "reef.samples.generated_tasks:GeneratedTaskSamples": "reef.samples.generated_tasks.samples:GeneratedTaskSamples",
-    "reef.samples:NoSamples": "reef.samples.base:NoSamples",
-    "reef.samples:ReportSamples": "reef.samples.reports:ReportSamples",
-    "reef.samples:TrajectorySamples": "reef.samples.trajectories:TrajectorySamples",
     "reef.train.harness_backend.methods.reefine:ReefineMethod": "reef.train.harness_backend.methods.reefine.algorithm:ReefineMethod",
     "reef.train.harness_backend:AgentMethod": "reef.train.harness_backend.agent.method:AgentMethod",
-    "reef.train.jobs:DistillJobData": "reef.train.jobs.distill:DistillJobData",
-    "reef.train.jobs:NoJobData": "reef.train.jobs.base:NoJobData",
 }
 
 

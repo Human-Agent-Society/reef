@@ -4,7 +4,7 @@ One demo (``./run.sh bugfix`` or ``./run.sh research``):
 
     ask     - the request goes to ``POST /reef/report`` as the feedback of a
               report, which the running recipe takes as its next request
-    wait    - the rounds of the recipe file a training job for it, whose
+    wait    - the rounds of the recipe start a training job for it, whose
               method designs the change, writes it and reviews it, and run
               the health task on the harness that the job made. The reason
               of a round says how the request ended

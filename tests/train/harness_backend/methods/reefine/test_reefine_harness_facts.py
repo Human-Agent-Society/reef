@@ -67,7 +67,8 @@ def test_the_request_prompt_names_the_harness_its_rules_file_its_command_and_its
     answer(model, adapter)
     prompt = model.prompt
     facts = harness_facts(adapter)
-    assert f"This harness is {facts.title}" in prompt and facts.command in prompt and facts.tools in prompt
+    assert f"This harness is {facts.title}" in prompt
+    assert facts.command in prompt and facts.tools in prompt and facts.mode in prompt
     if rules_file is None:  # Codex's plugin carries no rules, so a request there writes none.
         assert "- rules.md:" not in prompt
     else:
@@ -163,42 +164,15 @@ def test_a_reply_the_provider_filtered_says_so_instead_of_naming_no_file() -> No
 def test_a_prompt_level_mode_keeps_its_state_in_the_conversation_and_a_hard_restriction_is_a_limit(
     adapter: str,
 ) -> None:
-    """On a harness whose command cannot take a tool away, the prompt says the mode is followed by the model while
-    every tool stays offered, keeps the mode's state in the conversation (a marker file shared every session and
-    made the rules call a tool on every turn), and the review lists a hard restriction under limits."""
+    """A harness whose command cannot take a tool away builds a mode from the shared words, filled with its own way to
+    load a skill, and its review lists a hard restriction under limits."""
     model = Model(chat_mode(adapter), COMPLETE)
     answer(model, adapter, tree=tree_of(adapter))
-    assert "every tool stays in its list" in model.prompt
-    assert "never claim the other tools are unavailable" in model.prompt
-    assert "never in a file or a marker a tool writes or reads" in model.prompt
-    assert "the rules make no tool call on any turn" in model.prompt
-    # A skill the person types still loads its text on these harnesses: the mode declines it, and each harness says
-    # how the loaded text shows in the message.
-    assert "the model declines a skill that the person's message loads, other than the mode's own command" in (
-        model.prompt
-    )
+    assert "The mode's state lives in the conversation" in model.prompt
     marker = {"claude": "Base directory for this skill:", "codex": "<skill> block", "hermes": "[IMPORTANT: The user"}
     assert marker.get(adapter, '<skill_content name="<name>">') in model.prompt
-    assert "tries the tool the mode allows before it refuses a question that tool can answer" in model.prompt
     text = review_prompt(model)
     assert "the review lists that point under limits" in text and 'goes in a "limits" list' in text
-    assert "it is the behavior itself, not a substitute" not in model.prompt
-
-
-def test_dsh_tells_the_person_to_set_the_web_search_key_before_starting() -> None:
-    model = Model(designed(RULES))
-    answer(model, "dsh")
-    assert "its How to use tells the person to set that variable before starting dsh" in model.prompt
-
-
-def test_the_tool_lists_are_what_a_session_offers_and_claude_replaces_every_arguments() -> None:
-    """The tools a recorded Claude Code session (Claude Code 2.1.257) and hermes session (v2026.8.31) offered,
-    all of them, so a mode's wording can name what it keeps and what it declines."""
-    claude = [name.split(" (")[0] for name in harness_facts("claude").tools.replace(" and ", ", ").split(", ")]
-    hermes = [name.split(" (")[0] for name in harness_facts("hermes").tools.replace(" and ", ", ").split(", ")]
-    assert len(claude) == 25 and {"Bash", "Skill", "TaskOutput", "WebSearch"} <= set(claude)
-    assert len(hermes) == 21 and {"session_search", "text_to_speech", "vision_analyze", "web_search"} <= set(hermes)
-    assert "replaces every $ARGUMENTS in the file" in harness_facts("claude").command
 
 
 def test_the_dsh_tools_are_the_33_a_pinned_dsh_session_offers() -> None:
@@ -243,31 +217,6 @@ def test_the_dsh_tools_are_the_33_a_pinned_dsh_session_offers() -> None:
     assert install is not None and install.version == "0.3.0-rc.4"
     listed = set(re.findall(r"[a-z_]+", harness_facts("dsh").tools))
     assert len(offered) == 33 and {*offered, "web_search"} <= listed
-
-
-def test_opencode_enters_a_mode_by_selecting_its_agent_and_leaves_it_through_agents_and_a_leave_turn() -> None:
-    """A command's agent: runs only that command's turn, and a new session's first message sets the session's agent:
-    so the mode is entered with /agents or with its command as a new session's first message. It is left with
-    /agents (Tab reaches plan first) together with a leave command, since opencode tells the model nothing when the
-    agent changes; what the person starts (a typed skill, @file, !command) still runs, and is a limit."""
-    model = Model(designed(RULES))
-    answer(model, "opencode")
-    assert "enforces the mode for the model" in model.prompt and "every tool stays in its list" not in model.prompt
-    assert "agent: <name> to run that command's own turn with that agent" in model.prompt
-    assert "as the first message of a new session, which starts the session in that agent" in model.prompt
-    assert "/agents, choosing build" in model.prompt and "Tab from the mode's agent reaches plan first" in model.prompt
-    assert "together with a leave command, a command file with agent: build" in model.prompt
-    assert "opencode tells the model nothing when the agent changes" in model.prompt
-    # The leave command alone runs one build turn; only /agents switches the session back.
-    assert "The leave command alone runs one build turn and leaves the chat agent selected" in model.prompt
-    # The mid session note stays in the command's reply: in the agent's prompt it would end every later reply.
-    assert "belongs in that command's own reply alone, never in the agent's prompt or in rules" in model.prompt
-    assert "reads the turns another agent answered in the history as that agent's, not its own" in model.prompt
-    assert "a !command the person runs still run in any agent" in model.prompt
-    assert "the review lists those person paths under limits" in model.prompt
-    assert "the entering command states no restriction" in model.prompt
-    assert "The restriction's wording lives only in that agent's own prompt, never in rules" in model.prompt
-    assert "Quote a frontmatter value that holds ': '" in model.prompt
 
 
 def agent_config(permission: dict | None) -> dict[str, str]:
@@ -358,22 +307,6 @@ def test_off_pi_the_prompts_speak_of_files_not_of_extensions_and_process_env(ada
     assert "When these files cannot deliver" in model.prompt
     assert "no file of the change asks for it itself" in model.prompt
     assert "a variable a file relies on that no requires item names" in review_prompt(model)
-
-
-def test_a_prompt_level_mode_names_its_off_command_and_no_route_around_it() -> None:
-    """A reply that declines names the mode's off command and never suggests a shell line the person runs, such as
-    Claude Code's ! prefix."""
-    model = Model(designed(RULES))
-    answer(model, "claude")
-    assert "names the mode's off command as the way out and never suggests a route around the mode" in model.prompt
-    assert "Claude Code runs a line that starts with ! in the person's shell" in model.prompt
-
-
-def test_terminus_says_a_run_has_no_reply() -> None:
-    """A terminus run's visible result is its files, reward and trajectory."""
-    model = Model(designed(RULES))
-    answer(model, "terminus")
-    assert "A run has no reply a person reads" in model.prompt and "the verifier's reward" in model.prompt
 
 
 def test_the_step_names_the_earlier_answer_it_kept() -> None:

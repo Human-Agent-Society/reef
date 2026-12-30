@@ -64,8 +64,8 @@ def test_the_rule_of_a_scenario(
 ) -> None:
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     with opened(repository, tmp_path / "records") as registry:
-        assert type(registry.activation_rule("s", settings)) is rule
-        assert dict(registry.effective_activation("s", settings)) == effective
+        assert type(registry.activation_rule(settings)) is rule
+        assert dict(registry.effective_activation(settings)) == effective
         # Stored settings count from the scenario's registration on, so it exists first.
         registry.get_or_create("s")
         registry.storage.write_settings("s", settings)

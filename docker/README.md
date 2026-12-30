@@ -19,9 +19,14 @@ the host's Docker socket.
 
 ```text
 docker/
-  Dockerfile.reef    the image, with the targets reef (the default) and tttd
-  patch/             fixes to Slime that the build applies
+  Dockerfile.reef           the image, with the targets reef (the default) and tttd
+  Dockerfile.recipe-round   the image of the one-time sandbox of a recipe round
+  patch/                    fixes to Slime that the build applies
 ```
+
+`Dockerfile.recipe-round` holds Docker and Harbor. [Run each round in a one-time
+sandbox](https://reefinfra.ai/docs/user-guide/production/#run-each-round-in-a-one-time-sandbox) shows how to build an
+E2B template from it.
 
 There is no docker-compose layer. `reef serve -c <config>` derives the processes from the deployment file and starts
 each one directly, with PID and log files in `reef.run-dir` (`.reef/run` by default). It starts only the processes that
@@ -60,7 +65,7 @@ reef serve -c recipes/basic/examples/arithmetic/serve.yaml
 | `recipes/<recipe>/examples/<example>/serve.yaml` of a recipe that trains on Slime | Ray + inference component + Reef with Slime training | 2+ | yes |
 
 A deployment file names components (inference, training), not processes. It names no recipe: start one on a scenario
-with `reef recipe run` or `reef scenario mount`. `reef serve` starts each process after the processes that it depends
+with `reef recipe run`. `reef serve` starts each process after the processes that it depends
 on are ready. [Use Reef](https://reefinfra.ai/docs/user-guide/use-reef/) trains a model from start to finish.
 
 The rounds of a recipe directory and the Harbor tasks run in containers of their own, by default on Docker, so the shell

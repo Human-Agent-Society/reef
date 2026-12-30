@@ -8,8 +8,8 @@ from dataclasses import replace
 
 import httpx
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
 from tests.support.queue_transport import DEPLOYMENT, TOKENS, headers
 from tests.support.record_import import imported
 
@@ -28,6 +28,7 @@ from reef.data.routes import register_internal_routes
 from reef.deploy.server import startup
 from reef.execution.workers import ServiceWorkers
 from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -35,7 +36,7 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 @pytest.fixture
 def record_dispatchers(tmp_path):
-    """Separate Control and Data registries share durable scenario and record state."""
+    """Separate Control and Data registries share durable scenario and record state, and the work queues."""
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     dispatchers = []
     try:
@@ -46,7 +47,9 @@ def record_dispatchers(tmp_path):
                 factory,
                 live=LiveObjects(data_store=data),
                 scenario_storage=storage,
-                coordination=memory_coordination(),
+                coordination=open_coordination(
+                    "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
+                ),
                 components=frozenset({component}),
             ).start()
             dispatchers.append(dispatcher)
@@ -77,7 +80,7 @@ def record(record_id, *, scenario="s", references=()):
 
 
 @pytest.mark.parametrize(
-    "component,use_http", (("control", True), ("control", False), ("samples", True), ("data", False))
+    "component,use_http", (("control", True), ("control", False), ("evaluation", True), ("data", False))
 )
 def test_assembly_selects_record_access_for_remote_control_only(tmp_path, monkeypatch, component, use_http):
     settings = ServiceSettings(
@@ -118,16 +121,11 @@ def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers
     control.lifecycle.registry.get_or_create("s")
     assert data.lifecycle.publisher is None
 
-    def unexpected_control_work(current):
-        pytest.fail("Data must not schedule Control work after appending a record")
-
-    monkeypatch.setattr(data.records, "process_accepted_records", unexpected_control_work)
-
     async def run():
         async with TestClient(TestServer(record_app(data))) as client:
             item = record("first")
             denied = await client.post(
-                "/internal/v1/records", headers=headers("samples"), json={"record": item.to_json()}
+                "/internal/v1/records", headers=headers("harness"), json={"record": item.to_json()}
             )
             assert denied.status == 403
             no_auth = await client.get("/internal/v1/records", params={"scenario": "s"})
@@ -171,6 +169,33 @@ def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers
 
 def control_client(server: TestServer) -> DataClient:
     return DataClient(str(server.make_url("")), token=TOKENS["control"], deployment=DEPLOYMENT)
+
+
+def test_the_data_client_sends_its_token_to_the_data_service_and_not_to_a_proxy_of_the_environment(
+    record_dispatchers, monkeypatch
+):
+    control, data = record_dispatchers
+    control.lifecycle.registry.get_or_create("s")
+    proxied = []
+
+    async def proxy_request(request):
+        proxied.append(request.path)
+        return web.json_response({"error": "the proxy answered"}, status=502)
+
+    async def run():
+        proxy_app = web.Application()
+        proxy_app.router.add_route("*", "/{path:.*}", proxy_request)
+        async with TestServer(record_app(data)) as server, TestServer(proxy_app) as proxy:
+            for name in ("NO_PROXY", "no_proxy"):
+                monkeypatch.delenv(name, raising=False)
+            for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+                monkeypatch.setenv(name, str(proxy.make_url("")))
+            with closing(control_client(server)) as client:
+                page = await asyncio.to_thread(client.request_json, "GET", "/records", params={"scenario": "s"})
+        assert page["records"] == []
+        assert proxied == []
+
+    asyncio.run(run())
 
 
 def test_record_pages_resume_filter_and_isolate_scenarios(record_dispatchers):
@@ -282,8 +307,6 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
         return original(dispatcher, action, body)
 
     monkeypatch.setattr("reef.data.routes.record_operation", observed)
-    wakeups = []
-    monkeypatch.setattr(control.records, "process_accepted_records", lambda current: wakeups.append(current.name))
 
     async def run():
         async with TestServer(record_app(data)) as server:
@@ -315,7 +338,6 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
                     assert len(page["records"]) == 3
                     assert "resume_after_sequence" not in page
                     assert handled == ["append", "append", "append-batch", "read", "list"]
-                    assert wakeups == ["s", "s"]
                     assert await asyncio.to_thread(control.records.read_record, "s", "no-record") is None
                     with pytest.raises(ScenarioNotFoundError, match="unknown scenario 'gone'"):
                         await asyncio.to_thread(control.records.read_record, "gone", "first")

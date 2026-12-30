@@ -270,8 +270,8 @@ def harness_request_progress(dispatcher: Dispatcher, scenario_name: str, record_
                 "activity": [],
             }
         progress = step_progress(scenario)
-        reserved = files_trainer(scenario).pending_job_data
-        consumed = reserved is not None and reserved.request is not None and reserved.request.id == record_id
+        reserved = files_trainer(scenario).pending_request
+        consumed = reserved is not None and reserved.id == record_id
         state = request_state(view, progress, consumed)
         mine = progress if progress is not None and progress.request_id == record_id else None
         return {
@@ -301,8 +301,7 @@ def locked_file_scenario(dispatcher: Dispatcher, scenario_name: str) -> Iterator
     with dispatcher.lifecycle.access.locked(scenario_name) as scenario:
         if scenario.components.files_component is None:
             raise ArtifactNotFoundError(
-                f"scenario {scenario_name!r} serves no files: its recipe trains no harness. Mount a harness "
-                "evolution recipe on a deployment with a harness section."
+                f"scenario {scenario_name!r} serves no files: the deployment has no harness section"
             )
         yield scenario
 
@@ -331,8 +330,7 @@ def harness_manifest_for_artifact(scenario: Scenario, artifact: Artifact, *, sou
     component = scenario.components.files_component
     if component is None:
         raise ArtifactNotFoundError(
-            f"scenario {scenario.name!r} serves no files: its recipe trains no harness. Mount a harness evolution recipe "
-            "on a deployment with a harness section."
+            f"scenario {scenario.name!r} serves no files: the deployment has no harness section"
         )
     files = (
         component_files(scenario.components, artifact, component)
@@ -342,8 +340,8 @@ def harness_manifest_for_artifact(scenario: Scenario, artifact: Artifact, *, sou
     if files is None:
         raise ArtifactNotFoundError(
             f"scenario {scenario.name!r} serves no files: snapshot {artifact.ref.revision!r} holds no "
-            "harness tree. A root snapshot made from the default start holds the recipe's evolution.seed, so an empty seed serves "
-            "nothing until a step publishes a tree."
+            "harness tree. The default start of a harness is an empty tree: the scenario serves files after an import "
+            "or a training step makes a tree."
         )
     artifact_id = scenario.components.component_artifact(artifact, component).artifact_id
     catalog = scenario.artifact_catalog.artifacts()
@@ -381,10 +379,10 @@ def step_progress(scenario: Scenario) -> JobProgress | None:
 
 
 def running_request_id(scenario: Scenario) -> str | None:
-    """The id of the request the scenario's step is running: the reserved job data's, else the step's progress."""
-    reserved = files_trainer(scenario).pending_job_data
-    if reserved is not None and reserved.request is not None:
-        return str(reserved.request.id)
+    """The id of the request the scenario's step is running: the reserved one, else the step's progress."""
+    reserved = files_trainer(scenario).pending_request
+    if reserved is not None:
+        return reserved.id
     progress = step_progress(scenario)
     return None if progress is None or progress.request_id is None else str(progress.request_id)
 

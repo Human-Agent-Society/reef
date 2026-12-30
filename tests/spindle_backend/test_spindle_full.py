@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
-from tests.support.job_data import job_data_ref
+from tests.support.job_data import content_job_id, job_data_ref
 from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient, settings
 from tests.support.tinker_client import SameSampler
 
@@ -24,10 +24,8 @@ from reef.config.training import training_deployment_for
 from reef.core.errors import DeployConfigError
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.weight_layout import ArtifactFormat
-from reef.core.work.jobs import job_id_for
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.tinker import TinkerInferenceRuntime
-from reef.integration.tinker.checkpoint import MANIFEST
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
@@ -118,7 +116,7 @@ def train(component, start=None):
     )
     parameters = {"objective": f"{__name__}:Objective"}
     start = component.base_start if start is None else start
-    job_id = job_id_for(component.facts.name, start, data.to_dict()["samples"], parameters)
+    job_id = content_job_id(component.facts.name, start, data.to_dict()["samples"], parameters)
     component.submit(TrainingJob(job_id, component.facts.name, start, job_data_ref(data), parameters, scenario="s"))
     deadline = time.monotonic() + 10
     while (status := component.status(job_id)).state == "running":
@@ -448,7 +446,6 @@ def test_the_deployment_trains_on_spindle_and_serves_through_its_sampler() -> No
     assert (settings.base_revision, settings.learning_rate) == (HuggingFaceRevision(MODEL, COMMIT), 1e-6)
     serving = SpindleFullDeployment().trainer_serving_config({"training_backend_options": options})
     assert (serving["type"], serving["base_url"], serving["parameterization"]) == ("tinker", SPINDLE, "full")
-    assert MANIFEST == "tinker-checkpoint.json"
 
 
 @pytest.mark.unit
@@ -517,14 +514,6 @@ def test_a_spindle_deployment_takes_its_model_from_its_base(tmp_path, monkeypatc
     # The base is the deployment's one model: the deployment file names none.
     with pytest.raises(DeployConfigError, match=r"inference\.model-path was removed"):
         resolve_deployment_config({**raw, "inference": {"model-path": MODEL}}, None, tmp_path / "other.yaml")
-
-
-@pytest.mark.unit
-def test_a_tinker_deployment_names_no_model(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("TINKER_API_KEY", "tinker-key")
-    raw = {"training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state")}}}
-    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
-    assert not config["reef"].get("model_path")
 
 
 @pytest.mark.unit

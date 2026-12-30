@@ -7,7 +7,7 @@ import time
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import delete, func, insert, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
@@ -19,7 +19,7 @@ from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.metadata import RolloutCallTotals, sum_evaluation_calls
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.schema import CALL_TOTAL_COLUMNS, CALL_TOTAL_KEY
-from reef.storage.sql.tables import batches
+from reef.storage.sql.tables import IN_LIST_SIZE, batches
 
 #: The item sequences that one transaction of ``fill_call_totals`` reads.
 CALL_TOTAL_FILL_SEQUENCES = 20_000
@@ -100,12 +100,11 @@ class CallTotals(EvaluationCallTotalStore):
             rows,
         )
         if sign < 0:
-            for row in rows:
-                connection.execute(
-                    delete(table).where(
-                        *(table.c[name] == row[name] for name in CALL_TOTAL_KEY), table.c.call_count <= 0
-                    )
-                )
+            key_columns = tuple(table.c[name] for name in CALL_TOTAL_KEY)
+            key_tuples = [tuple(row[name] for name in CALL_TOTAL_KEY) for row in rows]
+            chunk_size = max(1, IN_LIST_SIZE // len(CALL_TOTAL_KEY))
+            for key_chunk in batches(key_tuples, size=chunk_size):
+                connection.execute(delete(table).where(tuple_(*key_columns).in_(key_chunk), table.c.call_count <= 0))
 
     def fill_call_totals(self, seconds: float) -> bool:
         """Count the calls that the database kept before the store kept their totals, ``CALL_TOTAL_FILL_SEQUENCES``
@@ -208,8 +207,11 @@ class CallTotals(EvaluationCallTotalStore):
             if rows:
                 connection.execute(insert(table), rows)
 
-    def counts_call(self, connection: Connection, sequence: int) -> bool:
-        """Whether ``data_evaluation_call_total`` counts the call with ``sequence``: it is above ``end_sequence``, or
-        ``fill_call_totals`` counted it. The fill row stays locked shared, so that no fill counts it meanwhile."""
+    def counted_metadata(
+        self, connection: Connection, records: Sequence[tuple[int, Mapping[str, Any]]]
+    ) -> list[Mapping[str, Any]]:
+        """Return metadata for records that ``data_evaluation_call_total`` counts, locking the fill row once."""
+        if not records:
+            return []
         end, through = self.call_fill_state(connection, lock=True)
-        return sequence <= through or sequence > end
+        return [metadata for sequence, metadata in records if sequence <= through or sequence > end]

@@ -27,11 +27,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.errors import UpstreamStatusError
+from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.inference.anthropic import anthropic_request, anthropic_response
 from reef.inference.chat_streaming import ChatStreamRelay, _AnthropicEventWriter, _OpenAIChunkWriter, _StreamWriter
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
-from reef.inference.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.inference.types import (
     REQUEST_SESSION_KEY,
     EngineAnswerError,
@@ -240,7 +240,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         self._tool_call_parser = tool_call_parser.strip() if tool_call_parser else None
         # Sampling values applied when the client omits a parameter. Native
         # generate routes have engine defaults (temperature 1.0), NOT the
-        # model generation_config the chat endpoint would use — a recipe
+        # model generation_config the chat endpoint would use — a deployment
         # that reproduces a reference run pins its effective temperature
         # here (e.g. OpenClaw-RL: 0.6/0.95/20).
         self._sampling_defaults = dict(sampling_defaults or {})
@@ -586,7 +586,11 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                 **render_kwargs,
             )
         if encoder is not None:
-            rendered = encoder.encode(rendered)
+            # The encoder gives a list of ints, so the checks below, which read each ID of a long prompt, are not needed.
+            prompt_ids = encoder.encode(rendered)
+            if not prompt_ids:
+                raise ValueError("chat template input_ids must be a non-empty integer list")
+            return prompt_ids
         if isinstance(rendered, Mapping):
             rendered = rendered.get("input_ids")
         if hasattr(rendered, "tolist"):

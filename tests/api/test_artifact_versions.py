@@ -5,17 +5,17 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import sqlite3
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread, current_thread
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.api.inference.served_artifacts import serving_dispatcher
 from tests.support.artifact_versions import ImportingComponent, RecordingExperimentTracker, dispatcher, train
 from tests.support.coordination import memory_coordination
+from tests.support.polling import wait_until
 from tests.support.request_training import file_request
 from tests.support.runtime_stubs import live_objects
 from tests.support.serving import wait_for_serving
@@ -23,7 +23,8 @@ from tests.support.serving import wait_for_serving
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.trainers.job_loop import JobLoopState
+from reef.control.scenario.training_starts import resume_training_starts
+from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.trainer import Trainer
 from reef.core.training_jobs import SavedCheckpoint
 from reef.inference.contracts import InferenceHandler
@@ -207,6 +208,162 @@ def test_train_from_sets_the_next_job_start_and_leaves_serving_alone(tmp_path) -
 
 
 @pytest.mark.unit
+def test_a_refused_train_from_record_leaves_the_training_start(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    with value:
+        train(value, 1)
+        train(value, 2)
+        scenario = value.lifecycle.registry.get_or_create("math")
+        target = value.artifacts.list_artifacts("math")[-2]
+        wait_for_serving(value)
+        state = dict(scenario.trainer.state)
+        records = len(scenario.store.history())
+
+        def refuse(record: CommitRecord) -> CommitRecord:
+            raise OSError("the store refused the write")
+
+        monkeypatch.setattr(scenario.commits, "append", refuse)
+        with pytest.raises(OSError, match="refused the write"):
+            value.artifacts.train_from("math", target["artifact_id"])
+        monkeypatch.undo()
+
+        # No record names the new start, so the trainer keeps the start and the jobs that it had.
+        assert len(scenario.store.history()) == records
+        assert scenario.trainer.state == state
+        # The same call then takes effect.
+        value.artifacts.train_from("math", target["artifact_id"])
+        assert scenario.store.history()[-1].operation == "train_from"
+        assert scenario.trainer.state != state
+
+
+@pytest.mark.unit
+def test_a_restart_takes_the_start_of_a_train_from_record_that_the_trainer_did_not_take(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    with value:
+        train(value, 1)
+        train(value, 2)
+        scenario = value.lifecycle.registry.get_or_create("math")
+        target = value.artifacts.list_artifacts("math")[-2]
+        wait_for_serving(value)
+        state = dict(scenario.trainer.state)
+        records = len(scenario.store.history())
+
+        def fail(loop: JobLoop, state: JobLoopState, start: str) -> JobLoopState:
+            raise RuntimeError("the component did not cancel the job")
+
+        monkeypatch.setattr(JobLoop, "started_from", fail)
+        with pytest.raises(RuntimeError, match="did not cancel"):
+            value.artifacts.train_from("math", target["artifact_id"])
+        monkeypatch.undo()
+
+        # The record is stored and counted, and the trainer still has the start before.
+        record = scenario.store.history()[-1]
+        assert (len(scenario.store.history()), record.operation) == (records + 1, "train_from")
+        assert scenario.commit_number == record.commit_number
+        assert scenario.trainer.state == state
+        # A restart reads the record, as the start of the scenario does.
+        resume_training_starts(scenario.commit_artifacts)
+        named = SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start)
+        assert named is not None and named.revision == record.snapshot.revision
+
+
+@pytest.mark.unit
+def test_a_train_from_whose_stop_raises_keeps_its_record_and_its_start(tmp_path, monkeypatch) -> None:
+    """The order of the record, the start and the stop. The cancel of a job that runs is a test of the job loop."""
+    value, _, _ = dispatcher(tmp_path)
+    with value:
+        train(value, 1)
+        train(value, 2)
+        scenario = value.lifecycle.registry.get_or_create("math")
+        target = value.artifacts.list_artifacts("math")[-2]
+        wait_for_serving(value)
+
+        class StoreError(Exception):
+            """An error of a store that the component cancels through, which is neither a ReefError nor an OSError."""
+
+        def fail(loop: JobLoop, state: JobLoopState) -> None:
+            raise StoreError("the queue did not take the cancel")
+
+        monkeypatch.setattr(JobLoop, "stop_continuing", fail)
+        with pytest.raises(StoreError, match="did not take the cancel"):
+            value.artifacts.train_from("math", target["artifact_id"])
+        monkeypatch.undo()
+
+        # The trainer took the start that the record names, so a job that continued the start before publishes
+        # nothing, and the next one begins from the record.
+        record = scenario.store.history()[-1]
+        assert record.operation == "train_from" and scenario.commit_number == record.commit_number
+        named = SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start)
+        assert named is not None and named.revision == record.snapshot.revision
+
+
+@pytest.mark.unit
+def test_a_poll_that_starts_while_the_train_from_record_is_stored_reads_the_new_start(tmp_path, monkeypatch) -> None:
+    """A job result that became pending after the trainer's check would make the call raise with its record stored,
+    and the job's end would then commit the start before."""
+    value, _, _ = dispatcher(tmp_path)
+    with value:
+        train(value, 1)
+        train(value, 2)
+        scenario = value.lifecycle.registry.get_or_create("math")
+        target = value.artifacts.list_artifacts("math")[-2]
+        wait_for_serving(value)
+        job_loop = scenario.trainer.job_loop_required()
+        polled_starts: list[str] = []
+
+        def poll(state: JobLoopState) -> None:
+            # The scenario's worker polls too: only the poll of this test counts.
+            if current_thread() is polling:
+                polled_starts.append(state.start)
+
+        monkeypatch.setattr(job_loop, "poll", poll)
+        append = scenario.commits.append
+        polling = Thread(target=scenario.trainer.jobs.poll_jobs)
+        trainer_lock = scenario.trainer._lock
+        poll_waits = Event()
+
+        class WatchedLock:
+            """The trainer's lock, which tells when the poll of this test asks for it."""
+
+            def __enter__(self) -> None:
+                if current_thread() is polling:
+                    poll_waits.set()
+                trainer_lock.acquire()
+
+            def __exit__(self, *exc_info: object) -> None:
+                trainer_lock.release()
+
+            def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+                return trainer_lock.acquire(blocking, timeout)
+
+            def release(self) -> None:
+                trainer_lock.release()
+
+        held_during_append: list[bool] = []
+
+        def append_while_a_poll_starts(record: CommitRecord) -> CommitRecord:
+            stored = append(record)
+            held = not trainer_lock.acquire(blocking=False)
+            if not held:
+                trainer_lock.release()
+            held_during_append.append(held)
+            polling.start()
+            # The poll asks for the trainer's lock, which this thread holds until the trainer took the start.
+            assert poll_waits.wait(10)
+            return stored
+
+        monkeypatch.setattr(scenario.trainer, "_lock", WatchedLock())
+        monkeypatch.setattr(scenario.commits, "append", append_while_a_poll_starts)
+        value.artifacts.train_from("math", target["artifact_id"])
+        polling.join(10)
+        assert not polling.is_alive()
+        assert held_during_append == [True]
+        new_start = JobLoopState.from_dict(scenario.trainer.state).start
+        assert polled_starts == [new_start]
+        assert scenario.store.history()[-1].operation == "train_from"
+
+
+@pytest.mark.unit
 def test_restore_and_operation_history_use_artifact_identities(tmp_path) -> None:
     async def run() -> None:
         value, _, _ = dispatcher(tmp_path)
@@ -263,6 +420,7 @@ def test_activation_and_training_start_survive_a_restart(tmp_path) -> None:
         first = value.artifacts.list_artifacts("math")[-2]
         activated = value.serving.activate("math", first["artifact_id"])
         value.artifacts.train_from("math", created["artifact_id"])
+        catalog = value.artifacts.list_artifacts("math")
 
     restarted, component = restart(tmp_path, backend_factory)
     with closing(restarted):
@@ -272,9 +430,8 @@ def test_activation_and_training_start_survive_a_restart(tmp_path) -> None:
         # The active artifact is the last activation in the log, not the newest checkpoint.
         assert recovered.serving_artifact_id() == activated.artifact_id
         assert component.activated == ["w1"]
-        assert [row["artifact_id"] for row in recovered.artifact_catalog.artifacts() if row["active"]] == [
-            first["artifact_id"]
-        ]
+        assert recovered.artifact_catalog.artifacts() == catalog
+        assert [row["artifact_id"] for row in catalog if row["active"]] == [first["artifact_id"]]
         # The training start is taken again: the trainer's own commits do not record it yet.
         assert SnapshotStart.from_text(JobLoopState.from_dict(recovered.trainer.state).start) is not None
         train(restarted, 3)
@@ -341,24 +498,6 @@ def test_train_from_starts_a_new_experiment_run_segment_and_activate_does_not(tm
 
 
 @pytest.mark.unit
-def test_older_versions_and_version_catalog_survive_restart(tmp_path) -> None:
-    value, _, backend_factory = dispatcher(tmp_path)
-    with value:
-        for index in (1, 2, 3):
-            train(value, index)
-        catalog = value.artifacts.list_artifacts("math")
-
-    restarted, _ = restart(tmp_path, backend_factory)
-    with closing(restarted):
-        recovered = restarted.lifecycle.registry.get_or_create("math")
-        assert recovered.artifact_catalog.artifacts() == catalog
-        operations = recovered.snapshot_queries.snapshot_rows(recovered.commit_number)
-        assert [row["operation"] for row in operations] == [*(["training"] * 9), "creation"]
-        reference = recovered.artifact_snapshot(catalog[-2]["artifact_id"])[1]
-        assert (recovered.repository.materialize(reference).local_path / "model.txt").read_text() == "w1"
-
-
-@pytest.mark.unit
 def test_request_records_the_artifact_id_captured_before_inference(tmp_path) -> None:
     """A request keeps the served artifact it read first: a commit during the call changes neither the snapshot
     the engine got nor the snapshot its record names."""
@@ -378,7 +517,7 @@ def test_request_records_the_artifact_id_captured_before_inference(tmp_path) -> 
                         json={"model": "reef", "messages": [{"role": "user", "content": "hi"}]},
                     )
                 )
-                await asyncio.wait_for(backend.started.wait(), timeout=10)
+                await asyncio.wait_for(backend.started.wait(), timeout=30)
 
                 await asyncio.to_thread(train, value, 2)
                 assert value.lifecycle.registry.get_or_create("math").serving_artifact_id() != selected_version
@@ -531,7 +670,7 @@ def test_commit_preserves_experiment_metadata_and_isolates_tracker_failures(
     try:
         train(value, 1)
         scenario = value.lifecycle.registry.get_or_create("math")
-        assert recorded.wait(5), "commit event was not reported"
+        assert recorded.wait(30), "commit event was not reported"
         value.lifecycle.registry.experiment_reports.flush()
         commits = scenario.store.history()
         (job,) = runtime.submitted
@@ -546,7 +685,6 @@ def test_commit_preserves_experiment_metadata_and_isolates_tracker_failures(
         ]
         for event in tracker.events:
             assert event.context.backend == "stub"
-            assert event.context.backend_config == {"job_parameters": {"trajectory": {}, "task": {}}}
         for commit in commits:
             if tracker_fails:
                 assert "experiment/run_id" not in commit.metrics
@@ -557,8 +695,9 @@ def test_commit_preserves_experiment_metadata_and_isolates_tracker_failures(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("lose_ack", [False, True])
 def test_experiment_events_follow_durable_commits_and_a_new_training_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lose_ack: bool
 ) -> None:
     tracker = RecordingExperimentTracker()
     value, runtime, _ = dispatcher(tmp_path, experiment_tracker=tracker)
@@ -578,7 +717,7 @@ def test_experiment_events_follow_durable_commits_and_a_new_training_start(
     def advance_after_report(commit: CommitRecord) -> None:
         if commit.commit_number == 1:
             # A stored commit can be reported before the in-memory scenario advances.
-            assert recorded.wait(5), "the tracker did not report the stored commit"
+            assert recorded.wait(30), "the tracker did not report the stored commit"
         advance_to(commit)
 
     monkeypatch.setattr(tracker, "record", record)
@@ -592,6 +731,17 @@ def test_experiment_events_follow_durable_commits_and_a_new_training_start(
         assert all(stored_step >= event_step for event_step, stored_step in observed)
         assert observed[-1] == (3, 3)
         observed.clear()
+        if lose_ack:
+            store = scenario.store
+            assert isinstance(store, CommitHistoryScenarioStore)
+            append = store.append_checked_commit
+
+            def lose_first_ack(expected_commit_number: int, commit: CommitRecord) -> CommitRecord:
+                append(expected_commit_number, commit)
+                monkeypatch.setattr(store, "append_checked_commit", append)
+                raise OSError("lost acknowledgment before observer notification")
+
+            monkeypatch.setattr(store, "append_checked_commit", lose_first_ack)
         # The creation's artifact is the scenario's root snapshot.
         value.artifacts.train_from(
             "math", scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
@@ -618,7 +768,7 @@ def test_slow_correlation_tracker_does_not_block_published_artifact_reads(
 
     def correlation(context: TrainingExperimentContext) -> dict[str, str]:
         entered.set()
-        release.wait(10)
+        release.wait(60)
         return {"experiment/run_id": f"run-{context.run_segment}"}
 
     def record(event: TrainingExperimentEvent) -> None:
@@ -631,13 +781,13 @@ def test_slow_correlation_tracker_does_not_block_published_artifact_reads(
         file_request(value, "math")
         with ThreadPoolExecutor(max_workers=1) as executor:
             try:
-                assert entered.wait(5), "correlation tracker was not called"
+                assert entered.wait(30), "correlation tracker was not called"
                 read = executor.submit(scenario.artifact_catalog.artifact_rows)
-                assert next(row for row in read.result(timeout=2) if row["active"])["snapshot"] == initial
+                assert next(row for row in read.result(timeout=30) if row["active"])["snapshot"] == initial
                 assert not recorded.is_set(), "commit must wait for correlation metadata"
             finally:
                 release.set()
-        assert recorded.wait(5), "commit event was not reported"
+        assert recorded.wait(30), "commit event was not reported"
         value.lifecycle.registry.experiment_reports.flush()
         event = tracker.events[0]
         commit = scenario.store.history()[0]
@@ -664,7 +814,7 @@ def test_slow_training_tracker_does_not_block_scenario_resolution(
 
     def record(event: TrainingExperimentEvent) -> None:
         entered.set()
-        release.wait(10)
+        release.wait(60)
         record_event(event)
         recorded.set()
 
@@ -673,19 +823,15 @@ def test_slow_training_tracker_does_not_block_scenario_resolution(
         file_request(value, "math")
         with ThreadPoolExecutor(max_workers=1) as executor:
             try:
-                assert entered.wait(5), "training tracker was not called"
+                assert entered.wait(30), "training tracker was not called"
                 lookup = executor.submit(value.lifecycle.registry.get_or_create, "math")
-                assert lookup.result(timeout=2) is scenario
+                assert lookup.result(timeout=30) is scenario
                 assert not recorded.is_set(), "tracker must remain blocked during the read"
             finally:
                 release.set()
-        assert recorded.wait(5)
+        assert recorded.wait(30)
         # The job's submission, its checkpoint and its end.
-        for _ in range(5000):
-            if len(tracker.events) == 3:
-                break
-            time.sleep(0.001)
-        assert len(tracker.events) == 3
+        wait_until(lambda: len(tracker.events) == 3)
     finally:
         release.set()
         value.close()

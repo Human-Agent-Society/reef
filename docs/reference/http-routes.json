@@ -436,6 +436,13 @@
     "credentials": []
   },
   {
+    "operation": "recipe_runs.get_output",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/recipe-runs/{run_id}/rounds/{round}/output",
+    "access": "read",
+    "credentials": []
+  },
+  {
     "operation": "recipe_runs.post_stop",
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/recipe-runs/{run_id}/stop",
@@ -678,34 +685,6 @@
     "credentials": []
   },
   {
-    "operation": "samples.get_processing",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/sample-processing",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "samples.get_processing_detail",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/sample-processing/{task_id}",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "samples.get_processing_log",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/sample-processing/{task_id}/logs",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "samples.get_next_job",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/next-job",
-    "access": "read",
-    "credentials": []
-  },
-  {
     "operation": "scenario_files.get_files",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/artifacts/{artifact_id}/files",
@@ -916,34 +895,6 @@
     "operation": "tasks.get_tasks",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/tasks",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "tasks.get_record_reads",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/record-reads",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "tasks.get_task_store",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/task-store",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "tasks.get_store_documents",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/task-store/documents",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "tasks.get_state_documents",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/task-store/state-documents",
     "access": "read",
     "credentials": []
   },

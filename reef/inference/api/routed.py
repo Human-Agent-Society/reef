@@ -23,7 +23,7 @@ from reef.core.http.wire import SCENARIO_HEADER
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
 from reef.inference.api.served_models import ServedModelsCache
-from reef.inference.api.service import KnownScenarios
+from reef.inference.api.startup_status import KnownScenarios
 from reef.inference.connections import ProviderConnections
 from reef.observability.operations import OperationMetrics
 from reef.protocol.base import ReefError
@@ -72,11 +72,7 @@ class ReplicaRecords(RoutedRecords):
             raise ServiceUnavailableError("The registration of the scenario could not be read.") from exc
 
     def accept_record(self, item: AgentRecord) -> AgentRecord:
-        store = self.storage.open(item.scenario)
-        try:
-            return store.records.append_result(item).item
-        finally:
-            store.close()
+        return self.storage.append_record(item).item
 
 
 class ReplicaRouter:

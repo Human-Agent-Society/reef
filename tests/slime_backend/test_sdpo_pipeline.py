@@ -7,7 +7,6 @@ makes the samples of a job, with each teacher request and weight (``tests/recipe
 from __future__ import annotations
 
 from argparse import Namespace
-from typing import Any
 
 import pytest
 from tests.support.trajectories import recorded_trajectory
@@ -15,21 +14,15 @@ from tests.support.trajectories import recorded_trajectory
 from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
-from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm, SdpoSettings
-from reef.train.slime_backend.preparation import to_slime_rollout_data
-from reef.train.step_scheduling import StepScheduling
 
 #: The built-in name of the SDPO algorithm on Slime: each job's objective, and the workers' loss family.
 SDPO = "sdpo"
 
 
 @pytest.mark.unit
-def test_algorithm_trains_every_step_once_and_refuses_a_job_without_samples() -> None:
-    # A job's ``objective`` parameter, the built-in name, resolves to the algorithm class.
+def test_algorithm_trains_every_step_and_refuses_a_job_without_samples() -> None:
     algorithm = resolve_objective(SDPO)
-    assert type(algorithm) is SdpoAlgorithm
-    assert algorithm.rollout_unit == "sample"
     call = {
         "messages": [{"role": "user", "content": "What is the boiling point of water?"}],
         "response": {"choices": [{"message": {"role": "assistant", "content": "100 degrees"}}]},
@@ -42,24 +35,6 @@ def test_algorithm_trains_every_step_once_and_refuses_a_job_without_samples() ->
     assert signal.metrics == {"steps": 3, "samples": 2}
     with pytest.raises(ValueError, match="SDPO requires a complete sampling step"):
         algorithm.prepare_job(JobData("science:data:2"), {"steps": 3})
-    with pytest.raises(ValueError, match="epochs"):
-        algorithm.validate_scheduling(StepScheduling(epochs=2))
-
-
-def wire(weights: list[float]) -> dict[str, Any]:
-    rows = [
-        ["one", [9, 1, 2], [1, 1], [-0.1, -0.2], 1.0, [7, 1, 2], weights[0]],
-        ["two", [8, 3], [1], [-0.3], 0.0, [7, 3], weights[1]],
-    ]
-    return {"loss": "sdpo", "samples": rows, "rollout_ids": [0, 1], "external_step_sizes": [2]}
-
-
-@pytest.mark.unit
-def test_the_sample_weight_rides_the_shared_wire_row() -> None:
-    data = to_slime_rollout_data(wire([0.0, 1.0]), resolve_loss_family(SDPO))
-    assert data["distill_sample_weights"] == [0.0, 1.0]
-    assert data["loss_masks"] == [[1, 1], [1]]
-    assert data["teacher_tokens"] == [[7, 1, 2], [7, 3]]
 
 
 @pytest.mark.unit

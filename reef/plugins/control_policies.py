@@ -3,14 +3,11 @@
 Control asks the deployment's ``ScenarioAdmission`` before it creates or loads a scenario, and writes each export
 through an ``ArchiveWriter`` for the scheme of its URI.
 
-``TrajectoryProcessor`` answers the processing request of a recipe class.
-
-The base classes of this kind: ``ScenarioAdmission``, ``TrajectoryProcessor``, ``ArchiveWriter``.
+The base classes of this kind: ``ScenarioAdmission``, ``ArchiveWriter``.
 """
 
 from reef.control.operations.data import KINDS
 from reef.control.operations.data_transfer import ArchiveWriter, ArchiveWriters, FileWriter, S3Writer
-from reef.control.operations.trajectory_processor import TrajectoryProcessor
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.core.plugins import ConfiguredPlugin, Plugin, PluginConfigError, PluginReference
 
@@ -28,5 +25,4 @@ __all__ = [
     "S3Writer",
     "ScenarioAdmission",
     "ScenarioLimits",
-    "TrajectoryProcessor",
 ]

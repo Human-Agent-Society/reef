@@ -73,6 +73,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     title: "Recipes",
     files: [
       "user-guide/recipes/recipe-directory.rst",
+      "user-guide/recipes/recipe-protocol.rst",
       "user-guide/recipes/recipe-manifest.rst",
       "user-guide/recipes/recipe-scripts.rst",
       "user-guide/recipes/recipe-data.rst",
@@ -94,7 +95,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       // The templates for a new recipe and a new example
       "../recipes/minimal/README.md",
       "../recipes/basic/README.md",
-      // Beta: weight training, harness evolution, then the task generators of generated tasks
+      // Beta: weight training, harness evolution, then the recipes that generate tasks
       "../recipes/beta/coral/README.md",
       "../recipes/beta/reefine/README.md",
       "../recipes/beta/autoenvscaling/README.md",
@@ -645,6 +646,8 @@ const docDescriptions: Partial<Record<string, string>> = {
     "Every method of reef_client.recipe: its parameters, its result, its errors and an example.",
   "user-guide/recipes/recipe-directory":
     "A recipe is a directory: an image, a script and a set of permissions. What each file does and how a round runs.",
+  "user-guide/recipes/recipe-protocol":
+    "The protocol between a recipe and Reef: what a script gets, what it can call in Python or over HTTP, and how a round ends.",
   "user-guide/recipes/recipe-manifest":
     "Every key of recipe.yml: scripts, resources, config, permissions and the schema of reports.",
   "user-guide/recipes/recipe-scripts":

@@ -45,8 +45,7 @@ class HarnessFacts(TrainingBackendFacts):
     text, so ``start_files`` is None. The backend declares no parameters schema. ``check_tree(tree)`` raises
     ``ValueError`` for a tree that fails the adapter's validation; ``tree_in(directory)`` is the checked tree of
     the snapshot in ``directory``, its text files without the repository's own files (``TextFileTree``).
-    ``default_start`` is the empty tree: the seed tree belongs to the recipe, and a scenario starts from the
-    recipe's (``HarnessEvolutionRecipe.default_start``). ``check_root_start`` and
+    ``default_start`` is the empty tree: a scenario with another first tree is created with it. ``check_root_start`` and
     ``check_import_start`` accept files that are a tree that passes ``check_tree``. ``check_artifact`` accepts
     files that decode as such a tree, with nothing left to check on a service.
 

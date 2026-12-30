@@ -55,7 +55,7 @@ DIVERGENCES = ("forward", "reverse", "jsd")
 class DistillAlgorithmSettings:
     """Driver options of a distillation family, parsed from its ``--<family>-*`` flags.
 
-    A recipe's family subclasses this with its own defaults. ``top_k`` selects
+    Each distillation algorithm subclasses this with its own defaults. ``top_k`` selects
     the teacher's representation: 0 keeps the teacher's whole next-token
     distribution at every response position (exact divergences, one
     ``[R, V_local]`` block per sample on the host); a positive value keeps
@@ -268,7 +268,7 @@ class DistillAlgorithm(SlimeAlgorithm):
     or a separate model); the loss then puts the student's distribution at the
     same positions, from the training forward over the plain request, against
     it. The family's settings travel on ``args`` under ``distill_*`` names,
-    whatever the recipe's flag prefix, so the hooks read one contract.
+    whatever the family's flag prefix, so the hooks read one contract.
 
     ``teacher`` is the ``TeacherEngine`` that scores the samples in the driver, or None when the actor scores
     them. ``bind`` sets it from the job's teacher settings.
@@ -297,9 +297,9 @@ class DistillAlgorithm(SlimeAlgorithm):
     # The two tuples have an open length, so a distillation algorithm with a batch key of its own extends them.
     external_batch_keys: tuple[str, ...] = ("distill_sample_weights", *TEACHER_BATCH_KEYS)
     rollout_log_skip_keys: tuple[str, ...] = ("teacher_tokens", "distill_sample_weights", *TEACHER_BATCH_KEYS)
-    # A distillation recipe names both: the teacher's pass before training, and the loss that reads it.
+    # A distillation algorithm names both: the teacher's pass before training, and the loss that reads it.
     required_worker_functions = ("loss", "before_train")
-    #: The recipe's settings type, with its defaults.
+    #: The algorithm's settings type, with its defaults.
     settings_type: ClassVar[type[DistillAlgorithmSettings]] = DistillAlgorithmSettings
     # Every distillation algorithm's workers read the options as ``args.distill_<name>``.
     settings_attribute_prefix: ClassVar[str] = "distill"
@@ -314,9 +314,9 @@ class DistillAlgorithm(SlimeAlgorithm):
         return settings_from_args(args).score_centering_weight
 
     def validate_specific_args(self, args: Namespace, source: str) -> None:
-        # The teacher is scored once before the step from the weights the step
-        # starts with; a second optimizer step per rollout would distil
-        # distributions the first step already moved away from.
+        # The teacher is scored once before the step; a second optimizer step
+        # per rollout would distil distributions the first step already moved
+        # away from.
         # Slime leaves the option None for its default of one step.
         if int(args.num_steps_per_rollout or 1) != 1:
             raise RuntimeError(

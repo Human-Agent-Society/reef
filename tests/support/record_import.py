@@ -27,13 +27,11 @@ def imported(record_id, payload=None, request_type="inference"):
     }
 
 
-def dispatcher_for(tmp_path, live=None, recipes=None):
-    """A dispatcher of ``live``. ``recipes`` are the older recipes of its scenarios, None in a test of behavior that
-    stays."""
+def dispatcher_for(tmp_path, live=None):
+    """A dispatcher of ``live``."""
     return assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-        recipes=recipes,
     ).start()

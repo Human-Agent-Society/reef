@@ -8,19 +8,21 @@ alone holds a scenario's state; the local directory holds no scenario state.
 from __future__ import annotations
 
 import hashlib
+import logging
 import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import replace
 from pathlib import Path
 from threading import Condition, RLock
 
-from sqlalchemy import Column, Float, ForeignKey, MetaData, String, Table, Text, create_engine, func, select
+from sqlalchemy import Column, Float, ForeignKey, MetaData, String, Table, Text, create_engine, func, inspect, select
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.schema import CreateSchema
 
+from reef.core.closing import CloseErrors
 from reef.core.errors import ScenarioDeletedError
 from reef.core.trainer_stores import TrainerStores
 from reef.protocol.base import ReefError
@@ -31,6 +33,7 @@ from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.item_storage import ItemScenarioStorage
 from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.record_items import ItemRecordStore
+from reef.storage.scenario.state_documents import StateStorageReads
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.data.store import PostgresDataStore
@@ -50,15 +53,56 @@ from reef.storage.sql.scenario.evaluations import (
 )
 from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_log_table, stage_record_table
 from reef.storage.sql.scenario.schema import (
+    RECIPE_SETTING,
     SCENARIO_FIRST_VERSION,
     SCENARIO_SCHEMA_STEPS,
     SCENARIO_VERSION_TABLE,
     create_added_indexes,
+    drop_retired_tables,
 )
-from reef.storage.sql.scenario.tasks import SQLTaskStorage, task_tables
+from reef.storage.sql.scenario.state_documents import SQLStateStorage, state_document_table
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
 from reef.storage.sql.tables import ScopedTable
+
+
+logger = logging.getLogger(__name__)
+
+#: The longest wait for each lock of the drop of the retired tables. Requests of the scenarios wait behind it.
+RETIRED_TABLES_LOCK_TIMEOUT = "5s"
+
+
+def record_engine(database_url: str) -> Engine:
+    """A connection pool of the record database at ``database_url``; the caller disposes it. ``ReefError`` without the
+    PostgreSQL driver."""
+    try:
+        return create_engine(postgres_url(database_url), pool_pre_ping=True, hide_parameters=True)
+    except ModuleNotFoundError:
+        raise ReefError("PostgreSQL records require the reef-infra[postgres] extra") from None
+
+
+def postgres_recipe_keys(database_url: str, schema: str) -> frozenset[str]:
+    """The key (the SHA-256 of the name) of each scenario of the record ``schema`` that is not archived and stores a
+    recipe (``RECIPE_SETTING``). It reads columns that every version of the tables has, and it writes nothing: the
+    schema can be new, or of an earlier version."""
+    validate_postgres_schema(schema)
+    tables = MetaData(schema=schema)
+    stores = Table("record_store", tables, Column("storage_id", String(32)), Column("active_key", String(64)))
+    settings = Table("scenario_setting", tables, Column("storage_id", String(32)), Column("name", Text))
+    engine = record_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            inspector = inspect(connection)
+            if not all(inspector.has_table(table.name, schema=schema) for table in (stores, settings)):
+                return frozenset()
+            keys = connection.scalars(
+                select(stores.c.active_key)
+                .join(settings, settings.c.storage_id == stores.c.storage_id)
+                .where(stores.c.active_key.is_not(None), settings.c.name == RECIPE_SETTING)
+            )
+            return frozenset(map(str, keys))
+    finally:
+        engine.dispose()
 
 
 class PostgresRecordDatabase:
@@ -71,7 +115,8 @@ class PostgresRecordDatabase:
 
     def __init__(self, database_url: str, *, schema: str = "reef_records") -> None:
         validate_postgres_schema(schema)
-        self._closed = False
+        #: True after ``close``; a transaction then raises ``RuntimeError``.
+        self.closed = False
         self._schema = schema
         metadata = MetaData(schema=schema)
         self._stores = Table(
@@ -89,9 +134,9 @@ class PostgresRecordDatabase:
             Column("name", Text, primary_key=True),
             Column("value_json", Text, nullable=False),
         )
-        self.task_tables = task_tables(metadata, foreign_key="record_store.storage_id")
+        self.state_document_table = state_document_table(metadata, foreign_key="record_store.storage_id")
         self.stage_record_table = stage_record_table(metadata, foreign_key="record_store.storage_id")
-        self.stage_record_log_table = stage_record_log_table(metadata, foreign_key="record_store.storage_id")
+        stage_record_log_table(metadata, foreign_key="record_store.storage_id")
         self.evaluation_table = evaluation_table(metadata, foreign_key="record_store.storage_id")
         self.evaluation_start_table = evaluation_start_table(metadata, foreign_key="record_store.storage_id")
         self.evaluation_digest_table = evaluation_digest_table(metadata)
@@ -102,10 +147,7 @@ class PostgresRecordDatabase:
         self.evaluation_stop_reason_table = evaluation_stop_reason_table(metadata)
         self.evaluation_pending_activation_table = evaluation_pending_activation_table(metadata)
         self.commit_table = commit_table(metadata, foreign_key="record_store.storage_id")
-        try:
-            self._engine = create_engine(postgres_url(database_url), pool_pre_ping=True, hide_parameters=True)
-        except ModuleNotFoundError:
-            raise ReefError("PostgreSQL records require the reef-infra[postgres] extra") from None
+        self._engine = record_engine(database_url)
         try:
             with self._engine.begin() as connection:
                 # DDL check-then-create also needs serialization across service starts.
@@ -123,21 +165,45 @@ class PostgresRecordDatabase:
                     first_version=SCENARIO_FIRST_VERSION,
                 )
                 create_added_indexes(connection, metadata)
+                self.drop_retired_tables(connection)
         except BaseException:
             self._engine.dispose()
             raise
+
+    def drop_retired_tables(self, connection: Connection) -> None:
+        """Drop the tables that no code uses (``SCENARIO_RETIRED_TABLES``). Their foreign keys make the drop lock
+        ``record_store`` too, so it waits for a short time only (``RETIRED_TABLES_LOCK_TIMEOUT``). After a failure the
+        tables stay until the next open."""
+        try:
+            with connection.begin_nested():
+                connection.execute(select(func.set_config("lock_timeout", RETIRED_TABLES_LOCK_TIMEOUT, True)))
+                drop_retired_tables(connection, self._schema)
+        except DBAPIError as error:
+            logger.warning("the retired tables of schema %s stay until the next open: %s", self._schema, error.orig)
 
     @property
     def schema(self) -> str:
         return self._schema
 
-    def read_settings(self, name: str) -> ScenarioSettings:
-        """Read the active generation and its settings in one snapshot. Missing or archived names use defaults."""
+    def active_storage_id(self, connection: Connection, name: str) -> str | None:
+        """The ID of the active generation of ``name`` in the snapshot of ``connection``, or None for a missing or
+        archived name. It takes no lock."""
+        key = hashlib.sha256(name.encode("utf-8")).hexdigest()
+        storage_id = connection.execute(
+            select(self._stores.c.storage_id).where(self._stores.c.active_key == key, self._stores.c.name == name)
+        ).scalar_one_or_none()
+        return None if storage_id is None else str(storage_id)
+
+    def active_settings(self, connection: Connection, name: str) -> ScopedTable | None:
+        """The settings rows of the active generation of ``name``, or None without one. It creates no generation."""
+        storage_id = self.active_storage_id(connection, name)
+        return None if storage_id is None else ScopedTable(self.settings_table, {"storage_id": storage_id})
+
+    def stored_settings(self, name: str) -> ScenarioSettings | None:
+        """Read the active generation and its settings in one snapshot. None for a missing or archived name."""
         with self.transaction(read_only=True) as connection:
             settings = self.active_settings(connection, name)
-            return (
-                ScenarioSettings() if settings is None else SQLScenarioDatabase.read_settings_in(connection, settings)
-            )
+            return None if settings is None else SQLScenarioDatabase.read_settings_in(connection, settings)
 
     def read_trainer_stores(self, name: str) -> TrainerStores | None:
         """Read the ``TrainerStores`` of the active generation. A missing or archived name has none."""
@@ -145,13 +211,10 @@ class PostgresRecordDatabase:
             settings = self.active_settings(connection, name)
             return None if settings is None else SQLScenarioDatabase.read_trainer_stores_in(connection, settings)
 
-    def active_settings(self, connection: Connection, name: str) -> ScopedTable | None:
-        """The settings rows of the active generation of ``name``, or None without one. It creates no generation."""
-        key = hashlib.sha256(name.encode("utf-8")).hexdigest()
-        storage_id = connection.execute(
-            select(self._stores.c.storage_id).where(self._stores.c.active_key == key, self._stores.c.name == name)
-        ).scalar_one_or_none()
-        return None if storage_id is None else ScopedTable(self.settings_table, {"storage_id": str(storage_id)})
+    def read_settings(self, name: str) -> ScenarioSettings:
+        """The ``stored_settings`` of ``name``, or the defaults when it has none."""
+        settings = self.stored_settings(name)
+        return ScenarioSettings() if settings is None else settings
 
     def lock_generation(self, connection: Connection, name: str) -> tuple[str, str | None]:
         """Lock this schema's name until commit. Return the active key and the current ID, if any."""
@@ -204,7 +267,7 @@ class PostgresRecordDatabase:
     @contextmanager
     def transaction(self, *, read_only: bool = False) -> Iterator[Connection]:
         """Borrow a connection; readers get a consistent multi-query snapshot."""
-        if self._closed:
+        if self.closed:
             raise RuntimeError("PostgreSQL record database is closed")
         isolation = "REPEATABLE READ" if read_only else "READ COMMITTED"
         with (
@@ -235,8 +298,8 @@ class PostgresRecordDatabase:
             return storage_id
 
     def close(self) -> None:
-        if not self._closed:
-            self._closed = True
+        if not self.closed:
+            self.closed = True
             self._engine.dispose()
 
 
@@ -283,10 +346,9 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
         statement = insert(table).on_conflict_do_nothing().returning(next(iter(table.primary_key)))
         return connection.execute(statement, rows).first() is not None
 
-    def task_storage(self, files: TaskFileStore, scenario: str) -> SQLTaskStorage:
-        """Open the task stores of this store generation, with their task files in ``files``."""
-        tables = replace(self._database.task_tables, scope={"storage_id": self.storage_id})
-        return SQLTaskStorage(self, tables, files, scenario)
+    def state_storage(self) -> SQLStateStorage:
+        """Open the stores of state documents of this store generation."""
+        return SQLStateStorage(self, self._database.state_document_table, {"storage_id": self.storage_id})
 
     def training_state(self) -> SQLTrainingState:
         """Open the training state of this store generation."""
@@ -295,7 +357,6 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
             self,
             ScopedTable(self._database.commit_table, scope=scope),
             ScopedTable(self._database.stage_record_table, scope=scope),
-            ScopedTable(self._database.stage_record_log_table, scope=scope),
         )
 
     def evaluation_store(self) -> SQLEvaluationStore:
@@ -331,6 +392,34 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
                     self._database.close()
 
 
+class PostgresScenarioSnapshot(SQLScenarioDatabase):
+    """The state of one scenario generation, as one open transaction of ``PostgresRecordDatabase`` reads it.
+
+    Values: ``connection`` is the connection of the transaction, which its owner ends. ``storage_id`` is the ID of an
+    active generation in the transaction's snapshot. Each read runs in the transaction. A write raises ``ReefError``.
+
+    Purpose: ``PostgresScenarioStorage.state_reads`` reads the state documents of a scenario in it.
+    """
+
+    def __init__(self, database: PostgresRecordDatabase, connection: Connection, storage_id: str) -> None:
+        super().__init__(database.settings_table, {"storage_id": storage_id})
+        self.connection = connection
+
+    @contextmanager
+    def _transaction(self, *, write: bool) -> Iterator[Connection]:
+        if write:
+            raise ReefError("a snapshot of a scenario takes no writes")
+        yield self.connection
+
+    def _write_if_absent(
+        self, connection: Connection, table: Table, values: Mapping[str, object] | Sequence[Mapping[str, object]]
+    ) -> bool:
+        raise ReefError("a snapshot of a scenario takes no writes")
+
+    def close(self) -> None:
+        """The owner of the transaction ends it, so closing changes nothing."""
+
+
 class PostgresScenarioStorage(ItemScenarioStorage):
     """Keep every scenario's commits, settings and tasks in one PostgreSQL schema, and its records as record items in
     ``data`` (``ItemRecordStore``).
@@ -340,7 +429,8 @@ class PostgresScenarioStorage(ItemScenarioStorage):
     ``PostgresDataStore`` in the schema ``<schema>_data`` of the same database, so that two record schemas do not
     share records; the storage closes a default data store with itself.
     Deployment assembly gives its data store. Each name in busy_scenarios has one factory operation in progress.
-    The condition protects this set and the closing and closed flags. Close stops admission, waits for the set
+    Each name in archiving_scenarios has its ``archive`` in progress, which is one of these operations. The
+    condition protects both sets and the closing and closed flags. Close stops admission, waits for busy_scenarios
     to empty and releases the shared resources once. Operations on different names may run concurrently.
     """
 
@@ -361,6 +451,7 @@ class PostgresScenarioStorage(ItemScenarioStorage):
         self._schema = schema
         self.condition = Condition()
         self.busy_scenarios: set[str] = set()
+        self.archiving_scenarios: set[str] = set()
         self.closing = False
         self.closed = False
         self.task_files = LocalTaskFileStore(self._directory / "task-files") if task_files is None else task_files
@@ -395,18 +486,24 @@ class PostgresScenarioStorage(ItemScenarioStorage):
                 self.busy_scenarios.remove(scenario)
                 self.condition.notify_all()
 
+    def wait_for_archive(self, scenario: str) -> None:
+        """Wait until no ``archive`` of ``scenario`` runs in this storage. It does not wait for the other operations,
+        so a read that calls it waits for no writer. ``RuntimeError`` once ``close`` started."""
+        with self.condition:
+            while scenario in self.archiving_scenarios and not self.closing:
+                self.condition.wait()
+            if self.closing:
+                raise RuntimeError("scenario storage is closed")
+
     def open(self, scenario: str) -> CommitHistoryScenarioStore:
         with self.operation(scenario):
             database = PostgresScenarioDatabase(self._database, name=scenario)
             try:
-                owner = database.read_settings().owner or scenario
-                generation = self.data.scenario_generation(owner, scenario)
-                records = ItemRecordStore(self.data, owner, scenario, generation, self.record_observers)
                 return CommitHistoryScenarioStore(
                     scenario,
-                    records,
+                    self.item_records(scenario, database.read_settings()),
                     database.commit_history(),
-                    tasks=database.task_storage(self.task_files, scenario),
+                    states=database.state_storage(),
                     training_state=database.training_state(),
                     evaluations=database.evaluation_store(),
                     database=database,
@@ -419,6 +516,38 @@ class PostgresScenarioStorage(ItemScenarioStorage):
     def read_settings(self, scenario: str) -> ScenarioSettings:
         with self.operation(scenario):
             return self._database.read_settings(scenario)
+
+    def holds_scenario(self, scenario: str) -> bool:
+        self.wait_for_archive(scenario)
+        with self._database.transaction(read_only=True) as connection:
+            return self._database.active_storage_id(connection, scenario) is not None
+
+    def stored_records(self, scenario: str) -> ItemRecordStore | None:
+        with self.operation(scenario):
+            settings = self._database.stored_settings(scenario)
+            return None if settings is None else self.item_records(scenario, settings)
+
+    @contextmanager
+    def state_reads(self, scenario: str) -> Iterator[StateStorageReads]:
+        """Read the state documents in one snapshot of the active generation. It does not reserve the name, so it waits
+        for no writer of the scenario. It waits for an ``archive`` of the scenario in this storage
+        (``wait_for_archive``), as ``open`` does, so it does not read a scenario that this storage archives. A scenario
+        without an active generation is opened.
+
+        When the generation retires before the block ends, also in another process, the block raises
+        ``RuntimeError`` at its end, as the next read of a session does: its reads can be older than the retirement."""
+        self.wait_for_archive(scenario)
+        with self._database.transaction(read_only=True) as connection:
+            storage_id = self._database.active_storage_id(connection, scenario)
+            if storage_id is not None:
+                snapshot = PostgresScenarioSnapshot(self._database, connection, storage_id)
+                yield SQLStateStorage(snapshot, self._database.state_document_table, {"storage_id": storage_id})
+        if storage_id is not None:
+            with self._database.transaction(read_only=True) as connection:
+                self._database.check_store(connection, storage_id, write=False)
+            return
+        with super().state_reads(scenario) as reads:
+            yield reads
 
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
         with self.operation(scenario), closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
@@ -443,9 +572,16 @@ class PostgresScenarioStorage(ItemScenarioStorage):
 
     def archive(self, scenario: str) -> tuple[str, ...]:
         with self.operation(scenario):
-            self.data.delete_scenario(self._database.read_settings(scenario).owner or scenario, scenario)
-            storage_id = self._database.archive(scenario)
-            archived_files = self.task_files.archive(scenario)
+            with self.condition:
+                self.archiving_scenarios.add(scenario)
+            try:
+                self.data.delete_scenario(self._database.read_settings(scenario).owner or scenario, scenario)
+                storage_id = self._database.archive(scenario)
+                archived_files = self.task_files.archive(scenario)
+            finally:
+                with self.condition:
+                    self.archiving_scenarios.remove(scenario)
+                    self.condition.notify_all()
             if storage_id is None:
                 return archived_files
             return (f"postgres://{self._schema}/record-store/{storage_id}", *archived_files)
@@ -458,13 +594,11 @@ class PostgresScenarioStorage(ItemScenarioStorage):
                 self.condition.wait()
             if not self.closed:
                 self.closed = True
-                try:
-                    self._database.close()
-                    if self._owns_data:
-                        # The data store shares the task file store, so it closes first.
-                        self.data.close()
-                finally:
-                    try:
-                        self.task_files.close()
-                    finally:
-                        self.close_observers()
+                errors = CloseErrors()
+                errors.attempt(self._database.close)
+                if self._owns_data:
+                    # The data store shares the task file store, so it closes first.
+                    errors.attempt(self.data.close)
+                errors.attempt(self.task_files.close)
+                errors.attempt(self.close_observers)
+                errors.raise_first()

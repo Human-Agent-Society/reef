@@ -23,10 +23,10 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - 2
    * - `data_store`_
      - The data of a deployment: its items, and the files and segments beside them.
-     - 4
+     - 3
    * - `evaluation`_
      - The evaluation of an artifact: the templates of its tasks, the run of one rollout, and what a deployment reads from each trial.
-     - 2
+     - 3
    * - `harbor_task`_
      - A Harbor task: its directory, and the lab and the agent of its rollouts.
      - 1
@@ -147,7 +147,7 @@ Import from ``reef.plugins.control_policies``.
 data_store
 ----------
 
-Reef keeps the items of each owner (trajectories, tasks, records and artifacts of the library) in its own ``DataStore``, in SQLite or PostgreSQL (``storage.data_store``). A plugin and a deployment's own service read and write items through it. ``TaskFileStore`` keeps the directories of tasks, ``SegmentStore`` the content that items keep outside their rows, and the ``DirectoryStore`` of a segment store the data directories of training jobs: implement them for another object store. ``DataServiceCredentials`` gives the tokens of the data service's reads.
+Reef keeps the items of each owner (trajectories, tasks, records and artifacts of the library) in its own ``DataStore``, in SQLite or PostgreSQL (``storage.data_store``). A plugin and a deployment's own service read and write items through it. ``TaskFileStore`` keeps the directories of tasks, ``SegmentStore`` the content that items keep outside their rows, and the ``DirectoryStore`` of a segment store the data directories of training jobs: implement them for another object store.
 
 Import from ``reef.plugins.data_store``.
 
@@ -157,10 +157,8 @@ Import from ``reef.plugins.data_store``.
   Abstract: ``delete``, ``from_config``, ``read``, ``write``.
 - ``DirectoryStore``: Keeps directories of files, such as the data directories of training jobs (``reef.storage.data.job_data``).
   Abstract: ``delete_directory``, ``open_directory``, ``read_directory_uri``, ``write_directory``.
-- ``TaskFileStore``: Keeps the directory of each saved candidate, published task and imported task, addressed by the digest of its files.
+- ``TaskFileStore``: Keeps the directory of each task, addressed by the digest of its files.
   Abstract: ``archive``, ``contains``, ``from_config``, ``path``, ``write``.
-- ``DataServiceCredentials``: Where a read of the data service takes its bearer token.
-  Abstract: ``credential``, ``from_config``.
 
 **Built-in classes to build on or to select**
 
@@ -168,11 +166,11 @@ Import from ``reef.plugins.data_store``.
 
 **Functions**
 
-``check_owner``, ``copied_record``, ``created_metadata``, ``directory_key``, ``evaluation_call_item``, ``files_digest``, ``held_sets``, ``patched_metadata``, ``record_item``, ``run_call_summary``, ``run_session_trajectories``, ``segment_lines``, ``task_directory_digest``, ``task_file_order``, ``task_limit_errors``, ``task_partition``.
+``check_expected_instance_id``, ``check_expected_instances``, ``check_owner``, ``copied_record``, ``created_metadata``, ``directory_key``, ``evaluation_call_item``, ``files_digest``, ``held_sets``, ``patched_metadata``, ``record_item``, ``run_call_summary``, ``run_session_trajectories``, ``segment_lines``, ``task_directory_digest``, ``task_file_order``, ``task_limit_errors``, ``task_partition``.
 
 **Other classes and values**
 
-``DataStore``, ``DeletedItem``, ``DeletedItems``, ``Dispatcher``, ``EvaluationCallTotalStore``, ``EvaluationCallTotals``, ``FilesDigest``, ``ItemFilter``, ``ItemGroup``, ``ItemUse``, ``ItemUses``, ``JobDataReader``, ``JobDataRef``, ``JobDirectories``, ``JobDirectoryUses``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``ListChange``, ``ListedSet``, ``LocalJobData``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PostgresDataStore``, ``RecordLink``, ``RecordLoss``, ``RecordRetentionStore``, ``RunCallStore``, ``SQLiteDataStore``, ``SampleBatches``, ``ScenarioHold``, ``ScenarioHolds``, ``ScenarioUses``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``StoredSets``, ``TaskCollection``, ``TaskCollectionStore``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TaskLimitChecker``, ``TaskLimitError``, ``TrainingJob``.
+``DataStore``, ``DeletedItem``, ``DeletedItems``, ``Dispatcher``, ``EvaluationCallTotalStore``, ``EvaluationCallTotals``, ``FilesDigest``, ``ItemFilter``, ``ItemGroup``, ``ItemLifecycle``, ``ItemUse``, ``ItemUses``, ``JobDataReader``, ``JobDataRef``, ``JobDirectories``, ``JobDirectoryUses``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``ListChange``, ``ListedSet``, ``LocalJobData``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PostgresDataStore``, ``RecordLink``, ``RecordLoss``, ``RecordRetentionStore``, ``RunCallStore``, ``SQLiteDataStore``, ``SampleBatches``, ``ScenarioHold``, ``ScenarioHolds``, ``ScenarioUses``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``StoredSets``, ``TaskCollection``, ``TaskCollectionStore``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TaskLimitChecker``, ``TaskLimitError``, ``TrainingJob``.
 
 **Constants**
 
@@ -180,17 +178,19 @@ Import from ``reef.plugins.data_store``.
 
 **Errors**
 
-``CollectionNotFoundError``, ``ItemConflictError``, ``ItemNotFoundError``, ``PluginConfigError``, ``ScenarioArchivedError``, ``SegmentNotFoundError``, ``SetInUseError``, ``SetNotFoundError``, ``SetRevisionConflictError``, ``TaskConflictError``, ``TaskFilesNotFoundError``, ``TaskStoreError``.
+``CollectionNotFoundError``, ``ItemConflictError``, ``ItemNotFoundError``, ``PluginConfigError``, ``ScenarioArchivedError``, ``SegmentNotFoundError``, ``SetInUseError``, ``SetNotFoundError``, ``SetRevisionConflictError``, ``TaskFilesNotFoundError``, ``TaskStoreError``.
 
 evaluation
 ----------
 
-The evaluation service prepares the sandbox templates of each task with a ``TaskTemplateBuilder``, runs each rollout in a ``TaskLab``, and shows each finished trial to the deployment's ``TrialObserver`` before it removes the trial's directory. ``ArtifactEvaluationRequest`` is the request of one evaluation, and ``PolicyEvaluation`` its result for a harness (``PolicyHarness``) and a model (``PolicyModel``). The ``harness`` kind holds ``ModelCalls``, the budget and the record of the model calls of one run.
+The evaluation service prepares the sandbox templates of each task with a ``TaskTemplateBuilder``, runs each rollout in a ``TaskLab``, and shows each finished trial to the deployment's ``TrialObserver`` before it removes the trial's directory. A ``RolloutPreparer`` prepares each attempt of a rollout before its trial, and ends the preparation after the score. It gives a ``PreparedRollout``: the harness that the attempt runs, and the lab around its trial. No setting selects a preparer. A deployment that builds its own ``EvaluationRolloutWorker`` (``reef.plugins.work_queue``) gives it to the worker as ``rollout_preparer``. ``ArtifactEvaluationRequest`` is the request of one evaluation, and ``PolicyEvaluation`` its result for a harness (``PolicyHarness``) and a model (``PolicyModel``). ``ROLLOUT_FAILURE_CAUSES`` lists the names that ``EvaluationReads`` gives as the ``cause`` of a rollout with no score. The ``harness`` kind holds ``ModelCalls``, the budget and the record of the model calls of one run.
 
 Import from ``reef.plugins.evaluation``.
 
 **Base classes to implement**
 
+- ``RolloutPreparer``: Prepares each attempt of an evaluation rollout before its trial runs, and ends the preparation after it.
+  Abstract: ``prepare``.
 - ``TaskTemplateBuilder``: Makes the sandbox templates of one task ready, so that the task's trials only start sandboxes.
   Abstract: ``build_for_version``.
 - ``TrialObserver``: Reads each trial of the evaluation service before the worker removes its directory.
@@ -206,15 +206,15 @@ Import from ``reef.plugins.evaluation``.
 
 **Other classes and values**
 
-``AlwaysActivate``, ``ArtifactEvaluationRequest``, ``ConfiguredPlugin``, ``EvaluationReads``, ``EvaluationTrial``, ``LocalCandidateEndpoints``, ``NeverActivate``, ``Plugin``, ``PluginReference``, ``PolicyEvaluation``, ``PolicyHarness``, ``PolicyModel``, ``PreparedImage``, ``ReefEvalLab``, ``RolloutRow``, ``TaskImages``, ``TaskLab``, ``TreeHarness``, ``VerifierRewardScorer``.
+``AlwaysActivate``, ``ArtifactEvaluationRequest``, ``ConfiguredPlugin``, ``EvaluationReads``, ``EvaluationRollout``, ``EvaluationTrial``, ``LocalCandidateEndpoints``, ``Message``, ``NeverActivate``, ``Plugin``, ``PluginReference``, ``PolicyEvaluation``, ``PolicyHarness``, ``PolicyModel``, ``PreparedImage``, ``PreparedRollout``, ``ReefEvalLab``, ``RolloutRow``, ``ServedArtifact``, ``TaskImages``, ``TaskLab``, ``TreeHarness``, ``TreeHarnessSpec``, ``VerifierRewardScorer``.
 
 **Constants**
 
-``SERVICE_FAILURE_SHARE``, ``TEMPLATE_BUILD_SLOTS``.
+``ROLLOUT_FAILURE_CAUSES``, ``SERVICE_FAILURE_SHARE``, ``TEMPLATE_BUILD_SLOTS``.
 
 **Errors**
 
-``PluginConfigError``, ``ScenarioLimitReachedError``, ``TaskRolloutError``, ``TemplateNotPreparedError``.
+``ItemDeferredError``, ``ItemFailedError``, ``PluginConfigError``, ``ScenarioLimitReachedError``, ``TaskRolloutError``, ``TemplateNotPreparedError``.
 
 harbor_task
 -----------
@@ -334,7 +334,7 @@ Import from ``reef.plugins.recipe_host``.
 
 **Other classes and values**
 
-``Activate``, ``KeepInactive``, ``Plugin``, ``PluginReference``, ``PluginSettings``.
+``Plugin``, ``PluginReference``.
 
 **Constants**
 
@@ -347,7 +347,7 @@ Import from ``reef.plugins.recipe_host``.
 sandbox
 -------
 
-A rollout runs its agent and its task in sandboxes of a provider. A trial of a Harbor task on E2B runs in an ``E2BTrialEnvironment``: a deployment on another E2B-compatible service subclasses it and overrides the methods that its docstring names, and tags its sandboxes with ``trial_sandbox_metadata`` as the base class does. ``SandboxHandoff`` lets a deployment follow the sandboxes of each attempt of a rollout (``AttemptSandboxes``) and stop or recover them when the worker that ran the attempt is gone. The run of a harness job, or its coding agent, runs in the ``RemoteSession`` that ``RemoteExecutor.open`` starts. ``sandbox.harness-runs.provider`` and ``sandbox.harness-agent.provider`` name a ``RemoteExecutor`` class. A session's ``launch`` runs the process in a jail: the command of ``protected_command`` for the result of ``remote_command``. On E2B, the session is an ``E2BSession`` that ``E2BExecutor.open`` starts. A deployment on another E2B-compatible service subclasses ``E2BExecutor`` and overrides the methods that ``open`` calls, in this order: ``sandbox_options`` for the extra arguments of ``Sandbox.create``, ``check_sandbox`` to refuse a new sandbox, and ``new_session`` to return its own subclass of ``E2BSession``. Their docstrings give the rules.
+A rollout runs its agent and its task in sandboxes of a provider. A trial of a Harbor task on E2B runs in an ``E2BTrialEnvironment``: a deployment on another E2B-compatible service subclasses it and overrides the methods that its docstring names, and tags its sandboxes with ``trial_sandbox_metadata`` as the base class does. ``SandboxHandoff`` lets a deployment follow the sandboxes of each attempt of a rollout (``AttemptSandboxes``) and stop or recover them when the worker that ran the attempt is gone. The run of a harness job, or its coding agent, runs in the ``RemoteSession`` that ``RemoteExecutor.open`` starts. ``sandbox.harness-runs.provider`` and ``sandbox.harness-agent.provider`` name a ``RemoteExecutor`` class. ``sandbox.recipe-rounds.provider`` names one that sets ``limits_network``, and each recipe round then runs in a session of its own. A session's ``launch`` runs the process in a jail: the command of ``protected_command`` for the result of ``remote_command``. On E2B, the session is an ``E2BSession`` that ``E2BExecutor.open`` starts. A deployment on another E2B-compatible service subclasses ``E2BExecutor`` and overrides the methods that ``open`` calls, in this order: ``sandbox_options`` for the extra arguments of ``Sandbox.create``, ``check_sandbox`` to refuse a new sandbox, and ``new_session`` to return its own subclass of ``E2BSession``. Their docstrings give the rules.
 
 Import from ``reef.plugins.sandbox``.
 
@@ -372,7 +372,7 @@ Import from ``reef.plugins.sandbox``.
 
 **Other classes and values**
 
-``E2BTrialEnvironment``, ``PreflightState``, ``PreparedImage``, ``ProcessOutcome``, ``ProcessScope``, ``ProgramExecutor``, ``SandboxProgram``.
+``E2BTrialEnvironment``, ``PreflightState``, ``PreparedImage``, ``ProcessOutcome``, ``ProcessScope``, ``ProgramExecutor``, ``RelayDestination``, ``SandboxProgram``.
 
 **Constants**
 
@@ -438,7 +438,7 @@ Import from ``reef.plugins.work_queue``.
 
 **Built-in classes to build on or to select**
 
-``DataWorker``, ``EvaluationRolloutWorker``, ``TaskTemplateWorker``.
+``DataWorker``, ``EvaluationRolloutWorker``, ``RoundTrialWorker``, ``TaskTemplateWorker``.
 
 **Functions**
 
@@ -446,7 +446,7 @@ Import from ``reef.plugins.work_queue``.
 
 **Other classes and values**
 
-``DataExportRequest``, ``DeletedScenarioFollower``, ``EvaluationCall``, ``EvaluationCallSummary``, ``EvaluationRollout``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``Message``, ``NewWork``, ``PostgresDataStore``, ``RolloutResult``, ``SQLiteDataStore``, ``SampleWork``, ``ServiceWorker``, ``SetToMake``, ``StartupReport``, ``TrainingJob``, ``TrainingRequest``, ``WorkBacklog``, ``WorkItem``, ``WorkLogLine``, ``WorkLogs``, ``WorkMaintenance``, ``WorkQueue``.
+``DataExportRequest``, ``DeletedScenarioFollower``, ``EvaluationCall``, ``EvaluationCallSummary``, ``EvaluationRollout``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``Message``, ``NewWork``, ``PostgresDataStore``, ``PrefixChanges``, ``RolloutResult``, ``SQLiteDataStore``, ``ServiceWorker``, ``StartupReport``, ``TrainingJob``, ``TrainingRequest``, ``WorkBacklog``, ``WorkItem``, ``WorkLogLine``, ``WorkLogs``, ``WorkMaintenance``, ``WorkQueue``.
 
 **Constants**
 

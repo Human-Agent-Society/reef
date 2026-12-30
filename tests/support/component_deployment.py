@@ -16,7 +16,6 @@ from tests.support.trajectory_uploads import dispatcher_for, served, upload_traj
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.sources import DirectorySources
-from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.job_loop import JobLoopState
@@ -89,8 +88,6 @@ class Deployment:
         self.harness = HarnessJobs(tmp_path / "trees", adapter)
         self.sources = DirectorySources(tmp_path / "sources")
         self.repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-        #: The older recipes of ``s``, None in a test of behavior that stays.
-        self.recipes: RecipeLoader | None = None
 
     def live(self, *components: str) -> LiveObjects:
         """The live objects of the deployment, with the training backends of ``components`` alone."""
@@ -107,7 +104,7 @@ class Deployment:
         returns. Each call is a new process of the deployment on the same stores. The scenario ``s`` exists, and its
         trajectory set ``pick`` holds ``t1``."""
         live = self.live(*(components or ("weights", "harness")))
-        dispatcher = dispatcher_for(self.tmp_path, self.repository, live, recipes=self.recipes)
+        dispatcher = dispatcher_for(self.tmp_path, self.repository, live)
         dispatcher.lifecycle.round_loop.stop()
 
         async def with_scenario(client: TestClient) -> None:

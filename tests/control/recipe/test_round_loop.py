@@ -3,26 +3,60 @@ trial, decides it from what the trial left, and tries a failed round again befor
 
 from __future__ import annotations
 
+import json
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 import pytest
+from sqlalchemy import event
+from tests.support.polling import became_true
 from tests.support.recipe_sources import tar_gz
 from tests.support.records import inference, report
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.operations import recipe_actions
+from reef.control.operations.recipe_rounds import run_deadline
+from reef.control.recipe.rounds.access import RoundClosedError, require_open_round
 from reef.control.recipe.rounds.loop import MAX_ATTEMPTS, RoundActivation, RoundChoiceError, RoundLoop
-from reef.control.recipe.rounds.models import RoundResume
-from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.models import (
+    KEPT_OUTPUT_ROUNDS,
+    MAX_ATTEMPT_ERROR_CHARACTERS,
+    RUNS_STORE_NAME,
+    RecipeRun,
+    RoundAttempt,
+    RoundRecord,
+    RoundResume,
+    RoundStoreError,
+)
+from reef.control.recipe.rounds.store import (
+    ScenarioRecipeRuns,
+    ScenarioRounds,
+    scenario_recipe_rounds,
+    scenario_recipe_runs,
+)
 from reef.control.recipe.rounds.worker import pack_carry, unpack_carry
 from reef.control.recipe.sources import DirectorySources, source_digest
+from reef.control.scenario.scenario import RunReports
 from reef.core.http.auth import RoundCredential
-from reef.core.recipe_rounds.round_values import RoundCheckResult
+from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
 from reef.core.records_types import RecordLoss
-from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
-from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
+from reef.core.work.evaluation import round_work_of
+from reef.core.work.recipe_rounds import (
+    ISOLATED_RECIPE_ROUND_KIND,
+    RECIPE_ROUND_KIND,
+    RECIPE_ROUNDS_QUEUE,
+    RoundOutput,
+    RoundTrialResult,
+    ScriptOutput,
+    round_item_id,
+)
+from reef.execution.sandbox.round_machine import HostTrials
 from reef.protocol.base import ReefError
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 SRC_ONLY = b"""\
 schema: reef.recipe/1
@@ -61,7 +95,7 @@ def recipe_source(tmp_path: Path, manifest: bytes) -> tuple[DirectorySources, st
     return sources, source_digest(data)
 
 
-def open_loop(tmp_path: Path, manifest: bytes):
+def open_loop(tmp_path: Path, manifest: bytes, *, isolated: bool = False):
     """A dispatcher with the scenario ``s``, a loop over it, and the started run of the recipe of ``manifest``."""
     dispatcher = dispatcher_for(tmp_path)
     # The dispatcher's own loop keeps no recipe sources: stop it, so only the test's loop steps the run.
@@ -69,19 +103,20 @@ def open_loop(tmp_path: Path, manifest: bytes):
     dispatcher.lifecycle.registry.get_or_create("s")
     sources, digest = recipe_source(tmp_path, manifest)
     activation = RecordedActivation()
-    loop = RoundLoop(dispatcher.lifecycle.registry, dispatcher.coordination.work_queue, sources, activation)
+    queue = dispatcher.coordination.work_queue
+    loop = RoundLoop(dispatcher.lifecycle.registry, queue, sources, activation, isolated=isolated)
     with dispatcher.lifecycle.registry.lock_for("s"):
         run = scenario_recipe_runs(dispatcher.lifecycle.registry.require("s")).start(digest, "weights", {"lr": 1e-5})
     return dispatcher, loop, activation, run
 
 
-def finish_trial(dispatcher, result: RoundTrialResult):
+def finish_trial(dispatcher, result: RoundTrialResult, kind: str = RECIPE_ROUND_KIND):
     """Take the queued round item as the evaluation service would, and finish it with ``result``; return its
     payload."""
-    item = dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+    item = dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [kind])
     assert item is not None
     dispatcher.coordination.work_queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", result.to_json(), claim=item)
-    return RECIPE_ROUND_KIND_CONTRACT.payload_of(item)
+    return round_work_of(item)
 
 
 def rounds_of(dispatcher, run):
@@ -101,7 +136,7 @@ def test_a_round_with_tests_serves_their_choice_and_the_next_round_reads_its_sum
             rounds.propose(record, candidate)
         # The trial still runs: the loop waits.
         loop.step_scenario("s")
-        assert rounds.current() == rounds.current() and activation.served == []
+        assert rounds.current().stage == "src" and activation.served == []
 
         notes = tmp_path / "notes"
         notes.write_text("round 0\n")
@@ -131,6 +166,29 @@ def test_a_round_with_tests_serves_their_choice_and_the_next_round_reads_its_sum
 
 
 @pytest.mark.integration
+def test_a_round_that_needs_a_sandbox_of_its_own_says_so_in_the_queue(tmp_path: Path) -> None:
+    from reef.control.operations.recipe_rounds import stop_recipe_run
+
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY, isolated=True)
+    queue = dispatcher.coordination.work_queue
+    try:
+        loop.step_scenario("s")
+        # A worker that runs the rounds on its host, such as one of an earlier release, takes the other kind only.
+        assert queue.take(RECIPE_ROUNDS_QUEUE, "host", HostTrials.kinds) is None
+        work = finish_trial(dispatcher, RoundTrialResult(None), ISOLATED_RECIPE_ROUND_KIND)
+        assert (work.run_id, work.round) == (run.run_id, 0)
+        loop.step_scenario("s")
+        loop.step_scenario("s")
+        assert rounds_of(dispatcher, run).current().round == 1
+        stop_recipe_run(dispatcher.lifecycle.access, "s", run.run_id)
+        loop.step_scenario("s")
+        assert rounds_of(dispatcher, run).current().stage == "decided"
+        assert queue.read(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, 1, 1)).final
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
 def test_a_failed_round_runs_again_and_its_run_fails_after_the_last_attempt(tmp_path: Path) -> None:
     dispatcher, loop, activation, run = open_loop(tmp_path, WITH_TESTS)
     try:
@@ -148,6 +206,158 @@ def test_a_failed_round_runs_again_and_its_run_fails_after_the_last_attempt(tmp_
         assert dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
     finally:
         dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_round_keeps_the_times_the_error_and_the_output_of_each_attempt(tmp_path: Path) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, WITH_TESTS)
+    try:
+        began = time.time()
+        assert run.started_at is not None and run.started_at <= began and run.ended_at is None
+        failed = RoundOutput(ScriptOutput("Traceback\n"), None)
+        passed = RoundOutput(ScriptOutput("trained\n"), ScriptOutput("scored\n", True))
+        loop.step_scenario("s")
+        rounds = rounds_of(dispatcher, run)
+        assert rounds.current().history()["attempts"][0]["ended_at"] is None
+        finish_trial(dispatcher, RoundTrialResult("src failed: exit 1", output=failed))
+        loop.step_scenario("s")
+        first, second = rounds.current().attempts
+        assert first.error == "src failed: exit 1" and second.error is None and second.ended_at is None
+        assert began <= first.started_at <= first.ended_at <= second.started_at
+        finish_trial(dispatcher, RoundTrialResult(None, RoundCheckResult(None, "no better"), output=passed))
+        loop.step_scenario("s")
+
+        record = rounds.current()
+        assert record.attempts[0] == first and record.attempts[1].error is None
+        assert record.attempts[1].ended_at == record.decided_at
+        assert record.history()["started_at"] == second.started_at
+        assert rounds.output_attempts(0) == [1, 2]
+        assert (rounds.output(0, 1), rounds.output(0, 2), rounds.output(0, 3)) == (failed, passed, None)
+        # The scripts of a round learn none of it.
+        assert not {"attempts", "started_at", "decided_at", "output"} & set(record.answer())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("kept", [True, False], ids=["deadline-of-the-run", "run-of-a-release-without-deadlines"])
+def test_a_run_ends_at_its_deadline_and_its_open_round_closes(tmp_path: Path, monkeypatch, kept: bool) -> None:
+    manifest = SRC_ONLY if kept else SRC_ONLY + b"budget: {deadline: 2100-01-01T00:00:00Z}\n"
+    dispatcher, loop, _, run = open_loop(tmp_path, manifest)
+    limit = time.time() + 3600 if kept else datetime(2100, 1, 1, tzinfo=UTC).timestamp()
+    try:
+        runs = scenario_recipe_runs(dispatcher.lifecycle.registry.require("s"))
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            runs.write(replace(run, deadline=limit if kept else None))
+        loop.step_scenario("s")
+        assert runs.read(run.run_id).state == "running" and rounds_of(dispatcher, run).current().stage == "src"
+        # A run without a kept deadline gets that of its manifest, which the check of a round token reads.
+        assert runs.read(run.run_id).deadline == limit
+        monkeypatch.setattr("reef.control.recipe.rounds.loop.time.time", lambda: limit + 1)
+        loop.step_scenario("s")
+        ended = runs.read(run.run_id)
+        assert (ended.state, ended.reason) == ("finished", "the run's deadline passed")
+        loop.step_scenario("s")
+        record = rounds_of(dispatcher, run).current()
+        assert record.stage == "decided" and record.attempts[-1].error == "the run's deadline passed"
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_the_earlier_deadline_of_the_start_and_the_manifest_ends_a_run() -> None:
+    soon, late = time.time() + 60, time.time() + 600
+    assert run_deadline(None, None) is None
+    assert run_deadline(late, None) == late
+    assert run_deadline(None, datetime.fromtimestamp(late, UTC)) == pytest.approx(late, rel=0, abs=1e-3)
+    assert run_deadline(soon, datetime.fromtimestamp(late, UTC)) == soon
+    assert run_deadline(late, datetime.fromtimestamp(soon, UTC)) == pytest.approx(soon, rel=0, abs=1e-3)
+    for value in (time.time() - 1, float("nan"), float("inf"), False, "soon"):
+        with pytest.raises(ValueError, match="still to come"):
+            run_deadline(value, None)
+
+
+@pytest.mark.integration
+def test_the_attempt_that_ends_a_run_keeps_its_own_error(tmp_path: Path) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            loop.step_scenario("s")
+            finish_trial(dispatcher, RoundTrialResult(f"src failed: try {attempt}" + "x" * 5000))
+        loop.step_scenario("s")
+        record = rounds_of(dispatcher, run).current()
+        assert record.stage == "decided" and len(record.attempts) == MAX_ATTEMPTS
+        for entry in record.attempts:
+            assert entry.error.startswith(f"src failed: try {entry.attempt}x")
+            assert len(entry.error) == MAX_ATTEMPT_ERROR_CHARACTERS and entry.ended_at is not None
+        ended = scenario_recipe_runs(dispatcher.lifecycle.registry.require("s")).read(run.run_id)
+        assert ended.started_at == run.started_at and ended.ended_at >= record.attempts[-1].started_at
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_run_keeps_the_output_of_its_newest_rounds_and_the_first_output_of_an_attempt(tmp_path: Path) -> None:
+    dispatcher, _, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        rounds = rounds_of(dispatcher, run)
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            for number in range(KEPT_OUTPUT_ROUNDS + 2):
+                record = rounds.open(number, 1, None, None)
+                rounds.write_output(record, RoundOutput(ScriptOutput(f"round {number}")))
+                rounds.write_output(record, RoundOutput(ScriptOutput("a repeat of the step")))
+                rounds.advance(record, "decided")
+            assert [rounds.output_attempts(number) for number in (0, 1, 2)] == [[], [], [1]]
+            assert rounds.output(2, 1) == RoundOutput(ScriptOutput("round 2"))
+            assert len(rounds.store.state_document_keys(prefix=f"{rounds.prefix}output/")) == KEPT_OUTPUT_ROUNDS
+            # A round that prints nothing also makes an old output go.
+            rounds.open(KEPT_OUTPUT_ROUNDS + 2, 1, None, None)
+            assert [rounds.output_attempts(number) for number in (2, 3)] == [[], [1]]
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_round_of_a_release_that_kept_no_attempts_loads_and_goes_on(tmp_path: Path) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        loop.step_scenario("s")
+        rounds = rounds_of(dispatcher, run)
+        (key,) = rounds.store.state_document_keys(prefix=f"{rounds.prefix}round/")
+        old = json.loads(rounds.store.state_document(key))
+        del old["attempts"], old["decided_at"]
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            rounds.store.write_state_document(key=key, document=json.dumps(old))
+        assert rounds.current().history() == {"started_at": None, "decided_at": None, "attempts": None}
+        finish_trial(dispatcher, RoundTrialResult("src failed"))
+        loop.step_scenario("s")
+        first, second = rounds.current().attempts
+        assert first.started_at is None and first.error == "src failed" and second.started_at is not None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_a_stored_run_or_round_without_the_new_keys_loads_and_a_wrong_value_is_refused() -> None:
+    kept = {"name": "demo", "version": "1", "started_at": 1.5, "deadline": 9.5, "labels": {"started_by": "u"}}
+    run = RecipeRun("a" * 32, "0" * 64, "weights", {}, **kept)
+    assert RecipeRun.from_document(run.document()) == run
+    old = {key: value for key, value in run.document().items() if key not in ("name", "version")}
+    for key in ("started_at", "ended_at", "ended_commit", "deadline", "labels"):
+        del old[key]
+    loaded = RecipeRun.from_document(old)
+    assert (loaded.deadline, loaded.labels, loaded.ended_commit) == (None, {}, None)
+    assert (loaded.name, loaded.version, loaded.started_at, loaded.ended_at) == (None, None, None, None)
+    record = RoundRecord(0, 2, "decided", None, None, attempts=(RoundAttempt(1), RoundAttempt(2, 1.0, 2.0)))
+    assert RoundRecord.from_document(record.document()) == record
+    with pytest.raises(RoundStoreError, match="ended_at"):
+        RecipeRun("a" * 32, "0" * 64, "weights", {}, ended_at=2.0)
+    with pytest.raises(RoundStoreError, match="finite Unix time"):
+        RoundAttempt(1, float("nan"))
+    with pytest.raises(RoundStoreError, match="1 to its attempt"):
+        RoundRecord(0, 2, "src", None, None, attempts=(RoundAttempt(2),))
+    with pytest.raises(RoundStoreError, match="decided_at"):
+        RoundRecord(0, 1, "src", None, None, decided_at=1.0)
 
 
 @pytest.mark.integration
@@ -207,9 +417,27 @@ def test_a_run_that_ended_has_its_open_round_closed_and_its_trial_cancelled(tmp_
         assert item is not None and item.final and item.error is not None
         (summary,) = rounds_of(dispatcher, run).summaries()
         assert summary.outcome == "failed" and summary.reason == "a person stopped the run"
-        assert rounds_of(dispatcher, run).current().stage == "decided"
+        record = rounds_of(dispatcher, run).current()
+        assert record.stage == "decided" and record.attempts[0].error == "a person stopped the run"
         loop.step_scenario("s")
         assert dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_trial_that_finished_before_the_run_stopped_keeps_its_output(tmp_path: Path) -> None:
+    from reef.control.operations.recipe_rounds import read_round_output, stop_recipe_run
+
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        loop.step_scenario("s")
+        finish_trial(dispatcher, RoundTrialResult(None, output=RoundOutput(ScriptOutput("trained"))))
+        access = dispatcher.lifecycle.access
+        stop_recipe_run(access, "s", run.run_id)
+        loop.step_scenario("s")
+        assert rounds_of(dispatcher, run).current().stage == "decided"
+        assert read_round_output(access, "s", run.run_id, 0)["src"]["text"] == "trained"
     finally:
         dispatcher.close()
 
@@ -477,7 +705,7 @@ def test_round_loop_skips_idle_scenarios_and_closed_runs_in_steady_state(tmp_pat
                 yield acquired
 
         monkeypatch.setattr(dispatcher.lifecycle.registry, "lock_for", counting_lock_for)
-        store = dispatcher.lifecycle.registry.require("s").store.tasks.open("recipe-runs")
+        store = dispatcher.lifecycle.registry.require("s").store.states.open("recipe-runs")
         real_keys = store.state_document_keys
 
         def counting_keys(*, prefix: str = ""):
@@ -519,6 +747,72 @@ def test_a_start_stopped_between_its_writes_leaves_no_run_that_the_open_index_mi
         dispatcher.close()
 
 
+@pytest.mark.unit
+def test_each_read_of_the_rounds_and_runs_is_one_query_of_the_keys_that_it_needs(tmp_path: Path) -> None:
+    with closing(SQLiteScenarioStorage(tmp_path)) as storage, closing(storage.open("s")) as session:
+        runs = ScenarioRecipeRuns(session.states.open(RUNS_STORE_NAME), RunReports(), scenario="s")
+        ended = runs.start("source", "weights", {})
+        ended = runs.end(ended, "stopped", "done")
+        run = runs.start("source", "weights", {})
+        records = [RoundRecord(number, 1, "decided", None, None) for number in range(12)]
+        summaries = [RoundSummary(number, "kept") for number in range(12)]
+        for run_id in (ended.run_id, run.run_id):
+            rounds = ScenarioRounds(runs.store, run_id)
+            assert rounds.current() is None and rounds.newest(5) == () and rounds.summaries() == ()
+            for record, summary in zip(records, summaries, strict=True):
+                rounds.write(record)
+                rounds.write_summary(summary)
+                rounds.write_state("state", f"key-{record.round}", record.round)
+        queries: list[str] = []
+
+        def keep(_conn, _cursor, statement: str, _params, _context, _many) -> None:
+            if statement.startswith("SELECT"):
+                queries.append(statement)
+
+        event.listen(runs.store.database._engine, "before_cursor_execute", keep)
+        assert rounds.current() == records[-1]
+        assert rounds.newest(5) == tuple(records[-5:])
+        assert rounds.summaries() == tuple(summaries)
+        assert runs.runs() == sorted([ended, run], key=lambda item: item.run_id)
+        assert len(queries) == 4 and all("document_key >= ?" in query for query in queries)
+
+
+@pytest.mark.unit
+def test_many_threads_check_a_round_in_the_store_and_open_no_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with (
+        closing(SQLiteScenarioStorage(tmp_path)) as control,
+        closing(SQLiteScenarioStorage(tmp_path)) as storage,
+        closing(control.open("s")) as session,
+        ThreadPoolExecutor(16) as pool,
+    ):
+        store = session.states.open(RUNS_STORE_NAME)
+        run = ScenarioRecipeRuns(store, RunReports(), scenario="s").start("source", "weights", {})
+        rounds = ScenarioRounds(store, run.run_id)
+        record = rounds.open(0, 1, None, None)
+        credential = RoundCredential("s", run.run_id, 0, 1, "src", 4102444800)
+        monkeypatch.setattr(storage, "open", lambda scenario: pytest.fail("the check opened a session"))
+
+        def check(_index: int) -> bool:
+            try:
+                require_open_round(storage, credential)
+            except RoundClosedError:
+                return False
+            return True
+
+        assert all(pool.map(check, range(80)))
+        # The deadline of the run closes the round, also while the round loop has not ended the run.
+        kept = ScenarioRecipeRuns(store, RunReports(), scenario="s")
+        kept.write(replace(run, deadline=time.time() - 1))
+        with pytest.raises(RoundClosedError, match=r"the deadline of recipe run .* passed"):
+            require_open_round(storage, credential)
+        kept.write(replace(run, deadline=time.time() + 3600))
+        assert check(0)
+        rounds.advance(record, "tests")
+        assert not any(pool.map(check, range(80))), "no check answers from an earlier read"
+
+
 @pytest.mark.integration
 def test_round_loop_unpacks_manifest_without_holding_scenario_lock(tmp_path: Path) -> None:
     import threading
@@ -534,13 +828,18 @@ def test_round_loop_unpacks_manifest_without_holding_scenario_lock(tmp_path: Pat
             assert release.wait(timeout=5)
             return real_get(digest)
 
+        def takes_the_lock() -> bool:
+            with dispatcher.lifecycle.registry.lock_for("s", blocking=False) as acquired:
+                return acquired
+
         loop.sources.get = slow_get
         worker = threading.Thread(target=loop.step_scenario, args=("s",))
         worker.start()
         try:
             assert started.wait(timeout=5)
-            with dispatcher.lifecycle.registry.lock_for("s", blocking=False) as acquired:
-                assert acquired is True
+            # A worker can hold the lock for a moment. It never becomes free in this time, which is shorter than the
+            # wait of ``slow_get``, if the step holds it.
+            assert became_true(takes_the_lock, timeout_seconds=3.0)
         finally:
             release.set()
             worker.join(timeout=5)

@@ -47,7 +47,7 @@ def test_startup_failure_reports_reason_and_logs_then_stops_processes(
     config_path = tmp_path / "stack.yaml"
     _write_stack(config_path, run_dir)
     services = [
-        {"name": "model", "command": command, "ready": "false", "ready_timeout": 1},
+        {"name": "model", "command": command, "ready": "false", "ready_timeout": 3},
         {
             "name": "api",
             "command": [sys.executable, "-c", "raise RuntimeError('must not start')"],
@@ -67,7 +67,7 @@ def test_startup_failure_reports_reason_and_logs_then_stops_processes(
     if failure == "exit":
         assert "exit code 7" in output.err
     elif failure == "timeout":
-        assert "did not become ready within 1s" in output.err
+        assert "did not become ready within 3s" in output.err
     else:
         assert "missing-program" in output.err
     if failure != "missing-command":

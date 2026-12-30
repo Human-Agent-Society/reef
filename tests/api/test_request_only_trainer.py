@@ -42,9 +42,9 @@ def test_a_scenario_without_a_recipe_trains_the_samples_that_a_request_names(dis
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
             assert (await upload_trajectories(client, AUTH, "t1", "t2", "t3")).status == 201
             current = dispatcher.lifecycle.registry.get_or_create("s")
-            stored = [item.sample_id for item in dispatcher.storage.sample_store("s", current.store).page()]
+            stored = [item.sample_id for item in dispatcher.storage.sample_store("s", current.store).listing()]
             assert len(stored) == 3
-            # No request, no job: the trainer runs in manual mode.
+            # No request, no job.
             await asyncio.sleep(0.2)
             assert batches == []
 
@@ -59,7 +59,7 @@ def test_a_scenario_without_a_recipe_trains_the_samples_that_a_request_names(dis
                     await asyncio.sleep(0.02)
             assert sorted(sample.trajectory["session_id"] for sample in batches[0].samples) == ["t1", "t2"]
             settings = await (await client.get("/reef/scenarios/s/settings", headers=AUTH)).json()
-            assert settings["training_mode"] == "manual" and settings["recipe"] is None
+            assert "training_mode" not in settings and "recipe" not in settings
 
     asyncio.run(run())
 
@@ -149,7 +149,7 @@ def test_one_of_two_scenarios_that_bind_at_the_same_time_holds_the_training() ->
     refused: list[str] = []
 
     def bind(scenario: str) -> None:
-        both_ready.wait(5)
+        both_ready.wait(30)
         try:
             slot.bind(scenario, component, 0)
         except ReefError:
@@ -161,7 +161,7 @@ def test_one_of_two_scenarios_that_bind_at_the_same_time_holds_the_training() ->
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(5)
+        thread.join(30)
     assert len(bound) == 1 and len(refused) == 1
     # The holder binds again; deleting it frees the training for the other scenario.
     slot.bind(bound[0], component, 0)

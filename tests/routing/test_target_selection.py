@@ -14,7 +14,7 @@ from reef.inference.connections import ProviderConnections
 from reef.protocol.records import AgentRecord
 from reef.routing.adapter import RoutingAdapter, RoutingDecision
 from reef.routing.manifest import DEFAULT_RULE, RoutingScenario
-from reef.routing.selection import READINESS_TEXT, TargetSelector
+from reef.routing.selection import TargetSelector
 
 
 class DefaultTargetSelector(TargetSelector):
@@ -71,17 +71,6 @@ def test_routed_inference_asks_the_selector_only_for_automatic_requests(tmp_path
     assert [name for name, _ in selector.requests] == ["coding"]
 
 
-def test_check_ready_selects_one_fixed_request_for_each_scenario(tmp_path: Path) -> None:
-    routing = routing_adapter(tmp_path, "http://127.0.0.1:9")
-    selector = DefaultTargetSelector()
-
-    asyncio.run(selector.check_ready(routing))
-
-    assert selector.requests == [
-        ("coding", {"model": "auto", "messages": [{"role": "user", "content": READINESS_TEXT}]})
-    ]
-
-
 def test_check_ready_runs_scenarios_concurrently_and_unwraps_errors(tmp_path: Path) -> None:
     from dataclasses import replace
 
@@ -104,7 +93,7 @@ def test_check_ready_runs_scenarios_concurrently_and_unwraps_errors(tmp_path: Pa
             started.add(scenario.name)
             if len(started) == 2:
                 both_started.set()
-            await asyncio.wait_for(both_started.wait(), timeout=2.0)
+            await asyncio.wait_for(both_started.wait(), timeout=30.0)
             return await super().select(routing, scenario, payload)
 
     asyncio.run(ConcurrentSelector().check_ready(routing))

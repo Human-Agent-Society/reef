@@ -54,7 +54,7 @@ class ArtifactMade:
     """Training made an artifact: ``artifact_id`` is the non-empty ID by which control names it while it decides, and
     ``made`` what changed (``MadeArtifact``). Control decides before it publishes the artifact, so for a training
     step's artifact the ID names the commit (``<scenario>:commit:<number>``). ``request_id`` is the non-empty ID of
-    the training request whose job made the artifact, or None for an automatic job. ``to_json`` is the event as a JSON
+    the training request whose job made the artifact, or None for a job without one. ``to_json`` is the event as a JSON
     object with its ``kind``. Purpose: the scenario's committer gives it to ``ScenarioActivation.handle``."""
 
     kind: ClassVar[str] = "artifact_made"
@@ -82,7 +82,7 @@ class ArtifactEvaluated:
     """An evaluation of an artifact finished: ``artifact_id`` is its non-empty ID, ``evaluation`` its scores, and
     ``mean_score`` the evaluation's mean score by its request's weighting (a collection weights its benchmarks), a
     finite number, or None when no rollout has a score. ``request_id`` is the non-empty ID of the training request whose
-    job made the artifact, or None for an artifact of an automatic job or of no job. ``source_uri`` is the non-empty
+    job made the artifact, or None for an artifact of no job. ``source_uri`` is the non-empty
     URI from which the artifact was imported, or None for an artifact of no import. ``to_json`` is the event as a JSON
     object with its ``kind``. Purpose: the evaluation results give it to ``ScenarioActivation.handle``."""
 
@@ -154,11 +154,11 @@ class ActivationRule(ConfiguredPlugin, Evaluation, ABC):
     Operations: ``activates(made)`` is true when Reef activates ``made`` as soon as a training step publishes it.
     ``activates_evaluated(artifact_id, evaluation)`` is true when Reef activates the artifact ``artifact_id``
     once ``evaluation``, an evaluation of it, finished; the default is false. Both decide from their arguments
-    alone. Purpose: the scenario's committer and the artifact evaluation service ask the rule of the scenario's
-    recipe, and activate the artifact when it says so. Reef builds the rule from the config of the ``activation``
+    alone. Purpose: the scenario's committer and the artifact evaluation service ask the rule of the
+    scenario, and activate the artifact when it says so. Reef builds the rule from the config of the ``activation``
     section with the class method ``from_config(config)``; the inherited one takes no config.
     ``reads_scores()`` is true for a rule that activates an artifact only after its evaluation. Such a rule overrides
-    ``activates_evaluated``: the default uses no score, and Reef refuses to mount a rule that keeps it.
+    ``activates_evaluated``: the default uses no score, and Reef refuses to store a rule that keeps it.
     ``accepts(scores)``, the method of ``Evaluation``, answers as ``activates`` does for a version without scores,
     and false for a version with scores; a rule that reads scores overrides it.
     """

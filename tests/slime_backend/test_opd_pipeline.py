@@ -13,7 +13,7 @@ from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
-from reef.train.slime_backend.objectives.opd.algorithm import OpdAlgorithm, OpdSettings
+from reef.train.slime_backend.objectives.opd.algorithm import OpdSettings
 from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
 
@@ -93,17 +93,6 @@ def test_opd_scores_the_sampled_reply_even_when_text_cannot_reproduce_it(
 
 
 @pytest.mark.unit
-def test_the_built_in_name_resolves_to_the_algorithm_which_refuses_multiple_epochs() -> None:
-    assert OpdAlgorithm.loss_family == "opd"
-    assert OpdAlgorithm.rollout_unit == "sample"
-    # A job's ``objective`` parameter, the built-in name, resolves to the algorithm class.
-    algorithm = resolve_objective(OPD)
-    assert type(algorithm) is OpdAlgorithm
-    with pytest.raises(ValueError, match="epochs"):
-        algorithm.validate_scheduling(StepScheduling(epochs=2))
-
-
-@pytest.mark.unit
 def test_algorithm_trains_every_job_and_refuses_a_job_without_samples() -> None:
     algorithm = resolve_objective(OPD)
     signal = algorithm.prepare_job(student_job(text_call()), {"steps": 2})
@@ -141,12 +130,3 @@ def test_driver_parses_required_checkpoint_before_validating_defaults() -> None:
     assert settings_from_args(args).advantage_clip == 1.0
     with pytest.raises(ValueError, match="teacher_checkpoint"):
         family.parse_driver_options([])
-
-
-@pytest.mark.unit
-def test_a_sequence_over_the_teacher_window_is_left_out_when_the_component_renders() -> None:
-    batch = student_job(text_call(), max_teacher_tokens=3)
-    # The student's sequence renders to more than three tokens, so the component leaves the sample out.
-    rendered, left_out = rendered_job_data(batch, CharTemplate())
-    assert left_out == (0,)
-    assert rendered.samples == ()

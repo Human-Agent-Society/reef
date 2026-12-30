@@ -1,20 +1,17 @@
 """The typed settings of a Reef server, the process that runs the services, and the settings that derive from them.
 
 ``ServiceSettings`` holds the HTTP, storage and shared runtime settings that app assembly reads.
-``service_config_arguments`` derives the public settings of the ``reef`` section from its fields, and
-``service_owned_keys`` names the keys of that section that the service reads. ``reef.config.parsing``
-reads a deployment configuration into a ``ServiceSettings``.
+``service_config_arguments`` derives the public settings of the ``reef`` section from its fields.
+``reef.config.parsing`` reads a deployment configuration into a ``ServiceSettings``.
 """
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
-from reef.config.recipe_settings import recipe_config_arguments
 from reef.config.service_sections import (
     DataSection,
     EvaluationSection,
@@ -33,14 +30,13 @@ from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TT
 
 @dataclass(frozen=True)
 class ServiceSettings:
-    """The Reef server's settings, translated from a deployment file. The recipe of a scenario is not here: a
-    recipe file gives it (``RecipeSettings``).
+    """The Reef server's settings, translated from a deployment file.
 
     ``routing_manifest`` is None, which turns routing off, or a non-empty manifest path; the public reader
     takes a blank value as not supplied, and nothing checks the file when the value is made.
     ``routing_deployment`` holds the router's settings; loading a configuration parses and checks
     them even when routing is off, but only a routed deployment acts on them. Starting managed routing also
-    needs a deployment ID, a record-only recipe and a loopback host; the controller and app assembly check
+    needs a deployment ID, a deployment that trains nothing and a loopback host; the controller and app assembly check
     those when they start, not here.
     """
 
@@ -246,8 +242,8 @@ class ServiceSettings:
             public_path=("training", "options"),
         ),
     )
-    #: The OpenAI-compatible provider that no-update recipes proxy to (no ``/v1`` suffix) and its credential. The
-    #: Reef server forwards each request to it, under the model that the request's scenario names.
+    #: The OpenAI-compatible provider (no ``/v1`` suffix) that a deployment without engines uses, and its
+    #: credential. The Reef server forwards each request to it, under the model that the request's scenario names.
     upstream_url: str | None = config_option(
         None, public_path=("inference", "upstream_url"), help="Upstream provider base URL, without the /v1 suffix."
     )
@@ -313,15 +309,6 @@ class ServiceSettings:
             "The training jobs that one process of the training service runs at once for each "
             "training component. Jobs of one scenario run together only on a component that allows "
             "it, such as Tinker."
-        ),
-    )
-    #: Unset, or a ``TrainingManager`` plugin: ``package.module:ClassName`` or module and config.
-    training_manager: str | Mapping[str, Any] | None = config_option(
-        None,
-        public_path=("training", "manager"),
-        help=(
-            "A TrainingManager plugin reference: it decides what the scenarios in auto mode train. "
-            "Unset: a scenario in auto mode starts a job when job_samples untrained samples wait."
         ),
     )
     inference_handler_factory: str | None = config_option(
@@ -394,23 +381,23 @@ class ServiceSettings:
             "harness tree on docker. Other environments do not use it."
         ),
     )
-    #: The provider of the sandboxes of Harbor task trials, which the evaluations and the generator run: a
+    #: The provider of the sandboxes of Harbor task trials, which the evaluations and the recipe rounds run: a
     #: ``PROBED_TASK_ENVIRONMENTS`` name. An evaluation request that names no provider takes it.
     task_sandbox_provider: str = config_option(
         "docker",
         public_path=("sandbox", "tasks", "provider"),
         help=(
-            "Where Harbor task trials run, for the evaluations and for the rounds of a recipe run: docker, e2b "
-            "or modal. An evaluation request that names no sandbox uses it."
+            "Where Harbor task trials run, for the evaluations and, without sandbox.recipe-rounds, for the rounds of a "
+            "recipe run: docker, e2b or modal. An evaluation request that names no sandbox uses it."
         ),
     )
-    #: The sandbox of each run of a harness recipe: ``provider`` and that provider's options
+    #: The sandbox of each run of a harness evaluation: ``provider`` and that provider's options
     #: (``reef.execution.sandbox.config.build_executor``).
     harness_run_sandbox: Mapping[str, Any] = config_option(
         default_factory=dict,
         public_path=("sandbox", "harness_runs"),
         help=(
-            "Where the runs of a harness recipe run: provider (none, host, e2b, modal or a "
+            "Where the runs of a harness evaluation run: provider (none, host, e2b, modal or a "
             "package.module:ClassName; default none) and its options. none runs on the Reef host without "
             "isolation; host is the host's sandbox, bubblewrap on Linux and Seatbelt on macOS. Options: "
             "egress_hosts, limits and env_from for host; the provider's options, forward_ports and env_from for a "
@@ -426,6 +413,18 @@ class ServiceSettings:
             "Where a harness method's own coding agent (harness.agent) runs: provider (host, none, e2b, modal or a "
             "package.module:ClassName) and its options. Unset runs the agent in the host's sandbox where the "
             "host has one, and runs no agent where it has none."
+        ),
+    )
+    #: The one-time sandbox of each recipe round: ``provider`` and that provider's options
+    #: (``reef.execution.sandbox.config.round_executor``); None runs the rounds in ``task_sandbox_provider``.
+    recipe_round_sandbox: Mapping[str, Any] | None = config_option(
+        None,
+        public_path=("sandbox", "recipe_rounds"),
+        help=(
+            "The cloud sandbox in which each recipe round runs, with a sandbox of its own: provider (e2b, or a "
+            "package.module:ClassName that limits the network of a running sandbox) and its options, among them an "
+            "image with Docker and Harbor (docker/Dockerfile.recipe-round). A recipe with src.secrets does not "
+            "start then. Unset runs Harbor on the evaluation service's host, in sandbox.tasks.provider."
         ),
     )
     #: The rollouts that one process of the evaluation service runs at once, across evaluations. Each one holds a
@@ -604,46 +603,6 @@ class ServiceSettings:
         public_path=("data", "max_task_archive_bytes"),
         help="The most bytes of the body of a task archive upload (POST and PUT .../data/tasks). Default: 512 MiB.",
     )
-    data_url: str | None = config_option(
-        None,
-        public_path=("data", "url"),
-        help=(
-            "Base URL of the data service, where control's trainers read a scenario's samples, tasks and "
-            "records, so the reads load the data service, not control. Unset reads them in the control process. "
-            "The reads send the first token of reef.tokens, so the URL must use HTTPS unless its host is "
-            "loopback or in data.plain-http-hosts."
-        ),
-    )
-    data_plain_http_hosts: tuple[str, ...] = config_option(
-        (),
-        public_path=("data", "plain_http_hosts"),
-        help=(
-            "Exact hosts that data.url may name with plain HTTP, as a JSON/YAML list, with no scheme, port or "
-            "wildcard. The reads then send their token and get their answers over the network in plain text, so name "
-            "only a host inside a private network that you trust. Empty allows loopback only."
-        ),
-    )
-    #: Unset, or a ``DataServiceCredentials`` plugin: ``package.module:ClassName`` or module and config.
-    data_credentials: str | Mapping[str, Any] | None = config_option(
-        None,
-        public_path=("data", "credentials"),
-        help=(
-            "Where the reads of data.url take their bearer token: a DataServiceCredentials plugin reference, which "
-            "gives a credential for each read's scenario. Unset sends the first token of reef.tokens."
-        ),
-    )
-    #: Unset, a key of ``RECIPE_HOSTS``, or a ``RecipeHost`` plugin: ``package.module:ClassName`` or module and config.
-    recipe_host: str | Mapping[str, Any] | None = config_option(
-        None,
-        public_path=("reef", "recipe_host"),
-        help=(
-            "Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only "
-            "Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples "
-            "service also makes each recipe's samples in a worker process of that host, not in its own process. "
-            "Uploaded recipe code of reef.recipe-sources, which a recipe's pipeline.source names, needs such a host: "
-            "in_process refuses it."
-        ),
-    )
     #: Unset, or a ``RecipeSources`` plugin reference: ``package.module:ClassName``, or module and config.
     recipe_sources: str | Mapping[str, Any] | None = config_option(
         None,
@@ -660,7 +619,8 @@ class ServiceSettings:
         public_path=("reef", "recipe_api_url"),
         help=(
             "The http or https URL at which the scripts of a recipe run reach control's recipe API from their "
-            "sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. "
+            "sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. With "
+            "sandbox.recipe-rounds, only the evaluation service must reach it. "
             "Unset refuses the start of a recipe run."
         ),
     )
@@ -670,7 +630,8 @@ class ServiceSettings:
         public_path=("reef", "recipe_harbor"),
         help=(
             "The Harbor program that the evaluation service runs each round of a recipe run with: a name on PATH or "
-            "a path. Each round runs in the sandbox provider of sandbox.tasks.provider."
+            "a path. Each round runs in the sandbox provider of sandbox.tasks.provider. With "
+            "sandbox.recipe-rounds, the harbor program of each round's sandbox runs it, and Reef does not read this key."
         ),
     )
     task_import_manifest: str | None = config_option(
@@ -777,17 +738,6 @@ class ServiceSettings:
             public_path=("training", "config"),
         ),
     )
-    #: The generator ``reef serve`` starts beside the Reef server; ``reef.deploy.generator`` parses it.
-    generator_settings: Mapping[str, Any] | None = field(
-        default=None,
-        metadata=config_metadata(
-            (
-                "The generator, as a JSON/YAML object. With this section, reef serve starts the "
-                "generator before the Reef server."
-            ),
-            path=("generator",),
-        ),
-    )
     #: The deployment's ``harness`` section without ``inference_url``: what every harness job of the process runs
     #: with. ``reef.train.harness_backend.settings.HarnessDeploymentSettings`` parses it.
     harness_settings: Mapping[str, Any] | None = field(
@@ -820,7 +770,6 @@ class ServiceSettings:
             console_origins=self.console_origins,
             routing_manifest=self.routing_manifest,
             routing_deployment=self.routing_deployment,
-            recipe_host=self.recipe_host,
             recipe_sources=self.recipe_sources,
             recipe_api_url=self.recipe_api_url,
             recipe_harbor=self.recipe_harbor,
@@ -863,7 +812,7 @@ class ServiceSettings:
 
     @property
     def training(self) -> TrainingSection:
-        """The training backend, Ray, manager, model path, and executor settings."""
+        """The training backend, Ray, model path, and executor settings."""
         return TrainingSection(
             ray_address=self.ray_address,
             ray_namespace=self.ray_namespace,
@@ -872,7 +821,6 @@ class ServiceSettings:
             training_backend_options=self.training_backend_options,
             train_timeout_s=self.train_timeout_s,
             training_max_jobs=self.training_max_jobs,
-            training_manager=self.training_manager,
             training_settings=self.training_settings,
             model_path=self.model_path,
             execution_config=self.execution_config,
@@ -921,9 +869,6 @@ class ServiceSettings:
         """The data-service and task-import settings."""
         return DataSection(
             max_task_archive_bytes=self.max_task_archive_bytes,
-            data_url=self.data_url,
-            data_plain_http_hosts=self.data_plain_http_hosts,
-            data_credentials=self.data_credentials,
             task_import_manifest=self.task_import_manifest,
             task_import_tasks_root=self.task_import_tasks_root,
         )
@@ -936,6 +881,7 @@ class ServiceSettings:
             task_sandbox_provider=self.task_sandbox_provider,
             harness_run_sandbox=self.harness_run_sandbox,
             harness_agent_sandbox=self.harness_agent_sandbox,
+            recipe_round_sandbox=self.recipe_round_sandbox,
             evaluation_max_sandboxes=self.evaluation_max_sandboxes,
             evaluation_on_stop=self.evaluation_on_stop,
             evaluation_finish_timeout_s=self.evaluation_finish_timeout_s,
@@ -947,13 +893,12 @@ class ServiceSettings:
 
     @property
     def observability(self) -> ObservabilitySection:
-        """The observability, harness, and generator pass-through settings."""
+        """The observability and harness pass-through settings."""
         return ObservabilitySection(
             wandb_config=self.wandb_config,
             tracing_config=self.tracing_config,
             harness_inference_url=self.harness_inference_url,
             harness_settings=self.harness_settings,
-            generator_settings=self.generator_settings,
         )
 
     @classmethod
@@ -1018,7 +963,6 @@ class ServiceSettings:
             inference_connection_limit=inf.inference_connection_limit,
             train_timeout_s=trn.train_timeout_s,
             training_max_jobs=trn.training_max_jobs,
-            training_manager=trn.training_manager,
             inference_handler_factory=inf.inference_handler_factory,
             inference_handler_config=inf.inference_handler_config,
             inference_retry_initial_s=inf.inference_retry_initial_s,
@@ -1033,6 +977,7 @@ class ServiceSettings:
             task_sandbox_provider=evl.task_sandbox_provider,
             harness_run_sandbox=evl.harness_run_sandbox,
             harness_agent_sandbox=evl.harness_agent_sandbox,
+            recipe_round_sandbox=evl.recipe_round_sandbox,
             evaluation_max_sandboxes=evl.evaluation_max_sandboxes,
             evaluation_on_stop=evl.evaluation_on_stop,
             evaluation_finish_timeout_s=evl.evaluation_finish_timeout_s,
@@ -1054,10 +999,6 @@ class ServiceSettings:
             segment_backend=stg.segment_backend,
             task_file_dir=stg.task_file_dir,
             max_task_archive_bytes=dat.max_task_archive_bytes,
-            data_url=dat.data_url,
-            data_plain_http_hosts=dat.data_plain_http_hosts,
-            data_credentials=dat.data_credentials,
-            recipe_host=srv.recipe_host,
             recipe_sources=srv.recipe_sources,
             recipe_api_url=srv.recipe_api_url,
             recipe_harbor=srv.recipe_harbor,
@@ -1074,7 +1015,6 @@ class ServiceSettings:
             wandb_config=obs.wandb_config,
             tracing_config=obs.tracing_config,
             training_settings=trn.training_settings,
-            generator_settings=obs.generator_settings,
             harness_settings=obs.harness_settings,
             model_path=trn.model_path,
             inference_runtime=inf.inference_runtime,
@@ -1087,35 +1027,16 @@ class ServiceSettings:
             self.evaluation,
             self.server,
             self.storage,
+            self.data,
             self.training,
             self.inference,
             self.teacher,
             self.observability,
         )
-        # The data section also keeps its plain-HTTP hosts without repeats.
-        object.__setattr__(self, "data_plain_http_hosts", self.data.data_plain_http_hosts)
 
     def routed_service(self) -> RoutedServiceSettings:
         """The settings that the controller of a routing deployment reads."""
         return self.server.routed_service(inference_timeout_seconds=self.inference_timeout_s)
-
-
-@lru_cache(maxsize=1)
-def service_owned_keys() -> frozenset[str]:
-    """Every ``reef.*`` key the Reef server consumes."""
-    non_reef_fields = {"generator_settings", "harness_settings", "tracing_config", "training_settings", "wandb_config"}
-    return frozenset(
-        settings_field.name
-        for settings_field in dataclasses.fields(ServiceSettings)
-        if settings_field.name not in non_reef_fields
-    )
-
-
-def recipe_owned_config(section: Mapping[str, Any]) -> dict[str, Any]:
-    """The keys of a resolved ``reef`` section that belong to the recipe class: those that neither the server
-    (``service_owned_keys``) nor ``RecipeSettings`` consume."""
-    consumed = service_owned_keys() | {argument.name for argument in recipe_config_arguments()}
-    return {key: value for key, value in section.items() if key not in consumed}
 
 
 @lru_cache(maxsize=1)

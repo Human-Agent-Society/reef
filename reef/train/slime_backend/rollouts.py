@@ -31,10 +31,10 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TypeVar
 
+from reef.core.cancellation import wait_ended
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, TRIAL_EXCEPTION_CAUSES
 from reef.core.tasks.harbor import primary_reward
 from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
-from reef.harness.harbor.event_loops import end_rollout_loop, use_rollout_loops
 from reef.harness.harbor.rollouts import CONTEXT_ENDED_TERMINUS, TaskLab, trial_exception_type
 from reef.observability.wandb import release_console_writes
 from reef.protocol.samples.generator import TaskRollout
@@ -204,6 +204,9 @@ class HarborRolloutSession:
     def __init__(
         self, source: TaskJobSource, *, chat: EngineChat, model: str, top_k: int, lab: TaskLab | None = None
     ) -> None:
+        # Job validation also imports this module. Only a live Harbor session needs the LiteLLM workers.
+        from reef.harness.harbor.event_loops import use_rollout_loops
+
         settings = source.harbor
         # Each rollout runs on a loop of its own, and the loops of the session's threads run at the same time. A lab of
         # the deployment that runs Harbor's trials itself needs this as much as reef-eval's lab, which also installs it.
@@ -347,6 +350,8 @@ class HarborRolloutSession:
 
         A cancel of this call cancels ``work`` and waits for its cleanup, also when ``work`` still waits for a thread.
         """
+        from reef.harness.harbor.event_loops import end_rollout_loop
+
         loop = asyncio.new_event_loop()
         task = loop.create_task(work)
 
@@ -363,7 +368,7 @@ class HarborRolloutSession:
             # The loop ended meanwhile when the rollout has just finished, and there is nothing to cancel.
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(task.cancel)
-            await asyncio.wait({finished})
+            await wait_ended(finished)
             with contextlib.suppress(asyncio.CancelledError):
                 finished.exception()
             raise
@@ -380,14 +385,14 @@ def rollout_context_tokens(args: SlimeArguments) -> int | None:
     return min(limits, default=None)
 
 
-#: The session of the driver that the save root's record names, by its token: at most one, in the rollout manager.
+#: The session of the job run that the save root's record names, by its token: at most one, in the rollout manager.
 SESSIONS: dict[str, HarborRolloutSession] = {}
 
 
 def task_session(args: SlimeArguments, token: str) -> HarborRolloutSession | None:
-    """The session of driver ``token``, or None when a newer driver replaced that driver's record.
+    """The session of the job run ``token``, or None when a newer run replaced its record.
 
-    A new token closes the previous driver's session. Slime calls the generate function on one event loop, so this
+    A new token closes the previous run's session. Slime calls the generate function on one event loop, so this
     function has one caller at a time.
     """
     session = SESSIONS.get(token)

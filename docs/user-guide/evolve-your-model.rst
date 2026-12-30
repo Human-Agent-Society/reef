@@ -173,7 +173,8 @@ When a step fails
      - Run ``reef recipe status sdft-quickstart RUN_ID``. ``training.error`` of the newest rounds says why a job
        failed, and ``decision`` why a round failed. After a failed job, the next round goes on with later reports.
    * - The run's ``state`` is ``failed``
-     - A round failed three times. The run's ``reason`` has the error. Correct the cause, then start the run again.
+     - A round failed three times. The run's ``reason`` has the error, and ``reef recipe output sdft-quickstart RUN_ID
+       ROUND`` prints what the scripts printed. Correct the cause, then start the run again.
 
 How a round runs
 ----------------
@@ -604,7 +605,7 @@ the options of ``config.json`` and four samples (`test_sdft_quickstart.py
 
 .. code:: bash
 
-   python -m pytest tests/recipes/sdft tests/slime_backend/test_sdft_pipeline.py \
+   python -m pytest tests/recipes/sdft tests/slime_backend/test_sdft_algorithm.py \
      tests/slime_backend/test_sdft_worker.py -q
 
 Use your own model

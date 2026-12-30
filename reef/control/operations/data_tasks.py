@@ -16,37 +16,51 @@ from reef.control.data_access import DataAccess
 from reef.control.operations.data import check_uses, item_json, new_use, sync_touched, using_scenarios
 from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_archive
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
-from reef.core.work.data import check_owner
+from reef.core.work.data import check_owner, check_set_instances
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import NewItem
-from reef.storage.data.metadata import check_scenarios
+from reef.storage.data.metadata import check_scenarios, check_set_names
+from reef.storage.data.sets import check_expected_instances
 
 
-def create_task_items(data: DataAccess, owner: str, archive: Path, metadata: Mapping[str, Any]) -> dict[str, Any]:
+def create_task_items(
+    data: DataAccess,
+    owner: str,
+    archive: Path,
+    metadata: Mapping[str, Any],
+    *,
+    set_instances: Mapping[str, Mapping[str, str]] | None = None,
+) -> dict[str, Any]:
     """Create a task item for each Harbor task of the tar.gz ``archive``, each with ``metadata``; return them.
+    ``set_instances`` is as in ``store_task_items``.
 
     Raise ``ValueError`` for an archive that ``unpack_task_archive`` refuses, and as ``create_task_directories``.
     """
     with tempfile.TemporaryDirectory(prefix="reef-task-items-") as work:
-        return create_task_directories(data, owner, unpack_task_archive(archive, Path(work)), metadata)
+        directories = unpack_task_archive(archive, Path(work))
+        return create_task_directories(data, owner, directories, metadata, set_instances=set_instances)
 
 
 def create_task_references(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
-    """Create task items by reference from ``{"tasks": [{"name", "digest"}], "metadata": {...}}``; return them.
+    """Create task items by reference from ``{"tasks": [{"name", "digest"}], "metadata": {...}, "set_instances":
+    {...}}``; return them.
 
     The client wrote each task directory, named ``name``, into the owner's partition of the task file store itself.
     Each item gets the directory's ``digest`` (``TaskFilesReference``), and the store copies no file. ``metadata``
-    is optional and is as in ``create_task_directories``. Harbor's task loader does not read the directories: the
-    client that wrote the files checked them. The response is ``{owner, items, synced}``, in name order, as for an
-    archive.
+    is optional and is as in ``create_task_directories``. ``set_instances`` is optional and is as in
+    ``store_task_items``. Harbor's task loader does not read the directories: the client that wrote the files
+    checked them. The response is ``{owner, items, synced}``, in name order, as for an archive.
 
     Raise ``ValueError`` for a body of another form, for 0 or more than ``MAX_TASKS_PER_UPLOAD`` tasks, for a name
     that is not a task name or a digest that is not a files digest, and as ``store_task_items``. Raise
     ``TaskFilesNotFoundError`` for a task that the owner's partition does not hold. Nothing is stored then.
     """
     tasks = body.get("tasks")
-    if not body.keys() <= {"tasks", "metadata"} or not isinstance(tasks, list):
-        raise ValueError("the body holds 'tasks', an array of {name, digest} objects, and optionally 'metadata'")
+    if not body.keys() <= {"tasks", "metadata", "set_instances"} or not isinstance(tasks, list):
+        raise ValueError(
+            "the body holds 'tasks', an array of {name, digest} objects, and optionally 'metadata' and"
+            " 'set_instances'"
+        )
     if not 1 <= len(tasks) <= MAX_TASKS_PER_UPLOAD:
         raise ValueError(f"a create by reference holds 1 to {MAX_TASKS_PER_UPLOAD} tasks")
     references: list[tuple[str, TaskFilesReference]] = []
@@ -60,7 +74,9 @@ def create_task_references(data: DataAccess, owner: str, body: Mapping[str, Any]
             references.append((name, TaskFilesReference(task["digest"])))
         except ValueError as exc:
             raise ValueError(f"task {name!r}: {exc}") from exc
-    return store_task_items(data, owner, sorted(references), body.get("metadata", {}))
+    # A key with null is refused: only a missing key checks nothing.
+    set_instances = check_set_instances(body["set_instances"]) if "set_instances" in body else None
+    return store_task_items(data, owner, sorted(references), body.get("metadata", {}), set_instances=set_instances)
 
 
 def replace_task_item(data: DataAccess, owner: str, item_id: str, archive: Path) -> dict[str, Any]:
@@ -118,18 +134,18 @@ def create_task_directories(
     directories: Sequence[Path],
     metadata: Mapping[str, Any],
     *,
+    set_instances: Mapping[str, Mapping[str, str]] | None = None,
     wait: bool = True,
 ) -> dict[str, Any]:
     """Create a task item for each Harbor task directory of ``directories``, named after it, each with ``metadata``;
-    return ``{owner, items, synced}`` as ``create_items`` does.
+    return ``{owner, items, synced}`` as ``create_items`` does. ``set_instances`` is as in ``store_task_items``.
 
     Raise ``ValueError`` for a directory that Harbor cannot load, and as ``store_task_items``; nothing is stored
     then.
     """
     check_task_directories(directories)
-    return store_task_items(
-        data, owner, [(directory.name, directory) for directory in directories], metadata, wait=wait
-    )
+    tasks = [(directory.name, directory) for directory in directories]
+    return store_task_items(data, owner, tasks, metadata, set_instances=set_instances, wait=wait)
 
 
 def store_task_items(
@@ -138,23 +154,38 @@ def store_task_items(
     tasks: Sequence[tuple[str, Path | TaskFilesReference]],
     metadata: Mapping[str, Any],
     *,
+    set_instances: Mapping[str, Mapping[str, str]] | None = None,
     wait: bool = True,
 ) -> dict[str, Any]:
     """Create a task item for each ``(name, files)`` of ``tasks``, with the ID ``name``, the files ``files`` and
     ``metadata``; then sync the scenarios that use them. Return ``{owner, items, synced}`` as ``create_items`` does.
 
-    ``metadata`` is the client's metadata for every task; its ``kind`` is ``task``. Raise ``ValueError`` for other
-    metadata, for a scenario that cannot use the tasks (``check_uses``), and as ``DataStore.create``; nothing is
-    stored then. ``wait`` is as in ``sync_touched``.
+    ``metadata`` is the client's metadata for every task; its ``kind`` is ``task``. ``set_instances`` is None, or the
+    instance ID that the client read for each of some benchmarks of ``metadata`` (``check_expected_instances``,
+    RFC #2953): the store then stores the tasks only while each benchmark has that instance, else
+    ``SetRevisionConflictError``. Raise ``ValueError`` for other metadata or ``set_instances``, for a scenario that
+    cannot use the tasks (``check_uses``), and as ``DataStore.create``; nothing is stored then. ``wait`` is as in
+    ``sync_touched``.
     """
     check_owner(owner)
     if not isinstance(metadata, Mapping) or metadata.get("kind", "task") != "task":
         raise ValueError("the metadata of task items is an object whose kind is task")
+    if set_instances is None:
+        expected = None
+    else:
+        # The sets of the metadata are checked before they are read; the store checks the rest of it.
+        check_set_names({**metadata, "kind": "task"})
+        expected = check_expected_instances(set_instances, [{**metadata, "kind": "task"}])
     scenarios = check_scenarios(metadata.get("scenarios", {}), "task")
-    new_uses = {scenario: [new_use("task", split) for _ in tasks] for scenario, split in scenarios.items()}
+    new_uses = {scenario: [new_use("task") for _ in tasks] for scenario in scenarios}
     check_uses(data, owner, new_uses)
     store = data.require_store()
-    stored = store.create(owner, [NewItem(name, files, {**metadata, "kind": "task"}) for name, files in tasks])
+    items = [NewItem(name, files, {**metadata, "kind": "task"}) for name, files in tasks]
+    # A store plugin whose create lacks the keyword still serves a create without set_instances.
+    if expected is None:
+        stored = store.create(owner, items)
+    else:
+        stored = store.create(owner, items, expected_instance_ids=expected)
     used = using_scenarios(store, owner, [{**metadata, "kind": "task", "scenarios": scenarios}])
     synced = sync_touched(data, owner, used, wait=wait)
     return {"owner": owner, "items": [item_json(item, content=False) for item in stored], "synced": synced}

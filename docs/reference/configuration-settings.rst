@@ -44,10 +44,10 @@ The Reef server: its address, authentication and scenario limits.
        Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a recipe run names: a RecipeSources plugin reference, such as module directory with config path. Unset, the deployment keeps none and refuses a recipe run.
 
    ``reef.recipe-api-url`` : string : unset
-       The http or https URL at which the scripts of a recipe run reach control's recipe API from their sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. Unset refuses the start of a recipe run.
+       The http or https URL at which the scripts of a recipe run reach control's recipe API from their sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. With sandbox.recipe-rounds, only the evaluation service must reach it. Unset refuses the start of a recipe run.
 
    ``reef.recipe-harbor`` : string : harbor
-       The Harbor program that the evaluation service runs each round of a recipe run with: a name on PATH or a path. Each round runs in the sandbox provider of sandbox.tasks.provider.
+       The Harbor program that the evaluation service runs each round of a recipe run with: a name on PATH or a path. Each round runs in the sandbox provider of sandbox.tasks.provider. With sandbox.recipe-rounds, the harbor program of each round's sandbox runs it, and Reef does not read this key.
 
    ``reef.allow-implicit-scenario-creation`` : boolean : true
        Let a report or a record import create a scenario that does not exist yet. When false, such a request gets HTTP 404.
@@ -194,15 +194,6 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
 
    ``data.max-task-archive-bytes`` : integer : 536870912
        The most bytes of the body of a task archive upload (POST and PUT .../data/tasks). Default: 512 MiB.
-
-   ``data.url`` : string : unset
-       Base URL of the data service, where control's trainers read a scenario's samples, tasks and records, so the reads load the data service, not control. Unset reads them in the control process. The reads send the first token of reef.tokens, so the URL must use HTTPS unless its host is loopback or in data.plain-http-hosts.
-
-   ``data.plain-http-hosts`` : list : []
-       Exact hosts that data.url may name with plain HTTP, as a JSON/YAML list, with no scheme, port or wildcard. The reads then send their token and get their answers over the network in plain text, so name only a host inside a private network that you trust. Empty allows loopback only.
-
-   ``data.credentials`` : plugin : unset
-       Where the reads of data.url take their bearer token: a DataServiceCredentials plugin reference, which gives a credential for each read's scenario. Unset sends the first token of reef.tokens.
 
 **storage.artifact-backend.config.** With ``module: git_lfs``.
 
@@ -549,10 +540,13 @@ Where tasks and agents run, one subsection for each purpose. Each subsection nam
 .. container:: config
 
    ``sandbox.tasks.provider`` : string : docker
-       Where Harbor task trials run, for the evaluations and for the rounds of a recipe run: docker, e2b or modal. An evaluation request that names no sandbox uses it.
+       Where Harbor task trials run, for the evaluations and, without sandbox.recipe-rounds, for the rounds of a recipe run: docker, e2b or modal. An evaluation request that names no sandbox uses it.
 
    ``sandbox.harness-agent`` : object : unset
        Where a harness method's own coding agent (harness.agent) runs: provider (host, none, e2b, modal or a package.module:ClassName) and its options. Unset runs the agent in the host's sandbox where the host has one, and runs no agent where it has none.
+
+   ``sandbox.recipe-rounds`` : object : unset
+       The cloud sandbox in which each recipe round runs, with a sandbox of its own: provider (e2b, or a package.module:ClassName that limits the network of a running sandbox) and its options, among them an image with Docker and Harbor (docker/Dockerfile.recipe-round). A recipe with src.secrets does not start then. Unset runs Harbor on the evaluation service's host, in sandbox.tasks.provider.
 
 Evaluation
 ----------

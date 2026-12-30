@@ -17,13 +17,17 @@ This module loads without the optional E2B SDK; opening a sandbox requires it (`
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import random
 import threading
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar, Self
 
@@ -39,8 +43,8 @@ from reef.execution.sandbox.process import (
     parse_env_from,
 )
 from reef.execution.sandbox.remote import (
+    PROVIDER_CALL_THREADS,
     SANDBOX_MARGIN_S,
-    TUNNEL_PORT_BASE,
     RemoteExecutor,
     RemoteSession,
     check_options,
@@ -70,6 +74,15 @@ CREATE_KEY_LABEL = "reef_create_key"
 CREATE_CAPACITY_FIRST_PAUSE_S = 1.0
 CREATE_CAPACITY_MAX_PAUSE_S = 16.0
 CREATE_CAPACITY_WAIT_S = 60.0
+#: How long the request that kills a command can take, in seconds.
+KILL_TIMEOUT_S = 10.0
+#: The seconds that the request to delete a sandbox may take, whatever the options say. The end of a run waits for it, and
+#: the timeout of the sandbox ends one that stays.
+DELETE_TIMEOUT_S = 30.0
+#: The templates that this process found or built (:func:`template_key`), and one lock for each template that it looked
+#: for, so that concurrent opens build a missing one once.
+CONFIRMED_TEMPLATES: set[tuple[str, str]] = set()
+TEMPLATE_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 
 
 def create_sandbox(create_arguments: Mapping[str, Any], request_timeout_s: float | None) -> Any:
@@ -185,8 +198,15 @@ def template_alias(adapter: str, version: str) -> str:
     return f"reef-{adapter}-{version}-runs-v1".replace(".", "-").lower()
 
 
+def template_key(alias: str, api_key: str) -> tuple[str, str]:
+    """What identifies the template ``alias`` of one account: the SHA-256 of its ``api_key``, never the key, and the
+    alias."""
+    return hashlib.sha256(api_key.encode()).hexdigest(), alias
+
+
 def ensure_template(alias: str, npm_package: str, api_key: str) -> None:
-    """Build ``alias`` from Node 22 with ``npm_package`` installed globally, unless it exists already."""
+    """Build ``alias`` from Node 22 with ``npm_package`` installed globally, unless it exists already. Each call asks
+    E2B, so a return means that the template exists now."""
     from e2b import Template
 
     if Template.alias_exists(alias, api_key=api_key):
@@ -201,6 +221,19 @@ def ensure_template(alias: str, npm_package: str, api_key: str) -> None:
         memory_mb=2048,
         api_key=api_key,
     )
+
+
+def ensure_template_once(alias: str, npm_package: str, api_key: str) -> None:
+    """``ensure_template`` for the opens of ``E2BExecutor``: a template that this process found or built is in
+    :data:`CONFIRMED_TEMPLATES`, and E2B is not asked for it again. Concurrent calls for one template wait for one
+    check, and a failed check or build confirms nothing. ``E2BExecutor.open`` removes the template from the set when
+    E2B answers that it does not exist (HTTP 404)."""
+    template = template_key(alias, api_key)
+    with TEMPLATE_LOCKS.setdefault(template, threading.Lock()):
+        if template in CONFIRMED_TEMPLATES:
+            return
+        ensure_template(alias, npm_package, api_key)
+        CONFIRMED_TEMPLATES.add(template)
 
 
 @dataclass(frozen=True)
@@ -218,6 +251,7 @@ class E2BExecutor(RemoteExecutor):
     provider: ClassVar[str] = "e2b"
     provider_options: ClassVar[frozenset[str]] = frozenset({"e2b_api_key", "e2b_api_key_env", "e2b_template"})
     image_option: ClassVar[str] = "e2b_template"
+    limits_network: ClassVar[bool] = True
 
     api_key: str = field(default="", repr=False)
     template: str = ""
@@ -255,15 +289,20 @@ class E2BExecutor(RemoteExecutor):
             return 0
         from e2b import Sandbox, SandboxQuery
 
+        def _kill(sandbox_id: str) -> bool:
+            return Sandbox.kill(sandbox_id, api_key=self.api_key)
+
         pages = Sandbox.list(query=SandboxQuery(metadata=self.labels()), api_key=self.api_key)
-        stopped = 0
-        while pages.has_next:
-            for info in pages.next_items():
-                if (info.metadata or {}).get("reef_owner") == self.owner and Sandbox.kill(
-                    info.sandbox_id, api_key=self.api_key
-                ):
-                    stopped += 1
-        return stopped
+        # Each stop starts when its page is read, and the pool waits for the stops also when a later page fails.
+        with ThreadPoolExecutor(PROVIDER_CALL_THREADS, thread_name_prefix="reef-reap") as pool:
+            stops = []
+            while pages.has_next:
+                stops += [
+                    pool.submit(_kill, info.sandbox_id)
+                    for info in pages.next_items()
+                    if self.is_leftover(info.metadata or {})
+                ]
+            return sum(stop.result() for stop in stops)
 
     def preflight(self) -> None:
         if not self.api_key:
@@ -328,7 +367,7 @@ class E2BExecutor(RemoteExecutor):
         self.reap_once()
         if self.npm_package:
             try:
-                ensure_template(self.template, self.npm_package, self.api_key)
+                ensure_template_once(self.template, self.npm_package, self.api_key)
             except Exception as exc:
                 raise ProgramLaunchError(f"the E2B sandbox did not start: {exc}") from exc
         # One key for each open: every call to Sandbox.create sends it, so a retry cannot make a second sandbox.
@@ -346,12 +385,15 @@ class E2BExecutor(RemoteExecutor):
             # E2B refuses a longer life than its ceiling; the session extends it while the run still needs it.
             "timeout": min(int(self.timeout_s + SANDBOX_MARGIN_S), SANDBOX_MAX_TIMEOUT_S),
             "api_key": self.api_key,
-            "metadata": {**self.labels(), CREATE_KEY_LABEL: create_key},
+            "metadata": {**self.started_labels(), CREATE_KEY_LABEL: create_key},
             "idempotency_key": create_key,
         }
         try:
             sandbox = create_sandbox(create_arguments, call_request_timeout_s)
         except Exception as exc:
+            if isinstance(exc, SandboxCreateError) and exc.status == 404:
+                # The template is gone since this process confirmed it: the next open looks for it again.
+                CONFIRMED_TEMPLATES.discard(template_key(self.template, self.api_key))
             raise ProgramLaunchError(f"the E2B sandbox did not start: {exc}") from exc
         # Sandbox.create keeps request_timeout on connection_config; restore the session timeout before use.
         if request_timeout is None:
@@ -365,13 +407,12 @@ class E2BExecutor(RemoteExecutor):
             session = self.new_session(sandbox)
         except BaseException:
             try:
-                sandbox.kill()
+                sandbox.kill(request_timeout=DELETE_TIMEOUT_S)
             except Exception:
                 logger.exception("failed to kill E2B sandbox")
             raise
         try:
-            for index, port in enumerate(self.forward_ports):
-                session.forward(port, TUNNEL_PORT_BASE + index)
+            session.forward_all(self.forward_ports)
         except BaseException:
             session.close()
             raise
@@ -424,6 +465,10 @@ class E2BSession(RemoteSession):
     def read_file(self, path: str) -> bytes:
         return bytes(self.sandbox.files.read(path, format="bytes"))
 
+    def read_stream(self, path: str) -> Generator[bytes, None, None]:
+        with self.sandbox.files.read(path, format="stream", user="root") as reader:
+            yield from reader
+
     def run(self, command: str, *, as_root: bool = False) -> None:
         if as_root:
             self.sandbox.commands.run(command, user="root")
@@ -445,9 +490,57 @@ class E2BSession(RemoteSession):
         token = self.sandbox.traffic_access_token
         return {TRAFFIC_ACCESS_TOKEN_HEADER: token} if token else {}
 
+    def limit_network(self, hosts: Sequence[str]) -> None:
+        """Replace the sandbox's network configuration: ``hosts`` only, or no internet.
+
+        E2B finds a host by its name on ports 80 and 443 only, so another port needs an IP address or a CIDR range. A
+        name can start with ``*.``. E2B's ranges are IPv4: a sandbox has no IPv6 route, and the service refuses
+        ``::/0``.
+        """
+        from e2b import ALL_TRAFFIC
+
+        try:
+            if hosts:
+                self.sandbox.update_network({"allow_out": list(hosts), "deny_out": [ALL_TRAFFIC]})
+            else:
+                self.sandbox.update_network({"allow_internet_access": False})
+        except Exception as exc:
+            raise ProgramLaunchError(f"could not limit the network of the E2B sandbox: {exc}") from exc
+
     def stop(self) -> None:
         self.keeper.stop()
-        self.sandbox.kill()
+        self.sandbox.kill(request_timeout=DELETE_TIMEOUT_S)
+
+    def kill_command(self, process_id: int | None, record: str = "") -> None:
+        """Kill the process group in ``<record>.pid``, and ``process_id``, if there is one. Log a failure, and still try
+        the other kill."""
+        commands = self.sandbox.commands
+        kills: list[Callable[[], object]] = []
+        if record:
+            kill_group = f"kill -KILL -- -$(cat {record}.pid) || true"
+            kills.append(partial(commands.run, kill_group, user="root", timeout=KILL_TIMEOUT_S))
+        if process_id is not None:
+            kills.append(partial(commands.kill, process_id))
+        for kill in kills:
+            try:
+                kill()
+            except Exception as exc:
+                logger.warning("could not stop the E2B process %s: %s", process_id, exc)
+
+    def read_start(self, path: str, max_bytes: int) -> bytes:
+        """The first ``max_bytes`` of ``path`` in the sandbox; nothing is read further."""
+        data = bytearray()
+        with closing(self.read_stream(path)) as chunks:
+            for chunk in chunks:
+                data += chunk
+                if len(data) >= max_bytes:
+                    break
+        return bytes(data[:max_bytes])
+
+    def execute(self, command: str, *, env: Mapping[str, str], timeout: float) -> ProcessOutcome:
+        from reef.execution.sandbox.e2b.commands import run_recorded
+
+        return run_recorded(self, command, env, timeout)
 
     def launch(
         self,
@@ -460,38 +553,23 @@ class E2BSession(RemoteSession):
         writable_paths: Sequence[Path] = (),
         readonly_paths: Sequence[Path] = (),
     ) -> ProcessOutcome:
-        from connectrpc.code import Code
-        from connectrpc.errors import ConnectError
         from e2b import CommandExitException, TimeoutException
-        from e2b.sandbox_sync.commands.command_handle import CommandHandle
+
+        from reef.execution.sandbox.e2b.commands import LAUNCH_RETRIES, wait_process
 
         command, envs = remote_command(argv, {**env, **self.env}, root)
         command = protected_command(command, envs, root, workspace, writable_paths, readonly_paths)
         cwd = f"{remote_root(root)}/{workspace.relative_to(root).as_posix()}"
-        process: CommandHandle | None = None
+        process_id: int | None = None
         finished = False
         try:
             self.push(root)
             deadline = time.monotonic() + timeout
             process = self.sandbox.commands.run(command, envs=envs, cwd=cwd, timeout=timeout, background=True)
             process_id = process.pid
-            for attempt in range(3):
-                try:
-                    if attempt:
-                        remaining_seconds = deadline - time.monotonic()
-                        if remaining_seconds <= 0:
-                            raise TimeoutException("the command deadline expired while reconnecting")
-                        process = self.sandbox.commands.connect(process_id, timeout=remaining_seconds)
-                    result = process.wait()
-                    finished = True
-                    return ProcessOutcome(result.exit_code, result.stdout, result.stderr)
-                except ConnectError as exc:
-                    if exc.code not in (Code.INTERNAL, Code.UNKNOWN, Code.UNAVAILABLE) or attempt == 2:
-                        raise
-                    # Reattach to the same PID: replaying a command could repeat its side effects.
-                    process.disconnect()
-                    logger.warning("the E2B command connection dropped; reconnecting to process %s", process_id)
-            raise ProgramLaunchError("the E2B command connection could not be restored")
+            result = wait_process(self.sandbox, process, deadline, LAUNCH_RETRIES)
+            finished = True
+            return ProcessOutcome(result.exit_code, result.stdout, result.stderr)
         except CommandExitException as exc:
             finished = True
             return ProcessOutcome(exc.exit_code, exc.stdout, exc.stderr)
@@ -500,11 +578,8 @@ class E2BSession(RemoteSession):
         except Exception as exc:
             raise ProgramLaunchError(f"the E2B sandbox could not run the process: {exc}") from exc
         finally:
-            if process is not None and not finished:
-                try:
-                    self.sandbox.commands.kill(process.pid)
-                except Exception as exc:
-                    logger.warning("could not stop the E2B process %s: %s", process.pid, exc)
+            if process_id is not None and not finished:
+                self.kill_command(process_id)
             try:
                 self.pull(root)
             except Exception as exc:

@@ -5,7 +5,9 @@ reef-eval invokes this once per stream position. It owns the whole session:
 * a **header shim** thread (``reef_client.serve``) fronting reef with the
   stream's scenario and session tag attached — hermes cannot set the Reef
   headers itself. It binds ``0.0.0.0`` so the in-container hermes reaches it
-  on the same host the deployment already allowlists for reef;
+  on the same host the deployment already allowlists for reef. It accepts
+  chat completions with a per-position key and uses a scenario client token
+  upstream;
 * the **reef scenario id**, minted at position 0 and carried in
   ``$REEF_EVAL_STATE_DIR`` — one stream, one scenario, one weight chain; a
   fresh variant starts fresh. The harness creates the scenario and runs the
@@ -46,12 +48,13 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import shlex
 import subprocess
 import threading
 import time
 import uuid
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -94,6 +97,7 @@ HERMES_CONFIG = """\
 model:
   provider: "custom"
   base_url: "http://{shim_host}:{shim_port}/v1"
+  api_key: "{shim_key}"
   default: "{model}"
   context_length: 65536
   max_tokens: 8192
@@ -169,9 +173,10 @@ class HermesStreamAgent(BaseAgent):
         scenario = await self._ensure_scenario(environment)
         # One homework session is one conversation: the position's index makes
         # the tag unique inside the stream and identical across a resume.
-        shim = self._start_shim(scenario, f"{scenario}-s{problem['index']}")
+        shim_key = secrets.token_urlsafe(32)
+        shim = self._start_shim(scenario, f"{scenario}-s{problem['index']}", shim_key)
         try:
-            await self._prepare(environment, problem)
+            await self._prepare(environment, problem, shim_key)
             turns, failure = await self._session_loop(environment)
         finally:
             shim.shutdown()
@@ -293,11 +298,23 @@ class HermesStreamAgent(BaseAgent):
                 last_error = f"HTTP {status} from reef" + (f": {str(message)[:200]}" if message else "")
         return ok, last_error
 
-    def _start_shim(self, scenario: str, session: str) -> ThreadingHTTPServer:
-        # Override, not setdefault: hermes's OpenAI client sends its own
-        # (dummy) Authorization header, and the stream's scenario id is
-        # authoritative — nothing the agent sends may replace either.
-        #
+    def _start_shim(self, scenario: str, session: str, shim_key: str) -> ThreadingHTTPServer:
+        # The per-position key authenticates Hermes at the shim. Reef gets a
+        # separate scenario client token, valid for the session with time to spare
+        # for both the Hermes turns and the judge reactions.
+        lifetime_minutes = 3 * MAX_TURNS * TURN_TIMEOUT_S // 60
+        # The harness runs in reef-eval's isolated environment. Use the same
+        # host Reef CLI as recipe setup; it reads REEF_TOKEN from the environment.
+        issued = subprocess.run(
+            ["reef", "token", "create", "--expires-in", f"{lifetime_minutes}m", "--", scenario],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        client_token = issued.stdout.strip()
+        if issued.returncode != 0 or not client_token:
+            raise RuntimeError("reef token create failed: the inference shim needs a scenario client token")
+
         # The session tag carries cross-turn feedback in this example: it
         # names the conversation outright, so binding a turn to the student
         # reply that follows it never depends on hermes resending an
@@ -306,7 +323,7 @@ class HermesStreamAgent(BaseAgent):
         headers = {
             "x-reef-scenario": scenario,
             "x-reef-tag-session": session,
-            "authorization": f"Bearer {TOKEN}",
+            "authorization": f"Bearer {client_token}",
         }
         config = ServeConfig(
             upstream=self._reef_url,
@@ -315,11 +332,29 @@ class HermesStreamAgent(BaseAgent):
             override_headers=headers,
         )
         self._capture = CaptureStore()
-        server = ThreadingHTTPServer((config.listen_host, config.listen_port), build_handler(config, self._capture))
+        proxy_handler = build_handler(config, self._capture)
+        expected_auth = f"Bearer {shim_key}".encode("ascii")
+
+        def parse_request(handler: BaseHTTPRequestHandler) -> bool:
+            if not proxy_handler.parse_request(handler):
+                return False
+            # Check the original target before the proxy parses it. This also
+            # closes the proxy's local session and capture routes.
+            if handler.command != "POST" or handler.requestline.split()[1] != "/v1/chat/completions":
+                handler.send_error(404)
+                return False
+            auth = handler.headers.get_all("Authorization", [])
+            if len(auth) != 1 or not secrets.compare_digest(auth[0].encode("latin-1"), expected_auth):
+                handler.send_error(401)
+                return False
+            return True
+
+        inference_handler = type("InferenceHandler", (proxy_handler,), {"parse_request": parse_request})
+        server = ThreadingHTTPServer((config.listen_host, config.listen_port), inference_handler)
         threading.Thread(target=server.serve_forever, name="openclawrl-shim", daemon=True).start()
         return server
 
-    async def _prepare(self, environment: BaseEnvironment, problem: dict) -> None:
+    async def _prepare(self, environment: BaseEnvironment, problem: dict, shim_key: str) -> None:
         # The homework lands under HERMES_HOME, not /workspace: the turn runs
         # hermes with ``--in HERMES_HOME``, so that is the working directory
         # where the judge's relative ``homework/N.txt`` resolves for the agent.
@@ -348,15 +383,17 @@ class HermesStreamAgent(BaseAgent):
         hermes_config = HERMES_CONFIG.format(
             shim_host=shim_host,
             shim_port=SHIM_PORT,
+            shim_key=shim_key,
             model=MODEL,
             memory="true" if self._hermes_memory else "false",
         )
-        # Every position writes the config: it is a constant, and a state
+        # Every position writes the config with a fresh shim key. A state
         # directory carried over from an earlier harness must not keep a stale
         # one. Memory and sessions live elsewhere under HERMES_HOME, untouched.
         await self._exec(
             environment,
-            f"mkdir -p {HERMES_HOME}/.hermes && "
+            f"umask 077 && mkdir -p {HERMES_HOME}/.hermes && "
+            f"rm -f {HERMES_HOME}/.hermes/config.yaml && "
             f"printf %s {shlex.quote(hermes_config)} > {HERMES_HOME}/.hermes/config.yaml",
         )
 

@@ -240,7 +240,7 @@ raise SystemExit(0 if mode in ('ready', 'workload-error') and Path('work/service
 
 @pytest.mark.parametrize(
     "example",
-    ["recipes/sao/examples/imo_answerbench", "recipes/sao/examples/ceobench", "recipes/sdft/examples/skill_stream"],
+    ["recipes/sao/examples/imo_answerbench"],
 )
 def test_only_the_owner_reads_the_token_that_a_launcher_makes(tmp_path: Path, example: str) -> None:
     [command] = [line for line in (ROOT / example / "run.sh").read_text().splitlines() if "openssl rand" in line]
@@ -254,3 +254,118 @@ def test_only_the_owner_reads_the_token_that_a_launcher_makes(tmp_path: Path, ex
     token = tmp_path / "work" / "token"
     assert token.read_text().strip()
     assert token.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("state", ["fresh", "legacy", "symlink", "empty", "generator-fails"])
+def test_ceobench_launcher_protects_the_service_token(tmp_path: Path, state: str) -> None:
+    script = ROOT / "recipes/sao/examples/ceobench/run.sh"
+    run_dir = tmp_path / "state"
+    token = run_dir / "token"
+    legacy = "legacy-token\n"
+    target = tmp_path / "unrelated"
+    if state in ("legacy", "symlink", "empty"):
+        run_dir.mkdir(mode=0o755)
+        if state == "symlink":
+            target.write_text(legacy)
+            target.chmod(0o644)
+            token.symlink_to(target)
+        else:
+            token.write_text(legacy if state == "legacy" else "")
+            token.chmod(0o644)
+
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    (tmp_path / "Qwen3.6-27B").mkdir()
+    _write_command(
+        commands,
+        "docker",
+        """import os, sys
+from pathlib import Path
+
+if sys.argv[1] == 'compose':
+    token = Path(os.environ['RUN_DIR']) / 'token'
+    assert token.parent.stat().st_mode & 0o777 == 0o700
+    assert token.stat().st_mode & 0o777 == 0o600
+    assert token.read_text().strip() == os.environ['REEF_TOKEN']
+    (token.parent / 'compose-ran').touch()
+elif sys.argv[1] == 'exec':
+    print('{"state": "running"}')
+""",
+    )
+    _write_command(commands, "uv", "import os\nassert os.environ['REEF_TOKEN']\n")
+    if state == "generator-fails":
+        _write_command(commands, "openssl", "print('partial')\nraise SystemExit(1)\n")
+    result = subprocess.run(
+        ["bash", "-c", 'umask 022; exec bash "$1"', "bash", str(script)],
+        env={
+            **os.environ,
+            "PATH": f"{commands}:{os.environ['PATH']}",
+            "MODEL_DIR": str(tmp_path),
+            "RUN_DIR": str(run_dir),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run_dir.stat().st_mode & 0o777 == 0o700
+    assert not list(run_dir.glob(".token.*"))
+    if state in ("fresh", "legacy"):
+        assert result.returncode == 0, result.stderr
+        assert (run_dir / "compose-ran").exists()
+        if state == "legacy":
+            assert token.read_text() == legacy
+    else:
+        assert result.returncode != 0
+        assert not (run_dir / "compose-ran").exists()
+        if state == "symlink":
+            assert "must be a regular file" in result.stderr
+            assert target.read_text() == legacy
+            assert target.stat().st_mode & 0o777 == 0o644
+        elif state == "empty":
+            assert "token file is empty" in result.stderr
+        else:
+            assert not token.exists()
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_skill_stream_keeps_its_service_token_private(tmp_path: Path, reuse: bool) -> None:
+    example = Path("recipes/sdft/examples/skill_stream")
+    script = tmp_path / example / "run.sh"
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / example / "run.sh", script)
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    _write_command(commands, "docker", "raise SystemExit(0)\n")
+    _write_command(
+        commands,
+        "uv",
+        "import os\nfrom pathlib import Path\n"
+        "token = Path(os.environ['RUN_DIR'], 'token').read_text().strip()\n"
+        "raise SystemExit(0 if token and os.environ['REEF_TOKEN'] == token else 1)\n",
+    )
+    models = tmp_path / "models"
+    (models / "Qwen2.5-7B-Instruct").mkdir(parents=True)
+    run_dir = tmp_path / "work"
+    token = run_dir / "token"
+    if reuse:
+        run_dir.mkdir()
+        run_dir.chmod(0o755)
+        token.write_text("existing-test-token\n")
+        token.chmod(0o644)
+
+    subprocess.run(
+        ["bash", "-c", 'umask 022; exec bash "$1"', "bash", str(script)],
+        env={
+            **os.environ,
+            "PATH": f"{commands}{os.pathsep}{os.environ['PATH']}",
+            "MODEL_DIR": str(models),
+            "RUN_DIR": str(run_dir),
+        },
+        check=True,
+        timeout=10,
+    )
+
+    assert run_dir.stat().st_mode & 0o777 == 0o700
+    assert token.stat().st_mode & 0o777 == 0o600
+    if reuse:
+        assert token.read_text() == "existing-test-token\n"

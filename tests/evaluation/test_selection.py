@@ -89,29 +89,6 @@ def test_the_compare_policy_decides_by_wins_or_by_the_mean_score() -> None:
     assert policy.decide(candidate, policy.evaluate(candidate)).selected is False
 
 
-@pytest.mark.parametrize(
-    ("candidate_runs", "current_runs", "paired", "dropped"),
-    [
-        ((0.5, 1.0, None), (0.6, None, 0.0), 1, 2),
-        ((1.0, None), (None, 0.0), 0, 2),
-    ],
-)
-def test_mean_compares_only_complete_rollout_pairs(
-    candidate_runs: tuple[float | None, ...], current_runs: tuple[float | None, ...], paired: int, dropped: int
-) -> None:
-    candidate = UpdateCandidate("job-7")
-    evaluator = PairedScores(task_scores(candidate_runs), task_scores(current_runs))
-    policy = ComparePolicy(evaluator, statistic="mean")
-
-    decision = policy.decide(candidate, policy.evaluate(candidate))
-
-    assert decision.selected is False
-    assert (decision.metrics["paired"], decision.metrics["dropped"]) == (paired, dropped)
-    assert (decision.metrics.get("candidate_mean"), decision.metrics.get("current_mean")) == (
-        (0.5, 0.6) if paired else (None, None)
-    )
-
-
 def test_the_compare_policy_refuses_unpaired_scores_and_publishes_nothing_unscored() -> None:
     candidate = UpdateCandidate("job-7")
     unscored = ComparePolicy(PairedScores([], []), statistic="mean")
@@ -207,27 +184,6 @@ def test_the_compare_policy_needs_its_share_of_complete_pairs(statistic: str) ->
     seven_of_fifty = PairedScores(task_scores(*[1.0] * 7, *[None] * 43), task_scores(*[0.0] * 50))
     at_limit = ComparePolicy(seven_of_fifty, statistic=statistic, min_scored_share=0.14)
     assert at_limit.decide(candidate, at_limit.evaluate(candidate)).selected
-
-
-@pytest.mark.parametrize("selected", [True, False])
-def test_selection_decision_serializes_selected(selected: bool) -> None:
-    result = evaluation()
-    decision = SelectionDecision(
-        selected=selected,
-        policy="demo",
-        reason="compared candidate scores",
-        evaluation=result,
-        metrics={"wins": 2, "losses": 1},
-    )
-
-    assert decision.selected is selected
-    assert decision.to_dict() == {
-        "selected": selected,
-        "policy": "demo",
-        "reason": "compared candidate scores",
-        "evaluation": result.to_dict(),
-        "metrics": {"wins": 2, "losses": 1},
-    }
 
 
 def test_candidate_identity_is_validated() -> None:

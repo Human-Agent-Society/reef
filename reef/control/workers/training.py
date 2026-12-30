@@ -3,15 +3,15 @@
 A cycle prepares the trainer's next commit outside the scenario's registry
 lock, because the preparation can take a while (a job's submission, or the
 read of a job's checkpoints). Then it commits under that lock. A
-worker whose trainer has a training job or a pipeline background job (such
-as a judge call) running looks again every ``POLL_SECONDS``, since a job's
-checkpoints and a judgment arrive without a new record.
+worker whose trainer has a training job running looks again
+every ``POLL_SECONDS``, since a job's checkpoints arrive without a wake.
 A cycle that fails waits before the next one, longer after each failure in a
 row (``failed_cycle_delay_seconds``); a cycle that ends without an error
 clears the wait. A reload after a failure starts a new worker, which keeps the
 wait, so a cycle that always fails does not run again at once.
 A submission that fails without a refusal of the job is repeated in this way, because the training backend may have
-accepted the job and only its answer is lost (``LocalTrainingWorkers.settle_submission_error``).
+accepted the job and only its answer is lost (``LocalTrainingWorkers.settle_submission_error``). The write of the
+job's data is part of the submission.
 The workers also close the instances that a reload replaced.
 """
 
@@ -25,7 +25,6 @@ from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
 from typing import Any, Literal
 
-from reef.control.recipe.channel import RecipeHostError
 from reef.control.scenario.registry import InstanceState, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.training_slot import TrainingBoundError
@@ -35,7 +34,7 @@ from reef.inference.types import RuntimeContractError
 
 logger = logging.getLogger(__name__)
 
-#: How soon a worker whose trainer has a training job or a pipeline background job running looks again.
+#: How soon a worker whose trainer has a job that runs, or that waits for its check, looks again.
 POLL_SECONDS = 2.0
 #: How long a worker waits after the first failed cycle in a row; each further failure doubles the wait.
 FIRST_RETRY_SECONDS = 2.0
@@ -60,7 +59,7 @@ def failed_cycle_delay_seconds(failures: int) -> float:
 
 
 class SubmissionRepeatedError(InternalError):
-    """The submission of a request's job failed without a refusal, so the request stays queued and the next cycle
+    """The submission of a request's job, or the write of its data, failed without a refusal, so the request stays queued and the next cycle
     submits it again. The message names the request and the cause."""
 
 
@@ -99,13 +98,9 @@ class LocalTrainingWorkers:
     closure therefore tries the cycle lock without waiting.
     """
 
-    def __init__(
-        self, registry: ScenarioRegistry, errors: TrainingErrors, *, held: bool, automatic_jobs: bool = True
-    ) -> None:
+    def __init__(self, registry: ScenarioRegistry, errors: TrainingErrors, *, held: bool) -> None:
         self.registry = registry
         self.errors = errors
-        #: Whether a trainer in ``auto`` mode starts jobs by Reef's own rule; false when a training manager decides.
-        self.automatic_jobs = automatic_jobs
         #: The coordination lock.
         self.lock = Lock()
         self.phase: Literal["held", "opening", "running", "stopping", "closed"] = "held" if held else "running"
@@ -191,16 +186,7 @@ class LocalTrainingWorkers:
     def wait(self, scenario: str, component: str | None, ready: Event) -> bool:
         current = self.registry.get_optional(scenario)
         trainer = None if current is None else current.trainer_for(component)
-        try:
-            polling = trainer is not None and trainer.needs_polling()
-        except RecipeHostError as exc:
-            logger.warning(
-                "local backend worker could not read polling state for scenario %r component %r: %s",
-                scenario,
-                component,
-                exc,
-            )
-            polling = True
+        polling = trainer is not None and trainer.needs_polling()
         timeout = POLL_SECONDS if polling else None
         retry = self.retry_wait_seconds(scenario, component)
         if retry > 0:
@@ -402,26 +388,24 @@ class LocalTrainingWorkers:
                 # Deleted while this worker waited for its turn.
                 return False
             if state is InstanceState.REPLACED:
-                # Reloaded while this worker waited: look again on the rebuilt instance, whose rows are unread.
+                # Reloaded while this worker waited: look again on the rebuilt instance.
                 return True
             try:
-                result = current.next_commit(component, automatic_jobs=self.automatic_jobs)
+                result = current.next_commit(component)
             except Exception as exc:
-                # A recipe process that failed is no result of the request: the reload starts the recipe again, and
-                # the request trains on the rebuilt instance.
-                repeated = None
-                if not isinstance(exc, RecipeHostError):
-                    repeated = self.settle_submission_error(current, exc, component)
+                repeated = self.settle_submission_error(current, exc, component)
                 self.reload_after_local_failure(current)
                 if repeated is not None:
                     raise repeated from exc
                 raise
-            if result is None:
-                return False
-            if current.trainer_for(component).submitted_request_id is not None:
-                # The submission succeeded: a later failure of the request starts its time again.
+            trainer = current.trainer_for(component)
+            if trainer.job_check_waits or trainer.submitted_request_id is not None:
+                # The submission succeeded, or it only waits for the check of its job: a later failure of the request
+                # starts its time again.
                 with self.lock:
                     self.failed_submissions.pop((scenario, component), None)
+            if result is None:
+                return False
             pending_cancel: PendingDeleteCancel | None = None
             # Keep only the short commit and recovery window under the scenario
             # registry lock. Candidate generation above can take minutes and must
@@ -435,8 +419,8 @@ class LocalTrainingWorkers:
                     return False
                 if state is not InstanceState.CURRENT:
                     # A reload replaced the scenario, an unload detached it, or a delete removed it.
-                    # The result belongs to the old instance, so the step ends without a commit. A rebuilt
-                    # instance has not read these rows: look again on it.
+                    # The result belongs to the old instance, so the step ends without a commit. Look again on
+                    # a rebuilt instance.
                     if state is InstanceState.REMOVED and result.training_job_id is not None:
                         # Defer the deletion check outside the scenario lock; retain and retry on transient errors.
                         pending_cancel = PendingDeleteCancel(
@@ -466,9 +450,10 @@ class LocalTrainingWorkers:
     def settle_submission_error(
         self, current: Scenario, cause: Exception, component: str | None = None
     ) -> SubmissionRepeatedError | None:
-        """Fail the reserved request of ``component`` or leave it queued, after its submission raised ``cause``.
+        """Fail the reserved request of ``component`` or leave it queued, after the write of its data or its
+        submission raised ``cause``.
 
-        A refusal (``SUBMISSION_REFUSALS``) fails the request. After any other error the request stays queued, and the
+        A refusal (``SUBMISSION_REFUSALS``), such as a ``RequestDataError``, fails the request. After any other error the request stays queued, and the
         next cycle submits it again. A request names one job (``JobLoop.job_id``), so the trainer then records the job
         that the training backend accepted before, if there is one. Return the error that says so, for the training
         status, and None for any other result. The request fails when an error still occurs

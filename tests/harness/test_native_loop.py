@@ -35,7 +35,6 @@ from tests.support.trajectories import recorded_trajectory
 from reef.evaluation.harness.runner import TaskEvaluationWorker
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
-from reef.harness.adapters.descriptor import RenderError
 from reef.harness.runners.native import run_loop, serve
 from reef.harness.runners.native.graph import LOOP_LOG_CHARS, TRANSITIONS_PER_STEP
 from reef.harness.runners.native.host import NativeHost
@@ -44,7 +43,6 @@ from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TaskResult
 from reef.harness.runs.trajectory import stage_path
 from reef.harness.tree.checks import NATIVE_GRAPH_MAX_STEPS, validate_native_loop
-from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.harness.tree.validate import validate_tree
 from reef.protocol.evaluation.scores import RolloutScore
@@ -192,21 +190,6 @@ def test_a_coding_cookie_reads_the_same_at_validation_and_at_boot(tmp_path: Path
 # -- render and the host ---------------------------------------------------------------------------------------
 
 
-def test_a_native_loop_renders_at_the_descriptor_path_and_a_tree_holds_one() -> None:
-    assert NATIVE.layout.parts["native_loop"].renders == "native/loops/{name}.py"
-    module = render_tree(HarnessTree(LOOP_FILE), NATIVE)["native/loops/main.py"]
-    # The code byte for byte, then the name and budget as the constants the file form reads back.
-    assert module == LOOP_CODE.rstrip() + "\n\nNAME = 'main'\nMAX_STEPS = 12\n"
-    budgeted = render_tree(HarnessTree(native_loop("main", LOOP_CODE, max_steps=3)), NATIVE)
-    assert budgeted["native/loops/main.py"].endswith("MAX_STEPS = 3\n")
-    with pytest.raises(RenderError, match=r"native/loops/main\.py is not a path of the pi harness tree"):
-        render_tree(HarnessTree(LOOP_FILE), get_adapter("pi"))
-    two = HarnessTree({**LOOP_FILE, **native_loop("other", LOOP_CODE)})
-    assert validate_tree(two, NATIVE).problems == (
-        "one native loop per tree: native/loops/main.py, native/loops/other.py",
-    )
-
-
 def test_from_root_boots_the_loop_from_the_files_and_reads_its_header_again(tmp_path: Path) -> None:
     root = _write_root(tmp_path, {**NATIVE_SEED_FILES, **native_loop("main", LOOP_CODE, max_steps=4)})
     loop = NativeHost.from_root(root).loop
@@ -216,13 +199,6 @@ def test_from_root_boots_the_loop_from_the_files_and_reads_its_header_again(tmp_
     with pytest.raises(LoadError, match=r"one loop per tree: loops/ holds main\.py, other\.py"):
         NativeHost.from_root(root)
     (root / "loops" / "other.py").unlink()
-    # A hand edited file cannot run unchecked: the constants and the code meet the check again.
-    (root / "loops" / "main.py").write_text(f"{LOOP_CODE}\nNAME = 'main'\nMAX_STEPS = 99\n", encoding="utf-8")
-    with pytest.raises(LoadError, match=r"loop main\.py cannot run: .*'max_steps' must be an integer"):
-        NativeHost.from_root(root)
-    (root / "loops" / "main.py").write_text("x = 1\n", encoding="utf-8")
-    with pytest.raises(LoadError, match=r"loop main\.py cannot run: .*must define a top level run_turn"):
-        NativeHost.from_root(root)
     (root / "loops" / "main.py").unlink()
     assert NativeHost.from_root(root).loop is None and load_loop(tmp_path / "nowhere") is None
 

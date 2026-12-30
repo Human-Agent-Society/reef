@@ -2,7 +2,7 @@
 
 The training service resolves ``TttdAlgorithm`` when it starts, and so does each GPU worker. Once for each job,
 the service calls ``prepare_job`` with the job's complete data: one step of the search, as the comparison sets
-that the recipe's jobs class made (``reef.protocol.training.job_data.trajectory_groups``). ``prepare_job`` gives each rollout its
+that the recipe's groups make (``reef.protocol.training.job_data.trajectory_groups``). ``prepare_job`` gives each rollout its
 adaptive-entropic advantage (``reef.train.entropic_advantages``). It runs before the service cuts the data into
 optimizer steps and data-parallel parts, so each advantage comes from the whole comparison set.
 

@@ -30,9 +30,12 @@ from reef.artifact.artifact import Artifact
 from reef.core.http.wire import parse_request_headers
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
+from reef.inference.api.row_selection import RowSelection
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
-from reef.inference.api.streaming import frame_for_codex_from_payload, parse_sse_payload
+from reef.inference.api.startup_status import StartupStatus
+from reef.inference.api.streaming import frame_for_codex_from_payload
+from reef.inference.chat_streaming import parse_sse_payload
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.types import InferenceArtifact, InferenceStream
@@ -97,39 +100,6 @@ def _frames(body: str) -> list[dict[str, Any]]:
                 assert isinstance(value, dict)
                 parsed.append(value)
     return parsed
-
-
-def test_frame_for_codex_renames_the_search_item_on_all_three_event_points() -> None:
-    def rewrite(raw: bytes) -> bytes:
-        return frame_for_codex_from_payload(raw, parse_sse_payload(frame_data(raw)))
-
-    added = rewrite(
-        _frame({"type": "response.output_item.added", "output_index": 0, "item": WEB_SEARCH_ITEM}).encode()
-    )
-    done = rewrite(_frame({"type": "response.output_item.done", "output_index": 0, "item": WEB_SEARCH_ITEM}).encode())
-    completed = rewrite(
-        _frame(
-            {"type": "response.completed", "response": {"id": "resp_1", "output": [WEB_SEARCH_ITEM, MESSAGE_ITEM]}}
-        ).encode()
-    )
-
-    # Only the item type changes; the action, the id, and the status pass through.
-    added_payload = json.loads(added.decode("utf-8").split("data: ", 1)[1])
-    assert added_payload["item"] == {**WEB_SEARCH_ITEM, "type": "web_search_call"}
-    assert json.loads(done.decode("utf-8").split("data: ", 1)[1])["item"] == {
-        **WEB_SEARCH_ITEM,
-        "type": "web_search_call",
-    }
-    completed_payload = json.loads(completed.decode("utf-8").split("data: ", 1)[1])
-    assert completed_payload["response"]["output"] == [{**WEB_SEARCH_ITEM, "type": "web_search_call"}, MESSAGE_ITEM]
-
-    # The event name and the frame's shape survive, so receipts keep working.
-    for frame in (added, done, completed):
-        text = frame.decode("utf-8")
-        assert "openrouter:web_search" not in text
-        assert text.count("data: ") == 1
-        assert text.endswith("\n\n")
-        assert text.startswith("event: ")
 
 
 def test_frame_for_codex_leaves_every_other_frame_untouched() -> None:
@@ -264,14 +234,11 @@ async def relay(
     """Relay the stream of ``handler`` to a client that a test replaces through ``web.StreamResponse``."""
     coordination, storage = stores
     served = ServedArtifact("artifact-1", "http://engine.invalid", "test-model")
-    replica = InferenceReplica(
-        ServedModelsCache(coordination.served_models),
-        coordination.serving_requests,
-        storage,
-        FixedEngineClients(handler),
-    )
+    cache, engines = ServedModelsCache(coordination.served_models), FixedEngineClients(handler)
+    rows = RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines))
+    replica = InferenceReplica(rows, storage, engines)
     request = make_mocked_request("POST", "/v1/responses", headers={"x-reef-scenario": "reef-codex"})
-    await replica.relay_stream(
+    await replica.streams.relay_stream(
         request,
         request.path,
         parse_request_headers(request.headers, RequestType.INFERENCE),
@@ -384,7 +351,12 @@ class EndedStreamHandler(ScriptedStreamHandler):
         )
 
 
-ENGINE_ERROR = EndedStreamHandler(b'event: error\ndata: {"type":"error","error":{"message":"engine down"}}\n\n')
+ENGINE_ERROR_FRAME = b'event: error\ndata: {"type":"error","error":{"message":"engine down"}}\n\n'
+ENGINE_ERROR = EndedStreamHandler(ENGINE_ERROR_FRAME)
+#: One chunk with a frame of the answer and then the engine's error.
+ENGINE_ERROR_AFTER_A_FRAME = EndedStreamHandler(
+    OPENROUTER_SSE.split("\n\n")[0].encode() + b"\n\n" + ENGINE_ERROR_FRAME
+)
 CAPTURED_ABORT = EndedStreamHandler(
     OPENROUTER_SSE.split("\n\n")[0].encode() + b"\n\n", {"choices": [{"index": 0, "finish_reason": "abort"}]}
 )
@@ -400,8 +372,10 @@ CAPTURED_ABORT = EndedStreamHandler(
         # The engine had already failed or aborted at the cut, so the client's cut is not the end of the call.
         (ENGINE_ERROR, True, {"complete": False}),
         (CAPTURED_ABORT, True, {"choices": [{"index": 0, "finish_reason": "abort"}]}),
+        # The cut is at the frame before the engine's error, so the relay has not read the error: the cut ends the call.
+        (ENGINE_ERROR_AFTER_A_FRAME, True, None),
     ],
-    ids=["reef-records", "client-records", "engine-error", "captured-abort"],
+    ids=["reef-records", "client-records", "engine-error", "captured-abort", "engine-error-after-the-cut"],
 )
 def test_a_stream_that_the_client_cuts_is_recorded_unless_the_client_records_it(
     relay_stores: tuple[Coordination, SQLiteScenarioStorage],

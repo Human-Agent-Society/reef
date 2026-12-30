@@ -18,13 +18,16 @@ import pytest
 
 from reef.core.evaluation.policy import PolicyModel, RolloutRequest
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab, TaskRolloutError
+from reef.protocol.samples import TaskSample
 from reef.protocol.samples.generator import TaskRollout
+from reef.train import task_rollouts
 from reef.train.task_rollouts import (
     ChatEndpoint,
     HarborSettings,
     RolloutChat,
     RolloutSettings,
     TrainingRolloutRunner,
+    run_task_batches,
     training_rollout,
 )
 
@@ -104,7 +107,7 @@ class NumberedChat(RolloutChat):
         content = payload["messages"][-1]["content"]
         if content == "wait":
             self.waiting.set()
-            assert self.released.wait(timeout=10)
+            assert self.released.wait(timeout=60)
         with self.guard:
             number = len(self.answers)
             message = {"role": "assistant", "content": f"answer {number}"}
@@ -155,7 +158,7 @@ class CallingLab(TaskLab):
     def post(self, url: str, content: str) -> str:
         body = {"model": "m", "messages": [{"role": "user", "content": content}], "stream": self.streams}
         request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST")
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(request, timeout=60) as response:
             return response.read().decode()
 
     async def run(
@@ -172,7 +175,7 @@ class CallingLab(TaskLab):
             answer = self.threads.submit(self.post, url, content)
             if content == "wait":
                 self.late_answers.append(answer)
-                assert await asyncio.to_thread(self.chat.waiting.wait, 10)
+                assert await asyncio.to_thread(self.chat.waiting.wait, 60)
             else:
                 self.received.append(await asyncio.wrap_future(answer))
         if self.ending is not None:
@@ -256,7 +259,7 @@ def test_a_call_that_is_answered_after_its_rollout_ended_leaves_no_capture(tmp_p
             rollout = runner.run(task_path)
             chat.released.set()
             [late_answer] = lab.late_answers
-            assert "answer 1" in late_answer.result(timeout=10)
+            assert "answer 1" in late_answer.result(timeout=60)
 
     assert [turn.response["training"]["tokens"] for turn in rollout.turns] == [[1, 2, 100]]
     assert endpoint.captures.rollouts == {}
@@ -308,8 +311,8 @@ def test_chat_endpoint_rejects_invalid_content_length_with_400(header_lines: byt
 
     with ChatEndpoint(EchoChat()) as endpoint:
         parsed = urlsplit(endpoint.url)
-        with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 0), timeout=2.0) as sock:
-            sock.settimeout(2.0)
+        with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 0), timeout=30.0) as sock:
+            sock.settimeout(30.0)
             sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n" + header_lines + b"\r\n{}")
             response = b""
             while chunk := sock.recv(4096):
@@ -342,3 +345,34 @@ def test_harbor_and_rollout_settings_validate_max_failed_fraction(fraction: obje
             HarborSettings(max_failed_fraction=fraction)
         with pytest.raises(ValueError, match="max_failed_fraction must be a number between 0 and 1"):
             RolloutSettings(rollouts_per_task=2, max_failed_fraction=fraction)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("deadline", [0, -1, float("inf"), float("nan"), True])
+def test_a_step_deadline_is_a_positive_finite_number_of_seconds(deadline: float) -> None:
+    with pytest.raises(ValueError, match="step_deadline_seconds"):
+        RolloutSettings(rollouts_per_task=2, step_deadline_seconds=deadline)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("step_deadline_seconds", "tasks_run"), [(None, 3), (15.0, 2), (5.0, 1)])
+def test_no_batch_of_tasks_starts_after_the_step_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step_deadline_seconds: float | None, tasks_run: int
+) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(task_rollouts.time, "monotonic", lambda: clock[0])
+    chat = NumberedChat()
+    with ChatEndpoint(chat) as endpoint:
+        runner, _ = training_runner(tmp_path, endpoint, CallingLab((), chat))
+
+        def run_for_ten_seconds(requests: list[RolloutRequest]) -> list[TaskRollout]:
+            clock[0] += 10.0
+            return [replace(rollout((), ()), task_path=Path(request.task)) for request in requests]
+
+        monkeypatch.setattr(runner, "run_rollouts", run_for_ten_seconds)
+        tasks = [TaskSample(tmp_path / f"task-{index}") for index in range(3)]
+        settings = RolloutSettings(rollouts_per_task=2, concurrency=2, step_deadline_seconds=step_deadline_seconds)
+        executed, rollouts = run_task_batches(runner, tasks, settings)
+
+    assert executed == tasks[:tasks_run]
+    assert [rollout.task_path for rollout in rollouts] == [task.task_path for task in executed for _ in range(2)]

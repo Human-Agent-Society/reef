@@ -80,7 +80,7 @@ class TrainingDeployment(ABC):
         """Describe the training component for ``build_training_component``, without constructing it.
 
         The config's ``type`` is the dotted reference of the component's ``TrainingComponentFactory``. The config
-        names no algorithm of a recipe: each job's parameters name the algorithm that trains it.
+        names no algorithm: each job's parameters name the algorithm that trains it.
         """
 
     def configured_model(self, settings: Mapping[str, Any]) -> str | None:

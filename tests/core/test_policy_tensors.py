@@ -3,7 +3,6 @@ from __future__ import annotations
 import pytest
 
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
-from reef.inference.api.served_models import provider_response
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples import recorded
 from reef.samples.recorded import make_multi_turn_policy_trajectory, make_policy_trajectory
@@ -42,30 +41,6 @@ def _turn(
 
 
 @pytest.mark.unit
-def test_policy_sample_uses_engine_native_response_training() -> None:
-    item = _inference(
-        {
-            "response": {
-                "training": {
-                    "tokens": [10, 11, 20],
-                    "loss_mask": [1],
-                    "rollout_log_probs": [-0.25],
-                    "artifact_id": "artifact-1",
-                }
-            }
-        }
-    )
-
-    sample = make_policy_trajectory(item, 1.0)
-
-    assert tuple(sample.training.get("tokens", [])) == (10, 11, 20)
-    assert tuple(sample.training.get("loss_mask", [])) == (1,)
-    assert tuple(sample.training.get("rollout_log_probs", [])) == (-0.25,)
-    assert sample.training.get("artifact_id", None) == "artifact-1"
-    assert sample.training.get("turn_count", 1) == 1
-
-
-@pytest.mark.unit
 def test_policy_sample_does_not_reconstruct_ids_from_chat_logprobs() -> None:
     item = _inference(
         {
@@ -86,23 +61,6 @@ def test_policy_sample_does_not_reconstruct_ids_from_chat_logprobs() -> None:
     assert tuple(sample.training.get("tokens", [])) == ()
     assert tuple(sample.training.get("loss_mask", [])) == ()
     assert tuple(sample.training.get("rollout_log_probs", [])) == ()
-
-
-@pytest.mark.unit
-def test_provider_response_drops_the_training_block() -> None:
-    response = {
-        "choices": [{"message": {"content": "answer"}}],
-        "training": {
-            "tokens": [10, 20],
-            "loss_mask": [1],
-            "rollout_log_probs": [-0.25],
-        },
-    }
-
-    answered = provider_response(response)
-
-    assert "training" not in answered
-    assert response["training"]["rollout_log_probs"] == [-0.25]
 
 
 # Qwen3.5's empty think block with thinking off: <think> \n\n </think> \n\n. The next prompt's history drops it.

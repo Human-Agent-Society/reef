@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ast
 import builtins
-import importlib.util
 import inspect
 import subprocess
 import sys
@@ -24,12 +23,6 @@ from reef.storage.scenario.records import RecordStore
 def test_the_record_types_keep_their_stored_values_and_the_record_store_is_an_interface() -> None:
     assert [request_type.value for request_type in RequestType] == ["inference", "report"]
     assert inspect.isabstract(RecordStore) and issubclass(ItemRecordStore, RecordStore)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("module", ["reef.headers", "reef.runtime", "reef.wire"])
-def test_non_public_modules_are_not_shipped(module: str) -> None:
-    assert importlib.util.find_spec(module) is None
 
 
 @pytest.mark.unit

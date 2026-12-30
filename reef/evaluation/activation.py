@@ -31,9 +31,9 @@ from typing import Any, Literal, Self
 
 from reef.core.activation import ActivationRule, MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation
-from reef.core.plugins import PluginConfigError, PluginReference, class_reference, import_plugin_class
+from reef.core.plugins import PluginConfigError, PluginReference, class_reference
 from reef.protocol.evaluation.scores import RolloutScores
-from reef.protocol.evaluation.selection import Evaluation, VersionScores
+from reef.protocol.evaluation.selection import VersionScores
 
 
 class AlwaysActivate(ActivationRule):
@@ -213,53 +213,6 @@ class EvaluatedActivation(ActivationRule):
         return None
 
 
-class EvaluationActivation(ActivationRule):
-    """The activation rule of a weight recipe whose ``evaluation`` is an ``Evaluation`` that is no rule itself.
-
-    Values: ``evaluation`` is the recipe's evaluation, built without arguments.
-    Operations: for an evaluation without sides, ``activates(made)`` is ``evaluation.accepts`` of no scores, and
-    ``activates_evaluated`` is false. For an evaluation that reads the candidate's scores, ``activates`` is false,
-    and ``activates_evaluated(artifact_id, evaluation)`` is ``evaluation.accepts`` of the scores of that
-    evaluation. Purpose: ``WeightTrainingRecipe.activation_rule`` makes it, and so does an ``activation`` section
-    whose module names this class (``from_config``), as the resolved configuration of such a recipe does.
-    """
-
-    def __init__(self, evaluation: Evaluation) -> None:
-        if not isinstance(evaluation, Evaluation):
-            raise TypeError("EvaluationActivation holds an Evaluation")
-        self.evaluation = evaluation
-
-    @classmethod
-    def from_config(cls, config: Mapping[str, Any]) -> Self:
-        """The rule of the ``Evaluation`` class that ``config["evaluation"]``, a ``package.module:ClassName``, names,
-        built without arguments.
-
-        Raise ``PluginConfigError`` for another key, for a reference that names no concrete ``Evaluation`` class,
-        and for an ``ActivationRule``, which the ``activation`` section names itself.
-        """
-        unknown = sorted(set(config) - {"evaluation"})
-        if unknown or not isinstance(config.get("evaluation"), str):
-            raise PluginConfigError(f"{cls.__name__} takes one key, evaluation: a package.module:ClassName")
-        evaluation = import_plugin_class(config["evaluation"], Evaluation, setting="activation.config.evaluation")
-        if issubclass(evaluation, ActivationRule):
-            raise PluginConfigError(
-                f"{evaluation.__name__} is an activation rule: name it in activation.module, with its config"
-            )
-        return cls(evaluation())
-
-    def reads_scores(self) -> bool:
-        return bool(self.evaluation.sides)
-
-    def activates(self, made: MadeArtifact) -> bool:
-        return not self.reads_scores() and self.evaluation.accepts(VersionScores())
-
-    def activates_evaluated(self, artifact_id: str, evaluation: PolicyEvaluation) -> bool:
-        return self.reads_scores() and self.evaluation.accepts(VersionScores(candidate=evaluation.scores))
-
-    def accepts(self, scores: VersionScores) -> bool:
-        return self.evaluation.accepts(scores)
-
-
 #: The built-in rules by the name an ``activation`` section gives them.
 BUILT_IN_RULES: dict[str, type[ActivationRule]] = {
     "always": AlwaysActivate,
@@ -311,24 +264,6 @@ def activation_setting(reference: PluginReference | None) -> dict[str, object]:
     return {"module": module, "config": config}
 
 
-def built_in_setting(rule: ActivationRule) -> dict[str, object]:
-    """The ``activation`` setting (``scenario_activation_reference``) that gives a scenario the rule ``rule``.
-
-    Raise ``PluginConfigError``, which names the class, for a rule that is none of ``BUILT_IN_RULES``, because a
-    scenario cannot store it.
-    """
-    config: dict[str, object] = {}
-    if type(rule) is EvaluatedActivation:
-        config.update(min_mean_score=rule.min_mean_score, min_scored_share=rule.min_scored_share)
-    elif type(rule) not in (AlwaysActivate, NeverActivate):
-        decides = rule.evaluation if isinstance(rule, EvaluationActivation) else rule
-        raise PluginConfigError(
-            f"the activation rule {class_reference(type(decides))} is none of {', '.join(BUILT_IN_RULES)}, so a "
-            "scenario cannot store it"
-        )
-    return activation_setting(PluginReference(type(rule), config))
-
-
 def build_activation_rule(reference: PluginReference | None) -> ActivationRule:
     """The rule that ``reference`` names, built from its config; ``AlwaysActivate`` when it is None."""
     if reference is None:
@@ -341,7 +276,7 @@ def check_rule_can_activate(rule: ActivationRule) -> None:
     ``activates_evaluated``, which is always false: Reef would evaluate each artifact, and use no result. The
     contract of ``ActivationRule`` excludes such a rule, whatever its ``activates`` answers.
 
-    A mount and a new ``activation`` setting check it. A scenario that stored such a rule still loads and serves
+    A new ``activation`` setting is checked. A scenario that stored such a rule still loads and serves
     (``ScenarioRegistry.apply_stored_settings``), so building the rule does not check it.
     """
     if rule.reads_scores() and type(rule).activates_evaluated is ActivationRule.activates_evaluated:
@@ -357,12 +292,10 @@ __all__ = [
     "BUILT_IN_RULES",
     "AlwaysActivate",
     "EvaluatedActivation",
-    "EvaluationActivation",
     "NeverActivate",
     "activation_reference",
     "activation_setting",
     "build_activation_rule",
-    "built_in_setting",
     "check_rule_can_activate",
     "scenario_activation_reference",
 ]

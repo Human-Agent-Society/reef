@@ -10,7 +10,6 @@ from tests.support.conversations import conversation, turn
 
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import (
-    REQUEST_VALUE_BYTES,
     CallKey,
     IndexedCall,
     RecentRequestValues,
@@ -18,6 +17,7 @@ from reef.core.trajectory.index import (
     TrajectoryIndex,
     call_key,
     conversations,
+    kept_bytes,
     sha256_text,
     trajectory_calls,
     value_bytes,
@@ -108,7 +108,9 @@ def test_a_key_checks_its_hashes() -> None:
 def test_recent_request_values_keep_the_values_used_last_within_their_limit() -> None:
     """A store keeps the request values of its writes for its lifetime, so the memory of them has a limit."""
     messages = [{"role": "user", "content": f"message {index}"} for index in range(4)]
-    sizes = [len(value_bytes(message)) + REQUEST_VALUE_BYTES for message in messages]
+    sizes = [
+        kept_bytes(value_bytes(message), RecentRequestValues().value(message, OPENAI_CHAT)) for message in messages
+    ]
     values = RecentRequestValues(max_bytes=sum(sizes[:3]))
     grown = [{"messages": messages[:count]} for count in (2, 3, 4)]
     keys = [call_key(payload, values) for payload in grown]
@@ -138,6 +140,12 @@ def test_recent_request_values_keep_the_values_used_last_within_their_limit() ->
         limited, unlimited = call_key(deep, values), call_key(deep)
         assert limited is not None and unlimited is not None
         assert limited.list_sha256 == unlimited.list_sha256
+
+    # The parsed arguments of a tool call can take much more memory than their JSON text, and the limit counts them.
+    arguments = '{"rows":[' + ",".join('{"a":1}' for _ in range(1000)) + "]}"
+    function = {"name": "write", "arguments": arguments}
+    rows = {"role": "assistant", "tool_calls": [{"id": "call", "function": function}]}
+    assert kept_bytes(value_bytes(rows), values.value(rows, OPENAI_CHAT)) > 10 * len(arguments)
 
     # A value that alone passes the limit is made, and not kept.
     large = RecentRequestValues(max_bytes=1)
@@ -173,6 +181,30 @@ def test_kept_request_values_change_the_work_and_not_the_keys() -> None:
         plain.add(record)
         kept.add(record, values)
     assert kept == plain and kept.trajectory("b") == ("a", "b")
+
+
+def test_a_reader_that_keeps_its_request_values_links_a_call_with_a_value_too_deep_for_pickle() -> None:
+    """JSON can encode a deeper value than pickle can. Such a value has no name in ``RequestValues``, and it still has
+    a key, so ``conversations`` links its call."""
+    nested: dict[str, object] = {}
+    for _ in range(6000):
+        nested = {"a": nested}
+    function = {"name": "read", "arguments": nested}
+    reply = {"role": "assistant", "content": "ok"}
+    first = {"messages": [SYSTEM, USER], "response": {"choices": [{"message": reply}]}}
+    deep = {"role": "assistant", "content": None, "tool_calls": [{"id": "call", "function": function}]}
+    second = {"messages": [SYSTEM, USER, reply, deep], "response": {"choices": [{"message": reply}]}}
+    records = [
+        AgentRecord(name, "s", RequestType.INFERENCE, payload, float(index))
+        for index, (name, payload) in enumerate([("first", first), ("second", second)])
+    ]
+    (linked,) = conversations(records)
+    assert [record.agent_record_id for record in linked] == ["first", "second"]
+    values = RequestValues()
+    kept, plain = call_key(second, values), call_key(second)
+    assert kept is not None and plain is not None
+    assert kept.prefix_sha256 == plain.prefix_sha256
+    assert [name[2] for name in values.made] == [value_bytes(message) for message in (SYSTEM, USER, reply)]
 
 
 def test_a_retry_takes_the_place_of_the_call_with_the_same_request() -> None:

@@ -1,7 +1,7 @@
-"""Errors raised while selecting and configuring a recipe."""
+"""The error of a recipe directory or of the config of its run."""
 
 from reef.core.errors import ConfigError
 
 
 class RecipeConfigError(ConfigError):
-    """Raised when a recipe's environment or YAML config is invalid."""
+    """A recipe directory or the config of its run is invalid, or the deployment cannot run the recipe."""

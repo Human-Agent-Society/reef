@@ -37,6 +37,7 @@ from reef_client.provider_protocol import (
 )
 
 from reef_client.serve import CapturedTurn, Exchange, Relay
+from reef_client.upstream import UpstreamPool
 
 from reef.core.http.wire import parse_content_length
 from reef.harness.capture import CaptureObserver
@@ -97,7 +98,8 @@ class AgentGateway:
     (``CaptureObserver``). ``address`` is the loopback address it
     listens on and ``token`` the random path segment every route needs.
     ``server`` is the running server, ``None`` before ``start`` and after
-    ``stop``.
+    ``stop``. ``pool`` keeps the connections to the model between two
+    calls, so a call costs no handshake; ``stop`` closes the ones that wait.
     Purpose: an agent run starts one and stops it when the agent ends.
     """
 
@@ -120,6 +122,7 @@ class AgentGateway:
         self.address = host
         self.token = secrets.token_urlsafe(24)
         self.server: ThreadingHTTPServer | None = None
+        self.pool = UpstreamPool()
 
     @property
     def port(self) -> int:
@@ -133,6 +136,8 @@ class AgentGateway:
         return f"http://{self.address}:{self.port}/t/{self.token}"
 
     def start(self) -> None:
+        if self.pool.closed:
+            self.pool = UpstreamPool()
         server = ThreadingHTTPServer((self.address, 0), self.handler_class())
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, name="reef-agent-gateway", daemon=True).start()
@@ -143,6 +148,8 @@ class AgentGateway:
             self.server.shutdown()
             self.server.server_close()
             self.server = None
+        # The pool stays closed, so a request that still runs leaves no connection behind; ``start`` takes a new one.
+        self.pool.close()
 
     def handler_class(self) -> type[BaseHTTPRequestHandler]:
         gateway = self
@@ -151,6 +158,9 @@ class AgentGateway:
         class Handler(BaseHTTPRequestHandler):
             # A streamed answer is relayed in chunks, which HTTP/1.0 does not have.
             protocol_version = "HTTP/1.1"
+            # A reply leaves in two writes or more. With Nagle's algorithm the second one waits for the client's
+            # acknowledgement of the first, which a client that waits for the reply delays by about 40 ms.
+            disable_nagle_algorithm = True
 
             def do_POST(self) -> None:
                 path = self.path.split("?", 1)[0]
@@ -177,6 +187,15 @@ class AgentGateway:
                 gateway.post(self, path[len(prefix) :], payload)
 
             def do_GET(self) -> None:
+                try:
+                    has_body = "Transfer-Encoding" in self.headers or parse_content_length(self.headers) > 0
+                except ValueError as exc:
+                    self.close_connection = True
+                    respond(self, 400, {"error": str(exc)})
+                    return
+                if has_body:
+                    # The body stays unread, so the connection cannot serve another request.
+                    self.close_connection = True
                 path, _, query = self.path.partition("?")
                 if not secrets.compare_digest(path[: len(prefix)], prefix):
                     respond(self, 404, {"error": "not found"})
@@ -250,7 +269,7 @@ class AgentGateway:
                 )
             answered(exchange)
 
-        exchange = Relay(client, timeout_s=timeout_s, early_sse_head=False).forward(
+        exchange = Relay(client, timeout_s=timeout_s, early_sse_head=False, pool=self.pool).forward(
             "POST",
             url,
             json.dumps(payload).encode(),
@@ -348,10 +367,16 @@ class AgentGateway:
 
 def respond(client: BaseHTTPRequestHandler, status: int, body: Mapping[str, Any]) -> None:
     """Answer ``client`` with ``body`` as JSON."""
-    data = json.dumps(body, default=str).encode()
+    respond_encoded(client, status, json.dumps(body, default=str).encode())
+
+
+def respond_encoded(client: BaseHTTPRequestHandler, status: int, data: bytes) -> None:
+    """Answer ``client`` with the JSON text ``data``, and tell it when the connection closes after the answer."""
     client.send_response(status)
     client.send_header("Content-Type", "application/json")
     client.send_header("Content-Length", str(len(data)))
+    if client.close_connection:
+        client.send_header("Connection", "close")
     client.end_headers()
     client.wfile.write(data)
 
@@ -481,6 +506,7 @@ __all__ = [
     "reply_text",
     "reply_tool_calls",
     "respond",
+    "respond_encoded",
     "sse_usage",
     "tool_summary",
 ]

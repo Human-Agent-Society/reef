@@ -4,10 +4,13 @@ Reef keeps the items of each owner (trajectories, tasks, records and artifacts o
 ``DataStore``, in SQLite or PostgreSQL (``storage.data_store``). A plugin and a deployment's own service read and
 write items through it. ``TaskFileStore`` keeps the directories of tasks, ``SegmentStore`` the content that items
 keep outside their rows, and the ``DirectoryStore`` of a segment store the data directories of training jobs:
-implement them for another object store. ``DataServiceCredentials`` gives the tokens of the
-data service's reads.
+implement them for another object store.
 
-The base classes of this kind: ``SegmentStore``, ``DirectoryStore``, ``TaskFileStore``, ``DataServiceCredentials``.
+A store whose ``DataStore.create`` or ``ScenarioHolds.hold`` takes an expected set instance (RFC #2953) checks the
+argument with ``check_expected_instances`` or ``check_expected_instance_id``. Reef passes the argument only when a
+client sends one, so a store without the keyword serves the other writes.
+
+The base classes of this kind: ``SegmentStore``, ``DirectoryStore``, ``TaskFileStore``.
 """
 
 from reef.control.dispatcher import Dispatcher
@@ -20,7 +23,7 @@ from reef.core.trajectory.index import RecordLink
 from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
 from reef.core.work.jobs import JobLoader, JobPayload, JobRequestSummary, JobSource
 from reef.storage.data.call_totals import EvaluationCallTotalStore
-from reef.storage.data.deleted_items import DeletedItems
+from reef.storage.data.deleted_items import DeletedItems, ItemLifecycle
 from reef.storage.data.item_kinds import TASK_PARTITION_PREFIX, TaskFilesReference, copied_record, task_partition
 from reef.storage.data.item_uses import ItemUses
 from reef.storage.data.items import (
@@ -66,6 +69,8 @@ from reef.storage.data.sets import (
     SetRevisionConflictError,
     StoredSet,
     StoredSets,
+    check_expected_instance_id,
+    check_expected_instances,
     held_sets,
 )
 from reef.storage.data.store import DataStore
@@ -75,13 +80,11 @@ from reef.storage.data.tasks import (
     MAX_TASK_DIRECTORY_ENTRIES,
     MAX_TASK_FILE_BYTES,
     MAX_TASK_FILES,
-    TaskConflictError,
     TaskFilesNotFoundError,
     TaskFileStore,
     TaskStoreError,
 )
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.scenario.data_service import DataServiceCredentials
 from reef.storage.scenario.record_items import (
     RunCallStore,
     evaluation_call_item,
@@ -99,7 +102,6 @@ __all__ = [
     "MAX_TASK_FILE_BYTES",
     "TASK_PARTITION_PREFIX",
     "CollectionNotFoundError",
-    "DataServiceCredentials",
     "DataStore",
     "DeletedItem",
     "DeletedItems",
@@ -111,6 +113,7 @@ __all__ = [
     "ItemConflictError",
     "ItemFilter",
     "ItemGroup",
+    "ItemLifecycle",
     "ItemNotFoundError",
     "ItemUse",
     "ItemUses",
@@ -153,7 +156,6 @@ __all__ = [
     "StoredSets",
     "TaskCollection",
     "TaskCollectionStore",
-    "TaskConflictError",
     "TaskDirectoryDigest",
     "TaskFileStore",
     "TaskFilesNotFoundError",
@@ -162,6 +164,8 @@ __all__ = [
     "TaskLimitError",
     "TaskStoreError",
     "TrainingJob",
+    "check_expected_instance_id",
+    "check_expected_instances",
     "check_owner",
     "copied_record",
     "created_metadata",

@@ -10,6 +10,7 @@ job that has not ended. A subclass trains one job in :meth:`run`.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import tempfile
@@ -240,7 +241,14 @@ class LocalJobComponent(TrainingComponent):
         with self.jobs_lock:
             if not (directory / JOB_FILE).exists() or (directory / RESULT_FILE).exists():
                 return
-            write_json(directory / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"})
+            # A second service can finish the job while we write. Keep whichever result was published first.
+            with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="utf-8") as result:
+                json.dump({"state": "failed", "metrics": {}, "error": "cancelled"}, result)
+                result.flush()
+                os.fsync(result.fileno())
+                with suppress(FileExistsError):
+                    os.link(result.name, directory / RESULT_FILE)
+            fsync_dir(directory)
             if job_id in self.queue:
                 self.queue.remove(job_id)
 

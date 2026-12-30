@@ -8,6 +8,7 @@ from unittest.mock import ANY
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
+from tests.support.polling import async_wait_until
 from tests.support.records import token_inference
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 from tests.support.trajectory_uploads import atif, dispatcher_for, upload_live, upload_trajectories
@@ -58,17 +59,6 @@ def test_implicit_creation_off_resolves_only_created_scenarios(dispatcher_stack,
     assert created is not None and registry.get_or_create("code-repair") is created
 
 
-def test_list_scenarios_shows_loaded_bindings(dispatcher_stack, tmp_path) -> None:
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path))
-    dispatcher.lifecycle.registry.get_or_create("a")
-    dispatcher.lifecycle.registry.get_or_create("b")
-    rows = dispatcher.scenarios.list()
-    names = [row["scenario"] for row in rows]
-    assert names == ["a", "b"]
-    assert [row["owner"] for row in rows] == ["a", "b"]
-    assert all(row["loaded"] and row["components"] for row in rows)
-
-
 @pytest.mark.unit
 def test_list_scenarios_includes_owner_and_filters_by_owner(dispatcher_stack, tmp_path) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path))
@@ -86,6 +76,8 @@ def test_list_scenarios_includes_owner_and_filters_by_owner(dispatcher_stack, tm
                 ("beta", "acme"),
                 ("gamma", "acme"),
             ]
+
+            assert all(row["loaded"] and row["components"] for row in all_rows)
 
             empty_filter = (await (await client.get("/reef/scenarios?owner=")).json())["scenarios"]
             assert [(row["scenario"], row["owner"]) for row in empty_filter] == [
@@ -112,13 +104,13 @@ def test_list_scenarios_includes_owner_and_filters_by_owner(dispatcher_stack, tm
     asyncio.run(run())
 
 
-def test_scenario_contract_returns_processor_and_request_types(dispatcher_stack, tmp_path) -> None:
+def test_scenario_contract_returns_the_request_types(dispatcher_stack, tmp_path) -> None:
     dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path))
     dispatcher.lifecycle.registry.get_or_create("math")
     contract = dispatcher.settings.scenario_contract("math")
     assert contract["scenario"] == "math"
     assert "recipe" not in contract
-    assert contract["jobs"] == "NoJobData"
+    assert "jobs" not in contract
     assert contract["required_request_types"] == ["inference", "report"]
     assert contract["parameters_schema"] == {}, "a scenario without a training component declares no schema"
     assert contract["report_schema"] is None, "a scenario without a report type takes any report body"
@@ -366,22 +358,19 @@ def test_delete_scenario_refuses_names_that_are_paths(dispatcher_stack) -> None:
 
 @pytest.mark.unit
 def test_delete_scenario_over_http(dispatcher_stack) -> None:
+    dispatcher = dispatcher_stack.enter_context(
+        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
+    )
+
     async def run() -> None:
-        client = TestClient(
-            TestServer(
-                create_app(
-                    dispatcher_stack.enter_context(
-                        assemble_dispatcher(
-                            scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
-                        ).start()
-                    )
-                )
-            )
-        )
+        client = TestClient(TestServer(create_app(dispatcher)))
         await client.start_server()
         try:
             created = await client.post("/reef/scenarios", json={"name": "delivery"})
             assert created.status == 201
+            # An earlier Reef left work of a queue that this one does not have. The deletion does not wait for it.
+            queue = dispatcher.coordination.work_queue
+            queue.append(NewWork("samples", "left", "delivery", "record_selection", {}))
             deleted = await client.delete("/reef/scenarios/delivery")
             assert deleted.status == 200
             assert (await deleted.json())["scenario"] == "delivery"
@@ -390,6 +379,10 @@ def test_delete_scenario_over_http(dispatcher_stack) -> None:
             assert (await client.get("/reef/scenarios/delivery/artifacts")).status == 404
             again = await client.post("/reef/scenarios", json={"name": "delivery"})
             assert again.status == 409 and "was deleted" in await again.text()
+            await async_wait_until(
+                lambda: [item.state for item in queue.items(DELETES_QUEUE, scenario="delivery")] == ["finished"]
+            )
+            assert queue.read("samples", "left").state == "queued"
         finally:
             await client.close()
 
@@ -645,10 +638,6 @@ def test_the_cleanup_ends_only_after_the_training_service_archived_and_a_failed_
     # It archives on the next attempt, and the next sweep ends the cleanup.
     taken = value.coordination.work_queue.take(CHECKS_QUEUE, "training", [archive.kind])
     value.coordination.work_queue.finish(CHECKS_QUEUE, taken.id, "training", {"refusal": None})
-    # The short wait made the two sweeps above fail fast. This sweep must also wait for the delete selection
-    # of the samples service, which a busy machine can start later than 0.2 s: wait as a deployment does.
-    # The sweep returns as soon as the selection ends.
-    value.lifecycle.sweeper.deletions.answer_seconds = 30.0
     value.lifecycle.sweeper.sweep()
     assert cleanup_items(value, "math")[-1][0] == "finished"
     value.close()
@@ -776,7 +765,7 @@ def test_public_request_decoders_preserve_receipts_and_item_names():
     assert scenarios.creation_fields({"name": " demo "}) == ("demo", None, None, None, True, None)
     assert scenarios.artifact_import({"source": " uri "}) == ("source", "uri")
     assert scenarios.artifact_import({"item": " opaque "}) == ("item", " opaque ")
-    assert scenarios.scenario_response("s", "o", {"main": "a"}, {})["artifact_id"] == "a"
-    assert "artifact_id" not in scenarios.scenario_response("s", "o", {"a": "1", "b": "2"}, {})
+    assert scenarios.scenario_response("s", "o", {"main": "a"})["artifact_id"] == "a"
+    assert "artifact_id" not in scenarios.scenario_response("s", "o", {"a": "1", "b": "2"})
     with pytest.raises(ValueError, match="reserved"):
-        request_identifier({"agent_record_id": "training:1:s:recipe:1:r"}, training=True)
+        request_identifier({"agent_record_id": "recipe:round:1:r"}, training=True)

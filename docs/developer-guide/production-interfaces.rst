@@ -10,7 +10,7 @@ The deployment file, ``serve.yaml`` (`The deployment file <../reference/configur
 of each plug point except the activation rule. That one is a setting of each scenario.
 
 .. figure:: ../assets/production-interfaces-light.svg
-   :alt: The plug points of a Reef deployment around its seven services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, a setting of the deployment file selects each plug point, except activation, which is a setting of each scenario. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation, with the built-in rules always, never and evaluated. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.artifact-backend, ArtifactBackend; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
+   :alt: The plug points of a Reef deployment around its six services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, a setting of the deployment file selects each plug point, except activation, which is a setting of each scenario. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation, with the built-in rules always, never and evaluated. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.artifact-backend, ArtifactBackend; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
 
 .. list-table::
    :header-rows: 1
@@ -126,9 +126,6 @@ after ``*`` by name:
    * - ``from_config(config, *, directory)``
      - ``SegmentStore``, ``TaskFileStore``
      - Also ``directory``, a local directory for the files or for a cache
-   * - ``from_config(config, *, environ)``
-     - ``DataServiceCredentials``
-     - Also ``environ``, the environment variables of the deployment
    * - ``from_config(section, environ)``
      - ``RemoteExecutor``
      - ``section``, the options beside ``provider``, and ``environ``
@@ -351,7 +348,7 @@ of the serving itself.
      - Required
      - Called when
      - Returns
-   * - ``RuntimeFactory.__call__(config, model_path, recipe_config, environ)``
+   * - ``RuntimeFactory.__call__(config, model_path, environ)``
      - Yes
      - A Reef process starts. ``config`` holds ``inference.serving-config`` and ``artifact_format``, the format
        of the weights that the training backend saves.
@@ -418,9 +415,6 @@ The arguments and results:
    * - ``model_path``
      - ``str``
      - The model of the deployment
-   * - ``recipe_config``
-     - ``Mapping[str, Any]``
-     - Reef passes an empty mapping
    * - ``environ``
      - ``Mapping[str, str]``
      - The environment variables of the process
@@ -659,7 +653,7 @@ refresh the credential outside it.
 
        kind = "tests.support.training_deployment:LocalServingFactory"
 
-       def __call__(self, config, model_path, recipe_config, environ):
+       def __call__(self, config, model_path, environ):
            return StubInferenceRuntime(model_path=model_path)
 
 The deployment file names the factory by its reference
@@ -1188,7 +1182,7 @@ Sandbox
 
 - The evaluation service runs each rollout of an evaluation, and each round of a `recipe directory
   <../user-guide/recipes/recipe-directory.rst>`__, in one Harbor environment: Docker, E2B or Modal
-  (``sandbox.tasks``).
+  (``sandbox.tasks``). With ``sandbox.recipe-rounds``, it runs the whole Harbor run of each round in one cloud sandbox.
 - The training service runs harness jobs on a program executor: the runs with which a method tries a harness
   (``sandbox.harness-runs``), and the coding agent of a method, such as ``reefine`` (``sandbox.harness-agent``).
 
@@ -1232,6 +1226,23 @@ Sandbox
      - Yes
      - Each process of a run
      - A ``ProcessOutcome``. The provider runs the process in a bubblewrap jail (``protected_command``).
+   * - ``RemoteExecutor.limits_network``
+     - For ``sandbox.recipe-rounds``
+     - Reef reads the section: True says that the next three methods work
+     - A class attribute, False by default
+   * - ``RemoteSession.limit_network(hosts)``
+     - With ``limits_network``
+     - The image of a recipe round is built, and before a script starts
+     - Nothing. From then on, the sandbox reaches only ``hosts``, or no internet without them; a raise ends the round
+   * - ``RemoteSession.execute(command, *, env, timeout)``
+     - With ``limits_network``
+     - Each command of a recipe round, such as the image's build and Harbor
+     - A ``ProcessOutcome`` with the last 1 MiB of each output stream. The command runs as root, outside the jail, with
+       the variables of ``env``. The provider kills it after ``timeout`` seconds.
+   * - ``RemoteSession.read_stream(path)``
+     - With ``limits_network``
+     - A recipe round ended: ``read_tree`` copies Harbor's jobs directory with it
+     - The bytes of a sandbox file, piece by piece
    * - ``RemoteSession.tunnel_headers()``
      - No
      - Reef opens the tunnel
@@ -1264,6 +1275,9 @@ The session's abstract methods, as the base class declares them:
    @abstractmethod
    def stop(self) -> None:
        """Stop the sandbox."""
+
+A provider's ``open`` starts the relays with ``RemoteSession.forward_all(ports)``. It starts several ports at the same
+time, so these methods must accept calls from several threads.
 
 ``launch`` gets these arguments:
 
@@ -1338,6 +1352,14 @@ Each subsection names a ``provider``:
 
 - ``sandbox.harness-agent`` selects the sandbox of the coding agent in the same way. It takes ``host``, ``none``,
   ``e2b``, ``modal`` or a class reference. Unset, it is the host's sandbox, where the host has one.
+
+- ``sandbox.recipe-rounds`` gives each recipe round a cloud sandbox of its own (`Run each round in a one-time sandbox
+  <../user-guide/production.rst#run-each-round-in-a-one-time-sandbox>`__). It takes ``e2b`` or a class reference. The
+  class sets ``limits_network`` to True, and its sessions implement the three methods that this needs. Its image holds
+  Docker and Harbor (`docker/Dockerfile.recipe-round <../../docker/Dockerfile.recipe-round>`__): the section must set
+  the option that ``image_option`` names. ``from_config`` gets the options of ``provider_options`` only: the section
+  refuses ``forward_ports`` and ``env_from``. A stop of the round, or its time limit, closes the session from another
+  thread while a call still waits, so ``stop`` must work then.
 
 One evaluation process holds ``evaluation.max-sandboxes`` sandboxes at once (4 by default), in any environment.
 
@@ -1940,7 +1962,7 @@ own takes the mapping form, with ``module`` and ``config``.
      - None
      - Across hosts, a disk that every host mounts
      - Real: `test_data_segments.py <../../tests/storage/test_data_segments.py>`__ and
-       `test_task_store.py <../../tests/storage/test_task_store.py>`__ write local directories
+       `test_task_file_store.py <../../tests/storage/test_task_file_store.py>`__ write local directories
    * - S3, for imports and exports only
      - ``s3://`` URIs of an artifact import, a data import and a data export
      - ``reef-infra[s3]``
@@ -2048,11 +2070,6 @@ These settings also take a class of your own. Each has a base class, and the lin
      - ``RecipeSources``. Built in: ``DirectorySources``, a directory.
      - Control, when a client uploads a recipe directory
      - `sources.py <../../reef/control/recipe/sources.py>`__
-   * - Data service credentials
-     - ``data.credentials``
-     - ``DataServiceCredentials``
-     - A service that reads scenarios at ``data.url``, for the token of each read
-     - `data_service.py <../../reef/storage/scenario/data_service.py>`__
 
 Next steps
 ----------

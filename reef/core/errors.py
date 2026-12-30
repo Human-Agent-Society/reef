@@ -5,7 +5,7 @@ catch any domain error with one exception type. Each class name ends in
 ``Error``. :class:`ConfigError` is the base of every configuration error.
 :class:`InternalError` is the base of every failure that the caller's
 request did not cause. ``inference_aborted`` reads how a response reports
-an engine abort, for the service, the training pipeline and the training
+an engine abort, for the service, the trainers and the training
 components alike. ``UpstreamLimit`` names the provider limit that refused a
 request, for the handler that reads the provider's reply and for the evaluation
 that acts on it. ``CONTEXT_LENGTH_EXCEEDED`` starts the message of a refused
@@ -145,8 +145,8 @@ class ScenarioCapacityFullError(ServiceUnavailableError):
 class ConfigError(ReefError, ValueError):
     """A configuration cannot be loaded or is invalid.
 
-    Each subclass names the configuration: a deployment, a ``runtime`` section or training component, a recipe, or
-    a plugin setting. It is a ``ValueError``, so code that reads a config value can refuse it in one way. Its code is
+    Each subclass names the configuration: a deployment, a ``runtime`` section or training component, or a
+    plugin setting. It is a ``ValueError``, so code that reads a config value can refuse it in one way. Its code is
     ``invalid_config``.
     """
 
@@ -174,16 +174,6 @@ class CommitPendingError(ResourceConflictError):
     """
 
     code = "commit_pending"
-    retryable = True
-
-
-class TrainingJobRunningError(ResourceConflictError):
-    """A running training job forbids a change of its scenario: after it, nothing would finish the job.
-
-    Its code is ``training_job_running``. It is retryable: the same request passes once the job ended.
-    """
-
-    code = "training_job_running"
     retryable = True
 
 

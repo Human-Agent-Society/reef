@@ -1,7 +1,7 @@
 """Transport-independent reads of a scenario's training samples.
 
-``list_samples`` reads the data items that the scenario uses, and ``read_next_job`` reads the samples that one trainer's
-next automatic job takes. No aiohttp types appear here. ``reef.control.api.routes.samples`` adapts it to HTTP.
+``list_samples`` reads the data items that the scenario uses. No aiohttp types appear here.
+``reef.control.api.routes.samples`` adapts it to HTTP.
 """
 
 from __future__ import annotations
@@ -9,7 +9,6 @@ from __future__ import annotations
 from typing import Any
 
 from reef.control.dispatcher_records import DispatcherRecords
-from reef.control.scenario.access import ScenarioAccess
 from reef.protocol.samples import SAMPLE_KINDS, SampleKind
 
 #: The most samples that one listing returns.
@@ -38,12 +37,3 @@ def list_samples(
         "samples": [stored.to_json() for stored in page],
         "next": page[-1].sequence if len(page) == limit else None,
     }
-
-
-def read_next_job(access: ScenarioAccess, scenario: str, component: str | None) -> dict[str, Any]:
-    """The next automatic job of the trainer of ``component`` as ``{scenario, component, training_mode, samples}``."""
-    with access.locked(scenario) as current:
-        if component is None and len(current.trainers) > 1:
-            raise ValueError(f"scenario {current.name!r} has several components: name one with component")
-        job = current.trainer_for(component).next_job_listing()
-    return {"scenario": scenario, "component": component, **job}

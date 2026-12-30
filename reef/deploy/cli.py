@@ -20,7 +20,6 @@ from reef.config.settings import service_config_arguments
 from reef.core.config import ConfigArgument
 from reef.core.errors import DeployConfigError
 from reef.core.model_metadata import ModelMetadata
-from reef.deploy.generator import GeneratorSettings
 from reef.execution.executor.arguments import normalize_native_options
 from reef.execution.workers import SERVICE_NAMES
 from reef.inference.model_entry import MODEL_KEYS
@@ -34,8 +33,8 @@ from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 _DESCRIPTION = """reef serve — connect an external provider or start a configured stack.
 
-With no selected config, --inference.upstream-url (or --provider) starts Reef's
-record-only recipe on 127.0.0.1:8900. No YAML is required.
+With no selected config, --inference.upstream-url (or --provider) starts Reef
+on 127.0.0.1:8900. No YAML is required.
 Alternatively, --inference.backend sglang starts Reef with a local SGLang engine,
 which starts with the model of the first scenario that serves;
 --inference.tensor-parallel-size selects the visible GPU count (default: 1).
@@ -55,7 +54,7 @@ Config overrides:
   values override YAML; omitted settings use the dataclass defaults.
   Use the full public namespace; short aliases remain accepted.
   Lists and objects take one quoted JSON/YAML value, including [] or {}.
-  Selected recipe/runtime fields share these rules; use -c <file> --help
+  The fields of the selected runtime share these rules; use -c <file> --help
   to inspect their definitions. Unknown fields and flags are errors.
 
   Examples:
@@ -120,7 +119,6 @@ DECLARED_KEYS: Mapping[tuple[str, ...], frozenset[str]] = {
     ("harness", "models", "*"): MODEL_KEYS,
     ("harness", "models", "*", "metadata"): METADATA_KEYS,
     ("harness", "model_metadata", "*"): METADATA_KEYS,
-    ("generator",): field_names(GeneratorSettings),
     ("observability", "wandb"): field_names(WandbSettings),
     ("observability", "tracing"): field_names(TracingSettings),
     ("reef", "inference_models", "*"): MODEL_KEYS,
@@ -342,7 +340,7 @@ def build_serve_parser(
         default=None,
         choices=SERVICE_NAMES,
         help=(
-            "Run one service of the deployment in this process, on the shared store: control, inference, samples, "
+            "Run one service of the deployment in this process, on the shared store: control, inference, "
             "training, evaluation, data or harness. Without it, one process runs all of them."
         ),
     )

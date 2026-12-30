@@ -4,7 +4,7 @@ An agent sends its whole conversation again in each model call, with the same to
 starts with the request of the calls before it, followed by their replies. Each call links to the earlier call of the
 same trajectory whose request is the longest prefix of its own; the links form a tree, and the path from the root to
 a call is the trajectory that the call ends. A record store keeps this tree in SQL; ``TrajectoryIndex`` keeps it in
-memory for a samples class. Both use ``call_key`` and ``best_parent``, so they link the same calls.
+memory. Both use ``call_key`` and ``best_parent``, so they link the same calls.
 
 Let ``P`` be a payload with a message list (``call_shape``), and ``canonical(v)`` the JSON of ``v`` with sorted
 keys and compact separators. The request values of ``P`` are its ``system`` or ``instructions`` value, when it has
@@ -20,13 +20,14 @@ from __future__ import annotations
 
 import hashlib
 import pickle
+import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from reef.core.trajectory.atif_calls import call_shape, plain_message
+from reef.core.trajectory.atif_calls import CallShape, call_shape, plain_message
 from reef.core.trajectory.payloads import ELEMENTS, atif_message, reply_messages, step
 from reef.protocol.base import JsonValue, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
@@ -68,14 +69,17 @@ def value_bytes(value: Any) -> bytes:
 class RequestValue:
     """One request value of a call: its ATIF form and the hash of that form.
 
-    Values: ``form`` is the ATIF form of the request value (``atif_form``), a JSON value. ``sha256`` is the SHA-256
-    of ``canonical_json(form)``. The constructor computes it, so it always fits the form.
+    Values: ``form`` is the ATIF form of the request value (``atif_form``), a JSON value. ``provider_json`` is the
+    UTF-8 ``canonical_json`` of the provider value itself, or None when the maker did not keep it; it takes no part
+    in a comparison. ``sha256`` is the SHA-256 of ``canonical_json(form)``. The constructor computes it, so it always
+    fits the form.
 
     Purpose: ``call_key`` makes one for each request value of a payload, or takes it from a ``RequestValues``.
     ``CallKey`` chains the hashes into its prefix hashes, and ``best_parent`` compares the forms with a reply.
     """
 
     form: Any
+    provider_json: bytes | None = field(default=None, compare=False, repr=False)
     sha256: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -99,16 +103,38 @@ class RequestValues:
 
     def value(self, value: Any, provider: str, *, system: bool = False) -> RequestValue:
         """The ``RequestValue`` of the provider value ``value``: the one made before for the same bytes, else a new
-        one, which it keeps."""
-        name = (provider, system, value_bytes(value))
+        one, which it keeps. It does not keep a value that is too deep for pickle."""
+        try:
+            name = (provider, system, value_bytes(value))
+        except RecursionError:
+            # JSON can encode a deeper value than pickle can, so such a value still has a key.
+            return RequestValue(atif_form(value, provider, system=system))
         found = self.made.get(name)
         if found is None:
             found = self.made[name] = RequestValue(atif_form(value, provider, system=system))
         return found
 
 
-#: The memory that ``RecentRequestValues`` counts for the objects of a kept value, in addition to its key bytes.
-REQUEST_VALUE_BYTES = 1024
+#: The memory that ``kept_bytes`` counts for the objects that each kept value has: the key, the ``RequestValue``, its
+#: hash and its place in the mapping.
+KEPT_VALUE_BYTES = 768
+
+
+def kept_bytes(provider_bytes: bytes, kept: RequestValue) -> int:
+    """The memory in bytes of one value that ``RecentRequestValues`` keeps: the size of ``provider_bytes`` and of
+    ``kept.provider_json``, plus the size of each object in ``kept.form``, plus ``KEPT_VALUE_BYTES``. An object that
+    the form holds in two places counts twice."""
+    size = sys.getsizeof(provider_bytes) + sys.getsizeof(kept.provider_json) + KEPT_VALUE_BYTES
+    pending: list[JsonValue] = [kept.form]
+    while pending:
+        item = pending.pop()
+        size += sys.getsizeof(item)
+        if isinstance(item, Mapping):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+    return size
 
 
 @dataclass
@@ -117,13 +143,8 @@ class RecentRequestValues(RequestValues):
 
     Values: ``made`` is as in ``RequestValues``, in the order of the last use of each value, the oldest first. The
     form of each kept value shares no object with the provider value that made it. ``max_bytes`` is a positive int.
-    ``held_bytes`` is the sum, over the keys of ``made``, of the length of the ``value_bytes`` plus
-    ``REQUEST_VALUE_BYTES``; after each ``value`` call it is at most ``max_bytes``. ``lock`` guards ``made`` and
-    ``held_bytes``.
-
-    ``held_bytes`` is an estimate of the memory, not a measurement. The key and the form each hold the text, so long
-    ASCII messages take about twice ``held_bytes``. Python stores a text with an emoji in four bytes for each
-    character, so such messages take about five times ``held_bytes``.
+    ``held_bytes`` is the sum of the ``kept_bytes`` of the values in ``made``; after each ``value`` call it is at most
+    ``max_bytes``. ``lock`` guards ``made`` and ``held_bytes``.
 
     Purpose: a store keeps one for its lifetime and gives it to ``call_key`` for each record that it writes. An
     agent sends its whole conversation again in each call, so the store converts and hashes only the messages that
@@ -132,7 +153,7 @@ class RecentRequestValues(RequestValues):
     """
 
     made: OrderedDict[tuple[str, bool, bytes], RequestValue] = field(default_factory=OrderedDict)
-    max_bytes: int = 16 * 2**20
+    max_bytes: int = 64 * 2**20
     held_bytes: int = field(default=0, init=False)
     lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
@@ -159,8 +180,9 @@ class RecentRequestValues(RequestValues):
                 return found
         # The writer's caller can change ``value`` after the write. The kept form must not change with it, so it comes
         # from a copy. ``copy.deepcopy`` would raise ``RecursionError`` for a deep value that JSON can encode.
-        made = RequestValue(atif_form(pickle.loads(name[2]), provider, system=system))
-        size = len(name[2]) + REQUEST_VALUE_BYTES
+        copied = pickle.loads(name[2])
+        made = RequestValue(atif_form(copied, provider, system=system), canonical_json(copied).encode("utf-8"))
+        size = kept_bytes(name[2], made)
         if size > self.max_bytes:
             return made
         with self.lock:
@@ -168,9 +190,32 @@ class RecentRequestValues(RequestValues):
                 self.made[name] = made
                 self.held_bytes += size
                 while self.held_bytes > self.max_bytes:
-                    oldest, _ = self.made.popitem(last=False)
-                    self.held_bytes -= len(oldest[2]) + REQUEST_VALUE_BYTES
+                    oldest, dropped = self.made.popitem(last=False)
+                    self.held_bytes -= kept_bytes(oldest[2], dropped)
         return made
+
+
+@dataclass
+class CreateValues(RequestValues):
+    """The request values of the calls that one write stores.
+
+    Values: ``recent`` is the ``RecentRequestValues`` of the store. ``by_object`` maps ``(id(value), provider,
+    system)`` to the ``RequestValue`` that ``recent`` gave for the provider value ``value``; ``made`` stays empty. The
+    write holds its records, and so each provider value, for as long as it uses this object, so no ID names two values.
+
+    Purpose: a write reads the values of a record for its digest and again for its key. The second read finds each
+    value by its object, without the bytes of the message.
+    """
+
+    recent: RecentRequestValues = field(kw_only=True)
+    by_object: dict[tuple[int, str, bool], RequestValue] = field(default_factory=dict)
+
+    def value(self, value: JsonValue, provider: str, *, system: bool = False) -> RequestValue:
+        name = (id(value), provider, system)
+        found = self.by_object.get(name)
+        if found is None:
+            found = self.by_object[name] = self.recent.value(value, provider, system=system)
+        return found
 
 
 @dataclass(frozen=True)
@@ -221,13 +266,16 @@ class CallKey:
         return reply is not None and len(following) == reply_count and reply_sha256(following) == reply
 
 
-def call_key(payload: Mapping[str, Any], values: RequestValues | None = None) -> CallKey | None:
+def call_key(
+    payload: Mapping[str, Any], values: RequestValues | None = None, shape: CallShape | None = None
+) -> CallKey | None:
     """The key of ``payload``, or ``None`` when the payload has no message list. With ``values``, a request value
-    that ``values`` made before is not converted and hashed again; the key is the same either way.
+    that ``values`` made before is not converted and hashed again; the key is the same either way. ``shape`` is the
+    ``call_shape`` of ``payload`` when the caller has it.
 
     Raise ``TypeError`` when the payload holds a value that is not JSON.
     """
-    shape = call_shape(payload)
+    shape = call_shape(payload) if shape is None else shape
     if shape is None:
         return None
     provider, message_field, system_field = shape.provider, shape.message_field, shape.system_field
@@ -387,7 +435,7 @@ class TrajectoryIndex:
     later call with more entries names it as parent, and ``retried`` once a later call with as many does. A call stays after ``forget`` drops its record, as a record
     store keeps a node that later calls need; ``forget`` only drops what it knows nothing more about.
 
-    Purpose: a samples class adds each inference record that it reads (``add``) and asks for the trajectory that a
+    Purpose: a reader of records adds each inference record that it reads (``add``) and asks for the trajectory that a
     record ends (``trajectory``), and whether it ends a trajectory now (``is_end``). A replay of the retained
     records rebuilds it. A reader of a stored rollout adds each record and drops its body, then reads the
     ``conversations`` of the record IDs, so it holds one body at a time. It gives ``add`` one ``RequestValues`` for
@@ -535,14 +583,17 @@ def conversations(records: Sequence[AgentRecord]) -> list[list[AgentRecord]]:
     """The inference records of ``records`` linked into conversations by ``TrajectoryIndex``, in the order of their
     first records. Each conversation holds its records oldest first, without the calls that a retry replaced."""
     index = TrajectoryIndex()
+    # Each call resends the messages of the calls before it.
+    request_values = RequestValues()
     for record in records:
-        index.add(record)
+        index.add(record, request_values)
     by_id = {record.agent_record_id: record for record in records}
     return [[by_id[record_id] for record_id in calls] for calls in index.conversations(list(by_id))]
 
 
 __all__ = [
     "CallKey",
+    "CreateValues",
     "ParentCandidate",
     "RecentRequestValues",
     "RecordLink",

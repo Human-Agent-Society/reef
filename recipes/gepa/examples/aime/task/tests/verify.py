@@ -1,11 +1,21 @@
-"""Score 1 when the agent's last reply contains the answer, else 0, as GEPA's AIME quickstart does.
+"""Score 1 when the last ``### <answer>`` of the agent's last reply is the integer that the task expects, else 0.
+
+GEPA's AIME quickstart scores a reply that contains the text of the expected answer. The train and the validation split
+write some answers with leading zeros, such as ``033``. So that rule refuses a correct ``### 33`` and accepts
+``### 0335``. This verifier compares the integers instead.
 
 The reply comes from the ATIF trajectory that Reef's harness agents leave in ``/logs/agent``. A run that left none
 scores 0, and so does one whose command failed: Reef leaves its exit code in ``command.json`` beside the trajectory.
 """
 
 import json
+import re
+import string
 from pathlib import Path
+
+#: The first word after an answer marker, on the marker's line and up to the next ``#``. A marker with nothing after it
+#: gives no answer. The lookbehind tries each run of ``#`` once, so a reply of many ``#`` stays fast.
+ANSWER = re.compile(r"(?<!#)#{3,}[^\S\r\n]*([^\s#]+)")
 
 
 def last_reply(logs: Path) -> str:
@@ -27,12 +37,24 @@ def last_reply(logs: Path) -> str:
     return replies[-1] if replies else ""
 
 
+def integer_answer(text: str) -> str | None:
+    """The integer after the last answer marker of ``text``, without leading zeros. None when ``text`` has no marker with
+    an answer, or when the word after the last one is no integer. Punctuation after the integer does not count."""
+    answers = ANSWER.findall(text)
+    word = answers[-1].rstrip(string.punctuation) if answers else ""
+    return (word.lstrip("0") or "0") if word.isdecimal() else None
+
+
 def reward_of(logs: Path, answer: str) -> int:
-    """1 for a command that ended without an error and whose last reply contains ``answer``, else 0."""
+    """1 for a command that ended without an error and whose last reply gives the integer of ``answer``, else 0.
+    ``answer`` is ``### <integer>``, as ``tasks.py`` writes it; ``ValueError`` when it has no integer."""
+    expected = integer_answer(answer)
+    if expected is None:
+        raise ValueError(f"the expected answer {answer!r} is no integer after ###")
     command = logs / "command.json"
     if command.is_file() and json.loads(command.read_text(encoding="utf-8"))["exit_code"] != 0:
         return 0
-    return int(answer in last_reply(logs))
+    return int(integer_answer(last_reply(logs)) == expected)
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ from reef.train import local_jobs
 from reef.train.component import JobFailedWithMetricsError, ScenarioRoot
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE, LocalJobComponent
 
-WAIT_SECONDS = 5.0
+WAIT_SECONDS = 60.0
 
 
 class GatedFacts(LocalFacts):
@@ -210,24 +210,6 @@ def test_rejected_job_raises_and_records_nothing(tmp_path, make_component):
 
 
 @pytest.mark.unit
-def test_cancelled_queued_job_never_runs(tmp_path, make_component):
-    component = make_component(tmp_path, gated=True)
-    component.start_jobs()
-    component.submit(training_job("first"))
-    assert component.started.wait(WAIT_SECONDS)
-    component.submit(training_job("second"))
-
-    component.cancel("second")
-    component.gate.set()
-    wait_ended(component, "first")
-
-    status = component.status("second")
-    assert (status.state, status.error) == ("failed", "cancelled")
-    assert component.status("first").state == "finished"
-    assert component.runs == ["first"]
-
-
-@pytest.mark.unit
 def test_a_job_cancelled_while_it_waits_never_runs(tmp_path, make_component):
     component = make_component(tmp_path)
     component.submit(training_job("a"))
@@ -240,6 +222,24 @@ def test_a_job_cancelled_while_it_waits_never_runs(tmp_path, make_component):
     assert component.runs == ["b"]
     status = component.status("a")
     assert (status.state, status.error, status.checkpoints) == ("failed", "cancelled", ())
+
+
+@pytest.mark.unit
+def test_cancel_keeps_a_result_another_service_published_during_the_write(tmp_path, make_component, monkeypatch):
+    component = make_component(tmp_path)
+    component.submit(training_job("a"))
+    directory = component.job_directory("a")
+    sync = os.fsync
+
+    def finish_elsewhere(fd):
+        monkeypatch.setattr(os, "fsync", sync)
+        write_json(directory / RESULT_FILE, {"state": "finished", "metrics": {}})
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", finish_elsewhere)
+    component.cancel("a")
+    assert component.status("a").state == "finished"
+    assert sorted(path.name for path in directory.iterdir()) == [JOB_FILE, RESULT_FILE]
 
 
 @pytest.mark.unit

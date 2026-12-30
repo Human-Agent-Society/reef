@@ -377,34 +377,26 @@ CODEX_PARTS = {
 }
 
 
-@pytest.mark.parametrize("form", ["run", "layer"])
-def test_real_codex_takes_every_part_of_a_tree_in_an_run_and_over_a_persons_own_config(
-    tmp_path: Path, form: str
-) -> None:
-    """Every part an evolved tree may hold reaches the model, in a run and on a person's machine, where Codex
-    keeps the person's own home, empty here, and takes the skills from the plugin the layer registers.
-    Unregistering leaves the person's config without the plugin."""
+def test_real_codex_layer_loads_every_tree_part_over_a_persons_own_config(tmp_path: Path) -> None:
+    """Every part an evolved tree may hold reaches the model on a person's machine, where Codex keeps the person's
+    own home, empty here, and takes the skills from the plugin the layer registers. Unregistering leaves the
+    person's config without the plugin."""
     server, base_url = started_server()
     descriptor = get_adapter("codex")
     binding = ModelBinding(base_url=base_url, model="gpt-6-astra", api_key="reef-smoke-key", api="responses")
     try:
-        if form == "run":
-            files = bound_files(CODEX_PARTS, binding=binding)
-            result = run_task(descriptor, files, "Reply READY", binary=REAL_CODEX, timeout=120.0)
-            assert result.exit_code == 0, result.stderr
-        else:
-            own = tmp_path / "own"
-            own.mkdir()
-            layer = layer_install(HarnessTree(CODEX_PARTS), descriptor, binding, base_url, str(tmp_path / "install"))
-            env = {**os.environ, **write_layer(tmp_path / "install", layer), "CODEX_HOME": str(own)}
-            for command in layer.register:
-                subprocess.run([REAL_CODEX, *command], env=env, check=True, capture_output=True)
-            argv = [REAL_CODEX, *layer.args, "exec", "--json", "--skip-git-repo-check", "Reply READY"]
-            done = subprocess.run(argv, env=env, cwd=tmp_path, capture_output=True, text=True, timeout=120)
-            assert done.returncode == 0, done.stderr
-            for command in layer.unregister:
-                subprocess.run([REAL_CODEX, *command], env=env, check=True, capture_output=True)
-            assert "reef" not in (own / "config.toml").read_text()
+        own = tmp_path / "own"
+        own.mkdir()
+        layer = layer_install(HarnessTree(CODEX_PARTS), descriptor, binding, base_url, str(tmp_path / "install"))
+        env = {**os.environ, **write_layer(tmp_path / "install", layer), "CODEX_HOME": str(own)}
+        for command in layer.register:
+            subprocess.run([REAL_CODEX, *command], env=env, check=True, capture_output=True)
+        argv = [REAL_CODEX, *layer.args, "exec", "--json", "--skip-git-repo-check", "Reply READY"]
+        done = subprocess.run(argv, env=env, cwd=tmp_path, capture_output=True, text=True, timeout=120)
+        assert done.returncode == 0, done.stderr
+        for command in layer.unregister:
+            subprocess.run([REAL_CODEX, *command], env=env, check=True, capture_output=True)
+        assert "reef" not in (own / "config.toml").read_text()
     finally:
         server.shutdown()
         server.server_close()

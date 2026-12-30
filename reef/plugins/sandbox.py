@@ -6,7 +6,9 @@ its docstring names, and tags its sandboxes with ``trial_sandbox_metadata`` as t
 lets a deployment follow the sandboxes of each attempt of a rollout (``AttemptSandboxes``) and stop or recover them
 when the worker that ran the attempt is gone.
 The run of a harness job, or its coding agent, runs in the ``RemoteSession`` that ``RemoteExecutor.open`` starts.
-``sandbox.harness-runs.provider`` and ``sandbox.harness-agent.provider`` name a ``RemoteExecutor`` class. A session's
+``sandbox.harness-runs.provider`` and ``sandbox.harness-agent.provider`` name a ``RemoteExecutor`` class.
+``sandbox.recipe-rounds.provider`` names one that sets ``limits_network``, and each recipe round then runs in a session
+of its own. A session's
 ``launch`` runs the process in a jail: the command of ``protected_command`` for the result of ``remote_command``.
 On E2B, the session is an ``E2BSession`` that ``E2BExecutor.open`` starts. A deployment on another E2B-compatible
 service subclasses ``E2BExecutor`` and overrides the methods that ``open`` calls, in this order: ``sandbox_options``
@@ -45,6 +47,7 @@ from reef.execution.sandbox.remote import (
     SANDBOX_MARGIN_S,
     TUNNEL_PORT_BASE,
     PreflightState,
+    RelayDestination,
     RemoteExecutor,
     RemoteSession,
     protected_command,
@@ -79,6 +82,7 @@ __all__ = [
     "ProgramExecutor",
     "ProgramLaunchError",
     "ProgramTimeoutError",
+    "RelayDestination",
     "RemoteExecutor",
     "RemoteSession",
     "SandboxCapacityError",

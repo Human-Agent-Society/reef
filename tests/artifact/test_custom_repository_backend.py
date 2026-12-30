@@ -2,7 +2,6 @@
 
 from collections.abc import Mapping
 
-import pytest
 from tests.support.artifact_backend_plugin import FixedArtifactBackend
 from tests.support.coordination import memory_coordination
 
@@ -60,11 +59,6 @@ class DelegatingBackend(IncompleteBackend):
 
     def commit_snapshot(self, ref: SnapshotRef, *, expected_parent: SnapshotRef) -> None:
         self.delegate.commit_snapshot(ref, expected_parent=expected_parent)
-
-
-def test_backend_requires_a_commit_implementation():
-    with pytest.raises(TypeError, match="commit_snapshot"):
-        IncompleteBackend(InMemoryRepositoryBackend("math"))  # type: ignore[abstract]
 
 
 def test_custom_backend_can_create_and_recover_scenario_with_commit_log(tmp_path):

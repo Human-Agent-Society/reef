@@ -83,8 +83,9 @@ of the first and the last version with `rollouts_per_task` 5. The recipe's scrip
 
 - The agent is pi, with its own system prompt and tools. In the quickstart, the evolved text is the whole system prompt,
   and there is no tool.
-- The verifier reads the last reply of the agent from its trajectory. A reply that contains `### <answer>` scores 1, as
-  in the quickstart. So a longer number that starts with the answer counts too: for the answer 42, `### 420` scores 1.
+- The verifier reads the last reply of the agent from its trajectory. It compares the
+  integer after the last `###` with the answer. So `### 33` is correct for the answer 033, and `### 0335` is not. The
+  quickstart searches the reply for the text `### 033`, which gives the opposite score in both cases.
 - A run whose command failed scores 0.
 
 ## Results

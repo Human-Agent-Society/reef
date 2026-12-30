@@ -8,9 +8,8 @@ Usage:
 a config's components and assembles their processes. Run `reef serve --help` for
 config options; the configuration reference documents the layout.
 
-A deployment file holds no recipe: a scenario mounts its recipe. ``reef scenario
-mount`` mounts a recipe file on a scenario of a running Reef. ``reef recipe run``
-runs a recipe directory (``recipe.yml``) on a scenario, round by round. ``reef token
+A deployment file holds no recipe. ``reef recipe run`` runs a recipe directory
+(``recipe.yml``) on a scenario of a running Reef, round by round. ``reef token
 create`` makes a token for a client of one scenario.
 """
 
@@ -18,17 +17,16 @@ from __future__ import annotations
 
 import sys
 
-_COMMANDS = {"serve", "scenario", "recipe", "token"}
+_COMMANDS = {"serve", "recipe", "token"}
 
 
 def _help_text():
     return """\
 usage: reef <command> [options]
 
-  serve     Start inference, connect a provider, or run a configured stack (-c CONFIG)
-  scenario  Mount a recipe file on a scenario of a running Reef
-  recipe    Run a recipe directory on a scenario of a running Reef (run, status, stop)
-  token     Make a token for a client of one scenario
+  serve   Start inference, connect a provider, or run a configured stack (-c CONFIG)
+  recipe  Run a recipe directory on a scenario of a running Reef (run, status, stop)
+  token   Make a token for a client of one scenario
 
   --version   Print the installed reef version
 
@@ -71,11 +69,7 @@ def main(argv=None):
 
     # Each branch imports its own command. Only ``serve`` needs the service stack, which is slow to import.
     try:
-        if cmd == "scenario":
-            from reef.deploy.scenario_cli import main as scenario_main
-
-            scenario_main(rest)
-        elif cmd == "recipe":
+        if cmd == "recipe":
             from reef.deploy.recipe_cli import main as recipe_main
 
             recipe_main(rest)

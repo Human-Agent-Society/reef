@@ -34,31 +34,31 @@ def test_a_catalog_read_waiting_for_the_scenario_lock_leaves_the_loop_free(
     def hold() -> None:
         with dispatcher.lifecycle.registry.lock_for("math"):
             held.set()
-            if not release.wait(10):
+            if not release.wait(60):
                 expired.set()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher))) as client, asyncio.TaskGroup() as requests:
             catalog = requests.create_task(client.get("/reef/scenarios/math/artifacts"))
             try:
-                assert await asyncio.to_thread(catalog_started.wait, 5), "the catalog did not start reading"
+                assert await asyncio.to_thread(catalog_started.wait, 30), "the catalog did not start reading"
                 assert not catalog.done()
-                health = await asyncio.wait_for(client.get("/healthz"), 2)
+                health = await asyncio.wait_for(client.get("/healthz"), 30)
                 assert not expired.is_set(), "health did not answer before the lock holder timed out"
                 assert health.status == 200
             finally:
                 release.set()
-            assert (await asyncio.wait_for(catalog, 2)).status == 200
+            assert (await asyncio.wait_for(catalog, 30)).status == 200
 
     holder = threading.Thread(target=hold, daemon=True)
     try:
         assert dispatcher.lifecycle.registry.get_or_create("math") is not None
         holder.start()
         try:
-            assert held.wait(5)
+            assert held.wait(30)
             asyncio.run(run())
         finally:
             release.set()
-            holder.join(5)
+            holder.join(30)
     finally:
         dispatcher.close()

@@ -63,7 +63,7 @@ class ScenarioArtifactCatalog:
         return record is not None and record.isolated
 
     def training_request_id(self, artifact_id: str) -> str | None:
-        """The ID of the training request whose job made ``artifact_id``, or None for an artifact of an automatic job or
+        """The ID of the training request whose job made ``artifact_id``, or None for an artifact
         of no job, such as an import."""
         records = self.store.history()
         record = self.making_record(artifact_id, history=records)

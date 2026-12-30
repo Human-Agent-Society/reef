@@ -227,9 +227,6 @@ Reads the settings of a scenario: the values that an update stored, and the valu
    ``model`` : string or null
        The model that the scenario named when it was created; null for the deployment's.
 
-   ``training_mode`` : string
-       ``manual``: each job starts for a training of a recipe run or for a training request.
-
    ``artifact_evaluation`` : object or null
        The stored settings of the automatic evaluations; null when there are none.
 
@@ -263,7 +260,7 @@ Reads the settings of a scenario: the values that an update stored, and the valu
 
    .. code:: json
 
-      {"scenario": "hello-reef", "training_mode": "manual", "artifact_evaluation": null, "activation": null,
+      {"scenario": "hello-reef", "artifact_evaluation": null, "activation": null,
        "effective_activation": {"module": "always", "config": {}},
        "serving_config": {}, "effective_serving_config": {"weights": {}},
        "served": {"weights": {"artifact:a1": 100}}, "model": null,
@@ -298,7 +295,7 @@ requests.
        The scenario name.
 
    ``required_request_types`` : list of strings
-       The records that the scenario reads: ``inference``, ``report``.
+       The records that the scenario stores: ``inference``, ``report``.
 
    ``report_schema`` : object or null
        The JSON Schema of the `report <http-api-records.rst#post-reef-report>`__ that the `running recipe
@@ -310,11 +307,9 @@ requests.
    ``parameters_schema`` : object
        The JSON Schema of the job parameters, by sample kind.
 
-   ``training_mode`` : string
-       ``manual``, as in `Read settings`_.
-
    ``status`` : object
-       The state of sample processing, as ``pipeline`` of `GET /reef/status <http-api-status.rst#get-reef-status>`__.
+       The records that retention removed, as in ``pipeline`` of `GET /reef/status
+       <http-api-status.rst#get-reef-status>`__; empty when it removed none.
 
 **Example:**
 
@@ -326,8 +321,7 @@ requests.
 
    .. code:: json
 
-      {"scenario": "hello-reef", "training_mode": "manual",
-       "status": {"ready_samples": 0, "buffer_size": null, "job_samples": null},
+      {"scenario": "hello-reef", "status": {},
        "required_request_types": ["inference", "report"], "parameters_schema": {}, "report_schema": null}
 
 **Errors:**
@@ -422,9 +416,6 @@ When a key fails, the keys before it stay changed.
        An unknown scenario, or an unknown artifact in ``served``.
    409
        ``served`` while a training commit waits. Try again after the commit.
-       ``training_job_running``: a new ``recipe`` or ``samples_config`` while a job is being submitted, or a ``recipe``
-       that does not train the component of a running job. That setting stays as it was; the keys before it stay
-       changed. Try again later, or cancel the job.
 
 Activation rules
 ~~~~~~~~~~~~~~~~
@@ -716,8 +707,8 @@ Archive a scenario
 
    **Served by:** `control <services.rst#control>`__
 
-Archives a scenario. Its running work cannot commit and its training jobs end. Published snapshots stay in the
-artifact repository.
+Archives a scenario. Its running work cannot commit, and its training jobs and queued training requests end.
+Published snapshots stay in the artifact repository.
 
 **Request:** no body.
 

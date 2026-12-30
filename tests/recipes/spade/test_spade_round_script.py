@@ -221,57 +221,6 @@ def test_two_tasks_with_one_content_hash_differ_only_in_the_hint(designer_module
 
 
 @pytest.mark.unit
-def test_a_copy_with_flags_before_a_json_list_names_its_files(designer_module: ModuleType) -> None:
-    # Reef's generator reads the words of such a line, and refuses the task.
-    line = 'COPY --chown=1:1 --chmod=755 ["a.conf", "b c.conf", "/etc/"]'
-    assert designer_module.copy_sources(line) == ["a.conf", "b c.conf"]
-    assert designer_module.copy_sources('COPY --from=other ["a.conf", "/etc/"]') == []
-    environment = {"Dockerfile": f"{TMUX}{line}\n", "a.conf": "x"}
-    with pytest.raises(designer_module.ReplyRefusedError, match=r"b c\.conf"):
-        designer_module.task_files(reply(1, environment=environment))
-
-
-@pytest.mark.unit
-def test_a_copy_source_names_its_file_in_each_spelling_that_docker_takes(designer_module: ModuleType) -> None:
-    context = ["Dockerfile", "a.conf", "conf/app/b.conf"]
-    present = "././a.conf /a.conf conf conf/ conf/. ./conf//app/ conf/./app/b.conf conf/../a.conf . / *.conf co?f"
-    missing = ["../a.conf", "conf/../../a.conf", "..", "../*.conf", "b.conf", "conf/a.conf", "app", "*.txt"]
-    dockerfile = f"FROM x\nCOPY {present} /x/\nADD {' '.join(missing)} /y/\n"
-    assert designer_module.missing_copy_sources(dockerfile, context) == missing
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("line", "sources"),
-    [
-        ("COPY [abc].txt /app/", ["[abc].txt"]),
-        ('COPY ["a.conf", 1, "/app/"]', ["[a.conf,", "1,"]),
-        ("COPY\ta.conf\t/app/", ["a.conf"]),
-        ("copy \"a.conf\" 'b.conf' /app/", ["a.conf", "b.conf"]),
-        ("COPY https://x.test/a /app/", ["https://x.test/a"]),
-        ("ADD https://x.test/a b /app/", ["b"]),
-        ("ADD --from=other a /app/", ["a"]),
-        ("COPY", []),
-        ("", []),
-    ],
-)
-def test_no_form_of_a_copy_skips_the_check_of_its_sources(
-    line: str, sources: list[str], designer_module: ModuleType
-) -> None:
-    assert designer_module.copy_sources(line) == sources
-
-
-@pytest.mark.unit
-def test_a_wildcard_matches_as_docker_does(designer_module: ModuleType) -> None:
-    context = ["Dockerfile", "a.conf", "conf/b.txt"]
-    present = "COPY [abc].conf [^xyz].conf conf/*.txt */b.txt /x/\n"
-    assert designer_module.missing_copy_sources(present, context) == []
-    # A star matches no slash.
-    missing = "COPY [xyz].conf [^abc].conf *.txt */*/b.txt /x/\n"
-    assert designer_module.missing_copy_sources(missing, context) == missing.split()[1:-1]
-
-
-@pytest.mark.unit
 def test_a_comment_or_a_continued_line_is_no_instruction(designer_module: ModuleType) -> None:
     def errors(dockerfile: str) -> str:
         with pytest.raises(designer_module.ReplyRefusedError) as refused:

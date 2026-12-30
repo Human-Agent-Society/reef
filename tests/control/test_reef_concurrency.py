@@ -27,7 +27,6 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.workers.serving import ServingWorker
 from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import SavedCheckpoint
-from reef.samples.service.worker import SamplesWorker
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
@@ -81,7 +80,7 @@ def poll_jobs_quickly(dispatcher: Dispatcher) -> None:
     interval adds a wait to each of the sequential jobs.
     """
     for worker in dispatcher.workers.snapshot():
-        if isinstance(worker, (SamplesWorker, ServingWorker, TrainingCheckWorker, TrainingJobWorker)):
+        if isinstance(worker, (ServingWorker, TrainingCheckWorker, TrainingJobWorker)):
             worker.poll_seconds = 0.01
 
 

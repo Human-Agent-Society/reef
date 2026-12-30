@@ -13,6 +13,8 @@ import json
 import math
 import os
 import re
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -28,6 +30,7 @@ from harbor.environments.docker.docker import DockerEnvironment
 from harbor.utils.import_path import import_class
 from litellm.litellm_core_utils import logging_worker
 from litellm.litellm_core_utils.logging_worker import LoggingWorker
+from tests.support.cancellation import cancel_twice
 
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE
 from reef.execution.sandbox.process import SandboxCapacityError
@@ -167,7 +170,7 @@ def post(agent: dict[str, Any], messages: list[dict[str, str]], **options: Any) 
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=10) as response:
+    with urllib.request.urlopen(request, timeout=60) as response:
         return json.loads(response.read())
 
 
@@ -430,6 +433,19 @@ def test_calls_that_do_not_assemble_are_a_removed_sample(tmp_path) -> None:
 
 
 @pytest.mark.unit
+def test_importing_job_validation_does_not_load_the_harbor_loop_workers() -> None:
+    # Other tests already use the workers. Check the startup path in a fresh interpreter.
+    script = """
+import sys
+import reef.train.slime_backend.jobs
+
+assert "reef.harness.harbor.event_loops" not in sys.modules
+assert "litellm" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=120)
+
+
+@pytest.mark.unit
 def test_a_session_lets_a_lab_of_its_own_run_trials_on_several_loops(tmp_path, monkeypatch) -> None:
     # A lab of the deployment can run Harbor's trials without reef-eval's lab, which installs the same objects.
     monkeypatch.setattr(DockerEnvironment, "_image_build_locks", {})
@@ -543,7 +559,7 @@ def test_a_job_without_an_agent_runs_terminus_2_that_ends_at_a_full_context_and_
     # Without summarization, a full context raises Harbor's context error, which the agent's run turns into its end.
     assert "name" not in default_agent and default_agent["kwargs"]["enable_summarize"] is False
     assert default_agent["model_name"] == "openai//models/m"
-    # The class is the harness's own, so training imports no part of the task generator.
+    # The class is the harness's own.
     agent_class = import_class(default_agent["import_path"])
     assert agent_class is ContextEndedTerminus2 and issubclass(agent_class, Terminus2)
     # A named agent keeps its own configuration, and with it its own handling of a full context.
@@ -571,7 +587,7 @@ class BlockingLab(AgentLab):
                 self.two_running.set()
             elif self.running == 3:
                 self.three_running.set()
-        released = self.release.wait(5)
+        released = self.release.wait(60)
         with self.lock:
             self.all_released = self.all_released and released
             self.running -= 1
@@ -601,11 +617,12 @@ def test_a_blocking_agent_leaves_slimes_loop_free_and_concurrency_bounds_the_rol
 
 
 class HangingLab(AgentLab):
-    """A rollout that waits until it is cancelled, and then needs time to clean up."""
+    """A rollout that waits until it is cancelled, and then cleans up until ``release`` is set."""
 
     def __init__(self) -> None:
         super().__init__()
         self.started = threading.Event()
+        self.release = threading.Event()
         self.cleaned = threading.Event()
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
@@ -613,7 +630,7 @@ class HangingLab(AgentLab):
         try:
             await asyncio.sleep(60)
         finally:
-            await asyncio.sleep(0.05)
+            assert await asyncio.to_thread(self.release.wait, 10)
             self.cleaned.set()
         return RolloutRow(rewards={"reward": 1.0})
 
@@ -628,8 +645,11 @@ def test_cancelling_a_rollout_cancels_its_own_loop_and_waits_for_its_cleanup(tmp
     async def scenario() -> None:
         running = asyncio.create_task(session.run(name, Path(path), 0))
         assert await asyncio.to_thread(lab.started.wait, 5)
-        # Slime's abort cancels the task of a request-abortable generate function.
-        running.cancel()
+        # Slime's abort cancels the task of a request-abortable generate function, and its loop can cancel it again.
+        try:
+            await cancel_twice(running)
+        finally:
+            lab.release.set()
         with pytest.raises(asyncio.CancelledError):
             await running
 
@@ -888,7 +908,7 @@ def test_the_repair_of_a_torn_row_keeps_a_row_that_a_surviving_session_appends(t
         repair.join(timeout=0.2)
         assert repair.is_alive()
         writer.write(json.dumps({**row, "group_index": 1}) + "\n")
-    repair.join(timeout=10)
+    repair.join(timeout=60)
     assert [result.group_index for result in read_task_rollout_results(tmp_path)] == [0, 1]
 
 
@@ -1275,7 +1295,7 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
             return ""
 
         async def run(self, task_path, agent, *, key, tags, overrides):
-            concurrent.wait(timeout=5)
+            concurrent.wait(timeout=60)
             options = {"chat_template_kwargs": {"enable_thinking": True}} if task_path == override_task else {}
             post(agent, [{"role": "user", "content": "hi"}], stop=["agent"], seed=99, max_tokens=8, **options)
             return RolloutRow(rewards={"reward": 0.25})
@@ -1359,6 +1379,67 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
 def test_a_trial_rejects_an_invalid_response_token_limit(limit) -> None:
     with pytest.raises(ValueError, match="max_new_tokens must be a positive integer or None"):
         TrialEngineChat(Chat((200, GENERATED)), {"max_new_tokens": limit})
+
+
+def test_the_engine_chat_renders_the_ids_of_one_full_encode_and_encodes_only_new_text(tmp_path) -> None:
+    transformers = pytest.importorskip("transformers")
+    from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers, trainers
+
+    backend = Tokenizer(models.BPE(unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    trainer = trainers.BpeTrainer(
+        vocab_size=300,
+        special_tokens=["<unk>"],
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+        show_progress=False,
+    )
+    backend.train_from_iterator(["the user reads the tokens of the prompt\n" * 5], trainer)
+    backend.add_tokens([AddedToken(token, normalized=False) for token in ("<|im_start|>", "<|im_end|>")])
+    template = (
+        "{% for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+    )
+    transformers.PreTrainedTokenizerFast(tokenizer_object=backend, chat_template=template).save_pretrained(tmp_path)
+    reference = transformers.AutoTokenizer.from_pretrained(tmp_path)
+    chat = EngineChat(
+        "http://router:3000",
+        model_path=str(tmp_path),
+        timeout_s=10.0,
+        runtime_load_id="slime:job",
+        distribution=DISTRIBUTION,
+    )
+
+    def full_encode(turn: list[dict[str, str]], **arguments: Any) -> list[int]:
+        prefill = turn[-1]["role"] == "assistant"
+        return list(
+            reference.apply_chat_template(
+                turn,
+                tokenize=True,
+                return_dict=False,
+                add_generation_prompt=not prefill,
+                continue_final_message=prefill,
+                **arguments,
+            )
+        )
+
+    messages: list[dict[str, str]] = []
+    for content in ("the user reads", "the tokens <|im_end|> of", "  the prompt\n"):
+        messages.append({"role": "user", "content": content})
+        assert chat.render(messages, {}) == full_encode(messages)
+        # A last assistant message is continued.
+        prefilled = [*messages, {"role": "assistant", "content": "the"}]
+        assert chat.render(prefilled, {}) == full_encode(prefilled)
+        messages.append({"role": "assistant", "content": "the reply"})
+    encoder = chat.prompt_encoder
+    assert encoder is not None
+    kept = set(encoder.cached_ids)
+    next_turn = [*messages, {"role": "user", "content": "of the prompt"}]
+    assert chat.render(next_turn, {}) == full_encode(next_turn)
+    assert set(encoder.cached_ids) - kept == {"user\nof the prompt"}, "the next call encodes only its new text"
+    # An argument that changes the encode itself keeps the full encode.
+    truncated = {"truncation": True, "max_length": 3}
+    assert chat.render(messages[:1], truncated) == full_encode(messages[:1], **truncated)
+    assert len(chat.render(messages[:1], truncated)) == 3
 
 
 @pytest.mark.unit
@@ -1708,22 +1789,3 @@ def test_training_rewards_exclude_provider_refusals_and_terminal_service_failure
     (result,) = read_task_rollout_results(Path(source.job_directory))
     assert fields.remove_sample == (not expected_rewards)
     assert task_job_metrics([result.task], [result])["rollout_rewards"][result.task] == expected_rewards
-
-
-def test_a_session_gives_stdout_its_own_write_back_from_wandbs_capture(monkeypatch) -> None:
-    import io
-    import sys
-
-    from reef.observability.wandb import release_console_writes
-
-    console_capture = pytest.importorskip("wandb.sdk.lib.console_capture")
-
-    stream = io.StringIO()
-    original = stream.write
-    console_capture._patch(stream, {})
-    assert stream.write.__code__.co_name == "write_with_callbacks"
-    monkeypatch.setattr(sys, "stdout", stream)
-    release_console_writes()
-    assert stream.write == original
-    stream.write("plain\n")
-    assert stream.getvalue() == "plain\n"

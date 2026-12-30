@@ -23,6 +23,10 @@ of a rollout while it runs. After each attempt, it also keeps the model calls an
 wrote to ``/logs/verifier/judge/`` (``verifier_output``, RFC #1293), and gives the trial to the deployment's
 ``TrialObserver``, when it names one.
 
+A deployment that builds its own worker can give it a ``RolloutPreparer``
+(``reef.evaluation.service.rollout_preparer``). The worker opens a preparation around each attempt. The preparation
+gives the harness that the attempt runs, and wraps the lab of its trial.
+
 The messages of the queue are in ``reef.core.work.evaluation``, the harness of a rollout in
 ``reef.evaluation.service.harnesses``, the endpoints in ``reef.evaluation.service.endpoints``, and the kept calls in
 ``reef.evaluation.service.calls``.
@@ -43,24 +47,30 @@ import logging
 import tempfile
 import threading
 import time
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TypeVar
 
 from reef.core.evaluation.policy import RolloutRequest
+from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAUSES
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import (
+    ATTEMPTS_METADATA,
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
+    FAILURE_CAUSE_METADATA,
     RETRY_WAIT_METADATA,
     SANDBOX_STOP_RECORD_METADATA,
     TASK_TEMPLATE_KIND_CONTRACT,
     EvaluationRollout,
+    RolloutAttempt,
     RolloutResult,
     candidate_work,
+    compact_attempt_error,
     preparation_id,
+    recorded_attempt_metadata,
     rollout_of,
     sandbox_requeue_count,
     sandbox_requeue_metadata,
@@ -72,6 +82,7 @@ from reef.core.work.queue import WorkItem
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls
 from reef.evaluation.service.endpoints import CandidateEndpoint, CandidateEndpoints
 from reef.evaluation.service.harnesses import TreeHarness, release_pin, resolve_package
+from reef.evaluation.service.rollout_preparer import PreparedRollout, RolloutPreparer
 from reef.evaluation.service.rollout_results import RolloutRecords, trial_result
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
@@ -91,6 +102,7 @@ from reef.harness.harbor.releases import PACKAGE, bind_release, scope_of
 from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
 from reef.harness.harbor.runner import task_agent_tools, trial_directory
 from reef.protocol.base import JsonValue, ReefError
+from reef.protocol.samples.generator import TaskRollout
 from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
@@ -242,6 +254,65 @@ async def run_while_held(
             move.cancel()
 
 
+#: The ends of an attempt that do not fail it: the rollout goes back to the queue, or waits, and the attempt does not
+#: count (``QueueWorker``).
+UNCOUNTED_ENDS = (WorkerStoppedError, ItemHandedBackError, WorkLeaseLostError, ItemDeferredError)
+
+
+@contextlib.contextmanager
+def preparation_of(preparer: RolloutPreparer, rollout: EvaluationRollout, attempt: int) -> Iterator[PreparedRollout]:
+    """Open ``preparer.prepare(rollout, attempt)`` and give its ``PreparedRollout``; close it with the end of the
+    attempt.
+
+    ``QueueWorker`` catches no ``BaseException`` that is no ``Exception``, so an ``asyncio.CancelledError`` of the
+    preparer counts as an error of the preparer here: one of the opening block fails the attempt as a ``ReefError``,
+    and one of the close is an error of the close. An error of the close does one of two things, by the end of the
+    attempt:
+
+    - After a score or a wait for capacity (``ItemDeferredError``), it replaces that end, and the attempt fails. A
+      close error that would not fail the attempt (``UNCOUNTED_ENDS``, or a cancellation) fails it as a
+      ``ReefError``: a close never makes an attempt wait or go back without a count.
+    - After any other end, the attempt keeps it, with its cause, and the worker logs the close error. A failure keeps
+      its cause, such as a provider that refused the calls. A stop, a hand-back or a lost lease does not become a
+      counted failure, which could end the rollout for good while a record of sandboxes to stop stays in it.
+
+    Any other ``BaseException`` of the preparer, such as ``KeyboardInterrupt``, replaces each end, as it does at every
+    other step of the attempt."""
+    with contextlib.ExitStack() as opened:
+        try:
+            prepared = opened.enter_context(preparer.prepare(rollout, attempt))
+        except asyncio.CancelledError as exc:
+            raise ReefError("the rollout preparer was cancelled while it opened") from exc
+        replaced: BaseException | None = None
+        try:
+            yield prepared
+        except ItemDeferredError as end:
+            replaced = end
+        except Exception as end:
+            cause = end.__cause__
+            try:
+                opened.__exit__(type(end), end, end.__traceback__)
+            except (Exception, asyncio.CancelledError) as close_error:
+                if close_error is end:
+                    raise
+                logger.exception("the rollout preparation did not close; the attempt keeps its end: %s", end)
+                raise end from cause
+            raise
+        try:
+            if replaced is None:
+                opened.close()
+            else:
+                opened.__exit__(type(replaced), replaced, replaced.__traceback__)
+        except (*UNCOUNTED_ENDS, asyncio.CancelledError) as close_error:
+            if close_error is replaced:
+                raise
+            raise ReefError(
+                f"the rollout preparation raised {type(close_error).__name__} while it closed: {close_error}"
+            ) from close_error
+        if replaced is not None:
+            raise replaced
+
+
 async def stop_sandboxes(sandboxes: AttemptSandboxes, lease_lost: threading.Event, stopped: threading.Event) -> None:
     """Stop ``sandboxes`` until the sandbox service shows each one gone, with a growing pause between tries.
 
@@ -269,8 +340,9 @@ class EvaluationRolloutWorker(QueueWorker):
 
     Values: as ``QueueWorker``, on the rollouts of the evaluations queue, with one rollout in each slot;
     ``endpoints`` opens the candidate's model for each rollout; ``lab`` runs each Harbor trial, None for reef-eval's
-    lab; ``trial_observer`` reads each trial before its directory is removed, None for none; ``sandbox_handoff`` moves
-    the sandboxes of an attempt when their sandbox service asks for it, None for none; ``agent_host`` is the
+    lab; ``trial_observer`` reads each trial before its directory is removed, None for none; ``rollout_preparer``
+    prepares each attempt and wraps the lab of its trial, None for none; ``sandbox_handoff`` moves the sandboxes of an
+    attempt when their sandbox service asks for it, None for none; ``agent_host`` is the
     address at which a task's container reaches this host. ``work_directory`` is the directory under which each trial
     has its own directory while it runs, made when it is missing, or None for the system's temp directory. Harbor
     bind-mounts log directories of the trial into the task's container, so the Docker daemon must see
@@ -303,6 +375,7 @@ class EvaluationRolloutWorker(QueueWorker):
         worker_id: str,
         lab: TaskLab | None = None,
         trial_observer: TrialObserver | None = None,
+        rollout_preparer: RolloutPreparer | None = None,
         sandbox_handoff: SandboxHandoff | None = None,
         agent_host: str = DEFAULT_AGENT_HOST,
         poll_seconds: float = 0.5,
@@ -325,6 +398,7 @@ class EvaluationRolloutWorker(QueueWorker):
         self.endpoints = endpoints
         self.lab = lab
         self.records = RolloutRecords(queue, endpoints, trial_observer)
+        self.rollout_preparer = rollout_preparer
         self.sandbox_handoff = sandbox_handoff
         self.agent_host = agent_host
         self.on_stop = on_stop
@@ -431,24 +505,97 @@ class EvaluationRolloutWorker(QueueWorker):
         final with ``CAPACITY_WAIT_ERROR`` and ``RETRY_WAIT_METADATA`` (``WorkQueue.give_back`` with ``final``): no
         worker takes it, and it holds no place of its evaluation's ``max_concurrent_rollouts``, so a ready rollout of
         the evaluation can run meanwhile. Control queues it again once its wait ended and the limit lets it
-        (``EvaluationResults.settle``). The log keeps ``reason``. When the worker no longer holds the item, a cancel
-        or another worker has it, and nothing changes."""
+        (``EvaluationResults.settle``). The log and ``ATTEMPTS_METADATA`` keep ``reason``. When the worker no longer
+        holds the item, a cancel or another worker has it, and nothing changes."""
+        now = self.queue.current_time()
         delay_seconds = self.deferral_seconds(item)
-        logger.info("worker %s parks %s for %.0f s: %s", self.worker_id, item.id, delay_seconds, reason.strip())
+        detail = compact_attempt_error(reason) or CAPACITY_WAIT_ERROR
+        logger.info("worker %s parks %s for %.0f s: %s", self.worker_id, item.id, delay_seconds, detail)
+        attempts = recorded_attempt_metadata(
+            item,
+            item.attempt_count,
+            RolloutAttempt("deferred", error=detail, started_at=item.attempt_started_at, ended_at=now),
+        )
         try:
             self.queue.give_back(
                 EVALUATIONS_QUEUE,
                 item.id,
                 self.worker_id,
-                available_at=self.queue.current_time() + delay_seconds,
+                available_at=now + delay_seconds,
                 error=CAPACITY_WAIT_ERROR,
                 deferred=True,
                 claim=item,
                 final=True,
-                metadata={RETRY_WAIT_METADATA: True},
+                metadata={RETRY_WAIT_METADATA: True, ATTEMPTS_METADATA: attempts},
             )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
+
+    def give_back_stopped(self, item: WorkItem) -> None:
+        """Give ``item`` back because this worker is stopping, recording the attempt in ``ATTEMPTS_METADATA``."""
+        attempts = recorded_attempt_metadata(
+            item,
+            item.attempt_count,
+            RolloutAttempt(
+                "stopped",
+                error="the worker stopped",
+                started_at=item.attempt_started_at,
+                ended_at=self.queue.current_time(),
+            ),
+        )
+        try:
+            self.queue.give_back(
+                EVALUATIONS_QUEUE,
+                item.id,
+                self.worker_id,
+                claim=item,
+                metadata={ATTEMPTS_METADATA: attempts},
+            )
+        except WorkLeaseLostError:
+            logger.warning("worker %s lost %s", self.worker_id, item.id)
+
+    def give_back_handed_back(self, item: WorkItem, reason: str, metadata: Mapping[str, JsonValue]) -> None:
+        """Give ``item`` back for a sandbox handoff, recording the attempt in ``ATTEMPTS_METADATA``."""
+        detail = compact_attempt_error(reason) or "the worker handed the attempt back"
+        attempts = recorded_attempt_metadata(
+            item,
+            item.attempt_count,
+            RolloutAttempt(
+                "handed_back",
+                error=detail,
+                started_at=item.attempt_started_at,
+                ended_at=self.queue.current_time(),
+            ),
+        )
+        super().give_back_handed_back(item, reason, {**metadata, ATTEMPTS_METADATA: attempts})
+
+    def fail(
+        self, item: WorkItem, error: str, *, retryable: bool, metadata: Mapping[str, JsonValue] | None = None
+    ) -> None:
+        """Fail ``item`` and record the attempt's failure and cause in ``ATTEMPTS_METADATA`` in the same change."""
+        detail = compact_attempt_error(error) or "the work item failed"
+        updated = dict(metadata or {})
+        cause_record = updated.get(FAILURE_CAUSE_METADATA)
+        cause = OTHER_FAILURE_CAUSE
+        if (
+            isinstance(cause_record, Mapping)
+            and cause_record.get("attempt") == item.attempt_count
+            and isinstance(cause_record.get("cause"), str)
+            and cause_record["cause"] in ROLLOUT_FAILURE_CAUSES
+        ):
+            cause = cause_record["cause"]
+        updated[ATTEMPTS_METADATA] = recorded_attempt_metadata(
+            item,
+            item.attempt_count,
+            RolloutAttempt(
+                "failed",
+                error=detail,
+                cause=cause,
+                started_at=item.attempt_started_at,
+                ended_at=self.queue.current_time(),
+            ),
+        )
+        super().fail(item, error, retryable=retryable, metadata=updated)
 
     def served_candidate(
         self, rollout: EvaluationRollout, lease_lost: threading.Event, attempt: int
@@ -523,6 +670,12 @@ class EvaluationRolloutWorker(QueueWorker):
         On e2b, the trial starts the prepared images of the finished template item (``prepared_task_images``). The
         endpoints hold the task directory from the start of the trial to the end of its verifier (``held_task_version``).
 
+        With ``rollout_preparer``, the attempt runs in the block of ``RolloutPreparer.prepare``. The block opens after
+        the check of the prepared templates and before the hold of the task directory, and closes last. Each later step
+        uses the harness of the ``PreparedRollout``, and the trial runs in the lab of ``PreparedRollout.wrap_lab``. The
+        rollout fails for good when the prepared one differs from it in a field other than ``agent`` and ``tree``: the
+        other fields identify the work item, the candidate and the task.
+
         A rollout without a model (``rollout.model`` is None) has no candidate: no serving starts, no endpoint opens, and
         its score needs no model call.
 
@@ -536,11 +689,19 @@ class EvaluationRolloutWorker(QueueWorker):
         (``RolloutCalls.service_failure``), the attempt fails with no score, and the rollout is retried as any other
         failed attempt."""
         template = self.prepared_template(rollout)
-        # The trial reads the task directory again when its verifier starts, so the directory stays until it ends.
-        with (
-            self.endpoints.held_task_version(rollout) as (task_directory, task_digest),
-            contextlib.ExitStack() as resources,
-        ):
+        with contextlib.ExitStack() as resources:
+            if self.rollout_preparer is None:
+                prepared = PreparedRollout(rollout)
+            else:
+                no_harness = {"agent": None, "tree": None}
+                # A JSON text: the preparer can change the rollout's mappings in place, and 1 == True in Python.
+                queued_fields = json.dumps({**rollout.to_json(), **no_harness}, sort_keys=True)
+                prepared = resources.enter_context(preparation_of(self.rollout_preparer, rollout, attempt))
+                if json.dumps({**prepared.rollout.to_json(), **no_harness}, sort_keys=True) != queued_fields:
+                    raise ItemFailedError("the rollout preparer changed more than the harness of the rollout")
+            rollout = prepared.rollout
+            # The trial reads the task directory again when its verifier starts, so the directory stays until it ends.
+            task_directory, task_digest = resources.enter_context(self.endpoints.held_task_version(rollout))
             if rollout.task_digest is not None and task_digest != rollout.task_digest:
                 raise ItemFailedError("the task resolver returned different files from the pinned version")
             prepared_images = prepared_task_images(template, task_digest)
@@ -589,6 +750,11 @@ class EvaluationRolloutWorker(QueueWorker):
                 ) as endpoint,
             ):
                 runner = self.rollout_runner(effective, endpoint, Path(work), task_directory, prepared_images, calls)
+                try:
+                    runner.lab = prepared.wrap_lab(runner.lab)
+                except asyncio.CancelledError as exc:
+                    # As in ``preparation_of``: ``QueueWorker`` catches no cancellation.
+                    raise ReefError("the rollout preparation was cancelled while it wrapped the lab") from exc
                 if services is not None:
                     overlay_path = Path(work) / "services.yaml"
                     overlay_path.write_text(json.dumps(services), encoding="utf-8")
@@ -597,14 +763,7 @@ class EvaluationRolloutWorker(QueueWorker):
                     runner.offline_agent = True
                 request = RolloutRequest(runner.harness, runner.policy_model, str(task_directory))
                 try:
-                    [result] = asyncio.run(
-                        run_while_held(
-                            runner.run_rollouts_async([request], asyncio.Semaphore(1)),
-                            lease_lost,
-                            self.rollouts_cancelled,
-                            movable,
-                        )
-                    )
+                    [result] = asyncio.run(self.run_trial(runner, request, lease_lost, movable))
                 finally:
                     calls.close()
                     self.records.write_agent_calls(rollout, attempt, calls.submitted)
@@ -627,6 +786,39 @@ class EvaluationRolloutWorker(QueueWorker):
                     ),
                 )
                 return trial_result(attempt, runner, result, calls, exception_type)
+
+    async def run_trial(
+        self,
+        runner: TaskRolloutRunner,
+        request: RolloutRequest,
+        lease_lost: threading.Event,
+        movable: MovableAttempt | None,
+    ) -> list[TaskRollout]:
+        """Run the one trial of ``request`` while the worker holds the rollout (``run_while_held``), then let the
+        logging callbacks of its model calls end, also when the trial raises. A trial that the worker cancels gets no
+        such wait, so its rollout goes back to the queue at once. The begin of a stop (``begin_stop``) and a lost lease
+        end the wait, and the result stays: a stopping worker stores its results first, long before
+        ``finish_timeout_s`` ends. The loops are made ready before the trial (``use_rollout_loops``), so the wait also
+        covers the callbacks of a lab that does not make them ready itself."""
+        # litellm takes a second or more to import, so a worker imports it with its first trial.
+        from reef.harness.harbor import event_loops
+
+        event_loops.use_rollout_loops()
+        is_cancelled = False
+        try:
+            return await run_while_held(
+                runner.run_rollouts_async([request], asyncio.Semaphore(1)),
+                lease_lost,
+                self.rollouts_cancelled,
+                movable,
+            )
+        except (WorkLeaseLostError, WorkerStoppedError, ItemHandedBackError):
+            is_cancelled = True
+            raise
+        finally:
+            if not is_cancelled:
+                with contextlib.suppress(WorkLeaseLostError, WorkerStoppedError):
+                    await run_while_held(event_loops.flush_logging_callbacks(), lease_lost, self.stopped)
 
     def prepared_template(self, rollout: EvaluationRollout) -> WorkItem | None:
         """The template item of ``rollout``'s task on ``e2b``; None on another sandbox, or when the queue no longer

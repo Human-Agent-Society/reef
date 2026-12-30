@@ -17,7 +17,7 @@ The two groups of routes:
    * - Recipe runs
      - The service token
      - `Start <#start-a-recipe-run>`__, `list <#list-the-recipe-runs>`__, `read <#read-a-recipe-run>`__ and
-       `stop <#stop-a-recipe-run>`__ a run
+       `stop <#stop-a-recipe-run>`__ a run, and `read the output of a round <#read-the-output-of-a-round>`__
    * - `Round routes <#the-round-routes>`__
      - The round token of a script
      - Read the round, keep state, read records, register data, train, import, evaluate, propose, and end the round
@@ -33,8 +33,8 @@ tests decide whether a candidate serves. A scenario runs at most one recipe at a
 Control runs each run one round at a time:
 
 #. It opens the next round and queues its trial. The evaluation service runs the trial with Harbor
-   (``reef.recipe-harbor``) in the sandbox provider of the task sandboxes (``sandbox.tasks.provider``). The scripts
-   reach the round routes at ``reef.recipe-api-url``, with a token that Reef makes from ``reef.tokens``. The deployment
+   (``reef.recipe-harbor``) in the sandbox provider of the task sandboxes (``sandbox.tasks.provider``), or in a cloud
+   sandbox of the round's own (``sandbox.recipe-rounds``). The scripts reach the round routes at ``reef.recipe-api-url``, with a token that Reef makes from ``reef.tokens``. The deployment
    must set both.
 #. ``src`` runs and proposes candidates (`Propose a candidate`_). Then the tests run in a container of their own and
    write ``decision.json``.
@@ -59,8 +59,9 @@ rule <http-api-scenarios.rst#activation-rules>`__ does not apply to it.
 
 **When a round fails.** ``src`` exits with an error, Harbor runs no trial, or the scenario cannot serve the chosen
 artifact. The round then runs again as its next attempt, up to three attempts. After the third, the run fails.
+`Read a recipe run`_ gives the error of each attempt, and `Read the output of a round`_ what its scripts printed.
 
-**When a run ends.** A script finishes it, a person stops it, a round fails three times, or the deadline of its budget
+**When a run ends.** A script finishes it, a person stops it, a round fails three times, or its deadline
 passes. A restart of control does not end a run. A scenario stays loaded while a run runs or a round of an ended
 run is not closed. When the service holds its limit of loaded scenarios (``reef.max-loaded-scenarios``), the
 scenario loads again as soon as a load slot frees.
@@ -97,12 +98,25 @@ directory on disk (`CLI <cli.rst>`__):
        name keeps its value. Each top-level key must be a key of that ``config``. The keys of a nested object, such as
        ``job_parameters``, are not checked.
 
+   ``deadline`` : number
+       A Unix time in seconds that is still to come. The run ends then, as ``finished``. ``budget.deadline`` of
+       ``recipe.yml`` ends the run when it is earlier. Without both, the run has no deadline. From that time on, the
+       scripts of the open round can call neither Reef nor a model.
+
+   ``labels`` : object of strings : {}
+       Names and values of your own, such as who started the run. Reef keeps them and answers them with the run; the
+       scripts do not see them. At most 16. A name has 1 to 64 lowercase letters, digits, ``_``, ``.`` or ``-``, with a
+       letter or a digit first. A value is one line of 1 to 256 characters.
+
 **Response:** 201 with the run:
 
 .. container:: config
 
    ``run_id`` : string
        The ID of the run, 32 hex digits.
+
+   ``name``, ``version`` : string or null
+       Those of ``recipe.yml``. Null for a run of a release of Reef that did not keep them.
 
    ``source`` : string
        The recipe source of the request.
@@ -119,6 +133,21 @@ directory on disk (`CLI <cli.rst>`__):
    ``reason`` : string or null
        Why the run ended; null while it runs.
 
+   ``started_at``, ``ended_at`` : number or null
+       Unix times in seconds. ``ended_at`` is null while the run runs. Both are null for a run of a release of Reef that
+       did not keep them.
+
+   ``ended_commit`` : integer or null
+       The commit number of the scenario when the run ended. Null while the run runs, and for a run of a release of Reef
+       that did not keep it.
+
+   ``deadline`` : number or null
+       The Unix time in seconds at which the run ends at the latest; null for a run without a deadline, and for a run
+       of a release of Reef that did not keep it.
+
+   ``labels`` : object of strings
+       The labels of the request.
+
    ``actions``, ``objectives`` : list
        What ``permissions`` of ``recipe.yml`` allows the scripts.
 
@@ -132,12 +161,12 @@ directory on disk (`CLI <cli.rst>`__):
 .. container:: errors
 
    400
-       An unknown key of the request or of ``config``, a source that control does not keep, or an invalid
+       An unknown key of the request or of ``config``, a deadline that is not still to come, an invalid label, a source that control does not keep, or an invalid
        ``recipe.yml``. The deployment does not have the recipe's ``target`` component, unless the target is
        ``none``.
        ``permissions.objectives`` names an objective that is no built-in of the backend that trains the target.
-       ``report`` names a JSON Schema with a keyword that Reef does not check. Fix the request, the recipe or the
-       deployment, then start again.
+       ``report`` names a JSON Schema with a keyword that Reef does not check. The recipe names ``src.secrets``, and
+       ``sandbox.recipe-rounds`` is set. Fix the request, the recipe or the deployment, then start again.
    403
        Another token than the service token.
    404
@@ -160,9 +189,10 @@ directory on disk (`CLI <cli.rst>`__):
 
    .. code:: json
 
-      {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
+      {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
+       "started_at": 1767000000.0, "ended_at": null, "ended_commit": null, "deadline": null, "labels": {},
        "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null}
 
 List the recipe runs
@@ -199,9 +229,10 @@ Lists every run of the scenario. ``reef recipe status SCENARIO`` prints it.
 
    .. code:: json
 
-      {"runs": [{"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
+      {"runs": [{"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
                  "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
                  "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
+                 "started_at": 1767000000.0, "ended_at": null, "ended_commit": null, "deadline": null, "labels": {},
                  "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null}]}
 
 Read a recipe run
@@ -227,7 +258,7 @@ is one of:
        The run goes on.
 
    ``finished`` : state
-       A script finished the run, or the deadline of its budget passed.
+       A script finished the run, or its deadline passed.
 
    ``stopped`` : state
        A person stopped the run.
@@ -260,9 +291,23 @@ Each round has:
    ``finish_reason`` : string or null
        The reason with which a script finished the run.
 
+   ``started_at`` : number or null
+       The Unix time in seconds when the newest attempt opened.
+
+   ``decided_at`` : number or null
+       The Unix time in seconds when control decided the round; null before.
+
+   ``attempts`` : list or null
+       Each attempt of the round, from the first: ``attempt``, ``started_at``, ``ended_at`` and ``error``. ``ended_at``
+       is null while the attempt runs. ``error`` says why the attempt failed or was cancelled, in at most 2000
+       characters, and is null for another one. So read here why an earlier attempt failed after a later one succeeded.
+
+       ``started_at``, ``decided_at`` and ``attempts`` are null for a round of a release of Reef that did not keep them.
+
    ``decision`` : object or null
        Null until the round is decided. Then ``round``, ``candidates``, ``outcome`` (``served``, ``kept`` or
-       ``failed``), ``served_artifact``, ``reason``, ``metrics`` and ``feedback``.
+       ``failed``), ``served_artifact``, ``reason``, ``metrics`` and ``feedback``. A run that ends closes its open round
+       as ``failed``, or as ``served`` when the round's choice was active already.
 
    ``training`` : object or null
        The training for whose end the next round waits, with the fields of `Read a training`_. Null when the round
@@ -292,17 +337,103 @@ Each round has:
 
    .. code:: json
 
-      {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
+      {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
+       "started_at": 1767000000.0, "ended_at": null, "ended_commit": null, "deadline": null, "labels": {},
        "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null,
        "rounds": [
-         {"round": 0, "attempt": 1, "stage": "decided", "start_artifact": "artifact-1",
+         {"round": 0, "attempt": 2, "stage": "decided", "start_artifact": "artifact-1",
           "serving_artifact": "artifact-1", "candidates": ["artifact-2"], "resume": null, "finish_reason": null,
-          "activation_commit": 4,
+          "activation_commit": 4, "started_at": 1767000900.5, "decided_at": 1767001800.0,
+          "attempts": [
+            {"attempt": 1, "started_at": 1767000000.5, "ended_at": 1767000900.0,
+             "error": "src failed: src exited 1: KeyError: 'lr'"},
+            {"attempt": 2, "started_at": 1767000900.5, "ended_at": 1767001800.0, "error": null}],
           "decision": {"round": 0, "outcome": "served", "candidates": ["artifact-2"], "served_artifact": "artifact-2",
                        "feedback": {}, "metrics": {}, "reason": "the round has no tests: it chooses its last candidate"},
           "training": null}]}
+
+Read the output of a round
+--------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/recipe-runs/{run_id}/rounds/{round}/output``
+
+   **Served by:** `control <services.rst#control>`__
+
+Reads what ``src`` and the tests printed in one attempt of a round, also in one that failed. Use it to find why a round
+failed when the ``error`` of its attempt does not say enough. ``reef recipe output SCENARIO RUN_ID ROUND`` prints it as
+text. A script of a round cannot read it.
+
+**Request:** the service token; no body. ``{round}`` is the round, from 0. Query parameters:
+
+.. container:: config
+
+   ``attempt`` : integer : the newest attempt that has an output
+       The attempt, from 1.
+
+**Response:** 200, with ``Cache-Control: no-store``:
+
+.. container:: config
+
+   ``round``, ``attempt`` : integer
+       The round and the attempt that the output is from.
+
+   ``src``, ``tests`` : object or null
+       What the script printed. Null when it did not run, or left no output. The tests can run after ``src`` failed. An
+       object has:
+
+       - ``text``: the standard output and the standard error, together in the order of the writes. It can hold
+         control characters. A byte that is not UTF-8 becomes U+FFFD.
+       - ``truncated``: whether the start of the output is missing.
+
+What Reef keeps:
+
+- **The end of each output.** Reef keeps the last 64 KiB of each script (65,536 bytes of UTF-8).
+- **The newest 20 rounds of the run**, with the output of each of their attempts. This is at most about 8 MiB for one
+  run. The records of older rounds stay without their output.
+- **An attempt that ended.** The output of an attempt that runs is not here yet. An attempt that control cancelled has
+  none.
+
+The output is a part of the scenario's data: it goes where the runs go when you `archive the scenario
+<http-api-scenarios.rst#archive-a-scenario>`__. Until the retention of finished work ends
+(``storage.work-retention-s``), the queue keeps it too, with the result of the attempt.
+
+What Reef hides, in each output and in the ``error`` of an attempt, before it stores them:
+
+- **The tokens of the round** become ``[round token]``.
+- **The value of a secret**, a variable of ``src.secrets``, becomes ``[secret NAME]`` with the variable's name.
+- **A value shorter than 8 bytes stays**, such as ``1`` or ``true``: it is a part of much other text.
+- **A value in another form stays**, such as its Base64 or a part of it. So a script must not print a secret.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       A round or an attempt that is not an integer, or a round below 0.
+   401
+       No service token, such as a round token.
+   404
+       An unknown scenario, run, round or attempt. Or there is no output, and the message says why: the round is older
+       than the newest 20 (``the output of round 3 is gone``), the attempt has not ended, or it left no output.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS "http://127.0.0.1:8900/reef/scenarios/demo/recipe-runs/0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21/rounds/0/output?attempt=1" \
+        -H "Authorization: Bearer $REEF_TOKEN"
+
+   .. code:: json
+
+      {"round": 0, "attempt": 1,
+       "src": {"text": "Traceback (most recent call last):\n  ...\nKeyError: 'lr'\n", "truncated": false},
+       "tests": null}
 
 Stop a recipe run
 -----------------
@@ -346,10 +477,12 @@ round. A training or an evaluation that the run started goes on: it belongs to t
 
    .. code:: json
 
-      {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
+      {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "stopped",
-       "reason": "a person stopped the run", "actions": ["register_set", "train"], "objectives": ["sft"],
+       "reason": "a person stopped the run", "started_at": 1767000000.0, "ended_at": 1767003600.0,
+       "ended_commit": 12, "deadline": null, "labels": {},
+       "actions": ["register_set", "train"], "objectives": ["sft"],
        "report_schema": null}
 
 The round routes
@@ -479,7 +612,8 @@ takes the URL with ``/v1``, and an Anthropic client takes it as it is:
 - The token opens no recorded call, no route that names an artifact or a component, and no other scenario (401). An
   expired token gets 401. A token of a round that ended, or of a run that stopped, gets 403 ``round_closed``.
 - The URL has the address of ``reef.recipe-api-url``. When the model routes have another address, set
-  ``reef.served-url`` to one that the round's sandbox reaches.
+  ``reef.served-url`` to one that the round's sandbox reaches. With ``sandbox.recipe-rounds``, the evaluation service
+  must reach it, not the sandbox.
 
 Call a model outside Reef
 ~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -31,15 +31,14 @@ Reef reads these keys. Other keys are the caller's.
        The distinct names of the benchmarks of a task.
 
    ``trajectory_sets`` : list
-       The distinct names of the sets of a trajectory. The trajectories that a scenario's stages make from its records
-       are in the `stored set <#create-a-stored-set>`__ with the source key ``samples:<scenario>``.
+       The distinct names of the sets of a trajectory.
 
    ``origin`` : object
        What made the item. It cannot change.
 
        - A record or an artifact: ``{scenario, artifact_id}``. The scenario of a record stays in ``scenarios``.
        - A call of a run: also ``source``, ``run`` and ``call`` (`Calls of a run`_).
-       - A trajectory or a task that a trainer's stage made: ``{scenario, component, records}``.
+       - A trajectory or a task made from records of a scenario: ``{scenario, component, records}``.
 
    ``evaluation_id`` : string
        The evaluation of an evaluation call, or of a trajectory that the verifier of an evaluation wrote. It cannot
@@ -686,7 +685,7 @@ code point. A set has:
    ``metadata`` : object or null
        The metadata of its first item; null for a stored set without an item.
 
-   ``source_key``, ``attributes``, ``created_at``, ``revision`` : string, object, number, integer or null
+   ``source_key``, ``attributes``, ``created_at``, ``revision``, ``instance_id`` : string, object, number, integer, string or null
        Those of its `stored set <#create-a-stored-set>`__; null for a set that only the metadata of its items names.
 
 **Errors:**
@@ -764,6 +763,11 @@ strong validator (``"<instance_id>:<revision>"``).
    ``revision`` : integer
        Starts at 1 and increases by 1 on each accepted update.
 
+   ``instance_id`` : string
+       The ID of this instance of the set. A set that is deleted and made again with the same name gets a new one.
+       Send it with an item write (`expected set instances <http-api-data-upload.rst#expected-set-instances>`__) or
+       a hold (`Hold a benchmark`_), so that the write cannot reach a later set of the same name.
+
 **Errors:**
 
 .. container:: errors
@@ -784,7 +788,8 @@ strong validator (``"<instance_id>:<revision>"``).
    .. code:: json
 
       {"owner": "my-agent", "kind": "benchmark", "name": "math-hard", "source_key": null,
-       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 1}
+       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 1,
+       "instance_id": "3f2a9c1b4d5e6f70"}
 
 Read a stored set
 ~~~~~~~~~~~~~~~~~
@@ -821,7 +826,8 @@ incarnation-bound strong validator (``"<instance_id>:<revision>"``).
    .. code:: json
 
       {"owner": "my-agent", "kind": "benchmark", "name": "math-hard", "source_key": null,
-       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 1}
+       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 1,
+       "instance_id": "3f2a9c1b4d5e6f70"}
 
 Update a stored set
 ~~~~~~~~~~~~~~~~~~~
@@ -871,7 +877,8 @@ incarnation-bound strong validator (``"<instance_id>:<revision>"``).
    .. code:: json
 
       {"owner": "my-agent", "kind": "benchmark", "name": "math-hard", "source_key": null,
-       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 2}
+       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 2,
+       "instance_id": "3f2a9c1b4d5e6f70"}
 
 Delete a stored set
 ~~~~~~~~~~~~~~~~~~~
@@ -986,188 +993,6 @@ has:
       {"scenario": "my-agent",
        "tasks": [{"name": "sum-391", "split": "train", "benchmark": "math-hard",
                   "files_digest": "9c1f0a7b6e5d4c3b2a190f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a", "trained": false}]}
-
-Read a scenario's records by ID
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. container:: endpoint
-
-   ``GET /reef/scenarios/{scenario}/record-reads``
-
-   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
-
-Reads records of a scenario again by ID, as its trainers read them: its own records, and record items of another
-scenario that it uses. A stage that generates tasks reads its source sessions this way. The route does not load the
-scenario.
-
-**Request:** no body. Query parameter:
-
-.. container:: config
-
-   ``record_id`` : string, repeated : required
-       1 to 100 record IDs.
-
-**Response:** 200 with ``{"scenario": string, "records": list}``: each record that the scenario still holds, in the
-order of the IDs. The others are left out.
-
-**Errors:**
-
-.. container:: errors
-
-   400
-       No ID, or more than 100.
-   404
-       An unknown scenario.
-
-**Example:**
-
-.. container:: example
-
-   .. code:: bash
-
-      curl -sS "http://127.0.0.1:8900/reef/scenarios/my-agent/record-reads?record_id=call-1&record_id=call-2" \
-        -H "Authorization: Bearer $REEF_TOKEN"
-
-Read a scenario's task store
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. container:: endpoint
-
-   ``GET /reef/scenarios/{scenario}/task-store``
-
-   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
-
-Reads one task store of a scenario: the groups of tasks that a trainer saved, each a **generation**, and the tasks that
-it published from them. The route does not load the scenario.
-
-**Request:** no body. Query parameter:
-
-.. container:: config
-
-   ``name`` : string : required
-       The store: ``generated-tasks``, or ``<component>/generated-tasks`` for a trainer of a scenario with several
-       components. The name ``recipe-journal`` is reserved for control.
-
-**Response:** 200. A store that holds nothing yet is empty:
-
-.. container:: config
-
-   ``scenario``, ``store`` : string
-       The scenario and the store.
-
-   ``generations`` : list
-       Each ``{generation, source_record_ids, candidates, is_complete}``, in order. ``candidates`` is null until the
-       generation saved them. Each candidate is ``{name, files_digest, split, error}``: published with a ``split``,
-       rejected with an ``error``, pending with neither.
-
-   ``tasks`` : list
-       The published candidates in the order of publication, each ``{name, split, files_digest}``.
-
-**Errors:**
-
-.. container:: errors
-
-   400
-       No ``name``.
-   404
-       An unknown scenario.
-
-**Example:**
-
-.. container:: example
-
-   .. code:: bash
-
-      curl -sS "http://127.0.0.1:8900/reef/scenarios/my-agent/task-store?name=generated-tasks" \
-        -H "Authorization: Bearer $REEF_TOKEN"
-
-   .. code:: json
-
-      {"scenario": "my-agent", "store": "generated-tasks", "generations": [], "tasks": []}
-
-Read a task store's documents
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. container:: endpoint
-
-   ``GET /reef/scenarios/{scenario}/task-store/documents``
-
-   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
-
-Reads the documents that the trainer keeps in a task store. A document is written once, such as the rollout result of a
-task.
-
-**Request:** no body. Query parameters:
-
-.. container:: config
-
-   ``name`` : string : required
-       The store, as in `Read a scenario's task store`_.
-
-   ``prefix`` : string : empty
-       Give only the documents whose key starts with this text.
-
-**Response:** 200 with ``{"scenario": string, "store": string, "documents": object}``. ``documents`` gives the text of
-each document by its key, in increasing order.
-
-**Errors:**
-
-.. container:: errors
-
-   400
-       No ``name``.
-   404
-       An unknown scenario.
-
-**Example:**
-
-.. container:: example
-
-   .. code:: bash
-
-      curl -sS "http://127.0.0.1:8900/reef/scenarios/my-agent/task-store/documents?name=generated-tasks" \
-        -H "Authorization: Bearer $REEF_TOKEN"
-
-   .. code:: json
-
-      {"scenario": "my-agent", "store": "generated-tasks", "documents": {}}
-
-Read a task store's state documents
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. container:: endpoint
-
-   ``GET /reef/scenarios/{scenario}/task-store/state-documents``
-
-   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
-
-Reads the documents of a task store that can change.
-
-**Request:** no body; the query parameters of `Read a task store's documents`_.
-
-**Response:** 200 as `Read a task store's documents`_.
-
-**Errors:**
-
-.. container:: errors
-
-   400
-       No ``name``.
-   404
-       An unknown scenario.
-
-**Example:**
-
-.. container:: example
-
-   .. code:: bash
-
-      curl -sS "http://127.0.0.1:8900/reef/scenarios/my-agent/task-store/state-documents?name=generated-tasks" \
-        -H "Authorization: Bearer $REEF_TOKEN"
-
-   .. code:: json
-
-      {"scenario": "my-agent", "store": "generated-tasks", "documents": {}}
 
 Deleted items
 -------------
@@ -1606,6 +1431,11 @@ Makes a scenario use the tasks of a benchmark in one split.
    ``split`` : string : required
        ``train`` or ``eval``.
 
+   ``set_instance_id`` : string : none
+       The ``instance_id`` of the `stored set <#create-a-stored-set>`__ that the client read. Reef then makes the hold
+       only while the stored set exists with this ``instance_id``. Without the key, Reef checks nothing; ``null`` is
+       refused with 400.
+
 **Response:** 200:
 
 .. container:: config
@@ -1627,7 +1457,11 @@ Makes a scenario use the tasks of a benchmark in one split.
 .. container:: errors
 
    400
-       Another ``split``, or a hold that the scenario cannot take.
+       Another ``split``, another key, an invalid ``set_instance_id``, or a hold that the scenario cannot take.
+   412
+       ``set_instance_id`` is given, and the stored set is absent or has another ``instance_id``, also after a delete
+       and a new create (``precondition_failed``). Reef makes no hold. Read the set again before you send another
+       hold.
 
 **Example:**
 
@@ -1637,7 +1471,7 @@ Makes a scenario use the tasks of a benchmark in one split.
 
       curl -sS -X PUT http://127.0.0.1:8900/reef/namespaces/my-agent/scenarios/my-agent/benchmarks/math-hard \
         -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-        -d '{"split": "train"}'
+        -d '{"split": "train", "set_instance_id": "3f2a9c1b4d5e6f70"}'
 
    .. code:: json
 
@@ -1748,6 +1582,9 @@ Makes a scenario train on the trajectories of a set. The deployment must train w
    ``split`` : string : train
        Only ``train``: a trajectory always trains.
 
+   ``set_instance_id`` : string : none
+       As in `Hold a benchmark`_.
+
 **Response:** 200:
 
 .. container:: config
@@ -1769,7 +1606,9 @@ Makes a scenario train on the trajectories of a set. The deployment must train w
 .. container:: errors
 
    400
-       Another ``split`` or another key, or a hold that the scenario cannot take.
+       Another ``split`` or another key, an invalid ``set_instance_id``, or a hold that the scenario cannot take.
+   412
+       As in `Hold a benchmark`_.
 
 **Example:**
 

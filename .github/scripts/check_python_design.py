@@ -369,12 +369,16 @@ def inspect_source(
             findings.extend(visitor.findings)
         else:
             findings.extend(finding for finding in visitor.findings if finding.code in {"PYD006", "PYD007"})
-    type_checking = _type_checking_finding(tree, path)
-    if type_checking is not None:
-        findings.append(type_checking)
-    protocol = _protocol_finding(tree, path)
-    if protocol is not None:
-        findings.append(protocol)
+    # A name is in the tree only if it is in the text, so most files need no walk for it. Python also normalizes
+    # non-ASCII identifiers: a name can then be in the tree only, so a file with non-ASCII text is always walked.
+    if not source.isascii() or "TYPE_CHECKING" in source:
+        type_checking = _type_checking_finding(tree, path)
+        if type_checking is not None:
+            findings.append(type_checking)
+    if not source.isascii() or "Protocol" in source or "runtime_checkable" in source:
+        protocol = _protocol_finding(tree, path)
+        if protocol is not None:
+            findings.append(protocol)
     return findings
 
 

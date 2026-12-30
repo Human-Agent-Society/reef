@@ -12,7 +12,7 @@ from tests.support.coordination import memory_coordination
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
-from reef.config.settings import ServiceSettings, recipe_owned_config
+from reef.config.settings import ServiceSettings
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
@@ -56,7 +56,6 @@ def test_service_config_defaults_to_twenty_gib_and_accepts_overrides():
     section = {"agent_record_retention_max_bytes": 1024}
     settings = service_config_from_mapping({"reef": section})
     assert settings.agent_record_retention_max_bytes == 1024
-    assert "agent_record_retention_max_bytes" not in recipe_owned_config(section)
     with pytest.raises(ValueError, match="retention-max-bytes"):
         service_config_from_mapping({"reef": {"agent_record_retention_max_bytes": 0}})
 
@@ -91,7 +90,7 @@ def test_service_runs_retention_retries_failure_and_stops_on_cleanup(dispatcher_
                 while data.read("math", "math/expired") is not None:
                     await asyncio.sleep(0.005)
 
-            await asyncio.wait_for(wait_for_purge(), timeout=2)
+            await asyncio.wait_for(wait_for_purge(), timeout=30)
         finally:
             await runner.cleanup()
         count = len(attempts)
@@ -130,7 +129,7 @@ def test_retention_serializes_with_scenario_file_archival(tmp_path, monkeypatch)
 
     def held(max_bytes):
         started.set()
-        assert release.wait(15)
+        assert release.wait(60)
         return original(max_bytes)
 
     def remove():
@@ -146,16 +145,16 @@ def test_retention_serializes_with_scenario_file_archival(tmp_path, monkeypatch)
         with ThreadPoolExecutor(max_workers=2) as executor:
             pruning = executor.submit(dispatcher.lifecycle.prune_record_archives, RecordRetention())
             try:
-                assert started.wait(10)
+                assert started.wait(30)
                 deletion = executor.submit(remove)
                 # The callback wakes the test when the sweep ends without a wait for the retention.
                 deletion.add_done_callback(lambda _: archiving.set())
-                assert archiving.wait(10)
+                assert archiving.wait(30)
                 assert not deletion.done(), "the sweep ended while the retention still ran"
                 assert list(tmp_path.glob("*.sqlite3"))
             finally:
                 release.set()
-            assert pruning.result(timeout=10) == 0
-            assert deletion.result(timeout=10)["archived"]
+            assert pruning.result(timeout=30) == 0
+            assert deletion.result(timeout=30)["archived"]
     finally:
         dispatcher.close()

@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from aiohttp import web
 
+from reef.core.cancellation import wait_ended
 from reef.core.http import remote
 from reef.core.weight_layout import WeightFiles
 from reef.inference.remote.engine_group import LoadedAdapter
@@ -104,24 +105,20 @@ class StreamQueueReader(io.RawIOBase):
         self.notify_space()
 
 
-def unpack_archive(archive: Path | StreamQueueReader, directory: Path) -> None:
+def unpack_archive(archive: StreamQueueReader, directory: Path) -> None:
     """Unpack an uploaded tar, plain or compressed; the ``data`` filter refuses absolute paths and links that leave
     ``directory``."""
     directory.mkdir(parents=True)
-    if isinstance(archive, (str, Path)):
-        with tarfile.open(archive) as tar:
-            tar.extractall(directory, filter="data")
-    else:
-        # ``tarfile`` detects compression from its first read alone: give it a whole block, not a short first chunk.
-        head = b""
-        while len(head) < tarfile.BLOCKSIZE:
-            data = archive.read(tarfile.BLOCKSIZE - len(head))
-            if not data:
-                break
-            head += data
-        archive.remainder = head + archive.remainder
-        with tarfile.open(fileobj=archive, mode="r|*") as tar:
-            tar.extractall(directory, filter="data")
+    # ``tarfile`` detects compression from its first read alone: give it a whole block, not a short first chunk.
+    head = b""
+    while len(head) < tarfile.BLOCKSIZE:
+        data = archive.read(tarfile.BLOCKSIZE - len(head))
+        if not data:
+            break
+        head += data
+    archive.remainder = head + archive.remainder
+    with tarfile.open(fileobj=archive, mode="r|*") as tar:
+        tar.extractall(directory, filter="data")
 
 
 class RemoteInferenceWeights:
@@ -293,19 +290,14 @@ class RemoteInferenceWeights:
                     reader.abort(exc)
                     raise
                 finally:
-                    wait_cancelled = False
-                    while not extract_task.done():
-                        try:
-                            await asyncio.shield(extract_task)
-                        except asyncio.CancelledError:
-                            wait_cancelled = True
-                            reader.abort()
-                        except Exception:
-                            break
-                    if wait_cancelled:
+                    try:
+                        await asyncio.wait({extract_task})
+                    except asyncio.CancelledError:
+                        reader.abort()
+                        await wait_ended(extract_task)
                         with suppress(Exception):
                             extract_task.result()
-                        raise asyncio.CancelledError
+                        raise
                 extract_task.result()
             except BaseException:
                 failed = True

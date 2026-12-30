@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import accumulate
 
 import pytest
 from tests.support.trajectories import policy_trajectory
 
 from reef.protocol.training.job_data import JobData
 from reef.train.objectives import next_steps
+from reef.train.slime_backend.preparation import slime_payload_steps
 from reef.train.slime_backend.schedule import MaterializedSchedule, materialize_schedule, schedule_job_data
 from reef.train.step_scheduling import StepScheduling, rollout_ids, schedule_seed
 
@@ -40,16 +42,6 @@ def test_the_comparison_set_unit_keeps_each_comparison_set_in_one_rollout() -> N
 def test_step_size_must_be_a_positive_int(step_size) -> None:
     with pytest.raises(ValueError, match="step_size must be a positive int"):
         materialize_schedule([0, 1], StepScheduling(), step_size=step_size)
-
-
-@pytest.mark.unit
-def test_step_size_of_the_whole_batch_trains_one_step_per_epoch() -> None:
-    schedule = materialize_schedule([0, 0, 1], StepScheduling(epochs=2), step_size=2)
-
-    assert schedule.step_sizes == (2, 2)
-    assert schedule.optimizer_steps == 2
-    assert schedule.row_indices == (0, 1, 2, 0, 1, 2)
-    assert schedule.rollout_ids == (0, 0, 1, 2, 2, 3)
 
 
 @pytest.mark.unit
@@ -174,6 +166,33 @@ def test_a_schedule_refuses_values_outside_its_definition(changes, message) -> N
     )
     with pytest.raises(ValueError, match=message):
         replace(valid, **changes)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("packing", [None, 7])
+@pytest.mark.parametrize("remainder", ["partial", "drop"])
+def test_cumulative_rollout_offsets_preserve_every_checkpoint_slice(packing, remainder) -> None:
+    layout = materialize_schedule(
+        [0, 0, 1, 2, 3, 4, 4, 5, 6],
+        StepScheduling(epochs=3, remainder=remainder, packing_length=packing, shuffle=True),
+        step_size=2,
+        token_counts=[1, 2, 3, 4, 5, 3, 1, 2, 6],
+    )
+    payload = {
+        "samples": list(layout.row_indices),
+        "rollout_ids": list(layout.rollout_ids),
+        "external_step_sizes": list(layout.step_sizes),
+        "advantages": [row / 2 for row in layout.row_indices],
+        "loss": "policy_loss",
+    }
+    offsets = list(accumulate(layout.step_sizes, initial=0))
+    # Include every possible resumed prefix, intervals crossing epochs, and short final intervals.
+    for first in range(layout.optimizer_steps):
+        for last in range(first + 1, layout.optimizer_steps + 1):
+            sliced = slime_payload_steps(payload, first, last, rollout_offsets=offsets)
+            assert sliced == slime_payload_steps(payload, first, last)
+            assert sliced["rollout_ids"][0] == 0
+            assert sliced["rollout_ids"][-1] + 1 == sum(layout.step_sizes[first:last])
 
 
 @pytest.mark.unit

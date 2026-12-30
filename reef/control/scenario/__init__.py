@@ -9,19 +9,17 @@ The modules follow these responsibilities:
   archival coordination. It keeps each scenario's settings through the
   injected storage. It asks its ``admission.ScenarioAdmission`` before it
   creates or loads a scenario; the dispatcher unloads an idle scenario to free a load slot.
-  It mounts a scenario's own recipe (``ScenarioSettings.recipe``) and loads the scenario again with it.
 - ``access`` holds one loaded scenario under its lock at its newest commit
   (``ScenarioAccess``), for the dispatcher and the parts of control beside it.
-  Outside control, it loads a newer instance after a commit or a change of the mounted recipe.
+  Outside control, it loads a newer instance after a commit.
   The background load runs without the scenario lock.
 - ``live_objects`` holds the runtime, the training components, the data store
-  and the served endpoint that one process builds for the recipe
-  (``LiveObjects``), and the functions that need both a recipe and one of
-  those objects. A recipe is configuration and holds none of them.
+  and the served endpoint that one process builds (``LiveObjects``), and
+  the functions that read them.
 - ``harness_parts`` gives the adapter of a scenario's harness.
 - ``registration`` selects a new scenario's starting model or artifact and writes its root snapshot.
 - ``factory_recovery`` resolves committed snapshots and restores repository and trainer state.
-- ``factory`` opens storage, selects the mounted or deployment recipe, builds the trainer and replays records.
+- ``factory`` opens storage, builds the trainers and restores their state.
   It returns a complete ``Scenario`` and closes owned resources on failure.
 - ``commit_sequence`` orders changes and publishes commit status. ``commit_artifacts`` resolves snapshots and recovers training starts.
   ``training_commits`` settles training jobs. ``artifact_changes`` applies imports, restores,
@@ -35,8 +33,7 @@ Persisted values and metadata encoding belong to ``reef.storage.scenario.commits
 Recovery reads a ``CommitRecord`` (none at initial registration). Storage
 contracts and implementations never import this package.
 
-The aggregate never reaches back to its recipe; the factory and registry
-compose recipes at construction. Application assembly supplies
+Application assembly supplies
 its storage service; the dispatcher owns its lifecycle and each
 scenario owns one opened session. Artifact publication and recovery ordering
 remain in this package.

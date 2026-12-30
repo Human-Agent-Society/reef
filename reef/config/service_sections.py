@@ -17,10 +17,8 @@ from urllib.parse import urlsplit
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.sources import ArtifactSourceReader
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
-from reef.control.recipe.host import RECIPE_HOSTS, RecipeHost
 from reef.control.recipe.sources import RECIPE_SOURCES, RecipeSources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
-from reef.core.http.origins import plain_http_hosts
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.trials import TrialObserver
 from reef.evaluation.service.worker import ON_STOP_CHOICES, check_finish_timeout
@@ -29,16 +27,14 @@ from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeployme
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS
 from reef.storage.data.segments import SegmentStore
 from reef.storage.data.tasks import TaskFileStore
-from reef.storage.scenario.data_service import DataServiceCredentials
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
-from reef.train.manager import TrainingManager
 
 
 @dataclass(frozen=True, slots=True)
 class ServerSection:
-    """HTTP bind, authentication, routing, recipe, and scenario-limit fields of ``ServiceSettings``.
+    """HTTP bind, authentication, routing, recipe run, and scenario-limit fields of ``ServiceSettings``.
 
-    Values: matches the 16 ``reef.*`` fields of ``ServiceSettings`` plus
+    Values: matches the 15 ``reef.*`` fields of ``ServiceSettings`` plus
     ``routing_deployment``. ``routing_manifest`` is None or a non-empty path.
     ``scenario_idle_unload_s`` is None or positive. ``max_loaded_scenarios`` and
     ``max_scenarios`` satisfy ``ScenarioLimits`` and cannot be set together with
@@ -55,7 +51,6 @@ class ServerSection:
     console_origins: tuple[str, ...] = ()
     routing_manifest: str | None = None
     routing_deployment: RoutingDeploymentSettings = field(default_factory=RoutingDeploymentSettings)
-    recipe_host: str | Mapping[str, Any] | None = None
     recipe_sources: str | Mapping[str, Any] | None = None
     recipe_api_url: str | None = None
     recipe_harbor: str = "harbor"
@@ -80,8 +75,6 @@ class ServerSection:
                     "a reef.scenario-admission plugin reads its own config"
                 )
             ScenarioAdmission.reference(self.scenario_admission, setting="reef.scenario-admission")
-        if self.recipe_host is not None:
-            RecipeHost.reference(self.recipe_host, setting="reef.recipe-host", builtins=RECIPE_HOSTS)
         if self.recipe_sources is not None:
             RecipeSources.reference(self.recipe_sources, setting="reef.recipe-sources", builtins=RECIPE_SOURCES)
         if self.recipe_api_url is not None and (
@@ -161,9 +154,9 @@ class InferenceSection:
 
 @dataclass(frozen=True, slots=True)
 class TrainingSection:
-    """Training backend, Ray, manager, model path, and executor fields of ``ServiceSettings``.
+    """Training backend, Ray, model path, and executor fields of ``ServiceSettings``.
 
-    Values: matches the 9 ``training.*`` fields of ``ServiceSettings`` plus
+    Values: matches the 8 ``training.*`` fields of ``ServiceSettings`` plus
     ``model_path`` and ``execution_config``. ``training_max_jobs`` is a positive
     integer (not bool). ``execution_config`` is a mapping whose keys are a subset
     of ``{"execution", "executors"}``. Purpose: ``ServiceSettings.training``
@@ -177,7 +170,6 @@ class TrainingSection:
     training_backend_options: Mapping[str, Any] = field(default_factory=dict)
     train_timeout_s: float | None = None
     training_max_jobs: int = 1
-    training_manager: str | Mapping[str, Any] | None = None
     training_settings: Mapping[str, Any] = field(default_factory=dict)
     model_path: str | None = None
     execution_config: Mapping[str, Any] = field(default_factory=dict)
@@ -191,8 +183,6 @@ class TrainingSection:
                 "ServiceSettings.execution_config holds only the execution and executors sections, got "
                 + ", ".join(sorted(map(str, unknown_execution_keys)))
             )
-        if self.training_manager is not None:
-            TrainingManager.reference(self.training_manager, setting="training.manager")
         max_jobs = self.training_max_jobs
         if isinstance(max_jobs, bool) or not isinstance(max_jobs, int) or max_jobs < 1:
             raise ValueError("training.max-jobs must be a positive integer")
@@ -319,29 +309,18 @@ class StorageSection:
 class DataSection:
     """Data-service and Harbor task-import fields of ``ServiceSettings``.
 
-    Values: matches the 4 ``data.*`` fields and 2 ``task_import.*`` fields of
+    Values: matches the ``data.*`` field and the 2 ``task_import.*`` fields of
     ``ServiceSettings``. ``max_task_archive_bytes`` is a positive integer (not
-    bool). ``data_plain_http_hosts`` holds distinct exact hosts (``plain_http_hosts``). ``task_import_manifest`` and ``task_import_tasks_root`` are either
+    bool). ``task_import_manifest`` and ``task_import_tasks_root`` are either
     both None or both non-empty strings. Purpose: ``ServiceSettings.data``
     constructs and validates this view, and ``ServiceSettings.from_sections`` reads it.
     """
 
     max_task_archive_bytes: int = DEFAULT_MAX_TASK_ARCHIVE_BYTES
-    data_url: str | None = None
-    data_plain_http_hosts: tuple[str, ...] = ()
-    data_credentials: str | Mapping[str, Any] | None = None
     task_import_manifest: str | None = None
     task_import_tasks_root: str | None = None
 
     def __post_init__(self) -> None:
-        if self.data_credentials is not None:
-            if isinstance(self.data_credentials, str) and ":" not in self.data_credentials:
-                raise ValueError("data.credentials must be 'package.module:ClassName' or a module with its config")
-            DataServiceCredentials.reference(self.data_credentials, setting="data.credentials")
-        if self.data_url is not None and (not isinstance(self.data_url, str) or not self.data_url.strip()):
-            raise ValueError("data.url must be a non-empty URL")
-        hosts = plain_http_hosts(self.data_plain_http_hosts, "data.plain-http-hosts")
-        object.__setattr__(self, "data_plain_http_hosts", hosts)
         archive_bytes = self.max_task_archive_bytes
         if isinstance(archive_bytes, bool) or not isinstance(archive_bytes, int) or archive_bytes < 1:
             raise ValueError("data.max-task-archive-bytes must be a positive integer")
@@ -355,10 +334,11 @@ class DataSection:
 class EvaluationSection:
     """Evaluation-service and sandbox fields of ``ServiceSettings``.
 
-    Values: matches the 8 ``evaluation.*`` fields and 3 ``sandbox.*`` fields of
+    Values: matches the 8 ``evaluation.*`` fields and 4 ``sandbox.*`` fields of
     ``ServiceSettings``. ``task_sandbox_provider`` passes
-    ``checked_task_environment``. ``harness_run_sandbox`` and
-    ``harness_agent_sandbox`` are mappings (or None for ``harness_agent_sandbox``).
+    ``checked_task_environment``. ``harness_run_sandbox``,
+    ``harness_agent_sandbox`` and ``recipe_round_sandbox`` are mappings (or None for
+    the last two).
     ``evaluation_max_sandboxes`` is a positive integer (not bool).
     Purpose: ``ServiceSettings.evaluation`` constructs and validates this view,
     and ``ServiceSettings.from_sections`` reads it.
@@ -368,6 +348,7 @@ class EvaluationSection:
     task_sandbox_provider: str = "docker"
     harness_run_sandbox: Mapping[str, Any] = field(default_factory=dict)
     harness_agent_sandbox: Mapping[str, Any] | None = None
+    recipe_round_sandbox: Mapping[str, Any] | None = None
     evaluation_max_sandboxes: int = 4
     evaluation_on_stop: str = "requeue"
     evaluation_finish_timeout_s: float | None = None
@@ -381,6 +362,7 @@ class EvaluationSection:
         for sandbox, name in (
             (self.harness_run_sandbox, "harness-runs"),
             (self.harness_agent_sandbox, "harness-agent"),
+            (self.recipe_round_sandbox, "recipe-rounds"),
         ):
             if sandbox is not None and not isinstance(sandbox, Mapping):
                 raise ValueError(f"sandbox.{name} must be an object")
@@ -411,10 +393,10 @@ class EvaluationSection:
 
 @dataclass(frozen=True, slots=True)
 class ObservabilitySection:
-    """Observability, harness, and generator pass-through fields of ``ServiceSettings``.
+    """Observability and harness pass-through fields of ``ServiceSettings``.
 
-    Values: matches ``wandb_config``, ``tracing_config``, ``harness_inference_url``,
-    ``harness_settings``, and ``generator_settings`` of ``ServiceSettings``.
+    Values: matches ``wandb_config``, ``tracing_config``, ``harness_inference_url`` and
+    ``harness_settings`` of ``ServiceSettings``.
     Purpose: ``ServiceSettings.observability`` constructs this view, and
     ``ServiceSettings.from_sections`` reads it.
     """
@@ -423,7 +405,6 @@ class ObservabilitySection:
     tracing_config: Mapping[str, Any] = field(default_factory=dict)
     harness_inference_url: str | None = None
     harness_settings: Mapping[str, Any] | None = None
-    generator_settings: Mapping[str, Any] | None = None
 
 
 SERVICE_SECTION_TYPES: Mapping[str, type] = {

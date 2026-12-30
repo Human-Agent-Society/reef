@@ -51,6 +51,7 @@ from reef.core.evaluation.requests import (
     request_settings,
 )
 from reef.core.http.records import RECIPE_CALL_PREFIX
+from reef.core.labels import check_labels
 from reef.core.work.evaluation import DECIDED_STOP_BYPASS_METADATA, EVALUATIONS_QUEUE, item_position, rollout_of
 from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import NewWork, WorkItem
@@ -61,7 +62,6 @@ from reef.storage.scenario.evaluations import (
     EvaluationStateConflictError,
     KeyedEvaluationStore,
     StoredEvaluation,
-    check_evaluation_labels,
     check_evaluation_start_id,
 )
 
@@ -160,7 +160,7 @@ class ArtifactEvaluations:
             body.pop("serving_config")
         labels = None
         if isinstance(body, Mapping) and "labels" in body:
-            labels = check_evaluation_labels(body["labels"])
+            labels = check_labels(body["labels"])
             body = {key: value for key, value in body.items() if key != "labels"}
         if not isinstance(body, Mapping) or "start_id" not in body:
             artifact_id, settings = request_settings(body)
@@ -436,7 +436,7 @@ class ArtifactEvaluations:
         - ``artifact_evaluation`` is the settings that Reef evaluates each new artifact with, or None to evaluate
           none. Reef checks them against the scenario's active artifact, as it checks a client's request. The eval
           tasks can still be missing.
-        - ``activation`` is the scenario's own built-in activation rule, or None to follow the deployment's rule.
+        - ``activation`` is the scenario's own built-in activation rule, or None for the default rule, ``always``.
 
         A setting that ``changes`` leaves out keeps its stored value. Reef checks the two settings together, and
         stores both or neither (``DispatcherSettings.set_evaluation_and_activation``). Raise ``ValueError`` or
@@ -449,20 +449,6 @@ class ArtifactEvaluations:
             artifact_evaluation, activation = self.settings.set_evaluation_and_activation(scenario, checked)
         changed = {"artifact_evaluation": artifact_evaluation, "activation": activation}
         return {key: changed[key] for key in changed if key in changes}
-
-    def remove_recipe(self, scenario: str, changes: Mapping[str, object]) -> dict[str, object]:
-        """Unmount the recipe of ``scenario`` and apply ``changes``, which ``configure`` describes, in one stored
-        change (``DispatcherSettings.remove_recipe``). Return ``recipe`` and each setting of ``changes`` as stored. Raise
-        as ``configure`` and ``DispatcherSettings.remove_recipe`` do; then nothing changes.
-
-        The check of an ``artifact_evaluation`` loads the scenario with its recipe. When that recipe no longer loads,
-        remove it with ``activation`` first, then send ``artifact_evaluation``."""
-        with self.access.registry.lock_for(scenario):
-            checked = dict(changes)
-            if changes.get("artifact_evaluation") is not None:
-                with self.access.locked(scenario) as current:
-                    checked["artifact_evaluation"] = self.checked_automatic(current, changes["artifact_evaluation"])
-            return self.settings.remove_recipe(scenario, checked)
 
     def checked_automatic(self, current: Scenario, value: object) -> Mapping[str, object] | None:
         """``value``, the ``artifact_evaluation`` of a request, as ``ScenarioSettings`` stores it; None evaluates none.

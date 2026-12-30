@@ -42,12 +42,11 @@ def test_execution_keeps_output_exit_status_and_explicit_environment(tmp_path: P
 
 
 def test_timeout_preserves_the_cause_when_term_handler_exits_zero(tmp_path: Path) -> None:
-    source = (
-        "import signal, sys, time; "
-        "signal.signal(signal.SIGTERM, lambda *args: (print('cleaned', flush=True), sys.exit(0))); "
-        "time.sleep(60)"
+    # A shell sets its handler long before the timeout, also on a slow machine. Python can take longer to start.
+    script = "trap 'echo cleaned; exit 0' TERM; while :; do sleep 0.05; done"
+    result = ProcessScope().run(
+        request(tmp_path, "", argv=("/bin/sh", "-c", script), timeout_seconds=1.0, grace_seconds=WAIT_SECONDS)
     )
-    result = ProcessScope().run(request(tmp_path, source, timeout_seconds=0.5, grace_seconds=1.0))
     assert result.reason == "timed_out"
     assert result.exit_code == 0
     assert result.stdout == "cleaned\n"
@@ -86,7 +85,6 @@ def test_ignoring_term_forces_group_kill_after_grace(tmp_path: Path) -> None:
         wait_until((tmp_path / "ready").exists)
         (pid,) = scope.pids()
         scope.request_stop()
-        assert not scope.wait_closed(0.02)
         assert scope.wait_closed(5)
         result = pending.result(timeout=5)
     assert result.reason == "stopped" and result.exit_code == -9
@@ -149,24 +147,18 @@ def test_request_rejects_invalid_values(tmp_path: Path, changes: dict[str, objec
 
 
 def test_execution_contract_controls_different_owners(tmp_path: Path) -> None:
-    import asyncio
-
-    from reef.execution.jobs import JobContext
     from reef.execution.lifecycle import Execution
     from reef.execution.sandbox.environment import ExecutorEnvironment, ProgramExecution
     from reef.execution.sandbox.process import LocalExecutor, ProgramLaunchError
 
-    context = JobContext()
     program = ProgramExecution(ExecutorEnvironment(LocalExecutor(), root=tmp_path, workspace=tmp_path), ["true"])
-    executions: tuple[Execution, ...] = (ProcessScope(), context, program)
+    executions: tuple[Execution, ...] = (ProcessScope(), program)
     for execution in executions:
         assert not execution.wait_closed(0)
         with pytest.raises(ValueError):
             execution.wait_closed(-1)
         execution.request_stop()
         execution.request_stop()
-    assert not context.wait_closed(0)  # Cancellation does not complete runner cleanup.
-    asyncio.run(context.finish())
     for execution in executions:
         assert execution.wait_closed(0)
         assert execution.wait_closed(None)

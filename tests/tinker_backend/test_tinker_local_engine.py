@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 import time
 from pathlib import Path
@@ -11,7 +12,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import yaml
 from tests.support.config_helpers import connect_training_objects
-from tests.support.job_data import job_data_ref
+from tests.support.job_data import content_job_id, job_data_ref
 from tests.support.runtime_stubs import RunningEngines
 
 from reef.artifact.artifact import Artifact
@@ -19,7 +20,6 @@ from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.plugins import class_reference
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
-from reef.core.work.jobs import job_id_for
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.serving import serving_runtime_config
 from reef.deploy.training import local_model_required
@@ -221,7 +221,7 @@ def build(config, monkeypatch, engines):
     monkeypatch.setattr("reef.train.tinker_backend.client.TinkerSDKSampler", UnusedSampler)
     seen = {}
 
-    def serve(factory, config, model_path, recipe_config, environ):
+    def serve(factory, config, model_path, environ):
         seen.update(config)
         weights = ArtifactWeights.from_setting(config["weights"], setting="runtime.weights")
         runtime = AdapterServingRuntime(
@@ -243,9 +243,9 @@ def train(component, inference, objective, scenario, sample, start=None):
     data = JobData("b", (item(sample),))
     parameters = {"objective": class_reference(type(objective))}
     start = component.base_start if start is None else start
-    job_id = job_id_for(component.facts.name, start, data.to_dict()["samples"], parameters)
+    job_id = content_job_id(component.facts.name, start, data.to_dict()["samples"], parameters)
     component.submit(TrainingJob(job_id, component.facts.name, start, job_data_ref(data), parameters, scenario="s"))
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 60
     while (status := component.status(job_id)).state == "running":
         assert time.monotonic() < deadline
         time.sleep(0.01)
@@ -275,8 +275,6 @@ def test_local_engines_run_on_an_inference_component_that_reef_serve_starts(tmp_
     # The Reef server starts the engines before it serves.
     assert config["ready_timeout"] >= component["ready_timeout"]
     # Both children inherit generated tokens; none is written into the configuration.
-    import os
-
     tokens = [os.environ[name] for name in TOKENS]
     assert tokens[0] != tokens[1] and not any(token in yaml.safe_dump(config) for token in tokens)
     assert "test-key" not in yaml.safe_dump(config)

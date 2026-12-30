@@ -445,4 +445,4 @@ Where to go next
 - `Evolve a model <evolve-your-model.rst>`__ and `Evolve a harness <evolve-your-harness.rst>`__: one example of each
   kind, in full.
 - `Run Reef in production <production.rst>`__: your GPUs or Tinker, PostgreSQL, and sandboxes.
-- `Services <../reference/services.rst>`__: what each of Reef's seven services does.
+- `Services <../reference/services.rst>`__: what each of Reef's six services does.

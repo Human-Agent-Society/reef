@@ -8,77 +8,40 @@ from typing import Literal
 
 from reef.core.components import WEIGHTS_COMPONENT
 from reef.core.trainer_stores import TrainerStores
-from reef.protocol.training.job_data import JobData
-from reef.samples.generated_tasks.training import task_sample_prefix
+from reef.core.training_request import TrainingRequest
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.samples import consumed_sample_id
 from reef.train.harness_backend.facts import HARNESS_COMPONENT
 from reef.train.types.commits import PreparedCommit
 from reef.train.types.results import TrainingCommit
 
 
 @dataclass(frozen=True)
-class JobDataReservation:
-    """Job data held while submission runs outside the trainer lock.
-
-    Values: ``data`` is JobData. ``consumed_ids`` is None while the pipeline holds the reservation. Otherwise,
-    ``data.request`` exists and ``consumed_ids == frozenset({data.request.id})``: a failed request released
-    its samples and consumed only that request.
-    Purpose: Trainer.reserve_job_data makes this phase; submit_job replaces it with PendingTrainingResult once
-    submission or request skipping returns. It contains no training result or prepared commit.
-    """
-
-    data: JobData
-    consumed_ids: frozenset[str] | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.data, JobData):
-            raise TypeError("a reservation needs JobData")
-        if self.consumed_ids is not None and (
-            not isinstance(self.consumed_ids, frozenset)
-            or self.data.request is None
-            or self.consumed_ids != frozenset({self.data.request.id})
-        ):
-            raise ValueError("consumed_ids must name only the reserved request, or be None")
-
-    @property
-    def data_id(self) -> str:
-        """The ID of the reserved data."""
-        return self.data.data_id
-
-
-@dataclass(frozen=True)
 class PendingTrainingResult:
     """A completed submission or job update awaiting its durable scenario commit.
 
-    Values: ``result`` is TrainingCommit. ``data`` is the reserved JobData for a submission or None for a polled
-    job update. ``consumed_ids`` is None,
-    or ``data.request`` exists and ``consumed_ids == frozenset({data.request.id})`` for a skipped request.
-    ``prepared_commit`` is None until Trainer.prepare_commit prepares the commit. When set,
+    Values: ``result`` is TrainingCommit. ``request`` is the reserved training request for a submission, or for the
+    skip of a failed request, and None for a polled job update. ``consumed_ids`` is what the commit consumes: empty
+    without ``request``, else the ID of ``request`` and the ``consumed_sample_id`` of each sample that the submitted job
+    trains. ``prepared_commit`` is None until Trainer.prepare_commit prepares the commit. When set,
     ``result.state`` is a mapping, ``prepared_commit.algorithm_state == result.state`` and
     ``prepared_commit.training_job_id == result.training_job_id``.
-    Purpose: Trainer.poll_jobs and Trainer.submit_job make this phase. prepare_commit acknowledges its data once and records the snapshot,
-    which a retry of the preparation returns. Trainer.settle_commit reads it only after scenario settlement and then clears
-    the pending phase.
+    Purpose: Trainer.poll_jobs and Trainer.submit_job make this phase. prepare_commit consumes the request once and
+    records the snapshot, which a retry of the preparation returns. Trainer.settle_commit reads it only after scenario
+    settlement and then clears the pending phase.
     """
 
-    data: JobData | None
     result: TrainingCommit
-    consumed_ids: frozenset[str] | None = None
+    request: TrainingRequest | None = None
+    consumed_ids: frozenset[str] = frozenset()
     prepared_commit: PreparedCommit | None = None
 
     def __post_init__(self) -> None:
-        if self.data is not None and not isinstance(self.data, JobData):
-            raise TypeError("data must be JobData or None")
         if not isinstance(self.result, TrainingCommit):
             raise TypeError("a pending result needs TrainingCommit")
-        if self.consumed_ids is not None and (
-            self.data is None
-            or not isinstance(self.consumed_ids, frozenset)
-            or self.data.request is None
-            or self.consumed_ids != frozenset({self.data.request.id})
-        ):
-            raise ValueError("consumed_ids must name only the reserved request, or be None")
+        if self.request is None and self.consumed_ids:
+            raise ValueError("only the commit of a request consumes")
+        if self.request is not None and self.request.id not in self.consumed_ids:
+            raise ValueError("the commit of a request consumes the request")
         if self.prepared_commit is not None:
             if not isinstance(self.result.state, Mapping):
                 raise TypeError("a prepared training result needs a state mapping")
@@ -87,35 +50,31 @@ class PendingTrainingResult:
             if self.prepared_commit.training_job_id != self.result.training_job_id:
                 raise ValueError("prepared job ID must match the training result job ID")
 
-    @property
-    def data_id(self) -> str | None:
-        """The ID of the submission's data, or None for a polled job update."""
-        return None if self.data is None else self.data.data_id
+
+def request_of(pending: TrainingRequest | PendingTrainingResult | None) -> TrainingRequest | None:
+    """The request of what is on the way to a trainer's next commit (``TrainerJobsBase.pending_commit``), or None."""
+    return pending.request if isinstance(pending, PendingTrainingResult) else pending
 
 
 @dataclass(frozen=True)
 class CommittedJob:
     """What a trainer's commits say of one of its jobs.
 
-    Values: ``request_id`` is the non-empty ID of the training request whose data the job trained, or None for an
-    automatic job. ``artifact_id`` is the non-empty ID of the artifact that the job's newest committed checkpoint
+    Values: ``request_id`` is the non-empty ID of the training request whose data the job trained, or None
+    for a job that an older Reef started without one. ``artifact_id`` is the non-empty ID of the artifact that the job's newest committed checkpoint
     published, or None while the job published none. ``outcome`` is ``finished`` or ``failed`` once control
     committed the job's end, and None before: control commits each checkpoint of a job before its end, so a job with
     an outcome has its newest checkpoint committed. ``error`` is the non-empty error of a failed job, and None
-    otherwise. ``generated_tasks`` contains the non-empty task names of the generated samples the submission
-    consumed, without their pool use indices. It is empty for
-    other samples or when no submission is available.
+    otherwise.
 
-    Purpose: ``committed_jobs`` reads them from a trainer's commit records; the trainer gives the recipe the values of
-    a job with the job's end (``JobEnded``), and a recipe round reads where its training stands
-    (``reef.control.recipe.rounds.training``).
+    Purpose: ``committed_jobs`` reads them from a trainer's commit records. A recipe round reads where its training
+    stands (``reef.control.recipe.rounds.training``), and the scenario which request made an artifact.
     """
 
     request_id: str | None = None
     artifact_id: str | None = None
     outcome: Literal["finished", "failed"] | None = None
     error: str | None = None
-    generated_tasks: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         for value in (self.request_id, self.artifact_id):
@@ -128,10 +87,6 @@ class CommittedJob:
                 raise ValueError("a failed job needs a non-empty error")
         elif self.error is not None:
             raise ValueError("only a failed job has an error")
-        if not isinstance(self.generated_tasks, frozenset) or any(
-            not isinstance(name, str) or not name for name in self.generated_tasks
-        ):
-            raise ValueError("generated tasks must be a frozenset of non-empty names")
 
 
 def job_component(record: CommitRecord) -> str | None:
@@ -180,12 +135,6 @@ def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
             # A commit that names no component can still name the artifact of each one.
             made = record.component or job_component(record)
             artifact_id = artifact_ids.get(made or "") or next(iter(artifact_ids.values()))
-        tasks = known.generated_tasks
-        if record.consumed_ids and not tasks:
-            prefix = consumed_sample_id(task_sample_prefix(record.scenario, record.component or ""))
-            tasks = frozenset(
-                item.removeprefix(prefix).partition("@")[0] for item in record.consumed_ids if item.startswith(prefix)
-            )
         # The commit of a job's end names its outcome (``JobLoop.end``); the others name ``submitted`` or
         # ``checkpoint``.
         event = (record.metrics or {}).get("training_job")
@@ -202,14 +151,12 @@ def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
             artifact_id or known.artifact_id,
             outcome,
             error,
-            tasks,
         )
     return jobs
 
 
 __all__ = [
     "CommittedJob",
-    "JobDataReservation",
     "PendingTrainingResult",
     "committed_jobs",
     "job_component",

@@ -8,20 +8,18 @@ from pathlib import Path
 from threading import Event
 
 import pytest
+from tests.support.component_trainers import wait_for_job_check
 from tests.support.coordination import memory_coordination
-from tests.support.polling import wait_until
 from tests.support.request_training import queue_request
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
-from reef.artifact.artifact import Artifact, ArtifactPublicationError
+from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPublicationError
 from reef.artifact.backend import DefaultStart
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError
 from reef.core.training_jobs import SavedCheckpoint
-from reef.core.work.jobs import JobCheckPayload
-from reef.core.work.training import CHECKS_QUEUE
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -122,23 +120,6 @@ def _prepare(scenario: Scenario) -> TrainingCommit:
     return result
 
 
-def _wait_for_job_check(scenario: Scenario) -> None:
-    """Ask the training service to check the trainer's next job, and wait for its answer: the trainer's next cycle
-    then submits the job."""
-    job_loop = scenario.trainer.job_loop_required()
-    component = job_loop.component
-    assert isinstance(component, JobQueueComponent)
-    wait_until(lambda: scenario.next_commit() is None and job_loop.waiting_job is not None)
-    job = job_loop.waiting_job
-    assert job is not None
-
-    def answered() -> bool:
-        item = component.queue.read(CHECKS_QUEUE, JobCheckPayload.of(job).item_id)
-        return item is not None and item.final
-
-    wait_until(answered, message="the training service did not check the job")
-
-
 def _model_text(artifact: Artifact) -> str:
     local_path = artifact.materialize().local_path
     assert local_path is not None
@@ -156,7 +137,7 @@ def test_snapshot_reads_remain_live_during_local_training(local_scenario, submis
     expected_selection = scenario.artifact_selection()
     queue_request(scenario)
     # The cycle that waits is the one that submits the job, so the job's check has its answer first.
-    _wait_for_job_check(scenario)
+    wait_for_job_check(scenario)
     submission_hold.block = True
     writer_started = Event()
 
@@ -310,6 +291,57 @@ def test_pointer_failure_is_reported_and_repaired_before_next_commit(local_scena
         "state": "synchronized",
         "error": None,
     }
+
+
+def test_a_commit_stops_when_the_backend_head_moved_from_outside_reef(local_scenario, tmp_path):
+    scenario, _ = local_scenario
+    backend = scenario.repository.backend
+    scenario.training_commits.commit(_prepare(scenario))
+    committed = scenario.repository.require_checkpoint_artifact()
+    assert backend.current() == committed
+    foreign_path = tmp_path / "foreign"
+    foreign_path.mkdir()
+    (foreign_path / "model.txt").write_text("another writer")
+    # A writer outside Reef moves the head, so no process of Reef learns of it.
+    foreign = backend.publish(Artifact.local(foreign_path), expected_parent=committed)
+    ended = _next_commit(scenario)
+    assert ended.artifact is None
+    with pytest.raises(ArtifactConflictError):
+        scenario.training_commits.commit(ended)
+    assert scenario.commit_number == 2
+    assert len(scenario.store.history()) == 2
+    assert scenario.commits.commit_status["artifact_head_sync"]["state"] == "conflict"
+    assert backend.current() == foreign
+
+
+def test_a_retried_commit_reads_the_backend_head_again(local_scenario, monkeypatch, tmp_path):
+    scenario, _ = local_scenario
+    backend = scenario.repository.backend
+    first = _prepare(scenario)
+    jobs = type(scenario.trainer.jobs)
+    settle_commit = jobs.settle_commit
+
+    def stopped(*args, **kwargs):
+        raise RuntimeError("the process stopped")
+
+    # The first attempt records the checkpoint and moves the head, and then stops.
+    with monkeypatch.context() as patch:
+        patch.setattr(jobs, "settle_commit", stopped)
+        with pytest.raises(RuntimeError, match="the process stopped"):
+            scenario.training_commits.commit(first)
+    committed = scenario.repository.require_checkpoint_artifact()
+    assert backend.current() == committed
+    assert scenario.commits.commit_status["artifact_head_sync"]["state"] == "synchronized"
+    foreign_path = tmp_path / "foreign"
+    foreign_path.mkdir()
+    (foreign_path / "model.txt").write_text("another writer")
+    # A writer outside Reef moves the head before the retry.
+    foreign = backend.publish(Artifact.local(foreign_path), expected_parent=committed)
+    monkeypatch.setattr(jobs, "settle_commit", settle_commit)
+    scenario.training_commits.commit(first)
+    assert scenario.commit_number == 2
+    assert scenario.commits.commit_status["artifact_head_sync"]["state"] == "conflict"
+    assert backend.current() == foreign
 
 
 def test_pointer_conflict_preserves_the_commit_and_activation_leaves_the_backend_head(

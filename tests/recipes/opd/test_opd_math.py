@@ -45,20 +45,21 @@ def test_only_final_boxed_integer_is_scored(response, expected) -> None:
     assert boxed_answer(response) == expected
 
 
-@pytest.mark.parametrize("running", [False, True], ids=["first start", "second start"])
-def test_run_script_starts_the_recipe_once_on_the_port_that_it_serves(tmp_path, running) -> None:
+@pytest.mark.parametrize("start", ["new", "resume", "exposed_token", "linked_token", "shared_directory"])
+def test_run_script_checks_the_service_token_before_starting_the_recipe(tmp_path, start) -> None:
     programs = tmp_path / "programs"
     programs.mkdir()
     calls = tmp_path / "calls"
     # A list of runs that is longer than a pipe holds.
     runs = tmp_path / "runs"
-    runs.write_text(json.dumps([{"state": "running" if running else "stopped"}, {"reason": "x" * 300_000}]))
+    runs.write_text(json.dumps([{"state": "running" if start == "resume" else "stopped"}, {"reason": "x" * 300_000}]))
     # Stand-ins for the programs that the script starts. Each one writes its arguments, and the service stays up.
     stand_ins = {
         "docker": "",
         "curl": 'echo "curl $*" >> "$CALLS"\n',
         "python": 'echo "python $*" >> "$CALLS"\ncase "$*" in\n'
-        '"-m reef serve"*) exec sleep 60 ;;\n"-m reef recipe status"*) cat "$RUNS" ;;\nesac\n',
+        '"-m reef serve"*) exec sleep 60 ;;\n"-m reef recipe status"*) cat "$RUNS" ;;\n'
+        'run.py" "*) printf "%s" "$REEF_TOKEN" > "$CALLS.token" ;;\nesac\n',
     }
     for name, body in stand_ins.items():
         (programs / name).write_text(f"#!/bin/sh\n{body}")
@@ -78,13 +79,43 @@ def test_run_script_starts_the_recipe_once_on_the_port_that_it_serves(tmp_path, 
         "OPD_RUN_DIR": str(tmp_path / "run"),
         "REEF_PORT": "18900",
     }
+    run_dir = tmp_path / "run"
+    token = run_dir / "token"
+    if start != "new":
+        run_dir.mkdir(mode=0o755)
+        if start == "linked_token":
+            target = tmp_path / "other-token"
+            target.write_text("other-token\n")
+            target.chmod(0o600)
+            token.symlink_to(target)
+        elif start == "shared_directory":
+            run_dir.chmod(0o777)
+        else:
+            token.write_text("existing-token\n")
+            token.chmod(0o644 if start == "exposed_token" else 0o600)
     script = EXAMPLE_CONFIG.with_name("run.sh")
-    ran = subprocess.run(["bash", str(script)], env=environ, capture_output=True, text=True, timeout=50)
+    ran = subprocess.run(["bash", str(script)], env=environ, capture_output=True, text=True, timeout=50, umask=0)
+    if start in {"exposed_token", "linked_token", "shared_directory"}:
+        assert ran.returncode != 0
+        assert {
+            "exposed_token": "may have been exposed",
+            "linked_token": "no symlinks",
+            "shared_directory": "writable only by that user",
+        }[start] in ran.stderr
+        assert "reef serve" not in calls.read_text()
+        return
     assert ran.returncode == 0, ran.stderr
+    assert token.stat().st_mode & 0o777 == 0o600
+    if start == "new":
+        assert run_dir.stat().st_mode & 0o777 == 0o700
+    else:
+        assert token.read_text() == "existing-token\n"
+    assert calls.with_suffix(".token").read_text() == token.read_text().strip()
+    assert token.read_text().strip()
     lines = calls.read_text().splitlines()
     [serve] = [line for line in lines if "reef serve" in line]
     assert serve.endswith("--reef.port 18900"), "serve.yaml names another port"
-    assert len([line for line in lines if "reef recipe run" in line]) == (0 if running else 1)
+    assert len([line for line in lines if "reef recipe run" in line]) == (0 if start == "resume" else 1)
     addresses = [word for line in lines for word in line.split() if word.startswith("http://")]
     assert addresses
     assert all(address.startswith("http://127.0.0.1:18900") for address in addresses)

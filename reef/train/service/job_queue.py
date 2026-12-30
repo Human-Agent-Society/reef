@@ -26,7 +26,7 @@ from reef.core.work.jobs import (
     JobRequestSummary,
     StoredCheckpoint,
 )
-from reef.core.work.queue import WorkItem
+from reef.core.work.queue import FINAL_STATES, WORK_STATES, WorkItem
 from reef.core.work.training import (
     ANSWER_READ_KEY,
     ASKED_AT_KEY,
@@ -176,6 +176,10 @@ def status_from_item(item: WorkItem) -> JobStatus:
 SCENARIO_DELETED_ERROR = "the scenario was deleted"
 
 
+#: The states of a job that has not ended.
+OPEN_STATES = frozenset(WORK_STATES) - FINAL_STATES
+
+
 def job_json(item: WorkItem) -> dict[str, JsonValue]:
     """The jobs-queue ``item`` as the JSON object that the job listing gives; ``ValueError`` for an item whose
     payload is not a ``JobPayload``.
@@ -187,17 +191,17 @@ def job_json(item: WorkItem) -> dict[str, JsonValue]:
       gives it, with its ``changed_parts``. A progress entry that another release of Reef wrote in another form
       is left out: such a job reads as failed (``JobQueueComponent.status``).
     - ``result``: ``{"state": "finished", "metrics": {...}}`` once the job finished, else None.
-    - ``parameters``: the job's parameters, a JSON object: the recipe's parameters for the kind of the job's
+    - ``parameters``: the job's parameters, a JSON object: the backend's defaults for the kind of the job's
       samples, with the request's parameters merged in. They hold the training ``method`` and the
-      ``scheduling`` when the recipe or the request gives them.
+      ``scheduling`` when one of the two gives them.
     - ``sources``: selected inputs and their counts at admission, when known. Sources may overlap.
-      Automatic jobs have no explicit selection.
+      A job without a selection has none.
     - ``sample_count``: the number of samples in the job's data, an integer from 0.
     - ``sample_kind``: ``"trajectory"`` or ``"task"``, the kind of the job's samples, which one job never mixes;
       None for data with no sample.
     - ``request``: ``{id, text, parameters}`` of the training request (``POST /reef/train``) that the job
       trains, where ``parameters`` is the JSON object that the request gave, ``{}`` when it gave none; None for
-      a job that the training mode ``auto`` made without a request.
+      a job that an older Reef made without a request.
     - ``train_from_artifact_id``: the artifact that the job started from.
     - ``created_at``, ``started_at`` and ``ended_at``: ISO 8601 UTC times of the item, when control added the job,
       when a worker first took it, and when it finished or failed. ``started_at`` is None until a worker takes the
@@ -283,8 +287,7 @@ def unended_jobs(queue: WorkQueue, scenario: str) -> list[tuple[WorkItem, JobPay
     """The training jobs of ``scenario`` in ``queue`` that have not ended, oldest first, each with its payload."""
     return [
         (item, JOB_KIND_CONTRACT.payload_of(item))
-        for item in queue.items(JOBS_QUEUE, scenario=scenario)
-        if not item.final
+        for item in queue.items(JOBS_QUEUE, scenario=scenario, states=OPEN_STATES)
     ]
 
 
@@ -296,13 +299,15 @@ def archive_item_id(scenario: str, component: str) -> str:
 
 def cancel_scenario_jobs(queue: WorkQueue, scenario: str) -> int:
     """Cancel every training job of ``scenario`` that has not ended, also a job that a trainer added to the queue
-    and whose submission no commit recorded yet; return how many. Control's cleanup of a deleted scenario calls it
-    (``DeletedScenarioCleanup``), so that no job of the scenario keeps running and stores a checkpoint or its record
-    files after the scenario is gone."""
+    and whose submission no commit recorded yet; return how many this call cancelled. Control's cleanup of a deleted
+    scenario calls it (``DeletedScenarioCleanup``), so that no job of the scenario keeps running and stores a
+    checkpoint or its record files after the scenario is gone."""
     cancelled = 0
-    for item in queue.items(JOBS_QUEUE, scenario=scenario):
-        if not item.final:
-            queue.cancel(JOBS_QUEUE, item.id, SCENARIO_DELETED_ERROR)
+    # One cancel for each job, not ``cancel_items``: a remote queue reads each job again, and the Data Service cancels
+    # only the incarnation of that read. ``cancel_items`` sends IDs alone.
+    for item in queue.items(JOBS_QUEUE, scenario=scenario, states=OPEN_STATES, payload=False):
+        changed = queue.cancel(JOBS_QUEUE, item.id, SCENARIO_DELETED_ERROR)
+        if changed is not None and changed.cancelled and changed.error == SCENARIO_DELETED_ERROR:
             cancelled += 1
     return cancelled
 
@@ -539,7 +544,7 @@ class JobExperimentRecorder(ExperimentTracker):
     job (its submission, its checkpoints and its end) records the same run, so a write after the first changes
     nothing.
 
-    Purpose: the dispatcher of control wraps its tracker in it when the recipe trains with a training component.
+    Purpose: the dispatcher of control wraps its tracker in it when the deployment has a training component.
     The tracker reports from control's report thread (``ExperimentReportQueue``), after each commit lands. The
     run is open in this process, so its URL is the one that the run gives; the job listing of any service reads
     it from the item (``job_json``).

@@ -18,8 +18,10 @@ from reef.core.http.public import ROUTES
 from reef.core.http.web import add_public_route
 from reef.core.http.wire import ROLLOUT_HEADER
 from reef.core.work.inference import ACTIVE
+from reef.inference.api.row_selection import RowSelection
 from reef.inference.api.served_models import ServedModelsCache
-from reef.inference.api.service import INFERENCE_OPERATIONS, INFERENCE_PATHS, InferenceReplica, KnownScenarios
+from reef.inference.api.service import INFERENCE_OPERATIONS, INFERENCE_PATHS, InferenceReplica
+from reef.inference.api.startup_status import KnownScenarios, StartupStatus
 from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.dialects import load_litellm
@@ -61,7 +63,7 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
 
     async def startup_status(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(
-            replica.startup_status, request.match_info["scenario"], request.query.get("model", ACTIVE)
+            replica.rows.status.read, request.match_info["scenario"], request.query.get("model", ACTIVE)
         )
         return web.json_response(status, headers={"Cache-Control": "no-store"})
 
@@ -69,7 +71,9 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
         name = request.query.get("model", ACTIVE)
         if not name or len(name) > 256:
             raise ValueError("model must contain 1 to 256 characters.")
-        served, _, binding_id = await asyncio.to_thread(replica.bound_target, request.match_info["scenario"], name)
+        served, _, binding_id = await asyncio.to_thread(
+            replica.rows.bound_target, request.match_info["scenario"], name
+        )
         return web.json_response(
             {
                 "contract_version": 1,
@@ -171,7 +175,7 @@ def deployment_replica(
     another URL through a proxy that sends ``upstream_api_key`` (``inference.upstream_api_key``).
     ``inference_handler``, when given, answers every request instead. The replica's provider connections open at
     most ``connection_limit`` connections at once (``inference.connection_limit``), or any number when it is None.
-    ``scenarios`` tells the status read which scenarios exist (``InferenceReplica.scenarios``). ``named_models`` are
+    ``scenarios`` tells the status read which scenarios exist (``StartupStatus.scenarios``). ``named_models`` are
     the models of ``inference.models``; None is a deployment without one.
     """
     timeout_seconds = inference_timeout_s if runtime is None else runtime.inference_timeout_s
@@ -180,15 +184,14 @@ def deployment_replica(
         if inference_handler is None
         else FixedEngineClients(inference_handler)
     )
+    cache = ServedModelsCache(coordination.served_models)
     return InferenceReplica(
-        ServedModelsCache(coordination.served_models),
-        coordination.serving_requests,
+        RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines, scenarios)),
         storage,
         engines,
         timeout_seconds,
         for_codex,
         ProviderConnections(connection_limit),
-        scenarios,
         NamedModels({}) if named_models is None else named_models,
     )
 
