@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
-from statistics import fmean
+from statistics import mean
 from typing import Any
 
 from reef.core.closing import CloseErrors
@@ -429,7 +429,7 @@ class SlimeJobRunner(SlimeJobs):
                     self.storage.complete(
                         job.job_id,
                         rollout.rollout_id,
-                        reward=math.fsum(rewards) / len(rewards),
+                        reward=mean(rewards),
                         schedule_state=None if schedule_state is None else schedule_state.to_dict(),
                     )
                     self.record_rollout(directory, rollout, schedule_state, {})
@@ -576,7 +576,7 @@ class SlimeJobRunner(SlimeJobs):
                     },
                 )
             rewards = rollout_data["rewards"]
-            self.save_rollout(job, directory, rollout, saved_schedule, metrics, math.fsum(rewards) / len(rewards))
+            self.save_rollout(job, directory, rollout, saved_schedule, metrics, mean(rewards))
         return saved_schedule
 
     def save_rollout(
@@ -783,7 +783,8 @@ class SlimeJobRunner(SlimeJobs):
                         raise JobFailedWithMetricsError(
                             str(exc), untrained_rollout_metrics([name for name, _ in tasks.tasks], all_results)
                         ) from exc
-                    task_reward = fmean(result.reward for result in new_results if result.reward is not None)
+                    # Two finite scores can overflow a float sum even when their mean fits.
+                    task_reward = mean(result.reward for result in new_results if result.reward is not None)
                 else:
                     task_reward = None
                 self.resolve(self.group.async_train(rollout_id, data))

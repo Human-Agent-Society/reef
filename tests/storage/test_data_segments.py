@@ -687,3 +687,79 @@ def test_a_sqlite_read_whose_segment_a_cleanup_deletes_reads_the_new_content(tmp
             path.unlink()
         with pytest.raises(SegmentNotFoundError):
             store.read("acme", "t")
+
+
+def test_record_archive_keeps_links_and_versions_across_restart(open_store, tmp_path):
+    first, second, third = calls(1, 2, 3)
+    with closing(open_store()) as store:
+        store.create("acme", [first, second])
+        original = store.query("acme", ItemFilter())
+        store.record_retention.use_segment_archive()
+        assert store.record_retention.prune(1 << 20) == 0
+        assert not segment_files(tmp_path)
+        assert store.record_retention.prune(0) == 0
+        assert waiting_rows(store) == (0, 0)
+        assert store.record_retention.loss("acme", "coding").record_count == 0
+        files = segment_files(tmp_path)
+        assert sum(len(path.read_text().splitlines()) for path in files) == 4
+        assert store.record_retention.prune(0) == 0
+        assert segment_files(tmp_path) == files
+    with closing(open_store()) as store:
+        assert store.query("acme", ItemFilter()) == original
+        store.create("acme", [third])
+        assert store.record_links("acme", [third.item_id])[third.item_id].parent == second.item_id
+        assert store.read("acme", third.item_id).content == third.content
+        assert store.delete("acme", second.item_id)
+        assert store.read("acme", second.item_id) is None
+        store.deleted_items.restore("acme", [second.item_id])
+        assert store.read("acme", second.item_id) == original[1]
+
+
+def test_record_archive_retries_failed_publication_without_loss(open_store, monkeypatch):
+    with closing(open_store()) as store:
+        store.record_retention.use_segment_archive()
+        store.create("acme", calls(1, 2))
+        original = store.query("acme", ItemFilter())
+
+        def fail(*args, **kwargs):
+            raise OSError("unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store.segments, "check_readable", fail)
+            with pytest.raises(OSError, match="unavailable"):
+                store.record_retention.prune(0)
+        assert store.query("acme", ItemFilter()) == original
+        assert store.record_retention.loss("acme", "coding").record_count == 0
+        assert store.record_retention.prune(0) == 0
+        assert waiting_rows(store) == (0, 0)
+        assert store.query("acme", ItemFilter()) == original
+
+
+def test_record_archive_without_segments_never_falls_back_to_deletion(open_store):
+    with closing(open_store(segments=False)) as store:
+        store.record_retention.use_segment_archive()
+        store.create("acme", calls(1))
+        assert store.record_retention.prune(1 << 20) == 0
+        with pytest.raises(RuntimeError, match="segment store"):
+            store.record_retention.prune(0)
+        assert store.read("acme", "coding/call-1") is not None
+
+
+def test_record_archive_does_not_publish_over_a_concurrent_delete(open_store, monkeypatch):
+    with closing(open_store()) as store:
+        store.record_retention.use_segment_archive()
+        first, second = calls(1, 2)
+        store.create("acme", [first, second])
+        write = store.segments.write
+
+        def delete_during_upload(partition, segment_id, data):
+            monkeypatch.setattr(store.segments, "write", write)
+            assert store.delete("acme", second.item_id)
+            assert store.deleted_items.purge("acme", second.item_id)
+            write(partition, segment_id, data)
+
+        monkeypatch.setattr(store.segments, "write", delete_during_upload)
+        assert store.record_retention.prune(0) == 0
+        assert store.read("acme", second.item_id) is None
+        assert store.read("acme", first.item_id).content == first.content
+        assert store.record_retention.loss("acme", "coding").record_count == 0

@@ -412,9 +412,10 @@ def group_items(
     }
 
 
-def read_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
+def read_item(data: DataAccess, owner: str, item_id: str, *, reference: bool = False) -> dict[str, Any]:
     """One item of ``owner`` with its content; ``ItemNotFoundError`` for an unknown ID."""
-    item = data.require_store().read(owner, item_id)
+    store = data.require_store()
+    item = store.read_reference(owner, item_id) if reference else store.read(owner, item_id)
     if item is None:
         raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
     return {"owner": owner, **item_json(item, content=True)}
@@ -570,7 +571,8 @@ def delete_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
     items = touched_items(store, owner, [item_id])
     check_deletes(data, owner, items)
     touched = using_scenarios(store, owner, [item.metadata for item in items])
-    deleted = store.delete(owner, item_id)
+    policy = store.deleted_items.lifecycle
+    deleted = bool(policy.archive(owner, [item_id])) if policy else store.delete(owner, item_id)
     # A delete that another delete overlapped still syncs the scenarios that it read: the other one can end before its
     # sync.
     synced = sync_touched(data, owner, touched)
@@ -599,7 +601,9 @@ def delete_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
     # which another writer can have changed.
     touched = using_scenarios(store, owner, [item.metadata for item in items])
     try:
-        deleted = store.delete_many(owner, [item.item_id for item in items])
+        policy = store.deleted_items.lifecycle
+        remove = policy.archive if policy else store.delete_many
+        deleted = remove(owner, [item.item_id for item in items])
     except ItemNotFoundError:
         # Another write deleted or replaced an item since the read, and this one deleted nothing. That write can end
         # before its sync, so sync the scenarios that the read found.

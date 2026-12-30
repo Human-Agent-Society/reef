@@ -271,7 +271,7 @@ def test_a_replacement_deletes_only_the_rows_that_it_checked(open_durable_store,
         with ThreadPoolExecutor(1) as pool:
             jobs = []
 
-            def delete_after_successor(connection, owner, rows):
+            def delete_after_successor(connection, owner, rows, *, permanent=False):
                 jobs.append(pool.submit(successor))
                 # SQLite makes the other writer wait for this transaction.
                 if not isinstance(writer, SQLiteDataStore):
@@ -299,11 +299,11 @@ def test_a_delete_reports_an_item_that_another_write_replaced(open_durable_store
         deletes = writer.item_writes.item_deletes
         delete_rows = deletes.delete_rows
 
-        def delete_after_successor(connection, owner, rows):
+        def delete_after_successor(connection, owner, rows, *, permanent=False):
             monkeypatch.undo()
             other.delete("acme", "a")
             other.create("acme", [trajectory("a", "successor")])
-            return delete_rows(connection, owner, rows)
+            return delete_rows(connection, owner, rows, permanent=permanent)
 
         monkeypatch.setattr(deletes, "delete_rows", delete_after_successor)
         if bulk:
@@ -3699,3 +3699,41 @@ def test_a_job_directory_whose_delete_fails_stays_and_does_not_stop_the_others(s
     monkeypatch.setattr(store.job_directories.directories, "delete_directory", delete_directory)
     assert store.job_directories.delete_unused(100.0) == 1
     assert held(f"{JOB_DATA_PREFIX}/{stuck.key}") is None
+
+
+def test_external_retention_keeps_references_out_of_training(store, monkeypatch):
+    from reef.storage.data.deleted_items import ItemLifecycle
+
+    class Policy(ItemLifecycle):
+        def archive(self, owner, item_ids):
+            return store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    store.deleted_items.lifecycle = Policy()
+    batch = [trajectory("t1", scenarios={"coding": "train"}, trajectory_sets=["week"]), *calls(1, 2)]
+    store.create("acme", batch)
+    ids = [item.item_id for item in batch]
+    before = store.read_many("acme", ids)
+    store.holds.hold("acme", "review", "trajectory_set", "week", "train")
+    with pytest.raises(ItemNotFoundError):
+        store.deactivate_many("acme", [*ids, "missing"])
+    assert store.read_many("acme", ids) == before
+    store.deleted_items.lifecycle.archive("acme", ids)
+    monkeypatch.setattr(data_module, "DELETED_ITEM_TTL_SECONDS", -1.0)
+    store.maintain()
+    assert store.read_many("acme", ids) == ()
+    assert store.query("acme", ItemFilter()) == ()
+    assert store.sets("acme", "trajectory_set") == ()
+    assert uses_of(store, "coding", kind="trajectory") == uses_of(store, "review", kind="trajectory") == []
+    assert [store.read_reference("acme", key) for key in ids] == list(before)
+    assert store.read_reference("other", "t1") is None
+    with pytest.raises(ItemConflictError):
+        store.create("acme", [batch[0]])
+    store.deleted_items.restore("acme", ids)
+    assert store.read_many("acme", ids) == before
+    assert uses_of(store, "review", kind="trajectory") == [("t1", "train", "week")]
+    assert store.delete("acme", "t1")
+    assert store.read_reference("acme", "t1") is None
+    assert store.deleted_items.page("acme") == ()
