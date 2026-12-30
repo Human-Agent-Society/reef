@@ -4,6 +4,7 @@ and the row reads and segment writes that the operations of the store share."""
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
 import time
 import uuid
@@ -123,6 +124,22 @@ class SQLDataDatabase(ABC):
         else:
             self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
             self.job_directory_store = LocalDirectoryStore(self.private_job_directory)
+
+    def release_private_job_directory(self) -> None:
+        """Delete the job directory that this store made for itself, if it made one. A second call does nothing."""
+        if self.private_job_directory is not None:
+            shutil.rmtree(self.private_job_directory)
+            self.private_job_directory = None
+
+    @contextmanager
+    def releasing_private_job_directory(self) -> Iterator[None]:
+        """Release the private job directory when the block raises. A subclass opens its database in the block: no
+        caller gets a store that failed to start, so no caller can close it."""
+        try:
+            yield
+        except BaseException:
+            self.release_private_job_directory()
+            raise
 
     @abstractmethod
     @contextmanager
