@@ -372,13 +372,13 @@ def test_claude_binding_tells_claude_code_the_context_window() -> None:
         return data["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
 
     binding = ModelBinding("http://up", "served", api_key="k", api="anthropic")
-    assert window(binding) == DEFAULT_CONTEXT_WINDOW
+    assert window(binding) == str(DEFAULT_CONTEXT_WINDOW)
     known = replace(binding, metadata=ModelMetadata(context_window=262144, reasoning=True))
-    assert window(known) == 262144
+    assert window(known) == "262144"
     configured = known.with_env_limits({"REEF_CONTEXT_WINDOW": "65536"})
-    assert window(configured) == 65536
+    assert window(configured) == "65536"
     files = render_tree(HarnessTree({}), get_adapter("claude"), configured.config_overlays(get_adapter("claude")))
-    assert json.loads(files["claude/settings.json"])["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == 65536
+    assert json.loads(files["claude/settings.json"])["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "65536"
 
 
 def test_pi_and_codex_take_the_context_window_that_a_run_sets() -> None:
@@ -430,46 +430,37 @@ def test_a_scenarios_runs_call_the_model_that_the_scenario_names() -> None:
     assert (named.served("code", "org/coder").model, named.served("plain").model) == ("org/coder", "small")
 
 
-def test_only_an_adapter_whose_binding_states_the_metadata_binds_it() -> None:
-    # Every adapter that points a harness at an endpoint states what the metadata sets - the catalog of codex, else
-    # the window and the reply budget of claude, dsh, opencode and pi - so each of them resolves it.
-    assert [name for name in BUILTIN_ADAPTERS if writes_model_metadata(get_adapter(name))] == [
-        "claude",
-        "codex",
-        "dsh",
-        "opencode",
-        "pi",
-    ]
+def test_only_an_adapter_whose_binding_writes_the_metadata_reads_it_from_the_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert [name for name in BUILTIN_ADAPTERS if writes_model_metadata(get_adapter(name))] == ["codex"]
+    asked: list[str] = []
+    monkeypatch.setattr(
+        "reef.harness.runs.model_binding.provider_model_metadata", lambda *args, **kwargs: asked.append("models")
+    )
     runtime = InferenceProxyRuntime(model_path="small", base_url="http://up")
     metadata = {"small": {"context_window": 640_000, "reasoning": True}}
-    # opencode states the window, so it takes the configured metadata.
-    assert deployment_models(runtime, adapter="opencode", model_metadata=metadata).served().metadata == (
-        ModelMetadata(context_window=640_000, reasoning=True)
-    )
-    # hermes states nothing the metadata sets, so it neither takes the configured one nor reads the provider's
-    # /models.
-    assert deployment_models(runtime, adapter="hermes", model_metadata=metadata).served().metadata is None
+    for adapter in ("codex", "opencode", "pi"):
+        served = deployment_models(runtime, adapter=adapter, model_metadata=metadata).served()
+        assert served.context_window_tokens == 640_000
+    assert asked == []
+    assert deployment_models(runtime, adapter="pi").served().metadata is None
+    assert asked == []
+    deployment_models(runtime, adapter="codex").served()
+    assert asked == ["models"]
 
 
-def test_the_deployment_gives_claude_the_configured_context_window(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Claude Code guesses a window of its own for a model id it does not recognize, so the deployment's
-    configured metadata must reach the env of the settings it reads: ``HarnessModels.served``, the path a connected
-    session's layer takes, resolves it, a run's env still wins, and the default stands without metadata."""
-
+def test_the_deployment_gives_claude_the_configured_context_window() -> None:
     def window(binding: ModelBinding) -> object:
-        ((target, data),) = binding.config_overlays(get_adapter("claude"))
-        assert target == "primary"
-        return data["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
+        files = render_tree(HarnessTree({}), get_adapter("claude"), binding.config_overlays(get_adapter("claude")))
+        return json.loads(files["claude/settings.json"])["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
 
     runtime = InferenceProxyRuntime(model_path="small", base_url="http://up", api="anthropic")
     metadata = {"small": {"context_window": 65_536, "reasoning": True}}
     served = deployment_models(runtime, adapter="claude", model_metadata=metadata).served()
-    assert window(served) == 65_536
-    files = render_tree(HarnessTree({}), get_adapter("claude"), served.config_overlays(get_adapter("claude")))
-    assert json.loads(files["claude/settings.json"])["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == 65_536
-    assert window(served.with_env_limits({"REEF_CONTEXT_WINDOW": "16384"})) == 16384
-    monkeypatch.setattr("reef.harness.runs.model_binding.provider_model_metadata", lambda *args, **kwargs: None)
-    assert window(deployment_models(runtime, adapter="claude").served()) == DEFAULT_CONTEXT_WINDOW
+    assert window(served) == "65536"
+    assert window(served.with_env_limits({"REEF_CONTEXT_WINDOW": "16384"})) == "16384"
+    assert window(deployment_models(runtime, adapter="claude").served()) == str(DEFAULT_CONTEXT_WINDOW)
 
 
 def test_unknown_api_is_refused() -> None:

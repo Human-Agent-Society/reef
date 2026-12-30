@@ -88,7 +88,7 @@ def test_claude_writes_the_binding_env_only_beside_the_binding_token() -> None:
         "ANTHROPIC_AUTH_TOKEN": "k-bound",
         "ANTHROPIC_BASE_URL": "http://127.0.0.1:8900",
         "ANTHROPIC_MODEL": "served",
-        "CLAUDE_CODE_MAX_CONTEXT_TOKENS": DEFAULT_CONTEXT_WINDOW,
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(DEFAULT_CONTEXT_WINDOW),
     }
 
 
@@ -97,7 +97,7 @@ def test_claude_binding_wins_the_context_window_over_the_tree() -> None:
         "claude", config({"env": {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "100000"}}), bound=True, api="anthropic"
     )
     env = json.loads(files["claude/settings.json"])["env"]
-    assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == DEFAULT_CONTEXT_WINDOW
+    assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == str(DEFAULT_CONTEXT_WINDOW)
 
 
 @pytest.mark.parametrize(

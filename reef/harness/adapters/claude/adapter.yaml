@@ -60,7 +60,7 @@ model:
           ANTHROPIC_BASE_URL: "{base_url}"
           ANTHROPIC_AUTH_TOKEN: "{api_key}"
           ANTHROPIC_MODEL: "{model}"
-          CLAUDE_CODE_MAX_CONTEXT_TOKENS: "{context_window}"
+          CLAUDE_CODE_MAX_CONTEXT_TOKENS: "{context_window_text}"
 # How the agent runs: one evaluation run in a root of its own (the command, and variables
 # beside the dirs), and on a person's machine a layer over the person's own configuration.
 run:
