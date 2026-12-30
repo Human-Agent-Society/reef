@@ -160,6 +160,50 @@ def test_an_invalid_upload_is_refused_and_stores_nothing(tmp_path):
     served(dispatcher, check)
 
 
+def test_non_finite_numbers_and_nul_are_refused_at_the_data_routes(tmp_path):
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+
+    async def upload(client: TestClient, lines: bytes, metadata: dict | None = None):
+        return await client.post(
+            f"{DATA}/trajectories",
+            headers={**HEADERS, "Content-Type": "application/x-ndjson"},
+            params={"metadata": json.dumps(metadata or {"kind": "trajectory", "scenarios": {"s": "train"}})},
+            data=lines,
+        )
+
+    async def check(client: TestClient) -> None:
+        assert (await upload_trajectories(client, AUTH, "plain")).status == 201
+        for number in (float("nan"), float("inf"), float("-inf")):
+            document = {**atif("bad"), "extra": {"reef": {"reward": number}}}
+            response = await upload(client, (json.dumps(document) + "\n").encode())
+            assert response.status == 400, (number, await response.text())
+            metadata = {"kind": "trajectory", "scenarios": {"s": "train"}, "score": number}
+            response = await upload(client, trajectory_lines("bad"), metadata)
+            assert response.status == 400, (number, await response.text())
+            patch = {"ids": ["plain"], "patch": {"note": number}}
+            response = await client.post(f"{DATA}/metadata", headers=HEADERS, json=patch)
+            assert response.status == 400, (number, await response.text())
+        for metadata in (
+            {"kind": "trajectory", "scenarios": {"s": "train"}, "note": "a\0b"},
+            {"kind": "trajectory", "scenarios": {"s\0": "train"}},
+        ):
+            response = await upload(client, trajectory_lines("bad"), metadata)
+            assert response.status == 400, (metadata, await response.text())
+        response = await upload(client, (json.dumps(atif("t\0")) + "\n").encode())
+        assert response.status == 400, await response.text()
+        response = await client.post(
+            f"{DATA}/metadata", headers=HEADERS, json={"ids": ["plain"], "patch": {"note": "a\0b"}}
+        )
+        assert response.status == 400, await response.text()
+        assert (await client.get(f"{DATA}/a%00b", headers=HEADERS)).status == 404
+        listing = await (await client.get(f"{DATA}?content=1", headers=HEADERS)).text()
+        assert "\0" not in listing
+        assert json.loads(listing, parse_constant=lambda name: (_ for _ in ()).throw(ValueError(name)))
+        assert [item["id"] for item in (await (await client.get(DATA, headers=HEADERS)).json())["items"]] == ["plain"]
+
+    served(dispatcher, check)
+
+
 def test_an_item_that_leaves_a_scenario_leaves_its_samples_and_the_item_stays(tmp_path):
     dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
