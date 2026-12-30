@@ -263,7 +263,7 @@ def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportReq
 
 
 def item_archive(
-    data: DataAccess, owner: str, item_id: str, directory: Path, *, name: str | None = None
+    data: DataAccess, owner: str, item_id: str, directory: Path, *, name: str | None = None, reference: bool = False
 ) -> tuple[Path, str]:
     """Write the archive of the item ``item_id`` of ``owner`` into ``directory``; return its file and media type.
 
@@ -272,7 +272,7 @@ def item_archive(
     ``ItemNotFoundError`` for an unknown ID.
     """
     store = data.require_store()
-    item = store.read(owner, item_id)
+    item = store.read_reference(owner, item_id) if reference else store.read(owner, item_id)
     if item is None:
         raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
     if name is None:

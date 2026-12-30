@@ -1314,6 +1314,11 @@ Retry failed rollouts
 Runs the rollouts that failed without a score again. Earlier calls and attempt counts stay. When the evaluation ends,
 the activation rule of the scenario applies.
 
+A retry uses the pinned task files when the evaluation recorded their digest. Otherwise it uses the current
+task by name. If the deployment manages retention and archived the task on this scenario's ``eval`` split, the
+retry can read the version at archival. That version can differ from the first attempt's files. The task stays
+out of new evaluations and training.
+
 **Request:** JSON body, which you can leave out:
 
 .. container:: config
