@@ -7,7 +7,6 @@ A training component renders the steps into the tokens that it trains (``reef.co
 
 from __future__ import annotations
 
-import itertools
 import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
@@ -244,7 +243,7 @@ class TrajectoryBuilder:
                 shared = asked
             else:
                 # The client resent the whole reply, for example without its reasoning: keep the first copy.
-                shared = asked + resent
+                shared = max(matched, asked + resent)
         self.entries.extend(message_entry(message, provider, copied=True) for message in request[shared:])
         if reason is not None:
             responses = [message for message in responses if has_output(message)]
@@ -361,22 +360,27 @@ def resent_reply_length(
 ) -> int:
     """The number of agent messages at the start of ``following`` that resend the reply ``replies``, or 0.
 
-    They resend it when they hold text or a tool call, their text is a prefix of the reply's text (but for white
-    space at its end) and their tool calls are the reply's first ones. The other fields, such as reasoning, do not
-    count, because a client can leave them out of a reply that it kept."""
-    resent = list(
-        itertools.takewhile(
-            lambda message: all(element.get("source") == "agent" for element in atif_form(message, provider)),
-            following,
-        )
-    )
-    if not replies or not resent:
+    They resend it when their text is a prefix of the reply's text (but for white space at its end) and their tool
+    calls are the reply's first ones. They end where they hold the whole reply, so that a later agent message is no
+    part of it. A resend holds text or a tool call, unless the reply has neither: then one empty message resends it.
+    The other fields, such as reasoning, do not count, because a client can leave them out of a reply that it kept."""
+    if not replies:
         return 0
-    text, calls = said(resent, provider)
     whole_text, whole_calls = said(replies, provider)
-    if not (text or calls) or not whole_text.startswith(text.rstrip()) or whole_calls[: len(calls)] != calls:
-        return 0
-    return len(resent)
+    text = ""
+    calls: list[str] = []
+    count = 0
+    for message in following:
+        if any(element.get("source") != "agent" for element in atif_form(message, provider)):
+            break
+        more_text, more_calls = said([message], provider)
+        text, calls = text + more_text, calls + more_calls
+        if not whole_text.startswith(text.rstrip()) or whole_calls[: len(calls)] != calls:
+            return 0
+        count += 1
+        if text.rstrip() == whole_text.rstrip() and calls == whole_calls:
+            return count
+    return count if text or calls else 0
 
 
 def has_output(message: Mapping[str, Any]) -> bool:

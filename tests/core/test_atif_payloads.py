@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -520,6 +521,53 @@ def test_a_trajectory_holds_once_an_anthropic_reply_that_the_agent_resends_witho
     assert agent[0]["tool_calls"] == [{"tool_call_id": "call-1", "function_name": "inspect", "arguments": {"x": 1}}]
     assert agent[0]["observation"]["results"][0]["content"] == "ok"
     Trajectory.model_validate(trajectory)
+
+
+@pytest.mark.parametrize("content", ["4", ""])
+def test_a_trajectory_holds_once_a_reply_that_another_agent_message_follows(content: str) -> None:
+    """The client leaves out the reasoning. With no content, the reply was its reasoning alone."""
+    question = {"role": "user", "content": "2+2?"}
+    reply = {"role": "assistant", "content": content, "reasoning_content": "two and two"}
+    resent = {"role": "assistant", "content": content}
+    note = {"role": "assistant", "content": "A note"}
+    payloads = (
+        {"messages": [question], "response": {"choices": [{"message": reply}]}},
+        {
+            "messages": [question, resent, note, {"role": "user", "content": "Sure?"}],
+            "response": {"choices": [{"message": {"role": "assistant", "content": "Yes"}}]},
+        },
+    )
+    records = [
+        AgentRecord(f"r{index}", "s", RequestType.INFERENCE, payload, float(index))
+        for index, payload in enumerate(payloads)
+    ]
+    trajectory = make_trajectory(records).trajectory
+    agent = [step for step in trajectory["steps"] if step["source"] == "agent"]
+    assert [step["message"] for step in agent] == [content, "A note", "Yes"]
+    assert [bool(step.get("is_copied_context")) for step in agent] == [False, True, False]
+
+
+def test_a_trajectory_holds_once_each_item_of_a_responses_reply_that_the_agent_resends() -> None:
+    question = {"type": "message", "role": "user", "content": "Patch"}
+    output = [
+        {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Hm"}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Now"}]},
+        {"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"},
+        {"type": "custom_tool_call", "call_id": "c2", "name": "apply_patch", "input": "*** Begin Patch"},
+    ]
+    done = [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}]}]
+    payloads = (
+        {"input": [question], "response": {"object": "response", "status": "completed", "output": output}},
+        {"input": [question, *output], "response": {"object": "response", "status": "completed", "output": done}},
+    )
+    records = [
+        AgentRecord(f"r{index}", "s", RequestType.INFERENCE, payload, float(index))
+        for index, payload in enumerate(payloads)
+    ]
+    steps = make_trajectory(records).trajectory["steps"]
+    assert json.dumps(steps).count("*** Begin Patch") == json.dumps(
+        make_trajectory(records[:1]).trajectory["steps"]
+    ).count("*** Begin Patch")
 
 
 def test_a_trajectory_keeps_a_different_resend_of_a_reply_as_copied_context() -> None:
