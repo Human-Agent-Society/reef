@@ -8,8 +8,8 @@ from dataclasses import replace
 import pytest
 from tests.support.conversations import conversation, turn
 
-from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory import index as trajectory_index
+from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import (
     MAX_KEPT_IDENTITIES,
     CallKey,
@@ -245,7 +245,7 @@ def test_trajectory_hash_is_computed_once_for_repeated_tools(monkeypatch: pytest
 
     # Deep tool definitions beyond pickle's recursion limit still produce the same key without crashing.
     nested: dict[str, object] = {}
-    for _ in range(1200):
+    for _ in range(6000):
         nested = {"a": nested}
     deep_payload = {"messages": [USER], "tools": [nested]}
     values = RequestValues()
