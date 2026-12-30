@@ -2758,6 +2758,9 @@ def test_continuing_an_input_plan_cannot_reset_the_recipe_schedule(tmp_path, sta
     job, directory = first_job(tmp_path)
     job = replace(job, parameters={**parameters("sft", WARMUP), "resume_step": 1})
     if updates is None:
+        terminal = replace(job, parameters={**job.parameters, "resume_step": 2})
+        assert stack.component.run(terminal, directory)["trained_steps"] == 2
+        assert not stack.component.saved(directory)
         with pytest.raises(ValueError, match="original recipe"):
             stack.component.run(job, directory)
         assert not stack.group.train_calls

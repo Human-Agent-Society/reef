@@ -318,7 +318,10 @@ class CheckpointStorage:
             yield plan
 
     def check_rollout_owner(self, job_id: str, rollout_id: int) -> bool:
-        """Return whether this rollout has a complete record for the job. Reject a conflicting record."""
+        return self.completed_record(job_id, rollout_id) is not None
+
+    def completed_record(self, job_id: str, rollout_id: int) -> dict[str, Any] | None:
+        """Return the job's published record, rejecting a conflicting owner or rollout."""
         path = self._record_path(rollout_id)
         if (
             self.meta_root.is_symlink()
@@ -329,11 +332,11 @@ class CheckpointStorage:
             raise CheckpointStorageError(f"checkpoint record is unsafe: {path}")
         record = read_json(path)
         if record is None:
-            return False
+            return None
         self._validate_record(record)
         if (record["job_id"], record["rollout_id"], record["status"]) != (job_id, rollout_id, "COMPLETE"):
             raise CheckpointStorageError(f"checkpoint record has the wrong owner or rollout: {path}")
-        return True
+        return record
 
     def checked_assets(self, rollout_id: int) -> tuple[Path, ...]:
         """Require the export, actor and any critic due at this save."""
@@ -372,19 +375,20 @@ class CheckpointStorage:
     def finish_saved(self, receipt: Mapping[str, Any]) -> None:
         """Finish catalog publication before capacity checks classify the saved pair as unowned."""
         rollout_id, job_id = receipt["rollout_id"], receipt["job_id"]
-        if (
-            type(rollout_id) is not int
-            or rollout_id < 0
-            or not isinstance(job_id, str)
-            or not re.fullmatch(r"[A-Za-z0-9_-]+", job_id)
-        ):
-            raise CheckpointStorageError("invalid save receipt identity")
+        self.validate_identity(job_id, rollout_id)
         if receipt["has_optimizer_state"] is not self._saves_optimizer or receipt["assets"] != self.saved_assets(
             rollout_id
         ):
             raise CheckpointStorageError("checkpoint assets disagree with the save receipt")
-        if not self.check_rollout_owner(job_id, rollout_id):
+        record = self.completed_record(job_id, rollout_id)
+        if record is None:
             self.complete(job_id, rollout_id, reward=receipt["reward"], schedule_state=receipt["schedule_state"])
+        elif (
+            record.get("has_optimizer_state") is not receipt["has_optimizer_state"]
+            or record.get("schedule_state") != receipt["schedule_state"]
+            or record.get("reward") != receipt["reward"]
+        ):
+            raise CheckpointStorageError("published checkpoint disagrees with the save receipt")
         self.receipt_path.unlink()
         fsync_dir(self.meta_root)
 
@@ -397,6 +401,7 @@ class CheckpointStorage:
         schedule_state: Mapping[str, Any] | None = None,
     ) -> None:
         assets = self.checked_assets(rollout_id)
+        published = self.completed_record(job_id, rollout_id)
         # The first asset is the HF export. Each native checkpoint owns its own scheduler.
         samples = {}
         for iteration in assets[1:]:
@@ -414,6 +419,10 @@ class CheckpointStorage:
                     fsync_dir(iteration)
                     fsync_dir(pending.parent)
                 samples[iteration.parent.name] = count
+        # A crash after publication can leave the job without its rollout entry. The next
+        # driver's optimizer policy describes future saves, never the checkpoint it loaded.
+        if published is not None:
+            return
         pair_bytes = sum(self._measure(path) for path in assets)
         previous = (read_json(self.estimate_path) or {}).get("bytes", 0)
         previous = previous if isinstance(previous, int) else 0
@@ -429,7 +438,11 @@ class CheckpointStorage:
                 "reward": _finite_or_none(reward),
                 # The next job's workers load the optimizer state only from a checkpoint that holds it.
                 "has_optimizer_state": self._saves_optimizer,
-                **({"scheduler_samples": samples, "schedule_state": schedule_state} if samples else {}),
+                **(
+                    {"scheduler_samples": samples, "schedule_state": schedule_state}
+                    if samples or schedule_state is not None
+                    else {}
+                ),
             },
         )
 
@@ -545,13 +558,21 @@ class CheckpointStorage:
                 errors.append(f"invalid checkpoint catalog record {path.name}: {exc}")
         return records, errors
 
+    @staticmethod
+    def validate_identity(job_id: object, rollout_id: object) -> None:
+        if (
+            type(rollout_id) is not int
+            or rollout_id < 0
+            or not isinstance(job_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", job_id)
+        ):
+            raise CheckpointStorageError("checkpoint record has invalid identity")
+
     def _validate_record(self, record: Mapping[str, Any], *, deleting: bool = False) -> None:
         if record.get("version") != 1 or record.get("status") not in {"COMPLETE", "DELETING"}:
             raise CheckpointStorageError("unsupported checkpoint record")
         rollout_id, job_id = record.get("rollout_id"), record.get("job_id")
-        valid_rollout = isinstance(rollout_id, int) and not isinstance(rollout_id, bool) and rollout_id >= 0
-        if not valid_rollout or not isinstance(job_id, str) or re.fullmatch(r"[A-Za-z0-9_-]+", job_id) is None:
-            raise CheckpointStorageError("checkpoint record has invalid identity")
+        self.validate_identity(job_id, rollout_id)
         size = record.get("bytes")
         if not isinstance(size, int) or isinstance(size, bool) or size < 0:
             raise CheckpointStorageError("checkpoint record has invalid byte count")

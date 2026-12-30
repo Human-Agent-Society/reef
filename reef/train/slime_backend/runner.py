@@ -357,6 +357,14 @@ class SlimeJobRunner(SlimeJobs):
             return {**prepared.metrics, **rollout_metrics, "trained_steps": 0}
         algorithm = self.algorithm
         algorithm.validate_payload(payload)
+        step_count = len(payload["external_step_sizes"])
+        interval = parameters.save_interval or step_count
+        done = saved[-1].step if saved else parameters.resume_step
+        if done > step_count:
+            raise ValueError(f"resume_step {done} exceeds the plan of {step_count} batches")
+        if done == step_count:
+            self.job_trained_steps = done
+            return {**prepared.metrics, **rollout_metrics, "trained_steps": done}
         if saved:
             # A resumed job continues after its last saved checkpoint, with that checkpoint's schedule progress.
             schedule_state = SlimeStart.read(Path(saved[-1].path)).schedule_state
@@ -368,41 +376,34 @@ class SlimeJobRunner(SlimeJobs):
                 raise ValueError("resume_step requires the original recipe schedule progress")
         if schedule_state is not None and self.args.decoupled_lr is not None:
             raise RuntimeError("a job's learning_rate_schedule cannot drive --decoupled-lr parameter groups")
-        step_count = len(payload["external_step_sizes"])
-        interval = parameters.save_interval or step_count
-        done = saved[-1].step if saved else parameters.resume_step
-        if done > step_count:
-            raise ValueError(f"resume_step {done} exceeds the plan of {step_count} batches")
         # Keep the original checkpoint boundaries even when the cursor falls inside an interval.
         runs = [
             (max(first, done), min(first + interval, step_count))
             for first in range(done - done % interval, step_count, interval)
-            if done < step_count
         ]
         # Reuse the same step boundaries for preflight and training. A single rollout needs no index.
         offsets = list(accumulate(payload["external_step_sizes"], initial=0)) if len(runs) > 1 else None
-        if runs:
-            if self.loaded_rollout_id is None and done and self.critic_only_steps and start.next_rollout_id is None:
-                raise ValueError("resume_step with critic warm-up requires the saved rollout position")
-            if type(algorithm).build_rollout_data is SlimeAlgorithm.build_rollout_data:
-                # The policy builder preserves the rows and their token lengths.
-                projection = {
-                    "rollout_ids": payload["rollout_ids"],
-                    "external_step_sizes": payload["external_step_sizes"],
-                }
-                if self.batch_processor.args.use_dynamic_batch_size:
-                    projection["tokens"] = [row[1] for row in payload["samples"]]
-                self.batch_processor.check_external_steps(projection, done)
-            else:
-                # A custom builder can change the projected rows. Use the same payload slices as training.
-                for first, last in runs:
-                    steps = slime_payload_steps(payload, first, last, rollout_offsets=offsets)
-                    self.batch_processor.check_external_steps(
-                        to_slime_rollout_data(steps, algorithm), 0, step_offset=first
-                    )
-            # Warm-up counts rollouts. Neither input batches nor successful updates determine their number.
-            if self.loaded_rollout_id is None and start.next_rollout_id is not None:
-                self.next_rollout_id = start.next_rollout_id
+        if self.loaded_rollout_id is None and done and self.critic_only_steps and start.next_rollout_id is None:
+            raise ValueError("resume_step with critic warm-up requires the saved rollout position")
+        if type(algorithm).build_rollout_data is SlimeAlgorithm.build_rollout_data:
+            # The policy builder preserves the rows and their token lengths.
+            projection = {
+                "rollout_ids": payload["rollout_ids"],
+                "external_step_sizes": payload["external_step_sizes"],
+            }
+            if self.batch_processor.args.use_dynamic_batch_size:
+                projection["tokens"] = [row[1] for row in payload["samples"]]
+            self.batch_processor.check_external_steps(projection, done)
+        else:
+            # A custom builder can change the projected rows. Use the same payload slices as training.
+            for first, last in runs:
+                steps = slime_payload_steps(payload, first, last, rollout_offsets=offsets)
+                self.batch_processor.check_external_steps(
+                    to_slime_rollout_data(steps, algorithm), 0, step_offset=first
+                )
+        # Warm-up counts rollouts. Neither input batches nor successful updates determine their number.
+        if self.loaded_rollout_id is None and start.next_rollout_id is not None:
+            self.next_rollout_id = start.next_rollout_id
         metrics: dict[str, Any] = {**prepared.metrics, **rollout_metrics}
         self.job_trained_steps = done
         try:

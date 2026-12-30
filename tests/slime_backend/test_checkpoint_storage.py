@@ -127,6 +127,9 @@ def test_a_record_says_whether_its_checkpoint_holds_the_optimizer_state(tmp_path
     storage = _storage(tmp_path, saves_optimizer=saves_optimizer)
     assert checkpoint_storage.checkpoint_has_optimizer_state(storage.megatron_root, 0) is None
     _complete(storage, 0)
+    # The driver died before recording the rollout. A new save policy only applies to future saves.
+    restarted = _storage(tmp_path, saves_optimizer=not saves_optimizer)
+    restarted.complete("job-0", 0, reward=None)
     assert checkpoint_storage.checkpoint_has_optimizer_state(storage.megatron_root, 0) is saves_optimizer
 
     # A record written before records kept the field stays valid and cannot say.
@@ -724,6 +727,14 @@ def test_recovery_checks_the_save_receipt_before_admitting_another_rollout(
             storage.record_saved("job", 1, reward=0.75, schedule_state=None)
 
     restarted = _storage(tmp_path, critic=True)
+    if failure == "lost acknowledgment":
+        record_path = storage._record_path(1)
+        record = durable_io.read_json(record_path)
+        for change in ({"has_optimizer_state": False}, {"schedule_state": {"completed_steps": 1}}):
+            durable_io.write_json(record_path, {**record, **change})
+            with pytest.raises(CheckpointStorageError, match="receipt"):
+                restarted.validate_capacity()
+        durable_io.write_json(record_path, record)
     if failure == "tracker":
         tracker = actor.parent / checkpoint_storage.MEGATRON_TRACKER
         tracker.write_text("2")
