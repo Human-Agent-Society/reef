@@ -627,6 +627,11 @@ def test_an_import_the_scenario_cannot_take_reads_nothing(tmp_path) -> None:
         with pytest.raises(ScenarioNotFoundError):
             imports.import_source(value, "other", None, "mem://model")
         assert reader.read == []
+        # A new scenario from an item checks the component before it reads the item or its source: the item
+        # does not exist, and the component error still comes first.
+        with pytest.raises(ValueError, match="has no component 'wieghts'"):
+            imports.item_start(value, "acme", "wieghts", "missing")
+        assert reader.read == []
         assert imports.import_source(value, "math", None, "mem://model")["scenario"] == "math"
         assert reader.read == ["mem://model"]
     finally:
