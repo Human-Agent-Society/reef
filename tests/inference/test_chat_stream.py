@@ -194,3 +194,32 @@ def test_sse_frame_writes_one_data_line_in_the_form_that_its_caller_asks_for(
 def test_a_frame_named_by_its_type_keeps_its_event_line_when_the_type_is_null(writer, expected: bytes) -> None:
     # Both writers format the type as text, as they did before ``sse_frame``: no frame loses its event line.
     assert writer({"type": None}) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("streamed", "completed", "fails"),
+    [
+        ("I will read.\n\n\n", "I will read.\n\n", False),
+        ("I will read.\n\n", "I will read.\n", False),
+        ("BeforeAfter", "Before", True),
+        ("I will read. Later\n", "I will read.\n", True),
+    ],
+    ids=["extra-newline-between-calls", "completed-keeps-newline", "divergent-after-call", "divergent-before-call"],
+)
+def test_the_relay_accepts_outer_whitespace_when_completed_text_keeps_its_trailing_breaks(
+    streamed, completed, fails
+) -> None:
+    # A stream can emit the newline between parallel tool calls after the sentence's own trailing breaks.
+    # The completed parse keeps those breaks, so only outer whitespace may differ.
+    relay = ChatStreamRelay(_OpenAIChunkWriter("chat", model="model", created=0, include_usage=False), None)
+    assert relay.piece("text", streamed)
+    call = {"id": "call-1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+    message = {"content": completed, "tool_calls": [call, {**call, "id": "call-2"}]}
+    if fails:
+        with pytest.raises(ValueError, match="streamed text differs"):
+            relay.reconcile(message)
+        return
+    events = [json.loads(frame.decode().removeprefix("data: ")) for frame in relay.reconcile(message)]
+    deltas = [event["choices"][0]["delta"] for event in events]
+    assert "".join(delta.get("content") or "" for delta in deltas) == ""
