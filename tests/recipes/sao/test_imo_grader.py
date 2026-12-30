@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[3] / "recipes/sao/examples/imo_answerben
 GRADERS = [ROOT / "harness/grader.py", *sorted(ROOT.glob("harbor/*/tests/grade.py"))]
 
 
-def _load(path: Path):
+def load_grader(path: Path):
     spec = importlib.util.spec_from_file_location("imo_grader", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -21,7 +21,7 @@ def _load(path: Path):
 
 @pytest.mark.parametrize("path", GRADERS, ids=lambda path: str(path.relative_to(ROOT)))
 def test_latex_powers_are_not_xor(path):
-    module = _load(path)
+    module = load_grader(path)
     assert module.answers_equal("8", "2^3")
     assert module.answers_equal("8", "2^{3}")
     assert module.answers_equal("0.25", "2^{-2}")
@@ -31,7 +31,7 @@ def test_latex_powers_are_not_xor(path):
 
 @pytest.mark.parametrize("path", GRADERS, ids=lambda path: str(path.relative_to(ROOT)))
 def test_answer_arithmetic_is_evaluated(path):
-    module = _load(path)
+    module = load_grader(path)
     assert module._latex_to_float(r"\frac{3}{4}") == pytest.approx(0.75)
     assert module._latex_to_float(r"\sqrt{16}") == pytest.approx(4.0)
     assert module._latex_to_float(r"2\pi") == pytest.approx(6.283185307179586)
@@ -60,15 +60,23 @@ def test_answer_arithmetic_is_evaluated(path):
     ],
 )
 def test_code_in_an_answer_is_not_run(path, answer):
-    module = _load(path)
+    module = load_grader(path)
     assert module._latex_to_float(answer) is None
     assert not module.answers_equal(r"$\frac{1}{2}$", answer)
     assert not Path("/tmp/reef-3323-grader-pwned").exists()
 
 
 @pytest.mark.parametrize("path", GRADERS, ids=lambda path: str(path.relative_to(ROOT)))
+def test_a_large_exponent_with_a_small_value_is_evaluated(path):
+    module = load_grader(path)
+    assert module.answers_equal("1", "1^100001")
+    assert module.answers_equal("-1", "(-1)^100001")
+    assert module.answers_equal("1", "2^60000/2^60000")
+
+
+@pytest.mark.parametrize("path", GRADERS, ids=lambda path: str(path.relative_to(ROOT)))
 def test_braced_tower_of_powers_gives_no_value(path):
-    module = _load(path)
+    module = load_grader(path)
     assert module._latex_to_float(r"9^{9^{9}}") is None
 
 
