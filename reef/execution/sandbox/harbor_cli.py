@@ -72,8 +72,11 @@ def harbor_command(
 def harbor_environment() -> dict[str, str]:
     """The environment variables of a ``harbor run`` child: those of this process, so that the credentials of the
     sandbox provider reach Harbor, and the switch of Harbor's command line to plain tracebacks. Without the switch,
-    an error is drawn in a box around each source line, and ``failure_output`` keeps mostly the box."""
-    return dict(os.environ) | {"TYPER_STANDARD_TRACEBACK": "1"}
+    an error is drawn in a box around each source line, and ``failure_output`` keeps mostly the box. Harbor's
+    telemetry is off unless the operator's environment already names ``HARBOR_TELEMETRY``."""
+    environment = dict(os.environ) | {"TYPER_STANDARD_TRACEBACK": "1"}
+    environment.setdefault("HARBOR_TELEMETRY", "0")
+    return environment
 
 
 #: The characters of each stream that ``failure_output`` keeps.
