@@ -12,6 +12,7 @@ from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import (
     RenderedTrajectory,
     TeacherRequest,
+    normalize_messages_for_template,
     render_job_data,
     render_trajectory,
     rendered_job_data,
@@ -137,6 +138,39 @@ def test_a_template_that_drops_earlier_turns_trains_each_turn_as_its_call_render
     assert (first.tokens, first.loss_mask) == ([2, 213, 9, 197], [1])
     assert second.tokens == [2, 213, 2, 214, 9, 198, 9, 199]
     assert second.loss_mask == [1, 0, 1]
+
+
+def test_leading_system_and_developer_messages_train_as_the_one_system_message_that_was_served() -> None:
+    # A client may send both a system and a developer message, and the served prompt folds them into one, so a
+    # template that refuses a later system message still renders the sample.
+    (folded,) = render_trajectory(
+        CharTemplate(),
+        trajectory(
+            step("system", "Be brief."),
+            step("developer", "Answer in French."),
+            step("user", "q"),
+            step("agent", "a"),
+        ),
+    )
+    (served,) = render_trajectory(
+        CharTemplate(),
+        trajectory(step("system", "Be brief.\n\nAnswer in French."), step("user", "q"), step("agent", "a")),
+    )
+    assert folded.tokens == served.tokens
+    assert folded.loss_mask == served.loss_mask
+
+
+def test_normalize_messages_for_template_folds_the_leading_system_messages() -> None:
+    assert normalize_messages_for_template(
+        [
+            {"role": "system", "content": "Be brief."},
+            {"role": "developer", "content": "Answer in French."},
+            {"role": "user", "content": "hello"},
+        ]
+    ) == [
+        {"role": "system", "content": "Be brief.\n\nAnswer in French."},
+        {"role": "user", "content": "hello"},
+    ]
 
 
 def test_a_template_that_rewrites_a_turns_own_prompt_is_refused() -> None:
