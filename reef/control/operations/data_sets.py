@@ -11,6 +11,7 @@ from typing import Any
 from reef.control.data_access import DataAccess
 from reef.control.operations.data import KINDS, Use, check_uses, item_json, new_use, sync_touched, using_scenarios
 from reef.core.work.data import ITEM_KINDS, MAX_QUERY_LIMIT, check_owner
+from reef.storage.data.deleted_items import ItemLifecycle
 from reef.storage.data.items import DeletedItem, ItemNotFoundError
 from reef.storage.data.sets import SetNotFoundError
 from reef.storage.data.store import DELETED_ITEM_TTL_SECONDS
@@ -132,13 +133,13 @@ def delete_stored_set(
     return {"owner": owner, "kind": kind, "name": name, "deleted": True}
 
 
-def deleted_item_json(deleted: DeletedItem) -> dict[str, Any]:
+def deleted_item_json(deleted: DeletedItem, policy: ItemLifecycle | None = None) -> dict[str, Any]:
     """A deleted item as JSON: ``item_json`` of its item without content, and ``deleted_at`` and ``purge_at``, in
     seconds since the epoch."""
     return {
         **item_json(deleted.item, content=False),
         "deleted_at": deleted.deleted_at,
-        "purge_at": deleted.deleted_at + DELETED_ITEM_TTL_SECONDS,
+        "purge_at": policy.purge_at(deleted) if policy else deleted.deleted_at + DELETED_ITEM_TTL_SECONDS,
     }
 
 
@@ -150,12 +151,11 @@ def deleted_listing(
     page, or null after the last item."""
     if kind is not None and kind not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(ITEM_KINDS)}, got {kind!r}")
-    found = data.require_store().deleted_items.page(
-        owner, kind=None if kind is None else KINDS[kind], before=before, limit=limit
-    )
+    inactive = data.require_store().deleted_items
+    found = inactive.page(owner, kind=None if kind is None else KINDS[kind], before=before, limit=limit)
     return {
         "owner": owner,
-        "items": [deleted_item_json(deleted) for deleted in found],
+        "items": [deleted_item_json(deleted, inactive.lifecycle) for deleted in found],
         "next": found[-1].item.sequence if len(found) == limit else None,
     }
 

@@ -11,6 +11,7 @@ from sqlalchemy.engine import RowMapping
 from reef.core.records_types import RecordLoss
 from reef.core.work.data import check_owner
 from reef.storage.data.record_retention import RecordRetentionStore
+from reef.storage.sql.data.compaction import SegmentCompaction
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.schema import node_of_scenario_call
 from reef.storage.sql.data.trajectory_nodes import EvictionSizes
@@ -31,17 +32,26 @@ class RecordRetention(RecordRetentionStore):
 
     def __init__(self, database: SQLDataDatabase) -> None:
         self.database = database
+        self.archive = False
+
+    def use_segment_archive(self) -> None:
+        self.archive = True
 
     def prune(self, max_bytes: int) -> int:
+        if self.archive:
+            SegmentCompaction(self.database).archive_records(max_bytes)
+            return 0
         items, nodes = self.database.items_table, self.database.nodes_table
         # An evaluation call is not pruned, so neither its row nor its node counts. Its node is in a scope of its own
         # (``record_link_scope``), so no node of an inference record needs it. Both counts read the rows of a partial
         # index (``data_item_of_inference``, ``data_record_node_scenario_bytes``).
         with self.database.transaction(read_only=True) as connection:
             held = connection.execute(
-                select(func.coalesce(func.sum(func.length(items.c.content_json)), 0)).where(
-                    self.database.is_inference()
-                )
+                select(
+                    func.coalesce(
+                        func.sum(func.coalesce(func.length(items.c.content_json), items.c.segment_length)), 0
+                    )
+                ).where(self.database.is_inference())
             ).scalar_one()
             held += connection.execute(
                 select(func.coalesce(func.sum(nodes.c.body_bytes), 0)).where(node_of_scenario_call(nodes))
@@ -59,7 +69,9 @@ class RecordRetention(RecordRetentionStore):
                             items.c.item_id,
                             items.c.message_field,
                             items.c.metadata_json,
-                            func.coalesce(func.length(items.c.content_json), 0).label("body_bytes"),
+                            func.coalesce(func.length(items.c.content_json), items.c.segment_length, 0).label(
+                                "body_bytes"
+                            ),
                         )
                         .where(self.database.is_inference(), items.c.sequence > after)
                         .order_by(items.c.sequence)

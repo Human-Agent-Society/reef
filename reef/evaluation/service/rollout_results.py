@@ -106,6 +106,18 @@ def failed_attempt(message: str, attempt: int, cause: str, *, retry: bool | None
     return ItemAttemptFailedError(error, {FAILURE_CAUSE_METADATA: {"attempt": attempt, "cause": cause}})
 
 
+def format_reward_diagnostics(rewards: Mapping[str, object]) -> str:
+    """Render reward names and values without letting an oversized integer break the failure message."""
+    parts: list[str] = []
+    for name, value in rewards.items():
+        try:
+            rendered = repr(value)
+        except (ValueError, OverflowError):
+            rendered = f"<{type(value).__name__} too large to format>"
+        parts.append(f"{name!r}: {rendered}")
+    return "{" + ", ".join(parts) + "}"
+
+
 def trial_result(
     attempt: int, runner: TaskRolloutRunner, result: TaskRollout, calls: RolloutCalls, exception_type: str | None
 ) -> RolloutResult:
@@ -163,7 +175,11 @@ def trial_result(
     if missing_primary_reward and missing_reward is not None:
         raise failed_attempt(missing_reward, attempt, "verifier_failed")
     if result.reward is None and not result.error:
-        raise failed_attempt(f"the verifier gave no finite reward: {dict(result.rewards)}", attempt, "verifier_failed")
+        raise failed_attempt(
+            f"the verifier gave no finite reward: {format_reward_diagnostics(result.rewards)}",
+            attempt,
+            "verifier_failed",
+        )
     score = runner.rollout_score(result)
     if score.is_failed:
         if CAUSE_ACTIONS[trial_cause] == "retry":
