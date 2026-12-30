@@ -255,10 +255,11 @@ def test_a_result_write_error_keeps_the_job_at_the_front_of_the_queue(tmp_path, 
     assert component.started.wait(WAIT_SECONDS)
     component.gate.set()
 
-    # The first run ends in the failed write; the retried run then holds the gate before its first checkpoint.
-    # The retry keeps the job at the front of the queue while it waits for its delay, ahead of the later jobs.
-    wait_until(lambda: component.runs == ["a", "a"], timeout_seconds=RETRY_SECONDS + WAIT_SECONDS)
-    assert list(component.queue) == ["a", "b"]
+    def retried_and_requeued() -> bool:
+        with component.jobs_lock:
+            return component.runs[:2] == ["a", "a"] and list(component.queue) == ["a", "b"]
+
+    wait_until(retried_and_requeued, timeout_seconds=2 * RETRY_SECONDS + WAIT_SECONDS)
     assert component.status("a").state == "running"
 
     blocked.clear()

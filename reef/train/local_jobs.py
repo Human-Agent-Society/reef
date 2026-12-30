@@ -291,10 +291,10 @@ class LocalJobComponent(TrainingComponent):
                     continue
             try:
                 self.run_job(job_id)
-            except Exception as exc:
+            except OSError as exc:
                 self.retry_job(job_id, exc)
 
-    def retry_job(self, job_id: str, exc: Exception, *, wait_first: bool = False) -> None:
+    def retry_job(self, job_id: str, exc: OSError, *, wait_first: bool = False) -> None:
         """Put a job whose result could not be written back in the queue, after a short delay.
 
         The job runs again from its checkpoints once the error clears, and the other jobs wait no longer than this
@@ -307,20 +307,20 @@ class LocalJobComponent(TrainingComponent):
             if self.closed:
                 return
             if wait_first:
-                self.jobs_lock.wait(RETRY_SECONDS)
+                self.jobs_lock.wait_for(lambda: self.closed, timeout=RETRY_SECONDS)
                 if not self.closed:
                     self.queue.appendleft(job_id)
                     self.jobs_lock.notify_all()
             else:
                 self.queue.appendleft(job_id)
                 self.jobs_lock.notify_all()
-                self.jobs_lock.wait(RETRY_SECONDS)
+                self.jobs_lock.wait_for(lambda: self.closed, timeout=RETRY_SECONDS)
 
     def run_job_with_retry(self, job_id: str) -> None:
         """Run a job of a component with ``concurrent_jobs``; a failed result write runs it again after a delay."""
         try:
             self.run_job(job_id)
-        except Exception as exc:
+        except OSError as exc:
             self.retry_job(job_id, exc, wait_first=True)
 
     def run_job(self, job_id: str) -> None:
