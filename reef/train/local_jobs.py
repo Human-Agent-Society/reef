@@ -100,6 +100,8 @@ class LocalJobComponent(TrainingComponent):
         self.job_thread: threading.Thread | None = None
         #: The threads of the jobs that a component with ``concurrent_jobs`` runs beside its job thread.
         self.concurrent_threads: list[threading.Thread] = []
+        #: The results of ended jobs, by job ID, whose write failed. The retry writes them; the job does not run again.
+        self.unwritten_results: dict[str, dict[str, Any]] = {}
 
     @property
     def run_scope(self) -> str:
@@ -297,11 +299,11 @@ class LocalJobComponent(TrainingComponent):
     def retry_job(self, job_id: str, exc: OSError, *, wait_first: bool = False) -> None:
         """Put a job whose result could not be written back in the queue, after a short delay.
 
-        The job runs again from its checkpoints once the error clears, and the other jobs wait no longer than this
-        retry. The thread lives on, so the worker keeps its lease and the queue never stalls.
+        The retry writes the result that the run gave (``unwritten_results``), and the other jobs wait no longer than
+        this retry. The thread lives on, so the worker keeps its lease and the queue never stalls.
         """
         logger.error(
-            "%s could not write the result of training job %s; it runs again", self.facts.name, job_id, exc_info=exc
+            "%s could not write the result of training job %s; it tries again", self.facts.name, job_id, exc_info=exc
         )
         with self.jobs_lock:
             if self.closed:
@@ -317,7 +319,7 @@ class LocalJobComponent(TrainingComponent):
                 self.jobs_lock.wait_for(lambda: self.closed, timeout=RETRY_SECONDS)
 
     def run_job_with_retry(self, job_id: str) -> None:
-        """Run a job of a component with ``concurrent_jobs``; a failed result write runs it again after a delay."""
+        """Run a job of a component with ``concurrent_jobs``; a failed result write is tried again after a delay."""
         try:
             self.run_job(job_id)
         except OSError as exc:
@@ -328,8 +330,8 @@ class LocalJobComponent(TrainingComponent):
         directory = self.job_directory(job_id)
         with self.jobs_lock:
             cancelled = (directory / RESULT_FILE).exists()
-        result: dict[str, Any] | None = None
-        if not cancelled:
+        result = self.unwritten_results.get(job_id)
+        if result is None and not cancelled:
             try:
                 submitted = read_json(directory / JOB_FILE)
                 if submitted is None:
@@ -341,6 +343,9 @@ class LocalJobComponent(TrainingComponent):
                 metrics = exc.metrics if isinstance(exc, JobFailedWithMetricsError) else {}
                 result = {"state": "failed", "metrics": metrics, "error": f"{type(exc).__name__}: {exc}"}
         with self.jobs_lock:
+            if result is not None:
+                self.unwritten_results[job_id] = result
             # A job of a closed component did not end: a restart resumes it.
             if not self.closed and result is not None and not (directory / RESULT_FILE).exists():
                 write_json(directory / RESULT_FILE, result)
+            self.unwritten_results.pop(job_id, None)
