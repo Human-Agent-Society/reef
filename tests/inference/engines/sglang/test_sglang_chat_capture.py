@@ -1816,7 +1816,13 @@ def test_sglang_refuses_a_tool_choice_that_forces_a_tool(tmp_path, path, tools, 
             backend.inference(
                 local_artifact(tmp_path),
                 path,
-                {"messages": [{"role": "user", "content": "Write it"}], "max_tokens": 4, "tools": tools, "tool_choice": tool_choice},
+                {
+                    "model": "model",
+                    "messages": [{"role": "user", "content": "Write it"}],
+                    "max_tokens": 4,
+                    "tools": tools,
+                    "tool_choice": tool_choice,
+                },
             )
         )
 
@@ -1831,5 +1837,7 @@ def test_sglang_refused_tool_choice_leaves_a_free_choice_to_the_model(tool_choic
     }
     if tool_choice is not None:
         request["tool_choice"] = tool_choice
+
+    from reef.inference.chat import refused_tool_choice
 
     assert refused_tool_choice(request) is None
