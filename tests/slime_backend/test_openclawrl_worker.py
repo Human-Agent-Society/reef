@@ -469,3 +469,13 @@ def test_openclawrl_teacher_flattens_unique_candidates_into_one_pass(monkeypatch
         ]
     finally:
         sys.modules.pop(module_name, None)
+
+
+@pytest.mark.unit
+def test_tied_rare_tokens_share_the_selected_mass_even_when_their_log_probs_are_large(worker: ModuleType) -> None:
+    from reef.train.slime_backend.objectives.openclawrl.distillation import local_softmax
+
+    # A likely token lies outside the selected subset. Two selected rare tokens have equal log probability.
+    scores = torch.tensor([[0.0, -(2**28), -(2**28)]] * 2)
+    mask = torch.tensor([[False, True, True], [False, False, False]])
+    torch.testing.assert_close(local_softmax(scores, mask), torch.tensor([[0.0, 0.5, 0.5], [0.0, 0.0, 0.0]]))
