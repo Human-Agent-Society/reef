@@ -249,8 +249,8 @@ Request providers and engines that serve trained weights.
    ``inference.serving-config`` : object : {}
        The settings of a module:Factory serving runtime; refused without one.
 
-   ``inference.max-loaded-adapters`` : integer : 2
-       Adapters the serving engines keep resident when the snapshots are PEFT adapters. Set at least the number of training scenarios; one more lets a new adapter load beside the served one, without a pause of generation.
+   ``inference.max-loaded-adapters`` : integer : unset
+       Adapters the serving engines keep resident when the snapshots are PEFT adapters. Set at least the number of training scenarios; one more lets a new adapter load beside the served one, without a pause of generation. Default: 2.
 
    ``inference.prefix-sharing`` : boolean : unset
        Share the engines' prefix cache among requests on the same snapshot. Default: true for serving engines; false turns the prefix cache off. The engines finish their requests and clear the cache before each load that pauses them. An adapter that loads beside the others keeps the cache, which holds the prefixes of each adapter apart.
