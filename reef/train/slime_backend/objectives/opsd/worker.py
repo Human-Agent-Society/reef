@@ -680,8 +680,8 @@ class BlockTopKDivergence(torch.autograd.Function):
         if tp_world > 1:
             dist.all_reduce(reduced, op=dist.ReduceOp.SUM, group=tp_group)
 
-        lse = row_max + reduced[:, -1].log()
-        student_at = reduced[:, :-1] - lse[:, None]
+        log_sum = reduced[:, -1].log()
+        student_at = reduced[:, :-1] - row_max[:, None] - log_sum[:, None]
         sampled_log_probs = student_at[:, -1].detach()
         if settings.divergence == "reverse" and settings.top_k_distribution == "renormalized":
             values = sampled_reverse_kl(
@@ -697,7 +697,9 @@ class BlockTopKDivergence(torch.autograd.Function):
                 jsd_beta=settings.jsd_beta,
                 distribution=settings.top_k_distribution,
             )
-        ctx.save_for_backward(logits, rows, lse, student_at, in_shard, local_ids, teacher_at_ids, teacher_at_sampled)
+        ctx.save_for_backward(
+            logits, rows, row_max, log_sum, student_at, in_shard, local_ids, teacher_at_ids, teacher_at_sampled
+        )
         ctx.temperature = temperature
         ctx.settings = settings
         ctx.block_size = block_size
@@ -713,7 +715,9 @@ class BlockTopKDivergence(torch.autograd.Function):
             (logits,) = ctx.saved_tensors
             return (torch.zeros_like(logits), None, None, None, None, None, None, None, None, None, None)
 
-        logits, rows, lse, student_at, in_shard, local_ids, teacher_at_ids, teacher_at_sampled = ctx.saved_tensors
+        logits, rows, row_max, log_sum, student_at, in_shard, local_ids, teacher_at_ids, teacher_at_sampled = (
+            ctx.saved_tensors
+        )
         device = logits.device
         flat = logits.reshape(-1, logits.size(-1))
         with torch.enable_grad():
@@ -749,7 +753,9 @@ class BlockTopKDivergence(torch.autograd.Function):
             block = flat[rows[positions]].to(ctx.block_dtype)
             if ctx.temperature != 1.0:
                 block = block / ctx.temperature
-            chunk_grad = -grad_sum[positions, None] * (block - lse[positions, None]).exp()
+            chunk_grad = (
+                -grad_sum[positions, None] * (block - row_max[positions, None] - log_sum[positions, None]).exp()
+            )
             masked_grad = torch.where(in_shard[positions], grad_at[positions], torch.zeros_like(grad_at[positions]))
             chunk_grad.scatter_add_(-1, local_ids[positions], masked_grad)
             flat_gradient[rows[positions]] = chunk_grad.to(gradient.dtype)

@@ -92,3 +92,22 @@ def test_a_set_that_lost_rollouts_gets_no_advantage_and_the_others_train() -> No
 def test_a_job_whose_sets_are_all_too_small_says_so() -> None:
     with pytest.raises(ValueError, match=r"no comparison set of the job has 3 rollouts .* the sets have \[2, 1\]"):
         comparison_set_advantages(job_of([1.0, 0.0], [1.0]))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("power", [0, 48, 60, 66, 256, 1023])
+@pytest.mark.parametrize("scores", [(1, 0, 0), (0, -1, -1), (1, 0, -1), (0, 1, -1, 0, 1)])
+def test_a_change_of_reward_units_preserves_the_kl_and_each_advantage(scores: tuple[int, ...], power: int) -> None:
+    """Each distribution can reach log(2) below the expansion bound, even in the original units."""
+    values = [float(score) for score in scores]
+    expected, base = adaptive_entropic_advantages(values)
+    scaled = [math.ldexp(score, power) for score in values]
+    actual, beta = adaptive_entropic_advantages(scaled)
+    gap = math.ldexp(beta, power)
+    assert gap == pytest.approx(base, rel=1e-10)
+    assert actual == pytest.approx(expected, rel=1e-10, abs=1e-12)
+    # Compute the divergence in the original units to avoid overflowing the span of the scaled rewards.
+    weights = [math.exp(gap * (score - max(values))) for score in values]
+    probabilities = [weight / math.fsum(weights) for weight in weights]
+    kl = math.fsum(p * math.log(len(values) * p) for p in probabilities if p)
+    assert kl == pytest.approx(math.log(2), abs=1e-12)

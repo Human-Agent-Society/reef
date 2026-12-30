@@ -12,6 +12,7 @@ import os
 import uuid
 from collections.abc import Mapping
 from dataclasses import replace
+from itertools import accumulate
 from pathlib import Path
 from statistics import mean
 from typing import Any
@@ -378,6 +379,8 @@ class SlimeJobRunner(SlimeJobs):
             for first in range(done - done % interval, step_count, interval)
             if done < step_count
         ]
+        # Reuse the same step boundaries for preflight and training. A single rollout needs no index.
+        offsets = list(accumulate(payload["external_step_sizes"], initial=0)) if len(runs) > 1 else None
         if runs:
             if self.loaded_rollout_id is None and done and self.critic_only_steps and start.next_rollout_id is None:
                 raise ValueError("resume_step with critic warm-up requires the saved rollout position")
@@ -393,10 +396,9 @@ class SlimeJobRunner(SlimeJobs):
             else:
                 # A custom builder can change the projected rows. Use the same payload slices as training.
                 for first, last in runs:
+                    steps = slime_payload_steps(payload, first, last, rollout_offsets=offsets)
                     self.batch_processor.check_external_steps(
-                        to_slime_rollout_data(slime_payload_steps(payload, first, last), algorithm),
-                        0,
-                        step_offset=first,
+                        to_slime_rollout_data(steps, algorithm), 0, step_offset=first
                     )
             # Warm-up counts rollouts. Neither input batches nor successful updates determine their number.
             if self.loaded_rollout_id is None and start.next_rollout_id is not None:
@@ -414,7 +416,7 @@ class SlimeJobRunner(SlimeJobs):
                     objective, state = start.objective, dict(start.algorithm_state)
                 # Optimizer steps advance only a job's own schedule.
                 next_schedule = None if schedule_state is None else schedule_state.advanced(last - first)
-                steps = slime_payload_steps(payload, first, last)
+                steps = slime_payload_steps(payload, first, last, rollout_offsets=offsets)
                 rollout = SlimeRound(self.next_rollout_id, last, schedule_state, next_schedule, objective, state)
                 started = read_json(directory / ROLLOUT_FILE)
                 if started is not None and started["step"] == last and started["rollout_id"] == self.loaded_rollout_id:
