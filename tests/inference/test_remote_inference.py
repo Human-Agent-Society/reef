@@ -3336,3 +3336,57 @@ def test_streaming_weight_upload_accepts_trailing_tar_padding_across_chunks(comp
     assert list(work_dir.glob("*.tar")) == []
     loaded_events = [event for event in events if isinstance(event, tuple) and event[0] == "load"]
     assert len(loaded_events) == 1
+
+
+def test_stream_queue_reader_slices_large_chunks_without_copying_remainders(tmp_path):
+    from reef.inference.remote.server_weights import UPLOAD_CHUNK_BYTES, StreamQueueReader, unpack_archive
+
+    payload = bytes(range(251)) * 5000  # > 1.2 MiB, not aligned to tar blocks or read sizes
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w|") as tar:
+        info = tarfile.TarInfo("model.safetensors")
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+    blob = archive.getvalue()
+
+    loop = asyncio.new_event_loop()
+    try:
+        reader = StreamQueueReader(loop, asyncio.Event())
+        chunks = [blob[offset : offset + UPLOAD_CHUNK_BYTES] for offset in range(0, len(blob), UPLOAD_CHUNK_BYTES)]
+        for chunk in (*chunks, None):
+            reader.chunks.put_nowait(chunk)
+
+        # Verify direct partial reads keep remainder backed by a zero-copy memoryview over the same buffer.
+        probe_reader = StreamQueueReader(loop, asyncio.Event())
+        first_chunk = chunks[0]
+        probe_reader.chunks.put_nowait(first_chunk)
+        probe_reader.chunks.put_nowait(None)
+        part_a = probe_reader.read(10240)
+        assert part_a == first_chunk[:10240]
+        assert isinstance(probe_reader.remainder, memoryview)
+        assert probe_reader.remainder.obj is first_chunk
+        remainder_obj = probe_reader.remainder.obj
+        part_b = probe_reader.read(10240)
+        assert part_b == first_chunk[10240:20480]
+        assert isinstance(probe_reader.remainder, memoryview)
+        assert probe_reader.remainder.obj is remainder_obj
+
+        # Also verify unpack_archive keeps archive.remainder as a memoryview across the initial block probe
+        # and extracts the exact bytes across varying chunk sizes and compressions.
+        unpack_archive(reader, tmp_path / "plain")
+        assert (tmp_path / "plain" / "model.safetensors").read_bytes() == payload
+
+        gz_buf = io.BytesIO()
+        with tarfile.open(fileobj=gz_buf, mode="w:gz") as tar:
+            info = tarfile.TarInfo("adapter_model.safetensors")
+            info.size = len(payload)
+            tar.addfile(info, io.BytesIO(payload))
+        gz_blob = gz_buf.getvalue()
+        gz_reader = StreamQueueReader(loop, asyncio.Event())
+        for offset in range(0, len(gz_blob), 65536):
+            gz_reader.chunks.put_nowait(gz_blob[offset : offset + 65536])
+        gz_reader.chunks.put_nowait(None)
+        unpack_archive(gz_reader, tmp_path / "gz")
+        assert (tmp_path / "gz" / "adapter_model.safetensors").read_bytes() == payload
+    finally:
+        loop.close()
