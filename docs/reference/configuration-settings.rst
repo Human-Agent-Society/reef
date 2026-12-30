@@ -249,7 +249,7 @@ Request providers and engines that serve trained weights.
    ``inference.serving-config`` : object : {}
        The settings of a module:Factory serving runtime; refused without one.
 
-   ``inference.max-loaded-adapters`` : integer : 1
+   ``inference.max-loaded-adapters`` : integer : 2
        Adapters the serving engines keep resident when the snapshots are PEFT adapters. Set at least the number of training scenarios; one more lets a new adapter load beside the served one, without a pause of generation.
 
    ``inference.prefix-sharing`` : boolean : unset

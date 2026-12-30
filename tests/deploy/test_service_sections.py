@@ -57,6 +57,8 @@ def test_from_sections_round_trips_with_flat_service_settings() -> None:
 
 
 def test_sections_validate_invariants_standalone() -> None:
+    assert InferenceSection().inference_max_loaded_adapters == 2
+    assert ServiceSettings().inference_max_loaded_adapters == 2
     with pytest.raises(ValueError, match=r"reef\.routing-manifest"):
         ServerSection(routing_manifest="")
     with pytest.raises(ValueError, match="max-loaded-adapters"):

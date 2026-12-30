@@ -179,7 +179,7 @@ class ServiceSettings:
         ),
     )
     inference_max_loaded_adapters: int = config_option(
-        1,
+        2,
         public_path=("inference", "max_loaded_adapters"),
         help=(
             "Adapters the serving engines keep resident when the snapshots are PEFT adapters. Set at "

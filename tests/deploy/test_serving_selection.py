@@ -59,7 +59,7 @@ def test_any_engine_setting_selects_reefs_engines(setting):
     [
         (tinker(inference_serving=TRAINER, inference_num_gpus=2), TinkerDeployment(), "remove inference.num-gpus"),
         (
-            tinker(inference_serving=NONE, inference_max_loaded_adapters=2),
+            tinker(inference_serving=NONE, inference_max_loaded_adapters=3),
             TinkerDeployment(),
             "remove inference.max-loaded-adapters",
         ),

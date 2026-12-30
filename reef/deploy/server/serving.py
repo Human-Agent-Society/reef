@@ -69,7 +69,7 @@ def configured_engine_settings(settings: ServiceSettings) -> list[str]:
     """The public names of the engine settings that ``settings`` sets."""
     values = asdict(settings)
     configured = [name for key, name in ENGINE_SETTINGS if values[key] not in (None, {}, False)]
-    if settings.inference_max_loaded_adapters != 1:
+    if settings.inference_max_loaded_adapters != 2:
         configured.append("inference.max-loaded-adapters")
     if settings.inference_prefix_sharing is not None:
         configured.append("inference.prefix-sharing")
