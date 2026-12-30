@@ -434,6 +434,23 @@ def test_a_trial_whose_verifier_gave_no_finite_reward_fails_as_a_failed_verifier
 
 
 @pytest.mark.unit
+def test_an_oversized_integer_reward_does_not_break_the_verifier_failure_diagnostic(tmp_path):
+    class OversizedRewardLab(CallingLab):
+        async def run(self, task_path, agent, *, key, tags, overrides):
+            row = await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+            return replace(row, rewards={"reward": 10**5000})
+
+    lab = OversizedRewardLab(1, reward=1.0)
+    with scripted_provider([ANSWER]) as (url, _):
+        queue, (value,), worker, _ = provider_rollouts(tmp_path, url, lab)
+        assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert (item.state, item.attempt_count, item.result) == ("failed", 1, None)
+    assert item.error == "the verifier gave no finite reward: {'reward': <int too large to format>}"
+    assert item.metadata[FAILURE_CAUSE_METADATA] == {"attempt": 1, "cause": "verifier_failed"}
+
+
+@pytest.mark.unit
 def test_a_verifier_without_a_primary_reward_fails_as_verifier_failed_without_retry(tmp_path):
     class MultiRewardLab(CallingLab):
         async def run(self, task_path, agent, *, key, tags, overrides):
