@@ -13,6 +13,7 @@ tests/control/test_harness_sync_messages.py
 tests/control/test_scenario_delete_messages.py
 tests/core/test_declarative_messages.py
 tests/core/test_plugins.py
+tests/core/test_plain_files.py
 tests/core/test_policy_tensors.py
 tests/core/test_reef_core_package.py
 tests/core/test_task_split.py

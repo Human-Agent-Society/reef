@@ -38,6 +38,7 @@ from reef_client.client import ReefClient, ReefClientError
 
 from reef.core.errors import InternalError, inference_aborted
 from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest, RolloutRunner
+from reef.core.plain_files import read_plain_text
 from reef.core.tasks.harbor import HarborTaskError, primary_reward, read_harbor_task
 from reef.core.tasks.split import TaskSplitError, manifest_task_paths
 from reef.execution.sandbox.prepared_images import TaskImages
@@ -209,9 +210,10 @@ def agent_command_exit(trial_uri: str | None) -> str:
     if not trial_uri or not trial_uri.startswith("file://"):
         return ""
     command_path = Path(urllib.request.url2pathname(urllib.parse.urlparse(trial_uri).path)) / "agent" / COMMAND_FILE
-    if not command_path.is_file():
+    text = read_plain_text(command_path)
+    if text is None:
         return ""
-    command = json.loads(command_path.read_text(encoding="utf-8"))
+    command = json.loads(text)
     output = str(command["stderr"] or command["stdout"]).strip()
     return f"its command exited {command['exit_code']}: {output[-500:] or 'no output'}"
 

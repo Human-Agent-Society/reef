@@ -28,10 +28,12 @@ import json
 import shutil
 import tempfile
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from reef.core.plain_files import copy_plain_tree
 from reef.core.plugins import PluginConfigError, resolve_plugin_class
 from reef.protocol.base import ReefError
 
@@ -99,6 +101,16 @@ def reader_for(format_: str) -> TrajectoryReader:
     except PluginConfigError as exc:
         raise TrajectoryError(str(exc)) from exc
     return reader_class()
+
+
+@contextmanager
+def session_copy(path: Path) -> Iterator[Path]:
+    """A private copy of the trajectory directory ``path`` for a reader, removed at the end. The agent can write
+    ``path`` from its container or sandbox, so the copy holds no link, which the reader would follow on this host."""
+    with tempfile.TemporaryDirectory(prefix="reef-sessions-") as temporary:
+        copied = Path(temporary) / Path(path).name
+        copy_plain_tree(Path(path), copied)
+        yield copied
 
 
 def _read_jsonl_tree(path: Path, label: str) -> tuple[dict[str, Any], ...]:

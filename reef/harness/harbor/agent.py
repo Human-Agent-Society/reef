@@ -40,6 +40,7 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from harbor.models.task.config import MCPServerConfig
 
+from reef.core.plain_files import write_new_text
 from reef.execution.sandbox import relay as sandbox_relay
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.execution.sandbox.remote import HOP_BY_HOP, loopback_url
@@ -76,7 +77,7 @@ from reef.harness.harbor.uv_runtime import (
 )
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import write_rendered
-from reef.harness.runs.trajectory import reader_for
+from reef.harness.runs.trajectory import reader_for, session_copy
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 
@@ -748,17 +749,13 @@ class AdapterAgent(BridgedAgent):
                 self.logger.warning("the files of the ended agent run were not collected", exc_info=True)
                 raise ended from None  # Harbor tells a time limit from a failure by this error.
             raise
-        (self.logs_dir / COMMAND_FILE).write_text(
-            json.dumps({"exit_code": result.return_code, "stdout": result.stdout or "", "stderr": result.stderr or ""})
-            + "\n",
-            encoding="utf-8",
-        )
+        ran = {"exit_code": result.return_code, "stdout": result.stdout or "", "stderr": result.stderr or ""}
+        write_new_text(self.logs_dir / COMMAND_FILE, json.dumps(ran) + "\n")
         await self.collect_run_files(environment)
 
     async def collect_run_files(self, environment: BaseEnvironment) -> None:
         """Bring the agent's session files back, and remove from the container what only Reef may leave there."""
         planted = shlex.quote(str(self.environment_logs_dir)) + "/" + TRAJECTORY_FILES
-        collected_error: BaseException | None = None
         try:
             if self.task_on_stdin:
                 await self.exec_as_root(environment, command=f"rm -f {CONTAINER_INSTRUCTION}")
@@ -774,21 +771,10 @@ class AdapterAgent(BridgedAgent):
                         kept.unlink(missing_ok=True)
                     if downloaded.is_dir():
                         downloaded.rename(kept)
-        except BaseException as exc:
-            collected_error = exc
-            raise
         finally:
-            # Only Reef writes the ATIF files that the verifier reads. Harbor's upload adds files but removes none.
-            # Attempt removal even if session collection failed or was interrupted.
-            if collected_error is None:
-                await self.exec_as_root(environment, command=f"rm -f {planted}")
-            else:
-                try:
-                    await self.exec_as_root(environment, command=f"rm -f {planted}")
-                except Exception:
-                    self.logger.warning(
-                        "planted trajectory files were not removed after collection failure", exc_info=True
-                    )
+            # Only Reef writes the ATIF files that the verifier reads, also when the sessions did not come back.
+            # Harbor's upload adds files but removes none.
+            await self.exec_as_root(environment, command=f"rm -f {planted}")
 
     @override
     async def relay_python(self, environment: BaseEnvironment) -> str:
@@ -828,7 +814,8 @@ class AdapterAgent(BridgedAgent):
         for planted in self.logs_dir.glob(TRAJECTORY_FILES):
             planted.unlink()
         try:
-            documents = self.reader.to_atif(self.logs_dir / SESSIONS_DIR)
+            with session_copy(self.logs_dir / SESSIONS_DIR) as sessions:
+                documents = self.reader.to_atif(sessions)
         except Exception:
             self.logger.warning("the agent's sessions do not convert to ATIF", exc_info=True)
             return
@@ -836,7 +823,7 @@ class AdapterAgent(BridgedAgent):
         for index, document in enumerate(documents):
             if index + 1 < len(names):
                 document = {**document, "continued_trajectory_ref": names[index + 1]}
-            (self.logs_dir / names[index]).write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+            write_new_text(self.logs_dir / names[index], json.dumps(document, ensure_ascii=False))
 
 
 class TreeAgent(AdapterAgent):

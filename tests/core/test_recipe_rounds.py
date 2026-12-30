@@ -356,6 +356,19 @@ def test_the_round_check_serves_nothing_when_the_tests_did_not_decide(tmp_path, 
 
 
 @pytest.mark.unit
+def test_the_round_check_does_not_follow_a_link_left_in_the_trial_directory(tmp_path):
+    # The tests run in a container that can write the trial directory, so a link there can point at a host file.
+    # A decision that is a link reads as no decision, and the outside file is not read.
+    directory = trial_directory(tmp_path, rewards={"reward": 1.0}, decision=None)
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"activate": "art-9", "reason": "pulled from the host"}))
+    (directory / "verifier" / "decision.json").symlink_to(outside)
+    result = read_round_check(directory)
+    assert result.activate is None
+    assert "no decision.json" in result.reason
+
+
+@pytest.mark.unit
 def test_a_round_task_for_a_local_environment_leaves_the_network_public(tmp_path):
     directory = recipe_directory(tmp_path)
     local = RoundNetwork("http://127.0.0.1:8900", "http://127.0.0.1:8900/models", restricted=False)

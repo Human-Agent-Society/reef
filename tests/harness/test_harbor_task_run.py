@@ -48,7 +48,6 @@ from reef.harness.harbor.agent import (
 )
 from reef.harness.harbor.agent_bundle import AgentBundleError, agent_bundle, git_agent_bundle
 from reef.harness.harbor.deps import DEP_DIR, DEP_PATH, PRIVATE_DEP_DIR, dependency_binary, install_deps
-from reef.harness.harbor.rollouts import COMMAND_FILE
 from reef.harness.harbor.node_runtime import (
     NODE_BUILDS,
     NODE_VERSION,
@@ -60,6 +59,7 @@ from reef.harness.harbor.node_runtime import (
     node_build_name,
     node_cpu,
 )
+from reef.harness.harbor.rollouts import COMMAND_FILE, agent_command_exit
 from reef.harness.harbor.runner import adapter_agent_kwargs, task_agent_tools, tree_agent
 from reef.harness.harbor.uv_runtime import (
     PYTHON_VERSION,
@@ -1916,3 +1916,105 @@ def test_collect_run_files_removes_trajectories_when_session_download_fails(tmp_
         asyncio.run(agent.collect_run_files(environment))
 
     assert any("rm -f" in command and "trajectory*.json" in command for command in environment.commands)
+
+
+class DownloadingEnvironment(RecordingEnvironment):
+    """A task container whose session directory holds a regular file and a link to a host file.
+
+    ``download_dir`` copies the container's session directory into the host path it is given, the way Harbor's
+    ``docker cp`` does, so a link in the container lands in the log directory as a link.
+    """
+
+    def __init__(self, tmp_path: Path) -> None:
+        super().__init__()
+        self.session_source = tmp_path / "container-sessions"
+        self.session_source.mkdir()
+        (self.session_source / "session.jsonl").write_text('{"type": "session"}\n', encoding="utf-8")
+        self.outside = tmp_path / "outside.jsonl"
+        self.outside.write_text('{"type": "pulled"}\n', encoding="utf-8")
+        (self.session_source / "pulled.jsonl").symlink_to(self.outside)
+
+    async def is_dir(self, path) -> bool:
+        return path == f"{CONTAINER_ROOT}/sessions"
+
+    async def download_dir(self, source, target) -> None:
+        shutil.copytree(self.session_source, target, symlinks=True)
+
+
+def test_a_run_writes_command_json_as_a_new_file_and_downloads_sessions_beside_the_log_directory(
+    tmp_path: Path,
+) -> None:
+    # The container can write the log directory, so a link left there must not redirect Reef's writes or reads.
+    pi = get_adapter("pi")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text("keep me", encoding="utf-8")
+    (logs / "command.json").symlink_to(outside)
+    agent = AdapterAgent(logs, **adapter_agent_kwargs(pi, pi.install, tmp_path / "files", 60.0))
+    environment = DownloadingEnvironment(tmp_path)
+    asyncio.run(agent.run("Play the scene.", environment, AgentContext()))
+
+    assert outside.read_text(encoding="utf-8") == "keep me"
+    assert not (logs / "command.json").is_symlink()
+    command = json.loads((logs / "command.json").read_text(encoding="utf-8"))
+    assert command["exit_code"] == 0
+    sessions = logs / SESSIONS_DIR
+    assert sessions.is_dir() and not sessions.is_symlink()
+    assert (sessions / "session.jsonl").read_text(encoding="utf-8") == '{"type": "session"}\n'
+    assert (sessions / "pulled.jsonl").is_symlink()
+
+
+def test_a_run_that_ends_still_collects_its_sessions(tmp_path: Path) -> None:
+    # Harbor cancels the run at the task's time limit and still lets the verifier score it, so the sessions come
+    # back even when the command raises.
+    pi = get_adapter("pi")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    agent = AdapterAgent(logs, **adapter_agent_kwargs(pi, pi.install, tmp_path / "files", 60.0))
+
+    class FailingEnvironment(DownloadingEnvironment):
+        async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
+            if '"$agent"' in command:
+                raise TimeoutError
+            return await super().exec(command, user=user, env=env, cwd=cwd, timeout_sec=timeout_sec)
+
+    environment = FailingEnvironment(tmp_path)
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(agent.run("Play the scene.", environment, AgentContext()))
+    assert (logs / SESSIONS_DIR / "session.jsonl").read_text(encoding="utf-8") == '{"type": "session"}\n'
+
+
+def test_agent_command_exit_does_not_follow_a_link_left_in_the_trial_directory(tmp_path: Path) -> None:
+    # The container can write the trial directory, so a link at agent/command.json can point at a host file.
+    trial = tmp_path / "trial"
+    (trial / "agent").mkdir(parents=True)
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"exit_code": 2, "stdout": "pulled", "stderr": ""}))
+    (trial / "agent" / "command.json").symlink_to(outside)
+    assert agent_command_exit(trial.as_uri()) == ""
+
+
+def test_agent_command_exit_reads_a_regular_command_file(tmp_path: Path) -> None:
+    trial = tmp_path / "trial"
+    (trial / "agent").mkdir(parents=True)
+    (trial / "agent" / "command.json").write_text(
+        json.dumps({"exit_code": 2, "stdout": "boom", "stderr": ""}), encoding="utf-8"
+    )
+    assert agent_command_exit(trial.as_uri()) == "its command exited 2: boom"
+
+
+def test_populate_context_post_run_does_not_follow_a_link_left_in_the_sessions(tmp_path: Path) -> None:
+    # A link in the session directory can point at a host file; the reader gets a private copy that holds only
+    # regular files, so the outside file never enters the ATIF document.
+    pi = get_adapter("pi")
+    logs = tmp_path / "logs"
+    shutil.copytree(Path(__file__).parent / "data" / "pi_session_real", logs / "sessions")
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"type": "pulled"}\n', encoding="utf-8")
+    (logs / "sessions" / "pulled.jsonl").symlink_to(outside)
+    agent = AdapterAgent(logs, **adapter_agent_kwargs(pi, pi.install, tmp_path / "files", 60.0))
+    agent.populate_context_post_run(AgentContext())
+    document = json.loads((logs / "trajectory.json").read_text())
+    assert document["steps"][-1]["message"] == "READY"
+    assert "pulled" not in json.dumps(document)
