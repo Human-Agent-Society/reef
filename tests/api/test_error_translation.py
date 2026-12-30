@@ -65,7 +65,7 @@ from reef.protocol.base import ERROR_CODE_PATTERN, MessageError, ReefError
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError
 from reef.storage.data.sets import SetInUseError, SetNotFoundError, SetRevisionConflictError
 from reef.storage.data.task_collections import CollectionNotFoundError
-from reef.storage.data.tasks import TaskConflictError, TaskFilesNotFoundError
+from reef.storage.data.tasks import TaskFilesNotFoundError
 from reef.storage.scenario.evaluations import EvaluationStartConflictError, EvaluationStateConflictError
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -100,7 +100,6 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
         (EvaluationStateConflictError("evaluation already ended"), 409),
         (InferenceRetryTimeoutError("inference deadline exceeded"), 503),
         (InferenceUnavailableError("this deployment serves no inference requests"), 503),
-        (TaskConflictError("task is already published"), 400),
         (ReefError("generic reef failure"), 400),
         (ValueError("bad field"), 400),
     ],

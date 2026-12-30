@@ -46,7 +46,7 @@ def stores(tmp_path) -> Iterator[Stores]:
 
 
 def sample_ids(storage, session) -> list[str]:
-    return [stored.sample_id for stored in sample_store(storage, "math", session).page()]
+    return [stored.sample_id for stored in sample_store(storage, "math", session).listing()]
 
 
 def test_the_first_load_sets_the_owner_and_each_open_reads_the_owners_items(stores):

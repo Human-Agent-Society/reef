@@ -79,8 +79,8 @@ RECIPE_RUN_SOURCE_KEY_PREFIX = "recipe-run:"
 
 
 #: Source key prefixes of Reef-managed stored sets that cannot be deleted: completed recipe round actions
-#: (``recipe-round:``), scored rollout processing runs (``recipe-run:``), and scenario sample sets (``samples:``,
-#: created by ``record_samples_key``).
+#: (``recipe-round:``), scored rollout processing runs (``recipe-run:``), and the set of the samples that an older Reef
+#: made from a scenario's records (``samples:<scenario>``).
 PROTECTED_SOURCE_KEY_PREFIXES: tuple[str, ...] = (
     RECIPE_ROUND_SOURCE_KEY_PREFIX,
     RECIPE_RUN_SOURCE_KEY_PREFIX,
@@ -376,12 +376,6 @@ def check_hold(scenario: object, kind: object, name: object, split: object = "tr
         raise ValueError("a hold of a trajectory set is in the train split")
 
 
-def in_set(metadata: Mapping[str, Any], set_kind: str, name: str) -> bool:
-    """Whether an item with ``metadata`` is in the set ``name`` of ``set_kind`` (``held_sets``)."""
-    found = held_sets(metadata)
-    return found is not None and found[0] == set_kind and name in found[1]
-
-
 class ScenarioHolds(ABC):
     """The holds of sets and collections by the scenarios of the owners of one data store (``DataStore.holds``).
 
@@ -532,5 +526,4 @@ __all__ = [
     "check_set_key",
     "existing_set",
     "held_sets",
-    "in_set",
 ]

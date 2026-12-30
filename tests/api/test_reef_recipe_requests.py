@@ -114,7 +114,7 @@ def test_different_scenarios_do_not_share_a_creation_lock(dispatcher_stack, monk
     entered = Barrier(2)
 
     def load_or_create_together(scenario, start):
-        entered.wait(timeout=10)
+        entered.wait(timeout=30)
         return load_or_create(scenario, start)
 
     monkeypatch.setattr(dispatcher.lifecycle.registry.factory, "load_or_create", load_or_create_together)

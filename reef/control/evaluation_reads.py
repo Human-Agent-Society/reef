@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from reef.control.evaluation_progress import (
+    current_rollout_attempt,
     evaluation_progress,
     rollout_cancelled,
     rollout_ended,
@@ -31,12 +32,14 @@ from reef.control.evaluation_reads_calls import EvaluationCallReads
 from reef.core.errors import InternalError, ServiceUnavailableError
 from reef.core.evaluation.calls import Caller, EvaluationCallTotals
 from reef.core.work.evaluation import (
+    EVALUATION_ROLLOUT_KIND,
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
     TASK_TEMPLATE_KIND,
     agent_calls_kept,
     item_position,
     preparation_id,
+    rollout_attempts,
     rollout_item_id,
     template_item_id,
 )
@@ -53,6 +56,8 @@ from reef.storage.scenario.record_items import evaluation_call_items
 
 #: The most ended evaluations whose progress one ``EndedProgress`` keeps.
 ENDED_PROGRESS_ENTRIES = 10_000
+#: The most evaluations whose rollouts ``EvaluationReads.running_rollouts`` keeps, in the order of their last read.
+RUNNING_ROLLOUTS_KEPT = 16
 
 
 @dataclass(frozen=True)
@@ -130,6 +135,80 @@ def agent_counts(totals: RolloutCallTotals) -> dict[int, int]:
     return {attempt: found.count for (attempt, caller), found in totals.items() if caller == "agent"}
 
 
+def rollout_attempt_views(item: WorkItem) -> list[dict[str, JsonValue]]:
+    """The per-attempt history of ``item``, ordered from attempt 1 to ``item.attempt_count``.
+
+    Each entry has ``{attempt, outcome, error, cause, score, trial_exception, started_at, ended_at}``. Recorded entries
+    come from ``ATTEMPTS_METADATA``; the latest attempt falls back to ``item``'s current state when running or not yet
+    archived. Earlier unrecorded attempts on an older item read as ``deferred`` when ``deferred_attempt_count``
+    accounts for all of them, and ``unknown`` otherwise.
+    """
+    if item.attempt_count < 1:
+        return []
+    recorded = rollout_attempts(item)
+    current = None if item.attempt_count in recorded else current_rollout_attempt(item)
+    if item.state in ("assigned", "running"):
+        latest_outcome: str | None = "running"
+    elif item.attempt_count in recorded:
+        latest_outcome = recorded[item.attempt_count].outcome
+    elif current is not None:
+        latest_outcome = current.outcome
+    else:
+        latest_outcome = None
+    all_earlier_deferred = item.deferred_attempt_count == item.attempt_count or (
+        item.deferred_attempt_count == item.attempt_count - 1 and latest_outcome != "deferred"
+    )
+    entries: list[dict[str, JsonValue]] = []
+    for number in range(1, item.attempt_count + 1):
+        if number == item.attempt_count and item.state in ("assigned", "running"):
+            entries.append(
+                {
+                    "attempt": number,
+                    "outcome": "running",
+                    "error": None,
+                    "cause": None,
+                    "score": None,
+                    "trial_exception": None,
+                    "started_at": item.attempt_started_at,
+                    "ended_at": None,
+                }
+            )
+            continue
+        record = recorded.get(number)
+        if record is None and number == item.attempt_count:
+            record = current
+        if record is not None:
+            attempt_started = record.started_at
+            if attempt_started is None and number == item.attempt_count:
+                attempt_started = item.attempt_started_at
+            entries.append(
+                {
+                    "attempt": number,
+                    "outcome": record.outcome,
+                    "error": record.error,
+                    "cause": record.cause,
+                    "score": None if record.score is None else record.score.to_json(),
+                    "trial_exception": record.trial_exception,
+                    "started_at": attempt_started,
+                    "ended_at": record.ended_at,
+                }
+            )
+        else:
+            entries.append(
+                {
+                    "attempt": number,
+                    "outcome": "deferred" if all_earlier_deferred else "unknown",
+                    "error": None,
+                    "cause": None,
+                    "score": None,
+                    "trial_exception": None,
+                    "started_at": None,
+                    "ended_at": None,
+                }
+            )
+    return entries
+
+
 def evaluation_summary(view: Mapping[str, object]) -> dict[str, object]:
     """``view``, the status of one evaluation (``EvaluationReads.status_json``), as a list of summaries gives it.
 
@@ -180,6 +259,50 @@ class EvaluationReads(EvaluationCallReads):
         self.ended_progress = EndedProgress()
         self.ended_summaries: OrderedDict[tuple[str, str, float], dict[str, object]] = OrderedDict()
         self.ended_summaries_lock = threading.Lock()
+        self.running_rollouts_kept: OrderedDict[tuple[str, str], tuple[int, dict[str, WorkItem]]] = OrderedDict()
+        self.running_rollouts_lock = threading.Lock()
+
+    def running_rollouts(self, evaluation_id: str, scenario: str) -> tuple[WorkItem, ...]:
+        """``rollouts(evaluation_id, scenario, payload=False)`` for an evaluation that has not ended, whose status a
+        client reads again and again while few of its rollouts change.
+
+        The reader keeps the items of the last read of each of ``RUNNING_ROLLOUTS_KEPT`` evaluations
+        (``running_rollouts_kept``: the ``after_sequence`` of its next read, and the items by ID in task and
+        repeat order). A read asks the queue only for the items that changed since (``WorkQueue.prefix_changes``).
+        When the queue then counts another number of items than the reader holds, an item was removed, and the
+        reader reads them all again (``PrefixChanges``). ``forget_rollouts`` drops what it keeps of an evaluation."""
+        key = (scenario, evaluation_id)
+        with self.running_rollouts_lock:
+            sequence, kept = self.running_rollouts_kept.get(key, (0, {}))
+        prefix = rollout_item_id(evaluation_id, 0, 0).rsplit(":", 2)[0] + ":"
+        changes = self.queue.prefix_changes(
+            EVALUATIONS_QUEUE, sequence, scenario=scenario, kind=EVALUATION_ROLLOUT_KIND, id_prefix=prefix
+        )
+        if changes.items:
+            # A new dict: another thread may read ``kept`` now.
+            items = {**kept, **{item.id: item for item in changes.items}}
+            if len(items) != len(kept):
+                items = dict(sorted(items.items(), key=lambda entry: item_position(entry[0])[1:]))
+        else:
+            items = kept
+        sequence = changes.sequence
+        if len(items) != changes.count:
+            # The whole read comes after the read of the changes, so it holds each change up to ``sequence``. A
+            # sequence that it shows is no such bound: a queue can read the set in pages, one after the other.
+            items = {item.id: item for item in self.rollouts(evaluation_id, scenario, payload=False)}
+        with self.running_rollouts_lock:
+            # A read that began later can have stored newer items already.
+            if self.running_rollouts_kept.get(key, (0, {}))[0] <= sequence:
+                self.running_rollouts_kept[key] = (sequence, items)
+                self.running_rollouts_kept.move_to_end(key)
+                while len(self.running_rollouts_kept) > RUNNING_ROLLOUTS_KEPT:
+                    self.running_rollouts_kept.popitem(last=False)
+        return tuple(items.values())
+
+    def forget_rollouts(self, evaluation_id: str, scenario: str) -> None:
+        """Drop the rollouts that ``running_rollouts`` keeps of an evaluation, such as one that ended."""
+        with self.running_rollouts_lock:
+            self.running_rollouts_kept.pop((scenario, evaluation_id), None)
 
     def templates(self, evaluation_id: str, scenario: str, *, payload: bool = True) -> dict[int, WorkItem]:
         """The template items of one evaluation (``template_work``), by task index. Only an evaluation on e2b has
@@ -235,7 +358,10 @@ class EvaluationReads(EvaluationCallReads):
                     filtered_states = ("assigned", "running")
                 elif state == "failed":
                     filtered_states = FINAL_STATES
-            items = self.rollouts(evaluation_id, scenario, payload=False, states=filtered_states)
+            if filtered_states is None and stored.finished_at is None:
+                items = self.running_rollouts(evaluation_id, scenario)
+            else:
+                items = self.rollouts(evaluation_id, scenario, payload=False, states=filtered_states)
         elif include_task_means:
             page_tasks = task_indexes[offset // per_task : (offset + limit - 1) // per_task + 1]
             item_ids = [
@@ -332,7 +458,10 @@ class EvaluationReads(EvaluationCallReads):
         stored = self.get(scenario, evaluation_id)
         if stored is None:
             return None
-        items = self.rollouts(evaluation_id, scenario, payload=False)
+        if stored.finished_at is None:
+            items = self.running_rollouts(evaluation_id, scenario)
+        else:
+            items = self.rollouts(evaluation_id, scenario, payload=False)
         return self.rollout_views(scenario, stored, items, calls=calls)
 
     def rollout_items_by_id(self, item_ids: Sequence[str]) -> tuple[WorkItem, ...]:
@@ -369,7 +498,9 @@ class EvaluationReads(EvaluationCallReads):
                 "attempt_count": item.attempt_count,
                 "stopped_attempt_count": item.stopped_attempt_count,
                 "deferred_attempt_count": item.deferred_attempt_count,
+                "attempts": rollout_attempt_views(item),
                 "started_at": item.started_at,
+                "attempt_started_at": item.attempt_started_at,
                 "ended_at": None if waits else item.ended_at,
                 "score": None if result is None else result.score.to_json(),
                 "outcome": None if outcome is None else outcome.state,
@@ -401,7 +532,9 @@ class EvaluationReads(EvaluationCallReads):
                 "attempt_count": 0,
                 "stopped_attempt_count": 0,
                 "deferred_attempt_count": 0,
+                "attempts": [],
                 "started_at": None,
+                "attempt_started_at": None,
                 "ended_at": None,
                 "score": None,
                 "outcome": None,
@@ -446,6 +579,12 @@ class EvaluationReads(EvaluationCallReads):
             of_rollout = kept.get((view["task_index"], view["repeat"]), {})
             latest = of_rollout.get((view["attempt_count"], "agent"))
             view["latest_calls"] = None if latest is None else latest.to_json()
+            for attempt_view in view["attempts"]:
+                attempt_number = attempt_view["attempt"]
+                attempt_calls = of_rollout.get((attempt_number, "agent"))
+                attempt_verifier = of_rollout.get((attempt_number, "verifier"))
+                attempt_view["calls"] = None if attempt_calls is None else attempt_calls.to_json()
+                attempt_view["verifier_calls"] = None if attempt_verifier is None else attempt_verifier.to_json()
             for caller, field in fields:
                 parts = [found for (_, of_caller), found in of_rollout.items() if of_caller == caller]
                 view[field] = (
@@ -609,7 +748,11 @@ class EvaluationReads(EvaluationCallReads):
             elif entry is not None:
                 progress = entry.progress
             else:
-                items = self.rollouts(stored.evaluation_id, scenario, payload=False)
+                if stored.finished_at is None:
+                    items = self.running_rollouts(stored.evaluation_id, scenario)
+                else:
+                    self.forget_rollouts(stored.evaluation_id, scenario)
+                    items = self.rollouts(stored.evaluation_id, scenario, payload=False)
                 progress = self.progress(stored, items, now)
                 if stored.finished_at is not None:
                     current = self.get(scenario, stored.evaluation_id)

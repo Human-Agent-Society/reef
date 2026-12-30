@@ -52,7 +52,7 @@ from reef.deploy.server.startup import (
     open_scenario_storage,
     open_service_coordination,
 )
-from reef.deploy.server.startup_recipes import (
+from reef.deploy.server.startup_objects import (
     composes_components,
     deployment_adapter,
     deployment_objects,

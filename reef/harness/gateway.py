@@ -158,6 +158,9 @@ class AgentGateway:
         class Handler(BaseHTTPRequestHandler):
             # A streamed answer is relayed in chunks, which HTTP/1.0 does not have.
             protocol_version = "HTTP/1.1"
+            # A reply leaves in two writes or more. With Nagle's algorithm the second one waits for the client's
+            # acknowledgement of the first, which a client that waits for the reply delays by about 40 ms.
+            disable_nagle_algorithm = True
 
             def do_POST(self) -> None:
                 path = self.path.split("?", 1)[0]
@@ -184,6 +187,15 @@ class AgentGateway:
                 gateway.post(self, path[len(prefix) :], payload)
 
             def do_GET(self) -> None:
+                try:
+                    has_body = "Transfer-Encoding" in self.headers or parse_content_length(self.headers) > 0
+                except ValueError as exc:
+                    self.close_connection = True
+                    respond(self, 400, {"error": str(exc)})
+                    return
+                if has_body:
+                    # The body stays unread, so the connection cannot serve another request.
+                    self.close_connection = True
                 path, _, query = self.path.partition("?")
                 if not secrets.compare_digest(path[: len(prefix)], prefix):
                     respond(self, 404, {"error": "not found"})
@@ -355,10 +367,16 @@ class AgentGateway:
 
 def respond(client: BaseHTTPRequestHandler, status: int, body: Mapping[str, Any]) -> None:
     """Answer ``client`` with ``body`` as JSON."""
-    data = json.dumps(body, default=str).encode()
+    respond_encoded(client, status, json.dumps(body, default=str).encode())
+
+
+def respond_encoded(client: BaseHTTPRequestHandler, status: int, data: bytes) -> None:
+    """Answer ``client`` with the JSON text ``data``, and tell it when the connection closes after the answer."""
     client.send_response(status)
     client.send_header("Content-Type", "application/json")
     client.send_header("Content-Length", str(len(data)))
+    if client.close_connection:
+        client.send_header("Connection", "close")
     client.end_headers()
     client.wfile.write(data)
 
@@ -488,6 +506,7 @@ __all__ = [
     "reply_text",
     "reply_tool_calls",
     "respond",
+    "respond_encoded",
     "sse_usage",
     "tool_summary",
 ]

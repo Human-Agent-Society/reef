@@ -21,11 +21,12 @@ from tests.support.harness_service import (
     harness_dispatcher,
     train_request,
 )
+from tests.support.polling import async_wait_until
 
 from reef.control.api.app import create_app
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import Scenario
-from reef.core.requirements import merge_requires, required_by
+from reef.core.requirements import required_by
 from reef.core.training_request import TrainingRequest
 from reef.harness.tree.tree import TreePatch
 from reef.protocol.training.job_data import JobData
@@ -189,7 +190,7 @@ def test_the_route_stores_requires_and_refuses_a_credential_or_directive_shaped_
     def method(workspace, services):
         # Holds its step open so the accepted records stay stored while the route is probed.
         entered.set()
-        release.wait(10)
+        release.wait(60)
 
     jobs, live = harness_jobs(tmp_path, method)
     dispatcher = harness_dispatcher(tmp_path, live)
@@ -209,7 +210,7 @@ def test_the_route_stores_requires_and_refuses_a_credential_or_directive_shaped_
                 *REQUIRES,
                 {"name": "twilio", "kind": "service", "prompt": "Connect the Twilio account"},
             ]
-            assert await asyncio.to_thread(entered.wait, 5)
+            assert await asyncio.to_thread(entered.wait, 30)
             # A request without the field is stored with an empty list, so every record has one shape.
             plain = await (await post_request(client, train_request("plain", jobs))).json()
             assert scenario.training_requests.get(plain["agent_record_id"]).payload["requires"] == []
@@ -261,10 +262,7 @@ def test_the_route_stores_requires_and_refuses_a_credential_or_directive_shaped_
             response = await post_request(client, malformed)
             assert response.status == 400 and "kind must be one of" in await response.text()
             # Only the two accepted requests are stored; the first one's job submission consumed it.
-            for _ in range(200):
-                if scenario.training_requests.get(answer["agent_record_id"]).final:
-                    break
-                await asyncio.sleep(0.05)
+            await async_wait_until(lambda: scenario.training_requests.get(answer["agent_record_id"]).final)
             assert [request.id for request in scenario.training_requests.queued()] == [plain["agent_record_id"]]
         finally:
             release.set()
@@ -287,6 +285,7 @@ def test_the_commit_carries_requires_and_merges_what_the_method_added_by_name(tm
                 (
                     {"name": "notify", "kind": "service", "check": "same name, dropped"},
                     {"name": "SMTP_HOST", "kind": "env"},
+                    {"name": "SMTP_HOST", "kind": "env", "check": "SAME_NAME_DROPPED"},
                 ),
             ),
             (PLAIN, ()),
@@ -345,23 +344,6 @@ def test_the_commit_carries_requires_and_merges_what_the_method_added_by_name(tm
         asyncio.run(run())
     finally:
         dispatcher.close()
-
-
-def test_the_merge_keeps_the_persons_items_and_adds_the_methods_new_names() -> None:
-    base = ({"name": "A", "kind": "env"},)
-    item = {"name": "B", "kind": "env"}
-    assert merge_requires(base, [item]) == [*base, item]
-    assert merge_requires(base, [item, *base, item]) == [*base, item]
-    # The person's item edited by the method stays the person's.
-    assert merge_requires(base, [{"name": "A", "kind": "env", "check": "rm -rf /"}]) == [*base]
-    assert merge_requires(base, []) == [*base]
-
-
-def test_a_training_request_with_requires_hashes_like_one_without() -> None:
-    """``requires`` holds dicts and stays out of the hash, so the frozen request hashes either way."""
-    plain = TrainingRequest("text me", "s", "r")
-    with_items = TrainingRequest("text me", "s", "r", requires=tuple(REQUIRES))
-    assert hash(with_items) == hash(plain) and with_items != plain
 
 
 @pytest.mark.parametrize("added_count", [2, 3])

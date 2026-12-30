@@ -19,6 +19,7 @@ from urllib.parse import urlencode
 
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harbor_tasks import task_for
+from tests.support.polling import async_wait_for_value
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.sources import DirectorySource
@@ -235,13 +236,23 @@ async def created(
 
 async def taken(queue: WorkQueue, worker_id: str = "w", kind: str = EVALUATION_ROLLOUT_KIND) -> WorkItem:
     """The next item of ``kind`` that ``worker_id`` takes from the evaluations queue. A rollout enters the queue when
-    the results thread settles its evaluation, so the take waits up to 10 seconds."""
-    for _ in range(200):
-        item = queue.take(EVALUATIONS_QUEUE, worker_id, [kind])
-        if item is not None:
-            return item
-        await asyncio.sleep(0.05)
-    raise AssertionError(f"no {kind} item entered the queue")
+    the results thread settles its evaluation, so the take waits for it."""
+
+    async def take() -> WorkItem | None:
+        return queue.take(EVALUATIONS_QUEUE, worker_id, [kind])
+
+    return await async_wait_for_value(take, message=f"no {kind} item entered the queue")
+
+
+async def open_items(queue: WorkQueue, count: int, kind: str | None = None) -> list[WorkItem]:
+    """The items of the scenario ``s`` in the evaluations queue that are not final, by ID, once there are ``count``.
+    ``kind`` limits them to one kind."""
+
+    async def read() -> list[WorkItem] | None:
+        items = [item for item in queue.items(EVALUATIONS_QUEUE, scenario="s", kind=kind) if not item.final]
+        return sorted(items, key=lambda item: item.id) if len(items) == count else None
+
+    return await async_wait_for_value(read, message=f"the queue did not hold {count} items that are not final")
 
 
 class JudgingLab(ModelCallingLab):

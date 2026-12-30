@@ -12,7 +12,7 @@ Extending Reef
 --------------
 
 The scripts of a `recipe directory <../user-guide/recipes/recipe-directory.rst>`__ import nothing from Reef. They call
-the round API with ``reef_client.recipe`` (`Round script API <../reference/recipe-script-api.rst>`__).
+the round API with ``reef_client.recipe`` (`Recipe script API <../reference/recipe-script-api.rst>`__).
 
 Other code outside Reef imports from four places: ``reef.protocol`` (the values of a training job),
 ``reef.plugins.<kind>`` (one module for each kind of plugin: its base classes, values, errors and built-ins),

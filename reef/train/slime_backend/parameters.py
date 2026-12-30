@@ -212,7 +212,7 @@ HARBOR_SCHEMA: dict[str, Any] = harbor_rollout_schema(
 def slime_parameters_schema(kind: SampleKind) -> dict[str, Any]:
     """The JSON Schema of a Slime job's parameters, for a job of ``kind`` samples.
 
-    A job without samples, a dataset job, takes the recipe's ``trajectory`` parameters, so the ``trajectory`` schema
+    A job without samples, a dataset job, takes the ``trajectory`` parameters, so the ``trajectory`` schema
     holds ``dataset``. The ``task`` schema requires ``harbor``.
     """
     properties: dict[str, Any] = {

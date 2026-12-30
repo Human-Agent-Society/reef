@@ -111,13 +111,13 @@ def test_slime_trains_and_the_inference_section_serves_its_checkpoints_on_an_inf
         # Reef's serving shares no GPUs with training: colocation is Slime's own, for its rollout engines.
         ({}, {"colocate": True}, "unknown config fields: training.colocate"),
         ({"backend": "vllm", "num-gpus": 2, "tensor-parallel-size": 1}, {}, "vllm serves one engine"),
-        # Each scenario names its model in its recipe file.
+        # Each scenario names its model.
         ({}, {"options": {"hf-checkpoint": "/models/other"}}, "hf-checkpoint names a model"),
         # Each job's parameters carry the training hyperparameters (SLIME_JOB_OPTIONS).
         (
             {},
             {"options": {"lr": 1e-6, "global_batch_size": 4}},
-            "hyperparameters global-batch-size, lr: .*job-parameters",
+            r"hyperparameters global-batch-size, lr: .*parameters\.options",
         ),
         ({}, {"options": {"use-rollout-routing-replay": True}}, "routed experts"),
     ],

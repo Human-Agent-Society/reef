@@ -35,7 +35,6 @@ MAX_RECORD_IMPORT_BYTES = 10 * 1024 * 1024
 
 #: Client-supplied training request IDs cannot use the namespace of calls from control.
 RECIPE_CALL_PREFIX = "recipe:"
-TRAINING_PREFIX = "training:"
 #: The IDs of the training requests that the rounds of a recipe run file start with it.
 ROUND_REQUEST_PREFIX = f"{RECIPE_CALL_PREFIX}round:"
 #: The source URI of each artifact that a round imported starts with it. No built-in reader of import
@@ -44,10 +43,8 @@ ROUND_SOURCE_PREFIX = "recipe-round:"
 
 
 def reserved_request_id(request_id: str) -> bool:
-    """Reserve both legacy local keys and the scenario-qualified keys of recipe training requests."""
-    return request_id.startswith(RECIPE_CALL_PREFIX) or (
-        request_id.startswith(TRAINING_PREFIX) and f":{RECIPE_CALL_PREFIX}" in request_id
-    )
+    """Whether ``request_id`` is in the namespace of the training requests that a recipe's rounds file."""
+    return request_id.startswith(RECIPE_CALL_PREFIX)
 
 
 def normalize_request_payload(

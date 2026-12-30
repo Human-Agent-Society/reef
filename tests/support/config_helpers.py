@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from reef.config.loading import load_config
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.server.startup_recipes import connect_weight_objects
+from reef.deploy.server.startup_objects import connect_weight_objects
 
 
 def example_paths():

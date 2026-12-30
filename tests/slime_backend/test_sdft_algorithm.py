@@ -11,9 +11,8 @@ from tests.support.records import inference
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.protocol.training.job_data import JobData
-from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
-from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
+from reef.train.slime_backend.objectives.sdft.algorithm import SdftSettings
 from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
 
@@ -49,22 +48,6 @@ def demonstrated_batch() -> JobData:
     demonstrated = {"role": "user", "content": f"{QUESTION}\n\nAn example: 100 degrees Celsius."}
     teacher = TeacherRequest([demonstrated], tools=TOOLS)
     return JobData("science:data:1", (make_trajectory((call,), 0.0).with_metadata(teacher=teacher.as_json()),))
-
-
-@pytest.mark.unit
-def test_algorithm_trains_every_batch_and_refuses_multiple_epochs() -> None:
-    # A job's ``objective`` parameter ``sdft`` resolves to the built-in algorithm class.
-    algorithm = resolve_objective(SDFT)
-    batch = demonstrated_batch()
-
-    signal = algorithm.prepare_job(batch, {"steps": 2})
-
-    assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
-    assert signal.metrics == {"steps": 3, "samples": 1}
-    with pytest.raises(ValueError, match="epochs"):
-        algorithm.validate_scheduling(StepScheduling(epochs=2))
-    # The training service finds the worker functions in the source of the worker module, without importing it.
-    assert SdftAlgorithm().worker_function_problems() == []
 
 
 @pytest.mark.unit

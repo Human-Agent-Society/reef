@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
-from statistics import fmean
+from statistics import mean
 from typing import Any
 
 from reef.core.closing import CloseErrors
@@ -359,7 +359,7 @@ class SlimeJobRunner(SlimeJobs):
                 start.schedule_state, parameters.learning_rate_schedule
             )
         if schedule_state is not None and self.args.decoupled_lr is not None:
-            raise RuntimeError("a recipe-selected learning-rate schedule cannot drive --decoupled-lr parameter groups")
+            raise RuntimeError("a job's learning_rate_schedule cannot drive --decoupled-lr parameter groups")
         step_count = len(payload["external_step_sizes"])
         interval = parameters.save_interval or step_count
         done = saved[-1].step if saved else 0
@@ -393,7 +393,7 @@ class SlimeJobRunner(SlimeJobs):
                     objective, state = (parameters.objective if next_state else None), next_state
                 else:
                     objective, state = start.objective, dict(start.algorithm_state)
-                # Optimizer steps advance only a recipe-selected schedule.
+                # Optimizer steps advance only a job's own schedule.
                 next_schedule = None if schedule_state is None else schedule_state.advanced(last - first)
                 steps = slime_payload_steps(payload, first, last)
                 rollout = SlimeRound(self.next_rollout_id, last, schedule_state, next_schedule, objective, state)
@@ -407,7 +407,7 @@ class SlimeJobRunner(SlimeJobs):
                     self.job_trained_steps = last
                     schedule_state = self.recovered_schedule(rollout, owned)
                     rewards = to_slime_rollout_data(dict(steps), algorithm)["rewards"]
-                    self.storage.complete(job.job_id, rollout.rollout_id, reward=math.fsum(rewards) / len(rewards))
+                    self.storage.complete(job.job_id, rollout.rollout_id, reward=mean(rewards))
                     self.record_rollout(directory, rollout, schedule_state, {})
                     metrics.update(rollout_id=rollout.rollout_id, resumed=1)
                 else:
@@ -531,7 +531,7 @@ class SlimeJobRunner(SlimeJobs):
                         rates = rollout.schedule_state.learning_rates(completed_steps)
                         metrics.update(learning_rate_metrics(rates, saved_schedule))
             rewards = rollout_data["rewards"]
-            self.save_rollout(job, directory, rollout, saved_schedule, metrics, math.fsum(rewards) / len(rewards))
+            self.save_rollout(job, directory, rollout, saved_schedule, metrics, mean(rewards))
         return saved_schedule
 
     def save_rollout(
@@ -717,7 +717,8 @@ class SlimeJobRunner(SlimeJobs):
                         raise JobFailedWithMetricsError(
                             str(exc), untrained_rollout_metrics([name for name, _ in tasks.tasks], all_results)
                         ) from exc
-                    task_reward = fmean(result.reward for result in new_results if result.reward is not None)
+                    # Two finite scores can overflow a float sum even when their mean fits.
+                    task_reward = mean(result.reward for result in new_results if result.reward is not None)
                 else:
                     task_reward = None
                 self.resolve(self.group.async_train(rollout_id, data))
@@ -726,7 +727,7 @@ class SlimeJobRunner(SlimeJobs):
                     metrics["optimizer_restarted"] = 1
                     self.optimizer_restarted = False
                 rollout_metrics = merge_rank_metrics(self.resolve(self.group.async_pop_metrics()))
-                # Workers that keep an earlier job's recipe schedule report their update count; this loop has no schedule.
+                # Workers that keep an earlier job's schedule report their update count; this loop has no schedule.
                 rollout_metrics.pop(OPTIMIZER_UPDATES_METRIC, None)
                 if task_reward is not None:
                     rollout_metrics["rollout/raw_reward"] = task_reward

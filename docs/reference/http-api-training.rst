@@ -39,9 +39,8 @@ requests`_ shows it, and `List jobs`_ shows its job.
        The artifact that the person used. It can be empty. It does not choose the start of the job: ``train_from`` does.
 
    ``agent_record_id`` : string : a new ID
-       The ID of the request, not empty. An identical retry returns the stored request while Reef keeps it. Two forms
-       are reserved for the requests of recipes: an ID that starts with ``recipe:``, and one that starts with
-       ``training:`` and contains ``:recipe:``.
+       The ID of the request, not empty. An identical retry returns the stored request while Reef keeps it. An
+       ID that starts with ``recipe:`` is reserved for the requests of recipe runs.
 
    ``sets`` : list
        What the job trains on: trajectory sets or benchmarks, not both (`Choose the data`_). Weight training requires
@@ -144,17 +143,28 @@ Each entry of ``requires`` has:
 **When a request fails.** A failed request does not run again. Its commit has ``skipped: "request failed"`` and
 ``error``, and the samples stay untrained. Reef cancels a job that the training service holds for it.
 
-**When Reef cannot submit the job.** Control submits the job of a request to the training service. A lost connection
-does not fail the request. The request stays ``queued``, and Reef submits it again. When the training service accepted
-the job before the connection broke, Reef uses that job, also when the job ended since. So a request has at most one job
-for each component. When the training start changed since, Reef cancels that job, as it does for each running job that
-continues the start before. ``error`` of `GET /reef/status <http-api-status.rst>`__ says that Reef submits the request
-again. The request fails when an error still occurs 10 minutes after the first one. A restart of control starts this
-time again.
+**When the data changed before the job.** A request waits in the queue, and its samples can change meanwhile. A sample
+that was deleted or left the scenario is left out, and the job trains the others. The request fails with
+``RequestDataError`` in these cases, and ``error`` names the data and says what to do:
 
-When a sample of the request changed or left the scenario since, Reef still uses the job that the training service
-accepted, and the samples that it trains are used. When Reef cannot tell which samples these are, it cancels the job and
-the request fails.
+- No sample is left.
+- A sample became an ``eval`` task.
+- The trajectories of one comparison group have different repeats.
+- The task file store holds no files of a task.
+
+The next request runs then.
+
+**When Reef cannot submit the job.** Control writes the data of a request to the store and submits its job to the
+training service. An error of the store or a lost connection does not fail the request at once. The request stays
+``queued``, and Reef writes the data and submits the job again. When the training service accepted the job before the
+connection broke, Reef uses that job, also when the job ended since. So a request has at most one job for each
+component. When the training start changed since, Reef cancels that job, as it does for each running job that continues
+the start before. ``error`` of `GET /reef/status <http-api-status.rst>`__ says that Reef submits the request again. The
+request fails when an error still occurs 10 minutes after the first one. A restart of control starts this time again.
+
+When a sample of the request changed or left the scenario since, or when the store does not answer, Reef still uses the
+job that the training service accepted, and the samples that it trains are used. When Reef cannot tell which samples
+these are, it cancels the job and the request fails.
 
 One case can train a request twice: an upgrade or a rollback of control between a version with this rule and one without
 it, after the training service accepted the job and before control recorded it. The two versions give the job of a request

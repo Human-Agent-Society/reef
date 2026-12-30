@@ -20,9 +20,11 @@ from sqlalchemy.engine import Connection, RowMapping
 from reef.core.work.queue import WORK_STATES, WorkItem
 from reef.protocol.base import ReefError, canonical_json, require_integer
 from reef.storage.coordination.work_queue import (
+    PrefixChanges,
     WorkQueue,
     check_id_prefix,
     check_page,
+    check_prefix_changes,
     check_prefix_state_counts,
     check_states,
 )
@@ -246,6 +248,28 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart):
                 state: (count, largest, bool(has_marker))
                 for state, count, largest, has_marker in connection.execute(query)
             }
+
+    @queue_operation
+    def prefix_changes(
+        self, queue: str, after_sequence: int, *, scenario: str, kind: str, id_prefix: str
+    ) -> PrefixChanges:
+        check_prefix_changes(queue, after_sequence, scenario, kind, id_prefix)
+        matches = (
+            self.table.c.queue == queue,
+            self.table.c.scenario == scenario,
+            self.table.c.kind == kind,
+            prefix_range(self.database.code_point_order(self.table.c.item_id), id_prefix),
+        )
+        changed = (
+            item_columns(self.table, payload=False)
+            .where(*matches, self.table.c.changed_sequence > after_sequence)
+            .order_by(self.table.c.created_sequence)
+        )
+        with self.database.read() as connection:
+            items = tuple(item_from_row(row) for row in connection.execute(changed).mappings().all())
+            # The count comes last: PostgreSQL reads each statement from a state of its own.
+            count = connection.execute(select(func.count()).select_from(self.table).where(*matches)).scalar_one()
+        return PrefixChanges(count, items, max((item.changed_sequence for item in items), default=after_sequence))
 
     @queue_operation
     def page(

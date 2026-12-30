@@ -1,70 +1,15 @@
-"""Samples: the classes that decide which records Reef trains on, and turn them into samples.
+"""Samples made from recorded calls: the readers and builders that recipe rounds and task rollouts share.
 
-The stage returns ``SampleResult`` from ``reef.protocol.samples``.
-Reef reuses records in a pipeline of two steps::
+A sample is a ``TrajectorySample``, which trains directly (``reef.protocol.samples``).
 
-    record ─► samples ─► sample ─► jobs ─► job data
-
-This package reads records and makes samples. A sample is a ``Sample``: a ``TrajectorySample`` that trains
-directly, or a ``TaskSample`` that the algorithm rolls out. A recipe's ``Jobs`` (``reef.train.jobs``) shapes
-the samples into job data, and ``reef.control.trainers.pipeline.TrainingPipeline`` drives both stages.
-
-Entry point: ``Samples`` in ``base.py``.
-
-* Each training pipeline has one samples class: the class that the recipe names in its attribute ``samples``, or
-  the one the deployment's ``pipeline.samples`` names, built with ``from_config``. A recipe writes only that class.
-* Each base of ``Samples`` names its stage (``Samples.make_stage``), a ``SampleStage`` that Reef runs: the pipeline
-  pushes every record to it (``push``). The stage collects the records that train together into ``RecordSet``
-  values and forms each one (``form``). No record is in two record sets. ``form`` asks for the set's samples
-  (``Samples.make_samples``) through the stage's ``SampleRequests``: in this process, or later from the samples
-  service, which the recipe asks control for (``LaterSampleRequests``): the stage touches no queue. It holds them in a ``RecordSetUnit``, the record sets that train together, until the unit is ready. The pipeline takes the ready units with their samples (``take_ready_units``),
-  stores the samples, and the stage ends the unit (``consume``). The stage never calls the pipeline.
-* A call with an unfinished reply (``is_unfinished_call`` in ``base.py``) does not train: the user interrupted it, the
-  engine aborted it, or its stream failed. The other calls of its trajectory train, because the request of the next
-  call holds what the client kept of the reply. A report that references such a call as its end does not train.
-  Replay applies the same rule; stored response data stays unchanged.
-* A sample records where its data came from (``TrajectorySample.artifact_id``, ``policy_sampled``). How old a sample
-  may be is the recipe's algorithm's decision (``WeightAlgorithm.max_artifact_lag``): control's trainer compares
-  each stored sample with the artifacts that the scenario served (``staleness.lags_behind``) and marks the stale
-  ones; control's automatic jobs leave them out. A recipe that trains no weights judges no sample stale.
-
-Samples classes, each with its stage:
-
-* ``NoSamples`` (``base.py``, ``NoStage``): the default of a pipeline that trains nothing.
-* ``TrajectorySamples`` (``trajectories.py``, ``TrajectoryStage``): each run that ended without a report into one ATIF
-  trajectory sample. The class's end condition (``run_ends_after``) says where a run ends; by default after
-  ``trajectory_idle_seconds`` without a continuing call. A class can admit only some calls (``admits``), name the call
-  that a call follows when its messages do not (``follows``), and name the call after a run that its sample reads
-  (``next_state``), as a judge reads a run's next state. A method without reports extends it.
-* ``ReportSamples`` (``reports.py``, ``ReportStage``): one valid report and the calls of the trajectories that it scores into one
-  sample, alone or in groups. A report references the last call of each trajectory; the stage expands it to the
-  trajectory's calls (``reef.core.trajectory.index``). The default sample is the trajectory with the report's score;
-  a recipe overrides ``make_sample``, and its ``ReportGrouping`` decides which reports train and how they form
-  groups.
-* ``GeneratedTaskSamples`` (subpackage ``generated_tasks``): the samples class of the generated-task method: new
-  Harbor tasks from a description and, optionally, from recorded sessions.
-  Its stage gives each published train task to the pipeline (``made_samples``), which stores it as a sample; the
-  training component rolls the tasks out.
-
-Values and shared parts:
-
-* ``RecordSet`` and ``RecordSetUnit`` (``sets.py``): the records whose samples are made together, and the record
-  sets whose samples the pipeline stores as one group, which trains together.
-* ``ServedArtifacts`` and ``lags_behind`` (``staleness.py``): the artifacts that the scenario served, and whether
-  training data lags more than a given number of them behind the served one.
+* ``recorded.py``: readers of recorded inferences, and the builders of policy samples. Its ``SampleAssembly`` makes a
+  report and its inference records, or the calls of a task rollout, into one policy sample, or one multi-turn sample.
 * ``report_context.py``: one report and the calls that it scores (``ReportContext``), and the readers of its score
   and its task.
 * ``student_call.py``: the last call of a trajectory as chat messages, for a request that a teacher reads.
-* ``recorded.py``: readers of recorded inferences and the policy sample builders. Its ``SampleAssembly`` makes a
-  report and its inference records, or the calls of a task rollout, into one policy sample, or one multi-turn
-  sample.
 
-The subpackage ``generator``, which this module does not import, holds the client that calls a task generator over HTTP.
+Purpose: the actions of a recipe round (``reef.control.operations``) register sets of these samples, and the training
+backends use the same builders for the calls of a rollout (``reef.train.task_rollouts``).
 
-The subpackage ``generated_tasks`` holds ``GeneratedTaskSamples``, the task generator contract, the generation
-runner, the training pool and the task results. It also reads and writes the scenario's task store
-(``reef.storage``).
-
-The modules in this directory depend only on ``reef.core``, ``reef.execution.jobs``
-and ``reef.samples.context``. Thus the trainer can use them without the generator.
+The modules in this directory depend only on ``reef.core`` and ``reef.protocol``.
 """

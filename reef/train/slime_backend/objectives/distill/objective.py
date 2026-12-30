@@ -1,6 +1,6 @@
 """The worker side of a distillation family: the divergences over the vocabulary shards, the loss and the teacher hook.
 
-A recipe's worker module holds the two worker functions of its algorithm: its
+An algorithm's worker module holds its two worker functions: the algorithm's
 class names them in ``loss`` and ``before_train``. A function
 either forwards to :func:`distill_loss` and :func:`distill_actor_pre_train`,
 which cover every setting of a distillation family, or it writes the steps of
@@ -921,8 +921,8 @@ def distill_loss(
     global batch size, which yields the batch mean. The metrics stay
     unweighted: they describe every sample the step saw.
 
-    The loss is the sequence of the step functions above, for every setting of a distillation family. A recipe
-    whose method uses a part of the settings can write the same steps in its own hook.
+    The loss is the sequence of the step functions above, for every setting of a distillation family. An
+    algorithm that uses a part of the settings can write the same steps in its own hook.
     """
     student_rows = student_response_rows(args, batch, logits)
     settings = settings_from_args(args)

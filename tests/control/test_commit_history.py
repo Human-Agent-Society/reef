@@ -336,25 +336,6 @@ def test_commit_history_reads_the_appends_of_another_writer(open_history) -> Non
 
 
 @pytest.mark.unit
-def test_commit_record_serializes_its_storage_snapshot() -> None:
-    durable = CommitRecord(
-        scenario="math",
-        commit_number=1,
-        snapshot=SnapshotRef("checkpoint:1", None),
-        checkpoint=True,
-        algorithm_state=None,
-        high_water_sequence=0,
-        high_water_offset=0,
-    )
-    assert durable.to_dict()["snapshot"] == {
-        "kind": "snapshot",
-        "revision": "checkpoint:1",
-        "parent_revision": None,
-    }
-    assert "artifact_ref" not in durable.to_dict()
-
-
-@pytest.mark.unit
 def test_commit_record_holds_json_values() -> None:
     record = replace(sample_record(), algorithm_state={"path": ("a",)}, metrics={1: {"set": ()}})
     assert record.algorithm_state == {"path": ["a"]}
@@ -569,24 +550,24 @@ def test_each_commit_appends_one_atomic_record_and_a_restart_recovers_from_the_l
 
 
 @pytest.mark.unit
-def test_recovery_skips_consumption_after_processor_release_failure(tmp_path, monkeypatch) -> None:
-    """A committed batch cannot train twice even if processor cleanup fails."""
+def test_recovery_skips_consumption_after_the_trainer_failed_to_release(tmp_path, monkeypatch) -> None:
+    """A committed batch cannot train twice even if the trainer fails after the commit."""
     agent_record_dir = tmp_path / "agent-record"
     backend_factory = repository_factory(tmp_path)
     first_component = SourceRecordingComponent(tmp_path / "first")
     first = build_training_dispatcher(first_component, tmp_path, backend_factory, agent_record_dir=agent_record_dir)
     scenario = first.lifecycle.registry.get_or_create("math")
 
-    original_release = scenario.trainer.pipeline.requests.release
+    original_release = scenario.trainer.job_data.requests.release
     crash = {"armed": True}
 
     def exploding_release(*args, **kwargs) -> None:
         if crash["armed"]:
             crash["armed"] = False
-            raise RuntimeError("simulated crash between record append and buffer release")
+            raise RuntimeError("simulated crash between record append and request release")
         original_release(*args, **kwargs)
 
-    monkeypatch.setattr(scenario.trainer.pipeline.requests, "release", exploding_release)
+    monkeypatch.setattr(scenario.trainer.job_data.requests, "release", exploding_release)
     # The failed cycle does not wake its worker again; the worker polls the recovered running job.
     monkeypatch.setattr(training_workers, "POLL_SECONDS", 0.01)
     train_item(first, 1)
@@ -878,7 +859,7 @@ def test_a_failed_harness_job_ends_with_its_error_and_the_next_request_trains(tm
 
 @pytest.mark.unit
 @pytest.mark.parametrize("failure_point", ["stage", "publish", "commit_history"])
-def test_artifact_commit_failure_keeps_the_pending_job_data_retryable(tmp_path, monkeypatch, failure_point) -> None:
+def test_artifact_commit_failure_keeps_the_pending_request_retryable(tmp_path, monkeypatch, failure_point) -> None:
     agent_record_dir = tmp_path / "records" if failure_point == "commit_history" else None
     dispatcher, backend = build_saved_artifact_dispatcher(
         tmp_path,
@@ -890,7 +871,7 @@ def test_artifact_commit_failure_keeps_the_pending_job_data_retryable(tmp_path, 
     # The job's submission consumes the batch; its checkpoint is the commit that publishes the artifact.
     submitted = checked_commit(scenario)
     assert submitted is not None
-    pending = scenario.trainer.pending_job_data
+    pending = scenario.trainer.pending_request
     assert pending is not None
     scenario.training_commits.commit(submitted)
     submitted_state = dict(scenario.trainer.state)
@@ -925,114 +906,52 @@ def test_artifact_commit_failure_keeps_the_pending_job_data_retryable(tmp_path, 
 
 
 @pytest.mark.unit
-def test_post_commit_failure_resumes_the_recorded_step_without_republication(tmp_path, monkeypatch) -> None:
-    dispatcher, backend = build_saved_artifact_dispatcher(
-        tmp_path,
-        agent_record_dir=tmp_path / "records",
-    )
+@pytest.mark.parametrize("event", ["submitted", "checkpoint"])
+def test_post_commit_failure_resumes_the_recorded_step_without_republication(tmp_path, monkeypatch, event) -> None:
+    dispatcher, backend = build_saved_artifact_dispatcher(tmp_path, agent_record_dir=tmp_path / "records")
     scenario = dispatcher.lifecycle.registry.get_or_create("math")
     wait_for_serving(dispatcher)
     queue_request(scenario, "i1", request_id="r1")
     result = checked_commit(scenario)
     assert result is not None
-    pending = scenario.trainer.pending_job_data
-    assert pending is not None
-    pipeline = scenario.trainer.pipeline
-    original = pipeline.requests.release
-    should_fail = True
-
-    def fail_after_effect(*args, **kwargs):
-        nonlocal should_fail
-        outcome = original(*args, **kwargs)
-        if should_fail:
-            should_fail = False
-            raise RuntimeError("injected release_requests failure")
-        return outcome
-
-    monkeypatch.setattr(pipeline.requests, "release", fail_after_effect)
-    initial_state = dict(scenario.trainer.state)
-
-    # The job's submission consumes the batch, so its commit releases the batch's records.
-    with pytest.raises(RuntimeError, match="injected release_requests failure"):
+    if event == "checkpoint":
         scenario.training_commits.commit(result)
+        result = checkpoint_commit(scenario)
+    pending = scenario.trainer.pending_request
+    assert (pending is None) == (event == "checkpoint")
+    commits_before = scenario.commit_number
+    state_before = dict(scenario.trainer.state)
+    requests = scenario.trainer.job_data.requests
+    release = requests.release
 
-    assert scenario.commit_number == 0
-    assert scenario.trainer.state == initial_state
-    assert scenario.trainer.pending_job_data is pending
-    assert scenario.store.durable
-    [record] = scenario.store.history()
-    recorded_snapshot = record.snapshot.revision
+    def fail_after_effect(record_ids):
+        release(record_ids)
+        raise RuntimeError("injected release_requests failure")
+
+    # The record is stored, and the commit then fails.
+    with monkeypatch.context() as patch:
+        patch.setattr(requests, "release", fail_after_effect)
+        with pytest.raises(RuntimeError, match="injected release_requests failure"):
+            scenario.training_commits.commit(result)
+    assert scenario.commit_number == commits_before
+    assert scenario.trainer.state == state_before
+    assert scenario.trainer.pending_request is pending
+    recorded = scenario.store.history()
+    assert len(recorded) == commits_before + 1
     with pytest.raises(RuntimeError, match="does not match the pending commit"):
         scenario.training_commits.commit(replace(result, state={"steps": 999}))
 
     scenario.training_commits.commit(result)
 
-    assert scenario.commit_number == 1
+    assert scenario.commit_number == commits_before + 1
     assert scenario.trainer.state == result.state
-    assert scenario.trainer.pending_job_data is None
-    assert len(scenario.store.history()) == 1
-    assert scenario.repository.require_current_artifact().revision == recorded_snapshot
+    assert scenario.trainer.pending_request is None
+    # A second publication of the checkpoint would give the record another snapshot.
+    assert scenario.store.history() == recorded
+    assert scenario.repository.require_current_artifact() == recorded[-1].snapshot
     # The training worker hands the queued job to the component on its own thread.
     wait_until(lambda: bool(backend.submitted), message="the training worker did not run the job")
     assert [job.job_id for job in backend.submitted] == [result.training_job_id]
-    dispatcher.close()
-
-
-@pytest.mark.unit
-def test_a_commit_failure_keeps_one_retryable_batch_and_one_record(tmp_path, monkeypatch) -> None:
-    agent_record_dir = tmp_path / "records"
-    component = SourceRecordingComponent(tmp_path / "exported")
-    dispatcher = build_training_dispatcher(
-        component,
-        tmp_path,
-        repository_factory(tmp_path),
-        agent_record_dir=agent_record_dir,
-        hold_local_cycles=True,
-    )
-    scenario = dispatcher.lifecycle.registry.get_or_create("math")
-    wait_for_serving(dispatcher)
-    queue_request(scenario, "i1", request_id="r1")
-    # The job's submission is the step that consumes the batch.
-    result = checked_commit(scenario)
-    assert result is not None
-    pending = scenario.trainer.pending_job_data
-    assert pending is not None
-    started = dict(scenario.trainer.state)
-
-    # The step is stored, but the caller sees an error.
-    original = scenario.store.append_commit
-    should_fail = True
-
-    def fail_once(*args, **kwargs):
-        nonlocal should_fail
-        if should_fail:
-            should_fail = False
-            original(*args, **kwargs)
-            raise RuntimeError("injected append_commit failure")
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(scenario.store, "append_commit", fail_once)
-
-    with pytest.raises(RuntimeError, match="injected append_commit failure"):
-        scenario.training_commits.commit(result)
-
-    assert scenario.commit_number == 0
-    assert scenario.trainer.state == started
-    assert scenario.trainer.pending_job_data is pending
-    assert scenario.store.durable
-    assert len(scenario.store.history()) == 1
-
-    scenario.training_commits.commit(result)
-
-    assert scenario.commit_number == 1
-    assert scenario.trainer.state == result.state
-    # The training worker hands the queued job to the component on its own thread.
-    wait_until(lambda: bool(component.trained_data), message="the training worker did not run the job")
-    assert [job["job_id"] for job in scenario.trainer.state["jobs"]] == [component.submitted[0].job_id]
-    assert scenario.trainer.pending_job_data is None
-    assert scenario.store.training_run_position() == (0, 1)
-    assert len(scenario.store.history()) == 1
-    assert component.trained_data == [["i1"]]
     dispatcher.close()
 
 
@@ -1061,9 +980,8 @@ def test_durable_local_backend_recovers_after_post_commit_notification_failure(t
         assert allow_reload.wait(synchronization_timeout_seconds)
         return reload_scenario(scenario)
 
-    original.trainer.pipeline.requests.release = fail_release.__get__(
-        original.trainer.pipeline.requests, type(original.trainer.pipeline.requests)
-    )
+    requests = original.trainer.job_data.requests
+    requests.release = fail_release.__get__(requests, type(requests))
     dispatcher.lifecycle.registry.reload = blocking_reload
     dispatcher.records.accept_record(trace_inference("i1"))
     dispatcher.records.accept_record(trace_report("r1", "i1"))
@@ -1186,19 +1104,14 @@ def test_durable_commit_and_registration_formats() -> None:
     }
 
 
-def test_commit_record_with_snapshot_and_same_fields_avoid_reserialization(monkeypatch) -> None:
+def test_a_commit_record_with_another_snapshot_differs_unless_it_has_a_selection() -> None:
     from reef.core.artifact_selection import ArtifactSelection
     from reef.core.snapshot import SnapshotRef
 
     record = sample_record()
     other_snapshot = SnapshotRef("snapshot:w1:2", "base")
 
-    def forbid_json_value(*args, **kwargs):
-        raise AssertionError("with_snapshot must not call to_json_value")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(commits, "to_json_value", forbid_json_value)
-        updated = record.with_snapshot(other_snapshot)
+    updated = record.with_snapshot(other_snapshot)
     assert updated.snapshot == other_snapshot
     assert updated != record and record.snapshot != other_snapshot
     with pytest.raises(commits.CommitHistoryError, match="must be a SnapshotRef"):
@@ -1257,6 +1170,58 @@ def test_snapshot_catalog_caches_projections_and_reads_history_once_per_commit(t
         scenario.artifact_catalog.artifacts()
         scenario.artifact_catalog.harness_snapshot_rows()
         scenario.commit_artifacts.artifact_snapshot(base_id, None)
+        assert calls == 0
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_the_published_artifacts_follow_each_commit_and_read_no_history_between_commits(tmp_path) -> None:
+    from reef.artifact.artifact import Artifact
+
+    dispatcher = assemble_dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=live_objects(),
+        local_artifact_dir=tmp_path / "staged",
+        scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+        coordination=memory_coordination(),
+    ).start()
+    try:
+        scenario = dispatcher.lifecycle.registry.get_or_create("math")
+
+        def read_from_the_store() -> tuple[str, tuple[str, ...]]:
+            """What the publisher named before ``published_artifacts``: both values, each from a read of the history."""
+            active = tuple(
+                each["active"] for each in scenario.artifact_status().values() if each["active"] is not None
+            )
+            return scenario.serving_artifact_id(), active
+
+        first = scenario.serving_artifact_id()
+        assert scenario.published_artifacts() == read_from_the_store() == (first, (first,))
+        candidate = tmp_path / "v2"
+        candidate.mkdir()
+        (candidate / "model.txt").write_text("v2")
+        scenario.training_commits.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
+        second = scenario.serving_artifact_id()
+        assert second != first
+        assert scenario.published_artifacts() == read_from_the_store() == (second, (second,))
+        scenario.artifact_changes.activate(first)
+        assert scenario.published_artifacts() == read_from_the_store() == (first, (first,))
+
+        calls = 0
+        real_history = scenario.store.history
+        test_thread = threading.current_thread()
+
+        def counting_history():
+            nonlocal calls
+            # The dispatcher's publisher reads the history too, on its own threads: count the reads of this test.
+            if threading.current_thread() is test_thread:
+                calls += 1
+            return real_history()
+
+        scenario.store.history = counting_history
+        # Nothing was committed since the last call, so the publisher's read of an idle scenario reads no history.
+        assert scenario.published_artifacts() == (first, (first,))
         assert calls == 0
     finally:
         dispatcher.close()

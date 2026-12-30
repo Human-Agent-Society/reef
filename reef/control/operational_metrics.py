@@ -44,13 +44,13 @@ class OperationalMetrics:
 
     def record_scenario(self, current: Scenario) -> None:
         """Log the trainer's operational metrics of ``current``, its operation counts and its training failures. A
-        failure of the recipe, the storage or the logger logs a warning and raises nothing."""
+        failure of the trainer, the storage or the logger logs a warning and raises nothing."""
         try:
             metrics = current.trainer.operational_metrics()
             metrics.update(current.operations.snapshot())
             metrics["training/failed_attempts_total"] = self.errors.failure_count(current.name)
             metrics["training/error"] = int(self.errors.has_error(current.name))
-            current.trainer.pipeline.context.experiment_logger.log(metrics, namespace="operations")
+            current.trainer.experiment_logger.log(metrics, namespace="operations")
         except Exception as exc:
             logger.warning("operational metrics unavailable for scenario %r (%s)", current.name, type(exc).__name__)
 

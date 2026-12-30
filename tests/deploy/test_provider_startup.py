@@ -225,7 +225,7 @@ def test_provider_probe_uses_a_reachable_bind_address(host, probe_host):
 
 
 def test_provider_upstream_apis_config_validation_and_runtime_assembly():
-    from reef.deploy.server.startup_recipes import upstream_runtime
+    from reef.deploy.server.startup_objects import upstream_runtime
 
     config = {
         "reef": {
@@ -281,7 +281,7 @@ def test_provider_upstream_apis_config_validation_and_runtime_assembly():
 def test_the_primary_upstream_api_is_openai_when_the_list_has_it_else_the_first_unless_the_file_names_it(
     tmp_path, inference, api, apis
 ):
-    from reef.deploy.server.startup_recipes import upstream_runtime
+    from reef.deploy.server.startup_objects import upstream_runtime
 
     raw = {"inference": {"upstream-url": "http://localhost:8000", **inference}}
     resolved, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "serve.yaml")

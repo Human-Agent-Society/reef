@@ -582,8 +582,10 @@ class ScenarioRegistry:
         try:
             instance.set_serving_config(settings.serving_config)
         except ValueError as exc:
-            logger.warning(
-                "Scenario %r serves with the deployment's values: its stored serving config is refused (%s)",
+            instance.refuse_serving_config(str(exc))
+            logger.error(
+                "Scenario %r keeps its published serving route and queues no new serving work: "
+                "its stored serving config is refused (%s)",
                 instance.name,
                 exc,
             )
@@ -608,8 +610,9 @@ class ScenarioRegistry:
         A scenario whose rule is ``evaluated`` without ``artifact_evaluation`` loads with a
         warning: it activates no new artifact. So does a scenario whose rule Reef refuses
         as a new setting (``check_rule_can_activate``): the scenario keeps serving. A serving config
-        that the runtime now refuses loads with a warning: the scenario serves with the
-        deployment's values, and the stored config stays for a person to change. A stored ``activation`` that Reef
+        that the runtime now refuses loads with an error in the log: ``Scenario.serving_config_refusal`` records why,
+        control keeps any published route intact and queues no new serving request or model evaluation with deployment
+        defaults, and the stored config stays for a person to change. A stored ``activation`` that Reef
         now refuses loads with an error in the log: the rule is ``never`` (``ScenarioFactory.own_activation``) until a
         person sets another one, and the stored value stays.
         Any other failure closes the instance.

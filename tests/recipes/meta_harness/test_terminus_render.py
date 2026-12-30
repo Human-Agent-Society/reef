@@ -72,17 +72,6 @@ def test_terminus_renders_one_extension_without_executing_it() -> None:
         render({"extensions/agent.py": code, "extensions/second.py": code})
 
 
-@pytest.mark.parametrize("model", ["m1", "qwen/qwen3-coder"])
-def test_terminus_binding_renders_the_litellm_provider(model: str) -> None:
-    binding = ModelBinding(base_url="http://127.0.0.1:9", model=model, api_key="k-1")
-    config_json = json.loads(render({}, binding=binding)["terminus/config.json"])
-    # The served name stays the model name Harbor looks the context limit up under; litellm_proxy routes litellm
-    # to api_base whatever vendor prefix that name carries, with the tree's call arguments in the request body.
-    assert config_json["model_name"] == model
-    assert config_json["api_base"] == "http://127.0.0.1:9/v1"
-    assert config_json["llm_kwargs"] == {"api_key": "k-1", "custom_llm_provider": "litellm_proxy"}
-
-
 def test_terminus_keeps_the_docker_cli_settings_and_a_bind_mounted_root() -> None:
     """Its runner starts Docker task containers, so the run keeps the service's Docker variables."""
     assert TERMINUS.host_env == {"DOCKER_HOST": "", "DOCKER_CONTEXT": "", "DOCKER_CONFIG": "{home}/.docker"}

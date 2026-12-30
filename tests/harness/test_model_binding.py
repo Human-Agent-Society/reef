@@ -219,11 +219,11 @@ def test_complete_reports_the_tokens_the_endpoint_counted_in_every_dialect(monke
     }
 
 
-def test_the_budgeted_binding_records_each_calls_usage_for_the_step(monkeypatch) -> None:
-    from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
+def test_the_jobs_binding_records_each_calls_usage_for_the_step(monkeypatch) -> None:
+    from reef.train.harness_backend.calls import JobCalls, RecordedBinding
 
     record: list[dict[str, Any]] = []
-    budgeted = BudgetedBinding(ModelBinding("http://up", "m"), JobCalls(0, record))
+    recorded = RecordedBinding(ModelBinding("http://up", "m"), JobCalls(record))
     _capture(
         monkeypatch,
         {
@@ -231,15 +231,15 @@ def test_the_budgeted_binding_records_each_calls_usage_for_the_step(monkeypatch)
             "usage": {"prompt_tokens": 9, "completion_tokens": 2},
         },
     )
-    assert budgeted.chat([{"role": "user", "content": "u"}]) == "a"
+    assert recorded.chat([{"role": "user", "content": "u"}]) == "a"
     _capture(monkeypatch, {"choices": [{"message": {"role": "assistant", "content": "b"}}]})
-    budgeted.chat([{"role": "user", "content": "u"}])
+    recorded.chat([{"role": "user", "content": "u"}])
     assert record[0]["usage"] == {"input_tokens": 9, "output_tokens": 2} and "usage" not in record[1]
 
 
 def test_chat_record_keeps_provider_reasoning_separate_from_reply(monkeypatch) -> None:
     from reef.harness.tree.checks import RECORD_TEXT_CAP
-    from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
+    from reef.train.harness_backend.calls import JobCalls, RecordedBinding
 
     response = {
         "id": "response-1",
@@ -256,9 +256,9 @@ def test_chat_record_keeps_provider_reasoning_separate_from_reply(monkeypatch) -
     }
     record: list[dict[str, Any]] = []
     inner = ModelBinding("http://up", "m")
-    budgeted = BudgetedBinding(inner, JobCalls(0, record))
+    recorded = RecordedBinding(inner, JobCalls(record))
     _capture(monkeypatch, response)
-    assert budgeted.chat([]) == "the answer"
+    assert recorded.chat([]) == "the answer"
     assert record[0]["reply"] == "the answer"
     captured = record[0]["response"]["choices"][0]["message"]
     assert captured["reasoning"].endswith("[clipped 3 chars]")
@@ -266,12 +266,12 @@ def test_chat_record_keeps_provider_reasoning_separate_from_reply(monkeypatch) -
     # Capturing is a copy: clipping and redaction must not alter the live provider response.
     assert inner.last_response() == response
     _capture(monkeypatch, {"choices": [{"message": {"role": "assistant", "content": "plain"}}]})
-    assert budgeted.chat([]) == "plain"
+    assert recorded.chat([]) == "plain"
     assert "reasoning" not in record[1]["response"]["choices"][0]["message"]
 
 
 def test_record_does_not_reuse_a_previous_response_when_custom_chat_returns_text(monkeypatch) -> None:
-    from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
+    from reef.train.harness_backend.calls import JobCalls, RecordedBinding
 
     class CustomChat(ModelBinding):
         def chat(self, messages, **params):
@@ -282,7 +282,7 @@ def test_record_does_not_reuse_a_previous_response_when_custom_chat_returns_text
     inner.complete({"messages": []})
     assert inner.last_response() is not None
     record: list[dict[str, Any]] = []
-    assert BudgetedBinding(inner, JobCalls(0, record)).chat([]) == "custom text"
+    assert RecordedBinding(inner, JobCalls(record)).chat([]) == "custom text"
     assert "response" not in record[0]
 
 
@@ -300,7 +300,7 @@ def test_failed_request_clears_the_previous_response(monkeypatch) -> None:
 
 def test_a_failed_call_retains_reasoning_when_the_provider_returns_no_final_text(monkeypatch) -> None:
     from reef.harness.runs.model_binding import ModelBindingError
-    from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
+    from reef.train.harness_backend.calls import JobCalls, RecordedBinding
 
     record: list[dict[str, Any]] = []
     response = {
@@ -314,7 +314,7 @@ def test_a_failed_call_retains_reasoning_when_the_provider_returns_no_final_text
     }
     _capture(monkeypatch, response)
     with pytest.raises(ModelBindingError, match="non-text"):
-        BudgetedBinding(ModelBinding("http://up", "m"), JobCalls(0, record)).chat([])
+        RecordedBinding(ModelBinding("http://up", "m"), JobCalls(record)).chat([])
     assert "error" in record[0] and "reply" not in record[0]
     assert record[0]["response"] == response
     assert record[0]["usage"] == {"input_tokens": 3, "output_tokens": 20}
@@ -674,13 +674,13 @@ def test_truncated_metadata_response_keeps_fallback_and_allows_retry(caplog: pyt
         provider_model_metadata.cache_clear()
 
 
-def test_budgeted_binding_keeps_model_metadata() -> None:
+def test_recorded_binding_keeps_model_metadata() -> None:
     from reef.core.model_metadata import ModelMetadata
-    from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
+    from reef.train.harness_backend.calls import JobCalls, RecordedBinding
 
     binding = ModelBinding("http://up", "served", api="responses", metadata=ModelMetadata(640_000, True))
-    budgeted = BudgetedBinding(binding, JobCalls(0, []))
-    assert budgeted.config_overlays(get_adapter("codex")) == binding.config_overlays(get_adapter("codex"))
+    recorded = RecordedBinding(binding, JobCalls([]))
+    assert recorded.config_overlays(get_adapter("codex")) == binding.config_overlays(get_adapter("codex"))
 
 
 def test_multi_protocol_runtime_selects_matching_dialect_per_adapter() -> None:

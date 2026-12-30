@@ -82,6 +82,7 @@ class RemoteWorkQueue(RemoteWorkReads):
         self.logs = RemoteWorkLogs(self)
         self.maintenance = RemoteWorkMaintenance(self)
         self.changes_supports_payload = True
+        self.feed_tails: dict[str, int] = {}
 
     def close(self) -> None:
         """Release this client's connections once; the separately owned local queue remains open."""

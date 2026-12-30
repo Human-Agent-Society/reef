@@ -3,9 +3,7 @@
 A deployment runs six services (``reef.execution.workers.SERVICE_NAMES``). ``reef serve`` runs all of them in one
 process. ``reef serve --service NAME`` runs one (``reef.deploy.server.services``). Services exchange work through
 shared queues. Split services can send queue operations to Data over HTTP instead of using the local SQL queue.
-With ``data.url``, control's trainers read a scenario's stores through the data service's routes, so those
-reads load the data service, not control. ``SERVICES`` says
-what each service does, which HTTP routes it answers, which stores it uses and what a recipe adds to it. ``QUEUES``
+``SERVICES`` says what each service does, which HTTP routes it answers, which stores it uses and what a recipe adds to it. ``QUEUES``
 comes from ``reef.core.work.catalog``. It lists what each queue carries, who adds items and who runs them.
 
 ``reef serve`` also starts processes that are not services (``reef.deploy``): a local inference engine and
@@ -169,8 +167,8 @@ SERVICES: tuple[ServiceContract, ...] = (
             "answers the read routes of each scenario."
         ),
         http=(
-            "The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files, the scenario read routes "
-            "and the recipe snapshot and command queue. Split services use the optional REST APIs under ``/internal/v1``."
+            "The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files and the scenario "
+            "read routes. Split services use the optional REST APIs under ``/internal/v1``."
         ),
         stores=(
             "data store: items, sets and collections",
@@ -178,10 +176,7 @@ SERVICES: tuple[ServiceContract, ...] = (
             "artifact repository: reads artifact files",
         ),
         recipe="Nothing.",
-        lease=(
-            "No control lease. Queuing a recipe command does not wait for Control. "
-            "Data writes that sync a scenario wait up to 30 seconds for Control."
-        ),
+        lease="No control lease. Data writes that sync a scenario wait up to 30 seconds for Control.",
         scaling="Any number of replicas.",
     ),
     ServiceContract(

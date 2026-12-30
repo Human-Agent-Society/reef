@@ -5,15 +5,10 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 import pytest
-from harbor.models.task.id import LocalTaskId
-from harbor.models.trial.config import TaskConfig as TrialTaskConfig
-from harbor.models.trial.config import TrialConfig
-from harbor.models.trial.result import AgentInfo, ExceptionInfo, TrialResult
-from harbor.models.verifier.result import VerifierResult
+from tests.support.round_trials import trial_result
 
 from reef.core.recipe_rounds.manifest import RecipeManifest, read_recipe_manifest
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTask, write_round_task
@@ -39,29 +34,6 @@ for relative, text in script.get("files", {{}}).items():
     (trial / relative).parent.mkdir(parents=True, exist_ok=True)
     (trial / relative).write_text(text)
 '''
-
-
-def trial_result(*, rewards=None, error=None, error_type="AgentTimeoutError") -> str:
-    """A Harbor trial result as JSON, with ``rewards`` and an exception of the message ``error``."""
-    exception = None
-    if error is not None:
-        exception = ExceptionInfo(
-            exception_type=error_type,
-            exception_message=error,
-            exception_traceback="",
-            occurred_at=datetime(2026, 12, 20, tzinfo=UTC),
-        )
-    return TrialResult(
-        task_name="round",
-        trial_name="trial",
-        trial_uri="file:///trial",
-        task_id=LocalTaskId(path=Path("/round")),
-        task_checksum="0",
-        config=TrialConfig(task=TrialTaskConfig(path=Path("/round"))),
-        agent_info=AgentInfo(name="oracle", version="1"),
-        verifier_result=None if rewards is None else VerifierResult(rewards=rewards),
-        exception_info=exception,
-    ).model_dump_json()
 
 
 def fake_harbor(tmp_path: Path, **script: object) -> tuple[str, Path]:

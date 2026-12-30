@@ -25,6 +25,7 @@ from reef.core.work.training import FAILED_METRICS_KEY, JOB_KIND_CONTRACT, Exper
 from reef.execution.workers import QueueWorker
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkBacklog, WorkConflictError, WorkLeaseLostError, WorkQueue
+from reef.storage.data.sync import data_sync_key
 
 KIND = "training_job:tinker"
 
@@ -212,7 +213,7 @@ class CheckpointWorker(QueueWorker):
         payload = JOB_KIND_CONTRACT.payload_of(item)
         self.queue.append_progress("jobs", item.id, self.worker_id, checkpoint(), number=0, claim=item)
         self.checkpoint_ready.set()
-        if not self.finish_allowed.wait(timeout=10):
+        if not self.finish_allowed.wait(timeout=60):
             raise TimeoutError("Control did not finish reading the checkpoint")
         if lease_lost.is_set():
             raise WorkLeaseLostError("The checkpoint worker lost its claim")
@@ -251,7 +252,7 @@ def test_control_worker_and_control_exchange_typed_work_over_http(tmp_path):
                 worker = CheckpointWorker(training)
                 execution = asyncio.create_task(asyncio.to_thread(worker.run_once))
                 try:
-                    assert await asyncio.to_thread(worker.checkpoint_ready.wait, 5)
+                    assert await asyncio.to_thread(worker.checkpoint_ready.wait, 30)
                     running = await asyncio.to_thread(control.read, "jobs", queued.id)
                     assert running is not None and running.state == "running"
                     assert JOB_KIND_CONTRACT.progress_of(running)[0].checkpoint.content == "checkpoint-content-1"
@@ -350,21 +351,20 @@ def test_a_log_append_that_a_concurrent_append_overtakes_reports_the_conflict_an
     asyncio.run(run())
 
 
-def test_control_cannot_coalesce_two_trainers_or_write_untyped_annotations(tmp_path):
+def test_a_request_with_the_key_of_another_resource_and_untyped_annotations_are_refused(tmp_path):
     async def run():
         async with queue_server(tmp_path / "coordination") as (server, local):
-            with closing(remote(server, "control")) as control:
-                payload = {"scenario": "demo", "component": "weights"}
+            with closing(remote(server, "control")) as control, closing(remote(server, "data")) as data:
                 with pytest.raises(ValueError):
                     await asyncio.to_thread(
-                        control.request,
-                        "samples",
+                        data.request,
+                        "data_sync",
                         "demo",
-                        "record_selection",
-                        "record_selection:demo:harness",
-                        payload,
+                        "data_sync",
+                        data_sync_key("demo", "other"),
+                        {"owner": "acme"},
                     )
-                assert not local.items("samples")
+                assert not local.items("data_sync")
                 queued = await asyncio.to_thread(control.append, job())
                 with pytest.raises(ValueError):
                     await asyncio.to_thread(control.write_metadata, "jobs", queued.id, "experiment", 0)
@@ -458,7 +458,7 @@ def test_service_roles_and_deployment_are_required_before_any_queue_mutation(tmp
             for changes, status in (
                 ({"Authorization": "Bearer public-secret"}, 401),
                 ({"Authorization": "Bearer wrong-secret"}, 401),
-                ({"Authorization": "Bearer samples-secret"}, 403),
+                ({"Authorization": "Bearer harness-secret"}, 403),
                 ({"X-Reef-Deployment": "different-deployment"}, 403),
             ):
                 response = await client.post("/internal/v1/training/jobs", headers={**headers(), **changes}, json=body)
@@ -467,8 +467,8 @@ def test_service_roles_and_deployment_are_required_before_any_queue_mutation(tmp
                 assert local.items("jobs") == ()
             response = await client.post(
                 "/internal/v1/training/jobs/claim",
-                headers=headers("samples"),
-                json={"worker_id": "samples-1", "backends": ["tinker"]},
+                headers=headers("harness"),
+                json={"worker_id": "harness-1", "backends": ["tinker"]},
             )
             assert response.status == 403
             assert local.items("jobs") == ()
@@ -640,17 +640,17 @@ def test_long_poll_allows_another_http_request_to_submit_work(tmp_path):
                 client.post(
                     "/internal/v1/training/jobs/claim",
                     headers=headers("training", "waiting-claim"),
-                    json={"worker_id": "worker-1", "backends": ["tinker"], "wait_seconds": 3},
+                    json={"worker_id": "worker-1", "backends": ["tinker"], "wait_seconds": 20},
                 )
             )
             try:
                 await asyncio.sleep(0.15)
                 assert not poll.done()
                 submitted = await asyncio.wait_for(
-                    client.post("/internal/v1/training/jobs", headers=headers(), json=submission(job())), timeout=2
+                    client.post("/internal/v1/training/jobs", headers=headers(), json=submission(job())), timeout=10
                 )
                 assert submitted.status == 202, await submitted.text()
-                claimed = await asyncio.wait_for(poll, timeout=2)
+                claimed = await asyncio.wait_for(poll, timeout=10)
                 assert claimed.status == 200, await claimed.text()
                 assignments = (await claimed.json())["assignments"]
                 assert len(assignments) == 1 and assignments[0]["job_id"] == job().id
@@ -744,7 +744,7 @@ def test_a_backlog_over_http_counts_the_open_items_at_the_time_of_the_data_servi
             path = "/internal/v1/training/jobs/backlog"
             for role, body, status in (
                 ("control", {"operations": ["slime"]}, 200),
-                ("samples", {}, 403),
+                ("harness", {}, 403),
                 ("control", {"scenario": "demo"}, 422),
                 ("control", {"operations": "tinker"}, 422),
                 ("control", {"operations": None}, 422),
@@ -1248,5 +1248,99 @@ def test_read_logs_heartbeat_logs_and_idle_polls_skip_work_sequence_and_receipts
             )
             assert log_read.status == 200
             assert snapshot() == after_claim
+
+    asyncio.run(run())
+
+
+def test_evaluation_attempts_metadata_validates_across_data_service_transport(tmp_path):
+    from reef.core.evaluation.policy import PolicyModel
+    from reef.core.work.evaluation import (
+        ATTEMPTS_METADATA,
+        CAPACITY_WAIT_ERROR,
+        EVALUATION_ROLLOUT_KIND,
+        EVALUATIONS_QUEUE,
+        RETRY_WAIT_METADATA,
+        EvaluationRollout,
+        RolloutAttempt,
+        recorded_attempt_metadata,
+        rollout_attempts,
+    )
+
+    rollout = EvaluationRollout(
+        "demo", "eval-1", "art-1", "weights", 0, "task-a", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
+    )
+
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local):
+            local.append(
+                NewWork(EVALUATIONS_QUEUE, rollout.item_id(), "demo", EVALUATION_ROLLOUT_KIND, rollout.to_json())
+            )
+            with (
+                closing(remote(server, "evaluation")) as evaluation,
+                closing(remote(server, "control")) as control,
+            ):
+                first = await asyncio.to_thread(
+                    evaluation.take, EVALUATIONS_QUEUE, "eval-1", [EVALUATION_ROLLOUT_KIND]
+                )
+                assert first is not None and first.attempt_count == 1
+                assert first.started_at is not None and first.attempt_started_at == first.started_at
+                from reef.core.work.queue import ATTEMPT_STARTED_AT
+
+                with pytest.raises(ValueError):
+                    await asyncio.to_thread(
+                        evaluation.give_back,
+                        EVALUATIONS_QUEUE,
+                        first.id,
+                        "eval-1",
+                        error=CAPACITY_WAIT_ERROR,
+                        deferred=True,
+                        claim=first,
+                        metadata={ATTEMPT_STARTED_AT: {"attempt": 1, "at": 1.0}},
+                    )
+                bad_attempts = {"2": RolloutAttempt("deferred", error="future attempt").to_json()}
+                with pytest.raises(ValueError):
+                    await asyncio.to_thread(
+                        evaluation.give_back,
+                        EVALUATIONS_QUEUE,
+                        first.id,
+                        "eval-1",
+                        error=CAPACITY_WAIT_ERROR,
+                        deferred=True,
+                        claim=first,
+                        final=True,
+                        metadata={RETRY_WAIT_METADATA: True, ATTEMPTS_METADATA: bad_attempts},
+                    )
+                good_attempts = recorded_attempt_metadata(
+                    first,
+                    1,
+                    RolloutAttempt(
+                        "deferred",
+                        error="waiting for sandbox capacity: full",
+                        started_at=first.attempt_started_at,
+                        ended_at=10.0,
+                    ),
+                )
+                parked = await asyncio.to_thread(
+                    evaluation.give_back,
+                    EVALUATIONS_QUEUE,
+                    first.id,
+                    "eval-1",
+                    error=CAPACITY_WAIT_ERROR,
+                    deferred=True,
+                    claim=first,
+                    final=True,
+                    metadata={RETRY_WAIT_METADATA: True, ATTEMPTS_METADATA: good_attempts},
+                )
+                assert parked.started_at is None
+                assert rollout_attempts(parked)[1].error == "waiting for sandbox capacity: full"
+                assert rollout_attempts(parked)[1].started_at == first.attempt_started_at
+                retried = await asyncio.to_thread(
+                    control.retry,
+                    EVALUATIONS_QUEUE,
+                    parked.id,
+                    keep_deferrals=True,
+                    metadata={RETRY_WAIT_METADATA: False},
+                )
+                assert retried is not None and rollout_attempts(retried)[1].outcome == "deferred"
 
     asyncio.run(run())

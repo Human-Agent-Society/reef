@@ -4,7 +4,7 @@ An agent sends its whole conversation again in each model call, with the same to
 starts with the request of the calls before it, followed by their replies. Each call links to the earlier call of the
 same trajectory whose request is the longest prefix of its own; the links form a tree, and the path from the root to
 a call is the trajectory that the call ends. A record store keeps this tree in SQL; ``TrajectoryIndex`` keeps it in
-memory for a samples class. Both use ``call_key`` and ``best_parent``, so they link the same calls.
+memory. Both use ``call_key`` and ``best_parent``, so they link the same calls.
 
 Let ``P`` be a payload with a message list (``call_shape``), and ``canonical(v)`` the JSON of ``v`` with sorted
 keys and compact separators. The request values of ``P`` are its ``system`` or ``instructions`` value, when it has
@@ -103,8 +103,12 @@ class RequestValues:
 
     def value(self, value: Any, provider: str, *, system: bool = False) -> RequestValue:
         """The ``RequestValue`` of the provider value ``value``: the one made before for the same bytes, else a new
-        one, which it keeps."""
-        name = (provider, system, value_bytes(value))
+        one, which it keeps. It does not keep a value that is too deep for pickle."""
+        try:
+            name = (provider, system, value_bytes(value))
+        except RecursionError:
+            # JSON can encode a deeper value than pickle can, so such a value still has a key.
+            return RequestValue(atif_form(value, provider, system=system))
         found = self.made.get(name)
         if found is None:
             found = self.made[name] = RequestValue(atif_form(value, provider, system=system))
@@ -431,7 +435,7 @@ class TrajectoryIndex:
     later call with more entries names it as parent, and ``retried`` once a later call with as many does. A call stays after ``forget`` drops its record, as a record
     store keeps a node that later calls need; ``forget`` only drops what it knows nothing more about.
 
-    Purpose: a samples class adds each inference record that it reads (``add``) and asks for the trajectory that a
+    Purpose: a reader of records adds each inference record that it reads (``add``) and asks for the trajectory that a
     record ends (``trajectory``), and whether it ends a trajectory now (``is_end``). A replay of the retained
     records rebuilds it. A reader of a stored rollout adds each record and drops its body, then reads the
     ``conversations`` of the record IDs, so it holds one body at a time. It gives ``add`` one ``RequestValues`` for
@@ -579,8 +583,10 @@ def conversations(records: Sequence[AgentRecord]) -> list[list[AgentRecord]]:
     """The inference records of ``records`` linked into conversations by ``TrajectoryIndex``, in the order of their
     first records. Each conversation holds its records oldest first, without the calls that a retry replaced."""
     index = TrajectoryIndex()
+    # Each call resends the messages of the calls before it.
+    request_values = RequestValues()
     for record in records:
-        index.add(record)
+        index.add(record, request_values)
     by_id = {record.agent_record_id: record for record in records}
     return [[by_id[record_id] for record_id in calls] for calls in index.conversations(list(by_id))]
 

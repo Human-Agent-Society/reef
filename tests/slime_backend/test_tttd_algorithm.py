@@ -12,48 +12,11 @@ import pytest
 from tests.support.trajectories import policy_trajectory
 
 from reef.protocol.training.job_data import JobData
-from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
-from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
-from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
+from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
 #: The built-in name of the TTT-Discover algorithm on Slime: each job's objective, and the workers' loss family.
 TTTD = "tttd"
-
-
-@pytest.mark.unit
-def test_tttd_is_a_builtin_algorithm_with_its_worker_functions() -> None:
-    algorithm = resolve_objective(TTTD)
-
-    assert type(algorithm) is TttdAlgorithm
-    assert BUILTIN_ALGORITHMS[TTTD] == "reef.train.slime_backend.objectives.tttd.algorithm:TttdAlgorithm"
-    # The driver and the workers name the family by its built-in name.
-    assert loss_family_reference(algorithm) == TTTD
-    assert type(resolve_loss_family(TTTD)) is TttdAlgorithm
-    assert TttdAlgorithm.worker_functions() == {
-        "token_advantages": "reef.train.slime_backend.objectives.tttd.worker:tttd_advantages",
-        "loss": "reef.train.slime_backend.objectives.tttd.worker:tttd_loss",
-    }
-
-
-@pytest.mark.unit
-def test_tttd_backend_contract_owns_its_dynamic_function_paths() -> None:
-    pytest.importorskip("torch")
-    from reef.train.slime_backend.objectives.loss_families import resolve_objective_paths
-
-    args = SimpleNamespace(
-        loss_family="tttd",
-        # The driver stamps the family's reference, which a worker imports.
-        loss_family_ref=TTTD,
-        compute_advantages_and_returns=True,
-        kl_coef=0.1,
-    )
-
-    resolve_objective_paths(args)
-
-    assert args.custom_loss_function_path.endswith("reef.train.slime_backend.objectives.tttd.worker.tttd_loss")
-    assert args.custom_advantage_function_path.endswith(
-        "reef.train.slime_backend.objectives.tttd.worker.tttd_advantages"
-    )
 
 
 @pytest.mark.unit
