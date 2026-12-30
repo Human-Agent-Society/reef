@@ -386,7 +386,7 @@ def test_a_malformed_request_answers_an_error_and_the_socket_path_falls_back_to_
         Server(dest, scenario=SCENARIO).start()
 
 
-def _deep_tree(tmp_path: Path) -> Path:
+def deep_tree(tmp_path: Path) -> Path:
     """A tree whose ``native/serve.sock`` path is too long for a socket address, so the fallback is used."""
     deep = tmp_path / ("d" * 60) / ("e" * 60)
     (deep / "native").mkdir(parents=True)
@@ -403,7 +403,7 @@ def test_the_fallback_socket_lives_in_a_private_directory_of_this_user(
     assert stat.S_ISDIR(directory.lstat().st_mode)
     assert directory.lstat().st_uid == os.getuid()
     assert stat.S_IMODE(directory.lstat().st_mode) == 0o700
-    assert serve_types.socket_path(_deep_tree(tmp_path)).parent == directory
+    assert serve_types.socket_path(deep_tree(tmp_path)).parent == directory
 
 
 def test_the_fallback_socket_refuses_a_directory_open_to_other_users(
@@ -414,7 +414,7 @@ def test_the_fallback_socket_refuses_a_directory_open_to_other_users(
     directory.mkdir()
     directory.chmod(0o755)
     with pytest.raises(ServeError, match="not a private directory"):
-        serve_types.socket_path(_deep_tree(tmp_path))
+        serve_types.socket_path(deep_tree(tmp_path))
 
 
 def test_the_fallback_socket_refuses_a_symlink_in_place_of_the_directory(
@@ -423,7 +423,7 @@ def test_the_fallback_socket_refuses_a_symlink_in_place_of_the_directory(
     monkeypatch.setattr(serve_types, "SHORT_SOCKET_ROOT", tmp_path)
     (tmp_path / f"reef-native-{os.getuid()}").symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises(ServeError, match="not a private directory"):
-        serve_types.socket_path(_deep_tree(tmp_path))
+        serve_types.socket_path(deep_tree(tmp_path))
 
 
 def test_the_fallback_socket_refuses_a_file_in_place_of_the_directory(
@@ -432,7 +432,7 @@ def test_the_fallback_socket_refuses_a_file_in_place_of_the_directory(
     monkeypatch.setattr(serve_types, "SHORT_SOCKET_ROOT", tmp_path)
     (tmp_path / f"reef-native-{os.getuid()}").write_text("taken")
     with pytest.raises(ServeError, match="not a private directory"):
-        serve_types.socket_path(_deep_tree(tmp_path))
+        serve_types.socket_path(deep_tree(tmp_path))
 
 
 # -- the subcommands, end to end ---------------------------------------------------------------------------
