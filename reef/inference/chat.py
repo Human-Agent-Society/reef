@@ -623,6 +623,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                     add_generation_prompt=True,
                     **render_kwargs,
                 )
+            except jinja2.TemplateSyntaxError:
+                raise  # The deployed template is broken, which no change of the messages repairs.
             except jinja2.TemplateError as exc:
                 # A template that refuses the messages raises, as the transformers one does: the caller's messages are
                 # the fault, so the reason of the template goes to the caller as a 400.
