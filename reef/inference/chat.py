@@ -390,8 +390,11 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             self.closing_tag_warning.check(
                 text, pre_opened=pre_opened, request_id=engine_request_id(captured.public_meta) or response_id
             )
-        # Tool parsing must not hide an engine abort from the service's abort check.
-        if parsed_tool_calls and captured.finish_reason != "abort":
+        # ``tool_calls`` replaces ``stop`` only: a tool parser also reads a call that the token limit cut short,
+        # and the client must see ``length`` for that reply instead of running half of a call. As the serving
+        # engines do (SGLang's ``serving_chat``, vLLM's ``resolve_finish_reason``), an engine abort keeps its own
+        # reason too, so tool parsing does not hide it from the service's abort check.
+        if parsed_tool_calls and captured.finish_reason == "stop":
             finish_reason = "tool_calls"
         else:
             finish_reason = captured.finish_reason
@@ -463,6 +466,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         chat_id: str,
         message_id: str,
         created: int,
+        *,
+        engine_finish_reason: str | None = None,
     ) -> tuple[dict[str, Any], list[bytes]]:
         """Reconcile the canonical response with what streamed; return the record and closing frames.
 
@@ -470,8 +475,15 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         then raised: the stream ends without its terminal event."""
         response["id"] = chat_id
         response["created"] = created
+        choice = response["choices"][0]
         try:
-            frames = relay.reconcile(response["choices"][0]["message"])
+            # A reply the engine cut inside its output may have announced a tool call its whole-text parse
+            # keeps no closed call for, even after an earlier closed call rewrote the public finish_reason
+            # to ``tool_calls``. Prefer the engine's original finish reason when deciding whether that is an error.
+            frames = relay.reconcile(
+                choice["message"],
+                finish_reason=engine_finish_reason or choice.get("finish_reason") or "stop",
+            )
         except ValueError as exc:
             logger.warning(
                 "the stream %s (engine request %s) does not reconcile with its completed response: %s",
