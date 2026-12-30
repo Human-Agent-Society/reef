@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from reef.core.http.data import task_incarnation, task_response, utc_time
+from reef.core.http.resources import RESOURCES
 from reef.core.work.queue import NewWork, WorkItem
 from reef.data import client_reads
 from reef.data.client import RemoteWorkQueue
@@ -656,6 +657,13 @@ def test_a_response_without_has_more_is_one_final_page():
         ("data_sync", ["data_sync"], "/data/syncs", "operations", ["sync"]),
         ("harness_sync", ["harness_sync"], "/harness/imports", "operations", ["import"]),
         ("recipe_rounds", ["recipe_round"], "/recipes/rounds", "operations", ["run"]),
+        (
+            "recipe_rounds",
+            ["recipe_round_isolated", "recipe_round"],
+            "/recipes/rounds",
+            "operations",
+            ["run_isolated", "run"],
+        ),
         ("scenario_deletes", ["scenario_delete"], "/scenarios/deletions", "operations", ["delete"]),
     ],
 )
@@ -682,6 +690,16 @@ def test_claims_name_domain_resources_and_business_operations(queue_name, kinds,
             },
         )
     ]
+
+
+def test_the_default_operation_of_a_collection_is_not_sent():
+    """A data service of a release that knew one operation refuses a body that names it."""
+    rounds = RESOURCES["recipe_rounds"]
+    fields = {"item_id": "item", "serial_key": None, "available_at": None, "max_attempts": 3}
+    ordinary = rounds.submission("recipe_round", "s", {"round": 0}, **fields)
+    assert ordinary == {"round": 0, "scenario": "s", "round_id": "item", "max_attempts": 3}
+    isolated = rounds.submission("recipe_round_isolated", "s", {"round": 0}, **fields)
+    assert isolated == {**ordinary, "operation": "run_isolated"}
 
 
 def test_remote_take_and_fail_forward_fair_group_and_retry_options():

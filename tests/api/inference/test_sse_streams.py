@@ -7,6 +7,7 @@ import re
 import pytest
 from aiohttp import web
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
+from tests.support.json_reads import count_json_reads
 from tests.support.sse_streams import OPENAI_SSE, FakeStream
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
@@ -285,14 +286,7 @@ def chat_chunk(**choice: object) -> bytes:
 
 
 def test_a_captured_stream_is_relayed_without_reading_the_frames_that_change_nothing(monkeypatch) -> None:
-    read: list[str] = []
-    real_loads = json.loads
-
-    def counting_loads(data: str) -> object:
-        read.append(data)
-        return real_loads(data)
-
-    monkeypatch.setattr(streaming.json, "loads", counting_loads)
+    read = count_json_reads(monkeypatch)
     frames = [
         chat_chunk(index=0, delta={"role": "assistant"}),
         chat_chunk(index=0, delta={"content": "The answer"}),

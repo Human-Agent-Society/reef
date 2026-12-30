@@ -30,6 +30,7 @@ class CheckpointStorageError(InternalError, RuntimeError):
 
 #: The file Megatron keeps beside its checkpoints, naming the newest iteration.
 MEGATRON_TRACKER = "latest_checkpointed_iteration.txt"
+SCHEDULER_SAMPLES = "reef_scheduler_samples.txt"
 #: Where the storage keeps a record of each saved rollout, under its checkpoint root.
 RECORDS_DIRECTORY = Path(".reef-retention", "records")
 
@@ -120,6 +121,54 @@ def latest_megatron_iteration(megatron_root: Path) -> int | None:
 def megatron_iteration_path(megatron_root: Path, rollout_id: int) -> Path:
     """The Megatron checkpoint of the saved rollout ``rollout_id`` in ``megatron_root``."""
     return megatron_root / f"iter_{rollout_id:07d}"
+
+
+def pending_scheduler_path(root: Path, rollout_id: int) -> Path:
+    """Keep rank zero's count outside Megatron's save target until the native save completes."""
+    return root.parent / RECORDS_DIRECTORY.parent / f"{root.name}-{rollout_id}.samples"
+
+
+def read_scheduler_count(path: Path) -> int | None:
+    try:
+        value = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    if not re.fullmatch(rb"[0-9]+\n?", value):
+        raise ValueError(f"invalid scheduler sample count: {path}")
+    return int(value)
+
+
+def saved_progress(root: Path, rollout_id: int) -> tuple[int | None, dict[str, Any]]:
+    """Read the native count, including before the driver can record a completed save.
+
+    Once published, verify the count against the record. The actor and critic can skip different updates.
+    A legacy record without a count cannot establish exact progress for an external start.
+    """
+    directory = megatron_iteration_path(root, rollout_id)
+    path = directory / SCHEDULER_SAMPLES
+    record_path = checkpoint_record_path(root.parent, rollout_id)
+    pending = pending_scheduler_path(root, rollout_id)
+    if any(item.is_symlink() for item in (directory, path, record_path, pending.parent, pending)):
+        raise ValueError(f"unsafe scheduler sample count: {path}")
+    record = read_json(record_path) or {}
+    # Read the staged file first. If the driver already moved it, read its final location.
+    count = None if record else read_scheduler_count(pending)
+    if count is None:
+        count = read_scheduler_count(path)
+    elif not directory.is_dir() or latest_megatron_iteration(root) != rollout_id:
+        raise ValueError("Megatron's tracker has not confirmed the staged scheduler sample count")
+    if "scheduler_samples" in record:
+        counts = record["scheduler_samples"]
+        if (
+            record.get("status") != "COMPLETE"
+            or record.get("rollout_id") != rollout_id
+            or not isinstance(counts, dict)
+            # Stateless Adam can own just one role. Its count must be absent from both places.
+            or (root.name in counts and type(counts[root.name]) is not int)
+            or counts.get(root.name) != count
+        ):
+            raise ValueError(f"scheduler sample count disagrees with the published checkpoint: {path}")
+    return count, record
 
 
 def checkpoint_has_optimizer_state(megatron_root: Path, rollout_id: int) -> bool | None:
@@ -213,6 +262,7 @@ class CheckpointStorage:
         self.meta_root = self.root / ".reef-retention"
         self.records_root = self.root / RECORDS_DIRECTORY
         self.estimate_path = self.meta_root / "estimate.json"
+        self.receipt_path = self.meta_root / "saved.json"
         self.lock_path = self.meta_root / "storage.lock"
         self._measure = measure or _allocated_bytes
         self._source_measure = (
@@ -261,10 +311,17 @@ class CheckpointStorage:
                     self._delete(catalog.pop(int(candidate)))
                 inventory = list(catalog.values()), errors
                 plan = self._plan(active, inventory)
+            if not plan["blocked"]:
+                # A previous attempt may have staged a count without starting a native save.
+                for iteration in self.required_assets(rollout_id)[1:]:
+                    pending_scheduler_path(iteration.parent, rollout_id).unlink(missing_ok=True)
             yield plan
 
     def check_rollout_owner(self, job_id: str, rollout_id: int) -> bool:
-        """Return whether this rollout has a complete record for the job. Reject a conflicting record."""
+        return self.completed_record(job_id, rollout_id) is not None
+
+    def completed_record(self, job_id: str, rollout_id: int) -> dict[str, Any] | None:
+        """Return the job's published record, rejecting a conflicting owner or rollout."""
         path = self._record_path(rollout_id)
         if (
             self.meta_root.is_symlink()
@@ -275,20 +332,125 @@ class CheckpointStorage:
             raise CheckpointStorageError(f"checkpoint record is unsafe: {path}")
         record = read_json(path)
         if record is None:
-            return False
+            return None
         self._validate_record(record)
         if (record["job_id"], record["rollout_id"], record["status"]) != (job_id, rollout_id, "COMPLETE"):
             raise CheckpointStorageError(f"checkpoint record has the wrong owner or rollout: {path}")
-        return True
+        return record
 
-    def complete(self, job_id: str, rollout_id: int, *, reward: float | None) -> None:
-        # The critic asset is required at completion time on the rollouts the
-        # critic's cadence saves it — the component saves it before completing —
-        # so a failed critic save cannot be recorded as a durable checkpoint.
-        for path in self.required_assets(rollout_id):
+    @staticmethod
+    def check_assets(assets: Sequence[Path]) -> None:
+        """Require the directory of every asset that a save wrote."""
+        for path in assets:
             if path.is_symlink() or not path.is_dir():
                 raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {path}")
-        pair_bytes = sum(self._measure(path) for path in self.required_assets(rollout_id))
+
+    def receipt_assets(self, receipt: Mapping[str, Any]) -> tuple[Path, ...]:
+        """The export, the actor and any critic that the interrupted save wrote.
+
+        This driver can train without that critic, or save it on another cadence. Only the receipt says which
+        roles the earlier driver saved.
+        """
+        pair = self.pair_paths(receipt["rollout_id"])
+        critics = tuple(path for name in receipt["assets"] if (path := self.root / name) not in pair)
+        if len(critics) > 1 or any(
+            path.name != pair[1].name or path.parent.resolve().parent != self.root for path in critics
+        ):
+            raise CheckpointStorageError("checkpoint assets disagree with the save receipt")
+        return (*pair, *critics)
+
+    def saved_assets(self, rollout_id: int, assets: Sequence[Path]) -> dict[str, int | None]:
+        """Identify the synchronized export and native saves, including each role's sample count."""
+        self.check_assets(assets)
+        export, *iterations = assets
+        counts: dict[str, int | None] = {str(export.relative_to(self.root)): None}
+        for iteration in iterations:
+            root = iteration.parent
+            if (root / MEGATRON_TRACKER).is_symlink() or latest_megatron_iteration(root) != rollout_id:
+                raise CheckpointStorageError(f"tracker does not confirm rollout {rollout_id} in {root}")
+            counts[str(iteration.relative_to(self.root))] = saved_progress(root, rollout_id)[0]
+        return counts
+
+    def record_saved(
+        self, job_id: str, rollout_id: int, *, reward: float | None, schedule_state: Mapping[str, Any] | None
+    ) -> None:
+        """Record the workers' successful synchronous saves while admission holds the storage lock."""
+        receipt = {
+            "job_id": job_id,
+            "rollout_id": rollout_id,
+            "has_optimizer_state": self._saves_optimizer,
+            "assets": self.saved_assets(rollout_id, self.required_assets(rollout_id)),
+            "reward": _finite_or_none(reward),
+            "schedule_state": schedule_state,
+        }
+        write_json(self.receipt_path, receipt)
+        self.finish_saved(receipt)
+
+    def finish_saved(self, receipt: Mapping[str, Any]) -> None:
+        """Finish catalog publication before capacity checks classify the saved pair as unowned.
+
+        The receipt describes the finished save. This driver's optimizer and critic settings apply to later saves.
+        """
+        rollout_id, job_id = receipt["rollout_id"], receipt["job_id"]
+        self.validate_identity(job_id, rollout_id)
+        assets = self.receipt_assets(receipt)
+        if receipt["assets"] != self.saved_assets(rollout_id, assets):
+            raise CheckpointStorageError("checkpoint assets disagree with the save receipt")
+        record = self.completed_record(job_id, rollout_id)
+        if record is None:
+            self.complete(
+                job_id,
+                rollout_id,
+                reward=receipt["reward"],
+                schedule_state=receipt["schedule_state"],
+                assets=assets,
+                has_optimizer_state=receipt["has_optimizer_state"],
+            )
+        elif (
+            record.get("has_optimizer_state") is not receipt["has_optimizer_state"]
+            or record.get("schedule_state") != receipt["schedule_state"]
+            or record.get("reward") != receipt["reward"]
+        ):
+            raise CheckpointStorageError("published checkpoint disagrees with the save receipt")
+        self.receipt_path.unlink()
+        fsync_dir(self.meta_root)
+
+    def complete(
+        self,
+        job_id: str,
+        rollout_id: int,
+        *,
+        reward: float | None,
+        schedule_state: Mapping[str, Any] | None = None,
+        assets: Sequence[Path] | None = None,
+        has_optimizer_state: bool | None = None,
+    ) -> None:
+        """Publish the saved rollout. ``assets`` and ``has_optimizer_state`` default to this driver's settings."""
+        assets = self.required_assets(rollout_id) if assets is None else assets
+        self.check_assets(assets)
+        published = self.completed_record(job_id, rollout_id)
+        # The first asset is the HF export. Each native checkpoint owns its own scheduler.
+        samples = {}
+        for iteration in assets[1:]:
+            count, record = saved_progress(iteration.parent, rollout_id)
+            if "scheduler_samples" in record and (
+                record.get("job_id") != job_id
+                or "schedule_state" not in record
+                or record["schedule_state"] != schedule_state
+            ):
+                raise ValueError("the job or recipe schedule differs from the published checkpoint")
+            if count is not None:
+                pending = pending_scheduler_path(iteration.parent, rollout_id)
+                if not record and pending.exists():
+                    os.replace(pending, iteration / SCHEDULER_SAMPLES)
+                    fsync_dir(iteration)
+                    fsync_dir(pending.parent)
+                samples[iteration.parent.name] = count
+        # A crash after publication can leave the job without its rollout entry. The next
+        # driver's optimizer policy describes future saves, never the checkpoint it loaded.
+        if published is not None:
+            return
+        pair_bytes = sum(self._measure(path) for path in assets)
         previous = (read_json(self.estimate_path) or {}).get("bytes", 0)
         previous = previous if isinstance(previous, int) else 0
         write_json(self.estimate_path, {"bytes": max(previous, pair_bytes)})
@@ -302,7 +464,12 @@ class CheckpointStorage:
                 "bytes": pair_bytes,
                 "reward": _finite_or_none(reward),
                 # The next job's workers load the optimizer state only from a checkpoint that holds it.
-                "has_optimizer_state": self._saves_optimizer,
+                "has_optimizer_state": self._saves_optimizer if has_optimizer_state is None else has_optimizer_state,
+                **(
+                    {"scheduler_samples": samples, "schedule_state": schedule_state}
+                    if samples or schedule_state is not None
+                    else {}
+                ),
             },
         )
 
@@ -373,6 +540,10 @@ class CheckpointStorage:
         self._finish_delete(record)
 
     def _reconcile(self) -> Inventory:
+        if self.receipt_path.is_symlink():
+            raise CheckpointStorageError("unsafe checkpoint save receipt")
+        if (receipt := read_json(self.receipt_path)) is not None:
+            self.finish_saved(receipt)
         records, errors = self._records(allow_deleting=True)
         if errors:
             return records, errors
@@ -414,13 +585,21 @@ class CheckpointStorage:
                 errors.append(f"invalid checkpoint catalog record {path.name}: {exc}")
         return records, errors
 
+    @staticmethod
+    def validate_identity(job_id: object, rollout_id: object) -> None:
+        if (
+            type(rollout_id) is not int
+            or rollout_id < 0
+            or not isinstance(job_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", job_id)
+        ):
+            raise CheckpointStorageError("checkpoint record has invalid identity")
+
     def _validate_record(self, record: Mapping[str, Any], *, deleting: bool = False) -> None:
         if record.get("version") != 1 or record.get("status") not in {"COMPLETE", "DELETING"}:
             raise CheckpointStorageError("unsupported checkpoint record")
         rollout_id, job_id = record.get("rollout_id"), record.get("job_id")
-        valid_rollout = isinstance(rollout_id, int) and not isinstance(rollout_id, bool) and rollout_id >= 0
-        if not valid_rollout or not isinstance(job_id, str) or re.fullmatch(r"[A-Za-z0-9_-]+", job_id) is None:
-            raise CheckpointStorageError("checkpoint record has invalid identity")
+        self.validate_identity(job_id, rollout_id)
         size = record.get("bytes")
         if not isinstance(size, int) or isinstance(size, bool) or size < 0:
             raise CheckpointStorageError("checkpoint record has invalid byte count")

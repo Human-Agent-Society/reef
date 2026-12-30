@@ -475,11 +475,13 @@ components:
         ordering_key: {$ref: common.yaml#/components/schemas/Identifier}
         available_at: {$ref: common.yaml#/components/schemas/UtcTime}
         max_attempts: {type: integer, minimum: 1}
+        operation: {enum: [run, run_isolated], default: run}
       required: [run_id, round, attempt, source, config, start_artifact, serving_artifact, history, carry, expires_at,
         scenario]
       additionalProperties: false
       description: Omit the resource ID to allocate one. Idempotent retries keep the allocated ID. ordering_key
-        serializes related requests. max_attempts must match deployment policy.
+        serializes related requests. max_attempts must match deployment policy. The operation run_isolated asks for
+        a worker that gives each round a sandbox of its own.
       examples:
       - run_id: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         round: 0
@@ -500,7 +502,7 @@ components:
       - type: object
         properties:
           round_id: {$ref: common.yaml#/components/schemas/Identifier}
-          operation: {const: run}
+          operation: {enum: [run, run_isolated]}
           round: {$ref: ../messages.schema.json#/$defs/RoundWork}
           result:
             anyOf:
@@ -564,7 +566,7 @@ components:
       - type: object
         properties:
           round_id: {$ref: common.yaml#/components/schemas/Identifier}
-          operation: {const: run}
+          operation: {enum: [run, run_isolated]}
           round: {$ref: ../messages.schema.json#/$defs/EmptyMessage}
           result:
             anyOf:
@@ -616,14 +618,13 @@ components:
         run_scope: {$ref: common.yaml#/components/schemas/Identifier}
         operations:
           type: array
-          items: {enum: [run]}
+          items: {enum: [run, run_isolated]}
           minItems: 1
           uniqueItems: true
       required: [worker_id]
       additionalProperties: false
-      description: Only the consumer role can claim these operations. Omitted fixed-operation filters use permitted
-        operations. A long poll holds no storage lock while waiting. lease_seconds, when supplied, must match server
-        policy.
+      description: Only the consumer role can claim these operations. A claim without operations takes run only. A long
+        poll holds no storage lock while waiting. lease_seconds, when supplied, must match server policy.
       examples:
       - worker_id: control-1
         operations: [run]

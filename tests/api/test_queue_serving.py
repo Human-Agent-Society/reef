@@ -354,6 +354,7 @@ def test_steady_state_publisher_round_writes_no_work_request_receipts(tmp_path: 
         name="demo",
         runtime=SimpleNamespace(serves_requests=True),
         serves=True,
+        serving_config_refusal=None,
         published_artifacts=lambda: ("a1", ("a1",)),
         artifact_selection=lambda: ArtifactSelection({"weights": "a1"}),
         artifact_catalog=SimpleNamespace(served_beside=dict),

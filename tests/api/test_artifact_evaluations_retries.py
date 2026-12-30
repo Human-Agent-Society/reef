@@ -292,9 +292,11 @@ def test_a_retry_of_an_evaluation_that_too_many_failures_stopped_runs_on(
             with ThreadPoolExecutor(max_workers=1) as pool:
                 settlements: list[Future[None]] = []
 
-                def retry_beside_a_settle(queue_name: str, item_id: str) -> WorkItem | None:
+                def retry_beside_a_settle(
+                    queue_name: str, item_id: str, *args: object, **kwargs: object
+                ) -> WorkItem | None:
                     # A settle starts when one rollout is queued again and the others are still failed.
-                    item = queue_retry(queue_name, item_id)
+                    item = queue_retry(queue_name, item_id, *args, **kwargs)
                     if not settlements:
                         settlements.append(pool.submit(settle, accepted["evaluation_id"]))
                         assert at_lock.wait(30), "the settle did not reach the scenario lock"
