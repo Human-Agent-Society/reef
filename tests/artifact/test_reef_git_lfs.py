@@ -141,6 +141,23 @@ def test_a_ref_update_takes_a_full_name_and_full_commit_ids(expected: str | None
     assert RefUpdate("refs/reef/x", None, expected).commit is None
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("revision", ["../outside", "unresolved", "HEAD"])
+def test_a_snapshot_that_is_no_commit_id_names_no_cached_checkout(tmp_path: Path, revision: str) -> None:
+    cache = tmp_path / "cache"
+    backend = GitLFSRepositoryBackend("math", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=cache)
+    backend.register(root_tree(tmp_path / "root"), metadata={})
+    # A directory that exists is served without Git, so the name alone must be refused.
+    (cache / revision).mkdir(exist_ok=True)
+    ref = SnapshotRef(revision, None)
+    with pytest.raises(ArtifactNotFoundError, match="full commit ID"):
+        backend.materialize(ref)
+    with pytest.raises(ArtifactNotFoundError, match="full commit ID"):
+        backend.materialize_component(ref, "harness")
+    with pytest.raises(ArtifactNotFoundError, match="full commit ID"):
+        backend.materialize_component_files(ref, None, ("rules.md",))
+
+
 @pytest.mark.parametrize("storage", ["memory", "git"])
 def test_artifact_id_binding_is_immutable_and_scoped_to_its_scenario(
     tmp_path: Path, fake_git_lfs: None, storage: str
