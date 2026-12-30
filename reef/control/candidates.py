@@ -122,7 +122,7 @@ class ScenarioCandidates(CandidateArtifacts):
         return path
 
     def package_uri(self, owner: str, item: str) -> str:
-        current = self.data_store.read(owner, item) if self.data_store is not None else None
+        current = self.data_store.read_reference(owner, item) if self.data_store is not None else None
         if (
             current is None
             or current.kind != "artifact"

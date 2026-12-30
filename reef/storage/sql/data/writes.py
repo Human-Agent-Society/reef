@@ -355,6 +355,17 @@ class ItemWrites:
                 connection, owner, (row["segment_id"] for row in values.values() if row["segment_id"])
             )
             sequences = self.database.write_new_items(connection, list(values.values()))
+            if self.item_deletes.lifecycle is not None and sequences:
+                # Check after the unique insert, which serializes with deactivation. Never read retained payloads.
+                inactive = self.database.deleted_table
+                for keys in batches(list(sequences)):
+                    reserved = connection.scalar(
+                        select(inactive.c.item_id)
+                        .where(inactive.c.owner == owner, inactive.c.item_id.in_(keys))
+                        .limit(1)
+                    )
+                    if reserved is not None:
+                        raise ItemConflictError(f"item {reserved!r} of {owner!r} is inactive")
             metadata_of = {entry[0].item_id: entry[1] for entry in reversed(prepared)}
             inserted = {item_id: (sequence, metadata_of[item_id]) for item_id, sequence in sequences.items()}
             self.item_uses.write_uses(connection, owner, inserted, holds)
