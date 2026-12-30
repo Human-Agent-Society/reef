@@ -71,13 +71,13 @@ def test_aggregate_sse_text_survives_unicode_line_separators_and_multiline_data(
     assert aggregate_sse_text(multiline) == "joined"
 
 
-def _one_unreadable_json_value_frame(event: dict[str, object]) -> str:
+def one_unreadable_json_value_frame(event: dict[str, object]) -> str:
     """One SSE frame whose three data lines make one JSON value that ``json.loads`` refuses, holding ``event``."""
     line = json.dumps(event)
     return 'data: {"n": ' + "1" * 4301 + ', "inner": [\ndata: ' + line + "\ndata: ]}\n\n"
 
 
-def _one_deeply_nested_json_value_frame(event: dict[str, object]) -> str:
+def one_deeply_nested_json_value_frame(event: dict[str, object]) -> str:
     """The same, for data nested too deep for ``json.loads``."""
     line = json.dumps(event)
     return "data: " + "[" * 200000 + "\ndata: " + line + "\ndata: " + "]" * 200000 + "\n\n"
@@ -85,7 +85,7 @@ def _one_deeply_nested_json_value_frame(event: dict[str, object]) -> str:
 
 @pytest.mark.parametrize(
     "body_of",
-    [_one_unreadable_json_value_frame, _one_deeply_nested_json_value_frame],
+    [one_unreadable_json_value_frame, one_deeply_nested_json_value_frame],
     ids=["unreadable integer", "deep nesting"],
 )
 def test_a_stored_body_of_one_json_value_gives_no_event_of_a_line_inside_it(body_of) -> None:
