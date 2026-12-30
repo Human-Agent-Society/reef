@@ -182,7 +182,7 @@ def test_a_tmax_v11_harbor_task_becomes_a_seed_that_keeps_its_verifier_and_setti
         *V11_DOCKERFILE.splitlines(),
         *tmax.HARBOR_TOOL_STEPS,
     ]
-    assert "docker-compose.yaml" in tree(task, "environment")
+    assert "docker-compose.yaml" not in tree(task, "environment")
     assert task.metadata == {
         "tmax_task": "task_000007_ab12cd34",
         "tmax_release": "v1.1",
@@ -255,9 +255,70 @@ def test_a_v11_task_the_audit_did_not_clear_or_with_a_binary_file_is_refused(tmp
     assert reasons["task_000002_bbbbbbbb"] == "the v1.1 audit found a defect in its verifier"
     assert reasons["task_000003_cccccccc"] == "the task leaks its answer, and v1.1 kept its original image"
     assert "binary file" in reasons["task_000004_dddddddd"]
-    assert "docker-compose.yaml refers to variables" in reasons["task_000006_ffffffff"]
+    assert "sets more than the platform" in reasons["task_000006_ffffffff"]
     # A leak that v1.1 repaired with a rebuilt image is a seed.
     assert [entry["task_id"] for entry in result["converted"]] == ["task_000005_eeeeeeee"]
+
+
+@pytest.mark.unit
+def test_a_v11_task_with_a_compose_file_that_mounts_the_host_is_refused(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    mounted = harbor_task(tasks, "task_000007_ab12cd34")
+    (mounted / "environment" / "docker-compose.yaml").write_text("services:\n  main:\n    volumes:\n      - /:/host\n")
+    verifier = harbor_task(tasks, "task_000008_cd34ef56")
+    (verifier / "tests" / "docker-compose.yaml").write_text(
+        "services:\n  main:\n    image: python:3.12-slim\n    volumes:\n      - /:/host\n"
+    )
+    assert tmax.main(["--harbor", "--tasks", str(tasks), "--out", str(tmp_path / "seeds")]) == 1
+    result = json.loads((tmp_path / "seeds" / "conversion.json").read_text())
+    reasons = {entry["task_id"]: entry["reason"] for entry in result["refused"]}
+    assert reasons == {
+        "task_000007_ab12cd34": "its docker-compose.yaml sets more than the platform of its one container",
+        "task_000008_cd34ef56": "its docker-compose.yaml sets more than the platform of its one container",
+    }
+    assert result["converted"] == []
+
+
+@pytest.mark.unit
+def test_a_platform_only_compose_file_is_dropped_under_any_case(tmp_path: Path) -> None:
+    environment = harbor_task(tmp_path / "tasks", "task_000007_ab12cd34") / "environment"
+    (environment / "docker-compose.yaml").rename(environment / "Docker-Compose.yaml")
+    assert tmax.main(["--harbor", "--tasks", str(tmp_path / "tasks"), "--out", str(tmp_path / "seeds")]) == 0
+    seed = read_harbor_task(tmp_path / "seeds" / "task-000007-ab12cd34")
+    assert not [name for name in tree(seed, "environment") if "compose" in name.casefold()]
+
+
+@pytest.mark.unit
+def test_a_refused_task_names_the_seed_that_an_earlier_conversion_left(tmp_path: Path) -> None:
+    tasks, seeds = tmp_path / "tasks", tmp_path / "seeds"
+    task = harbor_task(tasks, "task_000007_ab12cd34")
+    assert tmax.main(["--harbor", "--tasks", str(tasks), "--out", str(seeds)]) == 0
+    (task / "environment" / "docker-compose.yaml").write_text("services:\n  main:\n    volumes:\n      - /:/host\n")
+    assert tmax.main(["--harbor", "--tasks", str(tasks), "--out", str(seeds)]) == 1
+    (refused,) = json.loads((seeds / "conversion.json").read_text())["refused"]
+    assert f"{seeds / 'task-000007-ab12cd34'} holds its seed of an earlier conversion" in refused["reason"]
+
+
+@pytest.mark.unit
+def test_a_deeply_nested_compose_file_refuses_only_its_own_task(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    nested = harbor_task(tasks, "task_000007_ab12cd34")
+    (nested / "environment" / "docker-compose.yaml").write_text("services: " + "[" * 5000 + "]" * 5000 + "\n")
+    harbor_task(tasks, "task_000008_cd34ef56")
+    assert tmax.main(["--harbor", "--tasks", str(tasks), "--out", str(tmp_path / "seeds")]) == 1
+    result = json.loads((tmp_path / "seeds" / "conversion.json").read_text())
+    assert "is no YAML" in result["refused"][0]["reason"]
+    assert [entry["task_id"] for entry in result["converted"]] == ["task_000008_cd34ef56"]
+
+
+@pytest.mark.unit
+def test_a_v11_task_with_a_compose_file_that_is_no_yaml_is_refused(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    broken = harbor_task(tasks, "task_000007_ab12cd34")
+    (broken / "environment" / "docker-compose.yaml").write_text("services: [unclosed\n")
+    assert tmax.main(["--harbor", "--tasks", str(tasks), "--out", str(tmp_path / "seeds")]) == 1
+    result = json.loads((tmp_path / "seeds" / "conversion.json").read_text())
+    assert "is no YAML" in result["refused"][0]["reason"]
 
 
 @pytest.mark.unit

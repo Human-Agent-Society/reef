@@ -26,8 +26,8 @@ instruction, environment and verifier as they are, its own timeouts and environm
 to its Dockerfile, and the same do-nothing ``solution/solve.sh``. Its verifier is binary: 1 when every test
 passes. The seed drops each setting that Harbor fills in from a variable of the machine that runs the trial
 (:func:`without_runner_variables`). A task that the v1.1 audit did not validate, one with a known verifier defect,
-one whose answer leak kept its original image, one with a binary file, or one whose ``docker-compose.yaml`` refers to
-a variable is refused.
+one whose answer leak kept its original image, one with a binary file, or one whose ``docker-compose.yaml`` sets more
+than the platform of its container is refused.
 
 A task with a binary fixture (a reef task holds text files only), a fixture that no file or several files of the
 task directory match, two fixtures with the same name under ``fixtures/``, no ``From:`` image, no description or no
@@ -49,9 +49,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+import yaml
 from harbor.utils.env import embedded_env_var_templates, is_env_template
 
-from recipes.beta.autoenvscaling.recipe.src.admission import FILE_PATTERN
+from recipes.beta.autoenvscaling.recipe.src.admission import COMPOSE_FILES, FILE_PATTERN
 from reef.core.tasks.harbor import TASK_NAME_PATTERN, HarborTask, HarborTaskError, write_harbor_task
 
 #: The verifier of a converted task: the fraction of its tests that pass.
@@ -335,6 +336,18 @@ def without_runner_variables(table: dict[str, object]) -> dict[str, object]:
     return cleaned
 
 
+def only_names_platform(compose: str) -> bool:
+    """Whether the Compose file ``compose`` holds the service ``main`` alone, with nothing but its platform."""
+    try:
+        document = yaml.safe_load(compose)
+    except (yaml.YAMLError, RecursionError) as exc:
+        raise ValueError(f"its environment/docker-compose.yaml is no YAML: {exc}") from exc
+    if not isinstance(document, dict) or set(document) != {"services"} or not isinstance(document["services"], dict):
+        return False
+    main = document["services"].get("main")
+    return set(document["services"]) == {"main"} and isinstance(main, dict) and set(main) <= {"platform"}
+
+
 def harbor_task_seed(task_dir: Path) -> HarborTask:
     """The seed task of one TMax v1.1 Harbor task directory. Raises ``ValueError`` for a task it refuses.
 
@@ -359,15 +372,19 @@ def harbor_task_seed(task_dir: Path) -> HarborTask:
         for path in sorted((task_dir / "environment").rglob("*"))
         if path.is_file()
     }
-    # Docker Compose fills a variable of its file from the environment of the process that runs the trial.
-    if "$" in environment.get("docker-compose.yaml", ""):
-        raise ValueError("its environment/docker-compose.yaml refers to variables of the machine that runs it")
+    # A seed is one container, and the Dockerfile names its platform too.
+    for name in tuple(environment):
+        if name.casefold() == "docker-compose.yaml" and only_names_platform(environment[name]):
+            del environment[name]
     environment["Dockerfile"] = environment["Dockerfile"].rstrip("\n") + "\n" + "\n".join(HARBOR_TOOL_STEPS) + "\n"
     tests = {
         path.relative_to(task_dir / "tests").as_posix(): text_file(path)
         for path in sorted((task_dir / "tests").rglob("*"))
         if path.is_file()
     }
+    names = [*(f"environment/{path}" for path in environment), *(f"tests/{path}" for path in tests)]
+    if any(name.casefold() in COMPOSE_FILES for name in names):
+        raise ValueError("its docker-compose.yaml sets more than the platform of its one container")
     metadata: dict[str, object] = {"tmax_task": task_dir.name, "tmax_release": "v1.1"}
     metadata.update({key: audit[key] for key in HARBOR_METADATA_KEYS if isinstance(audit.get(key), str)})
     environment_config = without_runner_variables(config.get("environment", {}))
@@ -395,6 +412,16 @@ def harbor_task_seed(task_dir: Path) -> HarborTask:
         raise ValueError(str(exc)) from exc
 
 
+def earlier_seed(task_id: str, out_dir: Path) -> Path | None:
+    """The seed directory of the task ``task_id`` that ``out_dir`` holds already, or None. The upload sends every task
+    directory of ``out_dir``, so a refused task must not leave one there."""
+    try:
+        seed = out_dir / task_name(task_id)
+    except ValueError:
+        return None
+    return seed if seed.is_dir() else None
+
+
 def convert(
     tasks_dir: Path, out_dir: Path, task_ids: Sequence[str] | None = None, *, harbor: bool = False
 ) -> dict[str, list[dict[str, object]]]:
@@ -403,7 +430,8 @@ def convert(
     ``out_dir/conversion.json``. With ``harbor`` the tasks are TMax v1.1 Harbor tasks (:func:`harbor_task_seed`).
 
     A task that is refused, or whose name another task took, is listed with the reason and not written. A task
-    written before with the same content is kept; one with different content is refused.
+    written before with the same content is kept; one with different content is refused. The reason names the directory
+    that an earlier conversion wrote for a refused task, which nothing removes.
     """
     marker = "task.toml" if harbor else "task.json"
     if task_ids is None:
@@ -429,7 +457,11 @@ def convert(
                 raise ValueError(f"its task name {task.name} is taken by the task {names[task.name]}")
             write_harbor_task(task, out_dir)
         except (ValueError, HarborTaskError) as exc:
-            refused.append({"task_id": task_id, "reason": str(exc)})
+            reason = str(exc)
+            stale = earlier_seed(task_id, out_dir)
+            if stale is not None and stale.name not in names:
+                reason += f"; {stale} holds its seed of an earlier conversion, so remove it before an upload"
+            refused.append({"task_id": task_id, "reason": reason})
             continue
         names[task.name] = task_id
         if definition is None:
