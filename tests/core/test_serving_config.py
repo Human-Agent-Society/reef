@@ -40,7 +40,10 @@ def test_a_config_holds_only_non_empty_overrides_of_finite_json_values(overrides
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("update", ["fast", {"weights": "fast"}, {"weights": {"": 1}}, {"weights": {"t": math.nan}}])
+@pytest.mark.parametrize(
+    "update",
+    ["fast", {"weights": "fast"}, {"weights": {"": 1}}, {"weights": {"t": math.nan}}, {"weights": {"t": 10**400}}],
+)
 def test_a_malformed_update_is_refused(update):
     with pytest.raises(ValueError):
         ServingConfig().updated(update)

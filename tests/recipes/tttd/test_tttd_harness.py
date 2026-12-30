@@ -5,8 +5,10 @@ import math
 import re
 import sys
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 
+import numpy as np
 import pytest
 import yaml
 
@@ -14,9 +16,10 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from recipes.tttd.examples.tttd.harness import _result_codec
 from recipes.tttd.examples.tttd.harness.agent import ReefTTTDiscoverHarness
 from recipes.tttd.examples.tttd.harness.config import RunConfig
-from recipes.tttd.examples.tttd.harness.sandbox import execute_program
+from recipes.tttd.examples.tttd.harness.sandbox import ProgramExecutionError, execute_program
 from recipes.tttd.examples.tttd.harness.search import (
     Candidate,
     PUCTArchive,
@@ -348,3 +351,64 @@ def test_sandbox_environment_excludes_operator_secrets(monkeypatch):
     result = execute_program(source, entrypoint="entrypoint", timeout_s=30, max_cpus=1)
     assert result.result["token"] is None
     assert result.result["path"] is True
+
+
+def test_sandbox_preserves_array_dtype_shape_and_container_types():
+    source = """
+import numpy as np
+
+def run(*, rows):
+    values = np.arange(rows * 6, dtype=">i2").reshape(rows, 6)[:, ::2]
+    print("finished")
+    return {"tuple": (values, [np.int64(rows), True, None])}
+"""
+    execution = execute_program(source, entrypoint_kwargs={"rows": 2}, timeout_s=30)
+    values, metadata = execution.result["tuple"]
+    assert isinstance(execution.result["tuple"], tuple)
+    assert isinstance(metadata, list)
+    assert metadata == [2, True, None]
+    assert values.dtype == np.dtype(">i2")
+    np.testing.assert_array_equal(values, [[0, 2, 4], [6, 8, 10]])
+    assert execution.stdout == "finished\n"
+
+
+@pytest.mark.parametrize("expression", ["object()", "np.array([None], dtype=object)"])
+def test_sandbox_rejects_unsupported_result_before_scoring(expression):
+    from recipes.tttd.examples.tttd.harness.scorer import ProgramScorer
+
+    def reward(_result):
+        pytest.fail("invalid result reached the reward function")
+
+    scorer = ProgramScorer(reward, prelude="import numpy as np", eval_timeout_s=30)
+    with pytest.raises(ValueError, match="unsupported"):
+        scorer(f"```python\ndef run():\n    return {expression}\n```")
+
+
+def test_sandbox_preserves_child_exception():
+    with pytest.raises(ProgramExecutionError, match="ValueError: invalid construction"):
+        execute_program("def run(): raise ValueError('invalid construction')", timeout_s=30)
+
+
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [
+        (b'{"ok":1,"value":null}', "envelope is invalid"),
+        (b'{"ok":true,"ok":false,"value":null}', "duplicate"),
+        (b'{"ok":false,"value":[]}', "error must be text"),
+        (b'{"ok":true,"value":{"array":["|O",[1],""]}}', "unsupported result array dtype"),
+        (b'{"ok":true,"value":{"array":["<f8",[-1],""]}}', "invalid result array shape"),
+        (b'{"ok":true,"value":{"array":["<f8",[2000000],""]}}', "array is too large"),
+        (b'{"ok":true,"value":{"array":["<f8",[1],"AAAA"]}}', "invalid result array byte length"),
+    ],
+)
+def test_result_decoder_rejects_invalid_data(payload, error):
+    with pytest.raises(ValueError, match=error):
+        _result_codec.read_result(BytesIO(payload))
+
+
+def test_result_decoder_bounds_file_read(monkeypatch):
+    monkeypatch.setattr(_result_codec, "MAX_RESULT_BYTES", 32)
+    result_file = BytesIO(b" " * 64)
+    with pytest.raises(ValueError, match="program result is too large"):
+        _result_codec.read_result(result_file)
+    assert result_file.tell() == 33

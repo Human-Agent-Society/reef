@@ -8,9 +8,12 @@ from dataclasses import replace
 import pytest
 from tests.support.conversations import conversation, turn
 
+from reef.core.trajectory import index as trajectory_index
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import (
+    MAX_KEPT_IDENTITIES,
     CallKey,
+    CreateValues,
     IndexedCall,
     RecentRequestValues,
     RequestValues,
@@ -207,6 +210,53 @@ def test_a_reader_that_keeps_its_request_values_links_a_call_with_a_value_too_de
     assert [name[2] for name in values.made] == [value_bytes(message) for message in (SYSTEM, USER, reply)]
 
 
+def test_trajectory_hash_is_computed_once_for_repeated_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An agent resends its tool definitions in every call; RequestValues and RecentRequestValues hash each identity
+    once, keep at most MAX_KEPT_IDENTITIES entries, and still match uncached keys for distinct and deep identities."""
+    calls: list[dict[str, object]] = []
+    real_identity = trajectory_index.identity_sha256
+
+    def counting_identity(identity: dict[str, object]) -> str:
+        calls.append(dict(identity))
+        return real_identity(identity)
+
+    monkeypatch.setattr(trajectory_index, "identity_sha256", counting_identity)
+
+    for values in (RequestValues(), RecentRequestValues()):
+        calls.clear()
+        first = {"messages": [SYSTEM, USER], "tools": TOOLS}
+        second = {"messages": [SYSTEM, USER, SYSTEM], "tools": TOOLS}
+        other_int = {"messages": [USER], "tools": [{"name": "t", "flag": 1}]}
+        other_bool = {"messages": [USER], "tools": [{"name": "t", "flag": True}]}
+        keys = [call_key(payload, values) for payload in (first, second, other_int, other_bool)]
+        assert len(calls) == 3, "repeated tools must reuse the cached trajectory hash"
+        assert keys[0] is not None and keys[1] is not None
+        assert keys[0].trajectory_sha256 == keys[1].trajectory_sha256
+        assert keys[2] is not None and keys[3] is not None
+        assert keys[2].trajectory_sha256 != keys[3].trajectory_sha256
+        assert len(values.trajectories) == 3
+
+        # LRU eviction keeps the cache bounded and drops the least-recently-used identity.
+        first_key, second_key = list(values.trajectories)[:2]
+        call_key(first, values)
+        for n in range(MAX_KEPT_IDENTITIES - 2):
+            call_key({"messages": [USER], "tools": [{"name": f"tool_{n}"}]}, values)
+        assert len(values.trajectories) == MAX_KEPT_IDENTITIES
+        assert first_key in values.trajectories and second_key not in values.trajectories
+
+    # Deep tool definitions beyond pickle's recursion limit still produce the same key without crashing.
+    nested: dict[str, object] = {}
+    for _ in range(6000):
+        nested = {"a": nested}
+    deep_payload = {"messages": [USER], "tools": [nested]}
+    values = RequestValues()
+    cached = call_key(deep_payload, values)
+    plain = call_key(deep_payload)
+    assert cached is not None and plain is not None
+    assert cached.trajectory_sha256 == plain.trajectory_sha256
+    assert not values.trajectories
+
+
 def test_a_retry_takes_the_place_of_the_call_with_the_same_request() -> None:
     assert trajectory_calls([("a", 2), ("b", 3), ("b-retry", 3), ("c", 5)]) == ("a", "b-retry", "c")
     assert trajectory_calls([("a", 2)]) == ("a",)
@@ -293,3 +343,18 @@ def test_forgetting_a_call_keeps_it_while_a_later_call_links_to_it() -> None:
 def test_an_indexed_call_has_no_negative_child_count() -> None:
     with pytest.raises(ValueError, match="child_count"):
         IndexedCall(0, None, 0, "", 0, None, child_count=-1)
+
+
+def test_the_writes_of_a_store_share_the_hash_of_their_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[object] = []
+    real_identity = trajectory_index.identity_sha256
+    monkeypatch.setattr(
+        trajectory_index, "identity_sha256", lambda identity: calls.append(identity) or real_identity(identity)
+    )
+    recent = RecentRequestValues()
+    # A store makes one CreateValues for each write.
+    for text in ("a", "b", "c"):
+        payload = {"messages": [{"role": "user", "content": text}], "tools": TOOLS}
+        assert call_key(payload, CreateValues(recent=recent)) == call_key(payload)
+    # The keys without request values compute their hash each time.
+    assert len(calls) == 1 + 3
