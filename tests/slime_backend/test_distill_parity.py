@@ -254,7 +254,7 @@ def _sharded_worker(rank: int, world: int, rendezvous_file: str, seed: int) -> N
             value = chunked_token_divergence(
                 local, teacher[:, shard], divergence=divergence, chunk_size=2, tp_group=group, tp_world=world
             )
-            expected_forward = 2 if divergence == "forward" else 3
+            expected_forward = 3 if divergence == "jsd" else 2
             assert counts["all_reduce"] == expected_forward, (rank, divergence, counts)
             counts["all_reduce"] = 0
             value.sum().backward()
@@ -262,6 +262,20 @@ def _sharded_worker(rank: int, world: int, rendezvous_file: str, seed: int) -> N
             assert torch.allclose(value, dense_value.detach(), atol=1e-9), (rank, divergence, value, dense_value)
             expected = dense.grad[:, shard]
             assert torch.allclose(local.grad, expected, atol=1e-9), (rank, divergence, local.grad, expected)
+
+        # In float32, with logits far from zero and a student near the teacher, a shard's gradient still matches
+        # the dense one: the value that scales the gradient uses the log-sum-exp that the backward pass uses.
+        offset = (student + 300.0).float()
+        near_teacher = torch.log_softmax(student + 0.05 * teacher, dim=-1).float()
+        for divergence in _DIVERGENCES:
+            dense = offset.clone().requires_grad_(True)
+            token_divergence(dense, near_teacher, divergence=divergence, tp_group=None, tp_world=1).sum().backward()
+            local = offset[:, shard].clone().requires_grad_(True)
+            chunked_token_divergence(
+                local, near_teacher[:, shard], divergence=divergence, chunk_size=2, tp_group=group, tp_world=world
+            ).sum().backward()
+            expected = dense.grad[:, shard]
+            assert torch.allclose(local.grad, expected, rtol=0, atol=1e-6), (rank, divergence, local.grad, expected)
 
         # The top-K representation: the gathered log-probs are replicated, their gradient lands on the owner.
         ids = native_topk_ids(teacher[:, shard], 4, group, world, rank)
@@ -470,6 +484,37 @@ def test_the_settings_pick_the_teacher_weights() -> None:
     assert isinstance(teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.0)), MovingCopy)
     separate = teacher_weights(DistillAlgorithmSettings(teacher="separate", teacher_checkpoint="/models/teacher"))
     assert isinstance(separate, SeparateCheckpoint)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("divergence", _DIVERGENCES)
+def test_shard_normalization_keeps_the_log_denominator_under_large_offsets(divergence: str) -> None:
+    from reef.train.slime_backend.objectives.distill.objective import ChunkedTokenDivergence
+
+    teacher = torch.tensor([[0.0, -1.0, 0.5, 1.0]]).expand(2, -1).log_softmax(-1)
+    student = torch.tensor([2**28, -(2**28)], dtype=torch.float32)[:, None].expand(-1, 4).clone().requires_grad_()
+    values, sampled = ChunkedTokenDivergence.apply(
+        1, torch.tensor([0, 3]), divergence, 0.5, 1, None, 1, 0, student, teacher
+    )
+    centered = torch.zeros_like(student)
+    expected = token_divergence(centered, teacher, divergence=divergence, tp_group=None, tp_world=1)
+    torch.testing.assert_close(values, expected)
+    torch.testing.assert_close(sampled, centered.log_softmax(-1)[:, 0])
+    values.sum().backward()
+    torch.testing.assert_close(student.grad, _reference_gradient(centered, teacher, divergence))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("divergence", _DIVERGENCES)
+def test_a_divergence_keeps_its_precision_in_float32_when_the_logits_have_a_large_offset(divergence: str) -> None:
+    """A model's logits can all be far from zero. The divergence does not depend on the offset, and near the end of a
+    distillation it is small, so it must not be the difference of two sums of the offset's size."""
+    student, teacher = _rows(14, vocab=4096, scale=1.0)
+    teacher = torch.log_softmax(student + 0.1 * teacher, dim=-1)
+    exact = token_divergence(student, teacher, divergence=divergence, tp_group=None, tp_world=1)
+    offset = (student + 64.0).float()
+    value = token_divergence(offset, teacher.float(), divergence=divergence, tp_group=None, tp_world=1)
+    assert torch.allclose(value.double(), exact, rtol=0, atol=2e-6)
 
 
 @pytest.mark.unit
