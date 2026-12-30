@@ -18,9 +18,9 @@ from threading import Lock
 
 from reef.artifact.backend import ArtifactBackend
 from reef.control.scenario.registry import ScenarioRegistry
+from reef.control.training_requests import ScenarioTrainingRequests
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.messages import EmptyMessage
-from reef.core.work.samples import SAMPLES_QUEUE
 from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE, ScenarioCleanupResult, cleanup_key
 from reef.core.work.training import CHECKS_QUEUE
 from reef.execution.workers import IntervalWorker
@@ -179,15 +179,14 @@ class DeletedScenarioCleanup:
 
         - The inference service stops serving the scenario (``ServedModelsPublisher.withdraw``). The delete did
           this already, unless it stopped after its mark or ran in a process without control.
-        - Every job of the scenario that has not ended is cancelled (``cancel_scenario_jobs``).
+        - Every job of the scenario that has not ended is cancelled (``cancel_scenario_jobs``), and then every
+          training request that no commit consumed (``ScenarioTrainingRequests.cancel_all``).
         - Every stored content of the scenario leaves the artifact store (``StoredContents.discard_all``).
           A training worker that stores after this finds the mark and discards what it stored. Then this process
           drops its backend of the scenario and its local state (``ArtifactBackend.forget_scenario``).
         - Each training service is asked to move aside what its component keeps for the scenario
           (``JobQueueComponent.archive_scenario``, item ``archive_item_id``). An archive item that failed is queued
           again, once in each call.
-        - The items of the samples queue that an earlier Reef left for the scenario are cancelled: no service runs them
-          any more.
         - The storage archives the scenario's records, commits, tasks, samples and settings
           (``ScenarioStorage.archive``).
         - The cleanup waits for every archive item to finish.
@@ -204,6 +203,7 @@ class DeletedScenarioCleanup:
             if self.publisher is not None:
                 self.publisher.withdraw(scenario)
             cancel_scenario_jobs(self.queue, scenario)
+            ScenarioTrainingRequests(self.queue, scenario).cancel_all(SCENARIO_DELETED_ERROR)
             try:
                 self.backends.open_deleted(scenario).contents.discard_all()
             finally:
@@ -217,8 +217,6 @@ class DeletedScenarioCleanup:
                 archive = self.queue.read(CHECKS_QUEUE, item_id)
                 if archive is not None and archive.state == "failed":
                     self.queue.retry(CHECKS_QUEUE, item_id)
-            left = [item.id for item in self.queue.items(SAMPLES_QUEUE, scenario=scenario) if not item.final]
-            self.queue.cancel_items(SAMPLES_QUEUE, left, SCENARIO_DELETED_ERROR)
         deadline = time.monotonic() + self.answer_seconds
         with self.record_retention_lock, self.registry.lock_for(scenario):
             archived = self.registry.archive_store(scenario)

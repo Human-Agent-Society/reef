@@ -1,4 +1,4 @@
-"""Shared field declarations and parsing for service, recipe and runtime settings.
+"""Shared field declarations and parsing for service, runtime and plugin settings.
 
 Components own their dataclasses and validation. This module reads those
 definitions without importing components or constructing their runtimes.
@@ -333,7 +333,7 @@ class Settings:
         """Read one config into this settings dataclass, in the hyphen or the field spelling.
 
         ``setting`` names the config in errors, for example
-        ``recipe.samples``. An unknown field is refused.
+        ``harness.agent``. An unknown field is refused.
         """
         folded = folded_keys(config, setting=setting)
         arguments = config_arguments(cls, prefix=tuple(setting.split(".")))

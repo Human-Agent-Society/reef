@@ -13,6 +13,7 @@ The base classes of this kind: ``QueueWorker``.
 """
 
 from reef.control.operations.data_transfer import transfer_json
+from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.messages import Message
@@ -30,7 +31,6 @@ from reef.core.work.evaluation import (
 from reef.core.work.inference import StartupReport
 from reef.core.work.jobs import JobPayload, JobRequestSummary
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
-from reef.core.work.samples import SampleWork, SetToMake
 from reef.data.worker import DataWorker
 from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.evaluation.service.worker import EvaluationRolloutWorker
@@ -45,6 +45,7 @@ from reef.execution.workers import (
 )
 from reef.storage.coordination.store import instance_id
 from reef.storage.coordination.work_queue import (
+    PrefixChanges,
     WorkBacklog,
     WorkConflictError,
     WorkLeaseLostError,
@@ -80,12 +81,12 @@ __all__ = [
     "Message",
     "NewWork",
     "PostgresDataStore",
+    "PrefixChanges",
     "QueueWorker",
     "RolloutResult",
+    "RoundTrialWorker",
     "SQLiteDataStore",
-    "SampleWork",
     "ServiceWorker",
-    "SetToMake",
     "StartupReport",
     "TaskTemplateWorker",
     "TrainingJob",

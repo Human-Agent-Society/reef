@@ -40,7 +40,7 @@ README_FILE = "README.md"
 
 @dataclass(frozen=True)
 class AgentMethodSettings(PluginSettings):
-    """The config of ``AgentMethod``, from ``evolution.method.config``.
+    """The config of ``AgentMethod``, from ``parameters.algorithm_options`` of a job.
 
     Values: ``prompts`` is the path of the method folder, which holds
     ``START.md``. ``model`` names the binding the agent runs on: ``served``
@@ -64,8 +64,8 @@ class AgentMethod(HarnessAlgorithm):
     Values: ``start`` is the prompt of a job and ``resume`` the prompt of a
     job that continues from ``state/``, ``None`` to use ``start``. ``tree``
     is the agent's own harness tree, and ``model`` the binding it runs on.
-    Purpose: a deployment names ``reef.plugins.training_backend:AgentMethod``
-    in ``evolution.method`` with the folder in its config.
+    Purpose: a job names ``reef.plugins.training_backend:AgentMethod``
+    in ``parameters.objective``, with the folder in ``parameters.algorithm_options``.
     """
 
     runs_agent = True

@@ -277,6 +277,7 @@ def read_signed_claims(prefix: str, context: bytes, credential: str, accepted: t
 
 #: What a round token's HMAC covers before its claims, so the token is good only for what ``round_token_opens`` allows.
 ROUND_TOKEN_CONTEXT = b"reef-recipe-round\n"
+#: How each round token starts. Reef makes no other credential that starts so.
 ROUND_TOKEN_PREFIX = "reef-round."
 RoundPhase = Literal["src", "tests"]
 
@@ -932,6 +933,7 @@ __all__ = [
     "REGISTERED_ROUTES",
     "ROUND_MODEL_ROUTES",
     "ROUND_ROUTES",
+    "ROUND_TOKEN_PREFIX",
     "SERVICE_CREDENTIAL",
     "SIGNED_DOWNLOADS",
     "BearerTokenAuthorizer",

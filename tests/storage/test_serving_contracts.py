@@ -31,7 +31,7 @@ from reef.core.work.inference import (
     StartupReport,
 )
 from reef.core.work.queue import WorkItem
-from reef.execution.workers import QUEUE_ROLES
+from reef.execution.workers import SERVICE_NAMES
 from reef.protocol.base import MessageError
 
 SERVED = ServedArtifact("artifact-1", "http://engine:8000", "math-v1")
@@ -148,4 +148,4 @@ def test_the_contracts_name_each_kind_and_real_services() -> None:
     owner = INFERENCE_OWNER_CONTRACT.work_kind(INFERENCE_OWNER_QUEUE)
     assert owner.payload is EmptyMessage and owner.result is EmptyMessage
     for contract in (SERVING_CONTRACT, INFERENCE_OWNER_CONTRACT):
-        assert set(contract.producers) | set(contract.consumers) <= set(QUEUE_ROLES)
+        assert set(contract.producers) | set(contract.consumers) <= set(SERVICE_NAMES)

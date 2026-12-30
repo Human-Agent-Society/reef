@@ -18,7 +18,6 @@ import pytest
 from tests.recipes.openclawrl.support import StubPRM, write_fake_transformers
 from tests.support.round_scripts import ServedReef, current_resume, finish_reason, run_round
 
-from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.records import AgentRecord, RequestType
 
@@ -316,31 +315,3 @@ def test_a_run_without_the_prm_ends_in_its_first_round_with_the_reason(
     reason = finish_reason(reef, run_id)
     assert reason is not None and reason.startswith("config needs prm_url")
     assert current_resume(reef, run_id) is None and not reef.batches
-
-
-@pytest.mark.unit
-def test_the_recipe_directory_reads_as_reef_reads_it_and_its_defaults_are_the_example_s() -> None:
-    manifest = read_recipe_manifest(RECIPE)
-    assert (manifest.name, manifest.target, str(manifest.src.entry), manifest.tests) == (
-        "openclawrl",
-        "weights",
-        "src/run.py",
-        None,
-    )
-    assert manifest.permissions.actions == frozenset({"register_set", "train"})
-    assert manifest.permissions.objectives == ("openclawrl",)
-    dockerfile = (RECIPE / "environment" / "Dockerfile").read_text()
-    assert 'reef-client>=0.14"' in dockerfile and "transformers" in dockerfile
-    config = manifest.config
-    # The example sets the judge's limits as the defaults are.
-    example = json.loads((EXAMPLE / "config.json").read_text())
-    for key in ("prm_timeout_s", "prm_max_hint_candidates"):
-        assert config[key] == example[key]
-    assert (config["prm_m"], config["prm_temperature"], config["prm_max_tokens"]) == (3, 0.6, 8192)
-    assert (config["session_ttl_s"], config["max_open_sessions"]) == (TTL_S, 4096)
-    assert config["prm_url"] == "" and config["prm_tokenizer_path"] == "/opt/prm-tokenizer"
-    assert config["job_samples"] == example["job_samples"]
-    assert config["job_parameters"]["algorithm_options"] == example["job_parameters"]["algorithm_options"]
-    # One job is one optimizer step.
-    assert example["job_parameters"]["options"]["global-batch-size"] == str(example["job_samples"])
-    assert config["max_artifact_lag"] == 0

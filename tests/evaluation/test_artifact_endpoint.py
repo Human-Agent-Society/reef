@@ -74,8 +74,9 @@ class Runtime(InferenceRuntime):
         return None
 
 
-def call(url: str, path: str, body: object) -> tuple[int, dict]:
-    request = urllib.request.Request(f"{url}{path}", data=json.dumps(body).encode(), method="POST")
+def call(url: str, path: str, body: object, *, api_key: str | None = None) -> tuple[int, dict]:
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    request = urllib.request.Request(f"{url}{path}", data=json.dumps(body).encode(), headers=headers, method="POST")
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
             return response.status, json.loads(response.read())
@@ -621,7 +622,7 @@ def test_a_streaming_agent_gets_one_stream_after_its_call_was_sent_again(short_w
             request = urllib.request.Request(
                 f"http://127.0.0.1:{proxy.port}/v1/chat/completions",
                 data=json.dumps({**CHAT, "stream": True}).encode(),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {proxy.api_key}"},
                 method="POST",
             )
             with urllib.request.urlopen(request, timeout=10) as response:
@@ -641,7 +642,7 @@ def test_a_handler_that_fails_without_a_status_gives_a_502_that_the_capture_keep
         proxy = CaptureProxy(endpoint.url, "s", is_unrecorded=True)
         proxy.start()
         try:
-            status, _ = call(f"http://127.0.0.1:{proxy.port}", "/v1/chat/completions", CHAT)
+            status, _ = call(f"http://127.0.0.1:{proxy.port}", "/v1/chat/completions", CHAT, api_key=proxy.api_key)
             turns = proxy.drain()
         finally:
             proxy.stop()
@@ -933,7 +934,7 @@ def streamed(proxy: CaptureProxy) -> bytes:
     request = urllib.request.Request(
         f"http://127.0.0.1:{proxy.port}/v1/chat/completions",
         data=json.dumps({**CHAT, "stream": True}).encode(),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {proxy.api_key}"},
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=10) as response:

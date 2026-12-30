@@ -12,15 +12,14 @@ from typing import Any
 
 import pytest
 
-from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.memory_store import memory_data_store
+from reef.control.trainers.request_job_data import RequestInputs, RequestJobData
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.rendering import TokenizerChatTemplate, render_trajectory, rendered_job_data, trained_turns
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
-from reef.samples.base import NoSamples
-from reef.samples.context import PipelineContext
 from reef.storage.data.items import NewItem
-from reef.train.jobs.sft import SFTJobData
+from reef.storage.scenario.samples import memory_samples
 
 GENERATION_PROMPT = 900
 END_OF_TURN = 901
@@ -203,15 +202,13 @@ def test_a_long_sample_is_left_out_and_a_template_that_changes_earlier_turns_tra
 
 @pytest.mark.unit
 def test_a_requested_job_trains_the_uploaded_trajectory_that_it_names(tokenizer: TurnTokenizer) -> None:
-    context = PipelineContext("science", training_mode="manual")
-    pipeline = TrainingPipeline(context, samples=NoSamples(), jobs=SFTJobData(context, None, None))
-    samples = pipeline.store.store
+    samples = memory_samples("science", memory_data_store())
+    job_data = RequestJobData(samples.for_trainer(""), RequestInputs())
     metadata = {"kind": "trajectory", "scenarios": {"science": "train"}}
     samples.data.create(samples.owner, [NewItem("t1", dict(upload_of(ASK, ANSWER).trajectory), metadata)])
-    pipeline.queue_requests([TrainingRequest("train", "session-1", "artifact-1", id="r1", samples=("t1",))])
-    data = pipeline.build_job_data(None)
+    request = TrainingRequest("train", "session-1", "artifact-1", id="r1", samples=("t1",))
+    written = job_data.write(request)
     # The job data directory holds the samples of a request.
-    directory = pipeline.job_data.pending.directory
-    (item,) = render_job(directory.read(), tokenizer).samples
+    (item,) = render_job(written.directory.read(), tokenizer).samples
     assert item.training["loss_mask"] == [1] * (len(ANSWER_IDS) + 1)
-    assert "sample:t1" in pipeline.job_data.acknowledge(data.data_id)
+    assert written.sample_ids == ("t1",)

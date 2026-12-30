@@ -111,7 +111,7 @@ class ReportPayload:
     multi-dimensional scores, or whatever a given recipe cares about) when a recipe
     wants richer content. Reef's core only validates that it is a string or a JSON
     object — never a specific internal shape. Interpretation is left to whichever
-    recipe's samples class reads ``report.payload["feedback"]``, the same way ``metadata``,
+    recipe's script reads ``report.payload["feedback"]``, the same way ``metadata``,
     ``TrainingSignal.metrics`` are opaque payloads
     interpreted by consumers rather than validated centrally.
     """
@@ -165,8 +165,8 @@ def with_request_tags(payload: Mapping[str, Any], parsed: RequestHeaders) -> Map
     """Carry ``x-reef-tag-*`` and ``x-reef-parent`` through to the INFERENCE record's metadata, as ``tags`` and
     ``parent``.
 
-    Only inference: a tag is context about a served exchange, and the
-    stages that read one correlate on the inference side. This stores
+    Only inference: a tag is context about a served exchange, and its
+    readers correlate on the inference side. This stores
     every pair as sent; the service reads no value. The store reads ``parent`` when it links the call
     (``reef.core.trajectory.index.declared_parent``).
     """

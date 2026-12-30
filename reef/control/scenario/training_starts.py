@@ -11,8 +11,8 @@ def training_start(trainer: ComponentTrainer, snapshot: Artifact, *, single: boo
     Flat snapshots have no component key. Only the files required by this backend are fetched.
     A request can use the returned start for one job without changing subsequent jobs.
     """
-    data = trainer.trainer.data
-    return data.import_start(snapshot.component_files(None if single else trainer.component, data.start_files))
+    files = snapshot.component_files(None if single else trainer.component, trainer.trainer.start_files)
+    return trainer.trainer.import_start(files)
 
 
 def resume_training_starts(artifacts: CommitArtifacts) -> None:
@@ -32,6 +32,4 @@ def resume_training_starts(artifacts: CommitArtifacts) -> None:
             if own and own[-1].commit_number > record.commit_number:
                 continue
             snapshot = commits.repository.snapshot(record.snapshot)
-            trainer.trainer.data.start_from(
-                training_start(trainer, snapshot, single=artifacts.binding.components.single)
-            )
+            trainer.trainer.start_from(training_start(trainer, snapshot, single=artifacts.binding.components.single))

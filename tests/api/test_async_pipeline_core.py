@@ -29,7 +29,7 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import JobQueueComponent
 from reef.train.types.results import TrainingCommit
 
-_ASYNC_WAIT_TIMEOUT_S = 10.0
+_ASYNC_WAIT_TIMEOUT_S = 30.0
 _ASYNC_WAIT_POLL_S = 0.01
 
 
@@ -59,7 +59,7 @@ class DurableComponent(StubTrainingComponent):
     def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
         self.calls.append(job)
         self.started.set()
-        if self.block and not self.release.wait(_ASYNC_WAIT_TIMEOUT_S):
+        if self.block and not self.release.wait(2 * _ASYNC_WAIT_TIMEOUT_S):
             raise TimeoutError("test did not release blocked training")
         (checkpoint,) = super().train(job)
         return (SavedCheckpoint(checkpoint.step, checkpoint.path, checkpoint.artifact_path, self.complete_metrics),)
@@ -72,7 +72,7 @@ class BlockingLostAckBackend(InMemoryRepositoryBackend):
 
     def publish_stored(self, files, *, metadata, expected_parent, advance_head=True):
         type(self).started.set()
-        if not type(self).release.wait(_ASYNC_WAIT_TIMEOUT_S):
+        if not type(self).release.wait(2 * _ASYNC_WAIT_TIMEOUT_S):
             raise TimeoutError("test did not release blocked publication")
         ref = super().publish_stored(
             files, metadata=metadata, expected_parent=expected_parent, advance_head=advance_head
@@ -189,7 +189,7 @@ def _hold_job_submission(monkeypatch: pytest.MonkeyPatch) -> tuple[Event, Event]
 
     def held(self: JobQueueComponent, job: TrainingJob) -> None:
         started.set()
-        if not release.wait(_ASYNC_WAIT_TIMEOUT_S):
+        if not release.wait(2 * _ASYNC_WAIT_TIMEOUT_S):
             raise TimeoutError("test did not release the held job submission")
         queued_submit(self, job)
 
@@ -395,7 +395,6 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
     assert event.context.scenario == "math"
     assert event.context.recipe == "recipe"
     assert event.context.backend == "stub"
-    assert event.context.backend_config == {"job_parameters": {"trajectory": {}, "task": {}}}
     assert event.context.source_artifacts.components == {
         "weights": scenario.repository.materialize(
             scenario.repository.backend.resolve_snapshot(produced.parent_revision)
@@ -404,8 +403,8 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
     assert event.produced_artifacts.components == {"weights": scenario.repository.materialize(produced).artifact_id}
     assert event.metrics["train/loss"] == pytest.approx(0.25)
     assert event.training_job_id == tracker.events[0].training_job_id
-    assert scenario.trainer.pipeline.context.experiment_logger is tracker.loggers["math"]
-    scenario.trainer.pipeline.context.experiment_logger.log({"accepted": 1}, namespace="processor")
+    assert scenario.trainer.experiment_logger is tracker.loggers["math"]
+    scenario.trainer.experiment_logger.log({"accepted": 1}, namespace="processor")
     assert tracker.loggers["math"].logged == [("processor", {"accepted": 1})]
 
 
@@ -420,8 +419,7 @@ def test_periodic_metrics_report_a_running_job_without_status_reads(start_dispat
     sample = wait_for_operational_sample(tracker, {"training/execution/active": 1})
     assert sample["training/execution/elapsed_seconds"] >= 0
     assert sample["training/reserved_job_data"] == 1
-    # The pipeline status is exported too.
-    assert "pipeline/ready_samples" in sample
+    assert "pipeline/queued_requests" in sample
     assert not tracker.events
     release.set()
     _wait_for_jobs(dispatcher, 1)

@@ -203,3 +203,18 @@ def test_a_recorded_rollout_trains_once_it_is_rendered_and_its_action_mask_is_it
     (row,) = prepared.payload["samples"]
     loss_mask, action_mask = row[2], row[5]
     assert action_mask == loss_mask and any(action_mask)
+
+
+@pytest.mark.unit
+def test_sao_preparation_counts_the_jobs_in_its_state() -> None:
+    batch = JobData(
+        "math:data:1",
+        (policy_trajectory("i1", (5, 1), (1,), (-0.1,), 0.5, action_mask=(1,)),),
+    )
+
+    first = prepare_slime_job(batch, "sao", {}, StepScheduling(), step_size=1)
+    second = prepare_slime_job(batch, "sao", first.next_algorithm_state, StepScheduling(), step_size=1)
+
+    assert first.metrics == {"steps": 1, "rollouts": 1, "optimizer_steps": 1}
+    assert first.next_algorithm_state == {"steps": 1}
+    assert second.next_algorithm_state == {"steps": 2}

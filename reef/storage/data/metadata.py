@@ -265,7 +265,7 @@ def created_metadata(owner: str, metadata: Mapping[str, Any]) -> dict[str, Any]:
     whose origin source is ``evaluation``, has empty ``scenarios`` and the ``evaluation_id`` of its origin, and no
     other record item has ``evaluation_id``. An artifact may have an origin, with a non-null
     ``artifact_id``, when a scenario made it (``reef.storage.data.artifact_items``); a trajectory or a task may have one
-    when a trainer's stage made it (``check_stage_origin``). A trajectory that an evaluation's verifier wrote has
+    when a trainer of an older Reef made it (``check_stage_origin``). A trajectory that an evaluation's verifier wrote has
     empty ``scenarios``, an ``evaluation_id`` and ``evaluation`` (``check_evaluation_trajectory``), and no origin; no
     other item but an evaluation call has ``evaluation_id``. A task may have ``benchmarks``, and a trajectory ``trajectory_sets`` (``check_set_names``).
     Other keys are kept as they are. Raise ``ValueError``
@@ -325,7 +325,7 @@ def check_evaluation_trajectory(value: object, evaluation_id: object) -> dict[st
 
 
 def check_stage_origin(value: object) -> dict[str, Any]:
-    """Return ``value`` as the ``origin`` of a trajectory or a task that a trainer's stage made, or raise
+    """Return ``value`` as the ``origin`` of a trajectory or a task that a trainer of an older Reef made, or raise
     ``ValueError``: ``{scenario, component, records}``, the scenario (the rules of ``check_owner``), the trainer's
     component (``""`` for the only trainer of a scenario) and the IDs of the records that the sample came from."""
     if not isinstance(value, Mapping) or set(value) != {"scenario", "component", "records"}:

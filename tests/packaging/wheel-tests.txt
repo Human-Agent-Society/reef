@@ -19,7 +19,6 @@ tests/core/test_task_split.py
 tests/evaluation/test_activation_rules.py
 tests/evaluation/test_evaluation_worker_pool.py
 tests/evaluation/test_harness_history.py
-tests/evaluation/test_harness_tasks.py
 tests/evaluation/test_selection.py
 tests/evaluation/test_verifier_reward.py
 tests/execution/test_executor.py
@@ -72,9 +71,7 @@ tests/train/harness_backend/methods/reefine/test_reefine_answer_loop.py
 tests/train/harness_backend/methods/reefine/test_reefine_harness_facts.py
 tests/recipes/reefine/test_reefine_recipe.py
 tests/recipes/reefine/test_reefine_tutorial.py
-tests/samples/test_record_sets.py
 tests/control/test_deployment_components.py
-tests/control/recipe/test_generated_tasks.py
 tests/deploy/test_component_config_arguments.py
 tests/deploy/test_config_layout.py
 tests/deploy/test_deploy_config_validation.py
@@ -127,7 +124,6 @@ tests/api/test_domain_results.py
 tests/api/test_error_translation.py
 tests/api/test_experiment_reporting.py
 tests/api/test_learning_inspection.py
-tests/api/test_manual_training.py
 tests/api/test_training_requests.py
 tests/api/test_multi_scenario_training.py
 tests/api/test_queue_messages.py
@@ -171,7 +167,6 @@ tests/slime_backend/test_openclawrl_algorithm.py
 tests/slime_backend/test_openclawrl_worker.py
 tests/slime_backend/test_opsd_pipeline.py
 tests/slime_backend/test_sao_backend_contract.py
-tests/slime_backend/test_sao_job_preparation.py
 tests/slime_backend/test_score_centering.py
 tests/slime_backend/test_score_centering_parity.py
 tests/slime_backend/test_sdft_algorithm.py
@@ -197,15 +192,10 @@ tests/tinker_backend/test_tinker_local_engine.py
 tests/tinker_backend/test_tinker_local_engine_ray.py
 tests/tinker_backend/test_tinker_objectives.py
 tests/tinker_backend/test_tinker_schedule.py
-tests/train/test_computed_feedback_pipeline.py
 tests/train/test_entropic_advantages.py
 tests/train/test_harness_backend.py
-tests/train/test_harness_evolve_stages.py
 tests/train/test_job_messages.py
-tests/train/test_record_stage.py
-tests/train/test_record_stage_job_data_parity.py
 tests/train/test_reef_trainer_contracts.py
-tests/train/test_reported_feedback_pipeline.py
 tests/train/test_sample_task_metadata.py
 tests/train/test_trainer.py
 tests/train/test_request_job_data.py

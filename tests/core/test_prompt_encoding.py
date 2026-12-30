@@ -348,6 +348,25 @@ def test_a_handler_renders_the_ids_of_the_tokenizer_s_own_template_call(tmp_path
     assert prompt_encoding.prompt_encoder(split) is None
 
 
+def test_a_handler_refuses_a_prompt_without_a_token_with_the_error_of_the_full_encode(tmp_path) -> None:
+    transformers = pytest.importorskip("transformers")
+    # The template renders the contents only, so an empty content gives a prompt without a token.
+    template = "{% for message in messages %}{{ message.content }}{% endfor %}"
+    transformers.PreTrainedTokenizerFast(tokenizer_object=trained(), chat_template=template).save_pretrained(tmp_path)
+    with_encoder = SGLangInferenceHandler("http://unused", model_path=str(tmp_path))
+    supplied = transformers.AutoTokenizer.from_pretrained(tmp_path)
+    full_encode = SGLangInferenceHandler("http://unused", model_path="", tokenizer=supplied)
+    request = {"messages": [{"role": "user", "content": ""}]}
+    for handler in (with_encoder, full_encode):
+        with pytest.raises(ValueError) as refusal:
+            handler._render_prompt(request)
+        assert str(refusal.value) == "chat template input_ids must be a non-empty integer list"
+    assert with_encoder.prompt_encoder is not None and full_encode.prompt_encoder is None
+    # The refusal comes from the prompt, not from the handler: the next prompt renders.
+    request = {"messages": [{"role": "user", "content": "the prompt"}]}
+    assert with_encoder._render_prompt(request) == full_encode._render_prompt(request) != []
+
+
 def test_a_handler_whose_second_tokenizer_load_fails_makes_both_again_at_the_next_request(
     tmp_path, monkeypatch
 ) -> None:

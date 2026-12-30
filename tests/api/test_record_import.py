@@ -132,6 +132,7 @@ def test_import_admission_authentication_and_scenario_isolation(tmp_path):
             other = dispatcher.lifecycle.registry.get_or_create("other")
             assert other.records.read("other", "first") is None
             assert scenario.records.read("s", "second") is None
+            assert other.records.count("s") == 0 and scenario.records.count("other") == 0
             response = await client.post(
                 "/reef/records",
                 headers=other_headers,

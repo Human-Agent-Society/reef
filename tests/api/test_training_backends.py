@@ -22,10 +22,9 @@ from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.deploy import training
 from reef.deploy.inference import command_line_config
 from reef.deploy.orchestrator import load_service_settings, resolve_deployment_config
-from reef.deploy.server.startup_recipes import deployment_objects
+from reef.deploy.server.startup_objects import deployment_objects
 
 BACKEND = "tests.support.training_deployment:LocalDeployment"
-RECIPE = "reef.plugins.samples:WeightTrainingRecipe"
 
 
 def deployment():
@@ -143,7 +142,7 @@ def test_a_failed_runtime_build_closes_the_training_component(tmp_path, monkeypa
     def refuse(*args, **kwargs):
         raise ValueError("bad runtime config")
 
-    monkeypatch.setattr("reef.deploy.server.startup_recipes.RuntimeRegistry.build", refuse)
+    monkeypatch.setattr("reef.deploy.server.startup_objects.RuntimeRegistry.build", refuse)
     with pytest.raises(ValueError, match="bad runtime config"):
         deployment_objects(service_config_from_mapping(config), {}, runs_training=True)
     assert marker.exists()
@@ -166,7 +165,7 @@ def test_in_process_serving_boots_on_cpu_without_loading_slime_or_ray(tmp_path):
     raw["reef"] = {"port": 0, "ready-timeout": 10}
     config_path = tmp_path / "serve.yaml"
     config_path.write_text(yaml.safe_dump(raw))
-    # A mounted recipe may name a Slime algorithm class: the service imports at most the modules of the algorithm's base
+    # A training request may name a Slime algorithm class: the service imports at most the modules of the algorithm's base
     # class and of Slime's objectives, which load no torch, and nothing else of the Slime backend.
     script = """
 import sys

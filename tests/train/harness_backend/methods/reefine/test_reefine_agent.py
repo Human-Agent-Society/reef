@@ -526,10 +526,23 @@ def test_a_scripted_driver_failure_is_returned_to_the_agent(tmp_path, monkeypatc
         gateway.stop()
 
 
+class ThreeCalls(JobCalls):
+    """The record of a job, with a budget of three model calls (``ModelCalls.spend``)."""
+
+    def __init__(self, record: list[dict]) -> None:
+        super().__init__(record)
+        self.left = 3
+
+    def spend(self) -> None:
+        if self.left == 0:
+            raise RuntimeError("the budget of three calls is spent")
+        self.left -= 1
+
+
 @pytest.mark.unit
 def test_the_gateway_serves_the_served_model_and_the_provider_and_nothing_else(upstream) -> None:
     record: list[dict] = []
-    calls = JobCalls(3, record)
+    calls = ThreeCalls(record)
     served = ModelBinding(base_url=upstream.url, model="served-model", api_key="served-key")
     gateway = ReefineGateway(served, calls, no_tools(), provider_of(upstream))
     gateway.start()
@@ -551,6 +564,8 @@ def test_the_gateway_serves_the_served_model_and_the_provider_and_nothing_else(u
 
         models = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"{base}/models?modality=speech")
         assert json.loads(models.read()) == {"data": [{"id": "real/tts"}]}
+        # urllib asks for one answer on its connection, and the gateway says that it closes it.
+        assert models.headers["Connection"] == "close"
         assert upstream.gets[-1] == ("/api/v1/models?output_modalities=speech", "Bearer sk-or-test")
 
         assert post(f"{base}/trial", {"task": "say hi"}) == (200, b'{"task": "say hi"}')
@@ -567,7 +582,7 @@ def test_the_gateway_serves_the_served_model_and_the_provider_and_nothing_else(u
 
 @pytest.mark.unit
 def test_without_a_provider_a_provider_call_is_501(upstream) -> None:
-    gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), JobCalls(0, []), no_tools(), None)
+    gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), JobCalls([]), no_tools(), None)
     gateway.start()
     try:
         assert post(f"{gateway.base_url}/v1/images", {"model": "x", "prompt": "reef"})[0] == 501
@@ -577,7 +592,7 @@ def test_without_a_provider_a_provider_call_is_501(upstream) -> None:
 
 @pytest.mark.unit
 def test_the_gateway_notes_each_tool_the_agent_calls_and_what_it_says(upstream) -> None:
-    calls = JobCalls(0, [])
+    calls = JobCalls([])
     gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), calls, no_tools(), None)
     gateway.start()
     try:
@@ -635,7 +650,7 @@ def test_script_rejects_ambiguous_or_unobservable_checks(script) -> None:
 
 @pytest.mark.unit
 def test_gateway_validates_scripted_trials_and_preserves_online_tasks(upstream) -> None:
-    gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), JobCalls(0, []), no_tools(), None)
+    gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), JobCalls([]), no_tools(), None)
     gateway.start()
     try:
         script = {"steps": [{"prompt": "hello", "expect": {"model_called": True}}]}

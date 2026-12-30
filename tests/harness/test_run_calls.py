@@ -171,7 +171,7 @@ def test_shared_model_binding_is_thread_safe_under_budgeted_calls(monkeypatch) -
     import urllib.request
 
     from reef.harness.runs.model_binding import ModelBinding
-    from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
+    from reef.train.harness_backend.calls import JobCalls, RecordedBinding
 
     def fake_urlopen(request, timeout=None):
         body = json.loads(request.data.decode("utf-8"))
@@ -187,8 +187,8 @@ def test_shared_model_binding_is_thread_safe_under_budgeted_calls(monkeypatch) -
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     inner = ModelBinding(base_url="http://127.0.0.1:9", model="demo")
-    calls = JobCalls(cap=0, record=[])
-    wrapped = BudgetedBinding(inner, calls)
+    calls = JobCalls(record=[])
+    wrapped = RecordedBinding(inner, calls)
     barrier = threading.Barrier(12)
     errors: list[BaseException] = []
 

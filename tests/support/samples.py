@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from reef.protocol.samples import TaskSample
+from reef.protocol.samples import Sample, TaskSample, TrajectorySample
+from reef.storage.data.items import NewItem
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -40,4 +42,27 @@ def made_task(name: str, **fields: Any) -> TaskSample:
     return TaskSample(path, **fields)
 
 
-__all__ = ["made_task", "open_sample_store", "sample_store"]
+def store_older_samples(
+    samples: SampleStore, trainer: str, made: Mapping[str, Sample], *, group: str | None = None
+) -> None:
+    """Store ``made``, by item ID, as the trainer with the key ``trainer`` of an older Reef stored the samples that it
+    made from records. The directory of a task has the name of its item. No trainer makes samples now, and a
+    scenario still reads these."""
+    items = []
+    for item_id, sample in made.items():
+        records = list(sample.source_agent_record_ids)
+        metadata: dict[str, Any] = {
+            "scenarios": {samples.scenario: "train"},
+            "origin": {"scenario": samples.scenario, "component": trainer, "records": records},
+            **({} if group is None else {"group": group}),
+        }
+        if isinstance(sample, TrajectorySample):
+            metadata.update(kind="trajectory", **({} if sample.group_id is None else {"group_id": sample.group_id}))
+            items.append(NewItem(item_id, sample.trajectory, metadata))
+        else:
+            metadata.update(kind="task", task_metadata=dict(sample.metadata))
+            items.append(NewItem(item_id, sample.task_path, metadata))
+    samples.data.create(samples.owner, items)
+
+
+__all__ = ["made_task", "open_sample_store", "sample_store", "store_older_samples"]

@@ -16,9 +16,7 @@ from reef.data.routes import register_internal_routes
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
-TOKENS = {
-    role: f"{role}-secret" for role in ("control", "training", "samples", "evaluation", "inference", "data", "harness")
-}
+TOKENS = {role: f"{role}-secret" for role in ("control", "training", "evaluation", "inference", "data", "harness")}
 DEPLOYMENT = "queue-test"
 
 

@@ -33,7 +33,6 @@ from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.execution.sandbox.process import RUN_OWNER_LEASE, ProgramExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.harness.harbor.runner import run_harbor_task
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.run import TaskResult, TaskRunError, run_task
 from reef.harness.runs.trajectory import (
@@ -78,14 +77,9 @@ class TaskEvaluationWorker:
     ``forbid_residue``, which scores a littering run 0.
     ``owner_lease`` marks the run's processes as owned by this worker.
     ``transfer_records`` returns the record as an archive, for a worker that
-    does not share the driver's file system. ``task_containers`` runs each
-    task, a Harbor task directory, in the task's own container
-    (``run_harbor_task``) instead of in ``executor``. ``work_directory`` is
-    the directory that holds those runs while they run (``run_harbor_task``),
-    or None for the system's temp directory. It is None for a worker that
-    does not share the driver's file system, and has no effect on macOS.
+    does not share the driver's file system.
     Purpose: the worker pool builds one per worker; only run and scorer
-    state crosses the process boundary, never the recipe.
+    state crosses the process boundary, never the method.
     """
 
     descriptor: AdapterDescriptor
@@ -96,8 +90,6 @@ class TaskEvaluationWorker:
     forbid_residue: bool
     owner_lease: bool = False
     transfer_records: bool = False
-    task_containers: bool = False
-    work_directory: Path | None = None
 
     def __post_init__(self) -> None:
         self.executor.preflight()
@@ -130,25 +122,15 @@ class TaskEvaluationWorker:
         """
         token = RUN_OWNER_LEASE.set(self.owner_lease)
         try:
-            if self.task_containers:
-                result = run_harbor_task(
-                    self.descriptor,
-                    files,
-                    task,
-                    timeout=self.timeout,
-                    keep_dir=record_dir,
-                    work_directory=self.work_directory,
-                )
-            else:
-                result = run_task(
-                    self.descriptor,
-                    files,
-                    task,
-                    binary=self.binary,
-                    timeout=self.timeout,
-                    executor=self.executor,
-                    keep_dir=record_dir,
-                )
+            result = run_task(
+                self.descriptor,
+                files,
+                task,
+                binary=self.binary,
+                timeout=self.timeout,
+                executor=self.executor,
+                keep_dir=record_dir,
+            )
         except TaskRunError as error:
             scored = ScoredRun(RolloutScore.failed(), FailureObservation(task=task, stage="launch", cause=str(error)))
             write_run_record(record_dir, task, None, scored)

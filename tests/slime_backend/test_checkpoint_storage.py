@@ -148,6 +148,69 @@ def test_critic_checkpoint_cadence_counts_from_the_first_commit(tmp_path: Path) 
         _storage(tmp_path, critic=True, critic_save_interval=0)
 
 
+def complete_with_critic(storage, rollout_id: int, *, critic_bytes: int | None = 10) -> None:
+    with storage.admit(rollout_id=rollout_id) as plan:
+        assert not plan["blocked"], plan
+        pair = storage.pair_paths(rollout_id)
+        for path, size in zip(pair, (40, 60), strict=True):
+            _write_bytes(path, size)
+        (storage.megatron_root / "latest_checkpointed_iteration.txt").write_text(str(rollout_id), encoding="utf-8")
+        if critic_bytes is not None and storage.critic_root is not None:
+            _write_bytes(storage.critic_root / f"iter_{rollout_id:07d}", critic_bytes)
+            (storage.critic_root / "latest_checkpointed_iteration.txt").write_text(str(rollout_id), encoding="utf-8")
+        storage.complete(f"job-{rollout_id}", rollout_id, reward=None)
+
+
+@pytest.mark.unit
+def test_storage_retention_deletes_the_critic_asset_with_its_pair(tmp_path) -> None:
+    # cap 1000 with a 110-byte reservation and 110-byte groups: admitting
+    # rollout 2 must reclaim rollout 0 — HF, Megatron, and critic assets alike
+    # — while the newest group (recovery pair + critic) stays protected.
+    storage = _storage(tmp_path, critic=True, cap=330)
+    complete_with_critic(storage, 0)
+    complete_with_critic(storage, 1)
+
+    complete_with_critic(storage, 2)
+
+    for path in storage.asset_paths(0):
+        assert not path.exists(), path
+    for path in storage.asset_paths(2):
+        assert path.is_dir(), path
+
+
+@pytest.mark.unit
+def test_storage_records_from_before_the_critic_root_stay_valid(tmp_path) -> None:
+    # Upgrade path: pairs recorded by an actor-only deployment have no critic
+    # asset. They must stay valid (the recovery-pair invariant is about the HF
+    # + Megatron pair) and reclaimable after a critic root is configured.
+    plain = _storage(tmp_path)
+    complete_with_critic(plain, 0)
+
+    upgraded = _storage(tmp_path, critic=True, cap=330)
+    complete_with_critic(upgraded, 1)
+    complete_with_critic(upgraded, 2)
+    complete_with_critic(upgraded, 3)
+
+    # Rollout 0 (pair-only) was reclaimed without tripping on the missing
+    # critic asset; the newest group survives whole.
+    for path in upgraded.pair_paths(0):
+        assert not path.exists(), path
+    for path in upgraded.asset_paths(3):
+        assert path.is_dir(), path
+
+
+@pytest.mark.unit
+def test_storage_flags_unknown_assets_in_the_critic_root(tmp_path) -> None:
+    storage = _storage(tmp_path, critic=True)
+    complete_with_critic(storage, 0)
+    _write_bytes(storage.critic_root / "not-a-checkpoint", 5)
+
+    plan = storage.validate_capacity()
+
+    assert plan["blocked"]
+    assert any("unowned" in reason for reason in plan["reasons"])
+
+
 @pytest.mark.unit
 class TestCheckpointStorage:
     def test_retention_settings_validates_fraction_budget(self) -> None:

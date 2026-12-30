@@ -181,7 +181,7 @@ def test_actor_reports_successful_optimizer_attempts(monkeypatch, attempts, expe
     actor.opt_param_scheduler = types.SimpleNamespace(num_steps=0)
 
     if expected_updates is None:
-        with pytest.raises(RuntimeError, match="without running the recipe schedule hook"):
+        with pytest.raises(RuntimeError, match="without running the learning-rate schedule hook"):
             actor.train_actor(0, {})
     else:
         actor.train_actor(0, {})

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,10 +18,13 @@ from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ArtifactLayout, ComponentSpec, TextFileTree
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
+from reef.artifact.git_lfs_workspace import GitWorkspace, RefUpdate
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import DirectorySource
+from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import Scenario
+from reef.core.errors import ScenarioNotFoundError
 from reef.train.types.results import TrainingCommit
 
 MODEL = "model.safetensors"
@@ -49,16 +53,15 @@ CHECKED_HARNESS = ComponentSpec(files=TextFileTree(), validator=RefuseUnvetted()
 
 
 @contextmanager
-def control(
+def control_process(
     tmp_path: Path,
     backends: ArtifactBackend | None = None,
     harness_spec: ComponentSpec | None = None,
     live: LiveObjects | None = None,
-) -> Iterator[Scenario]:
-    """The scenario ``agent`` in a control process with no training service: a dispatcher that runs no local
-    cycle, so the test commits each result itself. Its scenarios have no recipe. The deployment's
-    harness component is ``harness_spec``, by default a tree of text files; ``live`` replaces the deployment's live
-    objects."""
+) -> Iterator[Dispatcher]:
+    """The dispatcher of a control process with no training service, which runs no local cycle, so the test commits
+    each result itself. Its scenarios have no recipe. The deployment's harness component is ``harness_spec``, by
+    default a tree of text files; ``live`` replaces the deployment's live objects."""
     dispatcher, _ = _dispatcher(
         tmp_path / "control-state",
         backend_factory=backends,
@@ -68,11 +71,21 @@ def control(
         components=frozenset({"control"}),
     )
     try:
-        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
-        assert scenario is not None
-        yield scenario
+        yield dispatcher
     finally:
         dispatcher.close()
+
+
+@contextmanager
+def control(
+    tmp_path: Path,
+    backends: ArtifactBackend | None = None,
+    harness_spec: ComponentSpec | None = None,
+    live: LiveObjects | None = None,
+) -> Iterator[Scenario]:
+    """The scenario ``agent`` of a ``control_process``."""
+    with control_process(tmp_path, backends, harness_spec, live) as dispatcher:
+        yield dispatcher.lifecycle.registry.get_or_create("agent")
 
 
 def stored_commit(scenario: Scenario, content: str, component: str) -> TrainingCommit:
@@ -147,7 +160,8 @@ def test_control_commits_selects_syncs_and_imports_by_name_and_holds_no_byte_of_
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     training = git_backends(tmp_path, "training")("agent")
     model = os.urandom(4096)
-    with control(tmp_path, git_backends(tmp_path, "control"), harness_spec=CHECKED_HARNESS) as scenario:
+    with control_process(tmp_path, git_backends(tmp_path, "control"), harness_spec=CHECKED_HARNESS) as dispatcher:
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         root = scenario.artifact_selection().components
         parent = scenario.repository.require_current_artifact().revision
         results = {}
@@ -193,7 +207,8 @@ def test_control_commits_selects_syncs_and_imports_by_name_and_holds_no_byte_of_
         )
         assert harness_files(synced.artifact_id) == {"AGENTS.md": "synced"}
         assert scenario.artifact_selection().components == {WEIGHTS: weights, HARNESS: synced.artifact_id}
-        imported = scenario.artifact_changes.import_artifact(
+        imported = dispatcher.artifacts.import_artifact(
+            scenario.name,
             DirectorySource(
                 checkpoint(tmp_path / "given", {"AGENTS.md": b"imported"}), source_version="v1", link=False
             ),
@@ -224,6 +239,57 @@ def test_control_commits_selects_syncs_and_imports_by_name_and_holds_no_byte_of_
             assert (served / WEIGHTS / MODEL).read_bytes() == model
             assert (served / WEIGHTS / "adapter_config.json").read_text() == '{"r": 8}'
             assert (served / HARNESS / "AGENTS.md").read_text() == text
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("deleted", ["before the push", "after the push"])
+def test_a_delete_during_the_upload_of_an_import_leaves_no_content_and_no_clone(
+    deleted: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The delete removes the clone that the import stores its files with. A push from it fails then, and the import
+    opens the store again to discard what an earlier push stored."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    remote = tmp_path / "artifacts.git"
+    with control_process(
+        tmp_path, backends=git_backends(tmp_path, "control"), harness_spec=CHECKED_HARNESS
+    ) as dispatcher:
+        dispatcher.lifecycle.registry.get_or_create("agent")
+        push = GitWorkspace.push
+        stored: list[str] = []
+
+        def _push(workspace: GitWorkspace, *updates: RefUpdate, atomic: bool = True) -> None:
+            if stored:
+                push(workspace, *updates, atomic=atomic)
+                return
+            stored.append(updates[0].name)
+            if deleted == "after the push":
+                push(workspace, *updates, atomic=atomic)
+                assert workspace.ls_remote(*stored)
+            dispatcher.lifecycle.delete_scenario("agent")
+            if deleted == "before the push":
+                push(workspace, *updates, atomic=atomic)
+
+        monkeypatch.setattr(GitWorkspace, "push", _push)
+        with pytest.raises(ScenarioNotFoundError):
+            dispatcher.artifacts.import_artifact(
+                "agent",
+                DirectorySource(
+                    checkpoint(tmp_path / "given", {"AGENTS.md": b"imported"}), source_version="v1", link=False
+                ),
+                HARNESS,
+                source={"uri": "file:///given/", "version": "v1"},
+                directory=tmp_path / "import-work",
+            )
+        # A GIT_DIR of the environment would name another repository than the remote.
+        refs = subprocess.run(
+            ["git", "--git-dir", str(remote), "for-each-ref", "--format=%(refname)"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        assert stored[0].startswith("refs/reef/contents/") and "refs/reef/contents/" not in refs
+        assert not [path for path in (tmp_path / "control" / "work").iterdir() if not path.name.startswith(".")]
 
 
 @pytest.mark.unit

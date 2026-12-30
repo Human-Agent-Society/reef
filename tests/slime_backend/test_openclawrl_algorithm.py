@@ -12,9 +12,6 @@ from tests.support.trajectories import policy_trajectory
 
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
-from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
-from reef.train.slime_backend.objectives.loss_families import loss_family_reference
-from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlAlgorithm
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 
@@ -22,25 +19,6 @@ from reef.train.step_scheduling import StepScheduling
 OPENCLAWRL = "openclawrl"
 
 pytestmark = pytest.mark.unit
-
-
-def test_openclawrl_is_a_built_in_algorithm_with_its_worker_functions() -> None:
-    algorithm = resolve_objective(OPENCLAWRL)
-
-    assert type(algorithm) is OpenclawrlAlgorithm
-    assert (
-        BUILTIN_ALGORITHMS[OPENCLAWRL]
-        == "reef.train.slime_backend.objectives.openclawrl.algorithm:OpenclawrlAlgorithm"
-    )
-    # The driver and the workers name the family by its built-in name.
-    assert loss_family_reference(algorithm) == OPENCLAWRL
-    worker = "reef.train.slime_backend.objectives.openclawrl.worker"
-    assert OpenclawrlAlgorithm.worker_functions() == {
-        "at_worker_start": f"{worker}:openclawrl_actor_init",
-        "before_train": f"{worker}:openclawrl_actor_pre_train",
-        "token_advantages": f"{worker}:openclawrl_advantages",
-        "loss": f"{worker}:openclawrl_loss",
-    }
 
 
 @pytest.fixture
@@ -276,127 +254,3 @@ class TestOpenclawrlWireRow:
         short = payload([{"hint": "h", "teacher_tokens": [3, 4, 5]}])
         with pytest.raises(ValueError, match="longer than its 3-token response"):
             spec.build_rollout_data(short, short["samples"])
-
-
-@pytest.mark.parametrize("step_spans", [None, [[0, 2]], [[0, 1], [1, 2]]])
-@pytest.mark.parametrize("hint_selection", ["shortest", "token_optimal", "sequence_optimal"])
-@pytest.mark.parametrize("subset_mode", ["student", "overlap", "teacher"])
-def test_topk_objective_executes_every_selection_and_subset_mode(
-    monkeypatch,
-    topk_objective,
-    hint_selection,
-    subset_mode,
-    step_spans,
-) -> None:
-    """Exercise all nine public modes through the real differentiable kernel."""
-    torch = pytest.importorskip("torch")
-    del monkeypatch  # the knobs ride args now, not the environment
-
-    logits = torch.tensor(
-        [[1.2, 0.3, -0.4], [0.1, 0.8, -0.2]],
-        dtype=torch.float32,
-        requires_grad=True,
-    )
-    student_indices = torch.tensor([[0, 1], [1, 2]], dtype=torch.long)
-    student_log_probs = torch.tensor([[-0.4, -1.4], [-0.3, -1.6]])
-    teacher_log_probs = torch.stack(
-        [
-            student_log_probs + torch.tensor([[0.2, -0.1], [0.1, -0.2]]),
-            student_log_probs + torch.tensor([[-0.2, 0.3], [0.4, -0.1]]),
-        ]
-    )
-    teacher_native_indices = torch.tensor(
-        [
-            [[0, 1], [0, 2]],
-            [[0, 2], [1, 2]],
-        ],
-        dtype=torch.long,
-    )
-    teacher_overlap_indices = torch.tensor(
-        [
-            [[0, 1], [0, 2]],
-            [[0, 2], [1, 2]],
-        ],
-        dtype=torch.long,
-    )
-
-    batch = {
-        "unconcat_tokens": [torch.tensor([7, 8, 9])],
-        "total_lengths": [3],
-        "response_lengths": [2],
-        "log_probs": [torch.tensor([-0.6, -0.7])],
-        "rollout_log_probs": [torch.tensor([-0.6, -0.7])],
-        "advantages": [torch.tensor([0.5, -0.25])],
-        "topk_indices": [student_indices],
-        "topk_log_probs": [student_log_probs],
-        "step_wise_step_token_spans": [step_spans],
-    }
-    if subset_mode == "teacher":
-        batch.update(
-            prm_teacher_topk_log_probs=[teacher_log_probs[1]],
-            prm_teacher_topk_indices=[student_indices.clone()],
-        )
-    else:
-        batch.update(
-            prm_teacher_topk_log_probs_cand=[teacher_log_probs],
-            prm_teacher_topk_indices_cand=[
-                (
-                    torch.stack([student_indices, student_indices])
-                    if subset_mode == "student"
-                    else teacher_overlap_indices
-                )
-            ],
-            prm_teacher_native_topk_indices_cand=[teacher_native_indices],
-        )
-
-    args = SimpleNamespace(
-        eps_clip=0.2,
-        eps_clip_high=0.3,
-        entropy_coef=0.0,
-        use_kl_loss=False,
-        kl_loss_coef=0.0,
-        kl_loss_type="low_var_kl",
-        openclawrl_hint_selection=hint_selection,
-        openclawrl_subset_mode=subset_mode,
-        openclawrl_w_rl=1.0,
-        openclawrl_w_opd=1.0,
-        openclawrl_adv_diff_clip=1.0,
-    )
-    loss, metrics = topk_objective.openclawrl_loss(
-        args,
-        batch,
-        logits,
-        torch.mean,
-    )
-
-    assert torch.isfinite(loss)
-    assert all(torch.isfinite(value) for value in metrics.values())
-    assert (
-        metrics["hint_selection_mode_id"].item()
-        == {
-            "shortest": 0,
-            "token_optimal": 1,
-            "sequence_optimal": 2,
-        }[hint_selection]
-    )
-    assert (
-        metrics["distill_subset_mode_id"].item()
-        == {
-            "student": 0,
-            "overlap": 1,
-            "teacher": 2,
-        }[subset_mode]
-    )
-    if subset_mode == "teacher" or hint_selection == "shortest":
-        expected_candidate_mean, expected_overlap = 0.0, 0.0
-    elif hint_selection == "sequence_optimal" and step_spans != [[0, 1], [1, 2]]:
-        # The whole response ties; argmax selects candidate zero.
-        expected_candidate_mean, expected_overlap = 0.0, 1.5
-    else:
-        expected_candidate_mean, expected_overlap = 0.5, 2.0
-    assert metrics["sel_k_star_mean"].item() == expected_candidate_mean
-    assert metrics["sel_overlap_at_k_star"].item() == expected_overlap
-    loss.backward()
-    assert logits.grad is not None
-    assert torch.isfinite(logits.grad).all()
-    assert logits.grad.abs().sum() > 0

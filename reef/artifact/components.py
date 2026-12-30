@@ -82,7 +82,7 @@ class ArtifactLayout(ABC):
     a copy of the files (RFC #980). It returns the unpublished artifact in ``directory``, with the ID
     ``artifact_id`` or a new one (``Artifact.local``).
 
-    Purpose: a recipe binds it on ``ComponentSpec.layout``. The committer stores an import with it, and the
+    Purpose: a deployment binds it on ``ComponentSpec.layout``. The committer stores an import with it, and the
     scenario factory stores the artifact item that a new scenario starts from.
     """
 
@@ -258,7 +258,7 @@ class ComponentChecks(ABC):
 
     Purpose: the job worker of the training service (``reef.train.service.worker.TrainingJobWorker``) checks each
     checkpoint with it before it stores the checkpoint. ``reef.control.scenario.live_objects.DeploymentChecks`` gives the checks
-    that a recipe declares.
+    of the deployment's components.
     """
 
     @abstractmethod

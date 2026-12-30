@@ -11,16 +11,12 @@ from tests.support.runtime_stubs import RecordingComponent
 from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_trajectories
 
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core.training_request import TrainingRequest
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.adapters import get_adapter
-from reef.protocol.training.job_data import JobData
-from reef.samples.context import PipelineContext
 from reef.storage.data.training_job import TrainingJob
 from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.harness_backend.methods import BUILTIN_METHODS
-from reef.train.harness_backend.settings import HarnessJobSettings, JobLimits
-from reef.train.jobs.traces import TraceJobData
+from reef.train.harness_backend.settings import HarnessJobSettings
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 #: A method that is no built-in one, by its reference.
@@ -51,15 +47,6 @@ def test_a_harness_job_takes_its_method_from_its_objective() -> None:
     configured = HarnessJobSettings.of_parameters({"objective": "reefine", "algorithm_options": {"max_answers": 3}})
     assert configured.method == {"module": "reefine", "config": {"max_answers": 3}}
 
-    evaluation = EvaluationSettings(tasks=("task",))
-    recipe = HarnessJobSettings(method="reefine", evaluation=evaluation, limits=JobLimits(max_steps=4))
-    # A recipe's settings keep their evaluation and limits; an objective gives the method over the recipe's.
-    assert HarnessJobSettings.of_parameters({"harness": recipe.to_json()}) == recipe
-    assert HarnessJobSettings.of_parameters({"harness": recipe.to_json(), "objective": METHOD}).method == METHOD
-
-
-NO_EVALUATION = HarnessJobSettings(method="reefine", evaluation=EvaluationSettings(policy="none"))
-
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
@@ -68,29 +55,14 @@ NO_EVALUATION = HarnessJobSettings(method="reefine", evaluation=EvaluationSettin
         ({}, "names its method"),
         ({"objective": ""}, "must name its method"),
         ({"algorithm_options": {"x": 1}}, "config of its objective"),
-        # The parameters choose the method; the evaluation and its tasks come from a recipe.
-        ({"objective": METHOD, "evaluation": {"tasks": ["task"]}}, "not its evaluation"),
-        ({"objective": "reefine", "evaluation": {}, "harness": NO_EVALUATION.to_json()}, "not its evaluation"),
+        # The parameters choose the method alone.
+        ({"objective": METHOD, "evaluation": {"tasks": ["task"]}}, "take no evaluation"),
+        ({"objective": "reefine", "harness": {}}, "take no harness"),
     ],
 )
 def test_harness_job_parameters_without_a_method_or_with_an_evaluation_are_refused(parameters, message) -> None:
     with pytest.raises(ValueError, match=message):
         HarnessJobSettings.of_parameters(parameters)
-
-
-@pytest.mark.unit
-def test_a_request_that_changes_the_objective_does_not_get_the_recipes_options() -> None:
-    recipe = {"trajectory": {"objective": "reefine", "algorithm_options": {"a": 1}}}
-    stage = TraceJobData(PipelineContext("s", training_mode="manual", job_parameters=recipe), None, None)
-
-    def parameters(request_parameters) -> dict:
-        request = TrainingRequest(text="evolve", session="", artifact_id="", parameters=request_parameters, id="r")
-        return dict(stage.job_parameters(JobData("d", (), request=request), ()))
-
-    # With no samples, as with samples: another objective takes only the options that the request gives.
-    assert "algorithm_options" not in parameters({"objective": METHOD})
-    assert parameters({"objective": METHOD, "algorithm_options": {"b": 2}})["algorithm_options"] == {"b": 2}
-    assert parameters({})["algorithm_options"] == {"a": 1}
 
 
 @pytest.mark.integration
