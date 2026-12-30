@@ -67,7 +67,7 @@ def importance_sampling_loss(
     )
     loss = sum_of_sample_mean(token_loss)
     if log_probs.numel() == 0:
-        loss = loss + 0 * logits.sum()
+        loss = loss + logits[..., :0].sum()
     truncated = (ratio > float(args.tis_clip)).float()
     return loss, {
         "loss": loss.detach().clone(),

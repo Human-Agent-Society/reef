@@ -147,13 +147,18 @@ def prebaked_manifest(
     packages: Sequence[str] = (),
     commands: Mapping[str, str] | None = None,
     extras: Sequence[str] = (),
+    overrides: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Return the canonical manifest describing a pre-baked container runtime and agent layer."""
     if install_kind == "uv":
         return {"install_kind": "uv", "version": version}
     if install_kind == "git":
-        manifest = {"install_kind": "git", "repository": repository, "ref": ref, "binary": binary}
-        return {**manifest, "extras": list(extras)} if extras else manifest
+        manifest: dict[str, Any] = {"install_kind": "git", "repository": repository, "ref": ref, "binary": binary}
+        if extras:
+            manifest["extras"] = list(extras)
+        if overrides:
+            manifest["overrides"] = list(overrides)
+        return manifest
     return {
         "install_kind": "npm",
         "package": package,
@@ -448,6 +453,7 @@ class AdapterAgent(BridgedAgent):
         packages: Sequence[str] = (),
         commands: Mapping[str, str] | None = None,
         extras: Sequence[str] = (),
+        overrides: Sequence[str] = (),
         **kwargs: Any,
     ) -> None:
         super().__init__(logs_dir, version=version, **kwargs)
@@ -459,6 +465,7 @@ class AdapterAgent(BridgedAgent):
         self.install_kind = install_kind
         self.repository = repository
         self.extras = tuple(extras)
+        self.overrides = tuple(overrides)
         self.ref = ref
         self.task_skills = task_skills
         self.bridge_port = bridge_port
@@ -499,6 +506,7 @@ class AdapterAgent(BridgedAgent):
             packages=self.packages,
             commands=self.commands,
             extras=self.extras,
+            overrides=self.overrides,
         )
 
     async def has_prebaked_runtime(self, environment: BaseEnvironment) -> bool:
@@ -562,6 +570,7 @@ class AdapterAgent(BridgedAgent):
                 pip_platform,
                 agent_cache_directory(),
                 extras=self.extras,
+                overrides=self.overrides,
             ),
         )
         await asyncio.gather(

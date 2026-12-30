@@ -1,4 +1,3 @@
-# ruff: noqa: RET504 — verbatim upstream kernel, style kept as-is
 """GPU workers: OpenClaw-RL's distillation term, the top-K surrogate toward the frozen teacher.
 
 ``openclawrl_loss`` (``worker.py``) calls ``distillation_term`` once for each micro-batch. For each sample the term
@@ -26,30 +25,12 @@ from slime.utils.ppo_utils import compute_policy_loss
 
 from reef.train.slime_backend.objectives.openclawrl.selection import select_teacher_topk
 from reef.train.slime_backend.objectives.openclawrl.vocab_parallel import gather_student_raw_logits_at_indices
-from reef.train.slime_backend.vocab_parallel import vocab_parallel_global_lse
+from reef.train.slime_backend.vocab_parallel import subtract_log_normalizer, vocab_parallel_global_lse
 
 NEG_INF = float("-inf")
 # verl-style numerical guard on the log-ratio before exp(). Prevents
 # exp(huge) NaNs on rare tail candidates early in training.
 PPO_KL_CLAMP = 20.0
-
-
-def local_lse(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    """Numerically-stable lse over the True positions of ``mask``.
-
-    Both tensors are ``[R, K]``. Returns ``[R, 1]``. If the entire row's
-    mask is all-False we return 0 (the row will be masked out downstream).
-    """
-    masked_vals = torch.where(mask, values, values.new_full((), NEG_INF))
-    row_max = masked_vals.max(dim=-1, keepdim=True).values
-    # If a row is all -inf (no valid k), replace its max with 0 so the
-    # log/exp stays finite; the row's loss will be zeroed by row_valid.
-    row_max = torch.where(torch.isfinite(row_max), row_max, torch.zeros_like(row_max))
-    shifted = masked_vals - row_max
-    exped = torch.where(mask, shifted.exp(), torch.zeros_like(shifted))
-    sum_exp = exped.sum(dim=-1, keepdim=True)
-    sum_exp = torch.clamp(sum_exp, min=1e-30)
-    return row_max + sum_exp.log()
 
 
 def local_softmax(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -61,10 +42,16 @@ def local_softmax(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
 
     Used for the IS weight ``w_v = softmax(ell_old over S_t)``.
     """
-    lse = local_lse(values, mask)  # [R, 1]
-    out = (values - lse).exp()
-    out = torch.where(mask, out, torch.zeros_like(out))
-    return out
+    masked_vals = torch.where(mask, values, values.new_full((), NEG_INF))
+    row_max = masked_vals.max(dim=-1, keepdim=True).values
+    # If a row is all -inf (no valid k), replace its max with 0 so the
+    # log/exp stays finite; the row's loss will be zeroed by row_valid.
+    row_max = torch.where(torch.isfinite(row_max), row_max, torch.zeros_like(row_max))
+    shifted = masked_vals - row_max
+    exped = torch.where(mask, shifted.exp(), torch.zeros_like(shifted))
+    sum_exp = exped.sum(dim=-1, keepdim=True)
+    sum_exp = torch.clamp(sum_exp, min=1e-30)
+    return exped / sum_exp
 
 
 def opd_one_sample(
@@ -149,8 +136,8 @@ def opd_one_sample(
     else:
         student_new_raw = student_new_raw.float()
     if global_lse is None:
-        global_lse = vocab_parallel_global_lse(logits_chunk, tp_group)  # [R, 1]
-    ell_cur = student_new_raw - global_lse  # [R, Kq]
+        global_lse = vocab_parallel_global_lse(logits_chunk, tp_group, keep_shift=True)
+    ell_cur = subtract_log_normalizer(student_new_raw, global_lse)  # [R, Kq]
 
     #    ell_old comes from THIS forward, detached — never from the serving
     #    engine's capture. Upstream asserts the same invariant
@@ -371,7 +358,7 @@ def distillation_term(
         all_raw = gather_student_raw_logits_at_indices(all_rows, all_s_idx, tp_group)
         batched_raw = list(all_raw.split(lengths, dim=0))
         if global_lse is None:
-            all_lse = vocab_parallel_global_lse(all_rows, tp_group)
+            all_lse = vocab_parallel_global_lse(all_rows, tp_group, keep_shift=True)
             batched_lse = list(all_lse.split(lengths, dim=0))
 
     all_pg = []

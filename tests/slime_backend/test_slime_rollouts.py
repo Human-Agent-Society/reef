@@ -13,6 +13,8 @@ import json
 import math
 import os
 import re
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -428,6 +430,19 @@ def test_calls_that_do_not_assemble_are_a_removed_sample(tmp_path) -> None:
     assert fields.remove_sample and "do not assemble" in fields.error
     (result,) = read_task_rollout_results(Path(source.job_directory))
     assert (result.reward, result.assembled) == (1.0, False)
+
+
+@pytest.mark.unit
+def test_importing_job_validation_does_not_load_the_harbor_loop_workers() -> None:
+    # Other tests already use the workers. Check the startup path in a fresh interpreter.
+    script = """
+import sys
+import reef.train.slime_backend.jobs
+
+assert "reef.harness.harbor.event_loops" not in sys.modules
+assert "litellm" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=120)
 
 
 @pytest.mark.unit
