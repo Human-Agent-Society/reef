@@ -122,8 +122,8 @@ def score_centering_term(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """The reduced term of one micro-batch and its metrics, as sums of per-sample means.
 
-    When ``responses`` is supplied it is reused instead of calling ``get_responses``. When ``global_lse`` (``[sum(R)]``)
-    is supplied it is reused by ``gather_log_probs_at_ids`` instead of running another full-vocabulary reduction.
+    When ``responses`` is supplied it is reused instead of calling ``get_responses``. When ``global_lse``
+    is supplied, ``gather_log_probs_at_ids`` reuses the per-row total or two-column cache without another reduction.
     """
     from megatron.core import mpu
     from slime.backends.megatron_utils.loss import get_responses
