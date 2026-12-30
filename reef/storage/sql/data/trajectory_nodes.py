@@ -257,19 +257,23 @@ class TrajectoryNodes:
         # Inside the lock of the scope, the new nodes have their sequences (``append_many``). A node that another
         # writer stored with a later sequence is no parent, so it must not hide the newest older node of its group.
         first_sequence = min((node.node_sequence for node in new_nodes), default=0)
-        earlier = (table.c.node_sequence < first_sequence,) if first_sequence else ()
+        newest_sequence: ColumnElement[Any] = func.max(table.c.node_sequence)
+        if first_sequence:
+            # The bound filters the aggregate, so that the rows are still found by the values of ``wanted``. As a
+            # condition of the rows it is a range of the primary key, and SQLite then reads every earlier node of
+            # the scope to find the few that have these values.
+            newest_sequence = func.max(table.c.node_sequence).filter(table.c.node_sequence < first_sequence)
         # The lists of one statement share the variable limit of SQLite that ``IN_LIST_SIZE`` keeps.
         size = IN_LIST_SIZE // (1 + len(wanted))
         for scenario_batch, *value_batches in product(
             batches(scenarios, size), *(batches(values, size) for values in wanted.values())
         ):
             newest = (
-                select(func.max(table.c.node_sequence))
+                select(newest_sequence)
                 .where(
                     self.nodes.condition(),
                     table.c.scenario.in_(scenario_batch),
                     *(column.in_(batch) for column, batch in zip(wanted, value_batches, strict=True)),
-                    *earlier,
                 )
                 .group_by(*group)
             )

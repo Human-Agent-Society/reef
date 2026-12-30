@@ -3627,6 +3627,52 @@ def test_creates_written_together_find_the_parents_that_each_needs(store):
     assert links["coding/repeats"].parent == "coding/newest"
 
 
+def test_creates_written_together_do_not_read_the_other_calls_on_fresh_sqlite(tmp_path):
+    """The transaction of two creates reads their candidates again, among the nodes before the new ones. It finds
+    them by their requests, so its work does not grow with the calls of other conversations."""
+
+    def call(topic: str, message_count: int) -> NewItem:
+        messages = [{"role": "user", "content": f"{topic} {index}"} for index in range(message_count)]
+        return record_item(
+            AgentRecord.create(
+                scenario="coding",
+                request_type=RequestType.INFERENCE,
+                payload={"model": "m", "messages": messages, "response": {}},
+                agent_record_id=f"{topic}-{message_count}",
+            )
+        )
+
+    with closing(SQLiteDataStore(None, LocalTaskFileStore(tmp_path))) as store:
+        with store.transaction(read_only=True) as connection:
+            sqlite = connection.connection.driver_connection
+        writes = store.item_writes
+        group = ("acme", frozenset({"coding"}))
+
+        def write_two_together(topic: str) -> int:
+            store.create("acme", [call(topic, 1)])
+            writes.waiting[group] = [writes.prepare_create("acme", [call(topic, count)], None) for count in (2, 3)]
+            progress = 0
+
+            def count() -> int:
+                nonlocal progress
+                progress += 1
+                return 0
+
+            sqlite.set_progress_handler(count, 100)
+            try:
+                writes.commit_group(group)
+            finally:
+                sqlite.set_progress_handler(None, 0)
+            links = store.record_links("acme", [f"coding/{topic}-2", f"coding/{topic}-3"])
+            assert [link.parent for link in links.values()] == [f"coding/{topic}-1", f"coding/{topic}-2"]
+            return progress
+
+        sparse = write_two_together("first")
+        store.create("acme", [call(f"other-{index}", 1) for index in range(2000)])
+        crowded = write_two_together("second")
+        assert crowded <= 2 * sparse + 10
+
+
 def test_a_stale_set_instance_in_a_shared_transaction_refuses_only_its_own_create(store, monkeypatch):
     day, _ = store.stored_sets.create("acme", "trajectory_set", name="day-1")
     writes = store.item_writes
