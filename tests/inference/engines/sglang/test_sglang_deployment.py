@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, make_dataclass
 from types import SimpleNamespace
 
 import pytest
@@ -117,6 +117,16 @@ def test_engine_options_quoted_in_the_deployment_file_take_the_server_args_types
 def test_engine_option_that_is_not_a_number_is_refused_by_name(monkeypatch):
     with pytest.raises(ValueError, match="context-length: '18k' is not int"):
         built_server_options(monkeypatch, {"context_length": "18k"})
+
+
+def test_an_annotation_that_does_not_resolve_leaves_the_other_options_typed():
+    from reef.inference.engines.sglang.process import typed_options
+
+    args_type = make_dataclass("ServerArgs", [("port", int), ("parser", "OnlyForTypeCheckers"), "host"])
+
+    options = typed_options(args_type, {"port": "30000", "parser": "7", "host": "8", "unknown": "9"})
+
+    assert options == {"port": 30000, "parser": "7", "host": "8", "unknown": "9"}
 
 
 def test_router_options_quoted_in_the_deployment_file_take_the_router_args_types():

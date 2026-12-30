@@ -17,6 +17,21 @@ def scalar_type(hint: object) -> type | None:
     return hint if hint in (int, float, bool) else None
 
 
+def field_type(args_type: type, name: str) -> object:
+    """The type of the field ``name`` of ``args_type``, or ``None`` when there is no such field or its annotation does
+    not resolve, such as one whose name only a type checker imports. It resolves this field alone, so the annotation of
+    another field cannot fail it."""
+    annotations = getattr(args_type, "__annotations__", {})
+    if name not in annotations:
+        return None
+    holder = type(args_type.__name__, (), {"__annotations__": {name: annotations[name]}})
+    holder.__module__ = args_type.__module__
+    try:
+        return get_type_hints(holder)[name]
+    except (NameError, AttributeError):
+        return None
+
+
 def typed_options(args_type: type, options: Mapping[str, Any]) -> dict[str, Any]:
     """``options`` with each string converted to the ``int``, ``float`` or ``bool`` type of its ``args_type`` field.
 
@@ -24,11 +39,12 @@ def typed_options(args_type: type, options: Mapping[str, Any]) -> dict[str, Any]
     ``RouterArgs`` keep the string and fail late, in the engine or the router, so the conversion reads
     their field types here. Raise ``ValueError`` that names the option when a string does not convert.
     """
-    hints = get_type_hints(args_type)
     typed = dict(options)
     for name, value in options.items():
-        scalar = scalar_type(hints.get(name))
-        if scalar is None or not isinstance(value, str):
+        if not isinstance(value, str):
+            continue
+        scalar = scalar_type(field_type(args_type, name))
+        if scalar is None:
             continue
         text = value.strip()
         try:
