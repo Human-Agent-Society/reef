@@ -544,6 +544,43 @@ def test_a_routed_stream_records_an_explicit_abort_apart_from_its_delivery(
 
 
 @pytest.mark.unit
+def test_a_routed_stream_reads_a_frame_whose_data_is_one_json_value_as_no_event(tmp_path: Path) -> None:
+    """A line of a frame's data is no event of its own, also when the whole data is one JSON value that Python
+    cannot read: an abort chunk inside it does not make the attempt abort."""
+    abort = json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "abort"}]})
+    provider_body = ('data: {"n": ' + "1" * 4301 + ', "inner": [\ndata: ' + abort + "\ndata: ]}\n\n").encode()
+
+    async def run() -> None:
+        async def upstream(request: web.Request) -> web.Response:
+            return web.Response(body=provider_body, content_type="text/event-stream")
+
+        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
+            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
+            dispatcher = routing_dispatcher(tmp_path)
+            try:
+                async with running_router(adapter.snapshot) as router:
+                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
+                    async with TestClient(TestServer(app)) as client:
+                        response = await client.post(
+                            "/v1/chat/completions",
+                            headers=routing_headers(),
+                            json={"model": "auto", "messages": [{"role": "user", "content": "x"}], "stream": True},
+                        )
+                        assert response.status == 200
+                        assert provider_body.startswith(await read_cut_stream(response))
+                        [record] = dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
+                        routing = record.payload["metadata"]["routing"]
+                        assert (routing["execution_outcome"], routing["delivery_outcome"]) == (
+                            "unknown",
+                            "incomplete",
+                        )
+            finally:
+                dispatcher.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("streaming", [False, True])
 def test_routed_provider_logprobs_reach_the_client_and_the_record_unchanged(tmp_path: Path, streaming: bool) -> None:
     """A routed external target is no Reef artifact: Reef sends it no artifact identity or model pin, and it keeps
@@ -559,7 +596,7 @@ def test_routed_provider_logprobs_reach_the_client_and_the_record_unchanged(tmp_
     }
     choice = {"index": 0, "logprobs": logprobs, "finish_reason": "stop"}
     answer = {"choices": [{**choice, "message": {"role": "assistant", "content": "yes"}}]}
-    frame = f'data: {json.dumps({"choices": [{**choice, "delta": {"content": "yes"}}]})}\n\n'.encode()
+    frame = f"data: {json.dumps({'choices': [{**choice, 'delta': {'content': 'yes'}}]})}\n\n".encode()
     payload = {
         "model": "auto",
         "messages": [{"role": "user", "content": "x"}],
