@@ -361,12 +361,13 @@ class HarnessTrainingComponent(LocalJobComponent):
         self, scenario: str, component: str, objects: JobObjects, model: str | None = None
     ) -> HarnessBackend:
         """The backend of ``component``'s jobs in ``scenario`` with ``objects``: made at the first job, then kept
-        while the jobs name the same settings. A job with other settings closes the kept backend and makes a new one
-        on the same history and job records. ``model`` is the model that the scenario names, or None; it is set
-        when the scenario is created, so a kept backend keeps it."""
+        while the jobs name the same settings and the kept backend can still run (``HarnessBackend.can_run``).
+        A job with other settings, or whose kept backend has a retired run pool, closes the kept backend and makes a
+        new one on the same history and job records. ``model`` is the model that the scenario names, or None; it is
+        set when the scenario is created, so a kept backend keeps it."""
         key = (scenario, component)
         kept = self.backends.get(key)
-        if kept is not None and kept[0] == objects.settings.key():
+        if kept is not None and kept[0] == objects.settings.key() and kept[1].can_run():
             return kept[1]
         if kept is not None:
             kept[1].close()

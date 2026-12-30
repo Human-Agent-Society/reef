@@ -184,6 +184,14 @@ class HarnessBackend(HarnessCandidateEvaluator):
         if self.evaluator is not None:
             self.evaluator.close()
 
+    def can_run(self) -> bool:
+        """Whether this backend can still run a job: it has no evaluator, or its evaluator can run.
+
+        A run worker that died retires the evaluator's worker pool, which never restarts a worker, so the next job
+        needs a new backend on the same history and job records (``HarnessTrainingComponent.backend_for``).
+        """
+        return self.evaluator is None or self.evaluator.can_run()
+
     def prepare_job(
         self,
         data: JobData,
