@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from reef.harness.adapters import get_adapter
-from reef.harness.runs.run import TaskRunError, remove_run_root, run_task
+from reef.harness.runs.run import TaskRunError, read_session, remove_run_root, run_task
 from reef.harness.runs.trajectory import (
     CodexSessionReader,
     DeepseekSessionReader,
@@ -697,7 +697,41 @@ def test_opencode_reader_rejects_a_non_object_document(tmp_path: Path) -> None:
     (tmp_path / "opencode.db").write_text("not a database")
     with pytest.raises(TrajectoryError, match="cannot be read"):
         read_opencode_session(tmp_path)
-    (tmp_path / "opencode.db").unlink()
+
+
+def test_read_session_does_not_follow_a_link_left_in_the_session_directory(tmp_path: Path) -> None:
+    # The agent can write its session directory, so a link there can point at a host file. The reader gets a
+    # private copy that holds only regular files, and the outside file never enters the trajectory.
+    home = tmp_path / "home"
+    session_dir = home / "sessions"
+    session_dir.mkdir(parents=True)
+    (session_dir / "session.jsonl").write_text('{"type": "session"}\n', encoding="utf-8")
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"type": "pulled"}\n', encoding="utf-8")
+    (session_dir / "pulled.jsonl").symlink_to(outside)
+    events = read_session(get_adapter("pi"), home)
+    assert [event["type"] for event in events] == ["session"]
+
+
+def test_run_task_does_not_follow_a_link_left_in_the_session_directory(tmp_path: Path) -> None:
+    # A fake harness that leaves a link to a host file in its session directory: the run's trajectory holds only
+    # the regular file it wrote, and the outside file is not read into it.
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"type": "pulled"}\n', encoding="utf-8")
+    linker = (
+        "#!/usr/bin/env python3\n"
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "session_dir = Path(os.environ['PI_CODING_AGENT_SESSION_DIR'])\n"
+        "session_dir.mkdir(parents=True, exist_ok=True)\n"
+        f"(session_dir / 'session.jsonl').write_text(json.dumps({{'type': 'session'}}) + chr(10))\n"
+        f"(session_dir / 'pulled.jsonl').symlink_to({str(outside)!r})\n"
+    )
+    result = run_task(get_adapter("pi"), pi_files(), "x", binary=fake_binary(tmp_path, linker))
+    assert [event["type"] for event in result.trajectory] == ["session"]
+
+
+def test_opencode_reader_rejects_a_non_object_part(tmp_path: Path) -> None:
     database = sqlite3.connect(tmp_path / "opencode.db")
     database.executescript(OPENCODE_TABLES)
     database.execute("INSERT INTO message VALUES ('msg_01', 'ses_01', 0, 0, '{\"role\": \"user\"}')")
@@ -706,3 +740,24 @@ def test_opencode_reader_rejects_a_non_object_document(tmp_path: Path) -> None:
     database.close()
     with pytest.raises(TrajectoryError, match=r"part prt_01 .* is not an object"):
         read_opencode_session(tmp_path)
+
+
+def test_deepseek_reads_the_highest_log_generation_per_session(tmp_path: Path) -> None:
+    first = tmp_path / "slug" / "session-01"
+    second = tmp_path / "slug" / "session-02"
+    for file, reply in (
+        (first / "session.v10.jsonl", "current"),
+        (first / "session.v3.jsonl", "old"),
+        (first / "session.jsonl", "original"),
+        (first / "session.v011.jsonl", "noncanonical"),
+        (first / "session.v9007199254740992.jsonl", "outside dsh's version range"),
+        (first / "session.migration.tmp.jsonl", "uncommitted"),
+        (second / "session.jsonl", "other session"),
+    ):
+        message = {"role": "assistant", "content": [{"type": "text", "text": reply}]}
+        write_jsonl(file, [{"type": "assistant/message", "data": {"message": message}}])
+
+    reader = DeepseekSessionReader()
+    expected = ["current", "other session"]
+    assert [event["message"]["content"][0]["text"] for event in reader(tmp_path)] == expected
+    assert [document["steps"][0]["message"] for document in reader.to_atif(tmp_path)] == expected

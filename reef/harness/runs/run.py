@@ -44,7 +44,7 @@ from reef.execution.sandbox.process import (
     ProgramTimeoutError,
 )
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.harness.runs.trajectory import reader_for
+from reef.harness.runs.trajectory import reader_for, session_copy
 from reef.protocol.base import ReefError
 
 
@@ -213,7 +213,9 @@ def launch_agent(
 
 def read_session(descriptor: AdapterDescriptor, home: Path) -> list[Mapping[str, Any]]:
     """The session log of the agent whose home is ``home``, read by the descriptor's trajectory reader."""
-    return list(reader_for(descriptor.trajectory_format)(home / descriptor.trajectory_path))
+    reader = reader_for(descriptor.trajectory_format)
+    with session_copy(home / descriptor.trajectory_path) as sessions:
+        return list(reader(sessions))
 
 
 def run_task(
@@ -285,7 +287,8 @@ def run_task(
             )
         except (ProgramLaunchError, ProgramTimeoutError) as exc:
             raise TaskRunError(str(exc)) from exc
-        trajectory = reader(root / descriptor.trajectory_path)
+        with session_copy(root / descriptor.trajectory_path) as sessions:
+            trajectory = reader(sessions)
         written = {str(PurePosixPath(relative)) for relative in files}
         residue = tuple(
             sorted(

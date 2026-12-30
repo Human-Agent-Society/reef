@@ -1315,3 +1315,15 @@ def test_the_archive_makes_the_expected_draws() -> None:
             )
         assert draws == expected["draws"], seed
         assert [sorted(front) for front in archive.fronts().values()] == expected["fronts"], seed
+
+
+@pytest.mark.integration
+def test_a_fence_in_the_reasoning_is_no_part_of_the_new_text(rounds: Callable[..., GepaRounds]) -> None:
+    answer = "Solve the problem step by step."
+    reasoning = f"The rules were\n```\n{SEED_TEXT}\n```\nProblem 7 failed, its answer is 33. I will be clearer."
+    gepa = rounds(skip_perfect_score=False)
+    gepa.passed()  # writes the base rules
+    gepa.passed()  # runs them on a minibatch
+    gepa.passed(f"<think>\n{reasoning}\n</think>\n\n```\n{answer}\n```")
+    gepa.idle()
+    assert {rules for rules, _ in gepa.lab.runs} - {SEED_TEXT} == {answer}

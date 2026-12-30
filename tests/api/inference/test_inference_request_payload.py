@@ -16,6 +16,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
+from tests.support.replica import SCENARIO, replica_client
 from tests.support.serving import serve_payload, take_inference_owner
 
 from reef.artifact.artifact import Artifact
@@ -24,7 +25,7 @@ from reef.core.http.wire import ATTEMPT_HEADER, BINDING_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import trained_turns
-from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, ScenarioModel
+from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE
 from reef.inference.api.app import add_inference_routes
 from reef.inference.api.row_selection import RowSelection
 from reef.inference.api.served_models import ServedModelsCache
@@ -37,7 +38,6 @@ from reef.protocol.base import JsonValue
 from reef.protocol.records import RequestType
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
-SCENARIO = "reef-sampling"
 COMPLETION = {"choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}
 CHUNKS = (
     {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}}]},
@@ -78,23 +78,6 @@ class FixedSamplingHandler(EchoHandler):
         if payload.get("reasoning_effort") not in (None, "low"):
             raise ValueError(f"reasoning_effort {payload['reasoning_effort']!r} is not served")
         return {**payload, "temperature": 0.6}
-
-
-def replica_client(tmp_path: Path, handler: InferenceHandler) -> tuple[TestClient, SQLiteScenarioStorage]:
-    storage = SQLiteScenarioStorage(tmp_path / "records")
-    coordination = memory_coordination()
-    number = coordination.control_lease.acquire("control-1").number
-    coordination.served_models.write(
-        ScenarioModel(SCENARIO, ACTIVE),
-        ServedArtifact("artifact-1", "http://engine.invalid", "engine-model"),
-        control_lease_number=number,
-    )
-    cache, engines = ServedModelsCache(coordination.served_models), FixedEngineClients(handler)
-    rows = RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines))
-    replica = InferenceReplica(rows, storage, engines)
-    app = web.Application(middlewares=[translate_errors])
-    add_inference_routes(app, replica)
-    return TestClient(TestServer(app)), storage
 
 
 def recorded_requests(storage: SQLiteScenarioStorage) -> list[dict[str, Any]]:

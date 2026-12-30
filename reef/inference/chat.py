@@ -26,6 +26,8 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import jinja2
+
 from reef.core.errors import UpstreamStatusError
 from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
@@ -413,8 +415,11 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             self.closing_tag_warning.check(
                 text, pre_opened=pre_opened, request_id=engine_request_id(captured.public_meta) or response_id
             )
-        # Tool parsing must not hide an engine abort from the service's abort check.
-        if parsed_tool_calls and captured.finish_reason != "abort":
+        # ``tool_calls`` replaces ``stop`` only: a tool parser also reads a call that the token limit cut short,
+        # and the client must see ``length`` for that reply instead of running half of a call. As the serving
+        # engines do (SGLang's ``serving_chat``, vLLM's ``resolve_finish_reason``), an engine abort keeps its own
+        # reason too, so tool parsing does not hide it from the service's abort check.
+        if parsed_tool_calls and captured.finish_reason == "stop":
             finish_reason = "tool_calls"
         else:
             finish_reason = captured.finish_reason
@@ -486,6 +491,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         chat_id: str,
         message_id: str,
         created: int,
+        *,
+        engine_finish_reason: str | None = None,
     ) -> tuple[dict[str, Any], list[bytes]]:
         """Reconcile the canonical response with what streamed; return the record and closing frames.
 
@@ -493,8 +500,15 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         then raised: the stream ends without its terminal event."""
         response["id"] = chat_id
         response["created"] = created
+        choice = response["choices"][0]
         try:
-            frames = relay.reconcile(response["choices"][0]["message"])
+            # A reply the engine cut inside its output may have announced a tool call its whole-text parse
+            # keeps no closed call for, even after an earlier closed call rewrote the public finish_reason
+            # to ``tool_calls``. Prefer the engine's original finish reason when deciding whether that is an error.
+            frames = relay.reconcile(
+                choice["message"],
+                finish_reason=engine_finish_reason or choice.get("finish_reason") or "stop",
+            )
         except ValueError as exc:
             logger.warning(
                 "the stream %s (engine request %s) does not reconcile with its completed response: %s",
@@ -585,13 +599,6 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         messages = payload.get("messages")
         if not isinstance(messages, list) or not messages:
             raise ValueError("chat training requests require a non-empty messages list")
-        if any(
-            not isinstance(message, Mapping)
-            or not isinstance(message.get("role"), str)
-            or (message.get("content") is not None and not isinstance(message.get("content"), str))
-            for message in messages
-        ):
-            raise ValueError("exact chat capture currently requires text-only message content")
         template_kwargs = template_kwargs_of(payload.get("chat_template_kwargs"), "chat_template_kwargs")
         template_messages = self._template_messages(messages)
         tools = self._request_tools(payload)
@@ -604,12 +611,17 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         if encoder is not None and not shapes_only_text(tokenizer.apply_chat_template, render_kwargs):
             encoder = None
         with self.tokenizer_lock:
-            rendered = tokenizer.apply_chat_template(
-                template_messages,
-                tokenize=encoder is None,
-                add_generation_prompt=True,
-                **render_kwargs,
-            )
+            try:
+                rendered = tokenizer.apply_chat_template(
+                    template_messages,
+                    tokenize=encoder is None,
+                    add_generation_prompt=True,
+                    **render_kwargs,
+                )
+            except jinja2.TemplateError as exc:
+                # A template that refuses the messages raises, as the transformers one does: the caller's messages are
+                # the fault, so the reason of the template goes to the caller as a 400.
+                raise ValueError(f"the model's chat template refuses these messages: {exc}") from exc
         if encoder is not None:
             # The encoder gives a list of ints, so the checks below, which read each ID of a long prompt, are not needed.
             prompt_ids = encoder.encode(rendered)
@@ -648,9 +660,16 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     @staticmethod
     def _template_messages(messages: list[Any]) -> list[dict[str, Any]]:
+        """The request's messages as the chat template takes them: ``content`` of text parts as one string, and
+        tool-call arguments as objects. ``ValueError``: a message is not an object with a string role, or its
+        content holds anything but text."""
         normalized: list[dict[str, Any]] = []
         for message in messages:
+            if not isinstance(message, Mapping) or not isinstance(message.get("role"), str):
+                raise ValueError("each message must be an object with a string role")
             entry = dict(message)
+            if "content" in entry:
+                entry["content"] = text_only_content(entry["content"])
             tool_calls = entry.get("tool_calls")
             if isinstance(tool_calls, list):
                 normalized_calls = []
@@ -763,6 +782,24 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         return values
 
 
+def text_only_content(content: JsonValue) -> str | None:
+    """``content`` of a message as one string, when it is text alone.
+
+    A string stays as it is and None stays None. A non-empty list of text parts becomes one string, with the parts
+    joined by a line break as ``chat_messages`` joins them. Anything else, such as a part that holds an image, is
+    refused because the sample could not be captured exactly."""
+    if content is None or isinstance(content, str):
+        return content
+    if isinstance(content, list) and content:
+        texts = [
+            part.get("text") if isinstance(part, Mapping) and part.get("type") == "text" else None for part in content
+        ]
+        kept = [text for text in texts if isinstance(text, str)]
+        if len(kept) == len(content):
+            return "\n".join(kept)
+    raise ValueError("exact chat capture currently requires text-only message content")
+
+
 def integer_tokens(value: Any, label: str) -> list[int]:
     """Validate a non-empty list of token ids."""
     if (
@@ -818,4 +855,5 @@ __all__ = [
     "requests_logprobs",
     "response_json_schema",
     "stream_ids",
+    "text_only_content",
 ]

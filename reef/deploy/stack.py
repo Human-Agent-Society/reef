@@ -94,7 +94,9 @@ class _Stack:
         if content:
             with (self.run_dir / f"{name}.log").open("a") as handle:
                 handle.write(content)
-            print(content, end="", flush=True)
+            # The run directory keeps the content when the terminal has hung up.
+            with suppress(OSError):
+                print(content, end="", flush=True)
 
     def _wait_ready(self, process: Mapping[str, Any], executor: Executor, deadline: float) -> None:
         while not self._stopping.is_set() and not self.stop_requested:
@@ -265,7 +267,7 @@ class _Stack:
 
         signal.signal(signal.SIGTERM, _request_stop)
         signal.signal(signal.SIGINT, _request_stop)
-        # A routed deployment's SIGHUP (policy reload) is handled by _run_orchestrator for the whole lifecycle.
+        # _run_orchestrator handles SIGHUP for the whole lifecycle: a routed deployment's policy reload, or a hangup.
         self.run_until_stopped()
 
     def run_until_stopped(self) -> None:

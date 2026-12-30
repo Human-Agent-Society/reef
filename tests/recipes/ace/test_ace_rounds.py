@@ -958,3 +958,21 @@ def test_settings_that_cannot_run_fail_the_round_with_the_reason(
     ace = rounds(**config)
     ace.round(environ=environ)
     assert ace.output.returncode != 0 and reason in ace.output.stderr
+
+
+@pytest.mark.integration
+def test_the_reasoning_before_the_answer_gives_no_tags(rounds: Callable[..., AceRounds], model: ScriptedModel) -> None:
+    def tagged(tag: str) -> str:
+        return json.dumps({"key_insight": "...", "bullet_tags": [{"id": "ace-00001", "tag": tag}]})
+
+    ace = rounds(job_samples=1)
+    ace.passed()
+    ace.accept(*session("a", "Fix the test.", 0.0))
+    ace.passed(tagged("neutral"), curation("Read the failing test first."))
+    ace.accept(*session("b", "Fix it.", 1.0))
+    # This round calls the model through Reef, whose proxy passes the content on as it is.
+    gateway = served_model_url(f"http://127.0.0.1:{ace.served.port}", "s")
+    reply = f"<think>\nMaybe {tagged('harmful')}. No, the bullet helped the agent.\n</think>\n\n{tagged('helpful')}"
+    ace.round(reply, curation(), environ={"REEF_MODEL_GATEWAY_URL": gateway})
+    assert ace.output.returncode == 0 and model.replies == []
+    assert "helpful=1 harmful=0" in ace.rules(), ace.rules()
