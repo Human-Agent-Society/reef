@@ -255,9 +255,15 @@ def checked_labels(labels: Mapping[str, str]) -> dict[str, str]:
 def rollout_reward(rewards: Mapping[str, float]) -> float | None:
     """The verifier's primary reward (``primary_reward``); None when it names none or wrote nothing finite."""
     value = primary_reward(rewards)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        reward = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(reward):
+        return None
+    return reward
 
 
 def missing_reward_error(rewards: Mapping[str, object]) -> str | None:

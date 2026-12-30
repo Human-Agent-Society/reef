@@ -133,6 +133,7 @@ ROUTES = MappingProxyType(
         "recipe_runs.post_start": PublicRoute("POST", RECIPE_RUNS, access="manage"),
         "recipe_runs.get_runs": PublicRoute("GET", RECIPE_RUNS, access="read"),
         "recipe_runs.get_run": PublicRoute("GET", RECIPE_RUNS + "/{run_id}", access="read"),
+        "recipe_runs.get_output": PublicRoute("GET", RECIPE_RUNS + "/{run_id}/rounds/{round}/output", access="read"),
         "recipe_runs.post_stop": PublicRoute("POST", RECIPE_RUNS + "/{run_id}/stop", access="manage"),
         "recipe_rounds.get_round": PublicRoute("GET", ROUND + "/round", access="read", credentials=ROUND_SCRIPT),
         "recipe_rounds.get_state_keys": PublicRoute("GET", ROUND_STATE, access="read", credentials=ROUND_SCRIPT),

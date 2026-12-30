@@ -303,14 +303,43 @@ class Trainer(TrainerJobsBase):
             ) from exc
 
     def start_from(self, start: str) -> None:
-        """Set the training start to ``start``, what ``import_start`` gave for an artifact, and cancel the running
-        job that continues the start before (``JobLoop.started_from``). Raise ``CommitPendingError`` while a commit is
-        in preparation."""
+        """Set the training start to ``start``, what ``import_start`` gave for an artifact, after the component
+        cancelled the running job that continues the start before (``JobLoop.stop_continuing``). Raise
+        ``CommitPendingError`` while a commit is in preparation. Raise the error of the component when it does not
+        cancel the job: the trainer does not change then. A sync and a replay at a restart set their start here."""
         with self._lock:
             if self.pending_commit is not None:
                 raise CommitPendingError("cannot set the training start while a training result waits for its commit")
+            job_loop = self.job_loop_required()
             loop_state = JobLoopState.from_dict(self._state)
-            self._state = self.job_loop_required().started_from(loop_state, start).to_dict()
+            job_loop.stop_continuing(loop_state)
+            self.apply_start_locked(job_loop, loop_state, start)
+
+    def apply_start_locked(self, job_loop: JobLoop, state: JobLoopState, start: str) -> None:
+        """Install the new start under the trainer lock. The caller orders cancellation around this change."""
+        self._state = job_loop.started_from(state, start).to_dict()
+
+    @contextmanager
+    def starting_from(self, start: str) -> Iterator[None]:
+        """Hold the trainer while the caller's block runs, then do what ``start_from(start)`` does, in the other
+        order: the trainer takes the start before the component cancels the job.
+
+        The block stores the record of the start. No training result becomes pending between the check and the
+        change of the start, so the trainer takes the start that the record names. Raise ``CommitPendingError``
+        before the block while a commit is in preparation. When the block raises, the trainer does not change.
+        The block must not call a method of the trainer that takes its lock.
+        """
+        with self._lock:
+            if self.pending_commit is not None:
+                raise CommitPendingError("cannot set the training start while a training result waits for its commit")
+            job_loop = self.job_loop_required()
+            loop_state = JobLoopState.from_dict(self._state)
+            yield
+            # The trainer takes the start before the component stops the job that continued the start before. When
+            # the stop fails, the job stays marked cancelled: its checkpoints publish nothing, and the next start
+            # or the cancel of the scenario's jobs (``TrainerJobs.cancel_job``) stops it again.
+            self.apply_start_locked(job_loop, loop_state, start)
+            job_loop.stop_continuing(loop_state)
 
     @contextmanager
     def starting_from(self, start: str) -> Iterator[None]:

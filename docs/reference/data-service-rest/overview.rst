@@ -50,6 +50,7 @@ requests and responses from a server.
    * - `Recipe rounds <runtime/recipe-rounds.yaml>`__
      - ``/recipes/rounds``
      - Control queues each attempt of each round of a recipe run; Evaluation claims it and runs it as a Harbor trial.
+       The operation ``run_isolated`` is for a worker with a sandbox of its own for each round.
 
 Where the code lives
 --------------------
