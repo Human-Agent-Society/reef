@@ -352,6 +352,23 @@ def test_a_recorded_request_joins_its_text_parts_as_the_engine_prompt_does() -> 
     ]
 
 
+@pytest.mark.parametrize(("resent", "is_same"), [("a\nb", True), ("ab", False)])
+def test_a_resent_message_is_the_same_only_when_the_model_reads_the_same_text(resent: str, is_same: bool) -> None:
+    parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    reply = {"role": "assistant", "content": "Yes"}
+    done = {"response": {"choices": [{"message": reply}]}}
+    payloads = (
+        {"messages": [{"role": "user", "content": parts}], **done},
+        {"messages": [{"role": "user", "content": resent}, reply, {"role": "user", "content": "More"}], **done},
+    )
+    records = [
+        AgentRecord(f"r{index}", "s", RequestType.INFERENCE, payload, float(index))
+        for index, payload in enumerate(payloads)
+    ]
+    read = [step["message"] for step in make_trajectory(records).trajectory["steps"] if step["source"] == "user"]
+    assert read == (["a\nb", "More"] if is_same else ["a\nb", resent, "More"])
+
+
 def test_a_recorded_tool_result_joins_its_text_parts_as_the_engine_prompt_does() -> None:
     parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
     payload = {
