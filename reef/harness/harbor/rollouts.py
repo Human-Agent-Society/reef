@@ -181,6 +181,7 @@ async def with_logging_flushed(work: Awaitable[ResultT]) -> ResultT:
 
 
 #: The file under the agent's log directory that holds the command's exit code and output. ``AdapterAgent`` writes it.
+#: The exit code is None for a command that did not end, such as one that a time limit stopped.
 COMMAND_FILE = "command.json"
 
 
@@ -206,7 +207,7 @@ def verifier_timed_out(trial_uri: str | None) -> bool:
 
 def agent_command_exit(trial_uri: str | None) -> str:
     """How the agent's command of a local trial ended: its exit code and the end of its output, or "" for a trial
-    that is not local or whose agent wrote no ``COMMAND_FILE``."""
+    that is not local, whose agent wrote no ``COMMAND_FILE`` or whose command did not end."""
     if not trial_uri or not trial_uri.startswith("file://"):
         return ""
     command_path = Path(urllib.request.url2pathname(urllib.parse.urlparse(trial_uri).path)) / "agent" / COMMAND_FILE
@@ -214,6 +215,8 @@ def agent_command_exit(trial_uri: str | None) -> str:
     if text is None:
         return ""
     command = json.loads(text)
+    if command["exit_code"] is None:
+        return ""
     output = str(command["stderr"] or command["stdout"]).strip()
     return f"its command exited {command['exit_code']}: {output[-500:] or 'no output'}"
 
