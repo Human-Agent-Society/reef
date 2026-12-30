@@ -22,6 +22,7 @@ from tests.support.runtime_stubs import StubFacts
 from tests.support.trajectory_uploads import (
     TOKEN,
     dispatcher_for,
+    install_policy,
     served,
     trajectory_lines,
     upload_live,
@@ -221,19 +222,6 @@ def test_a_batch_read_and_a_count_answer_for_one_owner(tmp_path: Path) -> None:
             assert (await client.get(base + query, headers=AUTH)).status == 400, query
 
     served(dispatcher, check)
-
-
-def install_policy(dispatcher):
-    from reef.storage.data.deleted_items import ItemLifecycle
-
-    class Policy(ItemLifecycle):
-        def archive(self, owner, item_ids):
-            return dispatcher.data.store.deactivate_many(owner, item_ids)
-
-        def purge_at(self, item):
-            return None
-
-    dispatcher.data.store.deleted_items.lifecycle = Policy()
 
 
 @pytest.mark.parametrize("managed", [True, False])
