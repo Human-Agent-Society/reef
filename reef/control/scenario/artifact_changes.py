@@ -473,7 +473,7 @@ class ArtifactChanges:
         )
         try:
             return self.commits.append(record)
-        except Exception:
+        except OSError:
             if operation != "train_from":
                 raise
             # The write can land before the store notifies observers. Retry only that exact durable start.
