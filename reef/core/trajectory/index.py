@@ -38,10 +38,11 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def atif_form(value: Any, provider: str, *, system: bool = False) -> Any:
+def atif_form(value: Any, provider: str, *, system: bool = False, separator: str = "") -> Any:
     """The ATIF form of one request value or reply message (RFC #1300): its ATIF elements, without the patch that
     restores the raw value, with text-only content as one string. Two spellings of one message, such as a string and
-    one text part, or a part with ``cache_control``, have one form. A value that is no message stays as it is."""
+    one text part, or a part with ``cache_control``, have one form. A value that is no message stays as it is.
+    ``separator`` joins the text parts. The hashes of the store use none, so another one is for comparisons alone."""
     if system:
         elements = [step("system", atif_message(value))]
     elif isinstance(value, Mapping):
@@ -49,7 +50,10 @@ def atif_form(value: Any, provider: str, *, system: bool = False) -> Any:
     else:
         return value
     return [
-        {name: plain_message(item) if name in ("message", "content") else item for name, item in element.items()}
+        {
+            name: plain_message(item, separator) if name in ("message", "content") else item
+            for name, item in element.items()
+        }
         for element in elements
     ]
 
@@ -63,6 +67,16 @@ def value_bytes(value: Any) -> bytes:
     """The pickle of the JSON value ``value``. Two values with the same bytes are equal, with equal types, so they
     have one ATIF form. Two equal values can have different bytes, for example two objects with another key order."""
     return pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+#: How many identities a ``RequestValues`` keeps the trajectory hash of: the tool sets of the agents that a store
+#: serves at one time are few. Each entry holds two hashes, never the tool definitions themselves.
+MAX_KEPT_IDENTITIES = 256
+
+
+def identity_sha256(identity: Mapping[str, Any]) -> str:
+    """The hash that starts the prefix hashes of a call with the shape and tools ``identity``."""
+    return sha256_text("trajectory:" + canonical_json(identity))
 
 
 @dataclass(frozen=True)
@@ -100,6 +114,30 @@ class RequestValues:
     """
 
     made: dict[tuple[str, bool, bytes], RequestValue] = field(default_factory=dict)
+    trajectories: OrderedDict[bytes, str] = field(default_factory=OrderedDict, init=False, repr=False, compare=False)
+    trajectories_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+
+    def trajectory(self, identity: Mapping[str, Any]) -> str:
+        """The trajectory hash of ``identity``, the shape and the tools of a call (``identity_sha256``): the kept
+        one for the same bytes, else a new one, which it keeps (at most ``MAX_KEPT_IDENTITIES``, oldest dropped).
+        Threads may call it at once. Raises ``TypeError`` or ``ValueError`` as ``canonical_json`` does."""
+        try:
+            # Key by SHA-256 of the pickle bytes so tool definitions are not retained in memory.
+            name = hashlib.sha256(value_bytes(identity)).digest()
+        except RecursionError:
+            return identity_sha256(identity)
+        with self.trajectories_lock:
+            found = self.trajectories.get(name)
+            if found is not None:
+                self.trajectories.move_to_end(name)
+                return found
+        made = identity_sha256(identity)
+        with self.trajectories_lock:
+            self.trajectories[name] = made
+            self.trajectories.move_to_end(name)
+            while len(self.trajectories) > MAX_KEPT_IDENTITIES:
+                self.trajectories.popitem(last=False)
+        return made
 
     def value(self, value: Any, provider: str, *, system: bool = False) -> RequestValue:
         """The ``RequestValue`` of the provider value ``value``: the one made before for the same bytes, else a new
@@ -217,6 +255,10 @@ class CreateValues(RequestValues):
             found = self.by_object[name] = self.recent.value(value, provider, system=system)
         return found
 
+    def trajectory(self, identity: Mapping[str, Any]) -> str:
+        """The trajectory hash that ``recent`` keeps, so that the next write of the store finds it."""
+        return self.recent.trajectory(identity)
+
 
 @dataclass(frozen=True)
 class CallKey:
@@ -286,7 +328,7 @@ def call_key(
     if "tools" in payload:
         identity["tools"] = payload["tools"]
     try:
-        trajectory = sha256_text("trajectory:" + canonical_json(identity))
+        trajectory = identity_sha256(identity) if values is None else values.trajectory(identity)
         if values is None:
             request = [RequestValue(atif_form(value, provider, system=system)) for value, system in provider_values]
         else:

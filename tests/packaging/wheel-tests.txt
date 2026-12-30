@@ -13,6 +13,7 @@ tests/control/test_harness_sync_messages.py
 tests/control/test_scenario_delete_messages.py
 tests/core/test_declarative_messages.py
 tests/core/test_plugins.py
+tests/core/test_plain_files.py
 tests/core/test_policy_tensors.py
 tests/core/test_reef_core_package.py
 tests/core/test_task_split.py
@@ -52,6 +53,7 @@ tests/inference/engines/sglang/test_sglang_chat_capture.py
 tests/inference/test_adapter_names.py
 tests/inference/test_adapter_residency.py
 tests/inference/test_chat_stream.py
+tests/inference/test_chat_template_refusal.py
 tests/inference/test_http.py
 tests/inference/test_inference_admission.py
 tests/inference/test_inference_features.py
