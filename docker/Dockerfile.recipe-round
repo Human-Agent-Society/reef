@@ -15,6 +15,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # The version that pyproject.toml pins: tests/sandbox/test_round_machine_image.py compares the two.
-RUN pip install --no-cache-dir harbor==0.30.0
+RUN pip install --no-cache-dir harbor==0.31.0
 
 RUN command -v docker-init && docker compose version && docker buildx version && harbor --version
