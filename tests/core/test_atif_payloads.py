@@ -352,6 +352,25 @@ def test_a_recorded_request_joins_its_text_parts_as_the_engine_prompt_does() -> 
     ]
 
 
+def test_a_recorded_tool_result_joins_its_text_parts_as_the_engine_prompt_does() -> None:
+    parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    payload = {
+        "messages": [
+            {"role": "user", "content": "Read"},
+            {"role": "assistant", "content": "", "tool_calls": [READ_CALL]},
+            {"role": "tool", "tool_call_id": "r1", "content": parts},
+            {"role": "tool", "tool_call_id": "unknown", "content": parts},
+        ],
+        "response": {"choices": [{"message": {"role": "assistant", "content": "Done"}}]},
+    }
+    call = atif_call(payload)
+    assert call is not None
+    steps = folded_steps([*call.entries, *call.reply])
+    assert steps[1]["observation"]["results"][0]["content"] == "a\nb"
+    assert steps[2]["message"] == "a\nb"
+    assert canonical_json(provider_payload(call)) == canonical_json(payload), "the record keeps the parts"
+
+
 def test_a_chat_reply_gives_its_reasoning_field_as_the_reasoning_of_its_step() -> None:
     # vLLM writes a reply's reasoning as ``reasoning``, not ``reasoning_content``.
     message = {"role": "assistant", "content": "", "reasoning": "Read it first", "tool_calls": [READ_CALL]}
