@@ -7,7 +7,7 @@ item with a message list, per owner (RFC #1054): the node keeps the payload as A
 its parent's, and the item's content keeps an empty payload. The tables are written in one transaction. Task directories are
 in the task file store, in each owner's partition.
 
-With a segment store, the content of a trajectory item, and the content of a trajectory node, can live in a segment
+With a segment store, the content of a trajectory item, a record or a trajectory node, can live in a segment
 line instead (``reef.storage.data.segments``). ``create`` writes the content of new trajectory items as one segment
 when it is at least ``writes.CREATE_SEGMENT_BYTES``. ``maintain`` moves the rest into segments once an owner has
 ``compaction.PACK_BYTES`` of it, merges the segments of small writes (``SegmentCompaction.merge_small_segments``),
@@ -273,11 +273,20 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem:
         return self.item_writes.replace_trajectory(owner, item_id, content)
 
+    def read_reference(self, owner: str, item_id: str) -> StoredItem | None:
+        current = self.read(owner, item_id)
+        if current is not None or self.deleted_items.lifecycle is None:
+            return current
+        return self.deleted_items.reference(owner, item_id)
+
+    def deactivate_many(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+        return self.deleted_items.delete_many(owner, item_ids)
+
     def delete(self, owner: str, item_id: str) -> bool:
-        return self.deleted_items.delete(owner, item_id)
+        return self.deleted_items.delete(owner, item_id, permanent=self.deleted_items.lifecycle is not None)
 
     def delete_many(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
-        return self.deleted_items.delete_many(owner, item_ids)
+        return self.deleted_items.delete_many(owner, item_ids, permanent=self.deleted_items.lifecycle is not None)
 
     def maintain(self) -> None:
         super().maintain()

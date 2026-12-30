@@ -366,6 +366,17 @@ Record retention
 indexes and delayed cleanup take more, and SQLite does not shrink its file. A recipe's
 script can no longer read a record that Reef removed. So set a limit that keeps the reports until a round reads them.
 
+A service that embeds Reef can call ``data_store.record_retention.use_segment_archive()`` on every
+retention writer before startup. This optional policy applies the limit to inference bodies still in SQL.
+The sweep writes excess bodies and conversation nodes to the configured segment store. It verifies each
+segment before it clears the inline bytes. Old calls, reports and their links stay readable. Explicit
+deletion, restore and purge still apply. This policy does not limit segment or metadata growth.
+
+Use one durable segment backend for all readers and writers. Stop old retention writers before the switch.
+If storage fails or no backend is configured, the sweep reports an error and keeps the remaining bytes
+until a later sweep succeeds. Reverting to the default policy allows deletion again. Keep the backend
+available to read existing segments.
+
 Back up a deployment
 ~~~~~~~~~~~~~~~~~~~~
 
