@@ -138,6 +138,9 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
             self.epoch_id, self.sample_offset = divmod(
                 record["skip_rollouts"] * args.rollout_batch_size, len(self.dataset)
             )
+        if "tasks" not in record:
+            self.sample_group_index = record["skip_rollouts"] * args.rollout_batch_size
+            self.sample_index = self.sample_group_index * args.n_samples_per_prompt
         if args.rollout_shuffle:
             self.dataset.shuffle(self.epoch_id)
         self.token = record["token"]
