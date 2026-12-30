@@ -683,9 +683,9 @@ def test_an_uploaded_harbor_item_uses_the_existing_agent_rollout(dispatcher_stac
             other.unlink()
             if deps:
                 manifest = root / "reef-deps.json"
-                manifest.write_text('{"deps":["unknown"]}')
+                manifest.write_text('{"deps":["../rg"]}')
                 refused = await client.post(route, headers=AUTH, json=body)
-                assert refused.status == 400 and "supported commands" in await refused.text()
+                assert refused.status == 400 and "command names" in await refused.text()
                 manifest.write_text('{"deps":["rg"]}')
             response = await client.post(route, headers=AUTH, json=body)
             assert response.status == 202, await response.text()
