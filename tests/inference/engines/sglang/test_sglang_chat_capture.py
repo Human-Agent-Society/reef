@@ -1856,9 +1856,8 @@ def test_a_stream_cut_inside_a_tool_call_ends_at_the_token_limit(tmp_path, path)
 @pytest.mark.unit
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
 def test_a_stream_with_one_closed_and_one_cut_tool_call_finishes(tmp_path, path) -> None:
-    # When one call closes before the token limit cuts a second announced call, the public finish_reason
-    # is rewritten to ``tool_calls`` while the engine's finish_reason stays ``length``. Reconciliation
-    # must check the engine's original finish_reason so the second unclosed call does not fail the stream.
+    # One call closes before the token limit cuts a second announced call. The reply keeps the engine's ``length``, as
+    # SGLang and vLLM report it, and the second unclosed call does not fail the stream.
     mixed = (
         '<tool_call>{"name":"write_file","arguments":{"path":"a"}}</tool_call>'
         '<tool_call>{"name":"write_file","arguments":{"path":"b'
@@ -1930,14 +1929,14 @@ def test_a_stream_with_one_closed_and_one_cut_tool_call_finishes(tmp_path, path)
     buffered, recorded, body = asyncio.run(run())
     events = [json.loads(line[6:]) for line in body.splitlines() if line.startswith(b"data: {")]
     if path == "/v1/messages":
-        assert buffered["stop_reason"] == recorded["stop_reason"] == "tool_use"
+        assert buffered["stop_reason"] == recorded["stop_reason"] == "max_tokens"
         assert [event for event in events if event["type"] == "message_delta"][-1]["delta"][
             "stop_reason"
-        ] == "tool_use"
+        ] == "max_tokens"
         assert events[-1]["type"] == "message_stop"
         return
-    assert buffered["choices"][0]["finish_reason"] == recorded["choices"][0]["finish_reason"] == "tool_calls"
-    assert events[-1]["choices"][0]["finish_reason"] == "tool_calls"
+    assert buffered["choices"][0]["finish_reason"] == recorded["choices"][0]["finish_reason"] == "length"
+    assert events[-1]["choices"][0]["finish_reason"] == "length"
     assert body.endswith(b"data: [DONE]\n\n")
 
 
@@ -2162,5 +2161,72 @@ def test_a_streamed_sentence_with_parallel_tool_calls_finishes_when_the_text_end
         assert [
             json.loads(call["function"]["arguments"]) for call in recorded["choices"][0]["message"]["tool_calls"]
         ] == [{"path": "a.py"}, {"path": "b.py"}]
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+def test_a_streamed_tool_call_with_invalid_json_completes_without_an_error(path: str) -> None:
+    broken = '{"path": "a.py", "content": "print(s.replace(\'"\', \'&quot;\'))"}'
+
+    class BrokenCallParser:
+        @staticmethod
+        def has_tool_call(text: str) -> bool:
+            return True
+
+        @staticmethod
+        def parse_stream_chunk(text: str) -> tuple[str, list[SimpleNamespace]]:
+            return text, [SimpleNamespace(name="write_file", parameters=broken, tool_index=0)]
+
+        @staticmethod
+        def parse_non_stream(text: str) -> tuple[str, list[SimpleNamespace]]:
+            # SGLang's whole-text parser skips the call when json.loads refuses its arguments.
+            return text, []
+
+    async def run() -> None:
+        async def generate(request):
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            event = {
+                "text": "call",
+                "output_ids": [20],
+                "meta_info": {
+                    "completion_tokens": 1,
+                    "output_token_logprobs": [[-0.5, 20]],
+                    "finish_reason": {"type": "stop"},
+                },
+            }
+            await response.write(f"data: {json.dumps(event)}\n\n".encode())
+            await response.write(b"data: [DONE]\n\n")
+            return response
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+                tool_call_parser="qwen25",
+                client=RecordingClient(BrokenCallParser),
+            )
+            stream = await backend.inference_stream(
+                live_artifact(),
+                path,
+                {
+                    "model": "served-model",
+                    "messages": [{"role": "user", "content": "write it"}],
+                    "tools": [{"name": "write_file", "input_schema": {"type": "object"}}],
+                    "max_tokens": 2,
+                    "stream": True,
+                },
+            )
+            body = b"".join([chunk async for chunk in stream.chunks])
+            await stream.close()
+
+        assert stream.record_response is not None
+        assert not any(sse_failure(frame) is not None for frame in body.split(b"\n\n") if frame.strip())
+        assert b"event: error" not in body
 
     asyncio.run(run())

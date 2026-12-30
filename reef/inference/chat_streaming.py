@@ -6,7 +6,7 @@ import json
 import re
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -584,15 +584,12 @@ class ChatStreamRelay:
         The message's tool calls are also given the ids the stream already
         announced, so the recorded response and the streamed one agree.
 
-        ``finish_reason`` is the completed choice's finish reason. An engine that ended the reply inside its
-        output, at the token limit or by an abort, announces a tool call while it streams, and the parse of
-        the whole text then holds no closed call for it: the streamed call is left as sent, not an error.
+        ``finish_reason`` is the engine's own reason. A streamed call can be absent from the completed message in two
+        cases, and then stays as sent: the engine ended the reply inside the call (``UNFINISHED_FINISH_REASONS``), or
+        the arguments are no JSON object, which the parse of the whole text skips.
         """
-        tool_calls = message.get("tool_calls") or []
-        unclosed_call_allowed = finish_reason in UNFINISHED_FINISH_REASONS
-        if not unclosed_call_allowed and any(index >= len(tool_calls) for index in self._tools.ids):
-            raise ValueError("a streamed tool call is missing from the completed response")
         output: list[bytes] = []
+        tool_calls = message.get("tool_calls") or []
         for name, field, fragments, write in (
             ("reasoning", "reasoning_content", self.reasoning_fragments, self.writer.thinking),
             ("text", "content", self.text_fragments, self.writer.text),
@@ -610,24 +607,58 @@ class ChatStreamRelay:
                 raise ValueError(f"streamed {name} differs from the completed response")
             if len(final) > len(emitted):
                 output.extend(write(final[len(emitted) :]))
-        for index, call in enumerate(tool_calls):
-            function = call["function"]
-            name = function["name"]
-            announced = index in self._tools.ids
-            if announced:
-                if self._tools.names[index] != name:
-                    raise ValueError("the streamed tool-call name differs from the completed response")
+        # Both lists are in the order of the text, so a completed call belongs to a streamed one after the last match.
+        streamed = sorted(self._tools.ids)
+        next_index = max(streamed, default=-1) + 1
+        for position, call in enumerate(tool_calls):
+            name, arguments = call["function"]["name"], argument_text(call["function"]["arguments"])
+            skipped = next(
+                (count for count, index in enumerate(streamed) if self.completes(index, name, arguments)), None
+            )
+            if skipped is None and streamed and len(tool_calls) - position >= len(streamed):
+                # No streamed call was left out, so the next one of this name is this call: report how they differ.
+                skipped = 0 if self._tools.names[streamed[0]] == name else None
+            if skipped is None:
+                index, announced, emitted = next_index, True, ""
+                next_index += 1
+            else:
+                self.check_absent(streamed[:skipped], finish_reason)
+                index, announced = streamed[skipped], False
+                streamed = streamed[skipped + 1 :]
                 call["id"] = self._tools.ids[index]
-            arguments = argument_text(function["arguments"])
-            emitted = "".join(self._tools.arguments.get(index, ()))
+                emitted = "".join(self._tools.arguments.get(index, ()))
             missing = remaining_tool_arguments(emitted, arguments, allow_raw_prefix=self.writer.accepts_raw_arguments)
-            if missing or not announced:
-                output.extend(self.writer.tool_call(index, call["id"], name, missing, announced=not announced))
+            if missing or announced:
+                output.extend(self.writer.tool_call(index, call["id"], name, missing, announced=announced))
+        self.check_absent(streamed, finish_reason)
         return output
+
+    def completes(self, index: int, name: str, arguments: str) -> bool:
+        """Whether the completed call ``name`` with ``arguments`` continues the streamed call ``index``."""
+        emitted = "".join(self._tools.arguments.get(index, ()))
+        try:
+            remaining_tool_arguments(emitted, arguments, allow_raw_prefix=self.writer.accepts_raw_arguments)
+        except ValueError:
+            return False
+        return self._tools.names[index] == name
+
+    def check_absent(self, indexes: Sequence[int], finish_reason: str) -> None:
+        """Raise ``ValueError`` when the completed message must hold a streamed call of ``indexes``."""
+        if finish_reason in UNFINISHED_FINISH_REASONS:
+            return
+        if any(is_json_object("".join(self._tools.arguments.get(index, ()))) for index in indexes):
+            raise ValueError("a streamed tool call is missing from the completed response")
 
 
 def argument_text(arguments: Any) -> str:
     return arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False)
+
+
+def is_json_object(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), dict)
+    except JSON_READ_ERRORS:
+        return False
 
 
 def without_json_whitespace(value: str) -> str:
