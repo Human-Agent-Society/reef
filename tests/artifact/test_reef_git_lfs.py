@@ -2715,3 +2715,12 @@ def test_a_git_command_over_its_time_ends_with_the_processes_that_it_started(tmp
     assert client.run(("cat",), input_text="ref\n", timeout_s=30) == "ref"
     with pytest.raises(ArtifactSourceError, match="broken"):
         client.run(("sh", "-c", "echo broken >&2; exit 3"), source_error=True, timeout_s=30)
+
+
+@pytest.mark.parametrize("timeout_s", [None, 30.0])
+def test_a_git_command_reads_and_writes_exact_bytes(tmp_path: Path, timeout_s: float | None) -> None:
+    client = GitClient(tmp_path)
+    text = "first\r\nnaïve \udcff\nlast"
+    assert client.run(("cat",), input_text=text, timeout_s=timeout_s) == text
+    with pytest.raises(ArtifactPublicationError, match="broken"):
+        client.run(("sh", "-c", "echo broken >&2; exit 3"), timeout_s=timeout_s)

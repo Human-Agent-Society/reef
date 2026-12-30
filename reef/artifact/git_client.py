@@ -35,6 +35,9 @@ class GitClient:
     and the standard error of the command, or the system error when there is no standard error. With
     ``timeout_s``, a command that takes longer is killed, with the transport processes that Git started, and
     raises the same error.
+
+    A command reads and writes bytes. Text pipes would translate line ends: on Windows each line of the standard input
+    would end with a carriage return, which Git takes as part of a path, and everywhere a CRLF of the output is lost.
     """
 
     def __init__(self, clone_dir: Path, config: Mapping[str, str] | None = None) -> None:
@@ -70,16 +73,22 @@ class GitClient:
         try:
             if timeout_s is not None:
                 return self.run_within(command, timeout_s, cwd=cwd, environment=git_environment, input_text=input_text)
-            return subprocess.run(
-                list(command),
-                cwd=cwd,
-                check=True,
-                capture_output=True,
-                text=True,
-                input=input_text,
-                env=git_environment,
-            ).stdout.strip()
+            return (
+                subprocess.run(
+                    list(command),
+                    cwd=cwd,
+                    check=True,
+                    capture_output=True,
+                    input=None if input_text is None else input_text.encode("utf-8", "surrogateescape"),
+                    env=git_environment,
+                )
+                .stdout.decode("utf-8", "surrogateescape")
+                .strip()
+            )
         except subprocess.CalledProcessError as exc:
+            # The caller reads the text of the standard error from the cause.
+            if isinstance(exc.stderr, bytes):
+                exc.stderr = exc.stderr.decode("utf-8", "replace")
             raise error(f"command failed: {' '.join(command)}: {(exc.stderr or str(exc)).strip()}") from exc
         except subprocess.TimeoutExpired as exc:
             raise error(f"command failed: {' '.join(command)}: no answer in {timeout_s:g} seconds") from exc
@@ -105,16 +114,23 @@ class GitClient:
             stdin=subprocess.DEVNULL if input_text is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
             start_new_session=True,
         ) as process:
             try:
-                output, errors = process.communicate(input_text, timeout=timeout_s)
+                output, errors = process.communicate(
+                    None if input_text is None else input_text.encode("utf-8", "surrogateescape"), timeout=timeout_s
+                )
             except BaseException:
-                # macOS answers PermissionError for a group whose leader ended just now.
-                with suppress(ProcessLookupError, PermissionError):
-                    os.killpg(process.pid, signal.SIGKILL)
+                if os.name == "nt":
+                    # Windows has no process groups to signal; taskkill ends the process with its children.
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(process.pid)], check=False, capture_output=True
+                    )
+                else:
+                    # macOS answers PermissionError for a group whose leader ended just now.
+                    with suppress(ProcessLookupError, PermissionError):
+                        os.killpg(process.pid, signal.SIGKILL)
                 raise
         if process.returncode != 0:
             raise subprocess.CalledProcessError(process.returncode, list(command), output, errors)
-        return output.strip()
+        return output.decode("utf-8", "surrogateescape").strip()
