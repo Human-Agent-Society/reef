@@ -39,7 +39,10 @@ from reef.train.slime_backend.reef_adapters.megatron.lora_checkpoint import (
     export_lora_adapter_tensors,
     save_lora_adapter_to_path,
 )
-from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import restore_scheduler_progress
+from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import (
+    restore_scheduler_progress,
+    save_scheduler_progress,
+)
 from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
 from reef.train.slime_backend.reef_adapters.worker_hooks import (
     APPLIED_LEARNING_RATE,
@@ -97,8 +100,13 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         # Ray can give the worker variables that the service never saw, such as an external cluster's.
         validate_training_worker_environment(args, os.environ)
         result = super().init(args, role, with_ref=with_ref, with_opd_teacher=with_opd_teacher)
+        # Slime leaves the last reference or teacher in the live model unless it offloads the actor.
+        # A worker hook can copy these weights over the actor backup before Slime switches back.
+        if role == "actor" and (with_ref or with_opd_teacher) and not args.offload_train:
+            self._switch_model("actor")
         if isinstance(result, int):
-            restore_scheduler_progress(args, result, self.opt_param_scheduler)
+            samples = getattr(args, "reef_startup_scheduler_samples", None) if role == "actor" else None
+            restore_scheduler_progress(args, result, self.opt_param_scheduler, startup_samples=samples)
         # A LoRA actor's save converts its adapter through Megatron Bridge; the critic saves no adapter.
         self.lora_weight_iterator: MegatronToHfWeightIterator | None = None
         if role == "actor" and megatron_lora_enabled(args):
@@ -262,6 +270,13 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         # decorator therefore failed every full-weight save — the LoRA branch
         # below never delegates, which is why only non-LoRA runs hit it. Time
         # that branch explicitly instead.
+        if (
+            not self.args.debug_rollout_only
+            and self.opt_param_scheduler is not None
+            and not getattr(self.args, "use_stateless_adam", False)
+            and self.args.rank == 0
+        ):
+            save_scheduler_progress(Path(self.args.save), rollout_id, self.opt_param_scheduler.num_steps)
         if not megatron_lora_enabled(self.args):
             super().save_model(rollout_id, force_sync=force_sync)
             return

@@ -254,7 +254,7 @@ def _sharded_worker(rank: int, world: int, rendezvous_file: str, seed: int) -> N
             value = chunked_token_divergence(
                 local, teacher[:, shard], divergence=divergence, chunk_size=2, tp_group=group, tp_world=world
             )
-            expected_forward = 2 if divergence == "forward" else 3
+            expected_forward = 3 if divergence == "jsd" else 2
             assert counts["all_reduce"] == expected_forward, (rank, divergence, counts)
             counts["all_reduce"] = 0
             value.sum().backward()
@@ -262,6 +262,20 @@ def _sharded_worker(rank: int, world: int, rendezvous_file: str, seed: int) -> N
             assert torch.allclose(value, dense_value.detach(), atol=1e-9), (rank, divergence, value, dense_value)
             expected = dense.grad[:, shard]
             assert torch.allclose(local.grad, expected, atol=1e-9), (rank, divergence, local.grad, expected)
+
+        # In float32, with logits far from zero and a student near the teacher, a shard's gradient still matches
+        # the dense one: the value that scales the gradient uses the log-sum-exp that the backward pass uses.
+        offset = (student + 300.0).float()
+        near_teacher = torch.log_softmax(student + 0.05 * teacher, dim=-1).float()
+        for divergence in _DIVERGENCES:
+            dense = offset.clone().requires_grad_(True)
+            token_divergence(dense, near_teacher, divergence=divergence, tp_group=None, tp_world=1).sum().backward()
+            local = offset[:, shard].clone().requires_grad_(True)
+            chunked_token_divergence(
+                local, near_teacher[:, shard], divergence=divergence, chunk_size=2, tp_group=group, tp_world=world
+            ).sum().backward()
+            expected = dense.grad[:, shard]
+            assert torch.allclose(local.grad, expected, rtol=0, atol=1e-6), (rank, divergence, local.grad, expected)
 
         # The top-K representation: the gathered log-probs are replicated, their gradient lands on the owner.
         ids = native_topk_ids(teacher[:, shard], 4, group, world, rank)
@@ -470,6 +484,37 @@ def test_the_settings_pick_the_teacher_weights() -> None:
     assert isinstance(teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.0)), MovingCopy)
     separate = teacher_weights(DistillAlgorithmSettings(teacher="separate", teacher_checkpoint="/models/teacher"))
     assert isinstance(separate, SeparateCheckpoint)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("divergence", _DIVERGENCES)
+def test_shard_normalization_keeps_the_log_denominator_under_large_offsets(divergence: str) -> None:
+    from reef.train.slime_backend.objectives.distill.objective import ChunkedTokenDivergence
+
+    teacher = torch.tensor([[0.0, -1.0, 0.5, 1.0]]).expand(2, -1).log_softmax(-1)
+    student = torch.tensor([2**28, -(2**28)], dtype=torch.float32)[:, None].expand(-1, 4).clone().requires_grad_()
+    values, sampled = ChunkedTokenDivergence.apply(
+        1, torch.tensor([0, 3]), divergence, 0.5, 1, None, 1, 0, student, teacher
+    )
+    centered = torch.zeros_like(student)
+    expected = token_divergence(centered, teacher, divergence=divergence, tp_group=None, tp_world=1)
+    torch.testing.assert_close(values, expected)
+    torch.testing.assert_close(sampled, centered.log_softmax(-1)[:, 0])
+    values.sum().backward()
+    torch.testing.assert_close(student.grad, _reference_gradient(centered, teacher, divergence))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("divergence", _DIVERGENCES)
+def test_a_divergence_keeps_its_precision_in_float32_when_the_logits_have_a_large_offset(divergence: str) -> None:
+    """A model's logits can all be far from zero. The divergence does not depend on the offset, and near the end of a
+    distillation it is small, so it must not be the difference of two sums of the offset's size."""
+    student, teacher = _rows(14, vocab=4096, scale=1.0)
+    teacher = torch.log_softmax(student + 0.1 * teacher, dim=-1)
+    exact = token_divergence(student, teacher, divergence=divergence, tp_group=None, tp_world=1)
+    offset = (student + 64.0).float()
+    value = token_divergence(offset, teacher.float(), divergence=divergence, tp_group=None, tp_world=1)
+    assert torch.allclose(value.double(), exact, rtol=0, atol=2e-6)
 
 
 @pytest.mark.unit
@@ -745,3 +790,55 @@ def test_full_vocabulary_chunking_never_concatenates_past_chunk_size(monkeypatch
     )
     original_cat(divs_b).sum().backward()
     assert max_vocab_cat_rows <= 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("divergence", _DIVERGENCES)
+@pytest.mark.parametrize("chunk_size", [0, 1, 3])
+def test_common_offsets_preserve_full_vocabulary_divergence_and_gradients(divergence: str, chunk_size: int) -> None:
+    # These offsets preserve the exact ties in each row but are larger than the FP32 log denominator.
+    offsets = torch.tensor([0, 2**28, -(2**28), 2**20])
+    teacher = torch.tensor([[0.0, -1.0, 0.5, 1.0]]).expand(4, -1).log_softmax(-1)
+
+    def evaluate(shift):
+        student = shift[:, None].expand(-1, 4).clone().float().requires_grad_()
+        values = chunked_token_divergence(
+            student, teacher, divergence=divergence, chunk_size=chunk_size, tp_group=None, tp_world=1
+        )
+        values.sum().backward()
+        return values, student.grad
+
+    expected, grad = evaluate(torch.zeros_like(offsets))
+    actual, shifted_grad = evaluate(offsets)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(shifted_grad, grad)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["full", "native", "selected"])
+@pytest.mark.parametrize("chunk", [0, 1])
+def test_teacher_and_old_policy_preserve_shifted_probabilities(monkeypatch, mode, chunk):
+    import sys
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.objectives.distill import teacher
+
+    mpu = SimpleNamespace(get_tensor_model_parallel_group=lambda: None, get_context_parallel_world_size=lambda: 1)
+    monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
+    logits = torch.tensor([2**28, -(2**28), 0.0])[:, None].expand(-1, 4)
+    args = SimpleNamespace(rollout_temperature=1.0, distill_top_k=2, log_probs_chunk_size=chunk)
+    tokens = torch.tensor([0, 1, 3])
+    inputs = {"args": args, "unconcat_tokens": [tokens], "total_lengths": [3], "response_lengths": [2]}
+    expected = logits[:2].log_softmax(-1)
+    if mode == "full":
+        _, result = teacher.gather_teacher_log_probs(logits[None], **inputs)
+        torch.testing.assert_close(result["distill_teacher_log_probs"][0], expected.half())
+        return
+
+    selected = [torch.tensor([[0, 1], [3, 2]])] if mode == "selected" else None
+    _, result = teacher.gather_teacher_topk(logits[None], topk_indices=selected, **inputs)
+    old = result["distill_teacher_sampled_log_probs"][0]
+    current = gather_log_probs_at_ids(logits[:2], tokens[1:, None], None, 1, 0).flatten()
+    torch.testing.assert_close((current - old).exp(), torch.ones_like(old))
+    ids = result["distill_teacher_topk_ids"][0]
+    torch.testing.assert_close(result["distill_teacher_topk_log_probs"][0], expected.gather(1, ids))
