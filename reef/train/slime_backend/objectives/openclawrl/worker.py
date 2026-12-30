@@ -345,7 +345,7 @@ def openclawrl_loss(
         loss = loss + kl_loss_coef * kl_loss
 
     if new_log_probs.numel() == 0:
-        loss = loss + 0 * logits.sum()
+        loss = loss + logits[..., :0].sum()
 
     # 6. The metrics of the micro-batch.
     train_rollout_logprob_abs_diff = None

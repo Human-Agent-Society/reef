@@ -831,7 +831,7 @@ def sum_of_weighted_sample_means(
     )
     loss = sum_of_sample_mean(weighted)
     if weighted.numel() == 0:
-        loss = loss + 0 * logits.sum()
+        loss = loss + logits[..., :0].sum()
     return loss
 
 
