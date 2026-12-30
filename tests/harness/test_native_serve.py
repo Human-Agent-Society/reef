@@ -411,7 +411,8 @@ def test_the_fallback_socket_refuses_a_directory_open_to_other_users(
 ) -> None:
     monkeypatch.setattr(serve_types, "SHORT_SOCKET_ROOT", tmp_path)
     directory = tmp_path / f"reef-native-{os.getuid()}"
-    directory.mkdir(mode=0o755)
+    directory.mkdir()
+    directory.chmod(0o755)
     with pytest.raises(ServeError, match="not a private directory"):
         serve_types.socket_path(_deep_tree(tmp_path))
 
