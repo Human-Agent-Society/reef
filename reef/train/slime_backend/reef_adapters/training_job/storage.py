@@ -338,24 +338,38 @@ class CheckpointStorage:
             raise CheckpointStorageError(f"checkpoint record has the wrong owner or rollout: {path}")
         return record
 
-    def checked_assets(self, rollout_id: int) -> tuple[Path, ...]:
-        """Require the export, actor and any critic due at this save."""
-        assets = self.required_assets(rollout_id)
+    @staticmethod
+    def check_assets(assets: Sequence[Path]) -> None:
+        """Require the directory of every asset that a save wrote."""
         for path in assets:
             if path.is_symlink() or not path.is_dir():
                 raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {path}")
-        return assets
 
-    def saved_assets(self, rollout_id: int) -> dict[str, int | None]:
+    def receipt_assets(self, receipt: Mapping[str, Any]) -> tuple[Path, ...]:
+        """The export, the actor and any critic that the interrupted save wrote.
+
+        This driver can train without that critic, or save it on another cadence. Only the receipt says which
+        roles the earlier driver saved.
+        """
+        pair = self.pair_paths(receipt["rollout_id"])
+        critics = tuple(path for name in receipt["assets"] if (path := self.root / name) not in pair)
+        if len(critics) > 1 or any(
+            path.name != pair[1].name or path.parent.resolve().parent != self.root for path in critics
+        ):
+            raise CheckpointStorageError("checkpoint assets disagree with the save receipt")
+        return (*pair, *critics)
+
+    def saved_assets(self, rollout_id: int, assets: Sequence[Path]) -> dict[str, int | None]:
         """Identify the synchronized export and native saves, including each role's sample count."""
-        export, *iterations = self.checked_assets(rollout_id)
-        assets: dict[str, int | None] = {str(export.relative_to(self.root)): None}
+        self.check_assets(assets)
+        export, *iterations = assets
+        counts: dict[str, int | None] = {str(export.relative_to(self.root)): None}
         for iteration in iterations:
             root = iteration.parent
             if (root / MEGATRON_TRACKER).is_symlink() or latest_megatron_iteration(root) != rollout_id:
                 raise CheckpointStorageError(f"tracker does not confirm rollout {rollout_id} in {root}")
-            assets[str(iteration.relative_to(self.root))] = saved_progress(root, rollout_id)[0]
-        return assets
+            counts[str(iteration.relative_to(self.root))] = saved_progress(root, rollout_id)[0]
+        return counts
 
     def record_saved(
         self, job_id: str, rollout_id: int, *, reward: float | None, schedule_state: Mapping[str, Any] | None
@@ -365,7 +379,7 @@ class CheckpointStorage:
             "job_id": job_id,
             "rollout_id": rollout_id,
             "has_optimizer_state": self._saves_optimizer,
-            "assets": self.saved_assets(rollout_id),
+            "assets": self.saved_assets(rollout_id, self.required_assets(rollout_id)),
             "reward": _finite_or_none(reward),
             "schedule_state": schedule_state,
         }
@@ -373,16 +387,25 @@ class CheckpointStorage:
         self.finish_saved(receipt)
 
     def finish_saved(self, receipt: Mapping[str, Any]) -> None:
-        """Finish catalog publication before capacity checks classify the saved pair as unowned."""
+        """Finish catalog publication before capacity checks classify the saved pair as unowned.
+
+        The receipt describes the finished save. This driver's optimizer and critic settings apply to later saves.
+        """
         rollout_id, job_id = receipt["rollout_id"], receipt["job_id"]
         self.validate_identity(job_id, rollout_id)
-        if receipt["has_optimizer_state"] is not self._saves_optimizer or receipt["assets"] != self.saved_assets(
-            rollout_id
-        ):
+        assets = self.receipt_assets(receipt)
+        if receipt["assets"] != self.saved_assets(rollout_id, assets):
             raise CheckpointStorageError("checkpoint assets disagree with the save receipt")
         record = self.completed_record(job_id, rollout_id)
         if record is None:
-            self.complete(job_id, rollout_id, reward=receipt["reward"], schedule_state=receipt["schedule_state"])
+            self.complete(
+                job_id,
+                rollout_id,
+                reward=receipt["reward"],
+                schedule_state=receipt["schedule_state"],
+                assets=assets,
+                has_optimizer_state=receipt["has_optimizer_state"],
+            )
         elif (
             record.get("has_optimizer_state") is not receipt["has_optimizer_state"]
             or record.get("schedule_state") != receipt["schedule_state"]
@@ -399,8 +422,12 @@ class CheckpointStorage:
         *,
         reward: float | None,
         schedule_state: Mapping[str, Any] | None = None,
+        assets: Sequence[Path] | None = None,
+        has_optimizer_state: bool | None = None,
     ) -> None:
-        assets = self.checked_assets(rollout_id)
+        """Publish the saved rollout. ``assets`` and ``has_optimizer_state`` default to this driver's settings."""
+        assets = self.required_assets(rollout_id) if assets is None else assets
+        self.check_assets(assets)
         published = self.completed_record(job_id, rollout_id)
         # The first asset is the HF export. Each native checkpoint owns its own scheduler.
         samples = {}
@@ -437,7 +464,7 @@ class CheckpointStorage:
                 "bytes": pair_bytes,
                 "reward": _finite_or_none(reward),
                 # The next job's workers load the optimizer state only from a checkpoint that holds it.
-                "has_optimizer_state": self._saves_optimizer,
+                "has_optimizer_state": self._saves_optimizer if has_optimizer_state is None else has_optimizer_state,
                 **(
                     {"scheduler_samples": samples, "schedule_state": schedule_state}
                     if samples or schedule_state is not None
