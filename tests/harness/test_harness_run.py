@@ -706,3 +706,24 @@ def test_opencode_reader_rejects_a_non_object_document(tmp_path: Path) -> None:
     database.close()
     with pytest.raises(TrajectoryError, match=r"part prt_01 .* is not an object"):
         read_opencode_session(tmp_path)
+
+
+def test_deepseek_reads_the_highest_log_generation_per_session(tmp_path: Path) -> None:
+    first = tmp_path / "slug" / "session-01"
+    second = tmp_path / "slug" / "session-02"
+    for file, reply in (
+        (first / "session.v10.jsonl", "current"),
+        (first / "session.v3.jsonl", "old"),
+        (first / "session.jsonl", "original"),
+        (first / "session.v011.jsonl", "noncanonical"),
+        (first / "session.v9007199254740992.jsonl", "outside dsh's version range"),
+        (first / "session.migration.tmp.jsonl", "uncommitted"),
+        (second / "session.jsonl", "other session"),
+    ):
+        message = {"role": "assistant", "content": [{"type": "text", "text": reply}]}
+        write_jsonl(file, [{"type": "assistant/message", "data": {"message": message}}])
+
+    reader = DeepseekSessionReader()
+    expected = ["current", "other session"]
+    assert [event["message"]["content"][0]["text"] for event in reader(tmp_path)] == expected
+    assert [document["steps"][0]["message"] for document in reader.to_atif(tmp_path)] == expected
