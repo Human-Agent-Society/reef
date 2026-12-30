@@ -738,7 +738,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         return values
 
 
-def text_only_content(content: Any) -> str | None:
+def text_only_content(content: JsonValue) -> str | None:
     """``content`` of a message as one string, when it is text alone.
 
     A string stays as it is and None stays None. A non-empty list of text parts becomes one string, with the parts
@@ -746,15 +746,13 @@ def text_only_content(content: Any) -> str | None:
     refused because the sample could not be captured exactly."""
     if content is None or isinstance(content, str):
         return content
-    if (
-        isinstance(content, list)
-        and content
-        and all(
-            isinstance(part, Mapping) and part.get("type") == "text" and isinstance(part.get("text"), str)
-            for part in content
-        )
-    ):
-        return "\n".join(part["text"] for part in content)
+    if isinstance(content, list) and content:
+        texts = [
+            part.get("text") if isinstance(part, Mapping) and part.get("type") == "text" else None for part in content
+        ]
+        kept = [text for text in texts if isinstance(text, str)]
+        if len(kept) == len(content):
+            return "\n".join(kept)
     raise ValueError("exact chat capture currently requires text-only message content")
 
 

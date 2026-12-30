@@ -335,6 +335,17 @@ def test_a_trajectory_of_records_keeps_each_response_metrics_on_its_agent_step()
 READ_CALL = {"id": "r1", "type": "function", "function": {"name": "read", "arguments": '{"path": "a.txt"}'}}
 
 
+def test_a_recorded_request_joins_its_text_parts_as_the_engine_prompt_does() -> None:
+    parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    payload = {
+        "messages": [{"role": "user", "content": parts}],
+        "response": {"choices": [{"message": {"role": "assistant", "content": parts}}]},
+    }
+    call = atif_call(payload)
+    assert call is not None
+    assert [step["message"] for step in folded_steps([*call.entries, *call.reply])] == ["a\nb", "ab"]
+
+
 def test_a_chat_reply_gives_its_reasoning_field_as_the_reasoning_of_its_step() -> None:
     # vLLM writes a reply's reasoning as ``reasoning``, not ``reasoning_content``.
     message = {"role": "assistant", "content": "", "reasoning": "Read it first", "tool_calls": [READ_CALL]}

@@ -307,10 +307,10 @@ def without_metrics(element: Mapping[str, Any]) -> dict[str, Any]:
 # --- Trajectories ------------------------------------------------------------------------------------------------
 
 
-def plain_message(message: Any) -> Any:
-    """An ATIF message whose parts are all text as one string, as ATIF writes text-only content."""
+def plain_message(message: Any, separator: str = "") -> Any:
+    """An ATIF message whose parts are all text as one string, with ``separator`` between the parts."""
     if isinstance(message, list) and all(part.get("type") == "text" for part in message):
-        return "".join(str(part.get("text", "")) for part in message)
+        return separator.join(str(part.get("text", "")) for part in message)
     return message
 
 
@@ -319,12 +319,16 @@ def folded_steps(entries: Sequence[Sequence[Mapping[str, Any]]]) -> list[dict[st
 
     Each observation result joins the observation of the latest step that made its tool call. A result whose call
     no step made becomes a ``user`` step with its content, and keeps the result in ``extra.reef.observation``.
+    A line break joins the text parts of a message that the model read, as the engine handlers join them for the prompt
+    (``reef.inference.chat.text_only_content``). Nothing joins the parts of the agent's own text.
     """
     steps: list[dict[str, Any]] = []
     for entry in entries:
         for element in entry:
             if "source" in element:
-                steps.append({"step_id": len(steps) + 1, **element, "message": plain_message(element["message"])})
+                separator = "" if element["source"] == "agent" else "\n"
+                message = plain_message(element["message"], separator)
+                steps.append({"step_id": len(steps) + 1, **element, "message": message})
                 continue
             call_id = element.get("source_call_id")
             owner = next(

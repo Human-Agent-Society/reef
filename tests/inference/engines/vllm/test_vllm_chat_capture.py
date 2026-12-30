@@ -278,9 +278,7 @@ def test_vllm_facade_renders_content_of_text_parts_as_one_string(messages, rende
 )
 def test_vllm_facade_rejects_content_that_is_not_text_alone(content: object) -> None:
     async def run() -> None:
-        backend = VLLMInferenceHandler(
-            "http://127.0.0.1:9", model_path="model", tokenizer=FakeTokenizer()
-        )
+        backend = VLLMInferenceHandler("http://127.0.0.1:9", model_path="model", tokenizer=FakeTokenizer())
         with pytest.raises(ValueError, match="text-only message content"):
             await backend.inference(
                 live_artifact(),
