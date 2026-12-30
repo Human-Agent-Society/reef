@@ -6,6 +6,7 @@ import json
 import math
 from contextlib import nullcontext
 from dataclasses import replace
+from itertools import permutations
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -250,6 +251,27 @@ def test_a_group_left_with_two_samples_trains_with_the_others_removed(tmp_path, 
     status = finished(stack.component, "job-0")
     assert status.state == "finished", status.error
     assert (status.metrics["rollout_samples"], status.metrics["removed_rollouts"]) == (3, 1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "scores, expected",
+    [
+        ((1e308, 1e308, None, None), 1e308),
+        ((-1e308, -1e308, None, None), -1e308),
+        ((1e308, 0.0, None, None), 5e307),
+        *((order, 0.0) for order in sorted(set(permutations((1e308, 1e308, -1e308, -1e308))))),
+    ],
+)
+def test_finite_checkpoint_reward_does_not_depend_on_trial_order(tmp_path, task_stack, scores, expected) -> None:
+    stack, _, group = task_stack
+    group.queue_outcomes([(i // 2, score) for i, score in enumerate(scores)])
+    stack.component.submit(task_job(stack, tmp_path, count=2))
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    assert status.metrics["rollout/raw_reward"] == expected
+    assert status.checkpoints[0].metrics["rollout/raw_reward"] == expected
+    assert read_json(stack.storage._record_path(0))["reward"] == expected
 
 
 @pytest.mark.unit
