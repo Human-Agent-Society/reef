@@ -14,13 +14,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any
 
 import yaml
 from harbor.models.task.config import NetworkMode, PhaseNetworkPolicyConfig
 from pydantic import ValidationError
 
 from reef.core.recipe_rounds.round_values import finite_number
+from reef.core.yaml_loading import MarkedSafeLoader
 from reef.protocol.base import JsonValue, ReefError, object_copy
 
 #: The value of ``schema`` that this module reads.
@@ -283,45 +283,6 @@ class RecipeManifest:
         )
 
 
-_SCALAR_ERROR_REASONS = {
-    "tag:yaml.org,2002:int": "invalid integer value",
-    "tag:yaml.org,2002:float": "invalid float value",
-}
-
-
-def _safe_constructor_reason(node: yaml.Node, exc: Exception) -> str:
-    """Return a constructor error reason without echoing raw scalar text."""
-    if node.tag in _SCALAR_ERROR_REASONS:
-        return _SCALAR_ERROR_REASONS[node.tag]
-    reason = str(exc)
-    if isinstance(node, yaml.ScalarNode):
-        raw = node.value.strip()
-        if raw and raw in reason:
-            return "invalid scalar value"
-    return reason
-
-
-class _MarkedSafeLoader(yaml.SafeLoader):
-    """``yaml.SafeLoader`` that turns scalar construction ``ValueError``s (such as impossible dates)
-    into ``ConstructorError`` with the node's line and column.
-    """
-
-    def construct_object(self, node: yaml.Node, deep: bool = False) -> Any:
-        try:
-            return super().construct_object(node, deep=deep)
-        except (ValueError, OverflowError) as exc:
-            reason = _safe_constructor_reason(node, exc)
-            raise yaml.constructor.ConstructorError(None, None, reason, node.start_mark) from exc
-
-
-def _load_manifest_yaml(text: str) -> object:
-    loader = _MarkedSafeLoader(text)
-    try:
-        return loader.get_single_data()
-    finally:
-        loader.dispose()
-
-
 def read_recipe_manifest(directory: Path) -> RecipeManifest:
     """Read and check ``recipe.yml`` of ``directory`` and the files it names.
 
@@ -334,7 +295,7 @@ def read_recipe_manifest(directory: Path) -> RecipeManifest:
     if not manifest_path.is_file():
         raise RecipeManifestError(f"the recipe directory {directory} has no {MANIFEST_FILE}")
     try:
-        document = _load_manifest_yaml(manifest_path.read_text(encoding="utf-8"))
+        document = yaml.load(manifest_path.read_text(encoding="utf-8"), Loader=MarkedSafeLoader)
     except yaml.MarkedYAMLError as exc:
         # The position and the problem only: PyYAML's own text quotes the source line, which can hold a secret.
         mark = exc.problem_mark

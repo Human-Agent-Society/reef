@@ -267,7 +267,9 @@ def test_load_config_reports_invalid_unquoted_yaml_date_as_config_error(tmp_path
     ("tagged_scalar", "secret", "expected_reason"),
     [
         ("!!float hunter2_secret", "hunter2_secret", "invalid float value"),
-        ("!!int token_secret_99", "token_secret_99", "invalid integer value"),
+        ("!!int token_secret_99", "token_secret_99", "invalid int value"),
+        ("!!bool maybe_secret", "maybe_secret", "invalid bool value"),
+        ("!!timestamp soon_secret", "soon_secret", "invalid timestamp value"),
     ],
 )
 def test_invalid_tagged_scalar_does_not_echo_value(tmp_path, tagged_scalar, secret, expected_reason):
