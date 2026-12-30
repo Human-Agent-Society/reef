@@ -356,6 +356,90 @@ def test_a_trajectory_of_records_keeps_each_response_metrics_on_its_agent_step()
 READ_CALL = {"id": "r1", "type": "function", "function": {"name": "read", "arguments": '{"path": "a.txt"}'}}
 
 
+def test_a_recorded_request_joins_its_text_parts_as_the_engine_prompt_does() -> None:
+    parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    later = {"role": "user", "content": "go on"}
+    payload = {
+        "messages": [{"role": "user", "content": parts}, {"role": "assistant", "content": parts}, later],
+        "response": {"choices": [{"message": {"role": "assistant", "content": parts}}]},
+    }
+    call = atif_call(payload)
+    assert call is not None
+    assert [step["message"] for step in folded_steps([*call.entries, *call.reply])] == [
+        "a\nb",
+        "a\nb",
+        "go on",
+        "ab",
+    ]
+
+
+@pytest.mark.parametrize(("resent", "is_same"), [("a\nb", True), ("ab", False)])
+def test_a_resent_message_is_the_same_only_when_the_model_reads_the_same_text(resent: str, is_same: bool) -> None:
+    parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    reply = {"role": "assistant", "content": "Yes"}
+    done = {"response": {"choices": [{"message": reply}]}}
+    payloads = (
+        {"messages": [{"role": "user", "content": parts}], **done},
+        {"messages": [{"role": "user", "content": resent}, reply, {"role": "user", "content": "More"}], **done},
+    )
+    records = [
+        AgentRecord(f"r{index}", "s", RequestType.INFERENCE, payload, float(index))
+        for index, payload in enumerate(payloads)
+    ]
+    read = [step["message"] for step in make_trajectory(records).trajectory["steps"] if step["source"] == "user"]
+    assert read == (["a\nb", "More"] if is_same else ["a\nb", resent, "More"])
+
+
+@pytest.mark.parametrize(
+    ("generated", "resent", "is_same"),
+    [
+        (["a", "b"], ["a", "b"], True),
+        (["a", "b"], "ab", True),
+        ("ab", ["ab"], True),
+        ("ab", ["a", "b"], False),
+    ],
+)
+def test_a_resent_reply_is_the_same_only_when_the_model_reads_it_so(
+    generated: str | list[str], resent: str | list[str], is_same: bool
+) -> None:
+    def message(content: str | list[str], **more: Any) -> dict[str, Any]:
+        parts = [{"type": "text", "text": text, **more} for text in content]
+        return {"role": "assistant", "content": content if isinstance(content, str) else parts}
+
+    question = {"role": "user", "content": "Go"}
+    # A client can mark the parts that it resends for the provider's cache.
+    history = [question, message(resent, cache_control={"type": "ephemeral"}), {"role": "user", "content": "More"}]
+    payloads = (
+        {"messages": [question], "response": {"choices": [{"message": message(generated)}]}},
+        {"messages": history, "response": {"choices": [{"message": {"role": "assistant", "content": "Done"}}]}},
+    )
+    records = [
+        AgentRecord(f"r{index}", "s", RequestType.INFERENCE, payload, float(index))
+        for index, payload in enumerate(payloads)
+    ]
+    said = [step["message"] for step in make_trajectory(records).trajectory["steps"] if step["source"] == "agent"]
+    assert said == (["ab", "Done"] if is_same else ["ab", "a\nb", "Done"])
+
+
+def test_a_recorded_tool_result_joins_its_text_parts_as_the_engine_prompt_does() -> None:
+    parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    payload = {
+        "messages": [
+            {"role": "user", "content": "Read"},
+            {"role": "assistant", "content": "", "tool_calls": [READ_CALL]},
+            {"role": "tool", "tool_call_id": "r1", "content": parts},
+            {"role": "tool", "tool_call_id": "unknown", "content": parts},
+        ],
+        "response": {"choices": [{"message": {"role": "assistant", "content": "Done"}}]},
+    }
+    call = atif_call(payload)
+    assert call is not None
+    steps = folded_steps([*call.entries, *call.reply])
+    assert steps[1]["observation"]["results"][0]["content"] == "a\nb"
+    assert steps[2]["message"] == "a\nb"
+    assert canonical_json(provider_payload(call)) == canonical_json(payload), "the record keeps the parts"
+
+
 def test_a_chat_reply_gives_its_reasoning_field_as_the_reasoning_of_its_step() -> None:
     # vLLM writes a reply's reasoning as ``reasoning``, not ``reasoning_content``.
     message = {"role": "assistant", "content": "", "reasoning": "Read it first", "tool_calls": [READ_CALL]}

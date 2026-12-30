@@ -38,10 +38,11 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def atif_form(value: Any, provider: str, *, system: bool = False) -> Any:
+def atif_form(value: Any, provider: str, *, system: bool = False, separator: str = "") -> Any:
     """The ATIF form of one request value or reply message (RFC #1300): its ATIF elements, without the patch that
     restores the raw value, with text-only content as one string. Two spellings of one message, such as a string and
-    one text part, or a part with ``cache_control``, have one form. A value that is no message stays as it is."""
+    one text part, or a part with ``cache_control``, have one form. A value that is no message stays as it is.
+    ``separator`` joins the text parts. The hashes of the store use none, so another one is for comparisons alone."""
     if system:
         elements = [step("system", atif_message(value))]
     elif isinstance(value, Mapping):
@@ -49,7 +50,10 @@ def atif_form(value: Any, provider: str, *, system: bool = False) -> Any:
     else:
         return value
     return [
-        {name: plain_message(item) if name in ("message", "content") else item for name, item in element.items()}
+        {
+            name: plain_message(item, separator) if name in ("message", "content") else item
+            for name, item in element.items()
+        }
         for element in elements
     ]
 
