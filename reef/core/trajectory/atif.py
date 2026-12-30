@@ -355,6 +355,14 @@ def said(messages: Iterable[Mapping[str, Any]], provider: str) -> tuple[str, lis
     return text, calls
 
 
+def holds_other_parts(message: Mapping[str, Any], provider: str) -> bool:
+    """Whether the agent's ``message`` holds content that is not text alone, such as an image. ``said`` leaves it out."""
+    return any(
+        element.get("source") == "agent" and not isinstance(element.get("message"), str | None)
+        for element in atif_form(message, provider)
+    )
+
+
 def resent_reply_length(
     following: Sequence[Mapping[str, Any]], replies: Sequence[Mapping[str, Any]], provider: str
 ) -> int:
@@ -363,8 +371,9 @@ def resent_reply_length(
     They resend it when their text is a prefix of the reply's text (but for white space at its end) and their tool
     calls are the reply's first ones. They end where they hold the whole reply, so that a later agent message is no
     part of it. A resend holds text or a tool call, unless the reply has neither: then one empty message resends it.
-    The other fields, such as reasoning, do not count, because a client can leave them out of a reply that it kept."""
-    if not replies:
+    The other fields, such as reasoning, do not count, because a client can leave them out of a reply that it kept.
+    A message with an image resends nothing here, because its text and tool calls do not tell it from another one."""
+    if not replies or any(holds_other_parts(message, provider) for message in replies):
         return 0
     whole_text, whole_calls = said(replies, provider)
     text = ""
@@ -373,6 +382,8 @@ def resent_reply_length(
     for message in following:
         if any(element.get("source") != "agent" for element in atif_form(message, provider)):
             break
+        if holds_other_parts(message, provider):
+            return 0
         more_text, more_calls = said([message], provider)
         text, calls = text + more_text, calls + more_calls
         if not whole_text.startswith(text.rstrip()) or whole_calls[: len(calls)] != calls:

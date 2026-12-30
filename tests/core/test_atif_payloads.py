@@ -547,6 +547,28 @@ def test_a_trajectory_holds_once_a_reply_that_another_agent_message_follows(cont
     assert [bool(step.get("is_copied_context")) for step in agent] == [False, True, False]
 
 
+def test_a_trajectory_keeps_an_agent_message_whose_image_differs_from_the_reply() -> None:
+    question = {"role": "user", "content": "Draw"}
+
+    def drawing(text: str, name: str) -> dict[str, Any]:
+        image = {"type": "image_url", "image_url": {"url": f"https://example.com/{name}.png"}}
+        return {"role": "assistant", "content": [{"type": "text", "text": text}, image]}
+
+    payloads = (
+        {"messages": [question], "response": {"choices": [{"message": drawing("First", "original")}]}},
+        {
+            "messages": [question, drawing("Second", "edited"), {"role": "user", "content": "More"}],
+            "response": {"choices": [{"message": {"role": "assistant", "content": "Done"}}]},
+        },
+    )
+    records = [
+        AgentRecord(f"r{index}", "s", RequestType.INFERENCE, payload, float(index))
+        for index, payload in enumerate(payloads)
+    ]
+    steps = json.dumps(make_trajectory(records).trajectory["steps"])
+    assert "original.png" in steps and "edited.png" in steps
+
+
 def test_a_trajectory_holds_once_each_item_of_a_responses_reply_that_the_agent_resends() -> None:
     question = {"type": "message", "role": "user", "content": "Patch"}
     output = [
