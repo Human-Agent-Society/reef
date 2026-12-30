@@ -337,13 +337,19 @@ READ_CALL = {"id": "r1", "type": "function", "function": {"name": "read", "argum
 
 def test_a_recorded_request_joins_its_text_parts_as_the_engine_prompt_does() -> None:
     parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    later = {"role": "user", "content": "go on"}
     payload = {
-        "messages": [{"role": "user", "content": parts}],
+        "messages": [{"role": "user", "content": parts}, {"role": "assistant", "content": parts}, later],
         "response": {"choices": [{"message": {"role": "assistant", "content": parts}}]},
     }
     call = atif_call(payload)
     assert call is not None
-    assert [step["message"] for step in folded_steps([*call.entries, *call.reply])] == ["a\nb", "ab"]
+    assert [step["message"] for step in folded_steps([*call.entries, *call.reply])] == [
+        "a\nb",
+        "a\nb",
+        "go on",
+        "ab",
+    ]
 
 
 def test_a_chat_reply_gives_its_reasoning_field_as_the_reasoning_of_its_step() -> None:

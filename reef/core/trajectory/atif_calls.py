@@ -320,13 +320,15 @@ def folded_steps(entries: Sequence[Sequence[Mapping[str, Any]]]) -> list[dict[st
     Each observation result joins the observation of the latest step that made its tool call. A result whose call
     no step made becomes a ``user`` step with its content, and keeps the result in ``extra.reef.observation``.
     A line break joins the text parts of a message that the model read, as the engine handlers join them for the prompt
-    (``reef.inference.chat.text_only_content``). Nothing joins the parts of the agent's own text.
+    (``reef.inference.chat.text_only_content``). An earlier reply in the request
+    counts too. Nothing joins the parts of the call's own reply.
     """
     steps: list[dict[str, Any]] = []
     for entry in entries:
         for element in entry:
             if "source" in element:
-                separator = "" if element["source"] == "agent" else "\n"
+                is_reply = element["source"] == "agent" and not element.get("is_copied_context")
+                separator = "" if is_reply else "\n"
                 message = plain_message(element["message"], separator)
                 steps.append({"step_id": len(steps) + 1, **element, "message": message})
                 continue
