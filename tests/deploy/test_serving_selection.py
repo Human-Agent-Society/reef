@@ -47,6 +47,7 @@ def test_without_settings_each_backend_serves_in_its_default_mode():
         {"inference_handler_factory": "reef.inference.engines.sglang.chat:SGLangInferenceHandler"},
         {"inference_handler_config": {"tool_call_parser": "qwen25"}},
         {"inference_prefix_sharing": True},
+        {"inference_max_loaded_adapters": 2},
         {"inference_max_loaded_adapters": 4},
     ],
 )
@@ -54,10 +55,27 @@ def test_any_engine_setting_selects_reefs_engines(setting):
     assert serving_mode(tinker(**setting), TinkerDeployment()) == ENGINES
 
 
+@pytest.mark.parametrize("mode", [None, TRAINER])
+def test_one_loaded_adapter_leaves_the_serving_as_it_is(mode):
+    settings = tinker(inference_serving=mode, inference_max_loaded_adapters=1)
+    assert serving_mode(settings, TinkerDeployment()) == TRAINER
+
+
+@pytest.mark.parametrize(("setting", "capacity"), [(None, 2), (1, 1), (2, 2)])
+def test_the_engines_keep_two_adapters_loaded_unless_the_deployment_sets_another_number(setting, capacity):
+    settings = slime(inference_backend="sglang", inference_max_loaded_adapters=setting)
+    assert serving_runtime_config(settings, SlimeDeployment(), ADAPTER)["adapter_capacity"] == capacity
+
+
 @pytest.mark.parametrize(
     ("settings", "backend", "message"),
     [
         (tinker(inference_serving=TRAINER, inference_num_gpus=2), TinkerDeployment(), "remove inference.num-gpus"),
+        (
+            tinker(inference_serving=TRAINER, inference_max_loaded_adapters=2),
+            TinkerDeployment(),
+            "remove inference.max-loaded-adapters",
+        ),
         (
             tinker(inference_serving=NONE, inference_max_loaded_adapters=3),
             TinkerDeployment(),
