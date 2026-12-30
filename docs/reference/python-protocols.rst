@@ -18,7 +18,7 @@ what the loss needs.
      - `Read one sample <#samples>`__
      - `TrajectorySample`_, `TaskSample`_
 
-The script of a recipe does not import this package. It uses ``reef_client.recipe`` (`Round script API
+The script of a recipe does not import this package. It uses ``reef_client.recipe`` (`Recipe script API
 <recipe-script-api.rst>`__). `What a script sets, and where the algorithm finds it`_ connects the two.
 
 The modules use only the Python standard library, so you can test an algorithm's decisions without a server, a model or

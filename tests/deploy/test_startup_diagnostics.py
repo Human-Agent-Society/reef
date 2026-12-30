@@ -19,23 +19,7 @@ from reef.inference.registry import RuntimeFactory
 
 
 @pytest.fixture
-def idle_stack(monkeypatch, clean_environment):
-    class Stack:
-        exit_code = 0
-
-        def __init__(self, config, services, run_dir, ready_timeout_default, config_path, source_root=None):
-            pass
-
-        def start(self):
-            pass
-
-        def block(self):
-            pass
-
-        def shutdown(self):
-            pass
-
-    monkeypatch.setattr(orchestrator, "_Stack", Stack)
+def idle_stack(monkeypatch, clean_environment, captured_stack):
     monkeypatch.setattr(orchestrator, "resolve_model_paths", lambda config: False)
 
 
@@ -89,7 +73,7 @@ class EnvRuntime(RuntimeFactory):
     def config_type(self):
         return EnvSettings
 
-    def __call__(self, config, model_path, recipe_config, environ):
+    def __call__(self, config, model_path, environ):
         raise NotImplementedError
 
 
@@ -191,7 +175,7 @@ class PortRuntime(RuntimeFactory):
     def config_type(self):
         return PortSettings
 
-    def __call__(self, config, model_path, recipe_config, environ):
+    def __call__(self, config, model_path, environ):
         raise NotImplementedError
 
 

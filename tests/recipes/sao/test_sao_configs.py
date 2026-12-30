@@ -103,27 +103,37 @@ EXAMPLE_DEPLOYMENTS = _discover_example_deployments()
 TUTORIAL_RECIPES = {"tutorials/tinker/serve.yaml": REPO_ROOT / "recipes" / "tttd" / "recipe"}
 
 
+def recipe_directory_of(config_path: Path) -> Path | None:
+    """The recipe directory that the example deployment ``config_path`` runs: the ``recipe/`` beside the ``examples/``
+    above it, or the one that ``TUTORIAL_RECIPES`` names. None: it runs none."""
+    return TUTORIAL_RECIPES.get(_config_id(config_path)) or next(
+        (parent / "recipe" for parent in config_path.parents if (parent / "recipe" / "recipe.yml").is_file()), None
+    )
+
+
+def run_config_of(config_path: Path) -> dict:
+    """The config that a user gives a run on the example deployment ``config_path``: ``config.json`` beside it
+    (``config-<name>.json`` for a ``serve-<name>.yaml`` that has its own), or an empty one without such a file."""
+    own_config = config_path.with_name(f"config{config_path.stem.removeprefix('serve')}.json")
+    run_config = own_config if own_config.is_file() else config_path.with_name("config.json")
+    return json.loads(run_config.read_text()) if run_config.is_file() else {}
+
+
 def job_parameters_of(config_path: Path) -> dict | None:
     """The parameters of the jobs that the example deployment ``config_path`` trains: the objective of
-    ``permissions.objectives`` and ``config.job_parameters`` of the recipe directory above it, whose rounds train with
-    them. The run's config is the manifest's config with ``config.json`` beside the deployment over it
-    (``config-<name>.json`` for a ``serve-<name>.yaml`` that has its own). A tutorial runs the recipe directory that
-    ``TUTORIAL_RECIPES`` names. None: the deployment has no recipe directory, or one that trains no weights.
+    ``permissions.objectives`` and ``config.job_parameters`` of its recipe directory, whose rounds train with them.
+    The run's config is the manifest's config with ``run_config_of`` over it. None: the deployment has no recipe
+    directory, or one that trains no weights.
     """
     from reef.core.recipe_rounds.manifest import read_recipe_manifest
 
-    # A cookbook recipe keeps its recipe directory in recipe/, beside the examples/ of its deployments.
-    directory = TUTORIAL_RECIPES.get(_config_id(config_path)) or next(
-        (parent / "recipe" for parent in config_path.parents if (parent / "recipe" / "recipe.yml").is_file()), None
-    )
+    directory = recipe_directory_of(config_path)
     if directory is None:
         return None
     manifest = read_recipe_manifest(directory)
     if manifest.target != "weights":
         return None
-    own_config = config_path.with_name(f"config{config_path.stem.removeprefix('serve')}.json")
-    run_config = own_config if own_config.is_file() else config_path.with_name("config.json")
-    config = {**manifest.config, **(json.loads(run_config.read_text()) if run_config.is_file() else {})}
+    config = {**manifest.config, **run_config_of(config_path)}
     (objective,) = manifest.permissions.objectives
     return {**config["job_parameters"], "objective": config.get("objective", objective)}
 
@@ -348,10 +358,12 @@ def _slime_tokens(config: dict, parameters: dict) -> tuple[list[str], str]:
     reference of its loss family (``loss_family_reference``)."""
     from reef.config.parsing import service_config_from_mapping
     from reef.execution.executor.arguments import native_arguments
-    from reef.train.slime_backend.arguments import slime_arguments
+    from reef.train.slime_backend.arguments import job_arguments, slime_arguments
     from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, teacher_options
     from reef.train.slime_backend.objectives import resolve_objective
     from reef.train.slime_backend.objectives.loss_families import loss_family_reference
+    from reef.train.slime_backend.parameters import SlimeJobParameters
+    from reef.train.slime_backend.settings import SlimeSettings
 
     settings = service_config_from_mapping(config)
     runtime = SlimeDeployment().component_config(asdict(settings))
@@ -363,7 +375,9 @@ def _slime_tokens(config: dict, parameters: dict) -> tuple[list[str], str]:
     # teacher's. The teacher's address reaches the
     # Reef server as an environment variable once its service is up.
     environ = {TEACHER_URL_ENV: "http://127.0.0.1:30010"}
-    arguments = [*slime_arguments(runtime["settings"]), *native_arguments(parameters.get("options", {}))]
+    deployed = SlimeSettings(tuple(slime_arguments(runtime["settings"])), {}, "auto", "reef")
+    # It refuses an option that the deployment sets too.
+    arguments = job_arguments(deployed, SlimeJobParameters.from_parameters(parameters).options)
     options = {**parameters.get("algorithm_options", {}), **teacher_options(runtime["settings"], environ)}
     flags = native_arguments({f"{loss_family}-{name}": value for name, value in options.items()})
     written = any(argument.startswith("--loss-type") for argument in arguments)
@@ -487,38 +501,36 @@ def test_cookbook_training_configs_are_discovered() -> None:
 
 
 @pytest.mark.unit
-def test_user_facing_example_deployments_are_discovered() -> None:
-    paths = {_config_id(path) for path in EXAMPLE_DEPLOYMENTS}
-    assert paths == {
-        "recipes/basic/examples/arithmetic/serve.yaml",
-        "recipes/beta/autoenvscaling/examples/tmax_seeds/serve-tinker.yaml",
-        "recipes/beta/autoenvscaling/examples/tmax_seeds/serve.yaml",
-        "recipes/beta/continual_envs/examples/terminalworld/serve.yaml",
-        "recipes/beta/coral/examples/serve.yaml",
-        "recipes/beta/spade/examples/tinker/serve.yaml",
-        "recipes/basic/examples/arithmetic/serve-sglang.yaml",
-        "recipes/minimal/examples/slime/serve.yaml",
-        "recipes/minimal/examples/tinker/serve.yaml",
-        "recipes/openclawrl/examples/openclawrl/serve.yaml",
-        "recipes/tttd/examples/guidance_ttt/serve.yaml",
-        "recipes/ace/examples/serve.yaml",
-        "recipes/gepa/examples/aime/serve.yaml",
-        "recipes/meta_harness/examples/pi/serve.yaml",
-        "recipes/beta/reefine/examples/configs/serve-demo.yaml",
-        "recipes/beta/reefine/examples/configs/serve.yaml",
-        "recipes/reasoning_bank/examples/serve.yaml",
-        "tutorials/tinker/serve.yaml",
-        "recipes/sao/examples/imo_answerbench/serve.yaml",
-        "recipes/sao/examples/imo_answerbench/serve-30b.yaml",
-        "recipes/sao/examples/imo_answerbench/serve-30b-multi.yaml",
-        "recipes/sao/examples/ceobench/serve.yaml",
-        "recipes/sdft/examples/quickstart/serve.yaml",
-        "recipes/sdft/examples/skill_stream/serve.yaml",
-        "recipes/sdpo/examples/sciknoweval/serve.yaml",
-        "recipes/opd/examples/math/serve.yaml",
-        "recipes/tttd/examples/tttd/serve.yaml",
-        "recipes/tttd/examples/tttd/serve-tinker.yaml",
-    }
+def test_a_training_config_is_a_user_facing_example_deployment() -> None:
+    # The two discoveries read a file in different ways: one reads the YAML, and one searches its text.
+    assert set(TRAINING_CONFIGS) < set(EXAMPLE_DEPLOYMENTS)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("config_path", EXAMPLE_DEPLOYMENTS, ids=_config_id)
+def test_the_config_of_an_example_has_only_the_keys_of_its_recipe(config_path: Path) -> None:
+    from reef.core.recipe_rounds.manifest import read_recipe_manifest
+
+    directory = recipe_directory_of(config_path)
+    # Reef refuses a run with another key.
+    assert run_config_of(config_path).keys() <= (read_recipe_manifest(directory).config.keys() if directory else set())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("config_path", TRAINING_CONFIGS, ids=_config_id)
+def test_a_job_of_a_slime_example_is_one_optimizer_step(config_path: Path) -> None:
+    from reef.core.recipe_rounds.manifest import read_recipe_manifest
+
+    config = {**read_recipe_manifest(recipe_directory_of(config_path)).config, **run_config_of(config_path)}
+    options = config["job_parameters"]["options"]
+    batch, repeats = int(options["rollout-batch-size"]), int(options.get("n-samples-per-prompt", 1))
+    if "groups_per_step" in config:
+        samples = config["groups_per_step"] * config["rollouts_per_group"]
+    elif "job_tasks" in config:
+        samples = config["job_tasks"] * repeats
+    else:
+        samples = config["job_samples"]
+    assert batch * repeats == int(options["global-batch-size"]) == samples
 
 
 @pytest.mark.unit

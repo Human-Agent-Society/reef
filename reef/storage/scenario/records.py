@@ -103,7 +103,7 @@ class RecordRetention:
 
 
 class RecordStore(ABC):
-    """Persist records independently of the stages that read them.
+    """Persist records independently of their readers.
 
     Reads are scoped to the supplied scenario. Record ids are
     unique across the store: retries with identical content are idempotent,
@@ -173,10 +173,6 @@ class RecordStore(ABC):
     @abstractmethod
     def count(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> int:
         """Count training-visible records by optional type and append sequence."""
-
-    def has_records(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> bool:
-        """Return whether at least one training-visible record matches the optional type and append sequence."""
-        return self.count(scenario, request_type=request_type, after_sequence=after_sequence) > 0
 
     @abstractmethod
     def last_sequence(self, scenario: str) -> int:

@@ -14,8 +14,8 @@ happen lazily in the first pre-train hook rather than at actor init: a
 colocated actor sleeps between the two with its process groups retired,
 and the backup walks the model through them.
 
-The pass is Slime's own ``forward_only`` over the teacher sequences the
-samples class built (the teacher's prompt ids followed by the student's response
+The pass is Slime's own ``forward_only`` over the teacher sequences of the
+samples (the teacher's prompt ids followed by the student's response
 ids verbatim), packed under the token budget. Its callback keeps, per sample,
 what the loss needs at every response position:
 
@@ -39,7 +39,7 @@ testable with CPU torch alone.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any
 
@@ -81,6 +81,16 @@ class TeacherWeights(ABC):
     @abstractmethod
     def switch_out(self, actor: Any) -> None:
         """Put the actor's weights back."""
+
+    def record_skipped_rollout(self, backed_up_weights: Callable[[str], Mapping[str, torch.Tensor]]) -> None:
+        """Record that no optimizer step updated the weights in the rollout that the actor just trained.
+
+        ``backed_up_weights`` gives the actor's backup of a tag (``weights_backuper.get``).
+
+        The actor calls it on its ``self_teacher``, after it backed up its weights and before the rollout is saved. By
+        default there is nothing to record: only a teacher that a new worker reads from a file needs it.
+        """
+        return
 
 
 class CurrentWeights(TeacherWeights):
@@ -285,7 +295,7 @@ def gather_teacher_log_probs(
         if tp_world > 1:
             dist.all_reduce(shard_sum, op=dist.ReduceOp.SUM, group=tp_group)
 
-        lse = row_max + shard_sum.log()
+        log_sum = shard_sum.log()
         rows_per_sample: list[torch.Tensor] = []
         cursor = 0
         for length in lengths:
@@ -295,7 +305,10 @@ def gather_teacher_log_probs(
                 pos = slice(cursor + local_start, cursor + local_end)
                 chunk = _tempered(flat[row_indices[pos]], args)
                 target[local_start:local_end].copy_(
-                    (chunk - lse[pos, None]).clamp_min(TEACHER_LOG_PROB_FLOOR).to(torch.float16).cpu()
+                    (chunk - row_max[pos, None] - log_sum[pos, None])
+                    .clamp_min(TEACHER_LOG_PROB_FLOOR)
+                    .to(torch.float16)
+                    .cpu()
                 )
             rows_per_sample.append(target)
             cursor += length
@@ -387,9 +400,7 @@ def gather_teacher_topk(
                 accum[0, pos] = (chunk - row_max[pos, None]).exp().sum(dim=-1)
             if tp_world > 1:
                 dist.all_reduce(accum, op=dist.ReduceOp.SUM, group=tp_group)
-            lse = row_max + accum[0].log()
-            top_lp = top_vals - lse[:, None]
-            sampled_lp = accum[1] - lse
+            raw_top, raw_sampled, shard_sum = top_vals, accum[1], accum[0]
         else:
             out_ids = torch.cat([selected.to(device=device, dtype=torch.long) for selected in topk_indices], dim=0)
             gather_ids = torch.cat([out_ids, all_sampled[:, None]], dim=-1)
@@ -411,9 +422,12 @@ def gather_teacher_topk(
                 reduced[pos, -1] = (chunk - row_max[pos, None]).exp().sum(dim=-1)
             if tp_world > 1:
                 dist.all_reduce(reduced, op=dist.ReduceOp.SUM, group=tp_group)
-            lse = row_max + reduced[:, -1].log()
-            top_lp = reduced[:, :-2] - lse[:, None]
-            sampled_lp = reduced[:, -2] - lse
+            raw_top, raw_sampled, shard_sum = reduced[:, :-2], reduced[:, -2], reduced[:, -1]
+
+        # The old policy must agree with the training pass even under a large common logit offset.
+        log_sum = shard_sum.log()
+        top_lp = raw_top - row_max[:, None] - log_sum[:, None]
+        sampled_lp = raw_sampled - row_max - log_sum
 
         ids_cpu = out_ids.cpu()
         top_lp_cpu = top_lp.cpu()

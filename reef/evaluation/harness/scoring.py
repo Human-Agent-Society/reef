@@ -1,6 +1,6 @@
 """How one harness run is scored, and what Reef keeps of a scored run.
 
-A deployment names its :class:`TaskScorer` in ``evolution.evaluation.scorer``.
+The objects of a harness job hold its :class:`TaskScorer` (``JobObjects.scorer``).
 :class:`VerifierRewardScorer` scores a Harbor task directory by its verifier's
 reward. :class:`ScoredRun` is one run as the evaluation keeps it, and
 :class:`FailureObservation` is why a run failed.
@@ -42,7 +42,7 @@ class TaskScorer(ConfiguredPlugin, ABC):
         """Override when scoring loads a local GPU model or needs cluster placement.
 
         API calls do not request local GPUs. GPU scorers must initialize their
-        model lazily in the allocated worker, not while the recipe is built.
+        model lazily in the allocated worker, not while the scorer is built.
         """
         return ExecutionRequirements()
 
@@ -92,7 +92,7 @@ def verifier_reward(task: str, result: TaskResult) -> float:
 
 
 class VerifierRewardScorer(TaskScorer):
-    """Score a run by its Harbor verifier's reward (:func:`verifier_reward`); for a task manifest evaluation."""
+    """Score a run by its Harbor verifier's reward (:func:`verifier_reward`), for tasks that are task directories."""
 
     def score(self, task: str, result: TaskResult) -> float:
         return verifier_reward(task, result)

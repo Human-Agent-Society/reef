@@ -18,9 +18,32 @@ command -v uv >/dev/null || { echo "run.sh: uv not found (pip install uv)" >&2; 
 docker info >/dev/null 2>&1 || { echo "run.sh: Docker is not running" >&2; exit 1; }
 [ -d "$SDPO_MODEL_PATH" ] \
     || { echo "run.sh: $SDPO_MODEL_PATH not found (hf download Qwen/Qwen3-8B)" >&2; exit 1; }
-mkdir -p "$SDPO_RUN_DIR"
-[ -f "$SDPO_RUN_DIR/token" ] || openssl rand -hex 16 > "$SDPO_RUN_DIR/token"
-export REEF_TOKEN="$(cat "$SDPO_RUN_DIR/token")"
+REEF_TOKEN="$(
+  set -e
+  umask 077
+  mkdir -p -m 700 -- "$SDPO_RUN_DIR"
+  CDPATH= cd -- "$SDPO_RUN_DIR/."
+  [[ -O . ]] || { echo "run.sh: run directory must be owned by the launcher user" >&2; exit 1; }
+  chmod 00700 .
+
+  if [[ ! -e token && ! -L token ]]; then
+    # Publish only a complete token, without replacing one made by another launch.
+    tmp_token="$(mktemp .token.XXXXXXXX)"
+    trap 'rm -f -- "$tmp_token"' EXIT
+    chmod 600 "$tmp_token"
+    openssl rand -hex 16 > "$tmp_token"
+    ln -T -- "$tmp_token" token 2>/dev/null || [[ -e token ]] \
+      || { echo "run.sh: could not publish the service token" >&2; exit 1; }
+  fi
+
+  [[ ! -L token && -f token && -O token ]] \
+    || { echo "run.sh: token must be a regular file owned by the launcher user" >&2; exit 1; }
+  chmod 600 token
+  token_value="$(cat token)"
+  [[ -n "$token_value" ]] || { echo "run.sh: service token is empty" >&2; exit 1; }
+  printf '%s' "$token_value"
+)"
+export REEF_TOKEN
 # The address of this host in a round's container. Docker on Linux does not give the default name to it.
 export SDPO_RECIPE_API_URL="${SDPO_RECIPE_API_URL:-http://host.docker.internal:$REEF_PORT}"
 # The stage calls Reef from inside the task container, not from this host.

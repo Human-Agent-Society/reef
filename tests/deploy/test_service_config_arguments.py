@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import fields
 from pathlib import Path
@@ -10,8 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from reef.cli import main as cli_main
-from reef.config.loading import interpolate_environment, load_config
+from reef.config.loading import interpolate_environment
 from reef.config.parsing import normalize_service_config, parse_service_arguments, service_config_from_mapping
 from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.core.errors import DeployConfigError
@@ -176,78 +174,6 @@ def test_invalid_public_values_report_the_field_without_echoing_values(name, val
     with pytest.raises(ValueError, match=re.escape(setting)) as caught:
         service_config_from_mapping({"reef": {name: value}})
     assert "secret-invalid-integer" not in str(caught.value)
-
-
-def test_launcher_passes_typed_cli_values_to_commands_and_child(tmp_path: Path, monkeypatch):
-    captured = {}
-
-    class StackStub:
-        exit_code = 0
-
-        def __init__(self, config, services, run_dir, ready_timeout_default, config_path, source_root=None):
-            captured["parent"] = config
-            captured["child"] = load_config(config_path)
-
-        def start(self):
-            pass
-
-        def block(self):
-            pass
-
-        def shutdown(self):
-            pass
-
-    path = tmp_path / "stack.yaml"
-    path.write_text(
-        yaml.safe_dump(
-            {
-                "reef": {"port": 9000, "tokens": ["old"], "run-dir": str(tmp_path / "run")},
-                "inference": {"upstream-url": "http://localhost:8000", "upstream-api-key": "old"},
-            }
-        )
-    )
-    monkeypatch.setattr(orchestrator, "_Stack", StackStub)
-    monkeypatch.setattr(orchestrator, "resolve_model_paths", lambda config: False)
-    with pytest.raises(SystemExit) as caught:
-        cli_main(
-            [
-                "serve",
-                "-c",
-                str(path),
-                "--reef.port",
-                "8123",
-                "--inference.upstream-api-key",
-                "001",
-                "--reef.tokens",
-                "[]",
-                "--reef.console-origins",
-                json.dumps(["http://127.0.0.1:3000"]),
-            ]
-        )
-    assert caught.value.code == 0
-    for config in captured.values():
-        settings = service_config_from_mapping(config)
-        assert settings.port == 8123
-        assert settings.upstream_api_key == "001"
-        assert settings.tokens == ()
-        assert settings.console_origins == ("http://127.0.0.1:3000",)
-
-
-def test_invalid_cli_setting_fails_before_download_or_spawn(tmp_path, monkeypatch, capsys):
-    def unexpected(*args, **kwargs):
-        pytest.fail("invalid settings reached a side effect")
-
-    monkeypatch.setattr(orchestrator, "resolve_model_paths", unexpected)
-    monkeypatch.setattr(orchestrator, "_Stack", unexpected)
-    path = tmp_path / "stack.yaml"
-    path.write_text("inference: {upstream-url: http://localhost:8000}\n")
-    with pytest.raises(SystemExit) as caught:
-        cli_main(["serve", "-c", str(path), "--reef.port", "credential-like-invalid-port"])
-    assert caught.value.code == 2
-    error = capsys.readouterr().err
-    assert "reef.port" in error
-    assert "credential-like-invalid-port" not in error
-    assert "Traceback" not in error
 
 
 def test_scenario_limits_and_idle_unload_are_reef_settings():

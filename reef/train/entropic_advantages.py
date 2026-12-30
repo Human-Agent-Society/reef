@@ -5,8 +5,8 @@ a job.
 (``reef.train.tinker_backend.objectives.tttd``) both call ``comparison_set_advantages`` once for each job, with the
 job's complete data. This module names no training backend and imports no torch.
 
-The advantage of a rollout is relative to the other rollouts of its comparison set, the group that the recipe's
-jobs class made (``reef.protocol.training.job_data.trajectory_groups``):
+The advantage of a rollout is relative to the other rollouts of its comparison set, the group that its
+``group_id`` names (``reef.protocol.training.job_data.trajectory_groups``):
 
 1. The weight of a rollout with reward ``r`` is ``exp(beta * r)``: a higher reward weighs more, and a larger
    ``beta`` moves more of the weight to the best rollouts.
@@ -23,6 +23,7 @@ fewer than ``MIN_COMPARED_ROLLOUTS`` rollouts has no such ``beta``, so its rollo
 from __future__ import annotations
 
 import math
+import sys
 from typing import Any
 
 from reef.core.trajectory.atif import trajectory_reward
@@ -36,11 +37,11 @@ MIN_COMPARED_ROLLOUTS = 3
 def adaptive_entropic_advantages(rewards: list[float]) -> tuple[tuple[float, ...], float]:
     """Return the reference TTT-Discover LOO advantages and solved beta.
 
-    This is a direct port of
+    This follows
     ``test-time-training/discover@6c40e82/ttt_discover/rl/train.py`` for
     ``adv_estimator == "entropic_adaptive_beta"``. Beta is selected so
-    ``KL(softmax(beta * rewards) || uniform) == log(2)`` using the same
-    expansion bound, 60 bisection iterations, stable reward shift, and
+    ``KL(softmax(beta * rewards) || uniform) == log(2)`` using the original
+    expansion bound, a scale-aware bracket, 60 bisection iterations, and
     leave-one-out normalizer.
 
     A group of two is refused. For unequal rewards its KL approaches ``log(2)`` only as beta tends to infinity.
@@ -59,52 +60,59 @@ def adaptive_entropic_advantages(rewards: list[float]) -> tuple[tuple[float, ...
     group_size = len(rewards)
     max_reward = max(rewards)
 
-    # 1. Solve beta: the value at which KL(softmax(beta * rewards) || uniform) is log(2). A group of one rollout
-    #    has no relative reward, and its beta is 0.
-    beta: float | None
-    if group_size < 2:
+    # Shift before multiplying to preserve small differences on a large common baseline. If opposite
+    # finite rewards overflow the subtraction, scale first. The two products then have opposite signs.
+    gaps = [value - max_reward for value in rewards]
+
+    def shifted_logits(scale: float) -> list[float]:
+        return [
+            scale * gap if math.isfinite(gap) else scale * value - scale * max_reward
+            for value, gap in zip(rewards, gaps, strict=True)
+        ]
+
+    log_group_size = math.log(group_size)
+
+    def estimated_kl(scale: float) -> float:
+        logits = shifted_logits(scale)
+        weights = [math.exp(logit) for logit in logits]
+        total = math.fsum(weights)
+        log_total = math.log(total)
+        # A zero mass contributes zero even if its logit is negative infinity.
+        return math.fsum(
+            weight / total * (logit - log_total + log_group_size)
+            for weight, logit in zip(weights, logits, strict=True)
+            if weight
+        )
+
+    # 1. Keep the original expansion limit for constant rewards and other groups below the target.
+    if group_size == 1:
         beta = 0.0
     else:
-        log_group_size = math.log(group_size)
-
-        def estimated_kl(beta_scalar: float) -> float:
-            logits = [beta_scalar * (r - max_reward) for r in rewards]
-            max_logit = max(logits)
-            exp_shifted = [math.exp(lg - max_logit) for lg in logits]
-            sum_exp = sum(exp_shifted)
-            log_sum_exp = math.log(sum_exp) + max_logit
-            kl = 0.0
-            for i in range(group_size):
-                prob = exp_shifted[i] / sum_exp
-                log_prob = logits[i] - log_sum_exp
-                kl += prob * (log_prob + log_group_size)
-            return kl
-
-        # Double the upper bound until the KL reaches log(2). When the KL stays below it up to ``beta_max``, as
-        # for a group of equal rewards, beta is the last bound.
         low, high = 0.0, 1.0
-        if estimated_kl(high) < delta:
-            while high < beta_max and estimated_kl(high) < delta:
-                high *= 2.0
-            beta = high if estimated_kl(high) < delta else None
-        else:
-            beta = None
-
-        # Else bisect between 0 and the upper bound.
-        if beta is None:
+        while high < beta_max and estimated_kl(high) < delta:
+            high *= 2.0
+        if estimated_kl(high) >= delta:
+            if high == 1.0 and estimated_kl(0.5) >= delta:
+                # Locate the root within a factor of two before spending the 60 bisections on precision.
+                # At 2**-1024 the span of finite binary64 rewards is below 2 in logit units. The KL
+                # is at most span**2 / 8, hence below log(2).
+                left, right = -sys.float_info.max_exp, 0
+                while right - left > 1:
+                    power = (left + right) // 2
+                    if estimated_kl(math.ldexp(1.0, power)) < delta:
+                        left = power
+                    else:
+                        right = power
+                high = math.ldexp(1.0, right)
             for _ in range(iterations):
                 midpoint = 0.5 * (low + high)
                 if estimated_kl(midpoint) < delta:
                     low = midpoint
                 else:
                     high = midpoint
-            beta = high
-
-    if beta is None:
-        raise RuntimeError("adaptive beta search did not produce a value")
-    # 2. The weight of each rollout, exp(beta * reward). The shift by the largest reward keeps the exponent at or
-    #    below 0.
-    exponentials = [math.exp(beta * (r - max_reward)) for r in rewards]
+        beta = high
+    # 2. Use the same shift for the leave-one-out weights.
+    exponentials = [math.exp(logit) for logit in shifted_logits(beta)]
     # 3. The leave-one-out normalizer of a rollout: the mean weight of the other rollouts of the group.
     if group_size == 1:
         normalizers = exponentials
@@ -145,8 +153,7 @@ def comparison_set_advantages(data: JobData) -> tuple[tuple[float, ...], dict[st
         advantages.extend(group_advantages)
         betas.append(beta)
     normalized = tuple(advantages)
-    # The jobs class leaves out constant-reward groups but keeps one when every group is constant; flag
-    # that job's data (its advantages carry no signal).
+    # Flag the data whose groups all have a constant reward: its advantages carry no signal.
     constant_groups = all(len({trajectory_reward(sample) for sample in group}) == 1 for group in comparison_sets)
     return normalized, {
         "advantages": normalized,

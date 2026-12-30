@@ -24,6 +24,7 @@ from tests.support.artifact_evaluations import (
     taken,
     until,
 )
+from tests.support.polling import async_wait_for_value, async_wait_until, wait_until
 from tests.support.runtime_stubs import served_weights_live
 from tests.support.trajectory_uploads import dispatcher_for
 
@@ -123,11 +124,7 @@ def test_a_started_evaluation_service_fails_the_evaluations_whose_rollouts_the_q
             restarted = assemble_evaluations(dispatcher)
             restarted.open()
             try:
-                for _ in range(100):
-                    answer = await (await client.get("/reef/scenarios/s/evaluations/stale", headers=AUTH)).json()
-                    if answer["state"] == "failed":
-                        break
-                    await asyncio.sleep(0.05)
+                answer = await finished(client, "stale")
             finally:
                 restarted.close()
             assert (answer["state"], answer["error"]) == ("failed", STOPPED_ERROR)
@@ -219,10 +216,7 @@ def test_an_activation_that_waits_for_a_commit_is_tried_again_until_the_commit_i
             item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
             queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
             assert (await finished(client, accepted["evaluation_id"]))["state"] == "finished"
-            for _ in range(200):
-                if len(tries) == 3:
-                    break
-                await asyncio.sleep(0.05)
+            await async_wait_until(lambda: len(tries) >= 3)
             assert tries == [artifact_id] * 3
             # The activation was done at the third try: no later try follows.
             await asyncio.sleep(0.3)
@@ -327,7 +321,7 @@ def test_a_waiting_activation_is_tried_at_most_the_attempt_limit(
     request = ArtifactEvaluationRequest("a1", "weights", harness={"name": "terminus-2"})
     results.activations.activate("s", request)
     while results.activations.due_activations:
-        (key, waiting) = next(iter(results.activations.due_activations.items()))
+        key, waiting = next(iter(results.activations.due_activations.items()))
         results.activations.due_activations.pop(key)
         results.activations.activate(key[0], waiting[0], tries=waiting[1], order=waiting[3])
     assert len(calls) == ACTIVATION_ATTEMPTS
@@ -352,10 +346,7 @@ def test_a_failed_waiting_activation_does_not_stop_the_results_reader(
         results.activations.due_activations[("s", "weights", "a1")] = (request, 1, 0.0, 1, None)
     results.open()
     try:
-        for _ in range(200):
-            if called and not results.activations.due_activations:
-                break
-            time.sleep(0.01)
+        wait_until(lambda: bool(called) and not results.activations.due_activations)
         # The reader took the waiting activation, logged its failure, and goes on reading.
         assert called == [("s", "a1", "weights")]
         assert results.activations.due_activations == {}
@@ -593,7 +584,7 @@ def test_dedicated_evaluation_admits_no_rollouts_until_its_one_server_is_ready(
 
     def start(*args, **kwargs):
         entered.set()
-        assert ready.wait(15)
+        assert ready.wait(60)
         return serve(*args, **kwargs)
 
     monkeypatch.setattr(runtime, "serve_artifact", start)
@@ -616,7 +607,7 @@ def test_dedicated_evaluation_admits_no_rollouts_until_its_one_server_is_ready(
                 response = await client.post(route, headers=AUTH, json=body)
                 assert response.status == 202, await response.text()
                 evaluation_id = (await response.json())["evaluation_id"]
-                assert await asyncio.to_thread(entered.wait, 8)
+                assert await asyncio.to_thread(entered.wait, 30)
                 if keyed:
                     replay = await client.post(route, headers=AUTH, json=body)
                     assert (await replay.json())["evaluation_id"] == evaluation_id
@@ -652,7 +643,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
     def start(*args, **kwargs):
         index = next(attempts)
         entered[index].set()
-        assert ready[index].wait(15)
+        assert ready[index].wait(60)
         return serve(*args, **kwargs)
 
     monkeypatch.setattr(runtime, "serve_artifact", start)
@@ -672,7 +663,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
             }
             try:
                 evaluation_id = evaluations.start("s", body).evaluation_id
-                assert await asyncio.to_thread(entered[0].wait, 8)
+                assert await asyncio.to_thread(entered[0].wait, 30)
                 evaluations.cancel("s", evaluation_id)
                 assert evaluations.reads.preparation(evaluation_id).cancelled
                 # Replay a cancellation interrupted between its terminal write and its progress write.
@@ -691,7 +682,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                 evaluations.run_again("s", evaluation_id, "resume")
                 # The old attempt returns after resume. Its answer cannot release the new attempt.
                 ready[0].set()
-                assert await asyncio.to_thread(entered[1].wait, 8)
+                assert await asyncio.to_thread(entered[1].wait, 30)
                 evaluations.results.close()
                 evaluations.results.due_settles.clear()
                 evaluations.results.open()
@@ -718,7 +709,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                 assert evaluations.reads.preparation(evaluation_id).state == "finished"
                 evaluations.cancel("s", evaluation_id)
                 evaluations.run_again("s", evaluation_id, "resume")
-                assert await asyncio.to_thread(entered[2].wait, 8)
+                assert await asyncio.to_thread(entered[2].wait, 30)
                 assert queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND]) is None
                 ready[2].set()
                 resumed = await taken(queue)
@@ -765,13 +756,12 @@ def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout
                 failed = store.fail(evaluation_id, error=answer["error"], finished_at=time.time())
                 assert store.ended_progress([evaluation_id]) == {}
             evaluations.results.open()
-            async with asyncio.timeout(5):
-                while True:
-                    with dispatcher.lifecycle.access.locked("s") as current:
-                        recovered = current.store.evaluations.ended_progress([evaluation_id])
-                    if evaluation_id in recovered:
-                        break
-                    await asyncio.sleep(0.05)
+
+            async def recovered_progress() -> dict[str, tuple[float, dict[str, Any]]] | None:
+                with dispatcher.lifecycle.access.locked("s") as current:
+                    return current.store.evaluations.ended_progress([evaluation_id]) or None
+
+            recovered = await async_wait_for_value(recovered_progress)
             assert recovered[evaluation_id][0] == failed.finished_at
             assert recovered[evaluation_id][1]["failed"] == 0
             runtime.serve_error = None

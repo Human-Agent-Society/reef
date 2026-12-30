@@ -17,7 +17,6 @@ from tests.support.polling import reef_server_url, wait_until
 
 import reef
 from reef.cli import main
-from reef.config.loading import load_config
 from reef.deploy import orchestrator
 
 
@@ -27,25 +26,7 @@ def isolated(tmp_path, monkeypatch, clean_environment):
 
 
 @pytest.mark.usefixtures("isolated")
-def test_a_local_backend_starts_only_reef_and_leaves_the_model_to_the_first_scenario(monkeypatch):
-    captured = {}
-
-    class Stack:
-        exit_code = 0
-
-        def __init__(self, config, services, run_dir, ready_timeout_default, config_path, source_root=None):
-            captured["config"] = load_config(config_path)
-
-        def start(self):
-            pass
-
-        def block(self):
-            pass
-
-        def shutdown(self):
-            pass
-
-    monkeypatch.setattr(orchestrator, "_Stack", Stack)
+def test_a_local_backend_starts_only_reef_and_leaves_the_model_to_the_first_scenario(captured_stack):
     with pytest.raises(SystemExit) as result:
         main(
             [
@@ -59,7 +40,7 @@ def test_a_local_backend_starts_only_reef_and_leaves_the_model_to_the_first_scen
             ]
         )
     assert result.value.code == 0
-    config = captured["config"]
+    config = captured_stack["config"]
     # The deployment starts no engine: the inference worker starts it with the first scenario's model.
     assert [process["name"] for process in config["processes"]] == ["reef"]
     runtime = config["reef"]["runtime"]
@@ -236,49 +217,6 @@ def test_managed_lifecycle_with_cpu_engine_standin(tmp_path, mode):
             with socket.socket() as check:
                 assert check.connect_ex(("127.0.0.1", int(engine["port"]))) != 0
     assert not (tmp_path / "reef.yaml").exists()
-
-
-def test_backend_definition_controls_launch_without_backend_specific_code(monkeypatch):
-    from reef.config.settings import ServiceSettings
-    from reef.deploy.inference import INFERENCE_COMMANDS, InferenceCommand, prepare_inference
-
-    monkeypatch.setitem(
-        INFERENCE_COMMANDS,
-        "example",
-        InferenceCommand(
-            command=(
-                "{python}",
-                "-m",
-                "example.engine",
-                "--model",
-                "{model_path}",
-                "--name",
-                "{served_model_name}",
-                "--parallel",
-                "{tensor_parallel_size}",
-            ),
-            health_path="/readyz",
-        ),
-    )
-    config = {"reef": {"inference_backend": "example"}}
-    settings = ServiceSettings(
-        inference_backend="example", tensor_parallel_size=2, inference_options={"max-tokens": 128}
-    )
-    prepare_inference(config, settings)
-    runtime = config["reef"]["runtime"]
-    # The runtime fills the model fields with the model of the first scenario that serves.
-    assert runtime["command"][1:] == [
-        "-m",
-        "example.engine",
-        "--model",
-        "{model_path}",
-        "--name",
-        "{served_model_name}",
-        "--parallel",
-        "2",
-        "--max-tokens=128",
-    ]
-    assert runtime["type"] == "local_engine" and runtime["health_path"] == "/readyz"
 
 
 def test_vllm_backend_launches_the_openai_server_with_native_options():

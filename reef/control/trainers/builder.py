@@ -8,25 +8,19 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from functools import partial
+from dataclasses import dataclass, field
 from typing import Any
 
 from reef.artifact.components import ScenarioComponents
-from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.job_loop import JobLoop
-from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.request_job_data import RequestInputs
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.trainers.training_slot import TrainingSlot
 from reef.core.components import RECORDS_COMPONENT
 from reef.observability.base import ExperimentLogger
-from reef.protocol.samples import SampleKind
-from reef.samples.service.records import ServiceRecordReader
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import ComponentTaskReads, ComponentTaskStorage, TaskReads, TaskStorage
-from reef.storage.scenario.data_service import DataServiceReads
 from reef.storage.scenario.records import RecordStore
-from reef.storage.scenario.samples import SampleListing, SampleStore, TrainerSamples
+from reef.storage.scenario.samples import SampleStore, TrainerSamples
 from reef.train.component import ScenarioRoot, TrainingComponent, component_root
 from reef.train.harness_backend.job_values import CommittedArtifacts, ComponentArtifacts
 
@@ -37,23 +31,18 @@ logger = logging.getLogger(__name__)
 class TrainerSpec:
     """What one trainer is built from, apart from its scenario.
 
-    Values: ``stages`` is the pipeline's stage classes and their configs. ``job_parameters`` is the parameters of
-    each job by the kind of its samples; None gives every kind empty parameters. ``component`` is the scenario
-    component that the trainer trains, None for a trainer that trains none.
+    Values: ``component`` is the scenario component that the trainer trains, None for a trainer that trains none.
+    ``inputs`` is what a training request of the component can name.
 
-    Live objects from their holder: ``job_component`` runs the trainer's jobs; None is a trainer that only reads
-    records. ``data_store`` keeps the data directory of each job; None keeps them in a temporary directory
-    (``JobLoop``).
-
-    A trainer with a job component runs in the training mode ``manual``: a job starts from a training request alone.
+    Live objects from their holder: ``job_component`` runs the trainer's jobs; None is a trainer that trains nothing.
+    ``data_store`` keeps the data directory of each job; None keeps them in a temporary directory (``JobLoop``).
 
     Purpose: the scenario factory makes one for each component that it trains
     (``reef.control.scenario.factory.request_trainer_specs``), and ``build_trainer`` builds the trainer.
     """
 
-    stages: PipelineSettings
-    job_parameters: Mapping[SampleKind, Mapping[str, Any]] | None = None
     component: str | None = None
+    inputs: RequestInputs = field(default_factory=RequestInputs)
     job_component: TrainingComponent | None = None
     data_store: DataStore | None = None
     #: Whether the trainer must start from the scenario's root. When it is false and the job component refuses the
@@ -84,10 +73,6 @@ def build_trainer(
     *,
     algorithm_state: Mapping[str, Any] | None = None,
     experiment_logger: ExperimentLogger | None = None,
-    task_storage: TaskStorage | None = None,
-    task_reads: TaskReads | None = None,
-    sample_listing: SampleListing | None = None,
-    data_service: DataServiceReads | None = None,
     artifacts: ComponentArtifacts | None = None,
     samples: TrainerSamples | None = None,
     root: ScenarioRoot | None = None,
@@ -98,11 +83,9 @@ def build_trainer(
 
     With ``spec.job_component``, the trainer submits jobs through a ``JobLoop`` on it, whose scenario component is the
     component of ``artifacts``, and a trainer with no ``algorithm_state`` starts from ``root``. Without it, the
-    trainer only reads records. Each job carries ``model``, the model that the scenario names, or None, and each
-    submission binds ``training_slot``, the process's training, to the scenario when it is given. ``records``,
-    ``task_storage``, ``task_reads`` and ``samples`` belong to the scenario's storage session (``Trainer.build``).
-
-    Raise ``PluginConfigError`` when a stage refuses its config.
+    trainer trains nothing. Each job carries ``model``, the model that the scenario names, or None, and each
+    submission binds ``training_slot``, the process's training, to the scenario when it is given. ``records`` and
+    ``samples`` belong to the scenario's storage session (``Trainer.build``).
     """
     if spec.job_component is None:
         job_loop = None
@@ -119,22 +102,12 @@ def build_trainer(
     return Trainer.build(
         scenario,
         records,
-        pipeline_factory=partial(TrainingPipeline.of, spec.stages),
         job_loop=job_loop,
+        inputs=spec.inputs,
         root=root,
-        job_parameters=spec.job_parameters,
         algorithm_state=algorithm_state,
         needs_root_start=spec.needs_root_start,
         experiment_logger=experiment_logger,
-        # A trainer without jobs has no mode of its own, and its jobs class (``NoJobData``) takes no request.
-        training_mode="auto" if job_loop is None else "manual",
-        task_storage=task_storage,
-        task_reads=task_reads,
-        sample_listing=sample_listing,
-        # A stage reads records again through the data service when the deployment names it.
-        record_reader=(
-            None if data_service is None else ServiceRecordReader(data_service.url, data_service.credentials, scenario)
-        ),
         samples=samples,
     )
 
@@ -169,10 +142,6 @@ def build_trainers(
     algorithm_states: Mapping[str, Mapping[str, Any] | None],
     trainer_keys: Mapping[str, str] | None = None,
     experiment_logger: ExperimentLogger | None = None,
-    task_storage: TaskStorage | None = None,
-    task_reads: TaskReads | None = None,
-    sample_listing: SampleListing | None = None,
-    data_service: DataServiceReads | None = None,
     artifacts: CommittedArtifacts | None = None,
     samples: SampleStore | None = None,
     root: ScenarioRoot | None = None,
@@ -192,14 +161,11 @@ def build_trainers(
 
     ``trainer_keys`` gives the key of each trainer in the scenario's stores, by component (``TrainerStores.key_of``).
     Without one, the key is the component's name with ``ComponentTrainerSpecs``, and ``""`` with one ``TrainerSpec``. A
-    trainer reads the samples of its key, and the task stores under ``<key>/``; with the key ``""``, the task stores
-    without a prefix.
+    trainer reads the samples of its key.
 
     ``components`` is what the scenario serves. ``algorithm_states`` holds each trainer's recovered state under its
-    component name; a trainer with none is new. ``records`` is the scenario's records, ``task_storage`` opens the
-    generated task stores of its session, ``task_reads`` opens their reads for the stages (``task_storage`` when
-    None), ``sample_listing`` lists its samples for the stages (``samples`` when None), ``data_service`` is where the
-    stages read records again (``ServiceRecordReader``; the trainer's stores when None), and ``samples`` is the samples that it trains on. ``artifacts`` reads the
+    component name; a trainer with none is new. ``records`` is the scenario's records, and
+    ``samples`` is the samples that it trains on. ``artifacts`` reads the
     scenario's committed snapshots, and ``root`` is its root snapshot, where a new trainer starts. ``model`` is the
     model that the scenario names, or None; each trainer's jobs carry it (``TrainingJob.model``). Each submission binds
     ``training_slot`` to the scenario when it is given (``JobLoop``). The scenario runs
@@ -222,12 +188,6 @@ def build_trainers(
                     records,
                     algorithm_state=algorithm_states.get(component),
                     experiment_logger=experiment_logger,
-                    task_storage=(
-                        task_storage if task_storage is None or not key else ComponentTaskStorage(task_storage, key)
-                    ),
-                    task_reads=task_reads if task_reads is None or not key else ComponentTaskReads(task_reads, key),
-                    sample_listing=sample_listing,
-                    data_service=data_service,
                     artifacts=None if artifacts is None else ComponentArtifacts(artifacts, component),
                     samples=None if samples is None else samples.for_trainer(key),
                     root=None if root is None else component_root(root, component),
@@ -247,10 +207,6 @@ def build_trainers(
         records,
         algorithm_state=algorithm_states.get(component),
         experiment_logger=experiment_logger,
-        task_storage=task_storage if task_storage is None or not key else ComponentTaskStorage(task_storage, key),
-        task_reads=task_reads if task_reads is None or not key else ComponentTaskReads(task_reads, key),
-        sample_listing=sample_listing,
-        data_service=data_service,
         artifacts=None if artifacts is None else ComponentArtifacts(artifacts, component),
         samples=None if samples is None else samples.for_trainer(key),
         root=(

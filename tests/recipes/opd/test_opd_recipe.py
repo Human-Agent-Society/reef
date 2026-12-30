@@ -7,14 +7,12 @@ math example (``recipes/opd/examples/math/config.json``).
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, accept_reports, registered_trajectories, run_round
 
-from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.trajectory.rendering import TeacherRequest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -64,25 +62,3 @@ def test_a_report_that_cannot_train_is_left_out(reef: ServedReef, tmp_path: Path
         "i1": 0.0,
     }
     assert len(reef.wait_for_job().samples) == 2
-
-
-@pytest.mark.unit
-def test_the_recipe_directory_reads_as_reef_reads_it_and_takes_the_config_of_the_example() -> None:
-    manifest = read_recipe_manifest(RECIPE)
-    assert (manifest.name, manifest.target, str(manifest.src.entry), manifest.tests) == (
-        "opd",
-        "weights",
-        "src/run.py",
-        None,
-    )
-    assert manifest.permissions.actions == frozenset({"register_set", "train"})
-    assert manifest.permissions.objectives == ("opd",)
-    assert 'reef-client>=0.13"' in (RECIPE / "environment" / "Dockerfile").read_text()
-    # Without algorithm_options, a job gets the opd algorithm's defaults: the method's options.
-    assert manifest.config["job_parameters"] == {}
-    example = json.loads((MATH / "config.json").read_text())
-    assert set(example) <= set(manifest.config)
-    assert set(example["job_parameters"]) == {"options"}
-    # One job is one optimizer step of the example's batch.
-    assert example["job_samples"] == manifest.config["job_samples"]
-    assert example["job_samples"] == example["job_parameters"]["options"]["global-batch-size"]

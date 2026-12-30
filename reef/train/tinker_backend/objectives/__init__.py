@@ -5,7 +5,7 @@ inputs. ``losses`` holds the built-in losses, ``group_mean_baseline`` the built-
 group's mean reward, and ``tttd`` the built-in TTT-Discover algorithm.
 
 A job's ``objective`` names the ``TinkerAlgorithm`` that trains the job, which is also the job's loss: the built-in
-name ``sft``, ``group_mean_baseline`` or ``tttd``, or the ``package.module:Name`` reference of a class, such as a recipe's algorithm
+name ``sft``, ``group_mean_baseline`` or ``tttd``, or the ``package.module:Name`` reference of another class
 (``resolve_objective``). This module imports no Tinker SDK.
 """
 
@@ -21,7 +21,7 @@ from reef.train.tinker_backend.objectives.group_mean_baseline import GroupMeanBa
 from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss
 from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 
-#: The built-in algorithms that a job names, as references. ``importance_sampling`` is no job's name: a recipe's
+#: The built-in algorithms that a job names, as references. ``importance_sampling`` is no job's name: an
 #: algorithm subclasses ``ImportanceSamplingLoss`` and gives its own name.
 BUILTIN_ALGORITHMS: Mapping[str, str] = MappingProxyType(
     {

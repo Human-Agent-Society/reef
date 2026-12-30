@@ -17,7 +17,7 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.deploy.server import startup as assembly
-from reef.deploy.server.startup_recipes import deployment_objects
+from reef.deploy.server.startup_objects import deployment_objects
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -115,20 +115,20 @@ def test_a_deployment_takes_its_configured_runtime_and_refuses_a_training_compon
     class RuntimeBuilder(RuntimeFactory):
         kind = "injected"
 
-        def __call__(self, config, model_path, recipe_config, environ):
+        def __call__(self, config, model_path, environ):
             runtimes.append(OwnedRuntime(events))
             return runtimes[-1]
 
     class ComponentBuilder(RuntimeFactory):
         kind = "component"
 
-        def __call__(self, config, model_path, recipe_config, environ):
+        def __call__(self, config, model_path, environ):
             return OwnedComponent(events)
 
-    from reef.deploy.server import startup_recipes
+    from reef.deploy.server import startup_objects
 
     registry = RuntimeRegistry({"injected": RuntimeBuilder(), "component": ComponentBuilder()})
-    monkeypatch.setattr(startup_recipes, "RuntimeRegistry", lambda: registry)
+    monkeypatch.setattr(startup_objects, "RuntimeRegistry", lambda: registry)
 
     def settings(runtime_type):
         return service_config_from_mapping(

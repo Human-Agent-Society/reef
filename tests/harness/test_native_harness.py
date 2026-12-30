@@ -43,7 +43,7 @@ from reef.evaluation.harness.policy import ComparePolicy, NoEvaluationPolicy
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.seatbelt import SeatbeltExecutor
-from reef.harness.adapters import available_adapters, get_adapter
+from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import RenderError
 from reef.harness.runners.native import (
     _DEFAULTS,
@@ -225,45 +225,6 @@ def problems(files, descriptor=NATIVE) -> tuple[str, ...]:
     return validate_tree(HarnessTree(files), descriptor).problems
 
 
-def test_native_adapter_is_bundled_and_renders_tool_files_as_written() -> None:
-    assert "native" in available_adapters()
-    assert NATIVE.binary == "reef-native" and NATIVE.trajectory_format == "native-jsonl"
-    # The session directory is the one path the sandbox opens, so the loop can write its log inside the jail.
-    assert NATIVE.writable_paths == ("native", "native/sessions") and NATIVE.trajectory_path == "native/sessions"
-    files = render_tree(HarnessTree({"rules.md": "Be brief.", **TOOL, **HOOK}), NATIVE)
-    module = files["native/tools/shout.py"]
-    assert module == TOOL["native/tools/shout.py"]
-    assert "NAME = 'shout'" in module and "PARAMETERS = {" in module and "def run(args, workdir):" in module
-    # The declaration constants come after the code, so the declared values are what the module ends with.
-    assert (
-        files["native/hooks/echo.py"]
-        == "def listen(payload, next):\n    return next()\n\nNAME = 'echo'\nEVENT = 'pre_step'\n"
-    )
-    assert files["native/RULES.md"] == "Be brief.\n"
-    assert type(reader_for("native-jsonl")).__name__ == "NativeSessionReader"
-
-
-def test_native_tool_is_optional_per_adapter_and_validated() -> None:
-    with pytest.raises(RenderError, match="is not a path of the pi harness tree"):
-        render_tree(HarnessTree(TOOL), get_adapter("pi"))
-    assert problems(TOOL) == ()
-    (inline,) = problems(native_tool("shout", f"KEY = 'sk-476-TOOL-KEY-0123456789abcdef'\n{SHOUT_CODE}"))
-    assert inline.startswith("native/tools/shout.py: the file carries an inline credential")
-    (broken,) = problems(native_tool("shout", "def run(args, workdir)\n    return 1\n"))
-    assert broken.startswith("native/tools/shout.py: the module does not compile")
-
-
-def test_native_hook_is_optional_per_adapter_and_validated() -> None:
-    with pytest.raises(RenderError, match="is not a path of the pi harness tree"):
-        render_tree(HarnessTree(HOOK), get_adapter("pi"))
-    assert problems(HOOK) == ()
-    (broken,) = problems(native_hook("echo", "pre_step", "def listen(:\n"))
-    assert broken.startswith("native/hooks/echo.py: the module does not compile")
-    # A lone surrogate survives JSON but cannot be written as UTF-8, so no tree holds it.
-    with pytest.raises(ValueError, match="must be UTF-8 encodable"):
-        HarnessTree(native_hook("echo", "pre_step", "X = '\udc80'\ndef listen(payload, next):\n    return next()\n"))
-
-
 @pytest.mark.parametrize(
     "files",
     [
@@ -271,6 +232,8 @@ def test_native_hook_is_optional_per_adapter_and_validated() -> None:
             native_hook("echo", "tool_router", "def listen(payload, next):\n    return next()\n"), id="event"
         ),
         pytest.param(native_hook("echo", "pre_step", "X = 1\n"), id="no-listen"),
+        pytest.param(native_hook("echo", "pre_step", "def listen(:\n"), id="hook-syntax"),
+        pytest.param(native_tool("shout", "def run(args, workdir)\n    return 1\n"), id="tool-syntax"),
         pytest.param(native_tool("shout", "def helper(args, workdir):\n    return 1\n"), id="no-run"),
         pytest.param({"native/tools/shout.py": f"{SHOUT_CODE}\nNAME = str(1)\n"}, id="name-not-a-literal"),
         pytest.param(native_tool("shout", SHOUT_CODE, capabilities=["fly"]), id="capability"),
@@ -1693,7 +1656,7 @@ def test_from_root_reads_the_rendered_files(tmp_path: Path) -> None:
 
 def test_a_tool_file_that_cannot_load_ends_the_run_naming_the_file(tmp_path: Path, fake_model) -> None:
     broken = native_tool("broken", "def helper(args, workdir):\n    return 1\n", description="defines no run")
-    result = _run(tmp_path, fake_model, {**NATIVE_SEED_TOOLS, **broken})
+    result = loop_turn(tmp_path, rendered(fake_model, {**NATIVE_SEED_TOOLS, **broken}))
     assert result.exit_code == 1 and [e["type"] for e in result.trajectory] == ["session", "turn/start", "turn/end"]
     error = result.trajectory[-1]["data"]["reason"]["error"]
     assert error == {"code": "LOAD_ERROR", "message": "no top level statement of broken.py binds run(args, workdir)"}

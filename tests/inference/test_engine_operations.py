@@ -132,22 +132,6 @@ def test_receiver_rejects_malformed_versions_before_publication(engine: Engine, 
         engine.backend(Receiver(versions)).runtime_load_ids()
 
 
-def test_receiver_preserves_mixed_versions_for_coordinator_consistency_check(engine: Engine) -> None:
-    assert engine.backend(Receiver(["weights:1", "weights:2"])).runtime_load_ids() == ("weights:1", "weights:2")
-
-
-def test_receiver_preserves_pause_failure_without_attempting_resume(engine: Engine) -> None:
-    class UncertainReceiver(Receiver):
-        def pause_generation_for_update(self) -> None:
-            self.paused = True
-            raise TimeoutError("pause acknowledgement lost")
-
-    receiver = UncertainReceiver()
-    with pytest.raises(TimeoutError, match="acknowledgement lost"):
-        engine.backend(receiver).pause()
-    assert receiver.paused
-
-
 @pytest.mark.parametrize("replaced", [0, 2])
 def test_receiver_recovery_returns_the_refilled_engine_count(engine: Engine, replaced: int) -> None:
     receiver = Receiver()

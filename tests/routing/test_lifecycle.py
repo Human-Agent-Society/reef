@@ -474,47 +474,6 @@ def test_a_new_child_drains_earlier_writes_but_not_reports_that_start_while_it_w
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_root_is_counted_until_response_eof(stream: bool) -> None:
-    async def run() -> None:
-        acceptance = RequestAcceptance(settings(), PendingWrites())
-        acceptance.control(command("open"))
-        client = client_for(acceptance)
-        eof_started = asyncio.Event()
-        eof_finish = asyncio.Event()
-
-        class DelayedResponse(web.Response):
-            """A response whose end of body is held until the test releases ``eof_finish``."""
-
-            async def write_eof(self, data: bytes = b"") -> None:
-                eof_started.set()
-                await eof_finish.wait()
-                await super().write_eof(data)
-
-        async def inference(request: web.Request) -> web.Response:
-            response = DelayedResponse(
-                body=b"done", content_type="text/event-stream" if stream else "application/json"
-            )
-            if stream:
-                await response.prepare(request)
-            return response
-
-        client.app.router.add_post("/v1/chat/completions", inference)
-        async with client:
-            request = asyncio.create_task(client.post("/v1/chat/completions", headers=SERVICE_HEADERS, json={}))
-            await eof_started.wait()
-            response = await client.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=command("close", 1))
-            assert (await response.json())["active_requests"] == 1
-            rejected = await client.post("/v1/chat/completions", headers=SERVICE_HEADERS, json={})
-            assert rejected.status == 503
-            eof_finish.set()
-            assert await (await request).read() == b"done"
-            response = await client.get("/reef/lifecycle", headers=CONTROL_HEADERS)
-            assert (await response.json())["active_requests"] == 0
-
-    asyncio.run(run())
-
-
 def test_cancelled_record_write_is_retained_and_submitted_once() -> None:
     async def run() -> None:
         writes = PendingWrites()

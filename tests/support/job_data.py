@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import hashlib
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from threading import Event
+from typing import Any
 
+from reef.control.trainers.job_loop import JobCommit, JobLoop, JobLoopState
+from reef.control.trainers.request_job_data import WrittenRequest
+from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import Sample, TaskFiles, TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.job_data import JobDataRef, SampleBatches
@@ -65,3 +71,22 @@ class FixedBatches(SampleBatches):
         self.read_order.append(index)
         self.read[index].set()
         return self.batches[index]
+
+
+def content_job_id(backend: str, start: str, data_identity: object, parameters: Mapping[str, Any]) -> str:
+    """An ID for a job without a request: equal content gives equal IDs."""
+    content = {"backend": backend, "start": start, "data": data_identity, "parameters": dict(parameters)}
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+
+
+def submit_data(
+    loop: JobLoop, state: JobLoopState, data: JobData, parameters: Mapping[str, Any], **named: str
+) -> JobCommit:
+    """Submit the job of ``data`` through ``loop``, which writes ``data`` to its store as a trainer does."""
+    request = data.request
+    assert isinstance(request, TrainingRequest)
+
+    def write(asked: TrainingRequest) -> WrittenRequest:
+        return WrittenRequest(asked, asked.samples, (), loop.data_store.job_directories.write(data))
+
+    return loop.submit(state, request, parameters, write, **named)

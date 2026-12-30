@@ -40,9 +40,9 @@ class SdftAlgorithm(DistillAlgorithm):
     """The ``sdft`` algorithm: a per-token divergence between the model and its self-teacher.
 
     Values: the attributes of ``DistillAlgorithm``; ``name`` is ``sdft`` and the settings are ``SdftSettings``.
-    ``before_train`` and ``loss`` name the two functions of ``worker.py``. A job trains its data once: the teacher
-    is the policy at the start of the job, so a second pass over the data would distil a teacher that the first
-    pass already moved away from.
+    ``before_train`` and ``loss`` name the two functions of ``worker.py``. The workers keep the self-teacher from
+    one job to the next. A job trains its data once: the teacher scores the samples of a training call before the
+    call's first optimizer step, so a second pass over the data would distil old scores.
     Purpose: a job's ``objective`` parameter ``sdft`` selects it (``BUILTIN_ALGORITHMS``). Each worker imports the
     two functions when it starts.
     """

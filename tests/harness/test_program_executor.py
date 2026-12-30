@@ -368,15 +368,6 @@ def test_host_sandbox_follows_the_platform(monkeypatch, platform: str, sandbox: 
     assert host_sandbox() is sandbox
 
 
-def test_build_executor_selects_seatbelt_on_macos(monkeypatch) -> None:
-    monkeypatch.setattr("reef.execution.sandbox.config.host_sandbox", lambda: SeatbeltExecutor)
-    monkeypatch.setattr(SeatbeltExecutor, "preflight", lambda self: None)
-    executor = build_executor({"provider": "host", "egress_hosts": ["127.0.0.1:8000"], "limits": {"cpu_seconds": 30}})
-    assert isinstance(executor, SeatbeltExecutor)
-    assert executor.egress_hosts == ("127.0.0.1:8000",)
-    assert executor.limits == SandboxLimits(cpu_seconds=30)
-
-
 def test_seatbelt_preflight_fails_fast_without_sandbox_exec(monkeypatch) -> None:
     monkeypatch.setattr("reef.execution.sandbox.seatbelt.shutil.which", lambda name: None)
     with pytest.raises(SandboxUnavailableError, match="requires sandbox-exec"):
@@ -487,3 +478,31 @@ for port in ({allowed_port}, {blocked_port}):
     assert outcome.exit_code == 0, outcome.stderr
     expected = ["open", "closed"] if network == "isolated" else ["closed", "closed"]
     assert outcome.stdout.split() == expected
+
+
+@pytest.mark.unit
+def test_an_isolated_sandbox_runs_the_jail_under_pasta_with_every_forward_named(tmp_path) -> None:
+    executor = BwrapExecutor(network="isolated", forward_ports=(4123,))
+    argv = executor.bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path / "workspace", env={})
+    separator = argv.index("--")
+    assert argv[:separator] == [
+        "pasta",
+        "--config-net",
+        "--no-map-gw",
+        "--quiet",
+        "-t",
+        "none",
+        "-u",
+        "none",
+        "-T",
+        "4123",
+        "-U",
+        "none",
+    ]
+    assert argv[separator + 1] == "bwrap" and "--unshare-net" not in argv
+    assert "--unshare-net" in BwrapExecutor().bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path, env={})
+    # A run's session adds its ports to the isolated network's; the default network already reaches the host.
+    session = executor.open_session(forward_ports=(4124,), timeout_s=60)
+    assert isinstance(session, BwrapExecutor) and session.forward_ports == (4123, 4124)
+    assert executor.open_session(forward_ports=(4123,), timeout_s=60) is executor
+    assert BwrapExecutor().open_session(forward_ports=(4124,), timeout_s=60) == BwrapExecutor()

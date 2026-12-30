@@ -22,9 +22,6 @@ class Receiver(InferenceService):
     def start(self, resources):
         raise RuntimeError("factory construction must not allocate")
 
-    def prepare_weight_transfer(self, connection):
-        pass
-
     def backend(self, connection):
         return self
 

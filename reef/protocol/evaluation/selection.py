@@ -52,17 +52,16 @@ class VersionScores:
 
 
 class Evaluation(ABC):
-    """The base class of a recipe's ``evaluation``: decides whether Reef accepts a version that training made.
+    """The base class of the rules that decide whether Reef accepts a version that training made.
 
     Values: ``sides`` names the versions whose scores the decision reads, a start of ``EVALUATION_SIDES``.
     ``("candidate",)``, the default, is the new version. ``("candidate", "current")`` adds the version that the new
     one would replace, on the same tasks. ``()`` is a decision without scores: no evaluation task runs.
     Operations: ``accepts(scores)`` is true when Reef accepts the version. ``scores`` holds the sides that the
     class names, and the method decides from it alone.
-    Purpose: a recipe names a subclass in its attribute ``evaluation``, and Reef builds the class without
-    arguments. For a weight recipe, an accepted version serves; Reef scores the new version on the scenario's
-    evaluation tasks (``artifact_evaluation``), and only the candidate side exists. For a harness recipe, an
-    accepted tree is kept as a new version; the job scores the sides on the tasks of ``evolution.evaluation``.
+    Purpose: an activation rule decides whether an accepted version serves: Reef scores the version on the scenario's
+    evaluation tasks (``artifact_evaluation``), and only the candidate side exists. A publication policy decides
+    whether a harness job keeps its tree: the job scores the sides on its evaluation tasks.
     ``ActivationRule`` and the publication policies of ``reef.evaluation.harness`` are the subclasses that Reef has.
     """
 

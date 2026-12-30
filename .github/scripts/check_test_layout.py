@@ -23,18 +23,18 @@ TEST_DIRECTORIES = {
     "observability": "experiment tracking and traces",
     "packaging": "installed-package verification",
     "plugin_contracts": "plugin boundaries",
-    "recipe": "shared recipe contracts and the built-in recipes from reef/control/recipe/",
+    "recipe": "the runs and the rounds of recipe directories, from reef/control/recipe/",
     "recipes": "tests/recipes/<recipe>/: a cookbook recipe and its examples, also for a beta recipe",
     "reef_client": "the separate reef_client package",
     "routing": "the Semantic Router integration: policy, lifecycle, and the routing deployment",
-    "samples": "the samples classes of the training pipeline and the generated tasks",
+    "samples": "the samples that Reef makes from recorded calls",
     "sandbox": "execution in a sandbox: environment contracts, isolation, file transfer, and cleanup",
     "slime_backend": "contracts of the Slime training backend",
     "smoke": "opt-in runs against real harnesses and external services",
     "spindle_backend": "contracts of the Spindle training backend",
     "storage": "record persistence",
     "tinker_backend": "contracts of the Tinker training backend",
-    "train": "the training pipeline, for every backend",
+    "train": "training requests, jobs and components, for every backend",
 }
 
 

@@ -7,6 +7,7 @@ import io
 import json
 import runpy
 import sys
+import time
 import tomllib
 import urllib.request
 from pathlib import Path
@@ -184,6 +185,10 @@ def test_reef_eval_entrypoint_dispatches_the_documented_workload(
 
         monkeypatch.setenv("REEF_TOKEN", "test-token")
         monkeypatch.setattr(urllib.request, "urlopen", _training_steps)
+        # The entrypoint polls every 10 seconds: a sleep moves the clock and does not wait.
+        now = [time.time()]
+        monkeypatch.setattr(time, "time", lambda: now[0])
+        monkeypatch.setattr(time, "sleep", lambda seconds: now.append(now.pop() + seconds))
 
     # Match a fresh script process while restoring other examples' modules
     # after this run. Adding the script directory alone leaves cached imports.

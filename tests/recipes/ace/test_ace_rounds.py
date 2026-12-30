@@ -9,7 +9,6 @@ retention removed.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -459,25 +458,6 @@ def test_the_rounds_ask_write_and_remember_the_expected_jobs(
         assert (record.candidates == ()) == (ace.serving() == served) == (set(replies) == {"no lesson"})
 
 
-@pytest.mark.unit
-def test_the_recipe_has_its_prompts_and_its_defaults() -> None:
-    digests = {
-        "reflector.md": "3c3c054b7b17bb724ccf62b98b2b75f595346bafea72e175ff965e9ed70662bc",
-        "curator.md": "d5ed0616cb7325769041ca894cc5fbdfb25e747e7862c6b391bbb0dc0ce23065",
-    }
-    for name, digest in digests.items():
-        assert hashlib.sha256((RECIPE / "src" / "prompts" / name).read_bytes()).hexdigest() == digest
-    config = read_recipe_manifest(RECIPE).config
-    assert config["sections"] == [
-        "Strategies and insights",
-        "Code and commands",
-        "Common mistakes to avoid",
-        "Others",
-    ]
-    assert (config["max_bullets"], config["prune_margin"], config["max_traces_per_step"]) == (100, 2, 0)
-    assert f"{config['base_rules']}\n" == BASE_RULES
-
-
 @pytest.mark.integration
 def test_an_empty_harness_without_base_rules_waits_for_its_first_run(rounds: Callable[..., AceRounds]) -> None:
     ace = rounds(job_samples=2)
@@ -667,20 +647,6 @@ def test_a_harness_without_rules_gets_the_base_rules_also_after_a_lost_attempt(
     ace.accept(*session("a", "First."))
     ace.passed(reflection(), curation("From a."))
     assert ace.rules().startswith(BASE_RULES) and "From a." in ace.rules()
-
-
-@pytest.mark.integration
-def test_the_base_rules_come_again_after_a_version_that_was_not_put_in_service(
-    rounds: Callable[..., AceRounds],
-) -> None:
-    ace = rounds(base_rules=BASE_RULES)
-    # A person activates another harness without rules while the first round runs, so the version of the round is kept.
-    kept = ace.round(meanwhile=lambda: activate_files(ace, WITHOUT_RULES))
-    assert kept is not None and kept.stage == "decided" and ace.tree() == WITHOUT_RULES
-    ace.accept(*session("a", "First."))
-    ace.passed(reflection(), curation("From a."))
-    assert ace.rules().startswith(BASE_RULES) and "From a." in ace.rules()
-    assert ace.tree().items() >= WITHOUT_RULES.items()
 
 
 def refuse_imports(patch: pytest.MonkeyPatch) -> None:

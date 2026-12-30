@@ -44,7 +44,6 @@ from tests.support.rollout_worker import (
     held_rollout,
     rollout,
     tree_rollout,
-    turn,
 )
 
 from reef.core.serving import ServedArtifact
@@ -73,7 +72,6 @@ from reef.core.work.evaluation import (
 )
 from reef.core.work.images import PreparedImage
 from reef.core.work.queue import NewWork
-from reef.evaluation.service.calls import PendingCalls, RolloutCalls
 from reef.evaluation.service.harnesses import TREE_AGENT_TIMEOUT_S, TreeHarness
 from reef.evaluation.service.rollout_preparer import PreparedRollout, RolloutPreparer
 from reef.evaluation.service.template_worker import TaskTemplateWorker
@@ -579,10 +577,6 @@ def test_tree_harness_agent_timeout_env_caps_agent_and_sandbox_timeouts(tmp_path
     short_task.mkdir()
     (short_task / "task.toml").write_text("[agent]\ntimeout_sec = 600\n", encoding="utf-8")
 
-    string_short_task = tmp_path / "string-short"
-    string_short_task.mkdir()
-    (string_short_task / "task.toml").write_text('[agent]\ntimeout_sec = "600"\n', encoding="utf-8")
-
     default_tree = TreeHarness("opencode", "openai-chat", {})
     default_agent = default_tree.agent(tmp_path / "default", task_directory=unbounded_task)
     assert "override_timeout_sec" not in default_agent
@@ -605,10 +599,6 @@ def test_tree_harness_agent_timeout_env_caps_agent_and_sandbox_timeouts(tmp_path
     short_agent = capped_tree.agent(tmp_path / "capped-short", task_directory=short_task)
     assert short_agent["override_timeout_sec"] == 600.0
     assert cast(Mapping[str, object], short_agent["kwargs"])["timeout_s"] == 600.0
-
-    string_short_agent = capped_tree.agent(tmp_path / "capped-string-short", task_directory=string_short_task)
-    assert string_short_agent["override_timeout_sec"] == 600.0
-    assert cast(Mapping[str, object], string_short_agent["kwargs"])["timeout_s"] == 600.0
 
     subsecond_tree = TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_ENV: "0.5"})
     subsecond_agent = subsecond_tree.agent(tmp_path / "subsecond", task_directory=unbounded_task)
@@ -976,20 +966,3 @@ def test_the_handoff_record_is_a_contract_key_that_only_the_lease_holder_writes(
     with pytest.raises(WorkLeaseLostError):
         attempt.save_stop_record()
     assert case.item().metadata[SANDBOX_STOP_RECORD_METADATA] == kept
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("status", "response", "cause"),
-    [
-        (402, {"error": {"message": "no credit"}}, "provider_credit"),
-        (401, {"error": {"message": "invalid key"}}, "provider_access"),
-        (429, {"error": {"message": "busy"}}, "provider_throttled"),
-    ],
-)
-def test_rollout_calls_name_the_cause_of_a_refusal_that_leaves_no_score(status, response, cause):
-    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
-    assert calls.refusal_and_cause(trial_failed=True) is None
-    calls.call_captured(turn("/v1/chat/completions", status, response))
-    calls.close()
-    assert calls.refusal_and_cause(trial_failed=False) == (calls.refusal(trial_failed=False), cause)

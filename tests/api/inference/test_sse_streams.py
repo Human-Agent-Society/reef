@@ -7,6 +7,7 @@ import re
 import pytest
 from aiohttp import web
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
+from tests.support.json_reads import count_json_reads
 from tests.support.sse_streams import OPENAI_SSE, FakeStream
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
@@ -15,11 +16,10 @@ from reef.inference.api.streaming import (
     SSERelay,
     aggregate_sse_text,
     chat_completion_chunk_identity_from_payload,
-    is_terminal_sse_payload,
-    parse_sse_payload,
     receipt_sse_events,
     stream_record,
 )
+from reef.inference.chat_streaming import frame_ends_stream, is_terminal_sse_payload, parse_sse_payload
 
 ANTHROPIC_SSE = (
     'data: {"type":"message_start","message":{}}\n\n'
@@ -250,6 +250,24 @@ def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() 
     assert "message" not in skipped
 
 
+def test_a_relay_reads_a_payload_that_json_cannot_read_as_no_payload() -> None:
+    # An integer with more digits than Python converts, and arrays nested deeper than the stack, make json raise
+    # ValueError and RecursionError. Such a payload is forwarded, and the payloads around it still count.
+    frames = (
+        b'data: {"n": ' + b"1" * 5000 + b'}\ndata: {"choices":[{"index":0,"delta":{"content":"A"}}]}\n\n',
+        b"data: " + b"[" * 100000 + b"\n\n",
+        b'data: {"choices":[{"index":0,"delta":{"content":"B"}}]}\n\n',
+        b"data: [DONE]\n\n",
+    )
+    sink = WrittenFrames()
+    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=False)
+    for frame in frames:
+        asyncio.run(relay.feed(frame))
+    assert relay.terminal == frames[-1] and relay.error is None
+    assert sink.written == list(frames[:-1])
+    assert relay.aggregated_text == "AB"
+
+
 class WrittenFrames(web.StreamResponse):
     """The client's stream of a relay under test: it keeps each write, and sends none."""
 
@@ -268,14 +286,7 @@ def chat_chunk(**choice: object) -> bytes:
 
 
 def test_a_captured_stream_is_relayed_without_reading_the_frames_that_change_nothing(monkeypatch) -> None:
-    read: list[str] = []
-    real_loads = json.loads
-
-    def counting_loads(data: str) -> object:
-        read.append(data)
-        return real_loads(data)
-
-    monkeypatch.setattr(streaming.json, "loads", counting_loads)
+    read = count_json_reads(monkeypatch)
     frames = [
         chat_chunk(index=0, delta={"role": "assistant"}),
         chat_chunk(index=0, delta={"content": "The answer"}),
@@ -288,7 +299,7 @@ def test_a_captured_stream_is_relayed_without_reading_the_frames_that_change_not
     assert asyncio.run(relay.feed(b"".join(frames) + b"data: [DONE]\n\n")) is True
     assert asyncio.run(relay.finish()) is True
 
-    assert sink.written == frames
+    assert sink.written == [b"".join(frames)], "the frames of one chunk go out in one write"
     assert relay.terminal == b"data: [DONE]\n\n"
     assert relay.chat_identity == {"id": "chat-1", "object": "chat.completion.chunk", "created": 1, "model": "m"}
     assert relay.error is None and relay.aggregated_text is None
@@ -350,6 +361,7 @@ def test_a_captured_stream_ends_at_a_terminal_event_with_an_escaped_letter() -> 
     assert relay.terminal == terminal and sink.written == []
 
 
+@pytest.mark.parametrize("captured_stream", [False, True])
 @pytest.mark.parametrize(
     ("path", "frame"),
     [
@@ -368,20 +380,69 @@ def test_a_captured_stream_ends_at_a_terminal_event_with_an_escaped_letter() -> 
     ],
 )
 def test_the_checked_bytes_cover_each_failure_and_terminal_check_of_the_relay(
-    monkeypatch: pytest.MonkeyPatch, path: str, frame: bytes
+    monkeypatch: pytest.MonkeyPatch, path: str, frame: bytes, captured_stream: bool
 ) -> None:
-    """A captured relay gives the values of a relay that reads every frame. A check that the relay gets later needs
+    """A relay with the shortcut gives the values of a relay that checks every frame. A check that the relay gets later needs
     its bytes in ``CHECKED_FRAME_BYTES``: add its frame here."""
     plain = chat_chunk(index=0, delta={"content": "partial"})
 
-    def relayed() -> tuple[str | None, str | None, bytes | None, list[bytes]]:
+    def relayed() -> tuple[str | None, str | None, bytes | None, list[bytes], str | None]:
         sink = WrittenFrames()
-        relay = SSERelay(path, sink, for_codex=False, captured_stream=True)
+        relay = SSERelay(path, sink, for_codex=False, captured_stream=captured_stream)
         asyncio.run(relay.feed(plain + plain + frame))
-        return relay.error, relay.stream_error, relay.terminal, sink.written
+        return relay.error, relay.stream_error, relay.terminal, sink.written, relay.aggregated_text
 
     with_shortcut = relayed()
     # A pattern that matches every frame: the relay reads each one.
     monkeypatch.setattr(streaming, "CHECKED_FRAME_BYTES", re.compile(b""))
     assert with_shortcut == relayed()
     assert with_shortcut[0] is not None or with_shortcut[2] is not None
+    assert frame_ends_stream(path, frame) and not frame_ends_stream(path, plain)
+
+
+def test_the_frames_before_data_after_the_terminal_event_reach_the_client() -> None:
+    plain = chat_chunk(index=0, delta={"content": "partial"})
+    sink = WrittenFrames()
+    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=True)
+    with pytest.raises(ValueError, match="after its terminal event"):
+        asyncio.run(relay.feed(plain + plain + b"data: [DONE]\n\n" + plain))
+    assert sink.written == [plain + plain]
+
+
+class ClientThatLeft(web.StreamResponse):
+    """The client's stream of a relay under test, after the client left: each write raises, as aiohttp's does."""
+
+    async def write(self, data: bytes | bytearray | memoryview) -> None:
+        raise ConnectionResetError("Cannot write to closing transport")
+
+
+@pytest.mark.parametrize("captured_stream", [False, True])
+@pytest.mark.parametrize(
+    "failure",
+    [b'data: {"error":{"message":"engine failed"}}\n\n', chat_chunk(index=0, delta={}, finish_reason="abort")],
+    ids=["error", "abort"],
+)
+def test_a_client_that_left_ends_the_stream_at_the_frames_before_a_failure_of_the_same_chunk(
+    failure: bytes, captured_stream: bool
+) -> None:
+    """For a client that records its cuts, ``StreamRelay`` keeps the record of such a stream only when the relay has
+    a failure."""
+    plain = chat_chunk(index=0, delta={"content": "partial"})
+
+    def relayed(chunk: bytes) -> SSERelay:
+        relay = SSERelay("/v1/chat/completions", ClientThatLeft(), for_codex=False, captured_stream=captured_stream)
+        with pytest.raises(ConnectionResetError):
+            asyncio.run(relay.feed(chunk))
+        return relay
+
+    # The write of the frames before the failure raises, so the relay does not keep the failure.
+    after_a_frame = relayed(plain + plain + failure)
+    assert after_a_frame.error is None and after_a_frame.stream_error is None
+    # The relay reads a frame before it writes it: a failure in the first frame counts.
+    assert relayed(failure + plain).error is not None
+
+    sink = WrittenFrames()
+    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=captured_stream)
+    asyncio.run(relay.feed(plain + plain + failure + plain))
+    assert sink.written == [plain + plain, failure + plain]
+    assert relay.error is not None

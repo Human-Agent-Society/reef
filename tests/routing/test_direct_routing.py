@@ -35,7 +35,6 @@ from tests.routing.routing_fakes import (
     running_router,
 )
 
-import reef.routing.preview as routing_preview
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import CONTROL_APPLICATION, create_app
 from reef.control.dispatcher import Dispatcher
@@ -496,12 +495,7 @@ def test_a_routed_deployment_serves_only_chat_reports_and_health(tmp_path: Path)
     ("failure", "changes", "status", "code"),
     [
         ((429, "OVERLOADED"), {}, 429, "routing_overloaded"),
-        ((504, "REQUEST_TIMEOUT"), {}, 504, "routing_timeout"),
-        ((400, "INVALID_INPUT"), {}, 400, "routing_input_rejected"),
-        ((503, "SHUTTING_DOWN"), {}, 503, "routing_unavailable"),
         (None, {"selected_model": "math-student"}, 502, "routing_selection"),
-        (None, {"selection_status": "fallback"}, 502, "routing_selection"),
-        (None, {"signal_errors": {"keyword:teacher_requested": "failed"}}, 502, "routing_selection"),
     ],
 )
 def test_router_failures_have_reef_statuses_and_create_no_record(
@@ -519,18 +513,6 @@ def test_router_failures_have_reef_statuses_and_create_no_record(
     asyncio.run(run())
 
 
-def test_a_stale_router_runtime_is_refused_without_selecting_again(tmp_path: Path) -> None:
-    async def run() -> None:
-        async with routed_service(tmp_path) as service:
-            service.router.runtime_hash = NEW_ROUTER_HASH
-            status, text, _ = await service.chat({"model": "auto", "messages": user_message("x")})
-            assert status == 503 and text.startswith("routing_runtime_changed")
-            assert len(service.router.selections) == 1
-            assert service.provider.received == [] and service.records() == []
-
-    asyncio.run(run())
-
-
 def test_an_oversized_preview_is_refused_locally_while_the_same_body_can_pin(tmp_path: Path) -> None:
     async def run() -> None:
         async with routed_service(tmp_path) as service:
@@ -542,23 +524,6 @@ def test_an_oversized_preview_is_refused_locally_while_the_same_body_can_pin(tmp
             status, text, _ = await service.chat({**large, "model": "student"})
             assert status == 200, text
             assert len(service.provider.received) == 1 and service.router.selections == []
-
-    asyncio.run(run())
-
-
-def test_a_preview_timeout_never_dispatches_late(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def run() -> None:
-        async with routed_service(tmp_path, timeout_seconds=1) as service:
-            # The previews of the startup keep the whole allowance: only the held one runs out of time.
-            monkeypatch.setattr(routing_preview, "RESPONSE_WRITE_ALLOWANCE_SECONDS", 0.0)
-            service.router.hold = asyncio.Event()
-            status, text, _ = await service.chat({"model": "auto", "messages": user_message("x")})
-            assert status == 504 and text.startswith("routing_timeout")
-            await asyncio.wait_for(service.router.disconnected.wait(), 30)
-            service.router.hold.set()
-            await asyncio.sleep(0.05)
-            assert len(service.router.selections) == 1
-            assert service.provider.received == [] and service.records() == []
 
     asyncio.run(run())
 

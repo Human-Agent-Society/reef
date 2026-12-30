@@ -343,14 +343,22 @@ class ServingWorker(QueueWorker):
             ]
             if new_stops:
                 self.queue.append_many(new_stops)
-        # With one serving slot, each work ran to its end in this thread, so none runs now.
+        # Release only when no serving work is in flight, so every completed route is committed first.
         if (
             self.release_due
             and self.owner.lifecycle.running(self.owner.item.changed_sequence)
-            and self.owner.lifecycle.runtime.serving_slots == 1
+            and not self.has_running_work()
         ):
             self.release_unreferenced(self.owner.lifecycle.runtime)
         return super().run_once()
+
+    def has_running_work(self) -> bool:
+        """Whether any multi-slot item thread is still running or committing its result."""
+        if self.slots == 1:
+            return False
+        with self._item_threads_lock:
+            self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
+            return bool(self.item_threads)
 
     def release_unreferenced(self, runtime: InferenceRuntime) -> None:
         """Make the owner's runtime release what a serving work loaded and did not publish, because the work failed

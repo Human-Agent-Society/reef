@@ -58,7 +58,7 @@ DEFAULT_CRITIC_STEPS_PER_ACTOR = 2
 
 @dataclass(frozen=True)
 class SaoSettings:
-    """SAO's options, parsed from the ``--sao-*`` flags, which a recipe file sets in the job parameter
+    """SAO's options, parsed from the ``--sao-*`` flags, which a training request sets in the job parameter
     ``algorithm_options``.
 
     Values: ``length_adaptive_lambda`` and ``freeze_critic_attention`` are bools; ``lambda_alpha`` and
@@ -146,10 +146,6 @@ class SaoAlgorithm(SlimeAlgorithm):
     settings_type = SaoSettings
     # The SAO ratio is masked on both sides, so passes after the first stay bounded.
     supports_multiple_epochs = True
-    # How many artifacts a rollout may lag behind the served one and still train; recipe.algorithm.max-artifact-lag
-    # sets another bound. The ratio of the loss is against the weights at the start of training, so it does not
-    # measure this lag: the bound is the only limit on it.
-    max_artifact_lag = 0
     # GPU workers, in Slime's advantage pass: each token's advantage from the critic's values.
     token_advantages = "reef.train.slime_backend.objectives.sao.worker:sao_advantages"
     # GPU workers, at each optimizer step: the per-token term of Slime's policy loss, with the masked ratio.

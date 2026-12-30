@@ -45,30 +45,18 @@ from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 
 
 class AssemblyRuntime(NullInferenceRuntime):
-    """Minimal inference runtime stub for testing assembly decisions.
+    """An inference runtime that serves requests exactly when ``serves`` is true."""
 
-    Values:
-    - ``serves_requests_flag``: bool; returned by ``serves_requests``.
-    - ``inference_timeout_seconds``: positive float; returned by ``inference_timeout_s``.
-
-    Purpose: tests in this module pass it inside ``LiveObjects`` to control whether ``ServingWorker`` is registered.
-    """
-
-    def __init__(self, *, serves_requests_flag: bool = True, inference_timeout_seconds: float = 42.0) -> None:
-        if not isinstance(serves_requests_flag, bool):
-            raise TypeError("serves_requests_flag must be a bool")
-        if inference_timeout_seconds <= 0:
-            raise ValueError("inference_timeout_seconds must be positive")
-        self.serves_requests_flag = serves_requests_flag
-        self.inference_timeout_seconds = inference_timeout_seconds
+    def __init__(self, *, serves: bool) -> None:
+        self.serves = serves
 
     @property
     def serves_requests(self) -> bool:
-        return self.serves_requests_flag
+        return self.serves
 
     @property
     def inference_timeout_s(self) -> float:
-        return self.inference_timeout_seconds
+        return 42.0
 
 
 class RecordingControlTarget(
@@ -167,7 +155,7 @@ def build_assembly_context(
         served_models=coordination.served_models,
         training_requests=TrainingRequestQueue(coordination.work_queue),
     )
-    registry = ScenarioRegistry(factory, lifecycle=target)
+    registry = ScenarioRegistry(factory, lifecycle=target, queue=coordination.work_queue, work_retention_seconds=60.0)
     access = ScenarioAccess(registry, runs_control=services.runs_control)
     local_workers = LocalTrainingWorkers(registry, TrainingErrors(), held=True)
     return AssemblyContext(
@@ -288,7 +276,7 @@ def test_assembly_defers_publication_until_worker_start() -> None:
 
 
 def test_assemble_non_control_registers_the_follower_and_inference() -> None:
-    live = LiveObjects(runtime=AssemblyRuntime(serves_requests_flag=True))
+    live = LiveObjects(runtime=AssemblyRuntime(serves=True))
     context = build_assembly_context(frozenset({"inference"}), live=live)
     assembled = call_assemble_service_workers(context)
     assert assembled.publisher is None
@@ -300,7 +288,7 @@ def test_assemble_non_control_registers_the_follower_and_inference() -> None:
 
 
 def test_assemble_inference_skips_serving_worker_when_runtime_cannot_serve() -> None:
-    live = LiveObjects(runtime=AssemblyRuntime(serves_requests_flag=False))
+    live = LiveObjects(runtime=AssemblyRuntime(serves=False))
     context = build_assembly_context(frozenset({"inference"}), live=live)
     call_assemble_service_workers(context)
     assert worker_types(context.workers) == [DeletedScenarioFollower]

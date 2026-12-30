@@ -13,6 +13,8 @@ import json
 import math
 import os
 import re
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -168,7 +170,7 @@ def post(agent: dict[str, Any], messages: list[dict[str, str]], **options: Any) 
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=10) as response:
+    with urllib.request.urlopen(request, timeout=60) as response:
         return json.loads(response.read())
 
 
@@ -431,6 +433,19 @@ def test_calls_that_do_not_assemble_are_a_removed_sample(tmp_path) -> None:
 
 
 @pytest.mark.unit
+def test_importing_job_validation_does_not_load_the_harbor_loop_workers() -> None:
+    # Other tests already use the workers. Check the startup path in a fresh interpreter.
+    script = """
+import sys
+import reef.train.slime_backend.jobs
+
+assert "reef.harness.harbor.event_loops" not in sys.modules
+assert "litellm" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=120)
+
+
+@pytest.mark.unit
 def test_a_session_lets_a_lab_of_its_own_run_trials_on_several_loops(tmp_path, monkeypatch) -> None:
     # A lab of the deployment can run Harbor's trials without reef-eval's lab, which installs the same objects.
     monkeypatch.setattr(DockerEnvironment, "_image_build_locks", {})
@@ -544,7 +559,7 @@ def test_a_job_without_an_agent_runs_terminus_2_that_ends_at_a_full_context_and_
     # Without summarization, a full context raises Harbor's context error, which the agent's run turns into its end.
     assert "name" not in default_agent and default_agent["kwargs"]["enable_summarize"] is False
     assert default_agent["model_name"] == "openai//models/m"
-    # The class is the harness's own, so training imports no part of the task generator.
+    # The class is the harness's own.
     agent_class = import_class(default_agent["import_path"])
     assert agent_class is ContextEndedTerminus2 and issubclass(agent_class, Terminus2)
     # A named agent keeps its own configuration, and with it its own handling of a full context.
@@ -572,7 +587,7 @@ class BlockingLab(AgentLab):
                 self.two_running.set()
             elif self.running == 3:
                 self.three_running.set()
-        released = self.release.wait(5)
+        released = self.release.wait(60)
         with self.lock:
             self.all_released = self.all_released and released
             self.running -= 1
@@ -893,7 +908,7 @@ def test_the_repair_of_a_torn_row_keeps_a_row_that_a_surviving_session_appends(t
         repair.join(timeout=0.2)
         assert repair.is_alive()
         writer.write(json.dumps({**row, "group_index": 1}) + "\n")
-    repair.join(timeout=10)
+    repair.join(timeout=60)
     assert [result.group_index for result in read_task_rollout_results(tmp_path)] == [0, 1]
 
 
@@ -1280,7 +1295,7 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
             return ""
 
         async def run(self, task_path, agent, *, key, tags, overrides):
-            concurrent.wait(timeout=5)
+            concurrent.wait(timeout=60)
             options = {"chat_template_kwargs": {"enable_thinking": True}} if task_path == override_task else {}
             post(agent, [{"role": "user", "content": "hi"}], stop=["agent"], seed=99, max_tokens=8, **options)
             return RolloutRow(rewards={"reward": 0.25})

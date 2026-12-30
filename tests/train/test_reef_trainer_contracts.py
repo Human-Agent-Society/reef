@@ -12,7 +12,6 @@ from reef.core.training_jobs import SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.samples import consumed_sample_id
-from reef.train.component import TrainingComponent
 from reef.train.harness_backend.job_values import PreparedHarnessJob
 
 
@@ -39,12 +38,6 @@ def requested_trainer():
 
 
 @pytest.mark.unit
-def test_training_component_cannot_be_instantiated_without_contract_methods() -> None:
-    with pytest.raises(TypeError):
-        TrainingComponent()  # type: ignore[abstract]
-
-
-@pytest.mark.unit
 def test_prepared_step_enforces_its_single_outcome() -> None:
     candidate = UpdateCandidate("candidate-1")
 
@@ -63,7 +56,7 @@ def test_trainer_waits_for_commit_before_acknowledging_batch(requested_trainer) 
     assert result is not None
     assert result.metrics["training_job"]["event"] == "submitted"
     assert len(component.submitted) == 1
-    assert trainer.pending_job_data is not None and trained_sessions(component.submitted[0]) == ["t1"]
+    assert trainer.pending_request is not None and trained_sessions(component.submitted[0]) == ["t1"]
     assert not trainer.consumed_record_ids
     prepared = trainer.jobs.prepare_commit(result)
     assert prepared.consumed_ids == {"r1", consumed_sample_id("t1")}

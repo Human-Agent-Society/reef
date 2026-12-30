@@ -88,10 +88,10 @@ def dispose_serving(session: str, timeout_s: float) -> None:
 class SlimeRolloutGroup:
     """The rollout engines of one Slime training component, behind Slime's ``RolloutManager``.
 
-    Values: ``startup`` is Slime's ``RolloutStartup`` of this driver: the manager's Ray handle, the serving
-    session's placements and the arguments with the router's address. ``colocated`` is True when the engines
-    share the training GPUs, so they hold GPU memory only between ``sync`` and ``release``. ``router_url`` is
-    the non-empty base URL of the engines' router.
+    Values: ``startup`` is Slime's ``RolloutStartup`` of this driver: the Ray handles of the manager and the serving
+    owner, the serving session's placements and the arguments with the router's address. ``colocated`` is True when
+    the engines share the training GPUs, so they hold GPU memory only between ``sync`` and ``release``.
+    ``router_url`` is the non-empty base URL of the engines' router.
     Purpose: ``start`` creates or attaches to the component's serving session; the component syncs the engines
     to the actor's weights before each rollout and releases them before it trains, and ``close`` detaches the
     driver, leaving the engines to the next job.

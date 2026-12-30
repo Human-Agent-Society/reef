@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
-from tests.support.job_data import job_data_ref
+from tests.support.job_data import content_job_id, job_data_ref
 from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient, settings
 from tests.support.tinker_client import SameSampler
 
@@ -24,7 +24,6 @@ from reef.config.training import training_deployment_for
 from reef.core.errors import DeployConfigError
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.weight_layout import ArtifactFormat
-from reef.core.work.jobs import job_id_for
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.tinker import TinkerInferenceRuntime
 from reef.protocol.samples import TrajectorySample
@@ -117,7 +116,7 @@ def train(component, start=None):
     )
     parameters = {"objective": f"{__name__}:Objective"}
     start = component.base_start if start is None else start
-    job_id = job_id_for(component.facts.name, start, data.to_dict()["samples"], parameters)
+    job_id = content_job_id(component.facts.name, start, data.to_dict()["samples"], parameters)
     component.submit(TrainingJob(job_id, component.facts.name, start, job_data_ref(data), parameters, scenario="s"))
     deadline = time.monotonic() + 10
     while (status := component.status(job_id)).state == "running":

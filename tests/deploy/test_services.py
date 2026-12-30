@@ -41,7 +41,6 @@ from reef.control.api.app import get_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.scenario_files import artifact_directory
-from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.rounds.loop import RoundActivation, RoundLoop
 from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.scenario.live_objects import LiveObjects, close_runtimes, scenario_components
@@ -53,6 +52,7 @@ from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.store_changes import ROUNDS_PER_READ, StoreChanges, StoreChangesWatcher
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
+from reef.core.errors import DeployConfigError
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
@@ -143,7 +143,7 @@ def test_a_process_runs_the_workers_of_its_own_services_only(tmp_path: Path) -> 
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("failing_step", ["data_credentials"])
+@pytest.mark.parametrize("failing_step", ["with_service_connections", "harness_components"])
 def test_a_refused_service_connection_closes_the_coordination_store_and_the_runtime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing_step: str
 ) -> None:
@@ -176,7 +176,7 @@ def test_a_refused_service_connection_closes_the_coordination_store_and_the_runt
     monkeypatch.setattr(assembly, failing_step, refuse)
 
     with pytest.raises(ValueError, match="the setting is refused"):
-        assembly.build_dispatcher(replace(settings(tmp_path), data_url="https://data"), environ={})
+        assembly.build_dispatcher(settings(tmp_path), environ={})
     assert closed == ["coordination"]
     assert deployment_runtime.shut_down
 
@@ -793,9 +793,9 @@ def test_the_inference_service_serves_an_activated_artifact_without_a_training_c
     runtimes: list[StubInferenceRuntime] = []
     build_runtime = LocalServingFactory.__call__
 
-    def keep_runtime(factory, config, model_path, recipe_config, environ):
+    def keep_runtime(factory, config, model_path, environ):
         # The deployment names no model, and the stub runtime serves one: the model of the facts' default start.
-        runtimes.append(build_runtime(factory, config, model_path or "stub", recipe_config, environ))
+        runtimes.append(build_runtime(factory, config, model_path or "stub", environ))
         return runtimes[-1]
 
     monkeypatch.setattr(LocalServingFactory, "__call__", keep_runtime)
@@ -840,9 +840,9 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
     training = {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state"), "lora-rank": 16}}
     inference = {"backend": "sglang", "num-gpus": 2, "remote": {"url": "https://gpu.example"}}
     deployment = weight_settings(tmp_path, training, inference)
-    from reef.deploy.server import startup_recipes
+    from reef.deploy.server import startup_objects
 
-    live = startup_recipes.deployment_objects(deployment, {}, runs_training=False)
+    live = startup_objects.deployment_objects(deployment, {}, runs_training=False)
     try:
         assert built == [] and live.training_component is None
         assert isinstance(live.training_facts, TinkerFacts)
@@ -872,7 +872,7 @@ def test_live_objects_hold_the_facts_of_the_training_backend_with_or_without_its
     assert facts_alone.job_components() == ()
     with pytest.raises(TypeError, match="training must be a TrainingComponent or TrainingBackendFacts"):
         LiveObjects(training=object())  # type: ignore[arg-type]
-    with pytest.raises(RecipeConfigError, match="inference runtime"):
+    with pytest.raises(DeployConfigError, match="inference runtime"):
         scenario_components(LiveObjects(training=LocalFacts()))
     from_facts = scenario_components(LiveObjects(runtime=runtime(), training=LocalFacts()))
     from_component = scenario_components(live_objects())
@@ -881,18 +881,6 @@ def test_live_objects_hold_the_facts_of_the_training_backend_with_or_without_its
     # Full weights resolve a reference in both.
     assert from_facts.components["weights"].layout.resolves_references
     assert from_component.components["weights"].layout.resolves_references
-
-
-@pytest.mark.unit
-def test_the_evaluation_service_runs_on_its_own_and_an_unknown_service_is_refused(tmp_path: Path) -> None:
-    # It serves its candidates itself, so it starts with the config alone: no other service's URL.
-    async def run() -> None:
-        async with TestClient(TestServer(build_service_app("evaluation", settings(tmp_path)))) as client:
-            assert (await client.get("/healthz")).status == 200
-
-    asyncio.run(run())
-    with pytest.raises(ValueError, match="unknown service"):
-        build_service_app("router", settings(tmp_path))
 
 
 @pytest.mark.unit
@@ -1222,59 +1210,6 @@ def test_a_control_dispatcher_refuses_a_lease_that_another_instance_holds(dispat
         dispatcher_stack.enter_context(
             assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=coordination).start()
         )
-
-
-@pytest.mark.unit
-def test_non_control_services_start_with_a_non_loopback_http_data_url(tmp_path: Path) -> None:
-    config = replace(settings(tmp_path), data_url="http://data.example:8080")
-    dispatcher = assembly.build_dispatcher(config, environ={}, components=frozenset({"data"}))
-    try:
-        assert dispatcher.live.data_service is None
-    finally:
-        dispatcher.close()
-    with pytest.raises(ValueError, match="requires HTTPS outside loopback"):
-        assembly.build_dispatcher(config, environ={}, components=frozenset({"control"}))
-
-
-@pytest.mark.unit
-def test_control_starts_with_a_plain_http_data_url_only_for_a_host_that_the_deployment_names(tmp_path: Path) -> None:
-    config = replace(settings(tmp_path), data_url="http://cell-data.reef.svc:8080")
-    named = replace(config, data_plain_http_hosts=["cell-data.reef.svc"])
-    dispatcher = assembly.build_dispatcher(named, environ={}, components=frozenset({"control"}))
-    try:
-        reads = dispatcher.live.data_service
-        assert reads is not None and reads.url == "http://cell-data.reef.svc:8080"
-        assert reads.task_reads("math").open("generated-tasks").url == reads.sample_listing("math").url == reads.url
-    finally:
-        dispatcher.close()
-    other = replace(config, data_plain_http_hosts=["other-data.reef.svc"])
-    with pytest.raises(ValueError, match="requires HTTPS outside loopback"):
-        assembly.build_dispatcher(other, environ={}, components=frozenset({"control"}))
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "hosts",
-    [
-        "cell-data",
-        ["*"],
-        ["*.svc"],
-        ["http://cell-data"],
-        ["cell-data:80"],
-        ["cell-data/path"],
-        ["user@cell-data"],
-        ["cell-data#frag"],
-        ["cell..svc"],
-        ["cell-.svc"],
-        ["a" * 64],
-        [".".join(["a" * 63] * 4)],
-        [""],
-        [1],
-    ],
-)
-def test_a_plain_http_host_is_exact(tmp_path: Path, hosts: object) -> None:
-    with pytest.raises(ValueError, match=r"data\.plain-http-hosts"):
-        replace(settings(tmp_path), data_plain_http_hosts=hosts)
 
 
 @pytest.mark.unit

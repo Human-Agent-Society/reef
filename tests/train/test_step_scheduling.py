@@ -2,15 +2,6 @@
 
 import pytest
 
-from reef.train.parameters import (
-    check_finite_number,
-    check_positive_int,
-    check_save_interval,
-    harbor_rollout_schema,
-    job_parameters_schema,
-    parse_optional_learning_rate_schedule,
-    require_objective_parameter,
-)
 from reef.train.step_scheduling import PlannedSchedule, StepScheduling, pack_rollouts, plan_rollout_steps
 
 
@@ -50,25 +41,3 @@ def test_plan_rollout_steps_handles_remainder_and_shuffle() -> None:
     assert dropped.dropped_rollouts == 1
     with pytest.raises(ValueError, match="do not form complete optimizer steps"):
         plan_rollout_steps([0, 1, 2], StepScheduling(remainder="error"), step_size=2)
-
-
-@pytest.mark.unit
-def test_shared_job_parameter_helpers_validate_and_build_schemas() -> None:
-    assert require_objective_parameter({"objective": "sft"}, "Slime") == "sft"
-    with pytest.raises(ValueError, match="Slime job needs the objective"):
-        require_objective_parameter({}, "Slime")
-    assert parse_optional_learning_rate_schedule({}) is None
-    check_positive_int("batch_size", 4)
-    check_save_interval(None)
-    check_finite_number("learning_rate", 1e-4)
-    with pytest.raises(ValueError, match="save_interval must be a positive int"):
-        check_save_interval(0)
-    rollout = harbor_rollout_schema(
-        description="Harbor rollouts.",
-        required=("rollouts_per_task",),
-        extra_properties={"rollouts_per_task": {"type": "integer", "minimum": 2}},
-    )
-    assert rollout["required"] == ["rollouts_per_task"]
-    assert "sandbox" in rollout["properties"]
-    wrapped = job_parameters_schema({"rollout": rollout}, required=("rollout",))
-    assert wrapped["$schema"] == "https://json-schema.org/draft/2020-12/schema"

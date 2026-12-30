@@ -79,7 +79,6 @@ from aiohttp import web
 from reef.core.errors import (
     CLIENT_DISCONNECT_ERROR,
     INFERENCE_ABORT_ERROR,
-    STREAM_CANCELLED_ERROR,
     ResourceConflictError,
     ServiceUnavailableError,
     UpstreamStatusError,
@@ -95,15 +94,15 @@ from reef.core.http.wire import (
     RECORD_HEADER,
     SESSION_KEY_HEADER,
     HeaderError,
-    RequestHeaders,
     parse_request_headers,
-    with_request_tags,
 )
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE
+from reef.inference.api.call_records import CallRecords
 from reef.inference.api.row_selection import RowSelection
-from reef.inference.api.served_models import TrafficChoice, provider_response, read_object
-from reef.inference.api.streaming import UNSET_AGGREGATED_TEXT, SSERelay, receipt_sse_events, stream_record
+from reef.inference.api.served_models import provider_response, read_object
+from reef.inference.api.stream_relay import StreamRelay
+from reef.inference.api.streaming import SSERelay
 from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import InferenceHandler
 from reef.inference.dialects import ModelCall, model_call
@@ -111,7 +110,7 @@ from reef.inference.engine_contracts import EngineClients
 from reef.inference.named_models import NamedModel, NamedModels
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream, RuntimeLoadMismatchError
 from reef.protocol.base import JsonValue
-from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.records import RequestType
 from reef.storage.scenario.store import ScenarioStorage
 
 logger = logging.getLogger(__name__)
@@ -155,7 +154,9 @@ class InferenceReplica:
     """One inference replica.
 
     Values: ``rows`` gives the row of ``served_models`` that answers each request (``RowSelection``). ``storage``
-    holds each scenario's records and commit history.
+    holds each scenario's records and commit history; ``records`` appends the record of a call to it
+    (``CallRecords``), and ``streams`` relays a streaming call and appends its record (``StreamRelay``). The replica
+    makes both from its other values.
     ``engines`` gives the handler of each row's engine; ``timeout_seconds`` is the positive time that the replica
     waits for an engine; ``for_codex`` is whether streams are rewritten for a Codex client. ``connections`` is the
     replica's own outbound session (``ProviderConnections``), which it gives to each handler that answers a request
@@ -173,60 +174,14 @@ class InferenceReplica:
     for_codex: bool = False
     connections: ProviderConnections = field(default_factory=ProviderConnections)
     named_models: NamedModels = field(default_factory=lambda: NamedModels({}))
+    records: CallRecords = field(init=False)
+    streams: StreamRelay = field(init=False)
 
     def __post_init__(self) -> None:
         if not self.timeout_seconds > 0:
             raise ValueError("timeout_seconds is positive")
-
-    def record(
-        self,
-        parsed: RequestHeaders,
-        payload: Mapping[str, Any],
-        response: Mapping[str, Any],
-        artifact_id: str,
-        traffic: TrafficChoice | None = None,
-    ) -> str:
-        """Append the record of one request that the artifact ``artifact_id`` answered; return its ID.
-
-        The stored payload also names ``artifact_id``. With ``traffic``, ``metadata.traffic`` holds the bucket and the
-        weights.
-        """
-        recorded = with_request_tags(payload, parsed)
-        if traffic is not None:
-            metadata = {
-                **(recorded.get("metadata") or {}),
-                "traffic": {"bucket": traffic.bucket, "weights": dict(traffic.weights.by_artifact)},
-            }
-            recorded = {**recorded, "metadata": metadata}
-        item = AgentRecord.create(
-            scenario=parsed.scenario,
-            request_type=RequestType.INFERENCE,
-            payload={
-                **recorded,
-                "artifact_id": artifact_id,
-                "response": provider_response(response),
-            },
-            artifact_id=artifact_id,
-        )
-        self.storage.append_record(item)
-        return item.agent_record_id
-
-    def record_stream(
-        self,
-        parsed: RequestHeaders,
-        payload: Mapping[str, Any],
-        upstream: InferenceStream,
-        raw_body: bytes,
-        artifact_id: str,
-        traffic: TrafficChoice | None,
-        *,
-        complete: bool,
-        error: str | None,
-        aggregated_text: str | object | None,
-    ) -> str:
-        """Build the stream record off the event loop and append it via ``record``."""
-        captured = stream_record(upstream, raw_body, complete=complete, error=error, aggregated_text=aggregated_text)
-        return self.record(parsed, payload, captured, artifact_id, traffic)
+        self.records = CallRecords(self.storage)
+        self.streams = StreamRelay(self.records, self.timeout_seconds, self.for_codex)
 
     def handler(self, served: ServedArtifact) -> InferenceHandler:
         """The handler of ``served``'s engine, which sends its calls through ``connections``; 503 without one."""
@@ -363,7 +318,7 @@ class InferenceReplica:
                     # A bound attempt runs at most once, so no handler sends it again after a lost connection.
                     with self.connections.while_call_runs(sends_once=strict):
                         if streaming:
-                            return await self.relay_stream(
+                            return await self.streams.relay_stream(
                                 request,
                                 path,
                                 parsed,
@@ -404,186 +359,12 @@ class InferenceReplica:
         if record:
             try:
                 reply_headers[RECORD_HEADER] = await asyncio.to_thread(
-                    self.record, parsed, call.recorded, response, served.artifact_id, traffic
+                    self.records.record, parsed, call.recorded, response, served.artifact_id, traffic
                 )
             except Exception as exc:
                 logger.exception("could not append the record of a request to %s", parsed.scenario)
                 raise ServiceUnavailableError("the record store cannot take the request's record") from exc
         return web.json_response(provider_response(response), headers=reply_headers)
-
-    async def relay_stream(
-        self,
-        request: web.Request,
-        path: str,
-        parsed: RequestHeaders,
-        call: ModelCall,
-        served: ServedArtifact,
-        *,
-        record: bool,
-        traffic: TrafficChoice | None = None,
-        serving_config: Mapping[str, JsonValue],
-        client_records_cut: bool = False,
-    ) -> web.StreamResponse:
-        """Stream the engine's answer to ``call`` to the client and, for a recorded call, append its record at the end, once. An
-        SSE stream gets the record's receipt before its terminal event. The handler gets ``serving_config``, the
-        override that its ``request_payload`` received, in ``InferenceArtifact``.
-
-        The stream is complete when the engine answered with a 2xx status, reported no error or abort, ended an SSE
-        stream with a successful terminal event, and delivered a promised capture
-        (``InferenceStream.record_response_pending``). After the client response started, a failure (the engine's
-        error, a transport error, a handler's ``RuntimeLoadMismatchError``, the timeout, a missing capture or
-        terminal event) ends it without its terminal event and closes the connection, so the client reads a
-        transport error and no receipt.
-        An engine abort keeps its terminal event, without a receipt.
-        An exception before the client response started is raised again: an engine's 4xx keeps its status and
-        message, and its refusal of the row's model name (421) is ``RuntimeLoadMismatchError``. That error leaves
-        this method only then, so the caller can retry the refusal without a second response.
-        With ``client_records_cut``, a stream that the client cuts (a reset of its connection or a cancelled handler)
-        gets no record, unless the engine reported a failure first: the client appends it. A cut after the record was
-        appended, while the receipt goes out, leaves Reef's record.
-        """
-        deadline = asyncio.get_running_loop().time() + self.timeout_seconds
-        try:
-            upstream = await asyncio.wait_for(
-                call.open_stream(
-                    InferenceArtifact(
-                        served.artifact_id, served_model=served.model_name, serving_config=serving_config
-                    )
-                ),
-                timeout=self.timeout_seconds,
-            )
-        except UpstreamStatusError as exc:
-            if exc.status == 421:
-                raise RuntimeLoadMismatchError("the engine refused the selected binding") from exc
-            raise
-        # A timeout of the connection is both a TimeoutError and a ClientError.
-        # Keep plain-text 502/504; RequestStatusError adds a "<code>: " prefix on model routes.
-        except TimeoutError as exc:
-            raise web.HTTPGatewayTimeout(text=f"the engine at {served.url} did not answer in time") from exc
-        except aiohttp.ClientError as exc:
-            raise web.HTTPBadGateway(text=f"the engine at {served.url} failed: {exc}") from exc
-        body = bytearray()
-        complete = False
-        error: str | None = None
-        recorded = False
-        client_cut = False
-        response: web.StreamResponse | None = None
-        relay: SSERelay | None = None
-        captured_stream = upstream.record_response_pending or upstream.record_response is not None
-        try:
-            headers = {
-                key: value
-                for key, value in upstream.headers.items()
-                if key.lower() not in (RECORD_HEADER, ARTIFACT_HEADER, "content-length", "transfer-encoding")
-            }
-            headers[ARTIFACT_HEADER] = served.artifact_id
-            content_type = next((value for key, value in headers.items() if key.lower() == "content-type"), "")
-            response = web.StreamResponse(status=upstream.status, headers=headers)
-            await response.prepare(request)
-            relay = (
-                SSERelay(path, response, for_codex=self.for_codex, captured_stream=captured_stream)
-                if "text/event-stream" in content_type.lower()
-                else None
-            )
-            async with asyncio.timeout_at(deadline):
-                async for chunk in upstream.chunks:
-                    if record and upstream.record_response is None:
-                        body.extend(chunk)
-                    if relay is None:
-                        await response.write(chunk)
-                    else:
-                        terminal = await relay.feed(chunk)
-                        if terminal and not captured_stream:
-                            # Ordinary opaque proxies keep their terminal-frame contract; they are not qualified pins.
-                            break
-                if relay is not None and (captured_stream or relay.terminal is None):
-                    await relay.finish()
-            if not 200 <= upstream.status < 300:
-                error = f"the engine's stream returned HTTP {upstream.status}"
-            elif upstream.record_response_pending and upstream.record_response is None:
-                error = "the engine's stream ended without its promised capture"
-            elif upstream.record_response is not None and inference_aborted(upstream.record_response):
-                error = INFERENCE_ABORT_ERROR
-            elif relay is not None and relay.error is not None:
-                error = relay.error
-            elif relay is not None and relay.terminal is None:
-                error = "the engine's SSE stream ended without a terminal event"
-            else:
-                complete = True
-            if relay is not None and relay.terminal is not None:
-                if complete:
-                    frames: tuple[bytes, ...] = (relay.terminal,)
-                    if record:
-                        recorded = True
-                        raw_body = b"" if upstream.record_response is not None else bytes(body)
-                        record_id = await asyncio.to_thread(
-                            self.record_stream,
-                            parsed,
-                            call.recorded,
-                            upstream,
-                            raw_body,
-                            served.artifact_id,
-                            traffic,
-                            complete=True,
-                            error=None,
-                            aggregated_text=relay.aggregated_text,
-                        )
-                        frames = receipt_sse_events(path, relay.chat_identity, relay.terminal, record_id)
-                    for frame in frames:
-                        await response.write(frame)
-                elif error == INFERENCE_ABORT_ERROR:
-                    await response.write(relay.terminal)
-        except ConnectionResetError:
-            # The engine's stream can reset too: only a reset of the client's connection is a client cut.
-            client_cut = request.transport is None or request.transport.is_closing()
-            if response is None:
-                raise
-            complete = False
-            error = CLIENT_DISCONNECT_ERROR
-        except (aiohttp.ClientError, ValueError, RuntimeLoadMismatchError, TimeoutError) as exc:
-            if response is None or not response.prepared:
-                # Setup failed before the client response started: the error is the answer.
-                raise
-            complete = False
-            error = "the engine's stream timed out" if isinstance(exc, TimeoutError) else str(exc)
-        except asyncio.CancelledError:
-            client_cut = True
-            complete = False
-            error = STREAM_CANCELLED_ERROR
-            raise
-        finally:
-            await upstream.close()
-            if error is not None:
-                logger.warning("stream of %s for %s ended early: %s", path, parsed.scenario, error)
-            # A stream that the engine failed keeps its record, also when the client cut it afterwards.
-            engine_failed = (relay is not None and relay.error is not None) or (
-                upstream.record_response is not None and inference_aborted(upstream.record_response)
-            )
-            if record and not recorded and not (client_cut and client_records_cut and not engine_failed):
-                raw_body = b"" if upstream.record_response is not None else bytes(body)
-                try:
-                    await asyncio.to_thread(
-                        self.record_stream,
-                        parsed,
-                        call.recorded,
-                        upstream,
-                        raw_body,
-                        served.artifact_id,
-                        traffic,
-                        complete=complete,
-                        error=error,
-                        # A complete stream that no relay read, such as SSE sent as text/plain, keeps the text
-                        # that ``stream_record`` reads from its body.
-                        aggregated_text=UNSET_AGGREGATED_TEXT if complete and relay is None else None,
-                    )
-                except Exception:
-                    logger.exception("could not append the record of a stream of %s", parsed.scenario)
-        if response.prepared and 200 <= upstream.status < 300 and not complete and error != INFERENCE_ABORT_ERROR:
-            # Standard SDKs accept a clean HTTP EOF even without an SSE terminal event.
-            transport = request.transport
-            if transport is not None:
-                transport.abort()
-        return response
 
     async def answer_named(self, request: web.Request, name: str, path: str) -> web.StreamResponse:
         """Answer one call to the model ``name`` of ``named_models``; see the module rules.

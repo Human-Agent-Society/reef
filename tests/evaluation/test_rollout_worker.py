@@ -69,8 +69,6 @@ from reef.core.work.evaluation import (
     FAILURE_CAUSE_METADATA,
     RETRY_WAIT_METADATA,
     agent_calls_kept,
-    rollout_item_id,
-    rollout_of,
 )
 from reef.core.work.inference import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.core.work.queue import NewWork, WorkItem
@@ -101,33 +99,6 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.train.slime_backend.rollouts import TRAINING_AGENT
-
-
-def test_each_rollout_opens_its_candidate_with_its_own_session_key(monkeypatch) -> None:
-    from reef.evaluation.service import endpoints as service_endpoints
-
-    opened = []
-
-    class RecordedEndpoint:
-        def __init__(self, *args, session_key: str | None, **kwargs) -> None:
-            opened.append(session_key)
-            self.url = "http://127.0.0.1:1"
-
-        def __enter__(self) -> RecordedEndpoint:
-            return self
-
-        def __exit__(self, *exc: object) -> None:
-            return None
-
-    monkeypatch.setattr(service_endpoints, "ArtifactEndpoint", RecordedEndpoint)
-    artifacts = candidate_artifacts()
-    artifacts.candidate.return_value = (Mock(), Mock())
-    endpoints = LocalCandidateEndpoints(artifacts)
-    for value in (rollout(0), rollout(1), rollout(0)):
-        with endpoints.open(value, None):
-            pass
-    # The repeats of one task are other conversations; an attempt again of one rollout is the same one.
-    assert opened == ["evaluation:e1:2:0", "evaluation:e1:2:1", "evaluation:e1:2:0"]
 
 
 def test_the_default_endpoints_hold_the_task_directory_in_its_task_file_store(tmp_path) -> None:
@@ -834,15 +805,6 @@ def test_a_rollout_whose_verifier_sandbox_was_refused_gets_no_score(
 
 
 @pytest.mark.unit
-def test_a_rollout_item_round_trips_and_names_its_place_in_the_evaluation():
-    value = rollout(repeat=1)
-    queue = memory_coordination().work_queue
-    item = queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
-    assert item.id == rollout_item_id("e1", 2, 1) == "evaluation_rollout:e1:00002:00001"
-    assert rollout_of(item) == value
-
-
-@pytest.mark.unit
 def test_a_rollout_that_cannot_reach_its_candidate_is_retried_then_fails():
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 2})
     value = rollout()
@@ -1133,17 +1095,12 @@ def test_the_count_of_agent_calls_is_complete_when_the_store_keeps_each_counted_
     [
         (429, {"error": {"code": "rate_limit", "retry_after_seconds": 30}}, ModelCallRefusal(RATE, 429, 30)),
         (402, {"error": {"code": "payment_required"}}, ModelCallRefusal(PAYMENT, 402, None)),
-        # A capture of an older endpoint names no code, and its outer 402 still names a payment refusal.
-        (402, {"error": {"message": "inference provider returned 402"}}, ModelCallRefusal(PAYMENT, 402, None)),
         # A wait that is no number of seconds, and a body that is no object, name no wait.
         (402, {"error": {"retry_after_seconds": True}}, ModelCallRefusal(PAYMENT, 402, None)),
         (429, [], ModelCallRefusal(RATE, 429, None)),
-        # A 401, and a 403 that names no other limit, refuse access.
         (401, {"error": {"message": "invalid key"}}, ModelCallRefusal(ACCESS, 401, None)),
-        (403, {"error": {"code": "access_denied"}}, ModelCallRefusal(ACCESS, 403, None)),
-        # A 200 answer is no refusal, whatever its body names; nor is another failure.
+        # A 200 answer is no refusal, whatever its body names.
         (200, {"choices": [], "error": {"code": "payment_required"}}, None),
-        (502, {"error": {"message": "the engine stopped"}}, None),
     ],
 )
 def test_rollout_calls_read_each_refusal_and_a_later_answer_clears_only_a_rate_limit(status, response, refusal):

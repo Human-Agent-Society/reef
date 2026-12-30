@@ -151,7 +151,7 @@ class ItemIdentity:
     keeps (RFC #1218), or None for a new one. Construction checks these types.
 
     Purpose: ``reef.control.operations.artifact_imports`` makes it from a stored item; a scenario's root (``ItemStart``) and an
-    import (``ArtifactChanges.import_artifact``) read it.
+    import (``ArtifactOperations.import_artifact``) read it.
     """
 
     item_id: str

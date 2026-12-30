@@ -7,16 +7,12 @@ fits the one of the SciKnowEval example (``recipes/sdpo/examples/sciknoweval/con
 
 from __future__ import annotations
 
-import json
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from tests.support.records import inference, report
 from tests.support.round_scripts import ServedReef, current_resume, run_round
-
-from reef.core.recipe_rounds.manifest import read_recipe_manifest
-from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoSettings
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SDPO = REPO_ROOT / "recipes" / "sdpo"
@@ -129,33 +125,3 @@ def test_the_teacher_reads_the_environment_s_feedback_only_when_enabled(
     }
     assert ("An argument is missing." in made["A"][0]) == include_feedback
     assert "An argument is missing." not in made["D"][0]
-
-
-@pytest.mark.unit
-def test_the_recipe_directory_reads_as_reef_reads_it_and_takes_the_config_of_the_example() -> None:
-    manifest = read_recipe_manifest(RECIPE)
-    assert (manifest.name, manifest.target, str(manifest.src.entry), manifest.tests) == (
-        "sdpo",
-        "weights",
-        "src/run.py",
-        None,
-    )
-    assert manifest.permissions.actions == frozenset({"register_set", "train"})
-    assert manifest.permissions.objectives == ("sdpo",)
-    assert 'reef-client>=0.16"' in (RECIPE / "environment" / "Dockerfile").read_text()
-    config = manifest.config
-    # The example keeps the recipe's grid and windows, which are those of the paper's run.
-    assert (config["groups_per_step"], config["rollouts_per_group"]) == (32, 8)
-    assert (config["max_teacher_prompt_tokens"], config["max_teacher_tokens"]) == (10240, 18944)
-    assert (config["success_reward_threshold"], config["include_environment_feedback"]) == (0.5, False)
-    example = json.loads((EXAMPLE / "config.json").read_text())
-    assert set(example) == {"job_parameters"} and set(example["job_parameters"]) == {"options"}
-    # One job is one optimizer step of the example's batch.
-    assert example["job_parameters"]["options"]["global-batch-size"] == 32 * 8
-    # Without algorithm_options, a job gets the sdpo algorithm's defaults: the options of the paper's run.
-    assert config["job_parameters"] == {}
-    settings = SdpoSettings()
-    assert (settings.teacher, settings.divergence, settings.jsd_beta) == ("self", "jsd", 0.5)
-    assert (settings.top_k, settings.top_k_source, settings.top_k_distribution) == (100, "student", "tail")
-    assert (settings.importance_sampling_level, settings.importance_sampling_cap) == ("token", 2.0)
-    assert settings.teacher_update_rate == 0.05

@@ -24,9 +24,10 @@ from reef.inference.api.streaming import stream_record
 from reef.inference.chat_streaming import (
     ChatStreamRelay,
     _AnthropicEventWriter,
+    _OpenAIChunkWriter,
     remaining_tool_arguments,
     sse_failure,
-    sse_json_events,
+    sse_json_event_batches,
 )
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.engines.sglang.chat import NativeStreamCapture, SGLangGenerateClient, SGLangInferenceHandler
@@ -70,20 +71,6 @@ class HybridThinkingTokenizer(FakeTokenizer):
 
     def decode(self, token_ids, *, skip_special_tokens=False):
         return "".join(self.vocabulary[token_id] for token_id in token_ids)
-
-
-@pytest.mark.unit
-def test_reasoning_check_reads_the_rendered_prompt() -> None:
-    tokenizer = HybridThinkingTokenizer()
-    thinking = tokenizer.apply_chat_template([], tokenize=True, add_generation_prompt=True)
-    answering = tokenizer.apply_chat_template([], tokenize=True, add_generation_prompt=True, enable_thinking=False)
-
-    backend = SGLangInferenceHandler("http://unused", model_path="model", tokenizer=tokenizer)
-    assert backend.reasoning_is_pre_opened(thinking) is True
-    assert backend.reasoning_is_pre_opened(answering) is False
-
-    pinned = SGLangInferenceHandler("http://unused", model_path="model", tokenizer=tokenizer, force_reasoning=True)
-    assert pinned.reasoning_is_pre_opened(answering) is True
 
 
 @pytest.mark.unit
@@ -232,17 +219,63 @@ def test_native_terminal_marker_does_not_hide_a_late_failure(failure) -> None:
 
     async def run():
         with pytest.raises((ClientPayloadError, ValueError)):
-            [event async for event in sse_json_events(chunks())]
+            [events async for events in sse_json_event_batches(chunks())]
 
     asyncio.run(run())
 
 
 @pytest.mark.unit
-def test_native_stream_capture_requires_a_finish_reason() -> None:
-    capture = NativeStreamCapture()
-    capture.accept({"text": "partial", "meta_info": {"completion_tokens": 1, "output_token_logprobs": [[-0.5, 20]]}})
-    with pytest.raises(ValueError, match="without a finish reason"):
-        capture.response()
+def test_the_events_of_a_chunk_come_as_one_list_and_those_before_a_bad_event_come_first() -> None:
+    async def read(*chunks: bytes) -> tuple[list[list[dict]], str | None]:
+        async def given():
+            for chunk in chunks:
+                yield chunk
+
+        batches = []
+        try:
+            async for events in sse_json_event_batches(given()):
+                batches.append(events)
+        except ValueError as error:
+            return batches, str(error)
+        return batches, None
+
+    first, second, third = (f'data: {{"text":"{text}"}}\n\n'.encode() for text in "abc")
+    done = b"data: [DONE]\n\n"
+    assert asyncio.run(read(first + second, b": comment\n\n", third[:9], third[9:] + done)) == (
+        [[{"text": "a"}, {"text": "b"}], [{"text": "c"}]],
+        None,
+    )
+    assert asyncio.run(read(first + b"data: 7\n\n" + second)) == (
+        [[{"text": "a"}]],
+        "native stream event must be a JSON object",
+    )
+    # An event that the last chunk leaves without its empty line is read at the end.
+    assert asyncio.run(read(first + second[:-2])) == ([[{"text": "a"}], [{"text": "b"}]], None)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("include_usage", [False, True])
+@pytest.mark.parametrize("value", ["plain", 'quote " and \\ and \n', "é 你好 \U0001f600 \x00 \u2028"])
+def test_a_delta_chunk_has_the_bytes_of_the_chunk_that_is_encoded_whole(include_usage: bool, value: str) -> None:
+    writer = _OpenAIChunkWriter('chat "1"', model="m é", created=7, include_usage=include_usage)
+    assert writer.text(value) == [writer._chunk({"content": value})]
+    assert writer.thinking(value) == [writer._chunk({"reasoning_content": value})]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("include_usage", [False, True])
+def test_a_delta_chunk_that_does_not_encode_raises_the_error_of_the_chunk_that_is_encoded_whole(
+    include_usage: bool,
+) -> None:
+    """Text with a lone surrogate has no UTF-8 form. The message of the error goes to the client and to the record,
+    and it names the position in the frame."""
+    writer = _OpenAIChunkWriter("chat-1", model="m", created=7, include_usage=include_usage)
+    for write, field in ((writer.text, "content"), (writer.thinking, "reasoning_content")):
+        with pytest.raises(UnicodeEncodeError) as whole:
+            writer._chunk({field: "ab\ud83dcd"})
+        with pytest.raises(UnicodeEncodeError) as delta:
+            write("ab\ud83dcd")
+        assert str(delta.value) == str(whole.value)
 
 
 @pytest.mark.unit
@@ -270,33 +303,6 @@ def test_native_stream_capture_rejects_cumulative_chunks() -> None:
                 },
             }
         )
-
-
-@pytest.mark.unit
-def test_native_stream_capture_joins_many_disjoint_text_chunks() -> None:
-    capture = NativeStreamCapture()
-    capture.text = "prefix-"
-    chunks = [f"chunk-{index};" for index in range(2048)]
-    for index, text in enumerate(chunks, start=1):
-        capture.accept(
-            {
-                "text": text,
-                "meta_info": {
-                    "finish_reason": {"type": "stop"} if index == len(chunks) else None,
-                    "completion_tokens": index,
-                    "output_token_logprobs": [[-0.5, 20]],
-                },
-            }
-        )
-
-    assert capture.text == "prefix-" + "".join(chunks)
-    response = capture.response()
-    assert response["text"] == capture.text
-    capture.text = ""
-    assert capture.text_fragments == []
-    assert capture.response() == {**response, "text": ""}
-    with pytest.raises(TypeError, match="must be a string"):
-        capture.text = None
 
 
 @pytest.mark.unit
@@ -371,7 +377,8 @@ def test_chat_facade_answers_from_engine_native_ids_without_retokenizing(tmp_pat
 
         assert tokenizer.rendered_messages == ([{"role": "user", "content": "hello"}], {})
         assert response["choices"][0]["message"]["content"] == "decoded answer"
-        assert "output_token_logprobs" not in response["choices"][0]["meta_info"]
+        meta = response["choices"][0]["meta_info"]
+        assert meta["runtime_load_id"] == "wv-7" and "output_token_logprobs" not in meta
         logprobs = response["choices"][0]["logprobs"]["content"]
         assert [(item["token"], item["logprob"]) for item in logprobs] == [("<20>", -0.25), ("<21>", -0.5)]
         assert (response["prompt_token_ids"], response["choices"][0]["token_ids"]) == ([10, 11], [20, 21])
@@ -409,55 +416,6 @@ def test_pinned_chat_sends_the_selected_weight_name_and_the_base_model() -> None
             assert (await handler.inference(artifact, "/v1/chat/completions", payload))["choices"]
 
     asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_chat_facade_reports_the_engine_weight_version_as_the_runtime_load_id(tmp_path) -> None:
-    body = {
-        "text": "answer",
-        "meta_info": {
-            "finish_reason": {"type": "stop"},
-            "completion_tokens": 3,
-            "output_token_logprobs": [[-0.1, 20], [-0.2, 21], [-0.3, 22]],
-            "weight_version": "engine:8",
-        },
-    }
-    artifact = local_artifact(tmp_path)
-
-    async def run() -> None:
-        async def generate(request):
-            native = await request.json()
-            assert native["stream"] is False
-            assert "stream_interval" not in native["sampling_params"]
-            return web.json_response(body)
-
-        app = web.Application()
-        app.router.add_post("/generate", generate)
-        server = TestServer(app)
-        await server.start_server()
-        try:
-            backend = SGLangInferenceHandler(
-                str(server.make_url("")).rstrip("/"),
-                model_path="model",
-                tokenizer=FakeTokenizer(),
-            )
-            response = await backend.inference(
-                artifact,
-                "/v1/chat/completions",
-                {
-                    "messages": [{"role": "user", "content": "hello"}],
-                    "max_completion_tokens": 3,
-                },
-            )
-        finally:
-            await server.close()
-
-        assert "training" not in response
-        assert response["choices"][0]["meta_info"]["runtime_load_id"] == "engine:8"
-
-    asyncio.run(run())
-    captured = SGLangGenerateClient().parse(body)
-    assert captured.rollout_log_probs == [-0.1, -0.2, -0.3]
 
 
 @pytest.mark.unit
@@ -1020,10 +978,11 @@ def test_streaming_anthropic_messages_emits_native_sse_and_records_the_message(t
                 },
             )
             iterator = stream.chunks.__aiter__()
-            chunks = [await anext(iterator), await anext(iterator), await anext(iterator)]
             # message_start and the first real content delta arrive while the
             # upstream generation is still blocked before its final token.
-            assert b'"type": "text_delta", "text": "ans"' in chunks[-1]
+            chunks = [await anext(iterator)]
+            while b'"type": "text_delta", "text": "ans"' not in chunks[-1]:
+                chunks.append(await anext(iterator))
             assert stream.record_response is None
             release_final.set()
             chunks.extend([chunk async for chunk in iterator])
@@ -1778,19 +1737,9 @@ def test_chat_facade_rejects_requests_it_cannot_capture_exactly(tmp_path, overri
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("split_reasoning", [True, False])
-def test_chat_facade_splits_reasoning_out_of_visible_content(tmp_path, split_reasoning: bool) -> None:
-    """Thinking text must ride reasoning_content, never the visible reply.
-
-    The chat template auto-opens <think>, so sampled text carries only the
-    closing tag; everything before the LAST </think> is chain-of-thought.
-    OpenAI-shaped consumers (agents, judges, user simulators) read content
-    verbatim — leaking reasoning there made every downstream judgment grade
-    the monologue instead of the reply. A subclass can preserve raw tags.
-    """
-
+def test_a_handler_that_does_not_split_reasoning_keeps_the_raw_tags_in_the_content(tmp_path) -> None:
     class ConfiguredHandler(SGLangInferenceHandler):
-        SPLIT_REASONING = split_reasoning
+        SPLIT_REASONING = False
 
     async def run() -> None:
         async def generate(request):
@@ -1829,16 +1778,9 @@ def test_chat_facade_splits_reasoning_out_of_visible_content(tmp_path, split_rea
         finally:
             await server.close()
 
-        message = response["choices"][0]["message"]
-        if split_reasoning:
-            assert message["content"] == "The answer is 5."
-            assert message["reasoning_content"] == "Okay, let me think. 2+3 is 5."
-        else:
-            assert message == {
-                "role": "assistant",
-                "content": "Okay, let me think. 2+3 is 5.\n</think>\n\nThe answer is 5.",
-            }
-        assert response["usage"]["completion_tokens"] == 3
-        assert "training" not in response
+        assert response["choices"][0]["message"] == {
+            "role": "assistant",
+            "content": "Okay, let me think. 2+3 is 5.\n</think>\n\nThe answer is 5.",
+        }
 
     asyncio.run(run())

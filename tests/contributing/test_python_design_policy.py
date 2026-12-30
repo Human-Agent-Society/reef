@@ -1,24 +1,11 @@
-import importlib.util
-import sys
-from pathlib import Path
-from types import ModuleType
-
 import pytest
 
+from tests.support.check_scripts import check_script
 
-def _load_policy() -> ModuleType:
-    script = Path(__file__).parents[2] / ".github" / "scripts" / "check_python_design.py"
-    spec = importlib.util.spec_from_file_location("check_python_design", script)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+policy = check_script("check_python_design")
 
 
 def test_design_policy_rejects_dynamic_shortcuts() -> None:
-    policy = _load_policy()
     source = """
 from typing import TYPE_CHECKING
 from collections.abc import Callable as Callback
@@ -44,7 +31,6 @@ def compose(first: Handler, second: Handler):
 
 
 def test_design_policy_accepts_explicit_inheritance() -> None:
-    policy = _load_policy()
     source = """
 from abc import ABC, abstractmethod
 
@@ -84,14 +70,12 @@ class Service:
     ],
 )
 def test_design_policy_rejects_protocol_imports_and_aliases(source: str) -> None:
-    policy = _load_policy()
     findings = policy.inspect_source(source, "example.py", check_callables=False)
     assert [finding.code for finding in findings] == ["PYD005"]
     assert findings[0].line >= 1
 
 
 def test_design_policy_ignores_protocol_text_and_unrelated_classes() -> None:
-    policy = _load_policy()
     source = """
 # from typing import Protocol
 fixture = "from typing_extensions import Protocol"
@@ -116,7 +100,6 @@ class TransportProtocol:
     ],
 )
 def test_protocol_ban_cannot_be_baselined(tmp_path, monkeypatch, capsys, relative: str) -> None:
-    policy = _load_policy()
     path = tmp_path / relative
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("from typing_extensions import Protocol as Interface\n")
@@ -140,6 +123,8 @@ def test_protocol_ban_cannot_be_baselined(tmp_path, monkeypatch, capsys, relativ
         "third_party/library/example.py",
         ".venv/lib/example.py",
         ".venv-extra/lib/example.py",
+        ".uv-cache/archive-v0/package/python_discovery/_compat.py",
+        ".ci-uv/lib/python3.12/site-packages/uv/_find_uv.py",
         "docs/site/node_modules/package/example.py",
         "build/lib/example.py",
         "docs/_build/example.py",
@@ -150,7 +135,6 @@ def test_protocol_ban_cannot_be_baselined(tmp_path, monkeypatch, capsys, relativ
     ],
 )
 def test_protocol_discovery_preserves_dependency_and_fixture_boundaries(tmp_path, monkeypatch, relative: str) -> None:
-    policy = _load_policy()
     excluded = tmp_path / relative
     excluded.parent.mkdir(parents=True)
     excluded.write_text("from typing import Protocol\n")
@@ -163,7 +147,6 @@ def test_protocol_discovery_preserves_dependency_and_fixture_boundaries(tmp_path
 
 
 def test_protocol_discovery_prunes_custom_virtual_environment(tmp_path, monkeypatch) -> None:
-    policy = _load_policy()
     environment = tmp_path / "custom-python"
     environment.mkdir()
     (environment / "pyvenv.cfg").write_text("home = /python\n")
@@ -173,43 +156,8 @@ def test_protocol_discovery_prunes_custom_virtual_environment(tmp_path, monkeypa
     assert list(policy._protocol_python_files()) == []
 
 
-@pytest.mark.parametrize(
-    "cached_path",
-    [
-        ".uv-cache/archive-v0/package/python_discovery/_compat.py",
-        ".ci-uv/lib/python3.12/site-packages/uv/_find_uv.py",
-    ],
-)
-def test_protocol_ban_skips_ci_uv_dependencies_but_rejects_owned_source(
-    tmp_path, monkeypatch, capsys, cached_path: str
-) -> None:
-    policy = _load_policy()
-    dependency = tmp_path / cached_path
-    dependency.parent.mkdir(parents=True)
-    dependency.write_text("from typing import Protocol\n")
-    owned = tmp_path / "reef" / "owned.py"
-    owned.parent.mkdir()
-    owned.write_text("from typing import Protocol\n")
-    baseline = tmp_path / "baseline.txt"
-    baseline.write_text("")
-    roots = tuple(tmp_path / name for name in ("reef", "recipes", "tests"))
-    monkeypatch.setattr(policy, "ROOT", tmp_path)
-    monkeypatch.setattr(policy, "BASELINE", baseline)
-    monkeypatch.setattr(policy, "DESIGN_ROOTS", roots)
-    monkeypatch.setattr(policy, "REQUIRED_ROOTS", roots)
-
-    assert policy.main() == 1
-    output = capsys.readouterr().out
-    assert "reef/owned.py:1: PYD005" in output
-    assert cached_path not in output
-
-    owned.write_text("from abc import ABC\n")
-    assert policy.main() == 0
-
-
 @pytest.mark.parametrize("relative", ["tutorials/example.py", ".github/scripts/example.py", "setup.py"])
 def test_protocol_scope_does_not_expand_legacy_design_rules(tmp_path, monkeypatch, relative: str) -> None:
-    policy = _load_policy()
     path = tmp_path / relative
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -230,7 +178,6 @@ def test_protocol_scope_does_not_expand_legacy_design_rules(tmp_path, monkeypatc
 
 
 def test_design_policy_enforces_post_init_setattr_ban_in_reef() -> None:
-    policy = _load_policy()
     bad = """
 from dataclasses import dataclass
 
@@ -274,7 +221,6 @@ class Box:
 
 
 def test_post_init_setattr_ban_cannot_be_baselined(tmp_path, monkeypatch, capsys) -> None:
-    policy = _load_policy()
     owned = tmp_path / "reef" / "core" / "box.py"
     owned.parent.mkdir(parents=True)
     owned.write_text('def mutate(obj):\n    object.__setattr__(obj, "x", 1)\n')
@@ -301,7 +247,6 @@ def test_post_init_setattr_ban_cannot_be_baselined(tmp_path, monkeypatch, capsys
     ],
 )
 def test_design_policy_checks_attribute_probing_outside_boundaries(path: str, expected_codes: list[str]) -> None:
-    policy = _load_policy()
     source = """
 def inspect(obj):
     a = getattr(obj, "x", None)
@@ -317,10 +262,9 @@ def inspect(obj):
     ("source", "code"),
     [
         ("import typing\n\nif typing.TYPE_CHECKING:\n    import json\n", "PYD001"),
-        ("import typing\n\n\nclass Loader(typing.Protocol): ...\n", "PYD005"),
         # Python reads these full-width letters as the plain name.
         ("import typing\n\n\nclass Loader(typing.\uff30rotocol): ...\n", "PYD005"),
     ],
 )
 def test_design_policy_finds_a_banned_name_in_every_spelling(source: str, code: str) -> None:
-    assert [finding.code for finding in _load_policy().inspect_source(source, "example.py")] == [code]
+    assert [finding.code for finding in policy.inspect_source(source, "example.py")] == [code]

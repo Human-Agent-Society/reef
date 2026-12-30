@@ -436,6 +436,13 @@
     "credentials": []
   },
   {
+    "operation": "recipe_runs.get_output",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/recipe-runs/{run_id}/rounds/{round}/output",
+    "access": "read",
+    "credentials": []
+  },
+  {
     "operation": "recipe_runs.post_stop",
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/recipe-runs/{run_id}/stop",
@@ -888,34 +895,6 @@
     "operation": "tasks.get_tasks",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/tasks",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "tasks.get_record_reads",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/record-reads",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "tasks.get_task_store",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/task-store",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "tasks.get_store_documents",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/task-store/documents",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "tasks.get_state_documents",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/task-store/state-documents",
     "access": "read",
     "credentials": []
   },

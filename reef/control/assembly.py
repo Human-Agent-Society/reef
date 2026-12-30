@@ -178,7 +178,13 @@ def assemble_service_workers(
     if services.runs_control:
         if publisher is None:
             raise ValueError("publisher is required when services.runs_control is true")
-        round_loop = RoundLoop(registry, coordination.work_queue, live.recipe_sources, round_activation)
+        round_loop = RoundLoop(
+            registry,
+            coordination.work_queue,
+            live.recipe_sources,
+            round_activation,
+            isolated=live.rounds_isolated,
+        )
         workers.add(StoreChangesWatcher(registry, coordination.work_queue, store_changes, round_loop))
         deletions = DeletedScenarioCleanup(
             coordination.work_queue,
@@ -312,6 +318,7 @@ def assemble_dispatcher(
         data_store=data_store,
         admission=scenario_admission,
         allow_implicit_creation=allow_implicit_creation,
+        work_retention_seconds=work_retention_seconds,
         runs_control=services.runs_control,
     )
     registry = lifecycle.registry
