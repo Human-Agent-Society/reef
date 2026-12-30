@@ -132,13 +132,24 @@ Request headers:
        <http-api-inference.rst#how-a-request-selects-its-artifact>`__. The artifact of the bucket can change: with the
        weights, or while the artifact has no route and the active one answers.
 
+       Send the same key on each turn. The record holds its digest in ``metadata.session_key_sha256``.
+       Calls with a key can only extend calls with the same key. Different branches and rewritten histories
+       can still give one conversation several trajectories.
+
    ``x-reef-tag-<name>`` : string
        A tag of the inference record, stored in ``metadata.tags``. A recipe can read it. ``x-reef-tag-artifact_id``
        names the client's harness.
 
+       A proxy can set ``x-reef-tag-trajectory-scope`` to a stable opaque caller ID. Override client values on
+       every call. The tag partitions trajectory matching within a scenario, including calls with a session key.
+       Without a session key or a valid parent, a scoped call must resend a previous reply immediately after
+       the earlier request. Reef uses the longest such request. If two calls still match, it starts a new path.
+       Calls without either scope or key retain the original prefix and retry rules.
+
    ``x-reef-parent`` : string
        The receipt of the earlier call of the same scenario that this model call follows, stored in ``metadata.parent``
-       of the inference record. Reef links the call to that call when the call's messages continue it. Otherwise it
+       of the inference record. Reef links the call to that call when the scope and session match and the
+       earlier request is a prefix. Otherwise it
        links the call by its messages, as without the header. A recipe can read it as the order of the turns, also when
        the messages do not continue, such as after an agent rewrote its transcript.
 

@@ -221,35 +221,42 @@ class TrajectoryNodes:
         same task again and again stores many nodes with one request, and the database leaves out all but the ones
         above. The number of statements grows only with the number of distinct hashes that are looked up.
 
-        A store reads them before it takes the lock of the scope, and gives them to ``append_many``.
+        A store can read them before it takes the lock of the scope. For calls that require a unique reply,
+        it reads under the lock and keeps both extremes of each matching prefix and reply to detect ties.
         """
         nodes = self.nodes.table.c
         candidates: dict[tuple[str, str], list[ParentCandidate]] = {}
-        probed = [(node, node.key.prefix_sha256[-PROBED_PREFIXES:]) for node in new_nodes]
+        scoped = [node for node in new_nodes if node.key.require_unique_reply]
+        ordinary = [node for node in new_nodes if not node.key.require_unique_reply]
+        if scoped:
+            self.add_unique_replies(connection, candidates, scoped)
+        probed = [(node, node.key.prefix_sha256[-PROBED_PREFIXES:]) for node in ordinary]
         by_prefix = (nodes.scenario, nodes.list_sha256)
-        self.add_newest(connection, candidates, by_prefix, {nodes.list_sha256: hashes_of(probed)}, new_nodes)
+        self.add_extreme(connection, candidates, by_prefix, {nodes.list_sha256: hashes_of(probed)}, new_nodes)
         unmatched = [
             (node, node.key.prefix_sha256[:-PROBED_PREFIXES])
             for node, prefixes in probed
             if not any((node.scenario, prefix) in candidates for prefix in prefixes)
         ]
-        self.add_newest(connection, candidates, by_prefix, {nodes.list_sha256: hashes_of(unmatched)}, new_nodes)
-        self.add_resent(connection, candidates, new_nodes)
+        self.add_extreme(connection, candidates, by_prefix, {nodes.list_sha256: hashes_of(unmatched)}, new_nodes)
+        self.add_resent(connection, candidates, ordinary)
         # Two stored nodes can have one record ID: a record that is written again after a purge, while a child keeps
         # the old node. ``best_parent`` takes the first of them, so each is read, also when one was read above.
         declared = sorted({node.declared_parent for node in new_nodes if node.declared_parent is not None})
-        self.add_newest(connection, candidates, (nodes.node_sequence,), {nodes.agent_record_id: declared}, new_nodes)
+        self.add_extreme(connection, candidates, (nodes.node_sequence,), {nodes.agent_record_id: declared}, new_nodes)
         return candidates
 
-    def add_newest(
+    def add_extreme(
         self,
         connection: Connection,
         candidates: dict[tuple[str, str], list[ParentCandidate]],
         group: Sequence[ColumnElement[Any]],
         wanted: Mapping[ColumnElement[str], Sequence[str]],
         new_nodes: Sequence[NewNode],
+        *,
+        oldest: bool = False,
     ) -> None:
-        """Add to ``candidates`` the newest of the stored nodes with the same values of ``group``, among those of the
+        """Add to ``candidates`` the newest (or oldest) of the stored nodes with the same values of ``group``, among those of the
         scenarios of ``new_nodes`` that have one of the values of ``wanted`` in each of its columns. When the new
         nodes have their sequences, only the nodes before the first of them count."""
         table = self.nodes.table
@@ -257,19 +264,20 @@ class TrajectoryNodes:
         # Inside the lock of the scope, the new nodes have their sequences (``append_many``). A node that another
         # writer stored with a later sequence is no parent, so it must not hide the newest older node of its group.
         first_sequence = min((node.node_sequence for node in new_nodes), default=0)
-        newest_sequence: ColumnElement[Any] = func.max(table.c.node_sequence)
+        aggregate = func.min if oldest else func.max
+        selected_sequence: ColumnElement[Any] = aggregate(table.c.node_sequence)
         if first_sequence:
             # The bound filters the aggregate, so that the rows are still found by the values of ``wanted``. As a
             # condition of the rows it is a range of the primary key, and SQLite then reads every earlier node of
             # the scope to find the few that have these values.
-            newest_sequence = func.max(table.c.node_sequence).filter(table.c.node_sequence < first_sequence)
+            selected_sequence = aggregate(table.c.node_sequence).filter(table.c.node_sequence < first_sequence)
         # The lists of one statement share the variable limit of SQLite that ``IN_LIST_SIZE`` keeps.
         size = IN_LIST_SIZE // (1 + len(wanted))
         for scenario_batch, *value_batches in product(
             batches(scenarios, size), *(batches(values, size) for values in wanted.values())
         ):
-            newest = (
-                select(newest_sequence)
+            selected = (
+                select(selected_sequence)
                 .where(
                     self.nodes.condition(),
                     table.c.scenario.in_(scenario_batch),
@@ -286,13 +294,40 @@ class TrajectoryNodes:
                     table.c.reply_count,
                     table.c.reply_sha256,
                     table.c.agent_record_id,
-                ).where(self.nodes.condition(), table.c.node_sequence.in_(newest))
+                ).where(self.nodes.condition(), table.c.node_sequence.in_(selected))
             )
             for scenario, list_sha256, sequence, count, reply_count, reply, record_id in rows:
                 found = ParentCandidate(int(sequence), int(count), int(reply_count), reply, record_id)
                 same_request = candidates.setdefault((scenario, list_sha256), [])
                 if found not in same_request:
                     same_request.append(found)
+
+    def add_unique_replies(
+        self,
+        connection: Connection,
+        candidates: dict[tuple[str, str], list[ParentCandidate]],
+        new_nodes: Sequence[NewNode],
+    ) -> None:
+        """Find strict continuations. An equal request cannot resend a reply. Probe the recent prefixes first,
+        then earlier ones only if no recent prefix has a matching reply, including an ambiguous match."""
+        recent: list[tuple[NewNode, str, int]] = []
+        for node in new_nodes:
+            count = node.key.entry_count
+            recent.extend(
+                (node, node.key.prefix_sha256[i - 1], i) for i in range(max(1, count - PROBED_PREFIXES), count)
+            )
+        self.add_replies(connection, candidates, recent, detect_ties=True)
+        earlier: list[tuple[NewNode, str, int]] = []
+        for node in new_nodes:
+            end = node.key.entry_count - PROBED_PREFIXES
+            if end <= 1 or any(
+                node.key.continues(i, found.reply_count, found.reply_sha256)
+                for i in range(end, node.key.entry_count)
+                for found in candidates.get((node.scenario, node.key.prefix_sha256[i - 1]), ())
+            ):
+                continue
+            earlier.extend((node, node.key.prefix_sha256[i - 1], i) for i in range(1, end))
+        self.add_replies(connection, candidates, earlier, detect_ties=True)
 
     def add_resent(
         self,
@@ -303,7 +338,6 @@ class TrajectoryNodes:
         """Add to ``candidates``, for each of ``new_nodes`` whose request goes on after its longest stored prefix, the
         newest node with that prefix whose reply is what follows. It looks only when the newest node with the prefix
         has another reply."""
-        nodes = self.nodes.table.c
         following: list[tuple[NewNode, str, int]] = []
         for node in new_nodes:
             stored = (
@@ -318,6 +352,18 @@ class TrajectoryNodes:
                 and not node.key.continues(entry_count, newest.reply_count, newest.reply_sha256)
             ):
                 following.append((node, prefix, entry_count))
+        self.add_replies(connection, candidates, following, detect_ties=False)
+
+    def add_replies(
+        self,
+        connection: Connection,
+        candidates: dict[tuple[str, str], list[ParentCandidate]],
+        following: Sequence[tuple[NewNode, str, int]],
+        *,
+        detect_ties: bool,
+    ) -> None:
+        """Fetch matching replies. The earliest and latest distinguish one match from any number of duplicates."""
+        nodes = self.nodes.table.c
         # A part of ``following`` has at most a third of ``IN_LIST_SIZE`` scenarios and prefixes, so the statements of
         # the lookup grow with the number of calls, not with the product of their scenarios, prefixes and replies.
         for part in batches(following, IN_LIST_SIZE // 3):
@@ -340,13 +386,15 @@ class TrajectoryNodes:
                 for reply_count in reply_counts.get(prefix, ())
                 if entry_count + reply_count <= node.key.entry_count
             }
-            self.add_newest(
-                connection,
-                candidates,
-                (nodes.scenario, nodes.list_sha256, nodes.reply_sha256),
-                {nodes.list_sha256: prefixes, nodes.reply_sha256: sorted(replies)},
-                [node for node, _, _ in part],
-            )
+            for oldest in (False, True) if detect_ties else (False,):
+                self.add_extreme(
+                    connection,
+                    candidates,
+                    (nodes.scenario, nodes.list_sha256, nodes.reply_sha256),
+                    {nodes.list_sha256: prefixes, nodes.reply_sha256: sorted(replies)},
+                    [node for node, _, _ in part],
+                    oldest=oldest,
+                )
 
     def append_many(
         self,
