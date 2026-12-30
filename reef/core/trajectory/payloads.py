@@ -26,7 +26,7 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from reef.protocol.base import canonical_json
+from reef.protocol.base import JsonValue, canonical_json
 from reef.protocol.training.images import image_path
 
 #: The providers whose payload shapes this module knows.
@@ -192,13 +192,13 @@ def atif_tool_call(call_id: Any, name: Any, arguments: Any) -> dict[str, Any]:
     return {"tool_call_id": str(call_id), "function_name": str(name), "arguments": dict(arguments)}
 
 
-def arguments_value(text: str) -> Any:
+def arguments_value(text: str) -> JsonValue:
     """The JSON value of a tool call's ``arguments`` string. ``ValueError`` for text that is not JSON, that has a
     number too long or brackets too deep for Python to read, or whose value has no UTF-8 form, such as half of an
     escaped emoji."""
     try:
-        value = json.loads(text)
-        arguments_json(value).encode()
+        value: JsonValue = json.loads(text)
+        json.dumps(value, ensure_ascii=False).encode()
     except RecursionError as error:
         raise ValueError("the tool arguments are nested too deep") from error
     return value
