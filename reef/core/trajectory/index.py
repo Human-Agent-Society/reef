@@ -251,6 +251,10 @@ class CreateValues(RequestValues):
             found = self.by_object[name] = self.recent.value(value, provider, system=system)
         return found
 
+    def trajectory(self, identity: Mapping[str, Any]) -> str:
+        """The trajectory hash that ``recent`` keeps, so that the next write of the store finds it."""
+        return self.recent.trajectory(identity)
+
 
 @dataclass(frozen=True)
 class CallKey:

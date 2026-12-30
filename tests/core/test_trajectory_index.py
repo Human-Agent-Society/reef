@@ -13,6 +13,7 @@ from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import (
     MAX_KEPT_IDENTITIES,
     CallKey,
+    CreateValues,
     IndexedCall,
     RecentRequestValues,
     RequestValues,
@@ -342,3 +343,18 @@ def test_forgetting_a_call_keeps_it_while_a_later_call_links_to_it() -> None:
 def test_an_indexed_call_has_no_negative_child_count() -> None:
     with pytest.raises(ValueError, match="child_count"):
         IndexedCall(0, None, 0, "", 0, None, child_count=-1)
+
+
+def test_the_writes_of_a_store_share_the_hash_of_their_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[object] = []
+    real_identity = trajectory_index.identity_sha256
+    monkeypatch.setattr(
+        trajectory_index, "identity_sha256", lambda identity: calls.append(identity) or real_identity(identity)
+    )
+    recent = RecentRequestValues()
+    # A store makes one CreateValues for each write.
+    for text in ("a", "b", "c"):
+        payload = {"messages": [{"role": "user", "content": text}], "tools": TOOLS}
+        assert call_key(payload, CreateValues(recent=recent)) == call_key(payload)
+    # The keys without request values compute their hash each time.
+    assert len(calls) == 1 + 3
