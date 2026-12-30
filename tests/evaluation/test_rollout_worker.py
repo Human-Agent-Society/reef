@@ -50,6 +50,7 @@ from tests.support.rollout_worker import (
     UnreachableEndpoints,
     add_rollout,
     candidate_artifacts,
+    judge_call,
     kept_codes,
     provider_rollouts,
     rollout,
@@ -73,7 +74,13 @@ from reef.core.work.evaluation import (
 from reef.core.work.inference import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.core.work.queue import NewWork, WorkItem
 from reef.evaluation.service import calls as service_calls
-from reef.evaluation.service.calls import ModelCallRefusal, PendingCalls, RolloutCalls, evaluation_call
+from reef.evaluation.service.calls import (
+    ModelCallRefusal,
+    PendingCalls,
+    RolloutCalls,
+    evaluation_call,
+    verifier_output,
+)
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.harnesses import TreeHarness, agent_harness, artifact_agent, harbor_agent, terminus_agent
 from reef.evaluation.service.rollout_results import failed_attempt
@@ -1234,3 +1241,15 @@ def test_the_options_of_terminus_2_give_the_agent_that_a_training_job_runs() -> 
 def test_harbor_item_rejects_unbound_agents_and_unsupported_options(data: bytes) -> None:
     with pytest.raises(ValueError):
         artifact_agent(data)
+
+
+@pytest.mark.unit
+def test_the_verifier_output_keeps_a_call_whose_text_holds_a_line_separator(tmp_path):
+    """JSON leaves U+2028 and similar separators unescaped in a string: such a call is still one line."""
+    judge = tmp_path / "verifier" / "judge"
+    judge.mkdir(parents=True)
+    request = {"messages": [{"role": "user", "content": "first\u2028second\u2029third\x85fourth"}]}
+    line = json.dumps(json.loads(judge_call(request=request)), ensure_ascii=False)
+    (judge / "calls.jsonl").write_text(f"{judge_call()}\n{line}\n", encoding="utf-8")
+    calls, trajectories, skipped = verifier_output(tmp_path, rollout(), 1)
+    assert (len(calls), trajectories, skipped) == (2, [], 0)
