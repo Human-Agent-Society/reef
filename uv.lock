@@ -1768,7 +1768,7 @@ wheels = [
 
 [[package]]
 name = "harbor"
-version = "0.30.0"
+version = "0.31.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "atif", extra = ["pydantic"] },
@@ -1799,9 +1799,9 @@ dependencies = [
     { name = "uvicorn" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/fd/71/3174d659cf5344539332bda23b12edc4fbf8e96c1d5593ed24efd3b458ff/harbor-0.30.0.tar.gz", hash = "sha256:04944c217862ff08a8db54e37311479248f9cf1ed81d8e5d3df3a6a9acc5dd42", size = 2775468, upload-time = "2026-12-18T19:13:07.297Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/07/6e/c5b39e7fb8df607210fee44facd2328917f8b1e43d61ce64a004bd74821a/harbor-0.31.0.tar.gz", hash = "sha256:ec0cabee1e36d756e6a27cebe98293780e5fa82bed275ff718d8d77d7a36d0b1", size = 2796063, upload-time = "2026-12-21T22:50:11.964Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/29/cf/5b07879db4faa205c8ca5d7820df435f149be0b3c9d8ab7c1184f50399ab/harbor-0.30.0-py3-none-any.whl", hash = "sha256:2c51370f76dd17659e6a27e064362cc584e86b93111109845e6951486635e617", size = 3040472, upload-time = "2026-12-18T19:12:47.804Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/86/49d8bdcf8adf272269b122b930fde782892578b24396e8e8db509a83c161/harbor-0.31.0-py3-none-any.whl", hash = "sha256:f75af834fe9174e87037c0198e23f679a5f3d2cc058d88defa69c80c2871e6a3", size = 3061937, upload-time = "2026-12-21T22:50:10.234Z" },
 ]
 
 [package.optional-dependencies]
@@ -3854,7 +3854,7 @@ name = "protobuf-py"
 version = "0.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "protobuf-py-ext", marker = "(platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'AMD64' and platform_python_implementation == 'CPython' and sys_platform == 'win32') or (platform_machine == 'ARM64' and platform_python_implementation == 'CPython' and sys_platform == 'win32')" },
+    { name = "protobuf-py-ext", marker = "platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and platform_python_implementation == 'CPython' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and platform_python_implementation == 'CPython' and sys_platform == 'win32'" },
     { name = "typing-extensions" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/71/2a/6a08d3a3ddbfd745f987c5ff22129a979ea74319fbfe5b9d59c7a6730d25/protobuf_py-0.6.0.tar.gz", hash = "sha256:be6b8d84ba54380ca5e5e50f20e4dd42df81c845cf9dc8c021f147d8c516b341", size = 161533, upload-time = "2026-09-30T06:45:41.388Z" }
@@ -4694,9 +4694,9 @@ requires-dist = [
     { name = "connectrpc", marker = "extra == 'e2b'", specifier = ">=0.11.1,<0.15" },
     { name = "e2b", marker = "extra == 'e2b'", specifier = ">=2.61" },
     { name = "e2b", marker = "extra == 'slime'" },
-    { name = "harbor", specifier = "==0.30.0" },
-    { name = "harbor", extras = ["e2b"], marker = "extra == 'e2b'", specifier = "==0.30.0" },
-    { name = "harbor", extras = ["modal"], marker = "extra == 'modal'", specifier = "==0.30.0" },
+    { name = "harbor", specifier = "==0.31.0" },
+    { name = "harbor", extras = ["e2b"], marker = "extra == 'e2b'", specifier = "==0.31.0" },
+    { name = "harbor", extras = ["modal"], marker = "extra == 'modal'", specifier = "==0.31.0" },
     { name = "httpx" },
     { name = "httpx", extras = ["http2"], marker = "extra == 'slime'" },
     { name = "huggingface-hub" },
@@ -4737,7 +4737,7 @@ requires-dist = [
     { name = "tenacity", specifier = ">=9.1.2" },
     { name = "tensorboard", marker = "extra == 'slime'" },
     { name = "tinker", marker = "extra == 'tinker'", specifier = "==0.43.0" },
-    { name = "tinker-cookbook", marker = "extra == 'tinker'", specifier = "==0.8.2" },
+    { name = "tinker-cookbook", marker = "extra == 'tinker'", specifier = "==0.9.0" },
     { name = "tokenizers", specifier = ">=0.21" },
     { name = "tomli-w" },
     { name = "transformers", marker = "extra == 'slime'" },
@@ -5514,7 +5514,7 @@ wheels = [
 
 [[package]]
 name = "tinker-cookbook"
-version = "0.8.2"
+version = "0.9.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -5538,9 +5538,9 @@ dependencies = [
     { name = "tqdm" },
     { name = "transformers" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/66/54/5db24bb736f0f057ba57d73c0d741d29ec90b82fe305b614a0ab3f8cc7fa/tinker_cookbook-0.8.2.tar.gz", hash = "sha256:55a2fe27bc6ef63c645189da5d2afc3618b7b2fe9c8b91add7ca466c075d1783", size = 5287189, upload-time = "2026-12-11T22:26:40.703Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ca/d0/6f1b5186af950f00b97bc8572b39faf38b023ff62ac6893e51b8da0c78f5/tinker_cookbook-0.9.0.tar.gz", hash = "sha256:b93aaeed086570ab2ff5f1180cdb8d7a9ffcd693b31f1105980552c5db7939e8", size = 5323283, upload-time = "2026-12-24T20:17:30.457Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fb/65/3792494c82969b049909ea7dc3c7f8896971efe25664837a2246e9d1e519/tinker_cookbook-0.8.2-py3-none-any.whl", hash = "sha256:8d0215cc2dbf1de923db4fda937a98d9f9a483cc699882b40699c92bd48dc8a9", size = 1378091, upload-time = "2026-12-11T22:26:38.911Z" },
+    { url = "https://files.pythonhosted.org/packages/87/c4/569140d63ce53f10244f80e94fcb1aee9d1f1e2edab51bad8985d0d207b0/tinker_cookbook-0.9.0-py3-none-any.whl", hash = "sha256:ca13459518bc716ba4d3e166ef6829e8c2da5fca3dc387629fa451a00aea6262", size = 1398164, upload-time = "2026-12-24T20:17:28.694Z" },
 ]
 
 [[package]]
@@ -5554,12 +5554,12 @@ wheels = [
 
 [[package]]
 name = "tml-renderers"
-version = "0.5.2"
+version = "0.5.3"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f5/9a/b1cec651b510d2797f523473c6e52d90690661dab8c13529c299bb4400fb/tml_renderers-0.5.2-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:78f36af28e36cf255334c0dc69323cebe668dd30cd6fe3b7a0b318304a70561d", size = 16342471, upload-time = "2026-12-11T21:58:06.174Z" },
-    { url = "https://files.pythonhosted.org/packages/fb/f0/1321332066ebfc05eea33e3caee79aefb3056d726fe389cd0381efe9d0ea/tml_renderers-0.5.2-cp311-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:55893b2e94c0f7446503170bd6b0979abf5e2a36696d184eeedca25b24ca75cd", size = 16639020, upload-time = "2026-12-11T21:58:08.659Z" },
-    { url = "https://files.pythonhosted.org/packages/01/1e/b252bb57e859f6c5ce9ff3c20d336bba88e4ca4efd1fb71788000e73a804/tml_renderers-0.5.2-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:96e2da59f8569fcecd8e82c88b41e59e65d2daa793ebe7dcbaf00b2e65748a1e", size = 16900062, upload-time = "2026-12-11T21:58:11.992Z" },
+    { url = "https://files.pythonhosted.org/packages/37/4a/9d7680a3923c758614df5d8f4aebf5e687d59fe3cd7f9c1a8bdbfdc3b6f3/tml_renderers-0.5.3-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:df8e9a6ef751db305c2cbc179ce9f0751e845716c98d37433184ab74081a3b62", size = 16615161, upload-time = "2026-12-24T17:37:56.535Z" },
+    { url = "https://files.pythonhosted.org/packages/0f/58/8d9055a37958e203d21ca4867a2f94bc6cb9de37f14df9381e98715c69d9/tml_renderers-0.5.3-cp311-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:9e5704dfa3733153c477a52972070c6d7ec89f391aac6d1af981c7133ec637b4", size = 16900927, upload-time = "2026-12-24T17:37:58.634Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/41/ff0eb43206b833c9ccd71e269cb5ab3253a2e27316cc225a4ff4b483fc1f/tml_renderers-0.5.3-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:b449e4eac548dd5975dd518c107ca2608f6ef6dd4e3f7734e078fa4532599d4f", size = 17182569, upload-time = "2026-12-24T17:38:00.706Z" },
 ]
 
 [[package]]
