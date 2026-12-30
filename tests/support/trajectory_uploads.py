@@ -90,6 +90,19 @@ def upload_live(batches: list[RecordedJob] | None = None, start: DefaultStart | 
     return live_objects(component, StubInferenceRuntime(shared_by_training_scenarios=True))
 
 
+def install_policy(dispatcher):
+    from reef.storage.data.deleted_items import ItemLifecycle
+
+    class Policy(ItemLifecycle):
+        def archive(self, owner, item_ids):
+            return dispatcher.data.store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    dispatcher.data.store.deleted_items.lifecycle = Policy()
+
+
 def dispatcher_for(
     tmp_path: Path,
     factory: ArtifactBackend | None = None,

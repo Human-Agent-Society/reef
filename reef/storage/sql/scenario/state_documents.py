@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from sqlalchemy import BigInteger, Boolean, Column, ForeignKey, MetaData, String, Table, Text, and_, func, select
+from sqlalchemy import Column, ForeignKey, MetaData, String, Table, Text, and_, func, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -38,40 +38,6 @@ def state_document_table(metadata: MetaData, *, foreign_key: str | None = None) 
         *store_key_columns(foreign_key),
         Column("document_key", Text, primary_key=True),
         Column("document", Text, nullable=False),
-    )
-
-
-def generated_task_tables(metadata: MetaData, *, foreign_key: str | None = None) -> tuple[Table, Table, Table]:
-    """Define ``task_generation``, ``candidate_task`` and ``task_document``: the tasks that a scenario of an older Reef
-    generated, and the documents beside them. Nothing reads or writes them now."""
-    return (
-        Table(
-            "task_generation",
-            metadata,
-            *store_key_columns(foreign_key),
-            Column("generation", BigInteger, primary_key=True),
-            Column("source_record_ids_json", Text, nullable=False),
-            Column("candidates_saved", Boolean, nullable=False),
-            Column("is_complete", Boolean, nullable=False),
-        ),
-        Table(
-            "candidate_task",
-            metadata,
-            *store_key_columns(foreign_key),
-            Column("generation", BigInteger, primary_key=True),
-            Column("candidate_index", BigInteger, primary_key=True),
-            Column("task_name", Text, nullable=False),
-            Column("files_digest", String(64), nullable=False),
-            Column("split", Text),
-            Column("error", Text, nullable=False),
-        ),
-        Table(
-            "task_document",
-            metadata,
-            *store_key_columns(foreign_key),
-            Column("document_key", Text, primary_key=True),
-            Column("document", Text, nullable=False),
-        ),
     )
 
 
@@ -169,4 +135,4 @@ class SQLStateStore(StateStore):
         return and_(*(self.table.c[column] == value for column, value in {**self.key, **columns}.items()))
 
 
-__all__ = ["SQLStateStorage", "SQLStateStore", "generated_task_tables", "state_document_table"]
+__all__ = ["SQLStateStorage", "SQLStateStore", "state_document_table"]

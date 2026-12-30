@@ -16,7 +16,7 @@ from reef.storage.data.deleted_items import DeletedItems
 from reef.storage.data.items import DeletedItem, ItemConflictError, ItemNotFoundError, StoredItem
 from reef.storage.data.queries import check_deleted_listing
 from reef.storage.sql.data.call_totals import CallTotals
-from reef.storage.sql.data.database import SQLDataDatabase
+from reef.storage.sql.data.database import SQLDataDatabase, stored_items
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
 from reef.storage.sql.data.uses import SQLItemUses, scenarios_of
 from reef.storage.sql.tables import batches
@@ -115,17 +115,28 @@ class ItemDeletes(DeletedItems):
             )
             return len(rows)
 
-    def delete(self, owner: str, item_id: str) -> bool:
-        return self.delete_item(owner, item_id, self.database.transaction())
+    def reference(self, owner: str, item_id: str) -> StoredItem | None:
+        check_owner(owner)
 
-    def delete_item(self, owner: str, item_id: str, transaction: AbstractContextManager[Connection]) -> bool:
+        def selected(connection: Connection) -> list[RowMapping]:
+            return list(self.deleted_rows(connection, owner, [item_id]).values())
+
+        items = stored_items(*self.database.read_rows(owner, selected, content=True))
+        return items[0] if items else None
+
+    def delete(self, owner: str, item_id: str, *, permanent: bool = False) -> bool:
+        return self.delete_item(owner, item_id, self.database.transaction(), permanent=permanent)
+
+    def delete_item(
+        self, owner: str, item_id: str, transaction: AbstractContextManager[Connection], *, permanent: bool = False
+    ) -> bool:
         check_owner(owner)
         with transaction as connection:
             rows = self.database.rows(connection, owner, [item_id], content=False)
-            deleted = self.delete_rows(connection, owner, rows)
+            deleted = self.delete_rows(connection, owner, rows, permanent=permanent)
         return bool(deleted)
 
-    def delete_many(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+    def delete_many(self, owner: str, item_ids: Sequence[str], *, permanent: bool = False) -> tuple[StoredItem, ...]:
         check_owner(owner)
         wanted = list(dict.fromkeys(item_ids))
         with self.database.transaction() as connection:
@@ -133,14 +144,16 @@ class ItemDeletes(DeletedItems):
             missing = [item_id for item_id in wanted if item_id not in rows]
             if missing:
                 raise ItemNotFoundError(f"{owner!r} stores no item {missing[0]!r}")
-            deleted = self.delete_rows(connection, owner, rows)
+            deleted = self.delete_rows(connection, owner, rows, permanent=permanent)
             replaced = [item_id for item_id in wanted if item_id not in deleted]
             if replaced:
                 # The error ends the transaction, so that no item is deleted.
                 raise ItemNotFoundError(f"another write deleted or replaced item {replaced[0]!r} of {owner!r}")
         return tuple(stored_item(deleted[item_id]) for item_id in wanted)
 
-    def delete_rows(self, connection: Connection, owner: str, rows: Mapping[str, RowMapping]) -> dict[str, RowMapping]:
+    def delete_rows(
+        self, connection: Connection, owner: str, rows: Mapping[str, RowMapping], *, permanent: bool = False
+    ) -> dict[str, RowMapping]:
         """Move the items ``rows`` of ``owner``, by item ID, to ``data_deleted_item``, and end their uses and sets.
 
         ``rows`` was read without a lock. An item that another write deleted since then is left out, and so is a new
@@ -155,19 +168,31 @@ class ItemDeletes(DeletedItems):
         locked = self.database.rows(connection, owner, list(rows), lock=True, content=False)
         kept = {item_id: row for item_id, row in locked.items() if row["sequence"] == rows[item_id]["sequence"]}
         metadata = {item_id: json.loads(row["metadata_json"]) for item_id, row in kept.items()}
-        self.purge_rows(connection, owner, [row for row in earlier if row["item_id"] in kept])
+        if not permanent and self.lifecycle is not None and any(row["item_id"] in kept for row in earlier):
+            raise ItemConflictError("an inactive item already has this ID")
+        if not permanent:
+            self.purge_rows(connection, owner, [row for row in earlier if row["item_id"] in kept])
         names = [column.name for column in items.columns]
+        released: list[int] = []
         deleted_at = time.time()
         for batch in batches(kept):
             for table in (self.database.uses_table, self.database.item_sets_table):
                 connection.execute(delete(table).where(table.c.owner == owner, table.c.item_id.in_(batch)))
             chosen = (items.c.owner == owner, items.c.item_id.in_(batch))
-            connection.execute(
-                insert(deleted).from_select(
-                    [*names, "deleted_at"], select(*items.columns, literal(deleted_at, Float)).where(*chosen)
+            if not permanent:
+                connection.execute(
+                    insert(deleted).from_select(
+                        [*names, "deleted_at"], select(*items.columns, literal(deleted_at, Float)).where(*chosen)
+                    )
                 )
-            )
-            connection.execute(delete(items).where(*chosen))
+                connection.execute(delete(items).where(*chosen))
+            else:
+                removed = connection.execute(
+                    delete(items).where(*chosen).returning(items.c.sequence, items.c.message_field)
+                )
+                released.extend(int(sequence) for sequence, field in removed if field is not None)
+        if released:
+            self.database.trajectory_nodes(owner).release(connection, released)
         records = [
             (int(row["sequence"]), metadata[item_id])
             for item_id, row in kept.items()

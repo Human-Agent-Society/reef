@@ -66,6 +66,7 @@ class Registry:
             name="math",
             runtime=runtime,
             serves=True,
+            serving_config_refusal=None,
             published_artifacts=lambda: (runtime.artifact_id, (runtime.artifact_id,)),
             artifact_selection=lambda ref=None: ArtifactSelection(
                 {"weights": runtime.artifact_id if ref is None else "older-weights"}
@@ -398,7 +399,7 @@ def test_a_manual_retry_starts_at_once_and_resets_the_delay() -> None:
     fail_current_request(store, now=0.0)
     published_round(publisher, now=60.0)
     fail_current_request(store, now=60.0)
-    assert store.serving_requests.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
+    assert store.serving_requests.current_request("math").metadata[AUTOMATIC_RETRIES] == 1
 
     # Activate and restore publish with retry_failed: the retry starts before the 120 s delay ends.
     publisher.publish(registry.scenario, retry_failed=True, now=61.0)

@@ -13,6 +13,7 @@ The base classes of this kind: ``QueueWorker``.
 """
 
 from reef.control.operations.data_transfer import transfer_json
+from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.messages import Message
@@ -83,6 +84,7 @@ __all__ = [
     "PrefixChanges",
     "QueueWorker",
     "RolloutResult",
+    "RoundTrialWorker",
     "SQLiteDataStore",
     "ServiceWorker",
     "StartupReport",

@@ -6,7 +6,7 @@ and Anthropic Messages. Its own operations are under ``/reef/``.
 
 This page holds what all routes share, then `every route <#routes>`__ with a link to its entry. `Connect an agent
 <../user-guide/connect-an-agent.rst>`__ walks through a model call and its report. The scripts of a recipe use
-Python in place of these routes: `Round script API <recipe-script-api.rst>`__.
+Python in place of these routes: `Recipe script API <recipe-script-api.rst>`__.
 
 A first call
 ------------
@@ -602,6 +602,8 @@ Start, read and stop a scenario's recipe run; what the scripts of its rounds rea
      - List the recipe runs
    * - `GET /reef/scenarios/{scenario}/recipe-runs/{run_id} <http-api-recipe-runs.rst#get-reef-scenarios-scenario-recipe-runs-run-id>`__
      - Read a recipe run
+   * - `GET /reef/scenarios/{scenario}/recipe-runs/{run_id}/rounds/{round}/output <http-api-recipe-runs.rst#get-reef-scenarios-scenario-recipe-runs-run-id-rounds-round-output>`__
+     - Read the output of a round
    * - `POST /reef/scenarios/{scenario}/recipe-runs/{run_id}/stop <http-api-recipe-runs.rst#post-reef-scenarios-scenario-recipe-runs-run-id-stop>`__
      - Stop a recipe run
    * - `GET /reef/scenarios/{scenario}/rounds/v1/round <http-api-recipe-runs.rst#get-reef-scenarios-scenario-rounds-v1-round>`__

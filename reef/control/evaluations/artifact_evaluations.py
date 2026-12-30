@@ -51,6 +51,7 @@ from reef.core.evaluation.requests import (
     request_settings,
 )
 from reef.core.http.records import RECIPE_CALL_PREFIX
+from reef.core.labels import check_labels
 from reef.core.work.evaluation import DECIDED_STOP_BYPASS_METADATA, EVALUATIONS_QUEUE, item_position, rollout_of
 from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import NewWork, WorkItem
@@ -61,7 +62,6 @@ from reef.storage.scenario.evaluations import (
     EvaluationStateConflictError,
     KeyedEvaluationStore,
     StoredEvaluation,
-    check_evaluation_labels,
     check_evaluation_start_id,
 )
 
@@ -160,7 +160,7 @@ class ArtifactEvaluations:
             body.pop("serving_config")
         labels = None
         if isinstance(body, Mapping) and "labels" in body:
-            labels = check_evaluation_labels(body["labels"])
+            labels = check_labels(body["labels"])
             body = {key: value for key, value in body.items() if key != "labels"}
         if not isinstance(body, Mapping) or "start_id" not in body:
             artifact_id, settings = request_settings(body)

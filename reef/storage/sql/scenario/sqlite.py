@@ -55,11 +55,13 @@ from reef.storage.sql.scenario.schema import (
     RECIPE_SETTING,
     SCENARIO_ADDED_INDEXES,
     SCENARIO_FIRST_VERSION,
+    SCENARIO_RETIRED_TABLES,
     SCENARIO_SCHEMA_STEPS,
     SCENARIO_VERSION_TABLE,
     create_added_indexes,
+    drop_retired_tables,
 )
-from reef.storage.sql.scenario.state_documents import SQLStateStorage, generated_task_tables, state_document_table
+from reef.storage.sql.scenario.state_documents import SQLStateStorage, state_document_table
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import configure_sqlite_wal
 from reef.storage.sql.tables import ScopedTable
@@ -76,7 +78,6 @@ _SCENARIO_SETTING = Table(
     Column("value_json", Text, nullable=False),
 )
 STATE_DOCUMENT_TABLE = state_document_table(_METADATA)
-generated_task_tables(_METADATA)
 STAGE_RECORD_TABLE = ScopedTable(stage_record_table(_METADATA))
 stage_record_log_table(_METADATA)
 EVALUATION_TABLE = ScopedTable(evaluation_table(_METADATA))
@@ -214,21 +215,23 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         )
 
     def is_current(self) -> bool:
-        """Whether ``upgrade_schema`` and ``create_added_indexes`` have nothing to do: every table of this Reef and every
-        index in ``SCENARIO_ADDED_INDEXES`` exists, and the stored version is the current one. The database answers this
+        """Whether an open has nothing to do: every table of this Reef and every index in ``SCENARIO_ADDED_INDEXES``
+        exists, no table of ``SCENARIO_RETIRED_TABLES`` does, and the stored version is the current one. The database answers this
         at each open, since another process can replace the file or upgrade it. It takes no write lock.
 
         A table that exists is taken to have the columns and the other indexes of the stored version: a change of a
         table needs a ``SchemaStep``, and only a new table or an added index comes without one."""
         names = (*_METADATA.tables, SCENARIO_VERSION_TABLE, *ADDED_INDEX_NAMES)
         placeholders = ", ".join("?" * len(names))
+        retired = ", ".join("?" * len(SCENARIO_RETIRED_TABLES))
         with self._transaction(write=False) as connection:
             # Tables and indexes share one namespace in sqlite_master, so one count checks both.
-            present_count = connection.exec_driver_sql(
-                f"SELECT count(*) FROM sqlite_master WHERE type IN ('table', 'index') AND name IN ({placeholders})",
-                names,
-            ).scalar_one()
-            if present_count < len(names):
+            present_count, retired_count = connection.exec_driver_sql(
+                f"SELECT count(*) FILTER (WHERE name IN ({placeholders})), count(*) FILTER (WHERE name IN ({retired}))"
+                " FROM sqlite_master WHERE type IN ('table', 'index')",
+                (*names, *SCENARIO_RETIRED_TABLES),
+            ).one()
+            if present_count < len(names) or retired_count:
                 return False
             stored = connection.exec_driver_sql(f"SELECT version FROM {SCENARIO_VERSION_TABLE}").scalar_one_or_none()
             return stored == SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS)
@@ -259,6 +262,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
                     first_version=SCENARIO_FIRST_VERSION,
                 )
                 create_added_indexes(self._connection, _METADATA)
+                drop_retired_tables(self._connection, None)
 
     def data_version(self) -> int:
         """SQLite's ``PRAGMA data_version`` of the connection: a number that changes when another connection, of this

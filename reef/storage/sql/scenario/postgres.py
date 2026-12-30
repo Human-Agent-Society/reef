@@ -8,6 +8,7 @@ alone holds a scenario's state; the local directory holds no scenario state.
 from __future__ import annotations
 
 import hashlib
+import logging
 import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
@@ -18,6 +19,7 @@ from threading import Condition, RLock
 from sqlalchemy import Column, Float, ForeignKey, MetaData, String, Table, Text, create_engine, func, inspect, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.schema import CreateSchema
 
 from reef.core.closing import CloseErrors
@@ -56,11 +58,18 @@ from reef.storage.sql.scenario.schema import (
     SCENARIO_SCHEMA_STEPS,
     SCENARIO_VERSION_TABLE,
     create_added_indexes,
+    drop_retired_tables,
 )
-from reef.storage.sql.scenario.state_documents import SQLStateStorage, generated_task_tables, state_document_table
+from reef.storage.sql.scenario.state_documents import SQLStateStorage, state_document_table
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
 from reef.storage.sql.tables import ScopedTable
+
+
+logger = logging.getLogger(__name__)
+
+#: The longest wait for each lock of the drop of the retired tables. Requests of the scenarios wait behind it.
+RETIRED_TABLES_LOCK_TIMEOUT = "5s"
 
 
 def record_engine(database_url: str) -> Engine:
@@ -126,7 +135,6 @@ class PostgresRecordDatabase:
             Column("value_json", Text, nullable=False),
         )
         self.state_document_table = state_document_table(metadata, foreign_key="record_store.storage_id")
-        generated_task_tables(metadata, foreign_key="record_store.storage_id")
         self.stage_record_table = stage_record_table(metadata, foreign_key="record_store.storage_id")
         stage_record_log_table(metadata, foreign_key="record_store.storage_id")
         self.evaluation_table = evaluation_table(metadata, foreign_key="record_store.storage_id")
@@ -157,9 +165,21 @@ class PostgresRecordDatabase:
                     first_version=SCENARIO_FIRST_VERSION,
                 )
                 create_added_indexes(connection, metadata)
+                self.drop_retired_tables(connection)
         except BaseException:
             self._engine.dispose()
             raise
+
+    def drop_retired_tables(self, connection: Connection) -> None:
+        """Drop the tables that no code uses (``SCENARIO_RETIRED_TABLES``). Their foreign keys make the drop lock
+        ``record_store`` too, so it waits for a short time only (``RETIRED_TABLES_LOCK_TIMEOUT``). After a failure the
+        tables stay until the next open."""
+        try:
+            with connection.begin_nested():
+                connection.execute(select(func.set_config("lock_timeout", RETIRED_TABLES_LOCK_TIMEOUT, True)))
+                drop_retired_tables(connection, self._schema)
+        except DBAPIError as error:
+            logger.warning("the retired tables of schema %s stay until the next open: %s", self._schema, error.orig)
 
     @property
     def schema(self) -> str:

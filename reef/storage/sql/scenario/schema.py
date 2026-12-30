@@ -138,6 +138,20 @@ SCENARIO_ADDED_INDEXES = frozenset(
 )
 
 
+#: The tables of an earlier Reef that no code reads or writes: the tasks that a scenario generated, and the documents
+#: beside them. A drop needs no new version, because an earlier Reef still opens the database and makes the tables again,
+#: empty. A new version would stop each process of the earlier release that starts during a rolling upgrade.
+SCENARIO_RETIRED_TABLES = ("task_generation", "candidate_task", "task_document")
+
+
+def drop_retired_tables(connection: Connection, schema: str | None) -> None:
+    """Drop each table of ``SCENARIO_RETIRED_TABLES`` that the database has, with its rows, in the caller's
+    transaction."""
+    tables = MetaData(schema=schema)
+    for name in SCENARIO_RETIRED_TABLES:
+        Table(name, tables).drop(connection, checkfirst=True)
+
+
 def create_added_indexes(connection: Connection, metadata: MetaData) -> None:
     """Make each index of ``metadata`` in ``SCENARIO_ADDED_INDEXES`` that the database does not have.
 
@@ -154,7 +168,9 @@ __all__ = [
     "RECIPE_SETTING",
     "SCENARIO_ADDED_INDEXES",
     "SCENARIO_FIRST_VERSION",
+    "SCENARIO_RETIRED_TABLES",
     "SCENARIO_SCHEMA_STEPS",
     "SCENARIO_VERSION_TABLE",
     "create_added_indexes",
+    "drop_retired_tables",
 ]
