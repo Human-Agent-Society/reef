@@ -10,7 +10,7 @@ function read(path) {
   return readFileSync(resolve(repoRoot, path), "utf8").replace(/\r\n/g, "\n");
 }
 
-const configSource = read("recipes/basic/local-sglang.yaml");
+const configSource = read("recipes/basic/examples/arithmetic/serve-sglang.yaml");
 const homeSource = read("docs/site/app/page.tsx");
 const httpApiPages = readdirSync(resolve(repoRoot, "docs/reference"))
   .filter((name) => /^http-api.*\.rst$/.test(name))
@@ -46,7 +46,7 @@ function readTerminologyFiles(directory, extensions) {
 const serviceConfig = configSource.match(/^reef:\s*\n((?:[ \t]+.*\n?)*)/m)?.[1];
 const port = serviceConfig?.match(/^[ \t]+port:\s*["']?(\d+)/m)?.[1];
 if (!port) {
-  throw new Error("Could not derive the Reef port from recipes/basic/local-sglang.yaml");
+  throw new Error("Could not derive the Reef port from recipes/basic/examples/arithmetic/serve-sglang.yaml");
 }
 
 // The service reference generator expands each operation into its documented paths.
@@ -58,7 +58,7 @@ const health = routes.find(({ method, path }) => method === "GET" && path.includ
 if (!health) throw new Error("Could not derive the Reef health route");
 
 const failures = [];
-if (!homeSource.includes("reef serve -c recipes/basic/local-sglang.yaml")) {
+if (!homeSource.includes("reef serve -c recipes/basic/examples/arithmetic/serve-sglang.yaml")) {
   failures.push("docs/site/app/page.tsx must start Reef with the bundled config");
 }
 if (!homeSource.includes(`localhost:${port}${health}`)) {
@@ -127,8 +127,7 @@ const droppedIdentifiers = [
   // Earlier surface-runtime spellings stay removed.
   ["SurfaceRuntime", /\bSurfaceRuntime\b/],
   ["TrainingSurfaceRuntime", /\bTrainingSurfaceRuntime\b/],
-  // The old pairing interlock base's candidate type; the record-to-sample stage
-  // for reported feedback replaced it (the recipes' stage class names survive as adapters).
+  // The old pairing interlock base's candidate type.
   ["PairedCandidate", /\bPairedCandidate\b/],
   // The online_grpo example arm is gone. This scan covers reef/**.py only, so the
   // identifier stays mentionable in docs and benchmark history notes.
@@ -164,28 +163,12 @@ const preservedModelPrompts = new Map([
     /(^[ \t]*"(?:base_instructions|persistent_instructions|instructions_template|classifier_instructions|policy|policy_template)": ")((?:[^"\\\n]|\\.)*)(")/gm,
   ],
   [
-    "recipes/openclawrl/prm.py",
-    /(^_JUDGE_SYSTEM_PROMPT = \(\n)((?:[ \t]+(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')[ \t]*\n)+)(\))/gm,
-  ],
-  [
     "recipes/openclawrl/recipe/src/prm.py",
     /(^JUDGE_SYSTEM_PROMPT = \(\n)((?:[ \t]+(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')[ \t]*\n)+)(\))/gm,
-  ],
-  [
-    "recipes/meta_harness/results/reef_harness.py",
-    /(^[ \t]+_REVIEW_GATE = """)([\s\S]*?)(""")/gm,
   ],
 ]);
 
 function terminologySource(path, source) {
-  // The naming policy must list the words it restricts; keep the rest of the
-  // instructions checked, including wording outside this explicit example list.
-  if (path === "AGENTS.md" || path === "CLAUDE.md") {
-    source = source.replace(
-      /(^In particular, avoid terms such as:\n\n)((?:- [^\n]+\n)+)/gm,
-      (_, prefix, examples) => prefix + examples.replace(/[^\n]/g, " "),
-    );
-  }
   // Harbor calls this exact ACP method. Check all other names and prose in the adapter.
   if (path === "reef/harness/harbor/release_agent.py") {
     source = source.replace(/^(    def )_source_provenance(?=\(self\))/m, "$1_source_metadata");
@@ -244,7 +227,6 @@ const glossaryTerms = [
   "Report",
   "Feedback",
   "Recipe",
-  "Recipe reference",
   "Algorithm",
   "Snapshot chain",
   "Artifact",

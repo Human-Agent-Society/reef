@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 from reef.execution.executor.base import Executor
-from reef.inference.engines.control import EngineSettings
+from reef.inference.engines.control import EngineDescription, EngineSettings
 from reef.inference.engines.sglang.lora_schema import adapter_scoped_prefix_cache_supported
+from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
+
+#: The name of Reef's SGLang plugin entry point, which ``SGLANG_PLUGINS`` always lists.
+SGLANG_PLUGIN_NAME = "reef"
 
 
 @dataclass(frozen=True)
@@ -25,6 +30,12 @@ class SGLangSettings(EngineSettings):
     the engine group, the engines and the worker read it.
     """
 
+    engine: ClassVar[EngineDescription] = EngineDescription(
+        name="SGLang",
+        serving_worker="reef.inference.engines.sglang.worker:SGLangWorker",
+        unload_result_optional=True,
+    )
+
     model_path: str
     num_gpus: int
     gpus_per_engine: int
@@ -36,7 +47,7 @@ class SGLangSettings(EngineSettings):
     pause_mode: str = "in_place"
     request_timeout: float = 600
     startup_timeout: float = 14400
-    executor: str | type[Executor] = "reef.inference.engines.sglang.executor:SGLangExecutor"
+    executor: str | type[Executor] = "reef.inference.engines.control:EngineExecutor"
     executor_options: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -89,3 +100,24 @@ class SGLangSettings(EngineSettings):
     @property
     def engine_count(self) -> int:
         return self.num_gpus // self.gpus_per_engine
+
+    def engine_environment(self) -> dict[str, str]:
+        """Return Reef's SGLang defaults, then ``env_vars``, then the plugin variables that Reef always sets."""
+        configured = self.env_vars.get("SGLANG_PLUGINS", os.environ.get("SGLANG_PLUGINS", ""))
+        plugins = [name.strip() for name in configured.split(",") if name.strip()]
+        return {
+            "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
+            "RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES": "1",
+            "RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES": "1",
+            "RAY_USE_UVLOOP": "0",
+            "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
+            "SGLANG_JIT_DEEPGEMM_FAST_WARMUP": "true",
+            "SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK": "true",
+            "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "true",
+            "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
+            "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
+            "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
+            **self.env_vars,
+            REEF_SGLANG_PLUGIN_ENV: "1",
+            "SGLANG_PLUGINS": ",".join(dict.fromkeys((*plugins, SGLANG_PLUGIN_NAME))),
+        }

@@ -29,17 +29,45 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import latest_m
 from reef.train.slime_backend.rollouts import check_task_job_options
 from reef.train.slime_backend.single_job import BASE_START, JOBS_DIRECTORY, STARTS_DIRECTORY
 from reef.train.step_scheduling import StepScheduling
-from reef.train.task_rollouts import task_name
+from reef.train.task_rollouts import TooManyRolloutsFailedError, task_name
 
-#: The rollout a job trains and the job's optimizer steps through it, written before the workers train it.
-#: Slime's own loop writes it before the save and adds the checkpoint's retention reward.
+#: The rollout a job trains and the job's steps through it, written before the workers train it. Slime's own loop
+#: writes it before it generates the rollout, and again before the save with the checkpoint's retention reward. For a
+#: task job, the loop also writes it when the rollout is generated, with ``result_count``: the number of rows that
+#: ``TASK_ROLLOUTS_FILE`` then has.
 ROLLOUT_FILE = "rollout.json"
 #: The settings a job's driver starts with, in the job's directory.
 DRIVER_FILE = "driver.json"
-#: The metrics of a job whose driver finished, in the job's directory.
+#: The component's copy of the deployment's ``--megatron-config-path`` file, in the job's directory. The job's driver
+#: reads the copy, so a later change of the deployment's file does not change the job. A job has no copy when a custom
+#: config or a provided algorithm can choose another file (``SlimeTrainingComponent.write_driver_files``).
+ROLE_CONFIG_FILE = "role-config.yaml"
+#: The metrics of a job that its driver finished, in the job's directory.
 DRIVER_RESULT_FILE = "driver-result.json"
+#: The metrics of a job whose driver failed, in the job's directory, always with ``trained_steps``. It has the error too
+#: when that is a ``JobFailedWithMetricsError``.
+DRIVER_ERROR_FILE = "driver-error.json"
+#: The error and metrics of a job that a driver refused (``TooManyRolloutsFailedError``), in the job's directory. A
+#: refusal is final, so it has its own file: no other failure writes it, and no restart removes it.
+DRIVER_REFUSAL_FILE = "driver-refusal.json"
+#: The output of a job's drivers, in the job's directory.
+DRIVER_LOG = "driver.log"
+#: The exit status of a driver that could not release its workers, which can then still run. After a failed job or
+#: start, a driver that released its workers exits with 1 instead.
+RELEASE_FAILED_EXIT_STATUS = 4
+#: In the component's save root, the last job of a driver that took workers and has not confirmed their release:
+#: ``{"job": <job ID>}``. Only a process that holds the lock of the drivers (``DRIVER_LOCK_FILE``) uses the file. While
+#: it exists and no driver runs, no component starts a driver or archives a scenario. Only the driver removes it, or an
+#: operator who checked that the driver and its workers ended.
+UNRELEASED_DRIVER_FILE = "reef-unreleased-driver.json"
 #: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.objectives.native``).
 SLIME_NATIVE_FAMILY = "slime"
+
+
+def recorded_refusal(directory: Path) -> TooManyRolloutsFailedError | None:
+    """The refusal in ``DRIVER_REFUSAL_FILE`` of the job in ``directory``, or None when no driver refused the job."""
+    refusal = read_json(directory / DRIVER_REFUSAL_FILE)
+    return None if refusal is None else TooManyRolloutsFailedError(refusal["error"], refusal["metrics"])
 
 
 class SlimeJobs(LocalJobComponent):
@@ -136,10 +164,11 @@ class SlimeJobs(LocalJobComponent):
         self.facts.check_import_start(artifact_dir)
         return published_start(artifact_dir)
 
-    def job_parameters(self, parameters: Mapping[str, Any]) -> SlimeJobParameters:
+    def job_parameters(self, parameters: Mapping[str, Any], *, is_submitted: bool = False) -> SlimeJobParameters:
         """``parameters`` as a value. ``ValueError``: a parameter is unknown or malformed, the objective does not
-        resolve (``resolve_objective``), or the objective refuses the scheduling."""
-        job_parameters = SlimeJobParameters.from_parameters(parameters)
+        resolve (``resolve_objective``), or the objective refuses the scheduling. ``is_submitted`` is that of
+        ``SlimeJobParameters.from_parameters``."""
+        job_parameters = SlimeJobParameters.from_parameters(parameters, is_submitted=is_submitted)
         resolve_objective(job_parameters.objective).validate_scheduling(job_parameters.scheduling)
         return job_parameters
 

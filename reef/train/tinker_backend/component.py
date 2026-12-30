@@ -37,16 +37,24 @@ from reef.protocol.base import JsonValue
 from reef.protocol.evaluation.scores import RolloutScores
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData, trajectories
+from reef.storage.data.job_data import job_task_samples
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.learning_rate import learning_rate_metrics, resolve_learning_rate_schedule_state
 from reef.train.local_jobs import LocalJobComponent
-from reef.train.task_rollouts import RolloutSettings, RolloutTokens, TaskJobRollouts, run_train_tasks, task_name
+from reef.train.task_rollouts import (
+    RolloutSettings,
+    RolloutTokens,
+    TaskJobRollouts,
+    run_train_tasks,
+    task_name,
+    task_rollout_settings,
+)
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerModelClients
 from reef.train.tinker_backend.facts import TinkerFacts, TinkerServiceFacts
 from reef.train.tinker_backend.objectives import resolve_objective
-from reef.train.tinker_backend.parameters import TinkerJobParameters, rollout_settings
+from reef.train.tinker_backend.parameters import TinkerJobParameters
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.rollouts import SamplerChat
 from reef.train.tinker_backend.settings import ScoreCentering, TinkerServiceSettings, TinkerSettings
@@ -255,9 +263,9 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         parameters = self.job_parameters(job.parameters)
         self.job_start(job)
         if job.data.kind == "task":
-            tasks = [item for item in job.data.read().samples if isinstance(item, TaskSample)]
             self.check_task_jobs(job.parameters)
-            names = [task_name(task) for task in tasks]
+            # The lines hold the names. ``job.data.read`` would copy every task directory from a remote store.
+            names = [task_name(task) for task in job_task_samples(job.data.path)]
             if len(set(names)) != len(names):
                 raise ValueError("the tasks of one job need distinct names: each name groups its task's samples")
         elif parameters.rollout is not None:
@@ -268,7 +276,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         if not self.clients.samples:
             raise ValueError("this Tinker component has no sampler, so it cannot roll tasks out")
         self.job_parameters(parameters)
-        rollout_settings(parameters)
+        task_rollout_settings(parameters, "rollout", RolloutSettings)
 
     def close_resources(self) -> None:
         try:
@@ -350,15 +358,16 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         parameters = self.job_parameters(job.parameters)
         start = self.training_start(self.job_start(job))
         client = self.clients.client(start.base_model)
-        data = job.data.read()
         rollout_metrics: dict[str, Any] = {}
-        if parameters.rollout is not None:
+        if parameters.rollout is None:
+            data = job.data.read()
+        else:
             rollouts = self.task_rollouts(job, directory, start, parameters.rollout)
             rollout_metrics = rollouts.metrics()
             if not rollouts.samples:
                 # No task has a group of two samples to compare, so the job trains nothing.
                 return rollout_metrics
-            data = JobData(data.data_id, rollouts.samples)
+            data = JobData(job.data.data_id, rollouts.samples)
         # A trajectory that serving recorded carries no tokens: the component renders it with the base model's chat
         # template, and the client computes its log probabilities with the weights of the job's start.
         left_out = 0
@@ -400,45 +409,52 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         # A resumed job continues after its last saved checkpoint, from that checkpoint.
         done = saved[-1].step if saved else 0
         current: TinkerCheckpoint | FreshStart = TinkerCheckpoint.read(Path(saved[-1].path)) if saved else start
-        for first in range(done, len(steps), interval):
-            if self.stopping(directory):
-                break
-            last = min(first + interval, len(steps))
-            checkpoint, metrics = client.train(
-                current,
-                steps[first:last],
-                prepared.loss,
-                learning_rates[first:last],
-                kl_coef=parameters.kl_coef,
-            )
-            schedule_state = None if schedule is None else schedule.advanced(last)
-            # Only the job's last checkpoint has trained all the data that the objective's next state is for.
-            final = last == len(steps)
-            current = replace(
-                self.facts.validated(checkpoint),
-                learning_rate_schedule_state=schedule_state,
-                algorithm_state=dict(prepared.next_algorithm_state) if final else dict(start.algorithm_state),
-                objective=(
-                    (parameters.objective if prepared.next_algorithm_state else None) if final else start.objective
-                ),
-            )
-            target = directory / str(last)
-            current.write(target)
-            self.complete_artifact(current, target)
-            self.save_checkpoint(
-                directory,
-                SavedCheckpoint(
-                    last,
-                    str(target),
-                    str(target),
-                    {
-                        **prepared.metrics,
-                        **metrics,
-                        "checkpoint_optimizer_steps": last - first,
-                        **learning_rate_metrics(learning_rates[first:last], schedule_state),
-                    },
-                ),
-            )
+        ranges = [(first, min(first + interval, len(steps))) for first in range(done, len(steps), interval)]
+        slice_steps = [steps[first:last] for first, last in ranges]
+        slice_rates = [learning_rates[first:last] for first, last in ranges]
+        slice_results = client.train_slices(
+            current,
+            slice_steps,
+            prepared.loss,
+            slice_rates,
+            kl_coef=parameters.kl_coef,
+        )
+        try:
+            for first, last in ranges:
+                # Check before the next slice trains: a slice that trained keeps its checkpoint during a stop.
+                if self.stopping(directory):
+                    break
+                checkpoint, metrics = next(slice_results)
+                schedule_state = None if schedule is None else schedule.advanced(last)
+                # Only the job's last checkpoint has trained all the data that the objective's next state is for.
+                final = last == len(steps)
+                current = replace(
+                    self.facts.validated(checkpoint),
+                    learning_rate_schedule_state=schedule_state,
+                    algorithm_state=dict(prepared.next_algorithm_state) if final else dict(start.algorithm_state),
+                    objective=(
+                        (parameters.objective if prepared.next_algorithm_state else None) if final else start.objective
+                    ),
+                )
+                target = directory / str(last)
+                current.write(target)
+                self.complete_artifact(current, target)
+                self.save_checkpoint(
+                    directory,
+                    SavedCheckpoint(
+                        last,
+                        str(target),
+                        str(target),
+                        {
+                            **prepared.metrics,
+                            **metrics,
+                            "checkpoint_optimizer_steps": last - first,
+                            **learning_rate_metrics(learning_rates[first:last], schedule_state),
+                        },
+                    ),
+                )
+        finally:
+            slice_results.close()
         return {**prepared.metrics, **rollout_metrics}
 
 

@@ -17,12 +17,10 @@ from tests.support.harness_jobs import job_services
 from tests.train.harness_backend.methods.reefine.support import TREE, Served, designed, reefine_step, step_workspace
 
 from reef.core.training_request import TrainingRequest
-from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.e2b.executor import E2BSession
 from reef.execution.sandbox.process import LocalExecutor, ProcessOutcome, ProgramTimeoutError
 from reef.execution.sandbox.remote import pack
 from reef.harness.adapters import get_adapter
-from reef.harness.gateway import reply_tool_calls, tool_summary
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.tree.tree import TreePatch
 from reef.protocol.training.job_data import JobData
@@ -40,8 +38,8 @@ from reef.train.harness_backend.methods.reefine.agent import (
 )
 from reef.train.harness_backend.methods.reefine.agent_gateway import ReefineGateway
 from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
-from reef.train.harness_backend.methods.reefine.multimodal import PRESETS, MultimodalProvider, MultimodalSettings
 from reef.train.harness_backend.methods.reefine.trial import trial_script
+from reef.train.harness_backend.multimodal import PRESETS, MultimodalProvider, MultimodalSettings
 from reef.train.harness_backend.workspace import Workspace
 
 REVIEW = {"result": "complete", "covered": ["reads answers aloud"], "uncovered": [], "delivers": True}
@@ -223,10 +221,11 @@ def agent_step(tmp_path: Path, models: ModelBindings) -> tuple[Workspace, Servic
 
 @pytest.mark.unit
 def test_the_agent_changes_the_steps_tree_tries_it_and_the_step_publishes_it_reviewed(tmp_path, upstream) -> None:
-    # The method takes the agent from its job's services, and its gateway from its own config.
-    method = ReefineMethod(30.0, MultimodalSettings(PRESETS["openrouter"], f"{upstream.url}/api", "sk-or-test"))
+    # The method takes the agent and the multimodal gateway from its job's services.
     agent = AgentSettings("pi", LocalExecutor(), 60.0, str(fake_pi(tmp_path)))
-    result, activity = reefine_step(tmp_path, method, JobData("demo:1", (), request=ASK), served_of(upstream), agent)
+    gateway = MultimodalSettings(PRESETS["openrouter"], f"{upstream.url}/api", "sk-or-test")
+    data = JobData("demo:1", (), request=ASK)
+    result, activity = reefine_step(tmp_path, ReefineMethod(30.0), data, served_of(upstream), agent, gateway)
     metrics = result.metrics
     assert metrics["selected"] is True and metrics["patch"] == {"extensions/speak.ts": SPEAK}
     notes = metrics["method_notes"]
@@ -245,6 +244,9 @@ def test_the_agent_changes_the_steps_tree_tries_it_and_the_step_publishes_it_rev
     # The trial's speech call reached the provider, and its refusal is in the step's call record for the agent.
     speech = [r for r in upstream.requests if r["path"] == "/api/v1/audio/speech"]
     assert speech and speech[0]["body"]["model"] == "not/real"
+    # The gateway adds the operator's key; no file of the job holds it.
+    assert speech[0]["auth"] == "Bearer sk-or-test"
+    assert not any(b"sk-or-test" in path.read_bytes() for path in job_dir.rglob("*") if path.is_file())
     calls = json.loads((job_dir / "calls.json").read_text())
     assert any(entry.get("path") == "/v1/audio/speech" and entry.get("status") == 400 for entry in calls)
     # The live activity tells the run as it went: the agent's start, its check and trial, the refused speech call,
@@ -257,6 +259,16 @@ def test_the_agent_changes_the_steps_tree_tries_it_and_the_step_publishes_it_rev
     assert refused and refused[0]["failed"] and refused[0]["text"].startswith("/v1/audio/speech not/real → 400")
     assert any(line["kind"] == "agent" and "exited 0" in line["text"] for line in activity)
     assert kinds[-2:] == ["model", "model"] and activity[-1]["text"].startswith("served-model answered in")
+
+
+@pytest.mark.unit
+def test_without_a_gateway_the_trials_speech_call_answers_501(tmp_path, upstream) -> None:
+    agent = AgentSettings("pi", LocalExecutor(), 60.0, str(fake_pi(tmp_path)))
+    data = JobData("demo:1", (), request=ASK)
+    result, _ = reefine_step(tmp_path, ReefineMethod(30.0), data, served_of(upstream), agent)
+    checks = (Path(result.metrics["step_record"]) / "output" / "agent-checks.jsonl").read_text()
+    assert "spoke with status 501" in checks
+    assert [request["path"] for request in upstream.requests if "audio" in request["path"]] == []
 
 
 @pytest.mark.unit
@@ -367,6 +379,36 @@ def test_a_binary_scratch_file_and_the_links_of_an_install_leave_the_change_read
     (harness / "extensions").mkdir()
     (harness / "extensions" / "speak.ts").write_bytes(b"\xff\xfe")
     assert run.check()["problems"][0].startswith("harness/extensions/speak.ts is not UTF-8 text")
+
+
+@pytest.mark.unit
+def test_agent_run_read_prunes_excluded_directories(tmp_path, monkeypatch) -> None:
+    import os
+
+    workspace, services = agent_step(tmp_path, ModelBindings(served=ModelBinding(base_url="http://m", model="m")))
+    run = AgentRun(workspace, services, TREE, agent_of(tmp_path / "pi"))
+    harness = workspace.harness
+    (harness / "node_modules" / "pkg" / "deep").mkdir(parents=True)
+    (harness / "node_modules" / "pkg" / "deep" / "index.js").write_text("module.exports = {};\n")
+    (harness / ".git" / "objects" / "aa").mkdir(parents=True)
+    (harness / ".git" / "objects" / "aa" / "deadbeef").write_bytes(b"\x00\x01")
+    (harness / "empty_excluded" / "nested").mkdir(parents=True)
+    visited: list[str] = []
+    original_walk = os.walk
+
+    def recording_walk(top, *args, **kwargs):
+        for directory, subdirectories, names in original_walk(top, *args, **kwargs):
+            visited.append(Path(directory).relative_to(harness).as_posix())
+            yield directory, subdirectories, names
+
+    monkeypatch.setattr(os, "walk", recording_walk)
+    _candidate, unread = run.read()
+
+    assert unread == [
+        "harness/.git/ holds no file of the harness tree, so nothing in it is read",
+        "harness/node_modules/ holds no file of the harness tree, so nothing in it is read",
+    ]
+    assert not any(path.startswith(("node_modules", ".git", "empty_excluded")) for path in visited)
 
 
 @pytest.mark.unit
@@ -484,10 +526,23 @@ def test_a_scripted_driver_failure_is_returned_to_the_agent(tmp_path, monkeypatc
         gateway.stop()
 
 
+class ThreeCalls(JobCalls):
+    """The record of a job, with a budget of three model calls (``ModelCalls.spend``)."""
+
+    def __init__(self, record: list[dict]) -> None:
+        super().__init__(record)
+        self.left = 3
+
+    def spend(self) -> None:
+        if self.left == 0:
+            raise RuntimeError("the budget of three calls is spent")
+        self.left -= 1
+
+
 @pytest.mark.unit
 def test_the_gateway_serves_the_served_model_and_the_provider_and_nothing_else(upstream) -> None:
     record: list[dict] = []
-    calls = JobCalls(3, record)
+    calls = ThreeCalls(record)
     served = ModelBinding(base_url=upstream.url, model="served-model", api_key="served-key")
     gateway = ReefineGateway(served, calls, no_tools(), provider_of(upstream))
     gateway.start()
@@ -509,6 +564,8 @@ def test_the_gateway_serves_the_served_model_and_the_provider_and_nothing_else(u
 
         models = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"{base}/models?modality=speech")
         assert json.loads(models.read()) == {"data": [{"id": "real/tts"}]}
+        # urllib asks for one answer on its connection, and the gateway says that it closes it.
+        assert models.headers["Connection"] == "close"
         assert upstream.gets[-1] == ("/api/v1/models?output_modalities=speech", "Bearer sk-or-test")
 
         assert post(f"{base}/trial", {"task": "say hi"}) == (200, b'{"task": "say hi"}')
@@ -525,7 +582,7 @@ def test_the_gateway_serves_the_served_model_and_the_provider_and_nothing_else(u
 
 @pytest.mark.unit
 def test_without_a_provider_a_provider_call_is_501(upstream) -> None:
-    gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), JobCalls(0, []), no_tools(), None)
+    gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), JobCalls([]), no_tools(), None)
     gateway.start()
     try:
         assert post(f"{gateway.base_url}/v1/images", {"model": "x", "prompt": "reef"})[0] == 501
@@ -535,7 +592,7 @@ def test_without_a_provider_a_provider_call_is_501(upstream) -> None:
 
 @pytest.mark.unit
 def test_the_gateway_notes_each_tool_the_agent_calls_and_what_it_says(upstream) -> None:
-    calls = JobCalls(0, [])
+    calls = JobCalls([])
     gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), calls, no_tools(), None)
     gateway.start()
     try:
@@ -554,34 +611,6 @@ def test_the_gateway_notes_each_tool_the_agent_calls_and_what_it_says(upstream) 
 
 
 @pytest.mark.unit
-def test_an_isolated_sandbox_runs_the_jail_under_pasta_with_every_forward_named(tmp_path) -> None:
-    executor = BwrapExecutor(network="isolated", forward_ports=(4123,))
-    argv = executor.bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path / "workspace", env={})
-    separator = argv.index("--")
-    assert argv[:separator] == [
-        "pasta",
-        "--config-net",
-        "--no-map-gw",
-        "--quiet",
-        "-t",
-        "none",
-        "-u",
-        "none",
-        "-T",
-        "4123",
-        "-U",
-        "none",
-    ]
-    assert argv[separator + 1] == "bwrap" and "--unshare-net" not in argv
-    assert "--unshare-net" in BwrapExecutor().bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path, env={})
-    # A run's session adds its ports to the isolated network's; the default network already reaches the host.
-    session = executor.open_session(forward_ports=(4124,), timeout_s=60)
-    assert isinstance(session, BwrapExecutor) and session.forward_ports == (4123, 4124)
-    assert executor.open_session(forward_ports=(4123,), timeout_s=60) is executor
-    assert BwrapExecutor().open_session(forward_ports=(4124,), timeout_s=60) == BwrapExecutor()
-
-
-@pytest.mark.unit
 def test_the_agent_is_told_what_its_deployments_provider_serves() -> None:
     assert "no multimodal provider" in agent_rules(None)
     compatible = MultimodalProvider(PRESETS["openai-compatible"], "https://gateway.example", "k")
@@ -591,55 +620,6 @@ def test_the_agent_is_told_what_its_deployments_provider_serves() -> None:
     assert "(or `image`, `embeddings`)." in rules
     openrouter = MultimodalProvider(PRESETS["openrouter"], "https://openrouter.ai/api", "k")
     assert "(or `image`, `embeddings`, `decisions`)." in agent_rules(openrouter)
-
-
-@pytest.mark.unit
-def test_a_replys_tool_calls_read_the_same_in_every_dialect() -> None:
-    chat_stream = "\n".join(
-        "data: " + json.dumps(event)
-        for event in (
-            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "write", "arguments": ""}}]}}]},
-            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '{"path": "a.ts",'}}]}}]},
-            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": ' "content": "x"}'}}]}}]},
-            {"choices": [{"delta": {"tool_calls": [{"index": 1, "function": {"name": "bash", "arguments": "{}"}}]}}]},
-        )
-    )
-    assert reply_tool_calls(chat_stream + "\ndata: [DONE]") == [
-        ("write", '{"path": "a.ts", "content": "x"}'),
-        ("bash", "{}"),
-    ]
-    whole = {"choices": [{"message": {"tool_calls": [{"function": {"name": "read", "arguments": '{"path": "b"}'}}]}}]}
-    assert reply_tool_calls(json.dumps(whole)) == [("read", '{"path": "b"}')]
-    anthropic = "\n".join(
-        "data: " + json.dumps(event)
-        for event in (
-            {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "name": "bash"}},
-            {
-                "type": "content_block_delta",
-                "index": 1,
-                "delta": {"type": "input_json_delta", "partial_json": '{"comm'},
-            },
-            {
-                "type": "content_block_delta",
-                "index": 1,
-                "delta": {"type": "input_json_delta", "partial_json": 'and": "ls"}'},
-            },
-        )
-    )
-    assert reply_tool_calls(anthropic) == [("bash", '{"command": "ls"}')]
-    done = {
-        "type": "response.output_item.done",
-        "item": {"type": "function_call", "call_id": "c1", "name": "harness_trial", "arguments": '{"task": "speak"}'},
-    }
-    assert reply_tool_calls("data: " + json.dumps(done)) == [("harness_trial", '{"task": "speak"}')]
-    assert reply_tool_calls('{"choices": [{"message": {"content": "just text"}}]}') == []
-
-    assert tool_summary("write", '{"content": "long", "path": "harness/extensions/speak.ts"}') == (
-        "write harness/extensions/speak.ts"
-    )
-    assert tool_summary("bash", '{"command": "curl -s\\n  https://x"}') == "bash curl -s https://x"
-    assert tool_summary("harness_check", "{}") == "harness_check"
-    assert tool_summary("odd", "not json") == "odd not json"
 
 
 @pytest.mark.unit
@@ -670,7 +650,7 @@ def test_script_rejects_ambiguous_or_unobservable_checks(script) -> None:
 
 @pytest.mark.unit
 def test_gateway_validates_scripted_trials_and_preserves_online_tasks(upstream) -> None:
-    gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), JobCalls(0, []), no_tools(), None)
+    gateway = ReefineGateway(ModelBinding(base_url=upstream.url, model="m"), JobCalls([]), no_tools(), None)
     gateway.start()
     try:
         script = {"steps": [{"prompt": "hello", "expect": {"model_called": True}}]}
@@ -681,3 +661,54 @@ def test_gateway_validates_scripted_trials_and_preserves_online_tasks(upstream) 
         assert post(f"{gateway.base_url}/trial", {"task": "hello"}) == (200, b'{"task": "hello"}')
     finally:
         gateway.stop()
+
+
+@pytest.mark.unit
+def test_first_entry_in_directory_skips_unreadable_subdirectory(tmp_path: Path) -> None:
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root can still scan mode-000 directories")
+    blocked = tmp_path / "a_blocked"
+    blocked.mkdir()
+    readable = tmp_path / "b_readable"
+    readable.mkdir()
+    kept_file = readable / "item.txt"
+    kept_file.write_text("ok", encoding="utf-8")
+    blocked.chmod(0o000)
+    try:
+        assert reefine_agent.first_entry_in_directory(tmp_path) == kept_file
+    finally:
+        blocked.chmod(0o755)
+
+
+@pytest.mark.unit
+def test_agent_run_trial_rechecks_budget_after_workspace_lock(tmp_path: Path, upstream) -> None:
+    workspace, services = agent_step(tmp_path, served_of(upstream))
+    agent = agent_of(fake_pi(tmp_path), timeout_s=60.0)
+    gateway = ReefineGateway(
+        ModelBinding(base_url=upstream.url, model="m"), services.calls, no_tools(), provider_of(upstream)
+    )
+    run = AgentRun(workspace, services, TREE, agent)
+    run.gateway = gateway
+    run.deadline = time.monotonic() + 120.0
+    run.finish_seconds = 10.0
+    run.workspace_lock.acquire()
+    result: list[dict] = []
+
+    def invoke_trial() -> None:
+        result.append(run.trial(task="say hi"))
+
+    thread = threading.Thread(target=invoke_trial)
+    thread.start()
+    time.sleep(0.05)
+    # Simulate a snapshot consuming the remaining trial budget while holding workspace_lock.
+    run.deadline = time.monotonic() + 5.0
+    run.workspace_lock.release()
+    thread.join(timeout=60.0)
+
+    assert not thread.is_alive()
+    assert len(result) == 1
+    assert result[0]["ran"] is False
+    assert "budget exhausted" in result[0]["refusal"]
+    assert run.trials == 0

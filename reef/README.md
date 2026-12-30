@@ -27,7 +27,8 @@ protocol definitions within Reef.
 - **`config/`**: the deployment configuration: its settings, and reading and resolving the file. It is fixed once `reef serve`
   starts.
 - **`deploy/`**: runs `reef serve`, which reads the config and starts the processes, and the commands that act on a
-  running Reef: `reef scenario mount`, and `reef recipe run|status|stop`, which runs a recipe directory on a scenario.
+  running Reef: `reef recipe run|status|stop`, which runs a recipe directory on a scenario.
+  `reef token create` calls no Reef: it signs a token for a client of one scenario.
   - `routing/`: commands for a deployment that uses Semantic Router.
   - `server/`: selects services in `services.py` and builds their dispatchers and configured stores in `startup.py`.
     `service_contracts.py` describes each service and its queues; the services reference is generated from it.
@@ -35,7 +36,7 @@ protocol definitions within Reef.
   for internal REST endpoints. Data registers the collections in `core/http/resources.py`. `worker.py` executes transfers.
 - **`assembly/`**: the list of the parts that build a Reef service, for a deployment that hosts Reef in a process of its own: the settings, the stores, the application and its dispatcher, and the backends from the settings. It defines nothing.
 - **`plugins/`**: the catalog of what code outside Reef can write: one module for each kind of plugin, with its base classes, their values and errors, and the built-in classes. It defines nothing. `docs/reference/plugins.rst` is made from it.
-- **`testing/`**: tools for the tests of code on Reef, with no server or GPU: a recipe's pipeline in memory, a recipe file loaded as control loads it, one generation of a task generator, and a Slime save root with a saved rollout.
+- **`testing/`**: tools for the tests of code on Reef, with no server or GPU: the samples of a scenario as its trainer reads them, the stored state of a scenario, and a Slime save root with a saved rollout.
 
 ### Control
 
@@ -45,30 +46,26 @@ Manages the scenarios and runs their training in the background.
   training status.
   - `api/`: Entry layer for Control, the combined service and Harness. `routes/` contains public endpoints and `pages/` renders harness pages.
   - `scenario/`: keeps and recovers scenario state. The committer serializes changes and the artifact catalog serves reads.
-  - `trainers/`: the trainers of a scenario: they turn its records into samples and samples into the data of each
-    job, and each job's progress into commits.
+  - `trainers/`: the trainers of a scenario: they turn each training request into the data of a job, and each
+    job's progress into commits.
   - `workers/`: background workers for training, serving, sync and cleanup.
-  - `operations/`: client operations, evaluation settlement and retry planning. Control applies evaluation decisions under the scenario lock.
-  - `recipe/`: the recipe that control runs on a scenario: the recipe contract, its loading, and the decision
-    interface between control and a recipe.
+  - `evaluations/`: artifact evaluation admission, scheduling, retry planning, activation, settlement and automatic triggers.
+  - `operations/`: client data, task, harness and recipe operations.
+  - `recipe/`: the recipes that control runs on a scenario. It keeps the uploaded recipe directories, and in
+    `rounds/` their runs and the loop that opens and decides their rounds.
 
 ### Domain
 
 The features: samples, training, evaluation, serving and agents.
 
-- **`samples/`**: picks the records to train on and turns them into samples: the samples class that a recipe
-  writes, and the stage that Reef runs around it.
-  - `service/`: runs record selections, makes samples and generates tasks using `core/work/samples.py`.
-  - `generated_tasks/`: the samples class of a recipe that trains on generated tasks, with its task generator contract and
-    training pool.
-  - `generator/`: a process that `reef serve` starts beside the services. It uses `core/http/generator.py` to exchange tasks and rollouts.
+- **`samples/`**: makes training samples from recorded calls and reports, for the rounds of a recipe and for the
+  rollouts of a training job.
 - **`train/`**: runs training. It sends the data of each job to a backend.
   - `service/`: runs training jobs and checks with the messages in `core/work/jobs.py`.
-  - `jobs/`: puts samples together into the data of one training job: the jobs class that a recipe writes.
-  - `slime_backend/`: validates Slime jobs and runs each job in its own driver process.
+  - `slime_backend/`: validates Slime jobs and runs them in a driver process; a job that directly continues the last one trains in that job's driver, on the same workers.
   - `tinker_backend/`: trains LoRA weights on Tinker.
   - `spindle_backend/`: trains all the weights on Spindle, with Tinker's job loop.
-  - `harness_backend/`: evolves a harness, with the built-in methods that make each new tree (GEPA, ACE and others).
+  - `harness_backend/`: evolves a harness, with the built-in method that makes each new tree (Reefine).
   - `types/`: data types for the result and the commit of a job.
 - **`evaluation/`**: scores candidate versions and decides which version serves.
   - `service/`: runs rollouts, renders harness trees and builds sandbox templates.
@@ -96,20 +93,19 @@ Shared building blocks that the layers above use.
   `artifact_selection.py`, `weight_layout.py`, `training_jobs.py` and `serving.py`.
   `messages.py` validates service messages. `training_request.py` adds resolved sample IDs and client context.
   - `evaluation/`: separate modules for rollout policy, requests, scores, collection results, calls and candidate selection.
-  - `http/`: owns HTTP routes and codecs for the public API, Data, remote engines and generators.
+  - `http/`: owns HTTP routes and codecs for the public API, Data, and remote engines.
     It also provides web server setup, authentication, CORS and error responses.
   - `work/`: internal messages and queue declarations, grouped by domain. `queue.py` defines work items,
     kinds and contracts. Data and the service reference share the index in `catalog.py`.
-  - `reports/`: shared report subclasses.
   - `tasks/`: data types of Harbor tasks.
-  - `recipe_rounds/`: a recipe directory in the format `reef.recipe/1`: its manifest, the Harbor task of one round,
-    and the result of the round's tests.
+  - `recipe_rounds/`: a recipe directory in the format `reef.recipe/1`: its manifest, the JSON Schema of the
+    reports that it takes, the Harbor task of one round, and the result of the round's tests.
   - `trajectory/`: agent trajectories in ATIF, and the rules that link and render them.
 - **`protocol/`**: learning contracts for recipes and algorithms. These modules import only each other
-  and the standard library. `records.py` describes recorded requests. `reports.py` defines
-  the `Report` base class, its validation rules and its schema.
+  and the standard library. `records.py` describes recorded requests. `reports.py` holds
+  the rules that every report keeps.
   - `evaluation/`: rollout scores, paired comparisons and acceptance rules.
-  - `samples/`: trajectories, tasks, sample stage results and generator inputs and outputs.
+  - `samples/`: trajectories, tasks, and the results of task rollouts.
   - `training/`: input selectors, requests, job data and outcomes.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
   - `scenario/`: commit records, recovery and record access for one scenario.
@@ -133,7 +129,7 @@ Shared building blocks that the layers above use.
   [`tests/contributing/test_plugin_kinds.py`](../tests/contributing/test_plugin_kinds.py) checks them.
 - `recipes/` holds the recipes and the examples of the built-in training algorithms, and `tutorials/` holds runnable
   examples. Both are separate from the `reef` package. The training algorithms are in `train/`.
-- `tests/` holds the tests ([`tests/AGENTS.md`](../tests/AGENTS.md) lists the suites), `docs/` the documentation, and
+- `tests/` holds the tests ([`check_test_layout.py`](../.github/scripts/check_test_layout.py) lists the suites), `docs/` the documentation, and
   `docker/` the container images.
 
 ## Change the structure

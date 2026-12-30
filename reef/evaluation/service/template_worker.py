@@ -20,7 +20,7 @@ from reef.core.work.evaluation import (
     TaskTemplateResult,
     rollout_of,
 )
-from reef.core.work.images import PreparedImage, prepared_images_from_json
+from reef.core.work.images import PreparedImage
 from reef.core.work.queue import WorkItem
 from reef.evaluation.service.endpoints import CandidateEndpoints
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
@@ -121,8 +121,9 @@ class TaskTemplateWorker(QueueWorker):
         """Build the templates for the resolved task version within the attempt's monotonic deadline.
 
         Lookup, builder calls and waits share this deadline. The builder can return verified images or None.
-        Retry capacity timeouts within the remaining time. Expiry, another build error or invalid descriptors fail
-        this queue attempt.
+        Retry capacity timeouts within the remaining time. Expiry or another build error fails this queue attempt.
+        So does a result that ``TaskTemplateResult`` refuses: images that are not a tuple of ``PreparedImage``
+        values, or two of them with the same directory and source image.
         """
         retry_seconds = TEMPLATE_FIRST_RETRY_S
         last_refusal = None
@@ -145,7 +146,7 @@ class TaskTemplateWorker(QueueWorker):
                         continue
                     # A builder can suppress cancellation or return before the loop delivers it.
                     if time.monotonic() < deadline:
-                        return None if images is None else prepared_images_from_json(images)
+                        return images
                     break
         except TimeoutError:
             pass

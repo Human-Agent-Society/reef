@@ -2,6 +2,7 @@ import os
 from contextlib import closing
 
 import pytest
+from tests.support.durable_storage import DurableStorage
 
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -54,3 +55,17 @@ def open_durable_storage(request, tmp_path):
         url, schema = request.getfixturevalue("postgres_config")
         return lambda: PostgresScenarioStorage(url, directory, schema=schema)
     return lambda: SQLiteScenarioStorage(directory)
+
+
+@pytest.fixture
+def session(storage):
+    """The session of the scenario ``math`` in ``storage``, closed after the test."""
+    with closing(storage.open("math")) as opened:
+        yield opened
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def durable(request, tmp_path):
+    """Durable scenario storages over one location (``DurableStorage``)."""
+    postgres = request.getfixturevalue("postgres_config") if request.param == "postgres" else None
+    return DurableStorage(tmp_path, postgres)

@@ -7,16 +7,19 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.control import ingest
-from reef.control.scenario.scenario import Scenario
+from reef.control.recipe.rounds.store import running_report_schema
+from reef.control.scenario.registry import ScenarioDirectory
 from reef.control.workers.store_changes import ScenarioWork
 from reef.core.errors import ScenarioNotFoundError
-from reef.core.trajectory.atif import has_image_content
+from reef.core.recipe_rounds.report_schema import check_report_body
 from reef.core.work.queue import WorkItem
 from reef.core.work.training_requests import RequestCancel
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.reports import ReportValidationError
 from reef.protocol.samples import SampleKind
+from reef.protocol.training.images import has_image_content
 from reef.storage.scenario.records import RecordAccess
-from reef.storage.scenario.samples import ListedSample, StoredSample
+from reef.storage.scenario.samples import ListedSample
 from reef.train.service.job_queue import cancel_request_jobs
 
 
@@ -54,11 +57,16 @@ class DispatcherRecords:
             )
 
     def read_record(self, scenario: str, record_id: str) -> dict[str, Any] | None:
-        """Read a retained trace within its scenario, including consumed records."""
+        """Read a retained trace within its scenario, including consumed records: None for an unknown record, and
+        ``ScenarioNotFoundError`` for an unknown scenario."""
         from reef.control.scenario.history import read_record
 
         if self.record_access is not None:
-            return self.record_access.read(scenario, record_id)
+            detail = self.record_access.read(scenario, record_id)
+            # The Data Service gives one answer for an unknown record and an unknown scenario.
+            if detail is None and not ScenarioDirectory(self.registry).has(scenario):
+                raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+            return detail
         with self.registry.lock_for(scenario):
             return read_record(self.registry.require(scenario), record_id)
 
@@ -75,19 +83,41 @@ class DispatcherRecords:
                 record_ids=record_ids,
             )
 
-    def accept_record(self, item: AgentRecord) -> AgentRecord:
+    def accept_record(self, item: AgentRecord, *, create: bool = True) -> AgentRecord:
+        """Store ``item`` in its scenario and return the stored record. A missing scenario is created when ``create`` is
+        true and the deployment allows it; otherwise raise ``ScenarioNotFoundError``."""
         self.check_record_images((item,))
         with self.registry.lock_for(item.scenario):
-            current = self.registry.get_or_create(item.scenario)
+            current = self.registry.get_or_create(item.scenario, allow_implicit_creation=None if create else False)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {item.scenario!r}")
             if self.record_access is not None:
-                stored, inserted = self.record_access.append(item)
+                stored, _ = self.record_access.append(item)
             else:
-                stored, inserted = ingest.append_record(current, item)
-            if inserted:
-                self.process_accepted_records(current)
+                stored, _ = ingest.append_record(current, item)
             return stored
+
+    def check_report(self, item: AgentRecord, body: Mapping[str, Any]) -> None:
+        """Raise ``ReportValidationError`` when the running recipe run of the report's scenario refuses ``body``.
+
+        ``body`` is the report as its client sent it, before Reef drops or converts a key, and ``item`` the record made
+        from it. A stored report is not checked again: a refused body whose record ID is stored passes, and
+        ``accept_record`` then answers the retry. A scenario that does not exist yet runs no recipe.
+        """
+        with self.registry.lock_for(item.scenario):
+            current = self.registry.get_or_create(item.scenario, allow_implicit_creation=False)
+            schema = None if current is None else running_report_schema(current)
+        if schema is None:
+            return
+        try:
+            # Outside the lock: a large body must not hold up the scenario.
+            check_report_body(body, schema)
+        except ReportValidationError:
+            with self.work.access.locked(item.scenario) as current:
+                if current.records.read(item.scenario, item.agent_record_id) is not None:
+                    return
+                current.operations.increment("ingest/rejected_report_total")
+            raise
 
     def accept_request(
         self,
@@ -152,7 +182,7 @@ class DispatcherRecords:
                 )
 
     def accept_records(self, items: Sequence[AgentRecord]) -> tuple[AgentRecord, ...]:
-        """Validate an ordered import batch, commit it, then wake its consumer."""
+        """Validate an ordered import batch and store it whole."""
         if not items:
             raise ValueError("a record batch must not be empty")
         scenario = items[0].scenario
@@ -164,18 +194,10 @@ class DispatcherRecords:
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
             if self.record_access is not None:
-                stored, inserted = self.record_access.append_many(items)
+                stored, _ = self.record_access.append_many(items)
             else:
-                stored, inserted = ingest.append_records(current, items)
-            if inserted:
-                self.process_accepted_records(current)
+                stored, _ = ingest.append_records(current, items)
             return stored
-
-    def stored_samples(self, scenario: str, *, after_sequence: int, limit: int) -> tuple[StoredSample, ...]:
-        """The scenario's stored samples after ``after_sequence``, at most ``limit``, in arrival order."""
-        with self.work.access.locked(scenario) as current:
-            samples = self.registry.storage.sample_store(scenario, current.store)
-            return () if samples is None else samples.page(after_sequence=after_sequence, limit=limit)
 
     def listed_samples(
         self, scenario: str, *, after_sequence: int, limit: int, kind: SampleKind | None = None
@@ -191,14 +213,3 @@ class DispatcherRecords:
         with self.work.access.locked(scenario) as current:
             samples = self.registry.storage.sample_store(scenario, current.store)
             return () if samples is None else samples.listed_imported_tasks()
-
-    def process_accepted_records(self, current: Scenario) -> None:
-        """Start consumption only after the accepted records are durable."""
-        # Every component's trainer sees the record. A record selection makes the samples of a trainer that
-        # trains, and its worker builds jobs from them. A trainer that trains nothing only advances its record
-        # cursor, here.
-        self.work.records_added(current)
-        self.work.local_workers.wake(current)
-        for component_trainer in current.trainers:
-            if not component_trainer.trainer.trains:
-                component_trainer.trainer.data.read_new_records()

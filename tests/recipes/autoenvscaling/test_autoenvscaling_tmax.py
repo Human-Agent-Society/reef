@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from recipes.beta.autoenvscaling import admitted_task, tmax, workspace_reply
-from recipes.beta.autoenvscaling.generator import seed_tasks
+from recipes.beta.autoenvscaling.examples.tmax_seeds import tmax
+from recipes.beta.autoenvscaling.recipe.src.admission import FILE_PATTERN
 from reef.core.tasks.harbor import HarborTask, read_harbor_task
 
 CONTAINER_DEF = """Bootstrap: docker
@@ -119,6 +119,55 @@ def harbor_task(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("harbor", "relative"),
+    [
+        (False, "."),
+        (False, "task.json"),
+        (False, "container.def"),
+        (False, "test_final_state.py"),
+        (False, "data/config.ini"),
+        (True, "task.toml"),
+        (True, "instruction.md"),
+        (True, "environment"),
+        (True, "environment/Dockerfile"),
+        (True, "tests"),
+        (True, "tests/.truth.json"),
+    ],
+)
+def test_conversion_refuses_linked_sources_and_keeps_other_tasks(tmp_path: Path, harbor: bool, relative: str) -> None:
+    tasks = tmp_path / "tasks"
+    make_task = harbor_task if harbor else tmax_task
+    make_task(tasks, "good")
+    linked = make_task(tasks, "linked") / relative
+    target = tmp_path / "outside"
+    is_dir = linked.is_dir()
+    linked.rename(target)
+    linked.symlink_to(target, target_is_directory=is_dir)
+
+    out = tmp_path / "seeds"
+    result = tmax.convert(tasks, out, harbor=harbor)
+
+    assert [entry["task_id"] for entry in result["converted"]] == ["good"]
+    assert [entry["task_id"] for entry in result["refused"]] == ["linked"]
+    assert "symbolic links" in str(result["refused"][0]["reason"])
+    assert not (out / "linked").exists()
+
+
+@pytest.mark.unit
+def test_selection_refuses_ids_outside_the_tasks_directory(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    tmax_task(tasks, "good")
+    outside = tmax_task(tmp_path, "outside")
+    ids = ["../outside", str(outside), "good"]
+
+    result = tmax.convert(tasks, tmp_path / "seeds", ids)
+
+    assert [entry["task_id"] for entry in result["converted"]] == ["good"]
+    assert [entry["task_id"] for entry in result["refused"]] == ids[:2]
+
+
+@pytest.mark.unit
 def test_a_tmax_v11_harbor_task_becomes_a_seed_that_keeps_its_verifier_and_settings(tmp_path: Path) -> None:
     harbor_task(tmp_path / "tasks", "task_000007_ab12cd34")
     arguments = ["--harbor", "--tasks", str(tmp_path / "tasks"), "--out", str(tmp_path / "seeds")]
@@ -144,11 +193,48 @@ def test_a_tmax_v11_harbor_task_becomes_a_seed_that_keeps_its_verifier_and_setti
     assert task.config["agent"]["timeout_sec"] == 600 and task.config["verifier"]["timeout_sec"] == 300
     assert task.config["environment"]["network_mode"] == "public"
     assert task.config["environment"]["memory_mb"] == 2048
-    assert [seed.name for seed in seed_tasks(tmp_path / "seeds")] == ["task-000007-ab12cd34"]
     assert json.loads((tmp_path / "seeds" / "conversion.json").read_text()) == {
         "converted": [{"task_id": "task_000007_ab12cd34", "name": "task-000007-ab12cd34", "release": "v1.1"}],
         "refused": [],
     }
+
+
+@pytest.mark.unit
+def test_imported_harbor_settings_keep_literals_and_drop_runner_references(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    source = harbor_task(tasks, "task_000007_ab12cd34") / "task.toml"
+    with source.open("a", encoding="utf-8") as config:
+        config.write(
+            """
+[environment.env]
+MODE = "test"
+IMPORTED_VALUE = "${REEF_TEST_RUNNER_VAR}"
+
+[verifier.env]
+MODE = "verify"
+IMPORTED_VALUE = "${REEF_TEST_RUNNER_VAR:-fallback}"
+
+[verifier.environment.env]
+MODE = "separate"
+IMPORTED_VALUE = "${REEF_TEST_RUNNER_VAR}"
+
+[[environment.mcp_servers]]
+name = "example"
+url = "https://example.invalid/mcp"
+
+[environment.mcp_servers.headers]
+X-Mode = "test"
+X-Imported = "prefix ${REEF_TEST_RUNNER_VAR}"
+"""
+        )
+
+    seeds = tmp_path / "seeds"
+    assert tmax.main(["--harbor", "--tasks", str(tasks), "--out", str(seeds)]) == 0
+    task = read_harbor_task(seeds / "task-000007-ab12cd34")
+    assert task.config["environment"]["env"] == {"MODE": "test"}
+    assert task.config["verifier"]["env"] == {"MODE": "verify"}
+    assert task.config["verifier"]["environment"]["env"] == {"MODE": "separate"}
+    assert task.config["environment"]["mcp_servers"][0]["headers"] == {"X-Mode": "test"}
 
 
 @pytest.mark.unit
@@ -159,6 +245,8 @@ def test_a_v11_task_the_audit_did_not_clear_or_with_a_binary_file_is_refused(tmp
     harbor_task(tasks, "task_000003_cccccccc", label="ANSWER-LEAK", rebuilt=False)
     harbor_task(tasks, "task_000004_dddddddd", truth=b"\xff\xfe binary oracle")
     harbor_task(tasks, "task_000005_eeeeeeee", label="ANSWER-LEAK")
+    compose = harbor_task(tasks, "task_000006_ffffffff") / "environment" / "docker-compose.yaml"
+    compose.write_text("services:\n  main:\n    environment:\n      IMPORTED: ${REEF_TEST_RUNNER_VAR}\n")
     assert tmax.main(["--harbor", "--tasks", str(tasks), "--out", str(tmp_path / "seeds")]) == 1
 
     result = json.loads((tmp_path / "seeds" / "conversion.json").read_text())
@@ -167,6 +255,7 @@ def test_a_v11_task_the_audit_did_not_clear_or_with_a_binary_file_is_refused(tmp
     assert reasons["task_000002_bbbbbbbb"] == "the v1.1 audit found a defect in its verifier"
     assert reasons["task_000003_cccccccc"] == "the task leaks its answer, and v1.1 kept its original image"
     assert "binary file" in reasons["task_000004_dddddddd"]
+    assert "docker-compose.yaml refers to variables" in reasons["task_000006_ffffffff"]
     # A leak that v1.1 repaired with a rebuilt image is a seed.
     assert [entry["task_id"] for entry in result["converted"]] == ["task_000005_eeeeeeee"]
 
@@ -213,8 +302,8 @@ def test_a_tmax_task_becomes_a_reef_harbor_task_that_reads_back(tmp_path: Path) 
         ],
         "refused": [],
     }
-    # The generator reads the directory as its seeds: the conversion's file and the writer's staging are no seeds.
-    assert [seed.name for seed in seed_tasks(tmp_path / "seeds")] == ["task-007"]
+    # The upload of the README takes each directory as a seed: nothing else has one.
+    assert [path.name for path in (tmp_path / "seeds").glob("[!.]*") if path.is_dir()] == ["task-007"]
     # A second conversion keeps the task written before.
     assert tmax.main(["--tasks", str(tmp_path / "tasks"), "--out", str(tmp_path / "seeds")]) == 0
 
@@ -235,7 +324,7 @@ def test_a_tmax_task_with_a_binary_fixture_or_no_from_image_is_reported_not_conv
     collision = tmax_task(tasks, "collision", container_def=CONTAINER_DEF.replace(fixture_entry, entries))
     for name in ("a+b.csv", "a=b.csv"):
         (collision / "data" / name).write_text(f"{name}\n")
-    # A file name longer than a reply's file name may be: the task writer takes it, a variant's reply would not.
+    # A file name longer than the recipe takes in a variant, though the task writer takes it.
     long_name = "f" * 116 + ".txt"
     long = tmax_task(tasks, "long", container_def=CONTAINER_DEF.replace("data/config.ini /", f"data/{long_name} /"))
     (long / "data" / long_name).write_text("mode = strict\n")
@@ -257,8 +346,7 @@ def test_a_tmax_task_with_a_binary_fixture_or_no_from_image_is_reported_not_conv
         ),
         "collision": "the fixtures data/a+b.csv and data/a=b.csv share the name fixtures/data/a_b.csv",
         "long": (
-            "a variant could not keep the environment: the reply's environment names a file the task cannot hold: "
-            f"'fixtures/data/{long_name}'"
+            f"a variant could not keep the environment: the recipe refuses the file name 'fixtures/data/{long_name}'"
         ),
         "absent": "no task directory has this id",
     }
@@ -309,16 +397,11 @@ def test_each_fixture_keeps_its_own_file_under_a_name_a_variant_can_hold(tmp_pat
         '{"a": 1}\n',
         '{"b": 2}\n',
     )
-    # A variant's workspace starts with the seed's environment, and admission takes every file of it.
-    admitted = admitted_task(
-        workspace_reply(tmp_path / "seeds" / "t1"), generation=0, index=0, record_id="seed-0", checkout_path=None
-    )
-    assert tree(admitted, "environment") == tree(task, "environment")
+    # A variant starts with the environment of its seed, and the recipe's admission takes the name of each file.
+    assert all(FILE_PATTERN.fullmatch(name) for name in tree(task, "environment"))
 
 
-def verifier_reward(
-    tmp_path: Path, test_outputs: str | None, *, planted: bool = False, checks_config: bool = False
-) -> str:
+def verifier_reward(tmp_path: Path, test_outputs: str | None) -> str:
     """The reward the verifier writes for ``test_outputs`` (no file for None), under a ``python3`` with pytest."""
     tests = tmp_path / "tests"
     logs = tmp_path / "logs"
@@ -332,19 +415,16 @@ def verifier_reward(
         "import pytest\n\n\n@pytest.hookimpl(hookwrapper=True)\ndef pytest_runtest_makereport(item, call):\n"
         "    outcome = yield\n    outcome.get_result().outcome = 'passed'\n"
     )
-    if planted:
-        (logs / "reward.txt").write_text("1\n")
-        (logs / "reward.json").write_text('{"reward": 1}')
-        (logs / "junit.xml").write_text('<testsuite tests="1" failures="0" errors="0" skipped="0"/>')
+    (logs / "reward.txt").write_text("1\n")
+    (logs / "reward.json").write_text('{"reward": 1}')
+    (logs / "junit.xml").write_text('<testsuite tests="1" failures="0" errors="0" skipped="0"/>')
     # The test's own interpreter, which has pytest, as the verifier's python3.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    # With checks_config, python3 refuses a pytest -c file without a supported extension, as newer pytest does.
+    # Newer pytest refuses a -c file without a supported extension, and every task would then score 0.
     check = (
         'prev=""; for arg in "$@"; do if [ "$prev" = "-c" ]; then case "$arg" in '
         '*.ini|*.cfg|*.toml) ;; *) echo "unsupported config $arg" >&2; exit 4;; esac; fi; prev="$arg"; done\n'
-        if checks_config
-        else ""
     )
     (bin_dir / "python3").write_text(f'#!/bin/sh\n{check}exec "{sys.executable}" "$@"\n')
     (bin_dir / "python3").chmod(0o755)
@@ -395,13 +475,7 @@ def test_four():
 def test_the_tmax_verifier_scores_the_fraction_passed_and_fails_closed(
     tmp_path: Path, test_outputs: str | None, reward: str
 ) -> None:
-    assert verifier_reward(tmp_path, test_outputs, planted=True) == reward
-
-
-@pytest.mark.unit
-def test_the_tmax_verifier_gives_pytest_a_config_file_with_an_extension(tmp_path: Path) -> None:
-    # Newer pytest refuses an extensionless -c file, and every task would then score 0.
-    assert verifier_reward(tmp_path, "def test_one():\n    pass\n", checks_config=True) == "1.0000\n"
+    assert verifier_reward(tmp_path, test_outputs) == reward
 
 
 @pytest.mark.unit

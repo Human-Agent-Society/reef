@@ -1,0 +1,15 @@
+# The basic recipe: read the reports of a scenario, and end with their mean score. It trains nothing and changes
+# nothing, so it runs on every deployment. See ../README.md.
+schema: reef.recipe/1
+name: basic
+version: "1"
+# The recipe only reads.
+target: none
+src:
+  entry: src/run.py
+  timeout_sec: 300
+config:
+  # The run ends once the scenario has this many reports with a score.
+  reports: 1
+# Reef refuses a report without a score while the recipe runs: it could not count.
+report: report.schema.json

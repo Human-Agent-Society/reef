@@ -45,19 +45,32 @@ TRAINING_STARTS_METADATA_KEY = "training_starts"
 
 
 class ArtifactError(ServiceUnavailableError):
-    """Base class for artifact storage and snapshot-chain errors."""
+    """Base class for artifact storage and snapshot-chain errors.
+
+    Its code is ``artifact_unavailable``, and it is retryable.
+    """
+
+    code = "artifact_unavailable"
 
 
 class ArtifactSourceError(ArtifactError):
-    pass
+    """The source of an artifact cannot be read now. Its code is ``artifact_source_unavailable``, and it is retryable."""
+
+    code = "artifact_source_unavailable"
 
 
 class ArtifactNotFoundError(ArtifactError, MissingResourceError):
-    pass
+    """The artifact does not exist. Its code is ``artifact_not_found``, and it is not retryable."""
+
+    code = "artifact_not_found"
+    retryable = False
 
 
 class ArtifactConflictError(ArtifactError, ResourceConflictError):
-    pass
+    """The change conflicts with the stored artifacts. Its code is ``artifact_conflict``, and it is not retryable."""
+
+    code = "artifact_conflict"
+    retryable = False
 
 
 class ArtifactMaterializationError(ArtifactError):
@@ -69,7 +82,12 @@ class ArtifactPublicationError(ArtifactError):
 
 
 class SnapshotNotRestorableError(ReefError):
-    """A snapshot has identity but no durable bytes to restore."""
+    """A snapshot has identity but no durable bytes to restore.
+
+    Its code is ``snapshot_not_restorable``.
+    """
+
+    code = "snapshot_not_restorable"
 
 
 class ArtifactRepository(ABC):
@@ -114,7 +132,7 @@ class ArtifactValidator(ABC):
     files of one component alone: it has no metadata and an artifact ID of its own, so the check reads the files
     only. Every caller gives it so (``ScenarioComponents.validate``), whichever operation stores the artifact.
 
-    Purpose: a recipe binds it on ``ComponentSpec.validator`` or ``ScenarioComponents.validator``. The process that
+    Purpose: a deployment binds it on ``ComponentSpec.validator`` or ``ScenarioComponents.validator``. The process that
     holds an artifact's files for its own work runs the check once, before the artifact is stored: the training
     service on each checkpoint of a job (``reef.train.service.worker.TrainingJobWorker``), and control on an import, a
     sync and the artifact item that starts a scenario, whose files it copies. A stored artifact does not change, so

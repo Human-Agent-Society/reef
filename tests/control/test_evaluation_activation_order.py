@@ -12,9 +12,9 @@ from types import SimpleNamespace
 import pytest
 
 from reef.control.evaluation_reads import EvaluationReads
-from reef.control.operations.evaluation_activations import EvaluationActivations
-from reef.control.operations.evaluation_results import EvaluationResults
-from reef.control.recipe.interface.decisions import Activate
+from reef.control.evaluations.activations import EvaluationActivations
+from reef.control.evaluations.results import EvaluationResults
+from reef.core.activation import Activate
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import CommitPendingError
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
@@ -123,12 +123,20 @@ class FakeScenario:
         self.activation = SimpleNamespace(handle=lambda event: Activate(event.artifact_id))
         self.artifact_catalog = SimpleNamespace(
             isolated_artifact=self.isolated_artifact,
+            training_request_id=self.training_request_id,
+            source_uri=self.source_uri,
             artifact_commit_number=self.artifact_commit_number,
             active_commit_number=self.active_commit_number,
         )
 
     def isolated_artifact(self, artifact_id: str) -> bool:
         return False
+
+    def training_request_id(self, artifact_id: str) -> str | None:
+        return None
+
+    def source_uri(self, artifact_id: str) -> str | None:
+        return None
 
     def artifact_commit_number(self, artifact_id: str, component: str | None = None) -> int | None:
         return self.commit_by_artifact.get((artifact_id, component))
@@ -160,10 +168,19 @@ class ActivationScenario:
         self.pending_on: set[str] = set()
         self.serving = SimpleNamespace(registry=self.access.registry, activate=self.record_activation)
 
+    @contextlib.contextmanager
+    def evaluation_store(self, name: str) -> Iterator[FakeEvaluations]:
+        with self.locked(name) as current:
+            yield current.store.evaluations
+
+    def scenario_owner(self, name: str) -> str:
+        assert name == self.scenario.name
+        return name
+
     def results(self) -> EvaluationResults:
         """Settle evaluations with the same scenario and serving operations used for activation."""
         queue = SimpleNamespace(items=lambda *args, **kwargs: (), read_items=lambda *args, **kwargs: ())
-        return EvaluationResults(EvaluationReads(self.access, queue, None, None), self.serving, 3600)
+        return EvaluationResults(self.access, EvaluationReads(self, queue, None), self.serving, 3600)
 
     def record_activation(self, scenario: str, artifact_id: str, component: str | None) -> None:
         """Append the call to ``activated``; raise ``CommitPendingError`` once if ``artifact_id`` is in ``pending_on``."""

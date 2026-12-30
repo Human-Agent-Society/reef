@@ -4,10 +4,15 @@
 # defaults, or a local OpenAI-compatible server) and are not started here.
 services:
   reef:
-    image: ${REEF_IMAGE}
+    # The reef image with the docker command, which starts the containers of the recipe's rounds.
+    image: reef-ceobench
+    build:
+      context: stack
+      args:
+        REEF_IMAGE: ${REEF_IMAGE}
     container_name: reef-ceobench
     command: reef serve -c /workspace/Reef/recipes/sao/examples/ceobench/serve.yaml
-    # Host networking: the task container reaches Reef on the machine's IP,
+    # Host networking: the rounds' containers reach Reef on the machine's IP,
     # and the serving engines bind to that same IP.
     network_mode: host
     ipc: host
@@ -28,11 +33,16 @@ services:
               capabilities: [gpu]
     volumes:
       - ${MODEL_DIR}:/root/models
-      - ${RUN_DIR}:/var/lib/reef
+      # The host's Docker reads the files of a round at the path that Reef gives, so the path is the same in both.
+      - ${RUN_DIR}:${RUN_DIR}
       - ${REEF_ROOT}:/workspace/Reef
+      # The rounds run in containers of the host's Docker. The socket gives this container full control of it.
+      - /var/run/docker.sock:/var/run/docker.sock
     environment:
       RAY_ADDRESS: ${RAY_ADDRESS:-}
       REEF_TOKEN: ${REEF_TOKEN}
+      REEF_SERVICE_URL: ${REEF_SERVICE_URL}
+      RUN_DIR: ${RUN_DIR}
       PYTHONPATH: /workspace/Reef:/root/Megatron-LM
       # Two resident 27B bases beside one step's activations leave little
       # slack; expandable segments keep the caching allocator from fragmenting.

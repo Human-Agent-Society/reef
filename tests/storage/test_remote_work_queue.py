@@ -2,20 +2,31 @@
 
 import json
 import threading
-from contextlib import closing
+import time
+from collections.abc import Callable
+from contextlib import AbstractContextManager, closing
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
 
-from reef.core.http.data import task_response
+from reef.core.http.data import task_incarnation, task_response, utc_time
+from reef.core.http.resources import RESOURCES
 from reef.core.work.queue import NewWork, WorkItem
+from reef.data import client_reads
 from reef.data.client import RemoteWorkQueue
 from reef.data.http_client import RemoteQueueSizeError, RemoteQueueUnavailableError
 from reef.data.wire import claim_for
 from reef.storage.coordination.served_models import ControlLeaseConflictError
-from reef.storage.coordination.work_queue import WorkConflictError
+from reef.storage.coordination.work_queue import PrefixChanges, WorkBacklog, WorkConflictError
+
+
+def remote_queue(respond: Callable[[httpx.Request], httpx.Response]) -> AbstractContextManager[RemoteWorkQueue]:
+    """A queue client of a data service that answers each request with ``respond``; the context closes it."""
+    return closing(
+        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
+    )
 
 
 @pytest.mark.parametrize(
@@ -26,12 +37,7 @@ def test_proxy_404_does_not_hide_a_missing_queue_endpoint(body):
     def respond(request):
         return httpx.Response(404, content=body)
 
-    with (
-        closing(
-            RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-        ) as queue,
-        pytest.raises(RemoteQueueUnavailableError),
-    ):
+    with remote_queue(respond) as queue, pytest.raises(RemoteQueueUnavailableError):
         queue.read("jobs", "job-1")
 
 
@@ -39,9 +45,7 @@ def test_only_the_explicit_not_found_error_means_the_task_is_absent():
     def respond(request):
         return httpx.Response(404, json={"error": {"code": "not_found", "message": "unknown queue or task"}})
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         assert queue.read("jobs", "job-1") is None
 
 
@@ -49,12 +53,7 @@ def test_control_lease_conflicts_preserve_the_domain_exception():
     def respond(request):
         return httpx.Response(409, json={"error": {"code": "control_lease_lost", "message": "lease expired"}})
 
-    with (
-        closing(
-            RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-        ) as queue,
-        pytest.raises(ControlLeaseConflictError, match="lease expired"),
-    ):
+    with remote_queue(respond) as queue, pytest.raises(ControlLeaseConflictError, match="lease expired"):
         queue.http.request_json("POST", "/serving/recover", {})
 
 
@@ -63,9 +62,7 @@ def test_dot_segment_identifiers_are_rejected_before_submission_or_lookup(item_i
     def unexpected(request):
         pytest.fail("an ambiguous task identifier must not reach HTTP")
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(unexpected))
-    ) as queue:
+    with remote_queue(unexpected) as queue:
         with pytest.raises(ValueError, match="dot path segments"):
             queue.append(NewWork("jobs", item_id, "scenario", "training_job:tinker", {}))
         with pytest.raises(ValueError, match="dot path segments"):
@@ -183,6 +180,7 @@ def test_search_walks_creation_order_and_preserves_filters_on_each_page():
     requests = []
 
     def respond(request):
+        assert request.url.path == "/internal/v1/training/jobs/search"
         body = json.loads(request.content)
         requests.append(body)
         remaining = [item for item in stored if item.created_sequence > body["after_sequence"]]
@@ -194,9 +192,7 @@ def test_search_walks_creation_order_and_preserves_filters_on_each_page():
             },
         )
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         found = queue.items("jobs", scenario="scenario", kind="training_job:tinker", id_prefix="job-", payload=False)
     assert found == stored
     assert [(body["after_sequence"], body["limit"]) for body in requests] == [(0, 200), (200, 200)]
@@ -216,9 +212,7 @@ def test_items_sends_states_when_filtered_and_rejects_invalid_states():
         requests.append(body)
         return httpx.Response(200, json={"items": [task_response(queued_item(1))], "has_more": False})
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         found = queue.items("jobs", scenario="scenario", states=("assigned", "running", "assigned"), payload=False)
         with pytest.raises(ValueError):
             queue.items("jobs", states=())
@@ -227,6 +221,32 @@ def test_items_sends_states_when_filtered_and_rejects_invalid_states():
     assert len(found) == 1
     assert requests[0]["states"] == ["assigned", "running"]
     assert len(requests) == 1
+
+
+def test_a_backlog_reads_the_counts_of_the_data_service_and_refuses_an_invalid_answer():
+    answers = [
+        {"ready": 2, "waiting": 1, "held": 3, "oldest_ready_age_seconds": 4.5},
+        {"ready": 0, "waiting": 0, "held": 0, "oldest_ready_age_seconds": None},
+        {"ready": 1, "waiting": 0, "held": 0, "oldest_ready_age_seconds": None},
+        {"ready": 1, "waiting": 0, "held": 0},
+        {},
+    ]
+    requests = []
+
+    def respond(request):
+        assert request.url.path == "/internal/v1/training/jobs/backlog"
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=answers[len(requests) - 1])
+
+    with remote_queue(respond) as queue:
+        assert queue.backlog("jobs") == WorkBacklog(2, 1, 3, 4.5)
+        assert queue.backlog("jobs", kinds=["training_job:tinker"]) == WorkBacklog(0, 0, 0, None)
+        for _ in answers[2:]:
+            with pytest.raises(ValueError):
+                queue.backlog("jobs")
+        with pytest.raises(ValueError, match="not a string"):
+            queue.backlog("jobs", kinds="training_job:tinker")
+    assert requests == [{}, {"operations": ["tinker"]}, {}, {}, {}]
 
 
 def test_changes_uses_change_order_and_never_exceeds_the_total_requested_limit():
@@ -245,11 +265,182 @@ def test_changes_uses_change_order_and_never_exceeds_the_total_requested_limit()
             },
         )
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         assert queue.read_changes("jobs", 1000, limit=250) == stored[:250]
     assert [(body["after_sequence"], body["limit"]) for body in requests] == [(1000, 200), (1200, 50)]
+
+
+def test_prefix_changes_read_the_changes_of_the_queue_and_the_whole_set_only_when_they_are_too_many(monkeypatch):
+    def item(sequence: int, changed: int, *, item_id: str | None = None, scenario: str = "scenario") -> WorkItem:
+        return replace(
+            queued_item(sequence), id=item_id or f"job-{sequence}", scenario=scenario, changed_sequence=changed
+        )
+
+    stored = [item(1, 11), item(2, 12), item(3, 13), item(4, 14, item_id="other-4"), item(5, 15, scenario="other")]
+    routes: list[str] = []
+
+    def respond(request):
+        route = request.url.path.rsplit("/", 1)[1]
+        routes.append(route)
+        body = json.loads(request.content)
+        of_set = [entry for entry in stored if entry.scenario == "scenario" and entry.id.startswith("job-")]
+        if route == "prefix-state-counts":
+            assert (body["scenario"], body["operation"], body["id_prefix"]) == ("scenario", "tinker", "job-")
+            return httpx.Response(200, json={"counts": {"queued": [len(of_set), max(e.id for e in of_set), False]}})
+        if route == "search":
+            found = sorted(
+                (entry for entry in of_set if entry.created_sequence > body["after_sequence"]),
+                key=lambda entry: entry.created_sequence,
+            )
+        else:
+            found = sorted(
+                (entry for entry in stored if entry.changed_sequence > body["after_sequence"]),
+                key=lambda entry: entry.changed_sequence,
+            )
+        return httpx.Response(
+            200,
+            json={
+                "items": [task_response(entry) for entry in found[: body["limit"]]],
+                "has_more": len(found) > body["limit"],
+            },
+        )
+
+    asked = {"scenario": "scenario", "kind": "training_job:tinker", "id_prefix": "job-"}
+    with remote_queue(respond) as queue:
+        # The first read is the whole set, after it found the newest change of the queue: the changes of a queue
+        # from 0 are its whole history.
+        first = queue.prefix_changes("jobs", 0, **asked)
+        assert (first.count, [entry.id for entry in first.items], first.sequence) == (
+            3,
+            ["job-1", "job-2", "job-3"],
+            15,
+        )
+        assert set(routes[:-1]) == {"changes"} and routes[-1] == "search"
+        # Later reads take the changes of the queue, keep those of the set, and go on after the last of them all.
+        stored[1] = item(2, 16)
+        stored.append(item(6, 17))
+        stored.append(item(7, 18, item_id="other-7"))
+        del routes[:]
+        second = queue.prefix_changes("jobs", first.sequence, **asked)
+        assert (second.count, [entry.id for entry in second.items], second.sequence) == (4, ["job-2", "job-6"], 18)
+        assert routes == ["changes", "prefix-state-counts"]
+        assert all(entry.payload == {} for entry in second.items)
+        assert queue.prefix_changes("jobs", second.sequence, **asked) == PrefixChanges(4, (), 18)
+        # With too many changes the answer is the whole set, and the next read goes on after the changes read.
+        monkeypatch.setattr(client_reads, "READ_PAGE_SIZE", 1)
+        monkeypatch.setattr(client_reads, "PREFIX_FEED_LIMIT", 2)
+        stored.extend([item(8, 19), item(9, 20, item_id="other-9"), item(10, 21)])
+        del routes[:]
+        third = queue.prefix_changes("jobs", second.sequence, **asked)
+        assert (third.count, len(third.items), third.sequence) == (6, 6, 20)
+        assert routes[:2] == ["changes", "changes"] and set(routes[2:]) == {"search"}
+        del routes[:]
+        fourth = queue.prefix_changes("jobs", third.sequence, **asked)
+        assert (fourth.count, [entry.id for entry in fourth.items], fourth.sequence) == (6, ["job-10"], 21)
+        assert routes == ["changes", "changes", "prefix-state-counts"]
+
+
+def test_prefix_changes_never_go_past_a_change_that_a_search_page_missed():
+    """The search reads its pages one after the other. A rollout of the first page that changes before a later page
+    is read has its change found by the next read."""
+    stored = {
+        f"job-{index}": replace(queued_item(index), id=f"job-{index}", changed_sequence=10 + index) for index in (1, 2)
+    }
+    searched: list[int] = []
+
+    def respond(request):
+        route = request.url.path.rsplit("/", 1)[1]
+        body = json.loads(request.content)
+        if route == "prefix-state-counts":
+            return httpx.Response(200, json={"counts": {"queued": [len(stored), "job-2", False]}})
+        if route == "search":
+            searched.append(body["after_sequence"])
+            if len(searched) == 2:
+                # Between the two pages: job-1, already read, changes, then job-2 changes.
+                stored["job-1"] = replace(stored["job-1"], changed_sequence=13, metadata={"seen": "late"})
+                stored["job-2"] = replace(stored["job-2"], changed_sequence=14)
+            found = [entry for entry in stored.values() if entry.created_sequence > body["after_sequence"]]
+        else:
+            found = [entry for entry in stored.values() if entry.changed_sequence > body["after_sequence"]]
+        found.sort(key=lambda entry: entry.created_sequence if route == "search" else entry.changed_sequence)
+        page = found[: min(body["limit"], 1)] if route == "search" else found[: body["limit"]]
+        return httpx.Response(
+            200, json={"items": [task_response(entry) for entry in page], "has_more": len(found) > len(page)}
+        )
+
+    asked = {"scenario": "scenario", "kind": "training_job:tinker", "id_prefix": "job-"}
+    with remote_queue(respond) as queue:
+        first = queue.prefix_changes("jobs", 0, **asked)
+        assert [entry.metadata for entry in first.items] == [{}, {}]
+        second = queue.prefix_changes("jobs", first.sequence, **asked)
+        assert {entry.id: entry.metadata for entry in second.items}["job-1"] == {"seen": "late"}
+
+
+def test_prefix_changes_ask_for_a_bounded_number_of_pages_when_the_same_items_keep_changing(monkeypatch):
+    """The server halves each page for its size, and two items change before each page, so the queue always has
+    more changes. The read asks for one page of the server for each call: it ends, and the next read goes on."""
+    monkeypatch.setattr(client_reads, "READ_PAGE_SIZE", 2)
+    monkeypatch.setattr(client_reads, "PREFIX_FEED_LIMIT", 6)
+    changed = [replace(queued_item(index), id=f"job-{index}", changed_sequence=10 + index) for index in (1, 2)]
+    routes: list[str] = []
+
+    def respond(request):
+        route = request.url.path.rsplit("/", 1)[1]
+        body = json.loads(request.content)
+        routes.append(f"{route}:{body.get('limit')}")
+        assert len(routes) < 20, "the read of the changes does not end"
+        if route == "prefix-state-counts":
+            return httpx.Response(200, json={"counts": {"queued": [len(changed), "job-2", False]}})
+        if body["limit"] > 1:
+            return httpx.Response(413, content=b"response too large")
+        # The two items change again before each page, so the queue always has more changes.
+        newest = max(entry.changed_sequence for entry in changed)
+        changed[:] = [replace(entry, changed_sequence=newest + offset) for offset, entry in enumerate(changed, 1)]
+        return httpx.Response(200, json={"items": [task_response(changed[0])], "has_more": True})
+
+    asked = {"scenario": "scenario", "kind": "training_job:tinker", "id_prefix": "job-"}
+    with remote_queue(respond) as queue:
+        later = queue.prefix_changes("jobs", 11, **asked)
+    assert routes == ["changes:2", "changes:1", "prefix-state-counts:None"]
+    assert (later.count, [entry.id for entry in later.items]) == (2, ["job-1"])
+    assert later.sequence == later.items[0].changed_sequence
+
+
+def test_prefix_changes_read_the_whole_set_when_a_change_of_the_queue_cannot_be_read():
+    stored = [replace(queued_item(index), id=f"job-{index}", changed_sequence=10 + index) for index in (1, 2)]
+    refused: set[str] = set()
+    unavailable: set[str] = set()
+
+    def respond(request):
+        route = request.url.path.rsplit("/", 1)[1]
+        body = json.loads(request.content)
+        if route in unavailable:
+            return httpx.Response(503, content=b"temporarily unavailable")
+        if route in refused:
+            # A change of another item of the queue is larger than any response, or the count fails.
+            return httpx.Response(413, content=b"response too large")
+        if route == "prefix-state-counts":
+            return httpx.Response(200, json={"counts": {"queued": [len(stored), "job-2", False]}})
+        if route == "search":
+            return httpx.Response(200, json={"items": [task_response(entry) for entry in stored], "has_more": False})
+        found = [entry for entry in stored if entry.changed_sequence > body["after_sequence"]]
+        page = [task_response(entry) for entry in found[: body["limit"]]]
+        return httpx.Response(200, json={"items": page, "has_more": len(found) > body["limit"]})
+
+    asked = {"scenario": "scenario", "kind": "training_job:tinker", "id_prefix": "job-"}
+    with remote_queue(respond) as queue:
+        whole = PrefixChanges(2, tuple(stored), 11)
+        for route in ("changes", "prefix-state-counts"):
+            refused.add(route)
+            assert queue.prefix_changes("jobs", 11, **asked) == whole
+            refused.clear()
+        # A route that does not answer after its retries.
+        unavailable.add("changes")
+        assert queue.prefix_changes("jobs", 11, **asked) == whole
+        unavailable.clear()
+        # The first read: no change of the queue is found, so the next read is a first read again.
+        refused.add("changes")
+        assert queue.prefix_changes("jobs", 0, **asked) == PrefixChanges(2, tuple(stored), 0)
 
 
 def test_changes_keeps_the_latest_row_when_an_item_changes_between_pages():
@@ -272,9 +463,7 @@ def test_changes_keeps_the_latest_row_when_an_item_changes_between_pages():
             },
         )
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         found = queue.read_changes("jobs", 1000, limit=202)
     assert found == (*first_page[1:], updated, next_item, last_item)
     assert len({item.id for item in found}) == len(found) == 202
@@ -304,14 +493,57 @@ def test_oversized_pages_shrink_without_skipping_items(action):
             },
         )
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         found = queue.items("jobs") if action == "search" else queue.read_changes("jobs", 1000, limit=200)
     assert found == stored
     assert [body["limit"] for body in requests] == [200, 100, 50, 50]
     start = 0 if action == "search" else 1000
     assert [body["after_sequence"] for body in requests] == [start, start, start, start + 50]
+
+
+def test_a_page_size_that_keeps_failing_is_tried_less_often():
+    stored = tuple(queued_item(sequence) for sequence in range(1, 1001))
+    limits = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        limits.append(body["limit"])
+        if body["limit"] > 50:
+            return httpx.Response(413, content=b"response too large")
+        start = body["after_sequence"]
+        return httpx.Response(
+            200,
+            json={
+                "items": [task_response(item) for item in stored[start : start + body["limit"]]],
+                "has_more": start + body["limit"] < len(stored),
+            },
+        )
+
+    with remote_queue(respond) as queue:
+        assert queue.items("jobs") == stored
+    # Two failures find the size 50. The size 100 is tried again after 2, 4 and 8 more pages.
+    assert limits == [200, 100, *[50] * 2, 100, *[50] * 4, 100, *[50] * 8, 100, *[50] * 6]
+
+
+def test_the_page_size_recovers_after_one_oversized_item():
+    stored = tuple(queued_item(sequence) for sequence in range(1, 1001))
+    limits = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        limits.append(body["limit"])
+        start = body["after_sequence"]
+        page = stored[start : start + body["limit"]]
+        if len(page) > 25 and page[0].created_sequence <= 10:
+            return httpx.Response(413, content=b"response too large")
+        return httpx.Response(
+            200,
+            json={"items": [task_response(item) for item in page], "has_more": start + len(page) < len(stored)},
+        )
+
+    with remote_queue(respond) as queue:
+        assert queue.items("jobs") == stored
+    assert limits == [200, 100, 50, 25, 25, 50, 50, 100, 100, 200, 200, 200, 200]
 
 
 def test_batch_reads_split_oversized_batches_and_keep_repeated_ids_in_input_order():
@@ -334,9 +566,7 @@ def test_batch_reads_split_oversized_batches_and_keep_repeated_ids_in_input_orde
             200, json={"items": [task_response(stored[item_id]) for item_id in batch if item_id in stored]}
         )
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         found = queue.read_items("jobs", item_ids, payload=False)
     assert found == tuple(stored[item_id] for item_id in item_ids if item_id in stored)
     assert [len(batch) for batch in batches[:3]] == [200, 100, 50]
@@ -352,12 +582,7 @@ def test_one_oversized_item_stops_size_retries(action):
         limits.append(len(body["ids"]) if action == "read-batch" else body["limit"])
         return httpx.Response(413, content=b"item too large")
 
-    with (
-        closing(
-            RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-        ) as queue,
-        pytest.raises(RemoteQueueSizeError),
-    ):
+    with remote_queue(respond) as queue, pytest.raises(RemoteQueueSizeError):
         if action == "search":
             queue.items("jobs")
         elif action == "changes":
@@ -383,12 +608,7 @@ def test_invalid_paging_responses_cannot_loop(invalid_page):
             },
         )
 
-    with (
-        closing(
-            RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-        ) as queue,
-        pytest.raises(ValueError),
-    ):
+    with remote_queue(respond) as queue, pytest.raises(ValueError):
         queue.items("jobs")
     assert calls <= 2
 
@@ -401,9 +621,7 @@ def test_a_response_without_has_more_is_one_final_page():
         calls += 1
         return httpx.Response(200, json={"items": [task_response(queued_item(1))]})
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         assert queue.items("jobs") == (queued_item(1),)
     assert calls == 1
 
@@ -420,13 +638,6 @@ def test_a_response_without_has_more_is_one_final_page():
             "/evaluations",
             "operations",
             ["rollout", "template"],
-        ),
-        (
-            "samples",
-            ["record_selection", "make_samples", "generate_tasks"],
-            "/samples/generations",
-            "operations",
-            ["record_selection", "make_samples", "generate_tasks"],
         ),
         (
             "serving",
@@ -446,6 +657,13 @@ def test_a_response_without_has_more_is_one_final_page():
         ("data_sync", ["data_sync"], "/data/syncs", "operations", ["sync"]),
         ("harness_sync", ["harness_sync"], "/harness/imports", "operations", ["import"]),
         ("recipe_rounds", ["recipe_round"], "/recipes/rounds", "operations", ["run"]),
+        (
+            "recipe_rounds",
+            ["recipe_round_isolated", "recipe_round"],
+            "/recipes/rounds",
+            "operations",
+            ["run_isolated", "run"],
+        ),
         ("scenario_deletes", ["scenario_delete"], "/scenarios/deletions", "operations", ["delete"]),
     ],
 )
@@ -456,9 +674,7 @@ def test_claims_name_domain_resources_and_business_operations(queue_name, kinds,
         requests.append((request.method, request.url.path, json.loads(request.content)))
         return httpx.Response(200, json={"assignments": []})
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         assert queue.take(queue_name, "worker-1", kinds, run_scope="example-run") is None
     assert requests == [
         (
@@ -476,12 +692,17 @@ def test_claims_name_domain_resources_and_business_operations(queue_name, kinds,
     ]
 
 
+def test_the_default_operation_of_a_collection_is_not_sent():
+    """A data service of a release that knew one operation refuses a body that names it."""
+    rounds = RESOURCES["recipe_rounds"]
+    fields = {"item_id": "item", "serial_key": None, "available_at": None, "max_attempts": 3}
+    ordinary = rounds.submission("recipe_round", "s", {"round": 0}, **fields)
+    assert ordinary == {"round": 0, "scenario": "s", "round_id": "item", "max_attempts": 3}
+    isolated = rounds.submission("recipe_round_isolated", "s", {"round": 0}, **fields)
+    assert isolated == {**ordinary, "operation": "run_isolated"}
+
+
 def test_remote_take_and_fail_forward_fair_group_and_retry_options():
-    import time
-    from dataclasses import replace
-
-    from reef.core.http.data import task_incarnation, utc_time
-
     requests = []
     item = replace(
         queued_item(1),
@@ -514,9 +735,7 @@ def test_remote_take_and_fail_forward_fair_group_and_retry_options():
             )
         return httpx.Response(200, json=task_response(item))
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         claimed = queue.take("jobs", "worker-1", ["training_job:tinker"], fair_group="id_prefix")
         assert claimed is not None
         queue.fail(
@@ -582,9 +801,7 @@ def test_job_submission_progress_and_completion_have_domain_request_bodies():
             return httpx.Response(200, json=task_response(finished))
         pytest.fail(f"unexpected endpoint {path}")
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         work = NewWork("jobs", queued.id, queued.scenario, queued.kind, payload, serial_key=queued.serial_key)
         assert queue.append(work) == queued
         assert queue.take("jobs", "worker-1", [queued.kind]) == assigned
@@ -629,9 +846,7 @@ def test_coalesced_sync_submission_uses_a_domain_body_without_a_task_id_or_mode(
         requests.append((request.url.path, json.loads(request.content)))
         return httpx.Response(202, json=task_response(stored))
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         assert (
             queue.request("data_sync", "scenario", "data_sync", "sync:scenario", stored.payload, available_at=1)
             == stored
@@ -659,9 +874,7 @@ def test_maintenance_uses_resource_paths_and_bulk_cancellation_uses_ids():
             200, json={"items": []} if request.url.path.endswith("requeue-expired") else {"count": 2}
         )
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         assert (
             queue.maintenance.delete_final(finished_before=0, keep={"jobs": ["job-1"], "evaluations": ["rollout-1"]})
             == 2
@@ -685,9 +898,7 @@ def test_unregistered_queues_have_no_generic_http_fallback():
     def unexpected(request):
         pytest.fail("unregistered resources must not reach HTTP")
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(unexpected))
-    ) as queue:
+    with remote_queue(unexpected) as queue:
         with pytest.raises(ValueError, match="registered domain resource"):
             queue.read("unknown", "item-1")
         with pytest.raises(ValueError, match="registered domain resource"):
@@ -720,9 +931,7 @@ def test_metadata_retry_preserves_concurrent_edits_and_resource_identity(race):
             return httpx.Response(409, json={"error": {"code": "revision_conflict", "message": "revision changed"}})
         return httpx.Response(200, json=task_response(replace(original, metadata={"asked_at": 100})))
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         if race == "claimed":
             result = queue.write_metadata(original.queue, original.id, "asked_at", 100)
             assert result.metadata == {"asked_at": 100}
@@ -746,23 +955,115 @@ def test_local_data_service_allows_plaintext_for_loopback(host):
         assert queue.http.base_url.startswith("http://")
 
 
-def test_search_sends_the_requested_cursor_and_limit():
-    stored = (queued_item(1), queued_item(2))
-    requests = []
+def test_read_pages_recovers_page_size_and_read_changes_forwards_payload_flag():
+    limits: list[int] = []
+    change_bodies: list[dict[str, object]] = []
+    retried = False
+
+    def respond(request):
+        nonlocal retried
+        body = json.loads(request.content)
+        if request.url.path.endswith("/changes"):
+            change_bodies.append(body)
+            return httpx.Response(200, json={"items": [], "has_more": False})
+        limits.append(body["limit"])
+        if not retried:
+            retried = True
+            raise RemoteQueueSizeError("too large")
+        after = body["after_sequence"]
+        if after == 0:
+            return httpx.Response(200, json={"items": [task_response(queued_item(1))], "has_more": True})
+        if after == 1:
+            return httpx.Response(200, json={"items": [task_response(queued_item(2))], "has_more": True})
+        return httpx.Response(200, json={"items": [task_response(queued_item(3))], "has_more": False})
+
+    with remote_queue(respond) as queue:
+        found = queue.read_pages("jobs", "search", {"scenario": "scenario"}, after_sequence=0)
+        queue.read_changes("jobs", 0, payload=True)
+        queue.read_changes("jobs", 0, payload=False)
+
+    assert [item.id for item in found] == ["job-1", "job-2", "job-3"]
+    assert limits == [200, 100, 100, 200]
+    assert change_bodies == [
+        {"after_sequence": 0, "limit": 200},
+        {"payload": False, "after_sequence": 0, "limit": 200},
+    ]
+
+
+def test_remote_work_logs_and_leased_write_metadata_skip_get_and_cancel_in_one_request():
+    from reef.core.work.queue import WorkLogLine
+
+    requests: list[tuple[str, str]] = []
+    leased = replace(
+        queued_item(1),
+        state="assigned",
+        worker_id="worker-1",
+        attempt_count=1,
+        lease_expires_at=time.time() + 60.0,
+    )
+    leased_response = {
+        **task_response(leased),
+        "lease": {"incarnation": task_incarnation(leased), "attempt": 1, "worker_id": "worker-1", "token": "tok-1"},
+    }
+
+    def respond(request):
+        requests.append((request.method, request.url.path))
+        if request.url.path.endswith("/claim"):
+            return httpx.Response(200, json={"item": leased_response})
+        if request.url.path.endswith("/logs"):
+            return httpx.Response(200, json={"ok": True})
+        if request.url.path.endswith("/metadata"):
+            return httpx.Response(200, json=leased_response)
+        if request.url.path.endswith("/cancel-batch"):
+            return httpx.Response(200, json={"count": len(json.loads(request.content)["ids"])})
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    with remote_queue(respond) as queue:
+        claimed = queue.response_item(leased_response)
+        queue.logs.append(
+            claimed.queue,
+            claimed.id,
+            claimed.attempt_count,
+            [WorkLogLine(0, 1.0, "INFO", "test", "hello")],
+            created_sequence=claimed.created_sequence,
+        )
+        queue.write_metadata(claimed.queue, claimed.id, "k", "v", lease=claimed)
+        cancelled = queue.cancel_items("jobs", [f"job-{index}" for index in range(205)], "stop")
+
+    assert cancelled == 205
+    assert ("GET", "/internal/v1/training/jobs/job-1") not in requests
+    assert requests == [
+        ("POST", "/internal/v1/training/jobs/job-1/logs"),
+        ("POST", "/internal/v1/training/jobs/job-1/metadata"),
+        ("POST", "/internal/v1/training/jobs/cancel-batch"),
+    ]
+
+
+def test_read_changes_falls_back_when_server_rejects_payload_field():
+    bodies: list[dict[str, object]] = []
+    empty_item = queued_item(1)
+    nonempty_item = replace(queued_item(2), payload={"prompt": "hello"})
 
     def respond(request):
         body = json.loads(request.content)
-        requests.append((request.url.path, body))
+        bodies.append(body)
+        if "payload" in body:
+            return httpx.Response(400, json={"error": {"code": "bad_request", "message": "unexpected field: payload"}})
         return httpx.Response(
-            200,
-            json={"items": [task_response(item) for item in stored], "has_more": False},
+            200, json={"items": [task_response(empty_item), task_response(nonempty_item)], "has_more": False}
         )
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
-        found = queue.read_pages("jobs", "search", {"scenario": "scenario"}, after_sequence=0, limit=10)
-    assert found == stored
-    assert requests == [
-        ("/internal/v1/training/jobs/search", {"scenario": "scenario", "after_sequence": 0, "limit": 10})
+    with remote_queue(respond) as queue:
+        first = queue.read_changes("jobs", 0, payload=False)
+        second = queue.read_changes("jobs", 0, payload=False)
+        with_payload = queue.read_changes("jobs", 0, payload=True)
+
+    assert [(item.id, item.payload) for item in first] == [("job-1", {}), ("job-2", {})]
+    assert [(item.id, item.payload) for item in second] == [("job-1", {}), ("job-2", {})]
+    assert [(item.id, item.payload) for item in with_payload] == [("job-1", {}), ("job-2", {"prompt": "hello"})]
+    assert bodies == [
+        {"payload": False, "after_sequence": 0, "limit": 200},
+        {"after_sequence": 0, "limit": 200},
+        {"after_sequence": 0, "limit": 200},
+        {"after_sequence": 0, "limit": 200},
     ]

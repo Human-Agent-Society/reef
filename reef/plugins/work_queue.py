@@ -2,7 +2,8 @@
 
 The services of Reef talk only through queues: one service appends a work item, and a worker of another service takes
 it, runs it and writes its result. ``WorkQueue`` is Reef's store of the queues, in SQLite or PostgreSQL
-(``storage.coordination_backend``); a deployment's service appends and reads items through it. Its part ``logs``
+(``storage.coordination_backend``); a deployment's service appends and reads items through it, and
+reads the number of open items of a queue in all scenarios (``WorkQueue.backlog``). Its part ``logs``
 (``WorkLogs``) keeps the log lines of the attempts, and its part ``maintenance`` (``WorkMaintenance``) returns expired
 work and deletes old final items. Implement a
 ``QueueWorker`` to take the items of some kinds of one queue. Each payload, result and progress entry is a
@@ -12,6 +13,7 @@ The base classes of this kind: ``QueueWorker``.
 """
 
 from reef.control.operations.data_transfer import transfer_json
+from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.messages import Message
@@ -29,7 +31,6 @@ from reef.core.work.evaluation import (
 from reef.core.work.inference import StartupReport
 from reef.core.work.jobs import JobPayload, JobRequestSummary
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
-from reef.core.work.samples import SampleWork, SetToMake
 from reef.data.worker import DataWorker
 from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.evaluation.service.worker import EvaluationRolloutWorker
@@ -44,6 +45,8 @@ from reef.execution.workers import (
 )
 from reef.storage.coordination.store import instance_id
 from reef.storage.coordination.work_queue import (
+    PrefixChanges,
+    WorkBacklog,
     WorkConflictError,
     WorkLeaseLostError,
     WorkLogs,
@@ -78,16 +81,17 @@ __all__ = [
     "Message",
     "NewWork",
     "PostgresDataStore",
+    "PrefixChanges",
     "QueueWorker",
     "RolloutResult",
+    "RoundTrialWorker",
     "SQLiteDataStore",
-    "SampleWork",
     "ServiceWorker",
-    "SetToMake",
     "StartupReport",
     "TaskTemplateWorker",
     "TrainingJob",
     "TrainingRequest",
+    "WorkBacklog",
     "WorkConflictError",
     "WorkItem",
     "WorkLeaseLostError",

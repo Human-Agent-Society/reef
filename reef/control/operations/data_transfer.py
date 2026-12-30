@@ -15,10 +15,10 @@ a scenario.
   far, to the progress of its work item. It checks and stores the items as an upload does. A check that only the
   store makes, such as a conflict with a stored item, stops pass 2 and keeps the items of its earlier transactions.
   The import asks control to sync the scenarios without waiting.
-- An export (``data_export``) writes the items that the request names, or that match its ``kind`` and ``scenario``,
-  to a tar.gz at a URI (``ArchiveWriters``). The archive holds ``manifest.jsonl``, one line ``{id, kind, metadata,
-  path}`` for each item, and each item at its ``path``: ``items/<n>.json`` for the content of a trajectory or a
-  record, ``items/<n>/`` for the files of a task.
+- An export (``data_export``) writes the items that the request names, those in its ``set``, or those that match its
+  ``kind`` and ``scenario``, to a tar.gz at a URI (``ArchiveWriters``). The archive holds ``manifest.jsonl``, one line
+  ``{id, kind, metadata, path}`` for each item, and each item at its ``path``: ``items/<n>.json`` for the content of a
+  trajectory or a record, ``items/<n>/`` for the files of a task.
 - The archive of one item (``item_archive``) is the tar.gz of a task's files, or the JSON content of another item.
 """
 
@@ -34,18 +34,15 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import batched
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from reef.artifact.sources import ArtifactSources
 from reef.control.data_access import DataAccess
-from reef.control.operations.data import (
-    MAX_ITEMS_PER_CREATE,
-    create_task_directories,
-    create_trajectory_items,
-    jsonl_trajectories,
-)
+from reef.control.operations.data import MAX_ITEMS_PER_CREATE, create_trajectory_items, jsonl_trajectories
+from reef.control.operations.data_tasks import create_task_directories
 from reef.core.http.public import TRANSFER_KINDS
 from reef.core.work.data import (
     DATA_EXPORT_KIND_CONTRACT,
@@ -62,20 +59,24 @@ from reef.core.work.data import (
 from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue
 from reef.storage.data.items import ItemNotFoundError, StoredItem
+from reef.storage.data.queries import ItemFilter
 
 #: The files of trajectories that an import reads at the root of its URI: JSON Lines, and gzip JSON Lines.
 TRAJECTORY_FILE_SUFFIXES = (".jsonl", ".jsonl.gz")
 #: An import ends a transaction at ``MAX_ITEMS_PER_CREATE`` items, or at the line that brings its lines to this
 #: many characters.
 MAX_IMPORT_BATCH_CHARACTERS = 32 * 1024 * 1024
+#: The items of an export by ID that ``run_export`` reads at a time. It holds them, and the item that it wrote last.
+#: Each item holds its whole content, so the items of a full request can be larger than the memory of the worker.
+EXPORT_READ_ITEMS = 16
 
 
 def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     """Check the request ``body`` of an import or an export of ``owner`` and queue it; return its status.
 
-    An import body is ``{uri, metadata}`` (``DataImportRequest``); an export body is ``{uri}`` with either ``ids``
-    or the query fields ``kind`` and ``scenario`` (``DataExportRequest``). Raise ``ValueError`` for another owner
-    name or body.
+    An import body is ``{uri, metadata, set_instances?}`` (``DataImportRequest``); an export body is ``{uri}`` with
+    ``ids``, ``set``, or the query fields ``kind`` and ``scenario`` (``DataExportRequest``). Raise ``ValueError`` for
+    another owner name or body.
     """
     check_owner(owner)
     kind = TRANSFER_KINDS[segment]
@@ -140,8 +141,10 @@ def run_import(
     item, another refusal of ``create_trajectory_items``, or an error of ``report_stored`` stops it there and keeps
     the items of the earlier transactions. The batches are the same in each run over the same files, and storing an
     item again with the same content changes nothing, so a run again stores only what an earlier run did not.
+    With ``request.set_instances``, each transaction checks the expected set instances (``store_items``): a
+    ``SetRevisionConflictError`` stops the import in the same way.
     """
-    owner, uri, metadata = request.owner, request.uri, request.metadata
+    owner, uri, metadata, set_instances = request.owner, request.uri, request.metadata, request.set_instances
     with tempfile.TemporaryDirectory(prefix="reef-data-import-") as work:
         root = Path(work) / "files"
         root.mkdir()
@@ -160,7 +163,7 @@ def run_import(
                 if not name:
                     raise ValueError(f"{uri} holds one task, and its path names no directory to name it after")
                 directories = [root.rename(Path(work) / name)]
-            create_task_directories(data, owner, directories, metadata, wait=False)
+            create_task_directories(data, owner, directories, metadata, set_instances=set_instances, wait=False)
             return ItemCount(len(directories))
         files = sorted(path for path in root.iterdir() if path.name.endswith(TRAJECTORY_FILE_SUFFIXES))
         if not files:
@@ -169,7 +172,7 @@ def run_import(
         deque(trajectory_batches(files), maxlen=0)
         stored = 0
         for batch in trajectory_batches(files):
-            create_trajectory_items(data, owner, batch, metadata, wait=False)
+            create_trajectory_items(data, owner, batch, metadata, set_instances=set_instances, wait=False)
             stored += len(batch)
             report_stored(stored)
         return ItemCount(stored)
@@ -212,25 +215,35 @@ def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportReq
     """Write the items that ``request`` selects to a tar.gz at ``request.uri``; return what it wrote."""
     store = data.require_store()
     owner = request.owner
-    items: list[StoredItem] = []
-    if request.ids is not None:
-        for item_id in request.ids:
-            item = store.read(owner, item_id)
-            if item is None:
-                raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
-            items.append(item)
-    else:
+
+    def selected_items() -> Iterator[StoredItem]:
+        if request.ids is not None:
+            for batch in batched(request.ids, EXPORT_READ_ITEMS):
+                found = {item.item_id: item for item in store.read_many(owner, list(batch))}
+                for item_id in batch:
+                    item = found.get(item_id)
+                    if item is None:
+                        raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
+                    yield item
+                # The next read must not hold this batch beside its own.
+                found.clear()
+            return
+        if request.set is None:
+            exported = ItemFilter(kind=request.kind, scenario=request.scenario)
+        elif request.set.kind == "benchmark":
+            exported = ItemFilter(benchmark=request.set.name)
+        else:
+            exported = ItemFilter(trajectory_set=request.set.name)
         after = 0
-        while page := store.query(
-            owner, kind=request.kind, scenario=request.scenario, after=after, limit=MAX_QUERY_LIMIT
-        ):
-            items.extend(page)
+        while page := store.query(owner, exported, after=after, limit=MAX_QUERY_LIMIT):
+            yield from page
             after = page[-1].sequence
+
     with tempfile.TemporaryDirectory(prefix="reef-data-export-") as work:
         archive = Path(work) / "export.tar.gz"
+        lines: list[str] = []
         with tarfile.open(archive, "w:gz") as tar:
-            lines = []
-            for index, item in enumerate(items):
+            for index, item in enumerate(selected_items()):
                 if item.kind == "task":
                     path = f"items/{index}"
                     tar.add(store.task_path(item), arcname=path)
@@ -246,20 +259,24 @@ def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportReq
             add_bytes(tar, "manifest.jsonl", ("\n".join(lines) + "\n" if lines else "").encode())
         size = archive.stat().st_size
         writers.write(request.uri, archive)
-    return ExportResult(len(items), size)
+    return ExportResult(len(lines), size)
 
 
-def item_archive(data: DataAccess, owner: str, item_id: str, directory: Path) -> tuple[Path, str]:
+def item_archive(
+    data: DataAccess, owner: str, item_id: str, directory: Path, *, name: str | None = None, reference: bool = False
+) -> tuple[Path, str]:
     """Write the archive of the item ``item_id`` of ``owner`` into ``directory``; return its file and media type.
 
-    A task's archive is the tar.gz of its files under its name; another item's is its content as JSON. Raise
+    A task's archive is the tar.gz of its files under its name; another item's is its content as JSON. ``name`` is
+    None for the last part of the ID, or another name of the file and of the task's directory. Raise
     ``ItemNotFoundError`` for an unknown ID.
     """
     store = data.require_store()
-    item = store.read(owner, item_id)
+    item = store.read_reference(owner, item_id) if reference else store.read(owner, item_id)
     if item is None:
         raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
-    name = item_id.rsplit("/", 1)[-1]
+    if name is None:
+        name = item_id.rsplit("/", 1)[-1]
     if item.kind == "task":
         archive = directory / f"{name}.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:

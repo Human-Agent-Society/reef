@@ -52,7 +52,6 @@ ENGINE_SETTINGS = (
     ("inference_remote", "inference.remote"),
     ("inference_handler_factory", "inference.handler-factory"),
     ("inference_handler_config", "inference.handler-config"),
-    ("inference_prefix_sharing", "inference.prefix-sharing"),
 )
 
 
@@ -72,6 +71,8 @@ def configured_engine_settings(settings: ServiceSettings) -> list[str]:
     configured = [name for key, name in ENGINE_SETTINGS if values[key] not in (None, {}, False)]
     if settings.inference_max_loaded_adapters != 1:
         configured.append("inference.max-loaded-adapters")
+    if settings.inference_prefix_sharing is not None:
+        configured.append("inference.prefix-sharing")
     return configured
 
 
@@ -294,7 +295,7 @@ def serving_runtime_config(
         "tensor_parallel_size": profile.tensor_parallel_size,
         "options": dict(profile.options),
         "adapter_capacity": settings.inference_max_loaded_adapters,
-        "prefix_sharing": settings.inference_prefix_sharing,
+        "prefix_sharing": True if settings.inference_prefix_sharing is None else settings.inference_prefix_sharing,
         "executor": rollout.backend,
         "executor_options": dict(rollout.options),
         "inference_timeout_s": settings.inference_timeout_s,

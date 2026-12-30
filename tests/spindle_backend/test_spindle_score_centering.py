@@ -20,11 +20,11 @@ from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.train.objectives import TrainingSignal
 from reef.train.spindle_backend.component import SpindleFullTrainingComponent
-from reef.train.spindle_backend.launch import spindle_full_settings
 from reef.train.spindle_backend.settings import SpindleFullSettings
 from reef.train.step_scheduling import StepScheduling
-from reef.train.task_rollouts import ChatEndpoint, RolloutTokens, TaskJobRollouts
+from reef.train.task_rollouts import ROLLOUT_ID_HEADER, ChatEndpoint, RolloutTokens, TaskJobRollouts
 from reef.train.tinker_backend import component as component_module
+from reef.train.tinker_backend.launch import service_settings
 from reef.train.tinker_backend.objectives.base import MatrixInput, TokenRow
 from reef.train.tinker_backend.objectives.losses import (
     UNTRAINED_LOGPROB,
@@ -102,7 +102,7 @@ def spindle(tmp_path, **options: object) -> SpindleFullSettings:
 @pytest.mark.unit
 def test_the_option_is_off_by_default_and_parses_from_training_options(tmp_path):
     assert spindle(tmp_path).score_centering_settings is None
-    parsed = spindle_full_settings(
+    parsed = service_settings(
         {
             "state-dir": str(tmp_path / "state"),
             "base-url": SPINDLE,
@@ -112,7 +112,8 @@ def test_the_option_is_off_by_default_and_parses_from_training_options(tmp_path)
             "score-centering-top-k": "64",
             "score-centering-weight-low": "0",
             "score-centering-weight-high": "2",
-        }
+        },
+        SpindleFullSettings,
     )
     assert parsed.score_centering_settings == ScoreCentering(64, 1e-6, 0.0, 2.0)
 
@@ -130,7 +131,7 @@ def test_the_option_is_off_by_default_and_parses_from_training_options(tmp_path)
 def test_invalid_score_centering_values_are_refused_even_when_it_is_off(tmp_path, options, message):
     values = {"state-dir": str(tmp_path / "state"), "base-url": SPINDLE, "base": BASE, "release-repo": RELEASES}
     with pytest.raises(DeployConfigError, match=message):
-        spindle_full_settings({**values, **options})
+        service_settings({**values, **options}, SpindleFullSettings)
 
 
 @pytest.mark.unit
@@ -205,7 +206,9 @@ class TopkSampler(TinkerSampler):
 
 def chat(endpoint, **sampling: object):
     body = json.dumps({"messages": [{"role": "user", "content": "hi"}], **sampling})
-    request = urllib.request.Request(f"{endpoint.url}/v1/chat/completions", data=body.encode(), method="POST")
+    request = urllib.request.Request(
+        f"{endpoint.url}/v1/chat/completions", data=body.encode(), headers={ROLLOUT_ID_HEADER: "r1"}, method="POST"
+    )
     with urllib.request.urlopen(request, timeout=10) as response:
         return json.loads(response.read())
 
@@ -216,10 +219,14 @@ def test_the_rollout_chat_records_the_sampler_head_at_temperature_one_only():
     with ChatEndpoint(
         SamplerChat(sampler, None, model=MODEL, runtime_load_id="tinker:base", topk_logprobs=2)
     ) as endpoint:
-        training = chat(endpoint, temperature=1.0)["training"]
+        endpoint.captures.open("r1")
+        completion = chat(endpoint, temperature=1.0)
         with pytest.raises(urllib.error.HTTPError) as refused:
             chat(endpoint, temperature=0.7)
 
+    captures = endpoint.captures.close("r1")
+    assert list(captures) == [completion["id"]] and "training" not in completion
+    training = captures[completion["id"]]
     assert sampler.widths == [2]
     assert (training["topk_indices"], training["topk_log_probs"]) == ([[7, 3]], [[-0.1, -2.5]])
     assert refused.value.code == 400

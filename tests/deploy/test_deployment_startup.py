@@ -4,12 +4,12 @@ import os
 import signal
 import subprocess
 import sys
-import time
 from contextlib import suppress
 from pathlib import Path
 
 import pytest
 import yaml
+from tests.support.polling import WAIT_SECONDS, wait_until
 
 from reef.cli import main as cli_main
 from reef.deploy import orchestrator
@@ -47,7 +47,7 @@ def test_startup_failure_reports_reason_and_logs_then_stops_processes(
     config_path = tmp_path / "stack.yaml"
     _write_stack(config_path, run_dir)
     services = [
-        {"name": "model", "command": command, "ready": "false", "ready_timeout": 1},
+        {"name": "model", "command": command, "ready": "false", "ready_timeout": 3},
         {
             "name": "api",
             "command": [sys.executable, "-c", "raise RuntimeError('must not start')"],
@@ -67,7 +67,7 @@ def test_startup_failure_reports_reason_and_logs_then_stops_processes(
     if failure == "exit":
         assert "exit code 7" in output.err
     elif failure == "timeout":
-        assert "did not become ready within 1s" in output.err
+        assert "did not become ready within 3s" in output.err
     else:
         assert "missing-program" in output.err
     if failure != "missing-command":
@@ -87,8 +87,10 @@ def test_sigterm_during_startup_stops_the_reef_server_process(tmp_path: Path) ->
             "command": [
                 sys.executable,
                 "-c",
-                "import os,time; from pathlib import Path; "
-                f"Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(120)",
+                (
+                    "import os,time; from pathlib import Path; "
+                    f"Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(120)"
+                ),
             ],
             "ready": "false",
             "ready_timeout": 60,
@@ -113,13 +115,10 @@ def test_sigterm_during_startup_stops_the_reef_server_process(tmp_path: Path) ->
     )
     try:
         # write_text makes the file before it writes the PID: wait for the PID, not for the file.
-        deadline = time.monotonic() + 10
-        while not (pid_file.exists() and pid_file.read_text()):
-            assert process.poll() is None
-            assert time.monotonic() < deadline
-            time.sleep(0.01)
+        wait_until(lambda: process.poll() is not None or (pid_file.exists() and bool(pid_file.read_text())))
+        assert process.poll() is None
         process.terminate()
-        _, stderr = process.communicate(timeout=10)
+        _, stderr = process.communicate(timeout=WAIT_SECONDS)
         assert process.returncode == 0, stderr
         assert "Traceback" not in stderr
         with pytest.raises(ProcessLookupError):

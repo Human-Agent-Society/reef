@@ -33,7 +33,12 @@ export TTTD_STATE_DIR="$PWD/work/$TTTD_TASK"
 export REEF_INFERENCE_HOST=$(hostname -I | awk '{print $1}')
 mkdir -p "$TTTD_STATE_DIR"
 
-# Download the model on first run (recipe.yaml names it at work/model).
+# The service token. Reef listens on every address, because the containers of the recipe's rounds call it, so the
+# token is random. A restart reads the same one.
+[ -s "$TTTD_STATE_DIR/token" ] || (umask 077 && openssl rand -hex 32 > "$TTTD_STATE_DIR/token")
+export REEF_TOKEN="$(cat "$TTTD_STATE_DIR/token")"
+
+# Download the model on first run.
 if [ ! -f work/model/config.json ]; then
     huggingface-cli download Qwen/Qwen3-8B --local-dir work/model
 fi
@@ -60,8 +65,8 @@ while ! curl -sf http://127.0.0.1:8900/healthz > /dev/null; do
     sleep 5
 done
 
-# The task's scenario (harness/harbor_agent.py names it) runs the TTT-Discover recipe. The token is serve.yaml's.
-python3 -m reef scenario mount "tttd-${TTTD_TASK//_/-}" "$PWD/recipe.yaml" --token reef-local
+# The task's scenario (harness/harbor_agent.py names it) runs the TTT-Discover recipe directory.
+python3 ../start_recipe.py "tttd-${TTTD_TASK//_/-}" --model "$PWD/work/model" --config config.json
 
 # Run the learning loop.
 python3 run.py

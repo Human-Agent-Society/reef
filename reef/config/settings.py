@@ -1,53 +1,42 @@
 """The typed settings of a Reef server, the process that runs the services, and the settings that derive from them.
 
 ``ServiceSettings`` holds the HTTP, storage and shared runtime settings that app assembly reads.
-``service_config_arguments`` derives the public settings of the ``reef`` section from its fields, and
-``service_owned_keys`` names the keys of that section that the service reads. ``reef.config.parsing``
-reads a deployment configuration into a ``ServiceSettings``.
+``service_config_arguments`` derives the public settings of the ``reef`` section from its fields.
+``reef.config.parsing`` reads a deployment configuration into a ``ServiceSettings``.
 """
 
 from __future__ import annotations
 
-import dataclasses
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
-from urllib.parse import urlsplit
 
-from reef.artifact.backend import ArtifactBackend
-from reef.artifact.sources import ArtifactSourceReader
-from reef.config.recipe_settings import recipe_config_arguments
+from reef.config.service_sections import (
+    DataSection,
+    EvaluationSection,
+    InferenceSection,
+    ObservabilitySection,
+    ServerSection,
+    StorageSection,
+    TeacherSection,
+    TrainingSection,
+)
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
-from reef.control.recipe.host import RECIPE_HOSTS, RecipeHost
-from reef.control.recipe.sources import RECIPE_SOURCES, RecipeSources
-from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.core.config import ConfigArgument, config_arguments, config_metadata, config_option
-from reef.evaluation.service.task_templates import TaskTemplateBuilder
-from reef.evaluation.service.trials import TrialObserver
-from reef.evaluation.service.worker import ON_STOP_CHOICES, check_finish_timeout
-from reef.execution.sandbox.task_environment import checked_task_environment
 from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS
-from reef.storage.data.segments import SegmentStore
-from reef.storage.data.tasks import TaskFileStore
-from reef.storage.scenario.data_service import DataServiceCredentials
-from reef.storage.scenario.records import RecordRetention
-from reef.storage.sql.setup import postgres_url, validate_postgres_schema
-from reef.train.manager import TrainingManager
 
 
 @dataclass(frozen=True)
 class ServiceSettings:
-    """The Reef server's settings, translated from a deployment file. The recipe of a scenario is not here: a
-    recipe file gives it (``RecipeSettings``).
+    """The Reef server's settings, translated from a deployment file.
 
     ``routing_manifest`` is None, which turns routing off, or a non-empty manifest path; the public reader
     takes a blank value as not supplied, and nothing checks the file when the value is made.
     ``routing_deployment`` holds the router's settings; loading a configuration parses and checks
     them even when routing is off, but only a routed deployment acts on them. Starting managed routing also
-    needs a deployment ID, a record-only recipe and a loopback host; the controller and app assembly check
+    needs a deployment ID, a deployment that trains nothing and a loopback host; the controller and app assembly check
     those when they start, not here.
     """
 
@@ -75,10 +64,10 @@ class ServiceSettings:
         None,
         public_path=("reef", "served_url"),
         help=(
-            "URL at which a composite recipe's own evaluation calls reach the model routes (default: the "
-            "bind address, loopback for a wildcard). Set it to the inference service's address in a split "
-            "deployment, or when the tasks run on another host. The src script of a recipe run's round calls the "
-            "model that its scenario serves at this URL too (default: reef.recipe_api_url). Other recipes ignore it."
+            "URL at which the src script of a recipe run's round calls the model that its scenario serves "
+            "(default: reef.recipe-api-url). Set it to the inference service's address in a split deployment. A "
+            "harness training job calls the served model there too (default: the bind address, loopback for a "
+            "wildcard)."
         ),
     )
     harness_inference_url: str | None = config_option(
@@ -195,16 +184,17 @@ class ServiceSettings:
         help=(
             "Adapters the serving engines keep resident when the snapshots are PEFT adapters. Set at "
             "least the number of training scenarios; one more lets a new adapter load beside the "
-            "served one."
+            "served one, without a pause of generation."
         ),
     )
-    inference_prefix_sharing: bool = config_option(
-        False,
+    inference_prefix_sharing: bool | None = config_option(
+        None,
         public_path=("inference", "prefix_sharing"),
         help=(
-            "Share the engines' prefix cache among requests on the same snapshot; false turns the"
-            " prefix cache off. The engines finish their requests and clear the cache before each"
-            " snapshot load."
+            "Share the engines' prefix cache among requests on the same snapshot. Default: true for serving"
+            " engines; false turns the prefix cache off. The engines finish their requests and clear the cache"
+            " before each load that pauses them. An adapter that loads beside the others keeps the cache, which holds"
+            " the prefixes of each adapter apart."
         ),
     )
     teacher_model_path: str | None = config_option(
@@ -252,32 +242,54 @@ class ServiceSettings:
             public_path=("training", "options"),
         ),
     )
-    #: The OpenAI-compatible provider that no-update recipes proxy to (no ``/v1`` suffix) and its credential. The
-    #: Reef server forwards each request to it, under the model that the request's scenario names.
+    #: The OpenAI-compatible provider (no ``/v1`` suffix) that a deployment without engines uses, and its
+    #: credential. The Reef server forwards each request to it, under the model that the request's scenario names.
     upstream_url: str | None = config_option(
         None, public_path=("inference", "upstream_url"), help="Upstream provider base URL, without the /v1 suffix."
     )
     upstream_api_key: str | None = config_option(
         None, public_path=("inference", "upstream_api_key"), help="Upstream provider credential."
     )
-    #: The provider's API dialect: ``openai`` (default), ``responses``, or ``anthropic``.
+    #: The provider's primary API dialect: ``openai`` (default), ``responses``, or ``anthropic``.
     upstream_api: str = config_option(
         "openai",
         public_path=("inference", "upstream_api"),
         help=(
-            "Provider API dialect: openai (Chat Completions), responses (OpenAI Responses) or "
-            "anthropic (Anthropic Messages)."
+            "The API in which Reef calls the provider itself: openai (Chat Completions), responses (OpenAI "
+            "Responses) or anthropic (Anthropic Messages). With inference.upstream-apis, it is an entry of that list: "
+            "by default openai when the list has it, else the first entry."
+        ),
+    )
+    #: All provider API dialects served by the upstream endpoint, in preference order (must include ``upstream_api``).
+    upstream_apis: tuple[str, ...] = config_option(
+        (),
+        public_path=("inference", "upstream_apis"),
+        help=(
+            "The APIs that the provider answers, as a JSON/YAML list (openai, responses, anthropic). "
+            "With openai in the list, Reef converts calls in the other dialects to it."
         ),
     )
     inference_timeout_s: float = config_option(
         300.0, public_path=("inference", "timeout_s"), help="Inference request timeout in seconds; a positive number."
+    )
+    #: The models outside Reef that scripts call by name (``reef.inference.named_models``): name to model entry.
+    inference_models: Mapping[str, Any] = config_option(
+        default_factory=dict,
+        public_path=("inference", "models"),
+        help=(
+            "Models outside Reef by name: url, model, optional api (openai, responses or anthropic), timeout-s, "
+            "api-key or api-key-env, and metadata. The src script of each recipe round, of every scenario, can call "
+            "them, and Reef adds the key. They are not the models of harness.models. A name has letters, digits, "
+            "'_' and '-', and starts with a letter or a digit. The names active and served are refused."
+        ),
     )
     inference_connection_limit: int | None = config_option(
         None,
         public_path=("inference", "connection_limit"),
         help=(
             "Most provider connections in use at once in one connection pool; a positive integer. An inference "
-            "service has one pool for its model routes and, with a routing manifest, one for routed calls. Idle "
+            "service has one pool for its model routes and, with a routing manifest, one for routed calls. The "
+            "calls to inference.models have a pool of their own without a limit. Idle "
             "connections do not count. A call waits for a free connection within its own timeout. Default: no limit."
         ),
     )
@@ -297,15 +309,6 @@ class ServiceSettings:
             "The training jobs that one process of the training service runs at once for each "
             "training component. Jobs of one scenario run together only on a component that allows "
             "it, such as Tinker."
-        ),
-    )
-    #: Unset, or a ``TrainingManager`` plugin: ``package.module:ClassName`` or module and config.
-    training_manager: str | Mapping[str, Any] | None = config_option(
-        None,
-        public_path=("training", "manager"),
-        help=(
-            "A TrainingManager plugin reference: it decides what the scenarios in auto mode train. "
-            "Unset: a scenario in auto mode starts a job when job_samples untrained samples wait."
         ),
     )
     inference_handler_factory: str | None = config_option(
@@ -378,23 +381,23 @@ class ServiceSettings:
             "harness tree on docker. Other environments do not use it."
         ),
     )
-    #: The provider of the sandboxes of Harbor task trials, which the evaluations and the generator run: a
+    #: The provider of the sandboxes of Harbor task trials, which the evaluations and the recipe rounds run: a
     #: ``PROBED_TASK_ENVIRONMENTS`` name. An evaluation request that names no provider takes it.
     task_sandbox_provider: str = config_option(
         "docker",
         public_path=("sandbox", "tasks", "provider"),
         help=(
-            "Where Harbor task trials run, for the evaluations and the generator: docker, e2b or modal. An "
-            "evaluation request that names no sandbox uses it."
+            "Where Harbor task trials run, for the evaluations and, without sandbox.recipe-rounds, for the rounds of a "
+            "recipe run: docker, e2b or modal. An evaluation request that names no sandbox uses it."
         ),
     )
-    #: The sandbox of each run of a harness recipe: ``provider`` and that provider's options
+    #: The sandbox of each run of a harness evaluation: ``provider`` and that provider's options
     #: (``reef.execution.sandbox.config.build_executor``).
     harness_run_sandbox: Mapping[str, Any] = config_option(
         default_factory=dict,
         public_path=("sandbox", "harness_runs"),
         help=(
-            "Where the runs of a harness recipe run: provider (none, host, e2b, modal or a "
+            "Where the runs of a harness evaluation run: provider (none, host, e2b, modal or a "
             "package.module:ClassName; default none) and its options. none runs on the Reef host without "
             "isolation; host is the host's sandbox, bubblewrap on Linux and Seatbelt on macOS. Options: "
             "egress_hosts, limits and env_from for host; the provider's options, forward_ports and env_from for a "
@@ -410,6 +413,18 @@ class ServiceSettings:
             "Where a harness method's own coding agent (harness.agent) runs: provider (host, none, e2b, modal or a "
             "package.module:ClassName) and its options. Unset runs the agent in the host's sandbox where the "
             "host has one, and runs no agent where it has none."
+        ),
+    )
+    #: The one-time sandbox of each recipe round: ``provider`` and that provider's options
+    #: (``reef.execution.sandbox.config.round_executor``); None runs the rounds in ``task_sandbox_provider``.
+    recipe_round_sandbox: Mapping[str, Any] | None = config_option(
+        None,
+        public_path=("sandbox", "recipe_rounds"),
+        help=(
+            "The cloud sandbox in which each recipe round runs, with a sandbox of its own: provider (e2b, or a "
+            "package.module:ClassName that limits the network of a running sandbox) and its options, among them an "
+            "image with Docker and Harbor (docker/Dockerfile.recipe-round). A recipe with src.secrets does not "
+            "start then. Unset runs Harbor on the evaluation service's host, in sandbox.tasks.provider."
         ),
     )
     #: The rollouts that one process of the evaluation service runs at once, across evaluations. Each one holds a
@@ -564,7 +579,7 @@ class ServiceSettings:
     task_file_backend: str | Mapping[str, Any] = config_option(
         "local",
         public_path=("storage", "task_file_backend"),
-        help="Store of the files of generated tasks: local, or a TaskFileStore plugin reference.",
+        help="Store of the files of task items: local, or a TaskFileStore plugin reference.",
     )
     #: Unset, ``local``, or a ``SegmentStore`` plugin: ``package.module:ClassName`` or module and config.
     segment_backend: str | Mapping[str, Any] | None = config_option(
@@ -579,7 +594,7 @@ class ServiceSettings:
     task_file_dir: str = config_option(
         ".reef/task-files",
         public_path=("storage", "task_file_dir"),
-        help="Directory of the generated task files, or the local cache of a plugin store.",
+        help="Directory of the files of task items, or the local cache of a plugin store.",
     )
     #: The most bytes of the body of a task archive that the data routes take; a larger task uses a create by
     #: reference. The body goes to a local file, so the limit bounds the disk that one upload uses.
@@ -588,44 +603,14 @@ class ServiceSettings:
         public_path=("data", "max_task_archive_bytes"),
         help="The most bytes of the body of a task archive upload (POST and PUT .../data/tasks). Default: 512 MiB.",
     )
-    data_url: str | None = config_option(
-        None,
-        public_path=("data", "url"),
-        help=(
-            "Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task "
-            "store of a generated-task trainer, so the reads load the data service, not control. Unset reads them "
-            "in the control process. The reads send the first token of reef.tokens."
-        ),
-    )
-    #: Unset, or a ``DataServiceCredentials`` plugin: ``package.module:ClassName`` or module and config.
-    data_credentials: str | Mapping[str, Any] | None = config_option(
-        None,
-        public_path=("data", "credentials"),
-        help=(
-            "Where the reads of data.url take their bearer token: a DataServiceCredentials plugin reference, which "
-            "gives a credential for each read's scenario. Unset sends the first token of reef.tokens."
-        ),
-    )
-    #: Unset, a key of ``RECIPE_HOSTS``, or a ``RecipeHost`` plugin: ``package.module:ClassName`` or module and config.
-    recipe_host: str | Mapping[str, Any] | None = config_option(
-        None,
-        public_path=("reef", "recipe_host"),
-        help=(
-            "Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only "
-            "Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples "
-            "service also makes each recipe's samples in a worker process of that host, not in its own process. "
-            "The subprocess host takes config.sources, a store of uploaded recipe code (module directory, config "
-            "path), which a recipe's pipeline.source names."
-        ),
-    )
     #: Unset, or a ``RecipeSources`` plugin reference: ``package.module:ClassName``, or module and config.
     recipe_sources: str | Mapping[str, Any] | None = config_option(
         None,
         public_path=("reef", "recipe_sources"),
         help=(
-            "Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a "
-            "recipe run names: a RecipeSources plugin reference, such as module directory with config path. Unset "
-            "uses the sources of reef.recipe_host, if it sets them, else the deployment keeps none."
+            "Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which "
+            "a recipe run names: a RecipeSources plugin reference, such as module directory with config path. "
+            "Unset, the deployment keeps none and refuses a recipe run."
         ),
     )
     #: Unset, or the URL at which a recipe's round scripts reach control's recipe API.
@@ -634,8 +619,9 @@ class ServiceSettings:
         public_path=("reef", "recipe_api_url"),
         help=(
             "The http or https URL at which the scripts of a recipe run reach control's recipe API from their "
-            "sandboxes (RFC #2370), such as https://reef.example.com. The evaluation service gives it to each round. "
-            "Unset fails every round of a recipe run with an error that names this setting."
+            "sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. With "
+            "sandbox.recipe-rounds, only the evaluation service must reach it. "
+            "Unset refuses the start of a recipe run."
         ),
     )
     #: The Harbor program that the evaluation service runs a recipe round with.
@@ -644,7 +630,8 @@ class ServiceSettings:
         public_path=("reef", "recipe_harbor"),
         help=(
             "The Harbor program that the evaluation service runs each round of a recipe run with: a name on PATH or "
-            "a path. Each round runs in the sandbox provider of sandbox.tasks.provider."
+            "a path. Each round runs in the sandbox provider of sandbox.tasks.provider. With "
+            "sandbox.recipe-rounds, the harbor program of each round's sandbox runs it, and Reef does not read this key."
         ),
     )
     task_import_manifest: str | None = config_option(
@@ -707,7 +694,10 @@ class ServiceSettings:
     max_loaded_scenarios: int | None = config_option(
         None,
         public_path=("reef", "max_loaded_scenarios"),
-        help="Maximum loaded scenarios. At the limit, the idle scenario with the oldest use unloads. Default: no limit.",
+        help=(
+            "Maximum loaded scenarios. At the limit, the idle scenario with the oldest use unloads. Default: no "
+            "limit. With SQLite, each loaded scenario keeps about four files open."
+        ),
     )
     max_scenarios: int | None = config_option(
         None, public_path=("reef", "max_scenarios"), help="Maximum registered scenarios. Default: no limit."
@@ -748,23 +738,12 @@ class ServiceSettings:
             public_path=("training", "config"),
         ),
     )
-    #: The generator ``reef serve`` starts beside the Reef server; ``reef.deploy.generator`` parses it.
-    generator_settings: Mapping[str, Any] | None = field(
-        default=None,
-        metadata=config_metadata(
-            (
-                "The generator, as a JSON/YAML object. With this section, reef serve starts the "
-                "generator before the Reef server."
-            ),
-            path=("generator",),
-        ),
-    )
     #: The deployment's ``harness`` section without ``inference_url``: what every harness job of the process runs
     #: with. ``reef.train.harness_backend.settings.HarnessDeploymentSettings`` parses it.
     harness_settings: Mapping[str, Any] | None = field(
         default=None,
         metadata=config_metadata(
-            ("The harness section as a JSON/YAML object on the command line; its keys are listed below."),
+            ("The harness section as a JSON or YAML object on the command line."),
             path=("harness",),
         ),
     )
@@ -779,187 +758,285 @@ class ServiceSettings:
     #: Its keys are a subset of ``{"execution", "executors"}``; a training integration reads it.
     execution_config: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
+    @property
+    def server(self) -> ServerSection:
+        """The server, routing, recipe, and scenario-limit settings."""
+        return ServerSection(
+            host=self.host,
+            port=self.port,
+            tokens=self.tokens,
+            allow_unauthenticated=self.allow_unauthenticated,
+            served_url=self.served_url,
+            console_origins=self.console_origins,
+            routing_manifest=self.routing_manifest,
+            routing_deployment=self.routing_deployment,
+            recipe_sources=self.recipe_sources,
+            recipe_api_url=self.recipe_api_url,
+            recipe_harbor=self.recipe_harbor,
+            allow_implicit_scenario_creation=self.allow_implicit_scenario_creation,
+            scenario_idle_unload_s=self.scenario_idle_unload_s,
+            max_loaded_scenarios=self.max_loaded_scenarios,
+            max_scenarios=self.max_scenarios,
+            scenario_admission=self.scenario_admission,
+        )
+
+    @property
+    def inference(self) -> InferenceSection:
+        """The inference backend, engine, upstream, retry, and runtime settings."""
+        return InferenceSection(
+            inference_url=self.inference_url,
+            inference_backend=self.inference_backend,
+            tensor_parallel_size=self.tensor_parallel_size,
+            inference_num_gpus=self.inference_num_gpus,
+            inference_options=self.inference_options,
+            inference_profiles=self.inference_profiles,
+            inference_remote=self.inference_remote,
+            inference_serving=self.inference_serving,
+            inference_serving_config=self.inference_serving_config,
+            inference_max_loaded_adapters=self.inference_max_loaded_adapters,
+            inference_prefix_sharing=self.inference_prefix_sharing,
+            upstream_url=self.upstream_url,
+            upstream_api_key=self.upstream_api_key,
+            upstream_api=self.upstream_api,
+            upstream_apis=self.upstream_apis,
+            inference_timeout_s=self.inference_timeout_s,
+            inference_models=self.inference_models,
+            inference_connection_limit=self.inference_connection_limit,
+            inference_handler_factory=self.inference_handler_factory,
+            inference_handler_config=self.inference_handler_config,
+            inference_retry_initial_s=self.inference_retry_initial_s,
+            inference_retry_max_s=self.inference_retry_max_s,
+            inference_retry_timeout_s=self.inference_retry_timeout_s,
+            inference_runtime=self.inference_runtime,
+        )
+
+    @property
+    def training(self) -> TrainingSection:
+        """The training backend, Ray, model path, and executor settings."""
+        return TrainingSection(
+            ray_address=self.ray_address,
+            ray_namespace=self.ray_namespace,
+            training_backend=self.training_backend,
+            training_ready_timeout=self.training_ready_timeout,
+            training_backend_options=self.training_backend_options,
+            train_timeout_s=self.train_timeout_s,
+            training_max_jobs=self.training_max_jobs,
+            training_settings=self.training_settings,
+            model_path=self.model_path,
+            execution_config=self.execution_config,
+        )
+
+    @property
+    def teacher(self) -> TeacherSection:
+        """The teacher-engine settings."""
+        return TeacherSection(
+            teacher_model_path=self.teacher_model_path,
+            teacher_num_gpus=self.teacher_num_gpus,
+            teacher_port=self.teacher_port,
+            teacher_timeout=self.teacher_timeout,
+            teacher_options=self.teacher_options,
+        )
+
+    @property
+    def storage(self) -> StorageSection:
+        """The artifact, record, data, coordination, segment, and task-file storage settings."""
+        return StorageSection(
+            artifact_backend=self.artifact_backend,
+            artifact_repository=self.artifact_repository,
+            artifact_work_dir=self.artifact_work_dir,
+            artifact_cache_dir=self.artifact_cache_dir,
+            artifact_sources=self.artifact_sources,
+            agent_record_dir=self.agent_record_dir,
+            record_backend=self.record_backend,
+            data_store=self.data_store,
+            data_database_url=self.data_database_url,
+            data_database_schema=self.data_database_schema,
+            coordination_backend=self.coordination_backend,
+            work_max_attempts=self.work_max_attempts,
+            work_retention_s=self.work_retention_s,
+            job_directory_ttl_s=self.job_directory_ttl_s,
+            job_data_writers=self.job_data_writers,
+            task_file_backend=self.task_file_backend,
+            segment_backend=self.segment_backend,
+            task_file_dir=self.task_file_dir,
+            record_database_url=self.record_database_url,
+            record_database_schema=self.record_database_schema,
+            agent_record_retention_max_bytes=self.agent_record_retention_max_bytes,
+        )
+
+    @property
+    def data(self) -> DataSection:
+        """The data-service and task-import settings."""
+        return DataSection(
+            max_task_archive_bytes=self.max_task_archive_bytes,
+            task_import_manifest=self.task_import_manifest,
+            task_import_tasks_root=self.task_import_tasks_root,
+        )
+
+    @property
+    def evaluation(self) -> EvaluationSection:
+        """The evaluation-service and sandbox settings."""
+        return EvaluationSection(
+            evaluation_agent_host=self.evaluation_agent_host,
+            task_sandbox_provider=self.task_sandbox_provider,
+            harness_run_sandbox=self.harness_run_sandbox,
+            harness_agent_sandbox=self.harness_agent_sandbox,
+            recipe_round_sandbox=self.recipe_round_sandbox,
+            evaluation_max_sandboxes=self.evaluation_max_sandboxes,
+            evaluation_on_stop=self.evaluation_on_stop,
+            evaluation_finish_timeout_s=self.evaluation_finish_timeout_s,
+            evaluation_trial_observer=self.evaluation_trial_observer,
+            evaluation_task_template_builder=self.evaluation_task_template_builder,
+            evaluation_require_prepared_templates=self.evaluation_require_prepared_templates,
+            evaluation_pin_task_files=self.evaluation_pin_task_files,
+        )
+
+    @property
+    def observability(self) -> ObservabilitySection:
+        """The observability and harness pass-through settings."""
+        return ObservabilitySection(
+            wandb_config=self.wandb_config,
+            tracing_config=self.tracing_config,
+            harness_inference_url=self.harness_inference_url,
+            harness_settings=self.harness_settings,
+        )
+
+    @classmethod
+    def from_sections(
+        cls,
+        *,
+        server: ServerSection | None = None,
+        inference: InferenceSection | None = None,
+        training: TrainingSection | None = None,
+        teacher: TeacherSection | None = None,
+        storage: StorageSection | None = None,
+        data: DataSection | None = None,
+        evaluation: EvaluationSection | None = None,
+        observability: ObservabilitySection | None = None,
+    ) -> ServiceSettings:
+        """Construct ``ServiceSettings`` from typed section dataclasses, defaulting omitted sections."""
+        srv = server if server is not None else ServerSection()
+        inf = inference if inference is not None else InferenceSection()
+        trn = training if training is not None else TrainingSection()
+        tch = teacher if teacher is not None else TeacherSection()
+        stg = storage if storage is not None else StorageSection()
+        dat = data if data is not None else DataSection()
+        evl = evaluation if evaluation is not None else EvaluationSection()
+        obs = observability if observability is not None else ObservabilitySection()
+        return cls(
+            host=srv.host,
+            port=srv.port,
+            tokens=srv.tokens,
+            allow_unauthenticated=srv.allow_unauthenticated,
+            served_url=srv.served_url,
+            harness_inference_url=obs.harness_inference_url,
+            console_origins=srv.console_origins,
+            routing_manifest=srv.routing_manifest,
+            routing_deployment=srv.routing_deployment,
+            ray_address=trn.ray_address,
+            ray_namespace=trn.ray_namespace,
+            inference_url=inf.inference_url,
+            inference_backend=inf.inference_backend,
+            tensor_parallel_size=inf.tensor_parallel_size,
+            inference_num_gpus=inf.inference_num_gpus,
+            inference_options=inf.inference_options,
+            inference_profiles=inf.inference_profiles,
+            inference_remote=inf.inference_remote,
+            inference_serving=inf.inference_serving,
+            inference_serving_config=inf.inference_serving_config,
+            inference_max_loaded_adapters=inf.inference_max_loaded_adapters,
+            inference_prefix_sharing=inf.inference_prefix_sharing,
+            teacher_model_path=tch.teacher_model_path,
+            teacher_num_gpus=tch.teacher_num_gpus,
+            teacher_port=tch.teacher_port,
+            teacher_timeout=tch.teacher_timeout,
+            teacher_options=tch.teacher_options,
+            training_backend=trn.training_backend,
+            training_ready_timeout=trn.training_ready_timeout,
+            training_backend_options=trn.training_backend_options,
+            upstream_url=inf.upstream_url,
+            upstream_api_key=inf.upstream_api_key,
+            upstream_api=inf.upstream_api,
+            upstream_apis=inf.upstream_apis,
+            inference_timeout_s=inf.inference_timeout_s,
+            inference_models=inf.inference_models,
+            inference_connection_limit=inf.inference_connection_limit,
+            train_timeout_s=trn.train_timeout_s,
+            training_max_jobs=trn.training_max_jobs,
+            inference_handler_factory=inf.inference_handler_factory,
+            inference_handler_config=inf.inference_handler_config,
+            inference_retry_initial_s=inf.inference_retry_initial_s,
+            inference_retry_max_s=inf.inference_retry_max_s,
+            inference_retry_timeout_s=inf.inference_retry_timeout_s,
+            artifact_backend=stg.artifact_backend,
+            artifact_repository=stg.artifact_repository,
+            artifact_work_dir=stg.artifact_work_dir,
+            artifact_cache_dir=stg.artifact_cache_dir,
+            artifact_sources=stg.artifact_sources,
+            evaluation_agent_host=evl.evaluation_agent_host,
+            task_sandbox_provider=evl.task_sandbox_provider,
+            harness_run_sandbox=evl.harness_run_sandbox,
+            harness_agent_sandbox=evl.harness_agent_sandbox,
+            recipe_round_sandbox=evl.recipe_round_sandbox,
+            evaluation_max_sandboxes=evl.evaluation_max_sandboxes,
+            evaluation_on_stop=evl.evaluation_on_stop,
+            evaluation_finish_timeout_s=evl.evaluation_finish_timeout_s,
+            evaluation_trial_observer=evl.evaluation_trial_observer,
+            evaluation_task_template_builder=evl.evaluation_task_template_builder,
+            evaluation_require_prepared_templates=evl.evaluation_require_prepared_templates,
+            evaluation_pin_task_files=evl.evaluation_pin_task_files,
+            agent_record_dir=stg.agent_record_dir,
+            record_backend=stg.record_backend,
+            data_store=stg.data_store,
+            data_database_url=stg.data_database_url,
+            data_database_schema=stg.data_database_schema,
+            coordination_backend=stg.coordination_backend,
+            work_max_attempts=stg.work_max_attempts,
+            work_retention_s=stg.work_retention_s,
+            job_directory_ttl_s=stg.job_directory_ttl_s,
+            job_data_writers=stg.job_data_writers,
+            task_file_backend=stg.task_file_backend,
+            segment_backend=stg.segment_backend,
+            task_file_dir=stg.task_file_dir,
+            max_task_archive_bytes=dat.max_task_archive_bytes,
+            recipe_sources=srv.recipe_sources,
+            recipe_api_url=srv.recipe_api_url,
+            recipe_harbor=srv.recipe_harbor,
+            task_import_manifest=dat.task_import_manifest,
+            task_import_tasks_root=dat.task_import_tasks_root,
+            record_database_url=stg.record_database_url,
+            record_database_schema=stg.record_database_schema,
+            agent_record_retention_max_bytes=stg.agent_record_retention_max_bytes,
+            allow_implicit_scenario_creation=srv.allow_implicit_scenario_creation,
+            scenario_idle_unload_s=srv.scenario_idle_unload_s,
+            max_loaded_scenarios=srv.max_loaded_scenarios,
+            max_scenarios=srv.max_scenarios,
+            scenario_admission=srv.scenario_admission,
+            wandb_config=obs.wandb_config,
+            tracing_config=obs.tracing_config,
+            training_settings=trn.training_settings,
+            harness_settings=obs.harness_settings,
+            model_path=trn.model_path,
+            inference_runtime=inf.inference_runtime,
+            execution_config=trn.execution_config,
+        )
+
     def __post_init__(self) -> None:
-        checked_task_environment(self.task_sandbox_provider, "sandbox.tasks.provider")
-        for sandbox, name in (
-            (self.harness_run_sandbox, "harness_runs"),
-            (self.harness_agent_sandbox, "harness_agent"),
-        ):
-            if sandbox is not None and not isinstance(sandbox, Mapping):
-                raise ValueError(f"sandbox.{name} must be an object")
-        if self.routing_manifest is not None and (
-            not isinstance(self.routing_manifest, str) or not self.routing_manifest
-        ):
-            raise ValueError("reef.routing_manifest must be a non-empty path")
-        RecordRetention(max_bytes=self.agent_record_retention_max_bytes)
-        if not isinstance(self.execution_config, Mapping):
-            raise ValueError("ServiceSettings.execution_config must be a mapping")
-        unknown_execution_keys = set(self.execution_config) - {"execution", "executors"}
-        if unknown_execution_keys:
-            raise ValueError(
-                "ServiceSettings.execution_config holds only the execution and executors sections, got "
-                + ", ".join(sorted(map(str, unknown_execution_keys)))
-            )
-        connection_limit = self.inference_connection_limit
-        if connection_limit is not None and (
-            isinstance(connection_limit, bool) or not isinstance(connection_limit, int) or connection_limit < 1
-        ):
-            raise ValueError("inference.connection_limit must be a positive integer")
-        if self.scenario_idle_unload_s is not None and self.scenario_idle_unload_s <= 0:
-            raise ValueError("reef.scenario_idle_unload_s must be positive")
-        adapters = self.inference_max_loaded_adapters
-        if isinstance(adapters, bool) or not isinstance(adapters, int) or adapters <= 0:
-            raise ValueError("inference.max-loaded-adapters must be a positive int")
-        if not isinstance(self.inference_prefix_sharing, bool):
-            raise ValueError("inference.prefix-sharing must be true or false")
-        if self.inference_serving is not None and (
-            not isinstance(self.inference_serving, str) or not self.inference_serving.strip()
-        ):
-            raise ValueError("inference.serving must be a non-empty string")
-        if not isinstance(self.inference_serving_config, Mapping):
-            raise ValueError("inference.serving-config must be an object")
-        # The built-in admission checks its own limits.
-        ScenarioLimits(max_loaded_scenarios=self.max_loaded_scenarios, max_scenarios=self.max_scenarios)
-        if self.scenario_admission is not None:
-            if self.max_loaded_scenarios is not None or self.max_scenarios is not None:
-                raise ValueError(
-                    "reef.max_loaded_scenarios and reef.max_scenarios configure the built-in admission; "
-                    "a reef.scenario_admission plugin reads its own config"
-                )
-            ScenarioAdmission.reference(self.scenario_admission, setting="reef.scenario_admission")
-        if self.artifact_backend != "git_lfs":
-            if isinstance(self.artifact_backend, str) and ":" not in self.artifact_backend:
-                raise ValueError("storage.artifact_backend must be git_lfs or 'package.module:ClassName'")
-            ArtifactBackend.reference(self.artifact_backend, setting="storage.artifact_backend")
-            if self.artifact_repository != ".reef/artifacts.git":
-                raise ValueError(
-                    "storage.artifact_repository requires storage.artifact_backend: git_lfs; "
-                    "a plugin backend reads its own config"
-                )
-        for reader in self.artifact_sources:
-            ArtifactSourceReader.reference(reader, setting="storage.artifact_sources")
-        if self.record_backend not in ("sqlite", "postgres"):
-            raise ValueError("storage.record_backend must be sqlite or postgres")
-        if self.training_manager is not None:
-            TrainingManager.reference(self.training_manager, setting="training.manager")
-        max_jobs = self.training_max_jobs
-        if isinstance(max_jobs, bool) or not isinstance(max_jobs, int) or max_jobs < 1:
-            raise ValueError("training.max_jobs must be a positive integer")
-        sandboxes = self.evaluation_max_sandboxes
-        if isinstance(sandboxes, bool) or not isinstance(sandboxes, int) or sandboxes < 1:
-            raise ValueError("evaluation.max_sandboxes must be a positive integer")
-        if self.evaluation_on_stop not in ON_STOP_CHOICES:
-            raise ValueError(f"evaluation.on_stop must be one of {', '.join(ON_STOP_CHOICES)}")
-        check_finish_timeout(self.evaluation_on_stop, self.evaluation_finish_timeout_s, prefix="evaluation.")
-        if self.evaluation_trial_observer is not None:
-            TrialObserver.reference(self.evaluation_trial_observer, setting="evaluation.trial_observer")
-        if not isinstance(self.evaluation_require_prepared_templates, bool):
-            raise ValueError("evaluation.require_prepared_templates must be true or false")
-        if not isinstance(self.evaluation_pin_task_files, bool):
-            raise ValueError("evaluation.pin_task_files must be true or false")
-        if self.evaluation_task_template_builder is not None:
-            TaskTemplateBuilder.referenced_class(
-                TaskTemplateBuilder.reference(
-                    self.evaluation_task_template_builder, setting="evaluation.task_template_builder"
-                )
-            )
-        if isinstance(self.work_max_attempts, bool) or not isinstance(self.work_max_attempts, int):
-            raise ValueError("storage.work_max_attempts must be an integer")
-        if self.work_max_attempts < 1:
-            raise ValueError("storage.work_max_attempts must be at least 1")
-        if not math.isfinite(self.work_retention_s) or self.work_retention_s <= 0:
-            raise ValueError("storage.work_retention_s must be a positive number of seconds")
-        if not math.isfinite(self.job_directory_ttl_s) or self.job_directory_ttl_s <= 0:
-            raise ValueError("storage.job_directory_ttl_s must be a positive number of seconds")
-        if isinstance(self.job_data_writers, bool) or not isinstance(self.job_data_writers, int):
-            raise ValueError("storage.job_data_writers must be an integer")
-        if self.job_data_writers < 1:
-            raise ValueError("storage.job_data_writers must be at least 1")
-        if self.coordination_backend not in (None, "sqlite", "postgres"):
-            raise ValueError("storage.coordination_backend must be sqlite or postgres")
-        if self.data_store not in (None, "sqlite", "postgres"):
-            raise ValueError("storage.data_store must be sqlite or postgres")
-        data_store = self.data_store or self.record_backend
-        if data_store == "postgres":
-            if self.data_database_url is None and self.record_backend != "postgres":
-                raise ValueError(
-                    "storage.data_store: postgres needs storage.data_database_url, or record_backend: postgres"
-                )
-            if self.data_database_url is not None:
-                postgres_url(self.data_database_url, setting="data_database_url")
-            validate_postgres_schema(self.data_database_schema, setting="data_database_schema")
-        elif self.data_database_url is not None or self.data_database_schema != "reef_data":
-            raise ValueError("data_database_url and data_database_schema require storage.data_store: postgres")
-        if self.segment_backend not in (None, "local"):
-            if isinstance(self.segment_backend, str) and ":" not in self.segment_backend:
-                raise ValueError("storage.segment_backend must be local or 'package.module:ClassName'")
-            SegmentStore.reference(self.segment_backend, setting="storage.segment_backend")
-        if self.task_file_backend != "local":
-            if isinstance(self.task_file_backend, str) and ":" not in self.task_file_backend:
-                raise ValueError("storage.task_file_backend must be local or 'package.module:ClassName'")
-            TaskFileStore.reference(self.task_file_backend, setting="storage.task_file_backend")
-        if self.data_credentials is not None:
-            if isinstance(self.data_credentials, str) and ":" not in self.data_credentials:
-                raise ValueError("data.credentials must be 'package.module:ClassName' or a module with its config")
-            DataServiceCredentials.reference(self.data_credentials, setting="data.credentials")
-        if self.recipe_host is not None:
-            RecipeHost.reference(self.recipe_host, setting="reef.recipe_host", builtins=RECIPE_HOSTS)
-        if self.recipe_sources is not None:
-            RecipeSources.reference(self.recipe_sources, setting="reef.recipe_sources", builtins=RECIPE_SOURCES)
-        if self.recipe_api_url is not None and (
-            urlsplit(self.recipe_api_url).scheme not in ("http", "https") or not urlsplit(self.recipe_api_url).hostname
-        ):
-            raise ValueError("reef.recipe_api_url must be an absolute http or https URL")
-        if not isinstance(self.recipe_harbor, str) or not self.recipe_harbor.strip():
-            raise ValueError("reef.recipe_harbor must name the Harbor program")
-        if self.data_url is not None and (not isinstance(self.data_url, str) or not self.data_url.strip()):
-            raise ValueError("data.url must be a non-empty URL")
-        archive_bytes = self.max_task_archive_bytes
-        if isinstance(archive_bytes, bool) or not isinstance(archive_bytes, int) or archive_bytes < 1:
-            raise ValueError("data.max_task_archive_bytes must be a positive integer")
-        if (self.task_import_manifest is None) != (self.task_import_tasks_root is None):
-            raise ValueError("task-import needs both manifest and tasks-root")
-        if self.task_import_manifest == "" or self.task_import_tasks_root == "":
-            raise ValueError("task-import.manifest and task-import.tasks-root must be non-empty paths")
-        if "postgres" in (self.record_backend, self.coordination_backend):
-            if not isinstance(self.record_database_url, str) or not self.record_database_url:
-                raise ValueError(
-                    "storage.record_database_url is required for a postgres record or coordination backend"
-                )
-            postgres_url(self.record_database_url)
-            validate_postgres_schema(self.record_database_schema)
-        elif self.record_database_url is not None or self.record_database_schema != "reef_records":
-            raise ValueError(
-                "record_database_url and record_database_schema require storage.record_backend or "
-                "storage.coordination_backend: postgres"
-            )
+        # Constructing each typed section validates that section's invariants.
+        _ = (
+            self.evaluation,
+            self.server,
+            self.storage,
+            self.data,
+            self.training,
+            self.inference,
+            self.teacher,
+            self.observability,
+        )
 
     def routed_service(self) -> RoutedServiceSettings:
         """The settings that the controller of a routing deployment reads."""
-        return RoutedServiceSettings(
-            routing_manifest=self.routing_manifest,
-            host=self.host,
-            port=self.port,
-            has_tokens=bool(self.tokens),
-            inference_timeout_seconds=self.inference_timeout_s,
-        )
-
-
-def service_owned_keys() -> frozenset[str]:
-    """Every ``reef.*`` key the Reef server consumes."""
-    non_reef_fields = {"generator_settings", "harness_settings", "tracing_config", "training_settings", "wandb_config"}
-    return frozenset(
-        settings_field.name
-        for settings_field in dataclasses.fields(ServiceSettings)
-        if settings_field.name not in non_reef_fields
-    )
-
-
-def recipe_owned_config(section: Mapping[str, Any]) -> dict[str, Any]:
-    """The keys of a resolved ``reef`` section that belong to the recipe class: those that neither the server
-    (``service_owned_keys``) nor ``RecipeSettings`` consume."""
-    consumed = service_owned_keys() | {argument.name for argument in recipe_config_arguments()}
-    return {key: value for key, value in section.items() if key not in consumed}
+        return self.server.routed_service(inference_timeout_seconds=self.inference_timeout_s)
 
 
 @lru_cache(maxsize=1)
@@ -978,3 +1055,9 @@ def service_config_arguments() -> tuple[ConfigArgument, ...]:
             public_path=("reef", "routing_deployment"),
         ),
     )
+
+
+def setting_name(field_name: str) -> str:
+    """The public name of the setting that the field ``field_name`` of ``ServiceSettings`` declares, such as
+    ``storage.work-max-attempts``, for a message. Raise ``KeyError`` for a field that declares no setting."""
+    return {argument.name: argument.public_name for argument in service_config_arguments()}[field_name]

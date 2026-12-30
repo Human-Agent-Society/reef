@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from argparse import Namespace
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -104,8 +104,56 @@ def zero_megatron_lora_adapters(model: Sequence[torch.nn.Module]) -> int:
     return zeroed
 
 
+def move_backup_to_cuda(weight: Any) -> Any:
+    """Move a backup weight to CUDA asynchronously when it is a pinned tensor."""
+    if isinstance(weight, torch.Tensor):
+        return weight.cuda(non_blocking=weight.is_pinned())
+    return weight.cuda()
+
+
+class BackupAdapterTasks:
+    """Lazy view of Bridge adapter merge tasks backed by the resident CPU actor snapshot.
+
+    Values: ``tasks`` is a sequence of Bridge adapter merge tasks with ``linear_in_task`` and ``linear_out_task``;
+    ``backup_weights`` maps ``vp_stages.{stage}.{param_name}`` keys to backup tensors.
+    Purpose: ``replace_adapter_task_weights_from_backup`` returns it so only the task currently being materialized
+    copies its backup weights to CUDA.
+    """
+
+    def __init__(self, tasks: Sequence[Any], backup_weights: Mapping[str, Any]) -> None:
+        self.tasks = tasks
+        self.backup_weights = backup_weights
+
+    def __len__(self) -> int:
+        return len(self.tasks)
+
+    def replace_task(self, task: Any) -> Any:
+        if task.param_weight is None:
+            return task
+        key = f"vp_stages.{task.vp_stage}.{task.param_name}"
+        if key not in self.backup_weights:
+            raise KeyError(f"LoRA adapter weight {key!r} is missing from the actor backup")
+        return replace(task, param_weight=move_backup_to_cuda(self.backup_weights[key]))
+
+    def convert(self, adapter_task: Any) -> Any:
+        return replace(
+            adapter_task,
+            linear_in_task=self.replace_task(adapter_task.linear_in_task),
+            linear_out_task=self.replace_task(adapter_task.linear_out_task),
+        )
+
+    def __getitem__(self, index: int | slice) -> Any:
+        if isinstance(index, slice):
+            return [self.convert(task) for task in self.tasks[index]]
+        return self.convert(self.tasks[index])
+
+    def __iter__(self) -> Iterator[Any]:
+        for adapter_task in self.tasks:
+            yield self.convert(adapter_task)
+
+
 def replace_adapter_task_weights_from_backup(adapter_tasks, backup_weights):
-    """Point Bridge adapter merge tasks at Slime's resident CPU actor snapshot.
+    """Point Bridge adapter merge tasks lazily at Slime's resident CPU actor snapshot.
 
     A colocated actor is physically paused by ``torch_memory_saver`` while
     SGLang owns the GPU.  Slime already makes base-weight conversion tasks use
@@ -113,23 +161,7 @@ def replace_adapter_task_weights_from_backup(adapter_tasks, backup_weights):
     internally.  Leaving those tasks attached to the paused model allocation
     causes an illegal CUDA access during the merged HF export.
     """
-
-    def _replace_task(task):
-        if task.param_weight is None:
-            return task
-        key = f"vp_stages.{task.vp_stage}.{task.param_name}"
-        if key not in backup_weights:
-            raise KeyError(f"LoRA adapter weight {key!r} is missing from the actor backup")
-        return replace(task, param_weight=backup_weights[key].cuda())
-
-    return [
-        replace(
-            adapter_task,
-            linear_in_task=_replace_task(adapter_task.linear_in_task),
-            linear_out_task=_replace_task(adapter_task.linear_out_task),
-        )
-        for adapter_task in adapter_tasks
-    ]
+    return BackupAdapterTasks(adapter_tasks, backup_weights)
 
 
 def apply_megatron_lora(
@@ -178,12 +210,11 @@ def apply_megatron_lora(
 
 @torch.no_grad()
 def collect_lora_train_metrics(model: Sequence[torch.nn.Module]) -> dict[str, float]:
-    """Summarize adapter-only trainability and the post-step LoRA-B update."""
+    """Summarize adapter-only trainability and the post-step LoRA-B update with one host sync per device."""
 
     adapter_parameters = 0
     base_trainable_parameters = 0
-    lora_b_nonzero = 0
-    lora_b_l1 = 0.0
+    device_totals: dict[torch.device, list[torch.Tensor]] = {}
     for model_chunk in model:
         for name, parameter in model_chunk.named_parameters():
             is_adapter = is_megatron_lora_parameter(name)
@@ -193,13 +224,26 @@ def collect_lora_train_metrics(model: Sequence[torch.nn.Module]) -> dict[str, fl
                 else:
                     base_trainable_parameters += parameter.numel()
             if is_adapter and ".linear_out." in name:
-                value = parameter.detach().float()
-                lora_b_nonzero += int(torch.count_nonzero(value).item())
-                lora_b_l1 += float(value.abs().sum().item())
+                detached = parameter.detach()
+                dev = detached.device
+                nonzero = torch.count_nonzero(detached)
+                l1 = detached.abs().sum(dtype=torch.float32)
+                if dev not in device_totals:
+                    device_totals[dev] = [nonzero, l1]
+                else:
+                    device_totals[dev][0] = device_totals[dev][0] + nonzero
+                    device_totals[dev][1] = device_totals[dev][1] + l1
+
+    lora_b_nonzero = 0.0
+    lora_b_l1 = 0.0
+    for nonzero, l1 in device_totals.values():
+        pair = torch.stack([nonzero.to(torch.float64), l1.to(torch.float64)]).tolist()
+        lora_b_nonzero += pair[0]
+        lora_b_l1 += pair[1]
 
     return {
         "train/lora_trainable_parameters": float(adapter_parameters),
         "train/lora_base_trainable_parameters": float(base_trainable_parameters),
-        "train/lora_b_nonzero": float(lora_b_nonzero),
+        "train/lora_b_nonzero": lora_b_nonzero,
         "train/lora_b_l1": lora_b_l1,
     }

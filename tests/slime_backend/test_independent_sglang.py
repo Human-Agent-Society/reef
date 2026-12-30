@@ -26,8 +26,8 @@ def test_sglang_imports_with_training_packages_blocked():
             """
 import sys
 sys.modules.update(dict.fromkeys(('slime', 'megatron', 'reef.train.slime_backend')))
-from reef.inference.engines.sglang import chat, config, control, engine, executor, launch, plugin, service
-from reef.inference.contracts import InferenceEngine
+from reef.inference.engines.sglang import chat, config, engine, launch, plugin, service, worker
+from reef.inference.engine_contracts import InferenceEngine
 assert engine.ReefSGLangEngine.__bases__ == (InferenceEngine,)
 assert not any(name.startswith('slime.') or name.startswith('reef.train.slime_backend.') for name in sys.modules)
 """,
@@ -72,9 +72,9 @@ def native_engine(monkeypatch):
         ReefSGLangEngine, "_sync_scheduler_runtime_load_id", lambda self, version: events.append(version)
     )
     monkeypatch.setattr(
-        module.requests,
+        module.requests.Session,
         "post",
-        lambda *args, **kwargs: events.append("register") or SimpleNamespace(raise_for_status=lambda: None),
+        lambda self, *args, **kwargs: events.append("register") or SimpleNamespace(raise_for_status=lambda: None),
     )
     return module, launched, events
 
@@ -186,11 +186,9 @@ def test_engine_starts_in_its_own_spawned_process(monkeypatch):
 
 
 def test_sglang_enables_reef_plugin_without_training_preflight(monkeypatch):
-    from reef.inference.engines.sglang.launch import engine_environment
-
     monkeypatch.setenv("SGLANG_PLUGINS", "telemetry")
     config = SGLangSettings("model", 1, 1, 1)
-    env = engine_environment(config)
+    env = config.engine_environment()
     assert env["SGLANG_PLUGINS"] == "telemetry,reef"
     assert env["SGLANG_REEF_PLUGIN"] == "1"
     assert config.options["disable_radix_cache"] is True

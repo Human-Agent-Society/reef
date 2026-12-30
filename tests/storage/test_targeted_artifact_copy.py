@@ -88,7 +88,7 @@ def test_copy_scenario_artifacts_filters_before_read_many(idle_dispatcher, monke
 
     dispatcher = idle_dispatcher
     job = ArtifactCopy(dispatcher.lifecycle.access, replace(dispatcher.data, store=Store()), None)
-    monkeypatch.setattr(dispatcher.record_storage, "read_settings", lambda scenario: SimpleNamespace(owner="owner"))
+    monkeypatch.setattr(dispatcher.storage, "read_settings", lambda scenario: SimpleNamespace(owner="owner"))
     monkeypatch.setattr(dispatcher.lifecycle.registry, "require", lambda scenario: Current())
 
     # Targeted copy reads and creates only a2.
@@ -114,12 +114,8 @@ def test_copy_scenario_artifacts_filters_before_read_many(idle_dispatcher, monke
     assert job.copy("scen", artifact_ids=("a2",)) == 0
 
 
-def test_artifact_copy_request_normalizes_duplicates_and_http_admission_key() -> None:
+def test_artifact_copy_key_names_its_artifacts_in_an_http_request() -> None:
     from reef.data.tasks import submit_task
-
-    req = ArtifactCopyRequest(("a1", "a2", "a1"))
-    assert req.artifact_ids == ("a1", "a2")
-    assert ArtifactCopyRequest.from_json(req.to_json()) == req
 
     captured: list[tuple[str, str, str, str, dict]] = []
 

@@ -1,48 +1,17 @@
-"""The judges of the OpenClaw-RL tests: a scripted judge that the samples class asks in place of the PRM, and a stub
-PRM server with a fake tokenizer, which the recipe classes and the round script both call."""
+"""The judge of the OpenClaw-RL tests: a stub PRM server and a fake tokenizer, which the round script uses."""
 
 from __future__ import annotations
 
 import collections
-import importlib.util
 import json
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import ModuleType
-
-from recipes.openclawrl.samples import OpenClawRLJudgingSettings, OpenClawRLSamples
-from recipes.openclawrl.turns import TurnJob, TurnJudgment
-
-
-class ScriptedJudge:
-    """Step 2 with scripted answers: the judgment of each turn by its receipt, given before the turn ends. A turn
-    without an answer is declined. ``jobs`` lists the turns that the samples class judged, in order."""
-
-    def __init__(self) -> None:
-        self.jobs: list[TurnJob] = []
-        self.answers: dict[str, TurnJudgment] = {}
-
-    def answer(self, judgment: TurnJudgment) -> None:
-        self.answers[judgment.receipt] = judgment
-
-    async def judge(self, job: TurnJob) -> TurnJudgment:
-        self.jobs.append(job)
-        return self.answers.get(job.receipt, TurnJudgment(job.receipt))
-
-
-def scripted_samples(judge: ScriptedJudge, settings: OpenClawRLJudgingSettings | None = None) -> OpenClawRLSamples:
-    """The samples class of ``settings``, whose step 2 asks ``judge``."""
-    samples = OpenClawRLSamples(settings or OpenClawRLJudgingSettings(), clients=(judge, None))
-    samples.openclawrl_judging.judge = judge.judge  # type: ignore[method-assign]
-    return samples
-
 
 #: A ``transformers`` package with one tokenizer, for a test without the real one: ``AutoTokenizer.from_pretrained``
 #: of any path gives a tokenizer whose chat template writes each message as ``<|role|>`` and its fields as JSON, then
-#: ``<|end|>``, and ends a generation prompt with ``<|assistant|>``. The round script and the recipe classes both load
-#: it, so the two render one turn alike.
+#: ``<|end|>``, and ends a generation prompt with ``<|assistant|>``.
 FAKE_TRANSFORMERS = """
 import json
 
@@ -63,18 +32,11 @@ class AutoTokenizer:
 """
 
 
-def fake_transformers(directory: Path) -> ModuleType:
-    """Write ``FAKE_TRANSFORMERS`` as the package ``transformers`` in ``directory``, for a ``PYTHONPATH`` entry, and
-    return the module, for ``sys.modules``."""
+def write_fake_transformers(directory: Path) -> None:
+    """Write ``FAKE_TRANSFORMERS`` as the package ``transformers`` in ``directory``, for a ``PYTHONPATH`` entry."""
     package = directory / "transformers"
     package.mkdir(parents=True, exist_ok=True)
     (package / "__init__.py").write_text(FAKE_TRANSFORMERS)
-    spec = importlib.util.spec_from_file_location("transformers", package / "__init__.py")
-    if spec is None or spec.loader is None:
-        raise RuntimeError("the fake transformers package does not load")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 class StubPRM:

@@ -4,34 +4,30 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import closing
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
 import pytest
+from tests.support.coordination import memory_coordination
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
-from reef.control.recipe.base import Recipe
-from reef.control.recipe.stages import PipelineSpec
-from reef.control.scenario.factory import FixedRecipe
+from reef.control.scenario.factory import ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.trainer import Trainer
-from reef.control.trainers.trainer_data import TrainerData
 from reef.core.errors import ScenarioDeletedError
 from reef.core.work.scenario import DELETES_QUEUE
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples.base import NoSamples
-from reef.samples.context import PipelineContext
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import TaskFileStore, TaskStorage
+from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import EvaluationStore
+from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.records import RecordRetention, RecordStore
 from reef.storage.scenario.samples import TrainingState
+from reef.storage.scenario.state_documents import StateStorage
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.types.results import TrainingCommit
@@ -56,8 +52,8 @@ class OpaqueStore(ScenarioStore):
         return self._inner.durable
 
     @property
-    def tasks(self) -> TaskStorage:
-        return self._inner.tasks
+    def states(self) -> StateStorage:
+        return self._inner.states
 
     @property
     def training_state(self) -> TrainingState:
@@ -72,6 +68,9 @@ class OpaqueStore(ScenarioStore):
 
     def training_run_position(self) -> tuple[int, int]:
         return self._inner.training_run_position()
+
+    def observe(self, observer: CommitObserver) -> None:
+        self._inner.observe(observer)
 
     def append_commit(self, *, expected_commit_number: int, commit: CommitRecord) -> CommitRecord:
         self._events.append(("commit", self.scenario))
@@ -135,51 +134,6 @@ class OpaqueStorage(ScenarioStorage):
         self._inner.close()
 
 
-class FailingSamples(NoSamples):
-    """A samples class that fails when a scenario builds it."""
-
-    @classmethod
-    def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
-        raise RuntimeError("injected trainers failure")
-
-
-@dataclass(frozen=True)
-class FailingStageRecipe(Recipe):
-    """A recipe whose trainer cannot be built: its samples class is ``FailingSamples``."""
-
-    @classmethod
-    def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(samples=FailingSamples)
-
-
-class IncompleteRecords(RecordStore):
-    def close(self) -> None:
-        pass
-
-
-class IncompleteStore(ScenarioStore):
-    def close(self) -> None:
-        pass
-
-
-class IncompleteStorage(ScenarioStorage):
-    def close(self) -> None:
-        pass
-
-
-@pytest.mark.parametrize("implementation", (IncompleteRecords, IncompleteStore, IncompleteStorage))
-def test_incomplete_storage_subclasses_cannot_be_instantiated(implementation: type) -> None:
-    with pytest.raises(TypeError, match="abstract"):
-        implementation()
-
-
-def test_sqlite_implementations_inherit_storage_bases(tmp_path: Path) -> None:
-    with closing(SQLiteScenarioStorage(tmp_path)) as factory, closing(factory.open("math")) as store:
-        assert isinstance(factory, ScenarioStorage)
-        assert isinstance(store, ScenarioStore)
-        assert isinstance(store.records, RecordStore)
-
-
 def backend_factory(tmp_path: Path):
     return InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
 
@@ -236,6 +190,19 @@ def test_injected_store_commits_reads_history_and_recovers(tmp_path: Path) -> No
         reopened.close()
 
 
+def test_a_storage_that_only_opens_sessions_closes_the_session_of_each_read_and_append(tmp_path: Path) -> None:
+    with closing(OpaqueStorage(tmp_path)) as storage:
+        assert storage.append_record(trace("first")).inserted
+        assert not storage.append_record(trace("first")).inserted
+        with storage.state_reads("math") as reads:
+            assert reads.open("runs").state_documents() == {}
+            assert storage.sessions[-1].close_count == 0
+        assert [session.close_count for session in storage.sessions] == [1, 1, 1]
+        storage.archive("math")
+        with pytest.raises(ScenarioDeletedError):
+            storage.append_record(trace("second"))
+
+
 def test_injected_storage_keeps_records_in_the_data_store_that_retention_prunes(tmp_path: Path) -> None:
     data = SQLiteDataStore(tmp_path / "data", LocalTaskFileStore(None))
     factory = OpaqueStorage(tmp_path / "private-store", data=data)
@@ -278,13 +245,19 @@ def test_injected_storage_keeps_records_in_the_data_store_that_retention_prunes(
 
 
 @pytest.mark.parametrize("failure_point", ("recovery", "trainers"))
-def test_failed_construction_closes_injected_store(tmp_path: Path, failure_point: str) -> None:
+def test_failed_construction_closes_injected_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str
+) -> None:
+    def fail_trainers(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("injected trainers failure")
+
+    if failure_point == "trainers":
+        monkeypatch.setattr("reef.control.scenario.factory.build_trainers", fail_trainers)
     factory = OpaqueStorage(tmp_path / "private-store", fail_recovery=failure_point == "recovery")
     dispatcher = assemble_dispatcher(
         backend_factory(tmp_path),
         scenario_storage=factory,
         coordination=memory_coordination(),
-        recipes=FixedRecipe(FailingStageRecipe() if failure_point == "trainers" else Recipe()),
     ).start()
     try:
         with pytest.raises(RuntimeError, match=f"injected {failure_point} failure"):
@@ -320,9 +293,9 @@ def test_failed_reload_closes_new_trainer_and_session(tmp_path: Path, monkeypatc
         with monkeypatch.context() as patch:
             patch.setattr(Trainer, "close", track_close)
             if failure_point == "binding":
-                patch.setattr(Recipe, "activation_rule", fail_restore)
+                patch.setattr(ScenarioFactory, "scenario_binding", fail_restore)
             else:
-                patch.setattr(TrainerData, "restore_consumed_records", fail_restore)
+                patch.setattr(Trainer, "restore_consumed_records", fail_restore)
             with pytest.raises(RuntimeError, match=f"injected {failure_point} failure"):
                 dispatcher.lifecycle.registry.reload("math")
         assert dispatcher.lifecycle.registry.get_or_create("math") is current

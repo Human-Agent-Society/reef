@@ -56,10 +56,10 @@ def test_a_row_gives_the_key_the_type_the_default_and_the_help(reference: Module
 
 
 @pytest.mark.unit
-def test_a_table_can_omit_a_field_and_keep_underscores(reference: ModuleType) -> None:
-    table = reference.Table("example", ExampleSettings, omitted={"name": "the service sets it"}, underscores=True)
+def test_a_table_can_omit_a_field(reference: ModuleType) -> None:
+    table = reference.Table("example", ExampleSettings, omitted={"name": "the service sets it"})
     keys = [line.split("``")[1] for line in reference.table_rows(table) if line.startswith("   ``")]
-    assert keys == ["example.retry_seconds", "example.workers"]
+    assert keys == ["example.retry-seconds", "example.workers"]
 
 
 @pytest.mark.unit
@@ -73,3 +73,16 @@ def test_a_table_that_names_a_missing_field_is_refused(reference: ModuleType) ->
 def test_a_setting_without_help_is_refused(reference: ModuleType) -> None:
     with pytest.raises(reference.SettingsReferenceError, match=r"example\.workers has no help text"):
         reference.row("example.workers", "integer", 2, "")
+
+
+@pytest.mark.unit
+def test_the_page_leaves_out_the_omitted_keys(reference: ModuleType) -> None:
+    page = reference.render()
+    assert not [key for key in reference.OMITTED_KEYS if f"``{key}`` : " in page]
+
+
+@pytest.mark.unit
+def test_an_omitted_key_of_no_setting_is_refused(reference: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(reference.OMITTED_KEYS, "reef.gone", "removed")
+    with pytest.raises(reference.SettingsReferenceError, match=r"OMITTED_KEYS names .*reef\.gone"):
+        reference.render()

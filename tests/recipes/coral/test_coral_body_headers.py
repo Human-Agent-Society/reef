@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 
-from recipes.beta.coral.journal import CallJournal
-from recipes.beta.coral.middleware import ReefGatewayMiddleware
+from recipes.beta.coral.examples.adapter.journal import CallJournal
+from recipes.beta.coral.examples.adapter.middleware import ReefGatewayMiddleware
 
 
 class CaptureDownstream:

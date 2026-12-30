@@ -7,6 +7,7 @@ import pytest
 
 from reef.control.evaluation_reads_calls import verifier_files
 from reef.storage.data.items import StoredItem
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.store import DataStore
 
 
@@ -23,8 +24,8 @@ def trajectory(sequence: int, name: str, attempt: int, *, task_index: int = 2, r
 
 
 def verifier_names(data: MagicMock, page: list[StoredItem]) -> list[str]:
-    def _query(owner: str, *, kind: str | None, after: int, content: bool, **kwargs: object) -> tuple[StoredItem, ...]:
-        if kind != "trajectory":
+    def _query(owner: str, item_filter: ItemFilter, *, after: int, content: bool) -> tuple[StoredItem, ...]:
+        if item_filter.kind != "trajectory":
             return ()
         assert owner == "owner"
         assert content is False

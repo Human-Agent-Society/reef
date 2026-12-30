@@ -309,10 +309,6 @@ class History:
             raise KeyError(f"the history holds no tree {checksum}")
         return HarnessTree.read(directory)
 
-    def runs_of(self, checksum: str) -> tuple[RunRecord, ...]:
-        """The runs of one tree, in the order they ran."""
-        return tuple(record for record in self.runs if record.tree == checksum)
-
     def scores(self, checksum: str, tasks: Sequence[str], *, repeats: int = 1) -> tuple[float | None, ...]:
         """The score values of one tree on ``tasks``, task by task and repeat by repeat, as a method reads them.
 

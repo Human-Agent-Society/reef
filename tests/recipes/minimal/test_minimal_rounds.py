@@ -19,40 +19,31 @@ from pathlib import Path
 
 import pytest
 from tests.support.records import inference, report
-from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, StubTrainingComponent, live_objects
+from tests.support.round_scripts import TOKEN, SavingComponent
+from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
 from tests.support.served_app import Served
-from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
+from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
-from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
-from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_worker import RoundTrialWorker
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE
 from reef.deploy.recipe_cli import pack_recipe_directory
-from reef.storage.data.training_job import TrainingJob
+from reef.execution.sandbox.round_machine import HostTrials
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MINIMAL = REPO_ROOT / "recipes" / "minimal" / "recipe"
-TOKEN = "service-token"
 REPLY = {"choices": [{"message": {"role": "assistant", "content": "4"}, "finish_reason": "stop"}]}
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("REEF_HARBOR_E2E") != "1" or shutil.which("docker") is None or shutil.which("uv") is None,
     reason="runs real Harbor rounds in Docker: set REEF_HARBOR_E2E=1 on a host with Docker and uv",
 )
-
-
-class SavingComponent(UploadComponent):
-    """An upload component whose jobs save one checkpoint, so that each finished job publishes an artifact."""
-
-    def train(self, job: TrainingJob):
-        super().train(job)
-        return StubTrainingComponent.train(self, job)
 
 
 def recipe_with_local_client(tmp_path: Path) -> Path:
@@ -101,7 +92,7 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
     component = SavingComponent(batches, DefaultStart())
     component.checkpoint_root = tmp_path / "checkpoints"
     runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
+    dispatcher = dispatcher_for(tmp_path, live=live_objects(component, runtime))
     # The test steps the rounds itself, with its own loop over the recipe's source.
     dispatcher.lifecycle.round_loop.stop()
     served = Served(create_app(dispatcher, tokens=TOKEN))
@@ -113,13 +104,13 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
         recipe_api_url=f"http://{host}:{served.port}",
         served_url=None,
         serving=dispatcher.coordination.serving_requests,
-        harbor=shutil.which("harbor") or str(Path(sys.executable).parent / "harbor"),
-        environment="docker",
+        trials=HostTrials(
+            shutil.which("harbor") or str(Path(sys.executable).parent / "harbor"), environment="docker", environ={}
+        ),
         work_directory=tmp_path / "work",
         worker_id="worker",
-        environ={},
     )
-    loop = RoundLoop(dispatcher.lifecycle.registry, dispatcher.coordination.work_queue, sources, dispatcher)
+    loop = RoundLoop(dispatcher.lifecycle.registry, dispatcher.coordination.work_queue, sources, dispatcher.serving)
     try:
         current = dispatcher.lifecycle.registry.get_or_create("s")
         assert current is not None
@@ -131,8 +122,8 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
         # Round 0 reads all five reports: its cursor is the last one.
         cursor = dispatcher.lifecycle.registry.require("s").records.last_sequence("s")
         target = next(row["component"] for row in current.artifact_catalog.artifacts() if row["active"])
-        with dispatcher.lifecycle.registry.lock_for("s"):
-            run = scenario_runs(dispatcher, "s").start(
+        with dispatcher.lifecycle.access.locked("s") as current:
+            run = scenario_recipe_runs(current).start(
                 source_digest(data),
                 target,
                 manifest.config,
@@ -153,8 +144,8 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
 
         # Round 0 trains the four runs that passed, and proposes nothing yet.
         run_trial()
-        rounds = scenario_rounds(dispatcher, "s", run.run_id)
-        with dispatcher.lifecycle.registry.lock_for("s"):
+        with dispatcher.lifecycle.access.locked("s") as current:
+            rounds = scenario_recipe_rounds(current, run.run_id)
             decided = rounds.current()
             assert (decided.round, decided.stage, decided.candidates) == (0, "decided", ())
             assert decided.resume is not None and decided.resume.done == "round-0-job"
@@ -162,14 +153,14 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
         assert len(batches[0].samples) == 4
         # Round 1 opens once the job ended, proposes its artifact, and the recipe serves it.
         run_trial()
-        with dispatcher.lifecycle.registry.lock_for("s"):
+        with dispatcher.lifecycle.access.locked("s") as current:
             decided = rounds.current()
             (summary,) = [item for item in rounds.summaries() if item.round == 1]
         assert decided.round == 1 and summary.outcome == "served" and summary.served_artifact is not None
         assert summary.served_artifact != first
         assert dispatcher.lifecycle.registry.get_or_create("s").serving_artifact_id() == summary.served_artifact
         # Round 2 waits for four more reports after the last that round 0 read.
-        with dispatcher.lifecycle.registry.lock_for("s"):
+        with dispatcher.lifecycle.access.locked("s") as current:
             assert decided.resume is not None
             resume = decided.resume
             assert (resume.new_records, resume.after_sequence, resume.request_type) == (4, cursor, "report")

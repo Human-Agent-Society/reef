@@ -16,8 +16,8 @@
 # student's top-K selection, the teacher, and the training forward), so
 # max-tokens-per-gpu and mem-fraction-static are the knobs to tune first if a
 # step runs out of memory. run.sh mints REEF_TOKEN per run directory, starts this
-# file, and then mounts recipe.yaml, the recipe file of the sdpo algorithm, on
-# the rollout's scenario.
+# file, and then runs the recipe directory recipes/sdpo/recipe on the rollout's
+# scenario, with the Slime job options of config.json.
 
 reef:
   host: 0.0.0.0                        # the task container reaches Reef as host.docker.internal
@@ -25,6 +25,13 @@ reef:
   tokens: ["${REEF_TOKEN}"]
   ready-timeout: 3600
   run-dir: ${SDPO_RUN_DIR}/run
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: ${SDPO_RUN_DIR}/recipe-sources
+  # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
+  recipe-api-url: ${SDPO_RECIPE_API_URL:?}
 inference:
   timeout-s: 3600
   # Four single-GPU engines on their own four GPUs.

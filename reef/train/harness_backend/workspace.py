@@ -35,9 +35,8 @@ from typing import Any
 
 from reef.core.tasks.harbor import task_instruction
 from reef.core.training_request import TrainingRequest
-from reef.core.trajectory.atif import prompt_of, reply_of, source_record_id
+from reef.core.trajectory.atif import prompt_of, recorded_payload, reply_of, source_record_id
 from reef.evaluation.harness.history import History, RunRecord
-from reef.evaluation.harness.tasks import client_of
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.tree.tree import HarnessTree
 from reef.protocol.samples import TrajectorySample
@@ -275,13 +274,9 @@ class Workspace:
         """The tasks this job's evaluation runs, the seed tasks first."""
         return tuple(json.loads((self.material / EVALUATION_FILE).read_text(encoding="utf-8"))["tasks"])
 
-    def evaluation_repeats(self) -> int:
-        """The runs the evaluation runs per task and tree; 0 when the deployment configured no scorer."""
-        return int(json.loads((self.material / EVALUATION_FILE).read_text(encoding="utf-8"))["repeats"])
-
     def host(self) -> Mapping[str, Any]:
         """The host facts: ``adapter``, ``parts`` (each part of the adapter's tree, with its ``path``, ``format``,
-        ``renders``, ``holds`` and ``review``), ``config_targets`` and ``tasks_are_directories``. The adapter's
+        ``renders`` and ``holds``), ``config_targets`` and ``tasks_are_directories``. The adapter's
         ``TreeLayout`` is ``reef.harness.adapters.get_adapter(host()["adapter"]).layout``."""
         return json.loads((self.material / HOST_FILE).read_text(encoding="utf-8"))
 
@@ -360,6 +355,17 @@ def write_indented_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
 
 
+def client_of(sample: TrajectorySample) -> str:
+    """The client a sample came from: its ``x-reef-tag-client`` tag, else its session tag, else ``"untagged"``."""
+    metadata = recorded_payload(sample).get("metadata")
+    tags = metadata.get("tags") if isinstance(metadata, Mapping) else None
+    for key in ("client", "session"):
+        value = tags.get(key) if isinstance(tags, Mapping) else None
+        if isinstance(value, str) and value.strip():
+            return value
+    return "untagged"
+
+
 def write_traffic_trace(directory: Path, sample: TrajectorySample) -> None:
     """One client trace: ``trace.json`` and its ATIF ``trajectory.json``."""
     # A client may report structured feedback; the trace keeps it as JSON text.
@@ -407,12 +413,7 @@ def write_run_trace(directory: Path, record: RunRecord, task_directories: bool) 
 def host_facts(descriptor: AdapterDescriptor, task_directories: bool) -> dict[str, Any]:
     """What a method needs to know about the adapter: the parts of its tree, its config targets, and whether the
     tasks are Harbor task directories."""
-    return {
-        "adapter": descriptor.name,
-        "parts": {name: part.to_json() for name, part in descriptor.layout.parts.items()},
-        "config_targets": sorted(descriptor.config_targets),
-        "tasks_are_directories": task_directories,
-    }
+    return {**descriptor.tree_facts(), "tasks_are_directories": task_directories}
 
 
 __all__ = ["MAX_STATE_BYTES", "TRACE_SOURCES", "Trace", "Workspace", "host_facts"]

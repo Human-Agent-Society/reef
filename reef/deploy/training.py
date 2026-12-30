@@ -41,7 +41,6 @@ NO_INFERENCE_REFUSED_SETTINGS = (
     ("inference_handler_factory", "inference.handler-factory"),
     ("inference_handler_config", "inference.handler-config"),
     ("teacher_model_path", "teacher.model-path"),
-    ("generator_settings", "generator"),
 )
 
 
@@ -50,8 +49,8 @@ def validate_no_inference(settings: ServiceSettings) -> None:
 
     The deployment trains on uploaded or imported data and serves no request.
     Engine settings and GPUs therefore have no engine to configure, and a
-    teacher, candidate evaluation, task generation and the runs of a harness
-    would call a model that nothing serves.
+    teacher, candidate evaluation and the runs of a harness would call a model
+    that nothing serves.
     """
     values = asdict(settings)
     configured = [name for key, name in NO_INFERENCE_REFUSED_SETTINGS if values[key]]
@@ -106,7 +105,12 @@ def assemble_training_processes(config: dict[str, Any]) -> None:
         raise DeployConfigError("training.ready-timeout and inference.timeout-s must be positive")
     if settings.train_timeout_s is not None and settings.train_timeout_s <= 0:
         raise DeployConfigError("training.timeout-s must be positive")
-    if settings.upstream_url or settings.upstream_api_key or settings.upstream_api != "openai":
+    if (
+        settings.upstream_url
+        or settings.upstream_api_key
+        or settings.upstream_api != "openai"
+        or settings.upstream_apis
+    ):
         raise DeployConfigError(
             "automatic weight training requires managed inference; remove upstream provider settings"
         )

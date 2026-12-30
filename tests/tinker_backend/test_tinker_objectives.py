@@ -9,7 +9,6 @@ from dataclasses import replace
 import pytest
 from tests.support.trajectories import policy_trajectory
 
-from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm
 from reef.core.plugins import PluginConfigError
 from reef.protocol.training.job_data import JobData
 from reef.train.entropic_advantages import adaptive_entropic_advantages
@@ -58,13 +57,6 @@ def test_a_class_reference_resolves_without_any_table():
     # A reference makes no name: the objective's own name stays unknown to the next resolution.
     with pytest.raises(ValueError, match="unknown Tinker objective"):
         resolve_objective(ExampleObjective.name)
-    # The name that deployment files and stored jobs give for autoenvscaling.
-    stored = resolve_objective("recipes.beta.autoenvscaling.tinker:AutoEnvScalingTinkerObjective")
-    assert type(stored) is AutoEnvScalingAlgorithm and stored.loss_family == "importance_sampling"
-    # A built-in algorithm with its own loss resolves by reference too: the algorithm is its loss.
-    assert (
-        type(resolve_objective("reef.train.tinker_backend.objectives.tttd:TttdTinkerAlgorithm")) is TttdTinkerAlgorithm
-    )
 
 
 @pytest.mark.parametrize(
@@ -83,9 +75,10 @@ def test_a_reference_to_no_valid_algorithm_is_refused(reference, message):
         resolve_objective(f"{__name__}:{reference}")
 
 
-def test_a_slime_algorithm_is_no_tinker_algorithm():
-    with pytest.raises(ValueError, match="must name a class that inherits TinkerAlgorithm"):
-        resolve_objective("reef.train.slime_backend.objectives.tttd.algorithm:TttdAlgorithm")
+@pytest.mark.parametrize("attributes", [{"name": "mine"}, {"loss_family": "mine"}, {"name": "mine", "loss_fn": ""}])
+def test_a_named_algorithm_without_a_loss_fn_is_refused_at_its_definition(attributes):
+    with pytest.raises(TypeError, match="Mine sets no loss_fn: a named Tinker algorithm names the Tinker loss"):
+        type("Mine", (NamelessLoss,), attributes)
 
 
 def test_an_unknown_name_lists_the_built_in_names():
@@ -97,18 +90,11 @@ def test_an_unknown_name_lists_the_built_in_names():
         ),
     ):
         resolve_objective("missing")
-    with pytest.raises(ValueError, match="unknown Tinker objective 'slime_dataset'"):
-        resolve_objective("slime_dataset")
     # A Slime built-in that Tinker does not hold is no Tinker name.
     with pytest.raises(ValueError, match="unknown Tinker objective 'openclawrl'"):
         resolve_objective("openclawrl")
     with pytest.raises(PluginConfigError, match=r"must be 'package\.module:ClassName'"):
         resolve_objective(":ExampleObjective")
-
-
-def test_the_tttd_algorithm_is_a_built_in_and_is_its_loss():
-    assert BUILTIN_ALGORITHMS["tttd"] == "reef.train.tinker_backend.objectives.tttd:TttdTinkerAlgorithm"
-    assert type(resolve_objective("tttd")) is TttdTinkerAlgorithm
 
 
 def grouped_data(groups: Mapping[str, Sequence[float]]) -> JobData:
@@ -141,8 +127,6 @@ def test_the_group_mean_baseline_is_the_reward_minus_the_group_mean(groups, adva
     signal = algorithm.prepare_job(data, {"steps": 2})
     assert (signal.action, signal.next_algorithm_state) == ("train", {"steps": 3})
     assert signal.advantages == pytest.approx(advantages)
-    # AutoEnvScaling's algorithm is the same method under its own name.
-    assert AutoEnvScalingAlgorithm().prepare_job(data, {"steps": 2}) == signal
 
 
 def test_a_job_of_constant_groups_trains_nothing_with_the_group_mean_baseline():
@@ -219,19 +203,17 @@ def test_group_advantages_are_computed_before_optimizer_partitioning():
     assert len(steps.metrics["adaptive_betas"]) == 2
 
 
-def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_class():
-    # A recipe names its algorithm classes, so the recipe's import loads their modules. They load no SDK and no torch.
+def test_a_built_in_objective_resolves_in_a_process_without_the_sdk_and_torch():
+    # Control resolves the objective of a job, and has no SDK and no torch.
     subprocess.run(
         [
             sys.executable,
             "-c",
             (
                 "import sys\n"
-                "from reef.control.recipe.registry import recipe_class_for\n"
-                "recipe = recipe_class_for('recipes.tttd.recipe:TTTDRecipe')\n"
                 "from reef.train.tinker_backend.objectives import resolve_objective\n"
                 "from reef.train.step_scheduling import StepScheduling\n"
-                "algorithm = resolve_objective(recipe.default_parameters('tinker')['trajectory']['objective'])\n"
+                "algorithm = resolve_objective('tttd')\n"
                 "algorithm.validate_scheduling(StepScheduling())\n"
                 "assert type(algorithm).__name__ == 'TttdTinkerAlgorithm'\n"
                 "assert not {'torch', 'ray', 'slime', 'tinker'} & sys.modules.keys()\n"

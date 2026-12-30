@@ -10,7 +10,8 @@ from typing import cast
 from aiohttp import web
 
 from reef.control.evaluation_reads import EvaluationReads
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.core.errors import MissingResourceError
 from reef.core.evaluation.calls import CALLERS, Caller
 from reef.core.http.payload import read_object
 from reef.core.http.web import add_public_route
@@ -23,6 +24,20 @@ def caller_query(request: web.Request) -> Caller:
     if caller not in CALLERS:
         raise ValueError(f"caller is one of {', '.join(CALLERS)}")
     return cast(Caller, caller)
+
+
+def conversation_query(request: web.Request) -> tuple[int, int] | None:
+    """The ``attempt`` and ``conversation`` queries of a trajectory route, or None when both are absent. ``ValueError``,
+    which answers HTTP 400, for one without the other, an attempt below 1 or a conversation below 0."""
+    attempt, conversation = request.query.get("attempt"), request.query.get("conversation")
+    if attempt is None and conversation is None:
+        return None
+    if attempt is None or conversation is None:
+        raise ValueError("attempt and conversation are given together")
+    chosen = (int(attempt), int(conversation))
+    if chosen[0] < 1 or chosen[1] < 0:
+        raise ValueError("attempt is at least 1 and conversation at least 0")
+    return chosen
 
 
 def register_evaluation_reads(app: web.Application, *, evaluation_reads: EvaluationReads) -> None:
@@ -54,7 +69,7 @@ def register_evaluation_list_reads(app: web.Application, *, evaluation_reads: Ev
         scenario = request.match_info["scenario"]
         stored = await asyncio.to_thread(evaluation_reads.get, scenario, evaluation_id)
         if stored is None:
-            raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
+            raise MissingResourceError(f"no evaluation {evaluation_id!r}")
         score_levels = request.query.get("score_levels", "false")
         if score_levels not in ("true", "false"):
             raise ValueError("score_levels is true or false")
@@ -107,7 +122,7 @@ def register_rollout_reads(app: web.Application, *, evaluation_reads: Evaluation
             )
             page = None if views is None else {"rollouts": views}
         if page is None:
-            raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
+            raise MissingResourceError(f"no evaluation {evaluation_id!r}")
         return web.json_response(
             {"scenario": scenario, "evaluation_id": evaluation_id, **page},
             headers={"Cache-Control": "no-store"},
@@ -120,7 +135,7 @@ def register_rollout_reads(app: web.Application, *, evaluation_reads: Evaluation
             raise ValueError("attempts is 'all', or absent for the scored attempt of each rollout")
         items = await asyncio.to_thread(evaluation_reads.exported_rollouts, scenario, evaluation_id)
         if items is None:
-            raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
+            raise MissingResourceError(f"no evaluation {evaluation_id!r}")
         response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson", "Cache-Control": "no-store"})
         await response.prepare(request)
         # One rollout's calls at a time, so the memory of an export does not grow with the evaluation.
@@ -144,11 +159,20 @@ def register_rollout_call_reads(app: web.Application, *, evaluation_reads: Evalu
         scenario, evaluation_id = request.match_info["scenario"], request.match_info["evaluation_id"]
         # A path number that is not an integer is a ValueError, which answers HTTP 400.
         task_index, repeat = int(request.match_info["task_index"]), int(request.match_info["repeat"])
+        conversations = request.query.get("conversations", "false")
+        if conversations not in ("true", "false"):
+            raise ValueError("conversations is true or false")
         views = await asyncio.to_thread(
-            evaluation_reads.calls_json, scenario, evaluation_id, task_index, repeat, caller_query(request)
+            evaluation_reads.calls_json,
+            scenario,
+            evaluation_id,
+            task_index,
+            repeat,
+            caller_query(request),
+            conversations=conversations == "true",
         )
         if views is None:
-            raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
+            raise MissingResourceError(f"no evaluation {evaluation_id!r}")
         return web.json_response(
             {
                 "scenario": scenario,
@@ -171,17 +195,23 @@ def register_rollout_call_reads(app: web.Application, *, evaluation_reads: Evalu
             evaluation_reads.call_json, scenario, evaluation_id, task_index, repeat, attempt, index, caller
         )
         if view is None:
-            raise web.HTTPNotFound(text=f"evaluation {evaluation_id!r} keeps no call {'/'.join(map(str, key))}")
+            raise MissingResourceError(f"evaluation {evaluation_id!r} keeps no call {'/'.join(map(str, key))}")
         return web.json_response(view, headers={"Cache-Control": "no-store"})
 
     async def trajectories(request: web.Request) -> web.Response:
         scenario, evaluation_id = request.match_info["scenario"], request.match_info["evaluation_id"]
         task_index, repeat = int(request.match_info["task_index"]), int(request.match_info["repeat"])
         views = await asyncio.to_thread(
-            evaluation_reads.trajectories_json, scenario, evaluation_id, task_index, repeat, caller_query(request)
+            evaluation_reads.trajectories_json,
+            scenario,
+            evaluation_id,
+            task_index,
+            repeat,
+            caller_query(request),
+            chosen=conversation_query(request),
         )
         if views is None:
-            raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
+            raise MissingResourceError(f"no evaluation {evaluation_id!r}")
         return web.json_response(
             {
                 "scenario": scenario,
@@ -219,7 +249,7 @@ def register_evaluation_writes(app: web.Application, *, evaluations: ArtifactEva
         evaluation_id = request.match_info["evaluation_id"]
         stored = await asyncio.to_thread(evaluations.cancel, request.match_info["scenario"], evaluation_id)
         if stored is None:
-            raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
+            raise MissingResourceError(f"no evaluation {evaluation_id!r}")
         return web.json_response(stored.to_json())
 
     async def retry(request: web.Request) -> web.Response:
@@ -229,11 +259,18 @@ def register_evaluation_writes(app: web.Application, *, evaluations: ArtifactEva
         timed_out = changes.pop("timed_out", False)
         if not isinstance(timed_out, bool):
             raise ValueError("timed_out is true or false")
+        expected_attempts = changes.pop("expected_attempts", None)
         stored = await asyncio.to_thread(
-            evaluations.run_again, request.match_info["scenario"], evaluation_id, "retry", changes, timed_out=timed_out
+            evaluations.run_again,
+            request.match_info["scenario"],
+            evaluation_id,
+            "retry",
+            changes,
+            expected_attempts=expected_attempts,
+            timed_out=timed_out,
         )
         if stored is None:
-            raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
+            raise MissingResourceError(f"no evaluation {evaluation_id!r}")
         return web.json_response(stored.to_json(), status=202)
 
     async def resume(request: web.Request) -> web.Response:
@@ -244,7 +281,7 @@ def register_evaluation_writes(app: web.Application, *, evaluations: ArtifactEva
             evaluations.run_again, request.match_info["scenario"], evaluation_id, "resume", changes
         )
         if stored is None:
-            raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
+            raise MissingResourceError(f"no evaluation {evaluation_id!r}")
         return web.json_response(stored.to_json(), status=202)
 
     add_public_route(app, "evaluations.get_capabilities", capabilities)

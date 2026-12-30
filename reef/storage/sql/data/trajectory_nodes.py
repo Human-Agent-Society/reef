@@ -14,6 +14,7 @@ from typing import Any, NamedTuple
 
 from sqlalchemy import BigInteger, Column, Index, MetaData, String, Table, Text, select, update
 from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.trajectory.atif_calls import AtifCall, CallShape, atif_entries, atif_reply, call_shape
 from reef.core.trajectory.index import CallKey, ParentCandidate, best_parent
@@ -210,26 +211,28 @@ class TrajectoryNodes:
         table = self.nodes.table
         candidates: dict[tuple[str, str], list[ParentCandidate]] = {}
         hashes = sorted({prefix for node in new_nodes for prefix in node.key.prefix_sha256})
-        for batch in batches(hashes):
-            rows = connection.execute(
-                select(
-                    table.c.scenario,
-                    table.c.list_sha256,
-                    table.c.node_sequence,
-                    table.c.entry_count,
-                    table.c.reply_count,
-                    table.c.reply_sha256,
-                    table.c.agent_record_id,
-                ).where(
-                    self.nodes.condition(),
-                    table.c.scenario.in_({node.scenario for node in new_nodes}),
-                    table.c.list_sha256.in_(batch),
+        scenarios = sorted({node.scenario for node in new_nodes})
+        for scenario_batch in batches(scenarios):
+            for batch in batches(hashes):
+                rows = connection.execute(
+                    select(
+                        table.c.scenario,
+                        table.c.list_sha256,
+                        table.c.node_sequence,
+                        table.c.entry_count,
+                        table.c.reply_count,
+                        table.c.reply_sha256,
+                        table.c.agent_record_id,
+                    ).where(
+                        self.nodes.condition(),
+                        table.c.scenario.in_(scenario_batch),
+                        table.c.list_sha256.in_(batch),
+                    )
                 )
-            )
-            for scenario, list_sha256, sequence, count, reply_count, reply, record_id in rows:
-                candidates.setdefault((scenario, list_sha256), []).append(
-                    ParentCandidate(int(sequence), int(count), int(reply_count), reply, record_id)
-                )
+                for scenario, list_sha256, sequence, count, reply_count, reply, record_id in rows:
+                    candidates.setdefault((scenario, list_sha256), []).append(
+                        ParentCandidate(int(sequence), int(count), int(reply_count), reply, record_id)
+                    )
         return candidates
 
     def append_many(
@@ -306,22 +309,26 @@ class TrajectoryNodes:
                     node.agent_record_id,
                 )
             )
-        connection.execute(table.insert().values(values))
+        connection.execute(table.insert(), values)
         # A parent that is new in this call gets its children here too. Most parents have one child, so this is
         # usually one statement.
         by_count: dict[int, list[int]] = {}
         for sequence, count in children.items():
             by_count.setdefault(count, []).append(sequence)
         for count, sequences in by_count.items():
-            connection.execute(
-                update(table)
-                .where(self.nodes.condition(), table.c.node_sequence.in_(sequences))
-                .values(record_count=table.c.record_count + count)
-            )
+            for batch in batches(sequences):
+                connection.execute(
+                    update(table)
+                    .where(self.nodes.condition(), table.c.node_sequence.in_(batch))
+                    .values(record_count=table.c.record_count + count)
+                )
 
-    def paths(self, connection: Connection, node_sequences: Iterable[int], *columns: str) -> list[RowMapping]:
+    def paths(
+        self, connection: Connection, node_sequences: Iterable[int], *columns: str | ColumnElement[Any]
+    ) -> list[RowMapping]:
         """The nodes on the paths from ``node_sequences`` to their roots, each once, with ``node_sequence``,
-        ``parent_sequence`` and ``columns``."""
+        ``parent_sequence`` and ``columns``: names of the table's columns, or labelled expressions over a node's row.
+        """
         table = self.nodes.table
         found: dict[int, RowMapping] = {}
         for batch in batches(sorted(set(node_sequences))):
@@ -336,9 +343,11 @@ class TrajectoryNodes:
                 )
             )
             rows = connection.execute(
-                select(table.c.node_sequence, table.c.parent_sequence, *(table.c[name] for name in columns)).where(
-                    self.nodes.condition(), table.c.node_sequence.in_(select(path.c.node_sequence))
-                )
+                select(
+                    table.c.node_sequence,
+                    table.c.parent_sequence,
+                    *(table.c[column] if isinstance(column, str) else column for column in columns),
+                ).where(self.nodes.condition(), table.c.node_sequence.in_(select(path.c.node_sequence)))
             ).mappings()
             found.update((int(row["node_sequence"]), row) for row in rows)
         return sorted(found.values(), key=lambda row: int(row["node_sequence"]))

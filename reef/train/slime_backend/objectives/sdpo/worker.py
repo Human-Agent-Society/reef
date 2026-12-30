@@ -40,7 +40,7 @@ from reef.train.slime_backend.objectives.distill.objective import (
     loss_metrics,
     student_response_rows,
     sum_of_weighted_sample_means,
-    top_k_divergences,
+    top_k_divergences_with_stats,
     truncated_importance_weights,
 )
 from reef.train.slime_backend.objectives.distill.teacher import compute_teacher_rows, process_teacher_weights
@@ -81,8 +81,8 @@ def sdpo_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
 
     # 1. The self-teacher is a copy of the model's weights. Before each pass it moves toward the trained weights
     #    by ``teacher_update_rate``, 0.05 by default: 0 keeps the weights of the start, and 1 is the trained
-    #    model itself. The copy lives in the worker and starts from the weights that the job starts with. An
-    #    SDPO job is one optimizer step, so the teacher of a step has the weights that the step starts with.
+    #    model itself. The copy lives in the worker. It starts from the weights that the worker starts with, and
+    #    moves on over the jobs that the worker trains.
     self_teacher = process_teacher_weights(settings)
 
     # 2. Two forward passes without gradients. The first runs on the trained weights over each student's
@@ -118,7 +118,7 @@ def sdpo_loss(
     #    is its probabilities at the K ids, plus one bucket that holds the probability of all other ids. The
     #    ``divergence`` setting names the divergence: ``jsd``, SDPO's default, is the generalized Jensen-Shannon
     #    divergence, in which ``jsd_beta`` is the teacher's weight in the mixture.
-    divergences = top_k_divergences(settings, batch, student_rows)
+    divergences, sampled_log_probs, _ = top_k_divergences_with_stats(settings, batch, student_rows)
 
     # 3. The first ``skip_response_tokens`` tokens of each reply are left out of the loss. SDPO trains every
     #    token by default.
@@ -143,6 +143,7 @@ def sdpo_loss(
         sum_of_sample_mean,
         cap=settings.importance_sampling_cap,
         level=settings.importance_sampling_level,
+        student_log_probs=sampled_log_probs,
     )
 
     # 6. The loss: for each sample, its weight times the mean over its tokens of the importance weight times

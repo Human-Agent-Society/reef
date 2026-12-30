@@ -260,7 +260,7 @@ async def serve_managed(
             with contextlib.suppress(FileNotFoundError):
                 current = os.lstat(control_socket)
                 if (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
-                    control_socket.unlink()
+                    await asyncio.to_thread(control_socket.unlink)
 
 
 def configure_owner_watch(app: web.Application, acceptance: RequestAcceptance, owner_fd: int) -> None:

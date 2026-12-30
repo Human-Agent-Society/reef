@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "The report of one graded attempt",
+  "type": "object",
+  "required": [
+    "score"
+  ],
+  "properties": {
+    "score": {
+      "description": "The grader's score of the attempt.",
+      "type": "number"
+    }
+  }
+}

@@ -23,7 +23,7 @@ from tests.support.harness_jobs import (
     TreeArtifacts,
     build_harness_backend,
     harness_component,
-    harness_recipe,
+    harness_jobs,
 )
 from tests.support.harness_service import backend_step
 from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER, StandInRemoteExecutor
@@ -136,14 +136,14 @@ def agent_backend(tmp_path: Path, upstream: Upstream, mode: str = ""):
     binary.chmod(0o755)
     binary.with_name("mode").write_text(mode)
     method = AgentMethod.from_config({"prompts": str(method_folder(tmp_path)), "model": "proposer"})
-    recipe, live = harness_recipe(
+    jobs, live = harness_jobs(
         tmp_path,
         method,
         agent=AgentSettings("pi", LocalExecutor(), 60.0, str(binary)),
         models={"proposer": ModelBinding(base_url=upstream.base_url, model="proposer-model", api_key="k")},
     )
-    artifacts = TreeArtifacts(recipe.seed)
-    return build_harness_backend(recipe, live, "demo", artifacts)
+    artifacts = TreeArtifacts(jobs.seed)
+    return build_harness_backend(jobs, live, "demo", artifacts)
 
 
 def test_the_agent_edits_the_workspace_through_its_tools_and_its_notes_become_the_steps(
@@ -193,10 +193,10 @@ def test_a_method_folder_needs_a_start_prompt(tmp_path: Path) -> None:
 
 def test_a_method_that_runs_an_agent_needs_harness_agent(tmp_path: Path) -> None:
     """A job whose method runs a coding agent fails its check on a deployment without ``harness.agent``."""
-    recipe, live = harness_recipe(tmp_path, IdleMethod())
+    jobs, live = harness_jobs(tmp_path, IdleMethod())
     component = harness_component(live)
     settings = replace(
-        recipe.job_settings(),
+        jobs.settings,
         method={
             "module": "reef.plugins.training_backend:AgentMethod",
             "config": {"prompts": str(method_folder(tmp_path))},
@@ -228,8 +228,12 @@ def test_agent_settings_choose_the_adapter_and_the_isolation(monkeypatch, tmp_pa
         agent_settings({}, {"provider": "seatbelt"}, {}, state_dir=state_dir)
     with pytest.raises(ValueError, match="options only with a cloud provider"):
         agent_settings({}, {"provider": "host", "e2b_template": "mine"}, {}, state_dir=state_dir)
-    with pytest.raises(ValueError, match="positive number"):
+    with pytest.raises(ValueError, match=r"harness\.agent\.timeout-s must be a positive number"):
         agent_settings({"timeout_s": 0}, none, {}, state_dir=state_dir)
+    hyphens = agent_settings({"timeout-s": 60}, none, {}, state_dir=state_dir)
+    assert hyphens is not None and hyphens.timeout_s == 60.0
+    with pytest.raises(ValueError, match=r"harness\.agent names timeout-s twice"):
+        agent_settings({"timeout-s": 60, "timeout_s": 60}, none, {}, state_dir=state_dir)
     # E2B: the key from the options, else the environment; none at all is refused at startup.
     with pytest.raises(ValueError, match=r"provider is e2b, but .*E2B_API_KEY"):
         agent_settings({}, {"provider": "e2b"}, {}, state_dir=state_dir)

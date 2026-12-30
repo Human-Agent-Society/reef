@@ -10,7 +10,7 @@ The queue messages and contracts are defined in ``reef.core.work.inference``.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ScenarioModel, ScheduledStop, ServePayload
@@ -73,7 +73,7 @@ class ServedModelsWriter(ServedModels):
         """Make ``weights`` the traffic split of ``scenario``. Empty ``weights`` remove the split.
 
         An artifact can have a weight before it has a route: inference then gives its requests to the active
-        artifact (``InferenceReplica.route``). A withdrawal of the scenario also removes the split.
+        artifact (``RowSelection.route``). A withdrawal of the scenario also removes the split.
         """
 
     @abstractmethod
@@ -87,10 +87,6 @@ class ServedModelsWriter(ServedModels):
     @abstractmethod
     def due_stops(self, now: float) -> tuple[ScheduledStop, ...]:
         """The scheduled stops with ``stop_after <= now``, oldest first."""
-
-    @abstractmethod
-    def delete_stop(self, served: ServedArtifact, *, control_lease_number: int) -> None:
-        """Remove the scheduled stop of ``served``, if there is one."""
 
     def is_referenced(self, served: ServedArtifact) -> bool:
         """Whether any published route uses ``served``'s engine URL and model name."""
@@ -123,6 +119,12 @@ class ServingRequests(ServingStatus):
     Each scenario has at most one current request. Control selects it under a control lease.
     The inference owner completes startup and stops, and recovers work after a takeover.
     """
+
+    def current_requests(self, scenarios: Sequence[str]) -> Mapping[str, WorkItem]:
+        """The ``current_request`` of each of ``scenarios`` that has one, by scenario, or an empty mapping from a store
+        that cannot read them all at once or whose read of them all failed. The caller then reads the request of each
+        scenario that it needs."""
+        return {}
 
     @abstractmethod
     def request(

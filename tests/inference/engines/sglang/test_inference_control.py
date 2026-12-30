@@ -9,8 +9,8 @@ from reef.execution.executor.base import ExecutorLaunch, WorkerSpec
 from reef.execution.executor.delegating import DelegatingExecutor
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
+from reef.inference.engines.control import EngineControl
 from reef.inference.engines.sglang.config import SGLangSettings
-from reef.inference.engines.sglang.control import SGLangControl
 
 pytestmark = pytest.mark.skipif(os.environ.get("REEF_TEST_RAY") != "1", reason="opt-in real Ray integration")
 
@@ -86,7 +86,7 @@ def test_a_borrowed_control_connection_reaches_the_engines_and_leaves_them_to_th
                 options={"num_cpus": 1, "num_gpus": 0},
                 workers=(
                     WorkerSpec(
-                        SGLangControl,
+                        EngineControl,
                         args=(SGLangSettings("model", 1, 1, 1, executor=CpuServingExecutor), None),
                     ),
                 ),

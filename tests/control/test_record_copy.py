@@ -5,12 +5,12 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from tests.support.trajectory_uploads import UploadRecipe, dispatcher_for
+from tests.support.trajectory_uploads import dispatcher_for, upload_live
 
 from reef.control.dispatcher import Dispatcher
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples.service.worker import SamplesWorker
+from reef.storage.data.queries import ItemFilter
 
 
 def report(record_id: str) -> AgentRecord:
@@ -22,7 +22,7 @@ def report(record_id: str) -> AgentRecord:
 def record_item_ids(dispatcher: Dispatcher, count: int) -> list[str]:
     """The IDs of the record items of owner ``s``, after ``count`` of them exist."""
     deadline = time.monotonic() + 10
-    while len(items := dispatcher.data.store.query("s", kind="record")) < count:
+    while len(items := dispatcher.data.store.query("s", ItemFilter(kind="record"))) < count:
         if time.monotonic() > deadline:
             raise AssertionError(f"{len(items)} of {count} record items exist")
         time.sleep(0.02)
@@ -30,45 +30,31 @@ def record_item_ids(dispatcher: Dispatcher, count: int) -> list[str]:
 
 
 def test_each_accepted_report_becomes_a_record_item(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     try:
         dispatcher.lifecycle.registry.get_or_create("s")
         dispatcher.records.accept_record(report("r1"))
         dispatcher.records.accept_record(report("r2"))
         assert record_item_ids(dispatcher, 2) == ["s/r1", "s/r2"]
-        (item,) = dispatcher.data.store.query("s", kind="record", limit=1)
+        (item,) = dispatcher.data.store.query("s", ItemFilter(kind="record"), limit=1)
         assert item.scenarios == {"s": "train"}
     finally:
         dispatcher.close()
 
 
-def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_stores_no_copy(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+def test_another_scenario_of_the_owner_reads_an_item_that_names_it_and_stores_no_copy(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     try:
         for scenario in ("s", "t"):
             dispatcher.lifecycle.registry.get_or_create(scenario)
         dispatcher.settings.set_scenario_owner("t", "s")
         dispatcher.records.accept_record(report("r1"))
         record_item_ids(dispatcher, 1)
-        # The test reads the records itself from here on: the samples service must not read them first.
-        samples = [worker for worker in dispatcher.workers.snapshot() if isinstance(worker, SamplesWorker)]
-        assert samples
-        for worker in samples:
-            worker.stop()
         dispatcher.data.store.update("s", ["s/r1"], {"scenarios": {"t": "train"}})
         dispatcher.settings.sync_items("s", ["t"])
         with dispatcher.lifecycle.access.locked("t") as current:
-            trainer = current.trainers[0].trainer
-            assert trainer.holds_untrained_records()
-            assert trainer.data.produce_samples().records_read == 1
-            assert trainer.data.produce_samples().records_read == 0, "a process reads each record once"
             assert current.store.records.read("t", "s/r1") is None, "t stores no copy"
             assert current.used_record("s/r1").payload == {"score": 1.0}
-
-        # A new process reads the item again: no commit consumed it.
-        dispatcher.lifecycle.registry.reload("t")
-        with dispatcher.lifecycle.access.locked("t") as current:
-            assert current.trainers[0].trainer.data.produce_samples().records_read == 1
 
         # Without the use, the read stops.
         dispatcher.data.store.update("s", ["s/r1"], {"scenarios": {"t": None}})
@@ -76,21 +62,18 @@ def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_store
             assert current.used_record("s/r1") is None
         dispatcher.data.store.update("s", ["s/r1"], {"scenarios": {"t": "train"}})
 
-        # Resume the readers. Control kept its original lease throughout the manual reads.
-        for worker in samples:
-            worker.start()
         # Archiving t releases the item; the record stays an item of its origin.
         dispatcher.lifecycle.delete_scenario("t")
         dispatcher.lifecycle.sweeper.sweep()
-        (item,) = dispatcher.data.store.query("s", kind="record")
+        (item,) = dispatcher.data.store.query("s", ItemFilter(kind="record"))
         assert item.scenarios == {"s": "train"}
 
         # Deleting the origin releases its record items too: no scenario reads them.
         dispatcher.lifecycle.delete_scenario("s")
         dispatcher.lifecycle.sweeper.sweep()
-        (item,) = dispatcher.data.store.query("s", kind="record")
+        (item,) = dispatcher.data.store.query("s", ItemFilter(kind="record"))
         assert item.scenarios == {}
-        assert dispatcher.data.store.query("s", scenario="s") == ()
+        assert dispatcher.data.store.query("s", ItemFilter(scenario="s")) == ()
     finally:
         dispatcher.close()
 
@@ -103,7 +86,7 @@ def evaluation_call(index: int) -> EvaluationCall:
 def test_the_calls_of_an_evaluation_read_the_scenarios_generation_once_and_again_after_its_end(
     tmp_path: Path, monkeypatch
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     try:
         for scenario in ("s", "t"):
             dispatcher.lifecycle.registry.get_or_create(scenario)
@@ -120,12 +103,12 @@ def test_the_calls_of_an_evaluation_read_the_scenarios_generation_once_and_again
         for index in range(3):
             dispatcher.lifecycle.candidates.add_evaluation_call("t", "e1", "a1", evaluation_call(index))
         assert reads == ["t"]
-        assert len(data.query("s", kind="record")) == 3
+        assert len(data.query("s", ItemFilter(kind="record"))) == 3
         # The end of the generation refuses the next call once; the call is kept in the new generation.
         data.delete_scenario("s", "t")
         dispatcher.lifecycle.candidates.add_evaluation_call("t", "e1", "a1", evaluation_call(3))
         assert reads == ["t", "t"]
-        assert "t/e1:0:0:1:3" in {item.item_id for item in data.query("s", kind="record")}
+        assert "t/e1:0:0:1:3" in {item.item_id for item in data.query("s", ItemFilter(kind="record"))}
         # A scenario with its default owner can still take another, so each call reads its data again.
         dispatcher.lifecycle.candidates.add_evaluation_call("s", "e2", "a1", evaluation_call(0))
         dispatcher.lifecycle.candidates.add_evaluation_call("s", "e2", "a1", evaluation_call(1))

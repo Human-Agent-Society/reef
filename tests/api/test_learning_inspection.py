@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import replace
 
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
@@ -16,7 +17,6 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.records import RecordRetention
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -83,9 +83,8 @@ def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path)
             )
             contract = await (await client.get("/reef/scenarios/one/contract", headers=headers)).json()
             assert "historical_decisions_available" not in contract
-            assert "training_mode" in contract
-            # The route gives the jobs class name under ``jobs`` only: its older names were removed (RFC #1918).
-            assert contract["jobs"] and "sample2job" not in contract and "processor" not in contract
+            assert "training_mode" not in contract
+            assert "jobs" not in contract
             assert contract["report_schema"] is None
             commits = await (await client.get("/reef/scenarios/one/commits?limit=1", headers=headers)).json()
             assert commits["commits"][0]["consumed_ids"] == ["consumed"]

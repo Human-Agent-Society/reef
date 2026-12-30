@@ -392,6 +392,24 @@ paths:
         content:
           application/json:
             schema: {$ref: common.yaml#/components/schemas/CountsRequest}
+  /internal/v1/data/transfers/backlog:
+    post:
+      operationId: runtimeDataTransfersBacklog
+      summary: Backlog
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/Backlog}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/BacklogRequest}
   /internal/v1/data/transfers/prefix-state-counts:
     post:
       operationId: runtimeDataTransfersPrefixStateCounts
@@ -446,6 +464,7 @@ components:
           owner: {$ref: ../messages.schema.json#/$defs/DataImportRequest/properties/owner}
           uri: {$ref: ../messages.schema.json#/$defs/DataImportRequest/properties/uri}
           metadata: {$ref: ../messages.schema.json#/$defs/DataImportRequest/properties/metadata}
+          set_instances: {$ref: ../messages.schema.json#/$defs/DataImportRequest/properties/set_instances}
           transfer_id: {$ref: common.yaml#/components/schemas/Identifier}
           ordering_key: {$ref: common.yaml#/components/schemas/Identifier}
           available_at: {$ref: common.yaml#/components/schemas/UtcTime}
@@ -460,6 +479,7 @@ components:
           ids: {$ref: ../messages.schema.json#/$defs/DataExportRequest/properties/ids}
           kind: {$ref: ../messages.schema.json#/$defs/DataExportRequest/properties/kind}
           scenario: {$ref: ../messages.schema.json#/$defs/DataExportRequest/properties/scenario}
+          set: {$ref: ../messages.schema.json#/$defs/DataExportRequest/properties/set}
           transfer_id: {$ref: common.yaml#/components/schemas/Identifier}
           ordering_key: {$ref: common.yaml#/components/schemas/Identifier}
           available_at: {$ref: common.yaml#/components/schemas/UtcTime}
@@ -469,8 +489,10 @@ components:
         additionalProperties: false
         allOf:
         - {$ref: ../messages.schema.json#/$defs/DataExportRequest/allOf/0}
+        - {$ref: ../messages.schema.json#/$defs/DataExportRequest/allOf/1}
       - type: object
         properties:
+          artifact_ids: {$ref: ../messages.schema.json#/$defs/ArtifactCopyRequest/properties/artifact_ids}
           scenario: {$ref: common.yaml#/components/schemas/Identifier}
           transfer_id: {$ref: common.yaml#/components/schemas/Identifier}
           ordering_key: {$ref: common.yaml#/components/schemas/Identifier}
@@ -496,6 +518,10 @@ components:
         transfer_id: datatransfers-1
         max_attempts: 3
       - scenario: demo
+        operation: copy_artifacts
+        max_attempts: 3
+      - artifact_ids: [artifact-a1]
+        scenario: demo
         operation: copy_artifacts
         max_attempts: 3
     Resource:
@@ -532,7 +558,7 @@ components:
           properties:
             transfer_id: {$ref: common.yaml#/components/schemas/Identifier}
             operation: {const: copy_artifacts}
-            transfer: {$ref: ../messages.schema.json#/$defs/EmptyMessage}
+            transfer: {$ref: ../messages.schema.json#/$defs/ArtifactCopyRequest}
             result:
               anyOf:
               - {$ref: ../messages.schema.json#/$defs/ItemCount}
@@ -752,6 +778,7 @@ components:
       properties:
         after_sequence: {type: integer, minimum: 0}
         limit: {type: integer, minimum: 1, maximum: 1000, default: 1000}
+        payload: {type: boolean, default: true}
       required: [after_sequence]
       additionalProperties: false
     BatchRequest:

@@ -9,7 +9,8 @@ provider proxy with the deployment's provider key.
 from __future__ import annotations
 
 from reef.core.serving import ServedArtifact
-from reef.inference.contracts import EngineClients, InferenceHandler, InferenceRuntime
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.engine_contracts import EngineClients
 from reef.inference.http import InferenceProxyRuntime
 
 
@@ -28,6 +29,10 @@ class DeploymentEngineClients(EngineClients):
         self.provider_key = provider_key
         self.timeout_seconds = timeout_seconds
         self.proxies: dict[str, InferenceHandler] = {}
+
+    @property
+    def converts_calls(self) -> bool:
+        return self.runtime is not None and self.runtime.client_apis != self.runtime.apis
 
     def handler(self, served: ServedArtifact) -> InferenceHandler:
         if self.runtime is not None:

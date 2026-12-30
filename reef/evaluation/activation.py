@@ -3,13 +3,13 @@
 An ``activation`` section has this shape::
 
     activation:
-      module: always            # or never, evaluated, or a package.module:ClassName
+      module: evaluated         # or always, never, or a package.module:ClassName
       config:
-        review_kinds: [skill]
+        min_mean_score: 0.8
 
-- ``always`` (``AlwaysActivate``) activates every new artifact, except a harness tree that changes a reviewed
-  kind: a kind in ``review_kinds``. A harness recipe adds the parts its adapter always reviews. It is the
-  default.
+The rule alone decides, for a harness as for weights: what an artifact changes plays no role.
+
+- ``always`` (``AlwaysActivate``) activates every new artifact. It is the default.
 - ``never`` (``NeverActivate``) activates none; a person sets what the scenario serves
   (``served`` of ``POST /reef/scenarios/{scenario}/update``).
 - ``evaluated`` (``EvaluatedActivation``) activates an artifact once an evaluation of it finishes with a
@@ -31,42 +31,20 @@ from typing import Any, Literal, Self
 
 from reef.core.activation import ActivationRule, MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation
-from reef.core.plugins import PluginConfigError, PluginReference, class_reference, import_plugin_class
+from reef.core.plugins import PluginConfigError, PluginReference, class_reference
 from reef.protocol.evaluation.scores import RolloutScores
-from reef.protocol.evaluation.selection import Evaluation, VersionScores
+from reef.protocol.evaluation.selection import VersionScores
 
 
 class AlwaysActivate(ActivationRule):
-    """Activate every new artifact, except a harness tree that changes a reviewed kind.
+    """Activate every new artifact.
 
-    Values: ``review_kinds`` is a frozenset of non-empty node kind names. Operations: ``activates(made)`` is true
-    exactly when ``made.changed_kinds`` has no kind in ``review_kinds``;
-    ``activates_evaluated`` is false. Purpose: the ``always`` activation section, and the rule when there is no
-    section.
+    Operations: ``activates`` and ``accepts`` are true, and ``activates_evaluated`` is false. Purpose: the ``always``
+    activation section, which takes no config, and the rule when there is no section.
     """
 
-    def __init__(self, review_kinds: frozenset[str] = frozenset()) -> None:
-        if not isinstance(review_kinds, frozenset) or any(
-            not isinstance(kind, str) or not kind for kind in review_kinds
-        ):
-            raise ValueError("review_kinds is a set of non-empty node kind names")
-        self.review_kinds = review_kinds
-
-    @classmethod
-    def from_config(cls, config: Mapping[str, Any]) -> Self:
-        unknown = sorted(set(config) - {"review_kinds"})
-        if unknown:
-            raise PluginConfigError(f"the always activation takes only review_kinds, not {unknown}")
-        kinds = config.get("review_kinds", [])
-        if isinstance(kinds, str) or not isinstance(kinds, list):
-            raise PluginConfigError("activation.config.review_kinds must be a list of node kind names")
-        try:
-            return cls(frozenset(kinds))
-        except ValueError as exc:
-            raise PluginConfigError(f"activation.config.{exc}") from exc
-
     def activates(self, made: MadeArtifact) -> bool:
-        return not (made.changed_kinds & self.review_kinds)
+        return True
 
     def accepts(self, scores: VersionScores) -> bool:
         return True
@@ -235,53 +213,6 @@ class EvaluatedActivation(ActivationRule):
         return None
 
 
-class EvaluationActivation(ActivationRule):
-    """The activation rule of a weight recipe whose ``evaluation`` is an ``Evaluation`` that is no rule itself.
-
-    Values: ``evaluation`` is the recipe's evaluation, built without arguments.
-    Operations: for an evaluation without sides, ``activates(made)`` is ``evaluation.accepts`` of no scores, and
-    ``activates_evaluated`` is false. For an evaluation that reads the candidate's scores, ``activates`` is false,
-    and ``activates_evaluated(artifact_id, evaluation)`` is ``evaluation.accepts`` of the scores of that
-    evaluation. Purpose: ``WeightTrainingRecipe.activation_rule`` makes it, and so does an ``activation`` section
-    whose module names this class (``from_config``), as the resolved configuration of such a recipe does.
-    """
-
-    def __init__(self, evaluation: Evaluation) -> None:
-        if not isinstance(evaluation, Evaluation):
-            raise TypeError("EvaluationActivation holds an Evaluation")
-        self.evaluation = evaluation
-
-    @classmethod
-    def from_config(cls, config: Mapping[str, Any]) -> Self:
-        """The rule of the ``Evaluation`` class that ``config["evaluation"]``, a ``package.module:ClassName``, names,
-        built without arguments.
-
-        Raise ``PluginConfigError`` for another key, for a reference that names no concrete ``Evaluation`` class,
-        and for an ``ActivationRule``, which the ``activation`` section names itself.
-        """
-        unknown = sorted(set(config) - {"evaluation"})
-        if unknown or not isinstance(config.get("evaluation"), str):
-            raise PluginConfigError(f"{cls.__name__} takes one key, evaluation: a package.module:ClassName")
-        evaluation = import_plugin_class(config["evaluation"], Evaluation, setting="activation.config.evaluation")
-        if issubclass(evaluation, ActivationRule):
-            raise PluginConfigError(
-                f"{evaluation.__name__} is an activation rule: name it in activation.module, with its config"
-            )
-        return cls(evaluation())
-
-    def reads_scores(self) -> bool:
-        return bool(self.evaluation.sides)
-
-    def activates(self, made: MadeArtifact) -> bool:
-        return not self.reads_scores() and self.evaluation.accepts(VersionScores())
-
-    def activates_evaluated(self, artifact_id: str, evaluation: PolicyEvaluation) -> bool:
-        return self.reads_scores() and self.evaluation.accepts(VersionScores(candidate=evaluation.scores))
-
-    def accepts(self, scores: VersionScores) -> bool:
-        return self.evaluation.accepts(scores)
-
-
 #: The built-in rules by the name an ``activation`` section gives them.
 BUILT_IN_RULES: dict[str, type[ActivationRule]] = {
     "always": AlwaysActivate,
@@ -309,7 +240,8 @@ def scenario_activation_reference(value: object) -> PluginReference:
     ``PluginConfigError`` for any other value, also for a ``package.module:ClassName``. Raise it also when the rule
     refuses the config.
     """
-    if not isinstance(value, Mapping) or value.get("module") not in BUILT_IN_RULES:
+    module = value.get("module") if isinstance(value, Mapping) else None
+    if not isinstance(module, str) or module not in BUILT_IN_RULES:
         raise PluginConfigError(f"activation must be an object whose module is one of {', '.join(BUILT_IN_RULES)}")
     return activation_reference(value)
 
@@ -339,14 +271,31 @@ def build_activation_rule(reference: PluginReference | None) -> ActivationRule:
     return ActivationRule.referenced_class(reference).from_config(reference.config)
 
 
+def check_rule_can_activate(rule: ActivationRule) -> None:
+    """Raise ``PluginConfigError`` when ``rule`` reads scores (``reads_scores``) but keeps the default
+    ``activates_evaluated``, which is always false: Reef would evaluate each artifact, and use no result. The
+    contract of ``ActivationRule`` excludes such a rule, whatever its ``activates`` answers.
+
+    A new ``activation`` setting is checked. A scenario that stored such a rule still loads and serves
+    (``ScenarioRegistry.apply_stored_settings``), so building the rule does not check it.
+    """
+    if rule.reads_scores() and type(rule).activates_evaluated is ActivationRule.activates_evaluated:
+        name = type(rule).__name__
+        raise PluginConfigError(
+            f"{name} activates no version after its evaluation: it reads scores (sides is {rule.sides!r}), but it does "
+            "not override activates_evaluated. Reef does not ask a rule's accepts: decide in activates_evaluated, or "
+            f"make {name} an Evaluation, which decides in accepts"
+        )
+
+
 __all__ = [
     "BUILT_IN_RULES",
     "AlwaysActivate",
     "EvaluatedActivation",
-    "EvaluationActivation",
     "NeverActivate",
     "activation_reference",
     "activation_setting",
     "build_activation_rule",
+    "check_rule_can_activate",
     "scenario_activation_reference",
 ]

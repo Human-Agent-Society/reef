@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 from tests.support.artifact_versions import ImportingComponent, ImportingInference, train
-from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.coordination import memory_coordination
 from tests.support.runtime_stubs import live_objects
 
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.factory import FixedRecipe
 from reef.inference.contracts import InferenceHandler
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
@@ -66,7 +64,6 @@ def serving_dispatcher(
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()
     return value, component, backend_factory
 

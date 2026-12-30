@@ -78,7 +78,7 @@ class LoopContext:
 
     The stages behave as their graph counterparts do, hooks and budgets
     included. ``ctx.log`` cannot write a core event; the loop code itself
-    runs with the process's privileges, which is why the kind is reviewed."""
+    runs with the process's privileges."""
 
     def __init__(self, run: Run, module: TurnLoop, frame: _LoopFrame) -> None:
         self._run = run

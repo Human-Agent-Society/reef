@@ -11,6 +11,7 @@ import http.client
 import json
 import math
 import socket
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -200,7 +201,8 @@ class ReefLifecycleClient:
     ordinary request. An ``open`` checks every provider and previews every Scenario first, so its first
     attempt gets ``open_timeout_seconds``; the controller sets it for the policy it opens.
     ``check_candidate`` makes one attempt and leaves ``revision`` unchanged. One controller owns a client, so
-    the child sees one sequence of revisions per generation; the client keeps no connection between requests.
+    the child sees one sequence of revisions per generation; the client keeps one reusable keep-alive Unix
+    connection between compatible exchanges and closes it on ``close()`` or transport error.
     """
 
     socket_path: Path
@@ -210,6 +212,8 @@ class ReefLifecycleClient:
     revision: int = 0
     timeout_seconds: float = 2.0
     open_timeout_seconds: float = 30.0
+    connection_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    pooled_connection: UnixHTTPConnection | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if any(not isinstance(text, str) or not text for text in (self.deployment_id, self.generation, self.token)):
@@ -349,39 +353,65 @@ class ReefLifecycleClient:
         if confirmed != snapshot_version:
             raise RoutingControlError("REEF candidate check confirmed another snapshot", retryable=False)
 
+    def close(self) -> None:
+        """Close any pooled Unix keep-alive connection. Safe to call multiple times."""
+        with self.connection_lock:
+            connection, self.pooled_connection = self.pooled_connection, None
+        if connection is not None:
+            connection.close()
+
     def exchange(
         self, method: str, path: str, body: bytes | None, end: float, *, refusal_bytes: int = 0
     ) -> tuple[int, bytes]:
-        """One authenticated exchange on a new connection: the reply's status and part of its body.
+        """One authenticated exchange, reusing a pooled keep-alive connection when available.
 
         A 200 reply's body is read up to ``CONTROL_REPLY_LIMIT_BYTES``, and another reply's up to
         ``refusal_bytes``; with the default 0 it is not read at all. Each blocking step gets only the time
-        left before ``end``.
+        left before ``end``. A stale pooled connection on ``GET`` reconnects once within ``end``.
 
         Raises:
             TimeoutError: A step reached ``end``.
             OSError, ValueError, http.client.HTTPException: The exchange failed.
         """
-        connection = UnixHTTPConnection(self.socket_path, end)
-        # Closed with the connection: after an HTTP/1.0 or Connection: close reply, it holds the socket alone.
-        response: http.client.HTTPResponse | None = None
-        try:
-            connection.connect()
-            connection.limit_next_step()
-            connection.request(
-                method,
-                path,
-                body=body,
-                headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
-            )
-            connection.limit_next_step()
-            response = connection.getresponse()
-            if response.status != 200 and not refusal_bytes:
-                return response.status, b""
-            connection.limit_next_step()
-            limit = CONTROL_REPLY_LIMIT_BYTES if response.status == 200 else refusal_bytes
-            return response.status, response.read(limit)
-        finally:
-            if response is not None:
-                response.close()
-            connection.close()
+        with self.connection_lock:
+            for attempt in range(2):
+                reused = self.pooled_connection is not None
+                if reused and self.pooled_connection is not None:
+                    connection = self.pooled_connection
+                    self.pooled_connection = None
+                    connection.deadline = end
+                else:
+                    connection = UnixHTTPConnection(self.socket_path, end)
+                response: http.client.HTTPResponse | None = None
+                keep = False
+                try:
+                    if not reused:
+                        connection.connect()
+                    connection.limit_next_step()
+                    connection.request(
+                        method,
+                        path,
+                        body=body,
+                        headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
+                    )
+                    connection.limit_next_step()
+                    response = connection.getresponse()
+                    if response.status != 200 and not refusal_bytes:
+                        return response.status, b""
+                    connection.limit_next_step()
+                    limit = CONTROL_REPLY_LIMIT_BYTES if response.status == 200 else refusal_bytes
+                    payload = response.read(limit)
+                    keep = not response.will_close and (response.isclosed() or response.length == 0)
+                    return response.status, payload
+                except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+                    if reused and method == "GET" and attempt == 0:
+                        continue
+                    raise
+                finally:
+                    if response is not None:
+                        response.close()
+                    if keep:
+                        self.pooled_connection = connection
+                    else:
+                        connection.close()
+        raise RoutingControlError("control exchange ended without a response", retryable=True)

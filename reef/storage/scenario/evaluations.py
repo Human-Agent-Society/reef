@@ -16,7 +16,9 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Literal
 
 from reef.core.errors import ResourceConflictError
@@ -33,12 +35,26 @@ EVALUATION_STATES: tuple[EvaluationState, ...] = ("queued", "running", "finished
 EVALUATION_STOP_REASONS = ("cancelled", "failure_stop", "decided_stop", "service_stopped", "rollouts_lost")
 
 
+#: The start of the ``trainer`` of an evaluation that a script of a recipe round started.
+ROUND_TRAINER_PREFIX = "round/"
+
+
 class EvaluationStateConflictError(ResourceConflictError):
-    """An evaluation is not in the state that a change of state needs, or does not exist."""
+    """An evaluation is not in the state that a change of state needs, or does not exist.
+
+    Its code is ``evaluation_state_conflict``.
+    """
+
+    code = "evaluation_state_conflict"
 
 
 class EvaluationStartConflictError(ResourceConflictError):
-    """A start ID is already in use, or its evaluation has a different request."""
+    """A start ID is already in use, or its evaluation has a different request.
+
+    Its code is ``evaluation_start_conflict``.
+    """
+
+    code = "evaluation_start_conflict"
 
 
 @dataclass(frozen=True)
@@ -83,8 +99,10 @@ def check_evaluation_start_id(start_id: object) -> str:
 class EvaluationRecipeCall:
     """The call of a recipe that started an evaluation.
 
-    Values: ``trainer`` is the key of the trainer whose recipe asked for the evaluation: a component name, or ``""``
-    for the only trainer of a scenario. ``call_id`` is the non-empty ``call_id`` of the recipe's ``StartEvaluation``.
+    Values: a script of a recipe round (RFC #2370) makes the call (``of_round``). ``trainer`` is then
+    ``ROUND_TRAINER_PREFIX`` and the component that the recipe trains, and ``call_id`` names the run, the script and its
+    key. A stored call of an earlier Reef has another ``trainer``: a component name, or ``""`` for the only trainer of
+    a scenario. No component name has a ``/``, so no such call looks like one of a round. ``call_id`` is non-empty.
 
     Purpose: control gives it to the store when it starts an evaluation for a recipe, and the evaluation routes give it
     as ``recipe_call``, so a reader tells a recipe's evaluation from a client's.
@@ -92,6 +110,18 @@ class EvaluationRecipeCall:
 
     trainer: str
     call_id: str
+
+    @classmethod
+    def of_round(cls, target: str, run_id: str, script: str, key: str) -> EvaluationRecipeCall:
+        """The call of ``script``, ``src`` or ``tests``, with ``key`` in the recipe run ``run_id``, whose recipe trains
+        ``target``. Another run, script or key gives another ``call_id``."""
+        return cls(f"{ROUND_TRAINER_PREFIX}{target}", f"round:{run_id}:evaluate:{script}:{key}")
+
+    @property
+    def from_round(self) -> bool:
+        """Whether a script of a recipe round made the call. Only the round's decision activates an artifact, so
+        control does not ask the scenario's activation rule about its evaluation."""
+        return self.trainer.startswith(ROUND_TRAINER_PREFIX)
 
     def __post_init__(self) -> None:
         if not isinstance(self.trainer, str):
@@ -119,6 +149,13 @@ class StoredEvaluation:
     and for an evaluation that an older Reef stored. ``recipe_call`` is the
     call of the recipe that started the evaluation, or None for an evaluation
     that a client or the scenario's automatic evaluation started.
+    ``served_artifact_id`` is the artifact whose weights the scenario served at
+    the start, for an evaluation that calls the served model; None for every
+    other one, for a model without weights in the scenario, such as a
+    provider's, and for an evaluation that an older Reef stored. ``labels``
+    maps strings to strings, sorted by name: what the caller of the start gave,
+    empty when it gave nothing. They never change. Reef stores and returns them
+    and reads no name or value. Nobody checked that a label is true.
 
     Purpose: an ``EvaluationStore`` makes it; the evaluation service reads it
     and answers the evaluation routes with ``to_json``.
@@ -134,8 +171,15 @@ class StoredEvaluation:
     error: str | None = None
     recipe_call: EvaluationRecipeCall | None = None
     stop_reason: str | None = None
+    served_artifact_id: str | None = None
+    labels: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.labels, Mapping) or not all(
+            isinstance(name, str) and isinstance(value, str) for name, value in self.labels.items()
+        ):
+            raise TypeError("a stored evaluation's labels map strings to strings")
+        object.__setattr__(self, "labels", MappingProxyType(dict(sorted(self.labels.items()))))
         if not isinstance(self.evaluation_id, str) or not self.evaluation_id:
             raise ValueError("a stored evaluation needs a non-empty evaluation_id")
         if not isinstance(self.owner, str) or not self.owner:
@@ -168,6 +212,20 @@ class StoredEvaluation:
             raise ValueError(
                 f"a stored evaluation's stop_reason is one of {EVALUATION_STOP_REASONS}, and only when it failed"
             )
+        if self.served_artifact_id is not None and (
+            not isinstance(self.served_artifact_id, str) or not self.served_artifact_id or self.request.model is None
+        ):
+            raise ValueError(
+                "a stored evaluation's served_artifact_id is a non-empty string, and only when it calls the served model"
+            )
+
+    @property
+    def model_artifact_id(self) -> str | None:
+        """The artifact whose weights answer the model calls: the evaluated model artifact, or
+        ``served_artifact_id``."""
+        if self.request.harness is not None and self.request.artifact_id is not None:
+            return self.request.artifact_id
+        return self.served_artifact_id
 
     @property
     def mean_score(self) -> float | None:
@@ -183,7 +241,7 @@ class StoredEvaluation:
 
         ``mean_score`` and ``benchmark_scores`` follow the request's collection (``EvaluationCollection``). Without
         a collection, ``mean_score`` is the mean of every rollout and ``benchmark_scores`` is empty. The answer has
-        no ``stop_reason``.
+        no ``stop_reason`` and no ``served_artifact_id``.
 
         By default, ``request`` has no ``task_digests``. When ``include_task_digests`` is true and the evaluation
         pinned its task files, ``request.task_digests`` is the list of accepted task-file digests: entry ``i`` is the
@@ -203,6 +261,7 @@ class StoredEvaluation:
             ),
             "error": self.error,
             "recipe_call": None if self.recipe_call is None else self.recipe_call.to_json(),
+            "labels": dict(self.labels),
         }
 
 
@@ -234,8 +293,12 @@ class EvaluationStore(ABC):
         created_at: float,
         state: Literal["queued", "running"] = "running",
         recipe_call: EvaluationRecipeCall | None = None,
+        served_artifact_id: str | None = None,
+        labels: Mapping[str, str] | None = None,
     ) -> StoredEvaluation:
         """Save a new evaluation in ``state``, started by ``recipe_call`` or by a client (None), and return it.
+        ``served_artifact_id`` is as in ``StoredEvaluation``. ``labels`` are labels that ``check_labels``
+        returned, or None for no label; they are saved in the same transaction.
         Raise ValueError for a duplicate evaluation ID."""
 
     @abstractmethod
@@ -290,19 +353,26 @@ class EvaluationStore(ABC):
         store may read them without the requests and the results, which can be large."""
         return tuple((stored.evaluation_id, stored.finished_at) for stored in self.newest_for_list(limit=limit))
 
-    def ended_progress(self, evaluation_ids: Sequence[str]) -> dict[str, dict[str, JsonValue] | None]:
-        """The progress that ``keep_ended_progress`` kept for the evaluations of ``evaluation_ids``, by evaluation
-        ID: only for an evaluation that still has the ``finished_at`` of the kept progress. A store that keeps no
-        progress gives none."""
+    def ended_progress(self, evaluation_ids: Sequence[str]) -> dict[str, tuple[float, dict[str, JsonValue] | None]]:
+        """Map each requested ID with saved progress to its current finish time and progress.
+
+        Omit missing or reopened evaluations and entries for an earlier finish. A saved None means
+        there were no rollouts. Readers must match the returned time to their evaluation snapshot.
+        """
         return {}
 
     def keep_ended_progress(
-        self, evaluation_id: str, finished_at: float, progress: Mapping[str, JsonValue] | None
+        self,
+        evaluation_id: str,
+        finished_at: float,
+        progress: Mapping[str, JsonValue] | None,
+        *,
+        only_if_missing: bool = False,
     ) -> bool:
         """Keep ``progress`` as the progress of the evaluation ``evaluation_id`` that ended at ``finished_at``: None
-        for an evaluation without rollouts. It replaces the progress of an earlier end. Return whether the store
-        kept it: a store may keep nothing, and keeps nothing for an evaluation that it does not hold with this
-        ``finished_at``."""
+        for an evaluation without rollouts. Return True if this call saved the value. A store may decline to
+        save progress. Reject a missing evaluation or a different finish time. With ``only_if_missing``, preserve
+        any value already saved for this end, including None, and return False."""
         return False
 
     def read_for_list(self, evaluation_ids: Sequence[str]) -> tuple[StoredEvaluation, ...]:
@@ -347,9 +417,13 @@ class KeyedEvaluationStore(EvaluationStore):
         created_at: float,
         state: Literal["queued", "running"] = "running",
         recipe_call: EvaluationRecipeCall | None = None,
+        served_artifact_id: str | None = None,
+        labels: Mapping[str, str] | None = None,
         start: EvaluationStart | None = None,
     ) -> StoredEvaluation:
         """Save a new evaluation in ``state``, started by ``recipe_call`` or by a client (None), and return it.
+        ``served_artifact_id`` is as in ``StoredEvaluation``. ``labels`` are labels that ``check_labels``
+        returned, or None for no label; they are saved in the same transaction.
 
         With ``start``, reserve its ID and save the first work item in the same transaction.
         Raise ``ValueError`` when the store holds ``evaluation_id``.
@@ -380,9 +454,27 @@ class KeyedEvaluationStore(EvaluationStore):
         """Clear the pending first work item after the work queue stores it."""
 
 
+class EvaluationSource(ABC):
+    """Read evaluation records and resolve the owner of their stored calls in one deployment.
+
+    Query services use this contract for registered scenarios. Control borrows a loaded session.
+    A standalone reader opens and closes a session for each operation. Neither transfers ownership
+    of the evaluation store to the caller.
+    """
+
+    @abstractmethod
+    def evaluation_store(self, scenario: str) -> AbstractContextManager[EvaluationStore]:
+        """Expose the scenario's store for the duration of a read. Release the session on every exit."""
+
+    @abstractmethod
+    def scenario_owner(self, scenario: str) -> str | None:
+        """Return the stored owner or the scenario name by default. Return None for a known missing scenario."""
+
+
 __all__ = [
     "EVALUATION_STATES",
     "EVALUATION_STOP_REASONS",
+    "EvaluationSource",
     "EvaluationState",
     "EvaluationStateConflictError",
     "EvaluationStore",

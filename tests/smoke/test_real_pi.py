@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -34,57 +35,39 @@ pytestmark = pytest.mark.skipif(not REAL_PI, reason="REEF_REAL_PI_BINARY does no
 RULES_SENTENCE = "The reef smoke marker phrase is TIDEPOOL-STONE-41."
 
 
-def capturing_wrapper(tmp_path: Path, capture: Path) -> str:
-    """Wrap the real pi so the raw session file survives the root teardown.
-
-    ``run_task`` deletes the run root before returning, so the raw
-    bytes pi wrote are copied out by the wrapper first: they are the artifact
-    the workflow uploads and the refresh source of the hermetic fixture
-    (tests/harness/data/pi_session_real/README.md).
-    """
-    wrapper = tmp_path / "pi-capturing"
-    wrapper.write_text(
-        "#!/bin/sh\n"
-        f'"{REAL_PI}" "$@"\n'
-        "status=$?\n"
-        f'find "$PI_CODING_AGENT_SESSION_DIR" -name "*.jsonl" -exec cp {{}} "{capture}" \\;\n'
-        "exit $status\n"
-    )
-    wrapper.chmod(0o755)
-    return str(wrapper)
-
-
 def test_real_pi_run_renders_runs_and_cleans_up(tmp_path: Path) -> None:
     server = StubOpenAI()
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    keep_dir = tmp_path / "sessions"
     try:
         # The model comes through Reef's binding, as in every run: a tree may not name a provider of its own.
         binding = ModelBinding(base_url=f"http://127.0.0.1:{server.server_address[1]}", model=MODEL, api_key="dummy")
         descriptor = get_adapter("pi")
-        files = render_tree(HarnessTree({"rules.md": RULES_SENTENCE}), descriptor, binding.config_overlays(descriptor))
-        capture = Path(os.environ.get("REEF_REAL_PI_SESSION_OUT", tmp_path / "real-pi-session.jsonl"))
-        binary = capturing_wrapper(tmp_path, capture)
-        result = run_task(get_adapter("pi"), files, "Reply with exactly the word READY", binary=binary, timeout=120.0)
+        files = render_tree(HarnessTree(PARTS), descriptor, binding.config_overlays(descriptor))
+        result = run_task(descriptor, files, "/ship", binary=REAL_PI, timeout=120.0, keep_dir=keep_dir)
     finally:
         server.shutdown()
         server.server_close()
 
     assert result.exit_code == 0, (result.stdout, result.stderr)
-    # (a) The rendered rules text reached the model: the whole render chain
-    # (tree -> files -> relocation env -> real binary -> request) held.
-    assert any(RULES_SENTENCE in body for body in server.bodies), server.bodies
-    # (b) The session the real binary wrote parses through our reader and
+    # The request includes the rules, skill, expanded command and extension tool.
+    assert server.bodies, "pi sent no request to the model"
+    assert [marker for marker in MARKERS if marker not in server.bodies[0]] == []
+    # The session the real binary wrote parses through our reader and
     # carries an assistant message.
     assert result.trajectory
     roles = [event["message"]["role"] for event in result.trajectory if event.get("type") == "message"]
     assert "assistant" in roles, result.trajectory
-    # (c) The cleanup audit found nothing outside the declared whitelist.
     assert result.residue == ()
-    # The wrapper captured the raw session file for the workflow's artifact.
-    assert capture.is_file() and capture.stat().st_size > 0
+    # The workflow uploads the raw session so it can refresh the hermetic fixture.
+    sessions = list(keep_dir.rglob("*.jsonl"))
+    assert len(sessions) == 1 and sessions[0].stat().st_size > 0, sessions
+    capture = os.environ.get("REEF_REAL_PI_SESSION_OUT")
+    if capture:
+        shutil.copyfile(sessions[0], capture)
 
 
-#: A tree with a marker in each part pi's adapter evolves. The prompt runs the command, so its text is the request's.
+# The prompt runs the command, so the model receives its text.
 PROBE_TOOL = (
     'export default function (pi: any) { pi.registerTool({ name: "tidepool_probe", label: "probe", '
     'description: "The reef smoke extension marker is TIDEPOOL-EXT-19.", parameters: { type: "object", '
@@ -126,10 +109,9 @@ def first_request(tmp_path: Path, form: str, tree: HarnessTree, prompt: str) -> 
     return json.loads(server.bodies[0])
 
 
-@pytest.mark.parametrize("form", ["run", "layer"])
-def test_real_pi_takes_every_part_of_a_tree_in_an_run_and_over_a_persons_own_config(tmp_path: Path, form: str) -> None:
-    request = json.dumps(first_request(tmp_path, form, HarnessTree(PARTS), "/ship"))
-    assert [marker for marker in MARKERS if marker not in request] == []
+def test_real_pi_layer_loads_every_tree_part(tmp_path: Path) -> None:
+    body = json.dumps(first_request(tmp_path, "layer", HarnessTree(PARTS), "/ship"))
+    assert [marker for marker in MARKERS if marker not in body] == []
 
 
 @pytest.mark.parametrize("form", ["run", "layer"])

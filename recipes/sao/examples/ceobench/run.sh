@@ -46,14 +46,14 @@ export SAAS_BENCH_SIMULATOR_TIMEOUT_S="${SAAS_BENCH_SIMULATOR_TIMEOUT_S:-300}"
 # The untrained baseline: 0 records the rollout without posting a report, so
 # the stack serves the base model throughout and trains nothing.
 export CEOBENCH_REPORTS="${CEOBENCH_REPORTS:-1}"
-# Pace the game to the trainer: recipe.yaml's job-samples, so each
-# new week starts only after the reported weeks' batches have committed.
+# Pace the game to the trainer: job_samples of config.json, so each new week
+# starts only after the versions of the reported weeks' batches serve.
 export CEOBENCH_PACE_BATCH="${CEOBENCH_PACE_BATCH:-8}"
 # The week gate reads the engine's own MRR through the task container, so the
 # valuation uses the books instead of the listed-price estimate; 0 turns it off.
 export CEOBENCH_ENGINE_READS="${CEOBENCH_ENGINE_READS:-1}"
 # A week waits at most this long for its batch (a step takes about five
-# minutes) before the game goes on without it.
+# minutes, and its version serves a round later) before the game goes on without it.
 export CEOBENCH_PACE_TIMEOUT_S="${CEOBENCH_PACE_TIMEOUT_S:-1200}"
 
 # Prerequisites
@@ -63,20 +63,46 @@ docker image inspect "$REEF_IMAGE" >/dev/null 2>&1 \
     || { echo "run.sh: image $REEF_IMAGE not found (build docker/Dockerfile.reef)" >&2; exit 1; }
 [ -d "$MODEL_DIR/Qwen3.6-27B" ] \
     || { echo "run.sh: $MODEL_DIR/Qwen3.6-27B not found (hf download Qwen/Qwen3.6-27B)" >&2; exit 1; }
-mkdir -p "$RUN_DIR"
-[ -f "$RUN_DIR/token" ] || openssl rand -hex 16 > "$RUN_DIR/token"
-export REEF_TOKEN="$(cat "$RUN_DIR/token")"
+# Protect the deployment admin token, including tokens left by older launchers.
+(umask 077 && mkdir -p -m 700 -- "$RUN_DIR")
+RUN_DIR="$(cd "$RUN_DIR" && pwd)"  # the stack mounts it at this same path
+[ -O "$RUN_DIR" ] || { echo "run.sh: RUN_DIR must be owned by the launcher user" >&2; exit 1; }
+chmod 700 -- "$RUN_DIR"
+
+token_file="$RUN_DIR/token"
+if [[ -e "$token_file" || -L "$token_file" ]]; then
+    if [[ -L "$token_file" || ! -f "$token_file" || ! -O "$token_file" ]]; then
+        echo "run.sh: token must be a regular file owned by the launcher user" >&2
+        exit 1
+    fi
+    chmod 600 -- "$token_file"
+else
+    (
+        umask 077
+        tmp_token="$(mktemp "$RUN_DIR/.token.XXXXXXXX")"
+        trap 'rm -f -- "$tmp_token"' EXIT
+        openssl rand -hex 16 > "$tmp_token"
+        # Publish the complete token without replacing an existing one.
+        ln -T -- "$tmp_token" "$token_file"
+    )
+fi
+REEF_TOKEN="$(cat -- "$token_file")"
+[ -n "$REEF_TOKEN" ] || { echo "run.sh: token file is empty" >&2; exit 1; }
+export REEF_TOKEN
 
 # 1. Compose owns the stack's startup and readiness.
 echo "==> [1/2] the reef stack at $REEF_SERVICE_URL"
 (
     export REEF_IMAGE MODEL_DIR RUN_DIR REEF_ROOT
-    docker compose up -d --wait
+    docker compose up -d --build --wait
 ) || { echo "run.sh: the stack never became healthy; docker compose logs" >&2; exit 1; }
-# The rollout's scenario mounts recipe.yaml, which trains with the sao algorithm; mounting it again on a reused
-# stack keeps it.
-docker exec reef-ceobench reef scenario mount "$REEF_SCENARIO" \
-    /workspace/Reef/recipes/sao/examples/ceobench/recipe.yaml --url http://127.0.0.1:28900
+# The rollout's scenario runs the SAO recipe directory. On a reused stack, the run of the earlier start goes on.
+if ! docker exec reef-ceobench reef recipe status "$REEF_SCENARIO" --url http://127.0.0.1:28900 2>/dev/null \
+    | grep '"state": "running"' >/dev/null; then
+    docker exec reef-ceobench reef recipe run "$REEF_SCENARIO" /workspace/Reef/recipes/sao/recipe \
+        --model /root/models/Qwen3.6-27B --config @/workspace/Reef/recipes/sao/examples/ceobench/config.json \
+        --url http://127.0.0.1:28900
+fi
 
 # 2. The rollouts, through reef-eval in an ephemeral uv environment.
 echo "==> [2/2] seed ${CEOBENCH_SEED:-42}, ${CEOBENCH_DAYS:-500} days (agent: harness:HarborAgent)"

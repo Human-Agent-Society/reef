@@ -1,1 +1,1 @@
-"""Harbor task values, task file operations, and train/eval split manifests."""
+"""Harbor task values, their JSON form, task file operations, and train/eval split manifests."""

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,10 +19,12 @@ from reef.artifact.components import ArtifactLayout
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.commit_sequence import CommitSequence
 from reef.control.trainers.trainer import ComponentTrainer
+from reef.control.trainers.trainer_types import owns_record
 from reef.core.artifact_selection import ArtifactSelection, validate_component_name
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
 from reef.core.errors import CommitPendingError
 from reef.core.snapshot import SCENARIO_METADATA_KEY, SnapshotRef
+from reef.core.trainer_stores import TrainerStores
 from reef.protocol.base import ReefError
 from reef.storage.scenario.commits import CommitRecord, RecordProgress, active_record, scenario_metadata_for
 from reef.train.types.commits import PreparedCommit
@@ -48,59 +50,26 @@ class ComponentArtifact:
 
 
 class CommitArtifacts:
-    """Resolve artifacts and recover training starts for the component trainers of one scenario.
+    """Resolve artifacts and report training starts for the component trainers of one scenario.
 
     Binding defines the components of the nonempty trainer tuple. The commit sequence
-    supplies the matching repository, source snapshots and current publication number.
+    supplies the matching repository, source snapshots and current publication number. ``stores`` says which component
+    owns the commits that name none; it is None in a scenario of one component.
     """
 
     def __init__(
-        self, commits: CommitSequence, binding: ScenarioBinding, trainers: tuple[ComponentTrainer, ...]
+        self,
+        commits: CommitSequence,
+        binding: ScenarioBinding,
+        trainers: tuple[ComponentTrainer, ...],
+        stores: TrainerStores | None = None,
     ) -> None:
         if not trainers:
             raise ValueError("a scenario commits through at least one trainer")
         self.commits = commits
         self.binding = binding
         self.trainers = trainers
-
-    def resume_training_starts(self) -> None:
-        """After a restart, give each trainer its newest ``"train_from"`` or ``"sync"`` start that its training
-        records do not hold.
-
-        The trainer's next training commit records the start in its state;
-        a restart before that commit recovers the state of the earlier
-        commit, so the start is taken again here.
-        """
-        with self.commits.lock:
-            records = self.commits.store.history() if self.commits.store.durable else ()
-            for component_trainer in self.trainers:
-                component = component_trainer.component
-                name = self.component_on_record(component)
-                for record in reversed(records):
-                    if self.own_record(record, name):
-                        break
-                    if record.operation in ("train_from", "sync") and self.starts_trainer(record, component):
-                        self.start_trainer(component_trainer, self.commits.repository.snapshot(record.snapshot))
-                        break
-
-    def training_start(self, component_trainer: ComponentTrainer, snapshot: Artifact) -> str:
-        """The start of a job of ``component_trainer`` that trains from its component of ``snapshot``: the name of
-        the snapshot, after the backend's facts checked the component (``Trainer.import_start``). Only the files
-        that the check reads are made local (``Trainer.start_files``). The training service imports it when it
-        takes the job. Raise ``TrainingStartRefusedError`` when the trainer cannot start from it."""
-        trainer = component_trainer.trainer
-        name = None if self.binding.components.single else component_trainer.component
-        return trainer.data.import_start(snapshot.component_files(name, trainer.data.start_files))
-
-    def request_start(self, artifact_id: str, component: str) -> str:
-        """The start of a job of ``component``'s trainer that trains from ``artifact_id`` (``training_start``). Raise
-        as :meth:`CommitArtifacts.resolve_artifact` does, and ``TrainingStartRefusedError``."""
-        selected, snapshot = self.resolve_artifact(artifact_id, component)
-        return self.training_start(self.component_trainer(selected.component), snapshot)
-
-    def start_trainer(self, component_trainer: ComponentTrainer, snapshot: Artifact) -> None:
-        """Start ``component_trainer`` from its component of ``snapshot``."""
-        component_trainer.trainer.data.start_from(self.training_start(component_trainer, snapshot))
+        self.stores = stores
 
     def component_trainer(self, component: str | None) -> ComponentTrainer:
         """Return the component trainer of ``component``. ``None`` selects the first, for scenario-wide operations."""
@@ -112,43 +81,42 @@ class CommitArtifacts:
         raise ReefError(f"scenario {self.commits.name!r} has no trainer for component {component!r}")
 
     def component_on_record(self, component: str | None) -> str | None:
-        """The trainer a record or receipt names: ``component`` with several, none with one.
+        """The component that the training records, the snapshot metadata and the receipts of ``component``'s trainer
+        name: the trainer's key (``ComponentTrainer.key``), or none for the key ``""``. ``None`` is the only trainer,
+        and names none in a scenario of several."""
+        if component is None and len(self.trainers) > 1:
+            return None
+        return self.component_trainer(component).key or None
 
-        A scenario of one trainer writes its commit records, snapshot metadata,
-        consumption receipts and tracking as it did before components, so
-        every write path names no component for it.
-        """
-        return component if len(self.trainers) > 1 else None
+    def owns(self, record: CommitRecord, component: str) -> bool:
+        """Whether the training commit or the training start ``record`` belongs to ``component``'s trainer: in a
+        scenario of several components, whether ``component`` is the record's (``owns_record``). In any other
+        scenario, and for a trainer of no served component, a record without a component is the only trainer's."""
+        return owns_record(record, component, self.binding.components.names, self.stores)
 
-    def own_record(self, record: CommitRecord, component: str | None) -> bool:
-        """Whether ``component``'s trainer made the training record ``record``; one naming no trainer is the lone trainer's.
+    def own_records(self, records: Sequence[CommitRecord], component: str) -> list[CommitRecord]:
+        """The training records of the commit history ``records`` that ``component``'s trainer made, oldest first.
 
-        ``component`` is the name on record (``component_on_record``). An
-        activation or a new training start is no trainer's own record: it
+        An activation or a new training start is no trainer's own record: it
         carries no trainer state.
         """
-        return record.operation == "training" and record.component == component
+        return [record for record in records if record.operation == "training" and self.owns(record, component)]
 
-    def starts_trainer(self, record: CommitRecord, component: str) -> bool:
-        """Whether ``record`` sets the training start of ``component``'s trainer.
+    def start_record(self, records: Sequence[CommitRecord], component: str) -> CommitRecord | None:
+        """The newest record of the commit history ``records`` that set the training start of ``component``'s trainer
+        (``CommitRecord.sets_training_start``), or None when none did."""
+        return next(
+            (record for record in reversed(records) if record.sets_training_start and self.owns(record, component)),
+            None,
+        )
 
-        It does when it ``sets_training_start`` and names that trainer: a
-        training or ``"train_from"`` record names it as
-        ``component_on_record`` does, and a ``"sync"`` record names
-        ``component`` or, in a scenario of one component, no component.
-        """
-        if not record.sets_training_start:
-            return False
-        if record.operation == "sync":
-            return record.component in (None, component)
-        return record.component == self.component_on_record(component)
-
-    def artifact_status(self) -> dict[str, dict[str, str | None]]:
+    def artifact_status(self, records: tuple[CommitRecord, ...] | None = None) -> dict[str, dict[str, str | None]]:
         """Each component's active artifact and training start, by ``artifact_id``; ``None`` where none is known.
+        ``records`` is the durable commit history when the caller has it; else it is read.
 
         The active artifact is the component's artifact in the active
         selection. A trainer's training start is the artifact of its newest
-        record that sets it (``starts_trainer``): a ``"train_from"`` or
+        record that sets it (``start_record``): a ``"train_from"`` or
         ``"sync"`` record, or the newest artifact it made, and the creation's
         artifact before any of them. A component whose
         artifact the records do not name, or that no trainer trains, reads
@@ -156,7 +124,8 @@ class CommitArtifacts:
         """
         names = self.component_names()
         queries = self.commits.snapshot_queries
-        records = queries.records()
+        if records is None:
+            records = queries.records()
         creation = queries.creation_artifact.revision
 
         def bound(revision: str, name: str) -> str | None:
@@ -168,13 +137,16 @@ class CommitArtifacts:
         recovered_active: Mapping[str, str] = {}
         current = self.commits.repository.require_current_artifact()
         if active is None and current != queries.creation_artifact:
-            recovered_active = self.commits.repository.selection(current, names).artifact_ids
+            recovered = self.commits.repository.selection(current, names).artifact_ids
+            if queries.binds_empty_weights(recovered):
+                recovered.pop("weights", None)
+            recovered_active = recovered
         trainers = {component_trainer.component: component_trainer for component_trainer in self.trainers}
         status: dict[str, dict[str, str | None]] = {}
         for name in names:
             start: str | None = None
             if name in trainers:
-                latest = next((record for record in reversed(records) if self.starts_trainer(record, name)), None)
+                latest = self.start_record(records, name)
                 start = bound(creation if latest is None else latest.snapshot.revision, name)
             status[name] = {
                 "active": recovered_active.get(name, bound(active_revision, name)),
@@ -182,11 +154,23 @@ class CommitArtifacts:
             }
         return status
 
-    def last_record_for(self, component: str | None) -> CommitRecord | None:
-        """The newest durable training commit made by ``component``'s trainer."""
-        records = self.commits.store.history() if self.commits.store.durable else ()
-        name = self.component_on_record(self.component_trainer(component).component)
-        return next((record for record in reversed(records) if self.own_record(record, name)), None)
+    def was_active(self, artifact_id: str, component: str, commit_number: int, last: int | None = None) -> bool:
+        """Whether ``artifact_id`` was the active artifact of ``component`` right after the commit ``commit_number`` or
+        after a later one, as the commit history tells. ``last`` is the last commit that counts, None for each one of
+        the history. False when the store keeps no history: nothing proves it then,
+        and an empty history does not say that the creation artifact is active."""
+        if not self.commits.store.durable:
+            return False
+        queries = self.commits.snapshot_queries
+        records = [record for record in queries.records() if last is None or record.commit_number <= last]
+        before = active_record([record for record in records if record.commit_number <= commit_number])
+        revisions = [queries.creation_artifact.revision if before is None else before.snapshot.revision]
+        revisions += [r.snapshot.revision for r in records if r.commit_number > commit_number and r.activates]
+        names = self.component_names()
+        return any(
+            queries.bound_artifact_ids(revision, names, self.commits.commit_number).get(component) == artifact_id
+            for revision in revisions
+        )
 
     def snapshot_manifest(self, artifact: Artifact) -> SnapshotComponents:
         """The manifest a snapshot carries: its own, or the one-component manifest a flat snapshot implies."""
@@ -256,13 +240,16 @@ class CommitArtifacts:
             component = names[0]
         if component not in names:
             raise ValueError(f"scenario {self.commits.name!r} has no component {component!r}")
-        listed = self.commits.snapshot_queries.artifacts(self.commits.commit_number, names)
+        commit_number = self.commits.commit_number
+        queries = self.commits.snapshot_queries
+        records = queries.projection_records(commit_number)
+        listed = queries.artifacts(commit_number, names, records=records)
         row = next((row for row in listed if (row["artifact_id"], row["component"]) == (artifact_id, component)), None)
         if row is None:
             raise ArtifactNotFoundError(
                 f"scenario {self.commits.name!r} has no artifact {artifact_id!r} of component {component!r}"
             )
-        found = self.commits.snapshot_queries.find_snapshot(row["snapshot"].revision)
+        found = queries.find_snapshot(row["snapshot"].revision, commit_number=commit_number, records=records)
         if found is None or not found[1]:
             raise SnapshotNotRestorableError(
                 f"scenario {self.commits.name!r} artifact {artifact_id!r} has no durable bytes"
@@ -311,8 +298,8 @@ class CommitArtifacts:
             commit_number=commit_number,
             algorithm_state=prepared.algorithm_state,
             record_progress=RecordProgress(
-                high_water_sequence=prepared.high_water_sequence,
-                high_water_offset=prepared.high_water_offset,
+                high_water_sequence=0,
+                high_water_offset=0,
                 consumed_ids=prepared.consumed_ids,
             ),
             metrics=prepared.metrics,

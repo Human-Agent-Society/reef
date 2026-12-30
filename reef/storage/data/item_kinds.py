@@ -37,8 +37,6 @@ TASK_PARTITION_PREFIX = "data/"
 RECORD_CONTENT_KEYS = frozenset(
     {"agent_record_id", "request_type", "payload", "created_at", "references", "artifact_id"}
 )
-#: The storage spelling that lets earlier readers run a harness with an adapter during a rolling upgrade.
-LEGACY_HARNESS_KIND = "harness_plugin"
 #: The keys of an artifact item's content.
 ARTIFACT_CONTENT_KEYS = frozenset({"source_uri", "kind", "component"})
 
@@ -174,8 +172,8 @@ def check_artifact_content(content: Mapping[str, Any], *, made_by_scenario: bool
     defines it.
 
     ``made_by_scenario`` is whether the item has an ``origin``. Every value is a non-empty string or null;
-    ``kind`` is an ``ArtifactKind`` or the legacy harness spelling; a client's item has a ``source_uri`` and no ``component``, and an item that a
-    scenario made has a ``component``.
+    ``kind`` is an ``ArtifactKind`` or null; a client's item has a ``source_uri`` and no ``component``, and an item
+    that a scenario made has a ``component``.
     """
     if set(content) != ARTIFACT_CONTENT_KEYS:
         raise ValueError(f"an artifact item's content holds exactly {sorted(ARTIFACT_CONTENT_KEYS)}")
@@ -183,7 +181,7 @@ def check_artifact_content(content: Mapping[str, Any], *, made_by_scenario: bool
         value = content[key]
         if value is not None and not (isinstance(value, str) and value):
             raise ValueError(f"an artifact item's content.{key} is a non-empty string or null")
-    if content["kind"] not in (None, LEGACY_HARNESS_KIND, *ARTIFACT_KINDS):
+    if content["kind"] not in (None, *ARTIFACT_KINDS):
         raise ValueError(f"an artifact item's content.kind is one of {ARTIFACT_KINDS} or null")
     if made_by_scenario and content["component"] is None:
         raise ValueError("the artifact item of a scenario's artifact names its component")

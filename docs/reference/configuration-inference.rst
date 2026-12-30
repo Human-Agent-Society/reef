@@ -2,17 +2,25 @@ Inference serving
 =================
 
 This page covers the ``inference`` section of the deployment file (``serve.yaml``) when SGLang or vLLM engines serve
-the trained weights. The `inference settings <configuration-settings.rst#inference>`__ list every key and default.
+the trained weights: where the engines run, how scenarios share the GPUs, and how the engines answer chat requests.
+A deployment that trains no weights serves through a provider or one local engine (`What the deployment declares
+<configuration.rst#what-the-deployment-declares>`__). Every deployment can also `name models outside Reef`_ for the
+scripts of its recipes.
 
 A minimal example
 -----------------
 
-This ``inference`` section of a deployment file (``serve.yaml``) serves each scenario on one SGLang engine. The same
-file sets ``training.backend``, because engines serve the weights of a weight-training deployment. It names no model:
-each engine group runs the model of its scenario's recipe file.
+This deployment file (``serve.yaml``) serves on one GPU with one SGLang engine, and trains on another GPU. It names no
+model: each engine group runs the model of its scenario.
 
 .. code:: yaml
 
+   training:
+     backend: slime
+     options:
+       actor-num-nodes: 1
+       actor-num-gpus-per-node: 1
+       num-gpus-per-node: 2
    inference:
      serving: engines
      backend: sglang
@@ -22,6 +30,71 @@ each engine group runs the model of its scenario's recipe file.
        mem-fraction-static: 0.8
      handler-config:
        tool_call_parser: qwen25
+
+The keys
+--------
+
+These keys configure the engines. The `inference settings <configuration-settings.rst#inference>`__ list every key of
+the section.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 13 20 37
+
+   * - Key
+     - Type
+     - Default
+     - Meaning
+   * - ``inference.serving``
+     - string
+     - ``engines`` when an engine key is set, else the training backend's own
+     - How a weight-training deployment serves: ``engines``, ``trainer`` (the training backend serves), ``none``
+       (nothing serves) or a ``module:Factory`` runtime.
+   * - ``inference.backend``
+     - string
+     - ``sglang``
+     - The engine: ``sglang``, ``vllm`` or ``none``.
+   * - ``inference.num-gpus``
+     - integer
+     - The tensor parallel size, or the profile's ``num-gpus``
+     - The GPUs that the engine groups on this host hold together.
+   * - ``inference.tensor-parallel-size``
+     - integer
+     - ``1``
+     - The GPUs of one engine. It must divide the GPU count of a group.
+   * - ``inference.options``
+     - object
+     - ``{}``
+     - Native engine flags (`Pass native engine options`_).
+   * - ``inference.profiles``
+     - object
+     - ``{}``
+     - The size of an engine group (`Share the GPUs among scenarios`_).
+   * - ``inference.remote``
+     - object
+     - ``{}``
+     - Runs the engines on other hosts (`Choose where the engines run`_).
+   * - ``inference.max-loaded-adapters``
+     - integer
+     - ``1``
+     - The adapters that an engine keeps loaded. Set at least the number of training scenarios. One more lets a new
+       adapter load beside the served one, without a pause of generation.
+   * - ``inference.prefix-sharing``
+     - boolean
+     - ``false``
+     - Shares the prefix cache among requests on the same snapshot. ``false`` turns the prefix cache off.
+   * - ``inference.handler-config``
+     - object
+     - ``{}``
+     - How the engines answer chat requests (`Set the chat handler`_).
+   * - ``inference.models``
+     - object
+     - ``{}``
+     - The models outside Reef that recipe scripts call by name (`Name models outside Reef`_).
+   * - ``inference.timeout-s``
+     - number
+     - ``300``
+     - The time limit of a request in seconds.
 
 Choose where the engines run
 ----------------------------
@@ -45,6 +118,43 @@ Choose where the engines run
      - ``inference.backend: none``
      - See `Train without an inference engine <configuration-training.rst#train-without-an-inference-engine>`__.
 
+``inference.remote`` has these keys:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 15 25 35
+
+   * - Key
+     - Type
+     - Default
+     - Meaning
+   * - ``components``
+     - list
+     - Required
+     - The components, each with its ``url`` and, optionally, ``num-gpus``: the GPUs that the engine groups may hold
+       on it together. Without ``num-gpus``, a component has room for one group.
+   * - ``control-token-env``
+     - string
+     - ``REEF_REMOTE_CONTROL_TOKEN``
+     - The environment variable of the token for control calls.
+   * - ``inference-token-env``
+     - string
+     - ``REEF_REMOTE_INFERENCE_TOKEN``
+     - The environment variable of the token for inference calls. It must be another variable than
+       ``control-token-env``.
+   * - ``startup-timeout-s``
+     - number
+     - ``3600``
+     - The time limit of one engine start in seconds, with the model download.
+   * - ``shared-filesystem``
+     - boolean
+     - ``false``
+     - ``true`` when the components see the files of the Reef host at the same paths. A full-weight load then sends the
+       path and not the files. Start each component with ``--shared-filesystem``.
+
+The older ``inference.remote.url`` and ``slot-urls`` still work in place of ``components``. Each URL is a component
+without ``num-gpus``.
+
 To set up the remote host, see `Serve from a remote GPU host
 <../user-guide/production.rst#serve-from-a-remote-gpu-host>`__.
 
@@ -52,17 +162,18 @@ Share the GPUs among scenarios
 ------------------------------
 
 An engine group is the engines that serve one set of weights on GPUs of their own. Each group runs the model of
-its scenario: the model that the scenario names. A recipe file names
-the scenario's model (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__).
+its scenario (`The model of a scenario <http-api-scenarios.rst#the-model-of-a-scenario>`__).
 
 - With full-weight snapshots, Reef starts a group for each version that a scenario serves: its active version, and
-  each version that it serves beside that one. A group starts when its version first serves, and stops when no
-  route uses the version any more. So scenarios that train full weights share one deployment, each on its own
+  each version that it serves beside that one. When no route uses a version any more, its group stays paused on its
+  GPUs. The next version of the same model loads into that group, without an engine start. A paused group stops when
+  a version of another model needs its GPUs. So scenarios that train full weights share one deployment, each on its own
   engines.
 - With adapter snapshots, Reef starts a group for each model when a scenario of that model first serves. The group
   serves the adapters of every scenario of its model, and runs until Reef stops.
 
-The profile sets the size of each group, and ``inference.num-gpus`` the GPUs that the groups on this host share:
+The profile sets the size of each group, and ``inference.num-gpus`` the GPUs that the groups on this host share.
+This fragment goes beside the ``training`` section:
 
 .. code:: yaml
 
@@ -78,13 +189,11 @@ The profile sets the size of each group, and ``inference.num-gpus`` the GPUs tha
 - A deployment names one profile. With a profile, set ``tensor-parallel-size`` and ``options`` in the profile only.
 - Without a profile, ``inference.num-gpus``, ``tensor-parallel-size`` and ``options`` describe the one group, and
   the host has room for that group only.
-- On other hosts, each entry of ``inference.remote.components`` has its ``url`` and, optionally, ``num-gpus``. A
-  component without ``num-gpus`` has room for one group. Start the component on each host with a ``--num-gpus``
-  equal to its entry's ``num-gpus``.
+- On other hosts, start each component with a ``--num-gpus`` equal to the ``num-gpus`` of its entry in
+  ``inference.remote.components``.
 - When no GPUs are free, a version that needs a new group does not serve: the serving status reports the error,
   and the scenario keeps the version that it served. Stop serving another version to free its group. An adapter
   group frees its GPUs only when Reef stops.
-- The older ``inference.remote.url`` and ``slot-urls`` still work. Each URL is a component without ``num-gpus``.
 
 Pass native engine options
 --------------------------
@@ -100,6 +209,15 @@ prefix but keep ``router-``. On the command line:
 - Set the model, the parallel sizes, the bind address and the API key with Reef settings, not with options.
 - A flag such as ``--inference.options.mem-fraction-static`` changes one option. A whole object, such as
   ``--inference.options '{}'``, replaces all options.
+- With SGLang, ``router-*`` options set the router in front of the engines, such as
+  ``router-balance-abs-threshold: 64`` in the deployment file. Set a whole number there, without quotes: a single
+  flag of the command line gives text, and the router refuses it. Reef sets these when you do not:
+
+  - With several engines, the router sends a request to the engine that holds its prompt prefix. It takes the engine with
+    the fewest requests when the loads differ by more than ``router-balance-abs-threshold`` (10) and
+    ``router-balance-rel-threshold`` (1.2). Without a prefix cache, it always takes the engine with the fewest requests.
+  - ``router-request-timeout-secs`` is 14400, or 60 seconds more than ``inference.timeout-s`` when that is longer. Keep
+    it above the time of your longest generation, also of one whose client gave up.
 - External KV stores are not supported.
 - For prefix caching of SGLang adapter snapshots, the adapters need adapter-specific cache keys.
 
@@ -113,15 +231,25 @@ underscore keys:
    :header-rows: 1
 
    * - Key
-     - What it does
+     - Type
+     - Default
+     - Meaning
    * - ``tool_call_parser``
+     - string
+     - Unset
      - Parses tool calls. Set it for requests that use tools.
    * - ``sampling_defaults``
+     - object
+     - ``{}``
      - Fills sampling fields that a request omits. Scenario serving settings can override ``temperature``,
        ``top_p`` and ``top_k``.
    * - ``chat_template_kwargs``
+     - object
+     - ``{}``
      - Arguments of the model's chat template. Request values override single keys.
    * - ``force_reasoning``
+     - boolean
+     - Unset
      - ``true`` or ``false`` fixes whether each reply starts in reasoning. Unset, the handler reads it from the
        prompt (`Reasoning in chat answers <#reasoning-in-chat-answers>`__).
 
@@ -173,3 +301,43 @@ start each reply in reasoning unless the request turns thinking off. Such a mode
 
 For SGLang and vLLM, set ``force_reasoning: true`` for such a model only when every request thinks. With it, a
 reply to an ``enable_thinking: false`` request is all reasoning. Tinker has no ``force_reasoning``.
+
+Name models outside Reef
+------------------------
+
+``inference.models`` gives a name to a model at a provider, such as a judge. The ``src`` script of a recipe's round
+calls it by that name. Reef adds the address, the model ID and the key, so the script needs none of them.
+
+.. code:: yaml
+
+   inference:
+     models:
+       judge:
+         url: https://api.openai.com
+         model: gpt-5
+         api-key-env: OPENAI_API_KEY
+
+- A name has letters, digits, ``_`` and ``-``, and starts with a letter or a digit. Reef refuses ``active`` and
+  ``served``.
+- An entry has the keys of ``harness.models`` (`The models <configuration-harness.rst#the-models>`__). ``timeout-s`` is
+  the time limit of a whole call, with its stream.
+- A script can call each entry with Chat Completions. Reef converts the call when ``api`` is ``anthropic`` or
+  ``responses`` (`the conversions <http-api-inference.rst#call-a-named-model>`__).
+- The process that serves inference reads ``api-key-env`` when it starts: ``reef serve``, or the inference service when
+  it runs on its own. It does not start when the variable has no value.
+- These calls have connections of their own. ``inference.connection-limit`` does not limit them, and they take no
+  connection of the served model.
+- A deployment with ``reef.routing-manifest`` checks the entries but serves none of them: a call returns 404.
+- The setting is separate from ``harness.models``. The ``harness`` section starts the training of a harness, and only
+  its methods call its models. ``inference.models`` starts no training.
+
+.. warning::
+
+   The rounds of every scenario can call each of these models, and the provider bills the key of the entry. Reef does
+   not limit the number of calls.
+
+   All scenarios share the provider's account of an entry. Reef refuses a reference to a stored conversation, but not
+   the ID of a file or a container. Use a key of an account that holds only what each scenario may read.
+
+A script calls ``$REEF_MODELS_URL/judge/v1/chat/completions`` with its round token (`Call a named model
+<http-api-inference.rst#call-a-named-model>`__).

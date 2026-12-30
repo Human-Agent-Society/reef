@@ -19,15 +19,17 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from aiohttp import ClientSession, ClientTimeout, web
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
 
 from reef.artifact.artifact import Artifact
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
-from reef.inference.api.app import build_inference_app
-from reef.inference.contracts import EngineClients, InferenceRuntime, RuntimeContractError
+from reef.inference.contracts import InferenceRuntime
+from reef.inference.engine_contracts import EngineClients
+from reef.inference.types import RuntimeContractError
 from reef.protocol.base import JsonValue
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 

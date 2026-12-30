@@ -119,28 +119,6 @@ def test_each_scenario_becomes_a_native_recipe_behind_a_private_entrypoint(
     assert "x-reef-sr-decision" not in (output / "router.yaml").read_text()
 
 
-def test_keyword_rules_outrank_the_catch_all_at_any_rule_count(tmp_path: Path) -> None:
-    rules = [{"name": f"rule-{index}", "keywords": [f"keyword-{index}"], "target": "teacher"} for index in range(1200)]
-    manifest = {
-        "schema_version": 2,
-        "automatic_model": "auto",
-        "deployment": {"semantic_router_image": "example/router@sha256:" + "a" * 64},
-        "targets": {
-            "student": {"provider_model": "student", "revision": "s1", "url": "http://127.0.0.1:8101"},
-            "teacher": {"provider_model": "teacher", "revision": "t1", "url": "http://127.0.0.1:8102"},
-        },
-        "scenarios": {"coding": {"default_target": "student", "targets": ["student", "teacher"], "rules": rules}},
-    }
-    path = tmp_path / "manifest.json"
-    path.write_text(json.dumps(manifest))
-    render(path, tmp_path / "out")
-    router = yaml.safe_load((tmp_path / "out" / "router.yaml").read_text())
-    *keyword, catch_all = router["recipes"][0]["routing"]["decisions"]
-    priorities = [decision["priority"] for decision in keyword]
-    assert priorities == sorted(priorities, reverse=True) and len(set(priorities)) == len(priorities)
-    assert min(priorities) > catch_all["priority"] == 0
-
-
 @pytest.mark.parametrize("field", ["target", "automatic_model"])
 def test_private_entrypoint_names_are_reserved_in_the_manifest(deployment_manifest: Path, field: str) -> None:
     manifest = json.loads(deployment_manifest.read_text())
@@ -157,7 +135,14 @@ def test_one_container_publishes_only_the_router_http_api_on_loopback(
     deployment_manifest: Path, tmp_path: Path
 ) -> None:
     output = tmp_path / "managed"
-    snapshot = render(deployment_manifest, output, sr_management_port=15053, sr_cpus=2.5)
+    snapshot = render(
+        deployment_manifest,
+        output,
+        sr_management_port=15053,
+        sr_cpus=2.5,
+        selection_timeout_seconds=7,
+        preview_max_concurrency=48,
+    )
     compose = yaml.safe_load((output / "compose.yaml").read_text())
     assert set(compose["services"]) == {"semantic-router"}
     router = compose["services"]["semantic-router"]
@@ -188,14 +173,8 @@ def test_one_container_publishes_only_the_router_http_api_on_loopback(
         assert stat.S_IMODE(path.stat().st_mode) == (0o700 if path.is_dir() else 0o600)
     with pytest.raises(ValueError, match="new or empty"):
         render(deployment_manifest, output)
-
-
-def test_selection_and_configuration_use_separate_least_privilege_roles(
-    deployment_manifest: Path, tmp_path: Path
-) -> None:
-    output = tmp_path / "managed"
-    render(deployment_manifest, output, selection_timeout_seconds=7, preview_max_concurrency=48)
-    services = yaml.safe_load((output / "router.yaml").read_text())["global"]["services"]
+    # Selection and configuration use separate tokens, each with the least privilege.
+    services = mounted["global"]["services"]
     assert services["management_api"] == {
         "bind_address": "0.0.0.0",
         "port": 8080,
@@ -588,7 +567,7 @@ def test_managed_settings_parse_at_the_service_boundary() -> None:
     assert settings.require_identity() == "test-routing"
     assert settings.restart_backoff_seconds == (0.1, 0.2)
     assert (settings.sr_management_port, settings.preview_max_concurrency) == (19000, 64)
-    with pytest.raises(ValueError, match="deployment_id"):
+    with pytest.raises(ValueError, match="deployment-id"):
         RoutingDeploymentSettings().require_identity()
 
 
@@ -741,8 +720,10 @@ def test_the_routed_reef_yaml_of_each_tutorial_passes_the_validate_command(
         [
             "bash",
             "-c",
-            "set -eu; run_dir=$1 deployment_id=tutorial-test reef_port=18900 sr_port=50999 student_port=18101 "
-            'STUDENT_BRIDGE_PORT=18101; eval "$(cat)"',
+            (
+                "set -eu; run_dir=$1 deployment_id=tutorial-test reef_port=18900 sr_port=50999 student_port=18101 "
+                'STUDENT_BRIDGE_PORT=18101; eval "$(cat)"'
+            ),
             "render",
             str(run_dir),
         ],

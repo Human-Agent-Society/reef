@@ -13,7 +13,7 @@ from reef.core.http.wire import (
     with_request_tags,
 )
 from reef.execution.sandbox.relay import parse_content_length as relay_parse_content_length
-from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.records import RequestType
 
 
 @pytest.mark.unit
@@ -37,76 +37,36 @@ def test_parse_request_headers_is_case_insensitive_and_preserves_scenario() -> N
 
 
 @pytest.mark.unit
-def test_agent_record_preserves_native_inference_payload() -> None:
-    payload = {"model": "reef", "messages": [{"role": "user", "content": "hi"}]}
-
-    item = AgentRecord.create(
-        scenario="chat",
-        request_type=RequestType.INFERENCE,
-        payload=payload,
-        agent_record_id="req-1",
-        created_at=12.5,
-    )
-
-    assert item.payload == payload
-    assert "scenario" not in item.payload
-    assert "type" not in item.payload
-
-
-@pytest.mark.unit
-def test_report_payload_round_trips_references() -> None:
-    report = ReportPayload.from_dict({"score": 0.75, "feedback": "good", "references": ["req-1"]})
-
-    assert report.to_dict() == {
-        "score": 0.75,
-        "feedback": "good",
-        "references": ["req-1"],
-    }
+@pytest.mark.parametrize(
+    ("body", "stored"),
+    [
+        ({"score": 3, "feedback": "good"}, {"score": 3.0, "feedback": "good"}),
+        ({"feedback": {"rubric": {"correctness": 1, "style": 0.5}}}, None),
+    ],
+    ids=["integral-score", "no-score-and-structured-feedback"],
+)
+def test_report_payload_round_trips(body: dict, stored: dict | None) -> None:
+    body = {**body, "references": ["req-1"]}
+    report = ReportPayload.from_dict(body)
+    assert report.to_dict() == {**(stored or body), "references": ["req-1"]}
+    assert report.score is None or isinstance(report.score, float)
 
 
 @pytest.mark.unit
-def test_payload_references_must_be_strings() -> None:
-    with pytest.raises(ValueError, match="references"):
-        ReportPayload.from_dict({"score": 1.0, "references": [3]})
-
-
-@pytest.mark.unit
-def test_report_without_score_is_valid_and_omits_score_from_dict() -> None:
-    report = ReportPayload.from_dict({"feedback": "no numeric grade here", "references": ["req-1"]})
-
-    assert report.score is None
-    assert report.to_dict() == {
-        "feedback": "no numeric grade here",
-        "references": ["req-1"],
-    }
-
-
-@pytest.mark.unit
-def test_report_feedback_may_be_a_structured_object_and_round_trips() -> None:
-    feedback = {"rubric": {"correctness": 1, "style": 0.5}}
-
-    report = ReportPayload.from_dict({"feedback": feedback, "references": ["req-1"]})
-
-    assert report.feedback == feedback
-    assert report.to_dict() == {
-        "feedback": feedback,
-        "references": ["req-1"],
-    }
-
-
-@pytest.mark.unit
-def test_report_score_rejects_non_numeric_value() -> None:
-    with pytest.raises(ValueError, match="score must be a number"):
-        ReportPayload.from_dict({"score": "high", "feedback": "text"})
-
-
-@pytest.mark.unit
-def test_report_feedback_rejects_invalid_types() -> None:
-    with pytest.raises(ValueError, match="feedback must be a string or an object"):
-        ReportPayload.from_dict({"feedback": ["not", "valid"]})
-
-    with pytest.raises(ValueError, match="feedback must be a string or an object"):
-        ReportPayload.from_dict({"feedback": 42})
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ({"score": 1.0, "references": [3]}, "references"),
+        ({"score": "high"}, "score must be a number"),
+        ({"score": float("nan")}, "score must be finite"),
+        ({"score": float("-inf")}, "score must be finite"),
+        ({"feedback": ["not", "valid"]}, "feedback must be a string or an object"),
+        ({"feedback": 42}, "feedback must be a string or an object"),
+    ],
+)
+def test_report_payload_refuses_invalid_fields(body: dict, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        ReportPayload.from_dict(body)
 
 
 def test_x_reef_parent_names_the_call_that_an_inference_follows() -> None:

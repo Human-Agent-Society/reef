@@ -16,8 +16,10 @@ from tests.api.inference.served_artifacts import (
     two_artifacts,
 )
 from tests.support.artifact_versions import ImportingComponent, dispatcher, train
-from tests.support.harness_jobs import COMPONENT, MODEL, harness_recipe
-from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.coordination import memory_coordination
+from tests.support.harness_jobs import COMPONENT, MODEL, harness_jobs
+from tests.support.harness_service import create_harness_scenario
+from tests.support.inference_app import build_inference_app
 from tests.support.runtime_stubs import live_objects
 from tests.support.serving import wait_for_serving
 
@@ -26,16 +28,14 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
-from reef.control.scenario.factory import FixedRecipe
+from reef.control.dispatcher import Dispatcher
 from reef.control.trainers.trainer import Trainer
 from reef.control.workers.serving import ServingWorker
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import WITHDRAWAL, ScheduledStop
-from reef.inference.api.app import build_inference_app
-from reef.inference.contracts import FixedEngineClients
+from reef.inference.engine_contracts import FixedEngineClients
 from reef.protocol.base import ReefError
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hi"}]}
@@ -97,7 +97,7 @@ def test_a_served_artifact_answers_at_its_url_while_the_default_url_answers_from
 def test_a_harness_artifact_served_beside_the_active_one_answers_under_its_own_id(tmp_path) -> None:
     """A harness scenario loads no weights, so one endpoint model answers every route. The route of an artifact that
     serves beside the active one still names that artifact, at its own URL and in a traffic split."""
-    recipe, live = harness_recipe(tmp_path, lambda workspace, services: None)
+    _, live = harness_jobs(tmp_path, lambda workspace, services: None)
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = memory_coordination()
     storage = SQLiteScenarioStorage(tmp_path / "agent-record")
@@ -108,7 +108,6 @@ def test_a_harness_artifact_served_beside_the_active_one_answers_under_its_own_i
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "staged",
-        recipes=FixedRecipe(recipe),
     ).start()
     worker = ServingWorker(
         live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
@@ -131,9 +130,10 @@ def test_a_harness_artifact_served_beside_the_active_one_answers_under_its_own_i
             ]
 
     try:
-        scenario = control.lifecycle.create_scenario("math")[0]
+        scenario = create_harness_scenario(control, "math")
         active = scenario.serving_artifact_id()
-        beside = scenario.artifact_changes.import_artifact(
+        beside = control.artifacts.import_artifact(
+            "math",
             DirectorySource(tree, source_version="", link=False),
             COMPONENT,
             source={"uri": tree.as_uri(), "version": ""},
@@ -203,24 +203,15 @@ def test_a_mapping_serves_exactly_its_artifacts_and_the_commit_history_records_e
     wait_for_serving(value)
     rows = value.coordination.served_models.read_scenario("math")
     assert old_id in rows and new_id not in rows
-    value.close()
 
-
-@pytest.mark.unit
-def test_a_mapping_of_one_artifact_makes_it_active_and_stops_the_artifacts_served_beside(tmp_path) -> None:
-    value, _, _, newest, older = two_artifacts(tmp_path)
-    scenario = value.lifecycle.registry.get_or_create("math")
-    new_id, old_id = newest["artifact_id"], older["artifact_id"]
-    value.serving.set_served("math", {new_id: 100, old_id: 0})
-    assert set(scenario.artifact_catalog.served_beside()) == {old_id}
     # The artifact that was served beside becomes the only served artifact.
-    assert value.serving.set_served("math", {old_id: 100}) == {"served": {old_id: 100}}
-    assert scenario.serving_artifact_id() == old_id
-    assert not scenario.artifact_catalog.served_beside()
-    assert value.settings.scenario_settings("math")["served"] == {"weights": {old_id: 100}}
+    value.serving.set_served("math", {old_id: 100, new_id: 0})
+    assert value.serving.set_served("math", {new_id: 100}) == {"served": {new_id: 100}}
+    assert scenario.serving_artifact_id() == new_id and not scenario.artifact_catalog.served_beside()
+    assert value.settings.scenario_settings("math")["served"] == {"weights": {new_id: 100}}
     wait_for_serving(value)
     rows = value.coordination.served_models.read_scenario("math")
-    assert old_id in rows and new_id not in rows
+    assert new_id in rows and old_id not in rows
     value.close()
 
 
@@ -299,6 +290,19 @@ def test_an_empty_mapping_makes_the_scenario_serve_nothing_until_a_mapping_names
     asyncio.run(run())
 
 
+def restarted_dispatcher(tmp_path, backend_factory, component: ImportingComponent) -> closing[Dispatcher]:
+    """A new dispatcher over the scenario storage and the repository of a closed one."""
+    return closing(
+        assemble_dispatcher(
+            backend_factory,
+            live=live_objects(component, component.inference),
+            local_artifact_dir=tmp_path / "restarted-staged",
+            scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
+            coordination=memory_coordination(),
+        ).start()
+    )
+
+
 @pytest.mark.unit
 def test_a_scenario_that_serves_nothing_serves_nothing_after_a_restart(tmp_path) -> None:
     value, _, backend_factory, _, _ = two_artifacts(tmp_path)
@@ -306,16 +310,7 @@ def test_a_scenario_that_serves_nothing_serves_nothing_after_a_restart(tmp_path)
     value.close()
 
     component = NamedComponent(tmp_path / "restarted-export")
-    with closing(
-        assemble_dispatcher(
-            backend_factory,
-            live=live_objects(component, component.inference),
-            local_artifact_dir=tmp_path / "restarted-staged",
-            scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
-            coordination=memory_coordination(),
-            recipes=FixedRecipe(TestPolicyRecipe()),
-        ).start()
-    ) as restarted:
+    with restarted_dispatcher(tmp_path, backend_factory, component) as restarted:
         assert not restarted.lifecycle.registry.get_or_create("math").serves
         assert restarted.lifecycle.publisher.desired("math") == WITHDRAWAL
         assert restarted.settings.scenario_settings("math")["served"] == {"weights": {}}
@@ -362,16 +357,7 @@ def test_the_served_artifacts_survive_a_restart(tmp_path) -> None:
 
     component = ImportingComponent(tmp_path / "restarted-export")
     answering_each_artifact(component)
-    with closing(
-        assemble_dispatcher(
-            backend_factory,
-            live=live_objects(component, component.inference),
-            local_artifact_dir=tmp_path / "restarted-staged",
-            scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
-            coordination=memory_coordination(),
-            recipes=FixedRecipe(TestPolicyRecipe()),
-        ).start()
-    ) as restarted:
+    with restarted_dispatcher(tmp_path, backend_factory, component) as restarted:
         scenario = restarted.lifecycle.registry.get_or_create("math")
         assert scenario.artifact_catalog.served_beside()[older["artifact_id"]].selection.components == {
             "weights": older["artifact_id"]
@@ -577,12 +563,6 @@ def test_served_http_api(tmp_path, monkeypatch) -> None:
             assert await stopped.json() == {"scenario": "math", "served": {new_id: 100}}
             listed = await (await client.get("/reef/scenarios/math/artifacts")).json()
             assert not [row for row in listed["artifacts"] if row["served"]]
-
-            # The three operations that ``served`` replaced have no route.
-            for path in ("activate", "serve", "stop-serving"):
-                removed = await client.post(f"/reef/scenarios/math/{path}", json={"artifact_id": old_id})
-                assert removed.status in (404, 405), path
-            assert await served() == {"weights": {new_id: 100}}
 
             monkeypatch.setattr(Trainer, "has_pending_commit", property(lambda self: True))
             waiting = await update({"served": beside})

@@ -30,6 +30,7 @@ from reef.harness.gateway import ModelCalls
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.validate import ValidationResult
+from reef.train.harness_backend.multimodal import MultimodalProvider
 from reef.train.harness_backend.workspace import Workspace
 
 
@@ -110,15 +111,13 @@ class Services(ABC):
     def models(self) -> ModelBindings:
         """The model bindings: ``served`` (the model under test) and every ``harness.models`` entry.
 
-        Every call spends from the job's budget
-        (``evolution.max_model_calls_per_step``) and lands in the job's call
-        record (``calls.json``).
+        Every call lands in the job's call record (``calls.json``).
         """
 
     @property
     @abstractmethod
     def calls(self) -> ModelCalls:
-        """The job's model-call budget, record and activity."""
+        """The job's record of model calls and its activity."""
 
     @property
     @abstractmethod
@@ -134,6 +133,16 @@ class Services(ABC):
         run.
         """
 
+    @property
+    @abstractmethod
+    def multimodal(self) -> MultimodalProvider | None:
+        """The deployment's gateway for images, embeddings, speech and decisions (``harness.multimodal``).
+
+        ``None`` when the deployment configures none, or when it has no key
+        for it. The value holds the gateway's key: a method keeps it out of
+        the workspace and out of the agent's environment.
+        """
+
     @abstractmethod
     def check(self, tree: HarnessTree) -> ValidationResult:
         """Every problem ``tree`` has for the adapter; a candidate with problems is not evaluated."""
@@ -147,11 +156,8 @@ class Services(ABC):
         environment could not run the run, 0 when the tree gave no answer.
         A run in the history that did not fail is reused, so asking again
         costs nothing; ask for more repeats to get new samples. Raise
-        ``RuntimeError`` when the deployment configured no scorer, or when the
-        call needs more runs than the job's budget
-        (``evolution.max_runs_per_step``) has left; the whole
-        call is refused. Raise ``ValueError`` when ``tree`` fails ``check``, and
-        ``TypeError`` when ``tasks`` is one string. A refused call adds nothing
+        ``RuntimeError`` when the job has no scorer. Raise ``ValueError`` when ``tree`` fails ``check`` or
+        ``repeats`` is below 1, and ``TypeError`` when ``tasks`` is one string. A refused call adds nothing
         to the history.
         """
 
@@ -165,7 +171,7 @@ class Services(ABC):
         rules and skills, rendered for the agent's adapter after Reef's
         protocol rules, which describe the workspace and the tools. The
         agent's model calls go to the binding ``model`` names, through a
-        loopback gateway that spends from the job's budget and records each
+        loopback gateway that records each
         call; the gateway also serves ``check`` and ``evaluate`` on the
         workspace's trees. Raise ``RuntimeError`` when no agent runs for the
         method (it needs ``runs_agent`` and ``harness.agent``), ``KeyError``
@@ -195,7 +201,7 @@ class HarnessJob:
 
 
 class HarnessAlgorithm(ConfiguredPlugin, ABC):
-    """The base class of a harness recipe's ``algorithm``: the method that evolves the harness tree.
+    """The base class of a method of the harness training component: the method that evolves the harness tree.
 
     Values: ``runs_agent`` is True for a method that runs the deployment's
     coding agent (``Services.run_agent`` or ``Services.agent``); only such a
@@ -204,13 +210,12 @@ class HarnessAlgorithm(ConfiguredPlugin, ABC):
     ``Services.agent`` as ``None``; the harness training component refuses a
     deployment that configures no agent for any other method that
     ``runs_agent``.
-    Purpose: a recipe names the class in ``evolution.method``, by its
-    built-in name (``reef.train.harness_backend.methods``) or by its
-    reference. The harness recipe asks :meth:`check_recipe` and
-    :meth:`job_samples` when it loads. The harness training component builds
-    the method with ``from_config`` (its ``config`` holds the method's own
-    settings, such as a time limit), and the backend calls ``run`` once per
-    job. A method takes what runs, such as a model, the
+    Purpose: a training request names the class in ``parameters.objective``,
+    by its built-in name (``reef.train.harness_backend.methods``) or by its
+    reference. The harness training component asks :meth:`check_job_settings`,
+    builds the method with ``from_config`` (its ``config`` holds the method's
+    own settings, such as a time limit), and the backend calls ``run`` once
+    per job. A method takes what runs, such as a model, the
     coding agent or the evaluation, from ``job.services``, never from its
     constructor. A method keeps what it learns across jobs in the workspace's
     ``state/``; the backend commits that directory with the job.
@@ -220,26 +225,16 @@ class HarnessAlgorithm(ConfiguredPlugin, ABC):
     runs_without_agent: ClassVar[bool] = False
 
     @classmethod
-    def check_recipe(
+    def check_job_settings(
         cls, config: Mapping[str, Any], descriptor: AdapterDescriptor, evaluation: EvaluationSettings
     ) -> None:
-        """Raise ``PluginConfigError`` for a recipe on which this method cannot run, before any job.
+        """Raise ``PluginConfigError`` for job settings with which this method cannot run, before the job runs.
 
-        ``config`` is the method's own config (``evolution.method.config``), ``descriptor`` the adapter of the
-        deployment's tree, and ``evaluation`` the recipe's ``evolution.evaluation`` section. The default refuses
-        nothing; a method refuses here what its first job would otherwise fail on, such as a part that the
+        ``config`` is the method's own config, ``descriptor`` the adapter of the deployment's tree, and
+        ``evaluation`` the evaluation of the job. The default refuses nothing; a method refuses here what the job
+        would otherwise fail on, such as a part that the
         adapter's tree does not have.
         """
-
-    @classmethod
-    def job_samples(cls, config: Mapping[str, Any]) -> int | None:
-        """The number of reported runs that one job of the method reads, for its ``config``; None (the default)
-        when a job may hold any number.
-
-        A harness recipe whose jobs are trace jobs gives that number to its job stage as ``job_samples`` and
-        ``buffer_size``, so control starts a job when that many runs wait, and the job holds exactly those.
-        """
-        return None
 
     @abstractmethod
     def run(self, job: HarnessJob) -> None:

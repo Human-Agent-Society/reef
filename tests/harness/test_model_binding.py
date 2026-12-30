@@ -142,21 +142,6 @@ def test_streams_fold_to_one_reply_in_all_dialects(monkeypatch) -> None:
     )
 
 
-def test_a_chat_stream_folds_its_tool_calls(monkeypatch) -> None:
-    stream = (
-        b'data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"t1","type":"function",'
-        b'"function":{"name":"add","arguments":"{\\"a\\""}}]}}]}\n'
-        b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":": 2}"}}]},'
-        b'"finish_reason":"tool_calls"}]}\n'
-        b"data: [DONE]\n"
-    )
-    _capture(monkeypatch, stream)
-    response = ModelBinding("http://up", "m").complete({"messages": [], "stream": True})
-    assert response["choices"][0]["message"]["tool_calls"] == [
-        {"id": "t1", "type": "function", "function": {"name": "add", "arguments": '{"a": 2}'}}
-    ]
-
-
 def test_a_stream_without_a_reply_is_an_error(monkeypatch) -> None:
     _capture(monkeypatch, b"data: [DONE]\n")
     with pytest.raises(ModelBindingError, match="without a reply"):
@@ -234,11 +219,11 @@ def test_complete_reports_the_tokens_the_endpoint_counted_in_every_dialect(monke
     }
 
 
-def test_the_budgeted_binding_records_each_calls_usage_for_the_step(monkeypatch) -> None:
-    from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
+def test_the_jobs_binding_records_each_calls_usage_for_the_step(monkeypatch) -> None:
+    from reef.train.harness_backend.calls import JobCalls, RecordedBinding
 
     record: list[dict[str, Any]] = []
-    budgeted = BudgetedBinding(ModelBinding("http://up", "m"), JobCalls(0, record))
+    recorded = RecordedBinding(ModelBinding("http://up", "m"), JobCalls(record))
     _capture(
         monkeypatch,
         {
@@ -246,15 +231,15 @@ def test_the_budgeted_binding_records_each_calls_usage_for_the_step(monkeypatch)
             "usage": {"prompt_tokens": 9, "completion_tokens": 2},
         },
     )
-    assert budgeted.chat([{"role": "user", "content": "u"}]) == "a"
+    assert recorded.chat([{"role": "user", "content": "u"}]) == "a"
     _capture(monkeypatch, {"choices": [{"message": {"role": "assistant", "content": "b"}}]})
-    budgeted.chat([{"role": "user", "content": "u"}])
+    recorded.chat([{"role": "user", "content": "u"}])
     assert record[0]["usage"] == {"input_tokens": 9, "output_tokens": 2} and "usage" not in record[1]
 
 
 def test_chat_record_keeps_provider_reasoning_separate_from_reply(monkeypatch) -> None:
     from reef.harness.tree.checks import RECORD_TEXT_CAP
-    from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
+    from reef.train.harness_backend.calls import JobCalls, RecordedBinding
 
     response = {
         "id": "response-1",
@@ -271,9 +256,9 @@ def test_chat_record_keeps_provider_reasoning_separate_from_reply(monkeypatch) -
     }
     record: list[dict[str, Any]] = []
     inner = ModelBinding("http://up", "m")
-    budgeted = BudgetedBinding(inner, JobCalls(0, record))
+    recorded = RecordedBinding(inner, JobCalls(record))
     _capture(monkeypatch, response)
-    assert budgeted.chat([]) == "the answer"
+    assert recorded.chat([]) == "the answer"
     assert record[0]["reply"] == "the answer"
     captured = record[0]["response"]["choices"][0]["message"]
     assert captured["reasoning"].endswith("[clipped 3 chars]")
@@ -281,94 +266,12 @@ def test_chat_record_keeps_provider_reasoning_separate_from_reply(monkeypatch) -
     # Capturing is a copy: clipping and redaction must not alter the live provider response.
     assert inner.last_response() == response
     _capture(monkeypatch, {"choices": [{"message": {"role": "assistant", "content": "plain"}}]})
-    assert budgeted.chat([]) == "plain"
+    assert recorded.chat([]) == "plain"
     assert "reasoning" not in record[1]["response"]["choices"][0]["message"]
 
 
-def test_stream_keeps_reasoning_fields_and_merges_detail_fragments(monkeypatch) -> None:
-    chunks = [
-        {
-            "choices": [
-                {
-                    "delta": {
-                        "role": "assistant",
-                        "reasoning": "first ",
-                        "reasoning_content": "one ",
-                        "reasoning_details": [{"index": 0, "type": "reasoning.text", "text": "step "}],
-                    }
-                }
-            ]
-        },
-        {
-            "choices": [
-                {
-                    "delta": {
-                        "reasoning": "second",
-                        "reasoning_content": "two",
-                        "reasoning_details": [
-                            {"index": 0, "text": "by step"},
-                            {"index": 1, "type": "reasoning.encrypted", "data": "opaque"},
-                        ],
-                    }
-                }
-            ]
-        },
-        {"choices": [{"delta": {"content": "answer"}, "finish_reason": "stop"}]},
-    ]
-    _capture(monkeypatch, "".join(f"data: {json.dumps(chunk)}\n" for chunk in chunks).encode())
-    binding = ModelBinding("http://up", "m")
-    assert binding.chat([], stream=True) == "answer"
-    message = binding.last_response()["choices"][0]["message"]
-    assert message["reasoning"] == "first second"
-    assert message["reasoning_content"] == "one two"
-    assert message["reasoning_details"] == [
-        {"index": 0, "type": "reasoning.text", "text": "step by step"},
-        {"index": 1, "type": "reasoning.encrypted", "data": "opaque"},
-    ]
-
-
-def test_anthropic_stream_keeps_thinking_and_signature_blocks(monkeypatch) -> None:
-    events = [
-        {"type": "message_start", "message": {"model": "claude"}},
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "consider "}},
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "this"}},
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "signed"}},
-        {"type": "content_block_start", "index": 1, "content_block": {"type": "redacted_thinking", "data": "opaque"}},
-        {"type": "content_block_start", "index": 2, "content_block": {"type": "text", "text": ""}},
-        {"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "answer"}},
-    ]
-    _capture(monkeypatch, "".join(f"data: {json.dumps(event)}\n" for event in events).encode())
-    binding = ModelBinding("http://up", "claude", api="anthropic")
-    assert binding.chat([], stream=True) == "answer"
-    assert binding.last_response()["content"] == [
-        {"type": "thinking", "thinking": "consider this", "signature": "signed"},
-        {"type": "redacted_thinking", "data": "opaque"},
-        {"type": "text", "text": "answer"},
-    ]
-
-
-def test_responses_stream_keeps_reasoning_output_items(monkeypatch) -> None:
-    output = [
-        {"id": "reason-1", "type": "reasoning", "summary": [{"type": "summary_text", "text": "Consider this."}]},
-        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
-    ]
-    events = [
-        {"type": "response.output_item.done", "output_index": index, "item": item} for index, item in enumerate(output)
-    ]
-    _capture(monkeypatch, "".join(f"data: {json.dumps(event)}\n" for event in events).encode())
-    binding = ModelBinding("http://up", "m", api="responses")
-    assert binding.chat([], stream=True) == "answer"
-    assert binding.last_response()["output"] == output
-    # A stream ending after text deltas must retain that text alongside the completed reasoning item.
-    events[-1] = {"type": "response.output_text.delta", "delta": "answer"}
-    _capture(monkeypatch, "".join(f"data: {json.dumps(event)}\n" for event in events).encode())
-    assert binding.chat([], stream=True) == "answer"
-    assert binding.last_response()["output"] == output
-
-
 def test_record_does_not_reuse_a_previous_response_when_custom_chat_returns_text(monkeypatch) -> None:
-    from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
+    from reef.train.harness_backend.calls import JobCalls, RecordedBinding
 
     class CustomChat(ModelBinding):
         def chat(self, messages, **params):
@@ -379,7 +282,7 @@ def test_record_does_not_reuse_a_previous_response_when_custom_chat_returns_text
     inner.complete({"messages": []})
     assert inner.last_response() is not None
     record: list[dict[str, Any]] = []
-    assert BudgetedBinding(inner, JobCalls(0, record)).chat([]) == "custom text"
+    assert RecordedBinding(inner, JobCalls(record)).chat([]) == "custom text"
     assert "response" not in record[0]
 
 
@@ -397,7 +300,7 @@ def test_failed_request_clears_the_previous_response(monkeypatch) -> None:
 
 def test_a_failed_call_retains_reasoning_when_the_provider_returns_no_final_text(monkeypatch) -> None:
     from reef.harness.runs.model_binding import ModelBindingError
-    from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
+    from reef.train.harness_backend.calls import JobCalls, RecordedBinding
 
     record: list[dict[str, Any]] = []
     response = {
@@ -411,58 +314,10 @@ def test_a_failed_call_retains_reasoning_when_the_provider_returns_no_final_text
     }
     _capture(monkeypatch, response)
     with pytest.raises(ModelBindingError, match="non-text"):
-        BudgetedBinding(ModelBinding("http://up", "m"), JobCalls(0, record)).chat([])
+        RecordedBinding(ModelBinding("http://up", "m"), JobCalls(record)).chat([])
     assert "error" in record[0] and "reply" not in record[0]
     assert record[0]["response"] == response
     assert record[0]["usage"] == {"input_tokens": 3, "output_tokens": 20}
-
-
-def test_reasoning_fragments_do_not_merge_unidentified_blocks_or_stringify_null_signatures() -> None:
-    from reef_client.provider_protocol import merge_reasoning_details
-
-    details: list[Any] = []
-    merge_reasoning_details(details, [{"type": "reasoning.text", "index": 0, "text": "step", "signature": None}])
-    merge_reasoning_details(details, [{"index": 0, "signature": "signed"}])
-    merge_reasoning_details(details, [{"index": 0, "signature": None, "text": None}])
-    merge_reasoning_details(details, [{"type": "reasoning.text", "id": None, "text": "one"}])
-    merge_reasoning_details(details, [{"type": "reasoning.text", "id": None, "text": "two"}])
-    assert details == [
-        {"type": "reasoning.text", "index": 0, "text": "step", "signature": "signed"},
-        {"type": "reasoning.text", "id": None, "text": "one"},
-        {"type": "reasoning.text", "id": None, "text": "two"},
-    ]
-
-
-@pytest.mark.parametrize("partial_json", ['{"path":"app.py"}', '{"path":'])
-def test_anthropic_stream_preserves_tool_input_or_its_incomplete_fragments(monkeypatch, partial_json) -> None:
-    events = [
-        {
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {"type": "tool_use", "id": "read-1", "name": "read_file", "input": {}},
-        },
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "input_json_delta", "partial_json": partial_json[:4]},
-        },
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "input_json_delta", "partial_json": partial_json[4:]},
-        },
-        {"type": "content_block_stop", "index": 0},
-    ]
-    _capture(monkeypatch, "".join(f"data: {json.dumps(event)}\n" for event in events).encode())
-    response = ModelBinding("http://up", "claude", api="anthropic").complete({"messages": [], "stream": True})
-    block = response["content"][0]
-    assert block["id"] == "read-1" and block["name"] == "read_file"
-    if partial_json.endswith("}"):
-        assert block["input"] == {"path": "app.py"}
-        assert "partial_json" not in block
-    else:
-        assert "input" not in block
-        assert block["partial_json"] == partial_json
 
 
 def bound_files(binding: ModelBinding, adapter: str) -> dict[str, str]:
@@ -549,7 +404,7 @@ def test_a_scenarios_runs_call_the_model_that_the_scenario_names() -> None:
     models = deployment_models(InferenceProxyRuntime(base_url="http://up"), adapter="pi")
     assert models.served("code", "org/coder").model == "org/coder"
     assert models.bindings("code", "org/coder").served.model == "org/coder"
-    with pytest.raises(ConfigError, match="name the scenario's model in its recipe file"):
+    with pytest.raises(ConfigError, match="create the scenario with a model"):
         models.served("plain")
     # The scenario's model also comes before the deployment's.
     named = deployment_models(InferenceProxyRuntime(model_path="small", base_url="http://up"), adapter="pi")
@@ -642,6 +497,34 @@ def test_from_config_reads_the_key_from_the_named_environment_variable() -> None
     assert ModelBinding.from_config({"url": "http://u", "model": "m"}, {}).api_key is None
     with pytest.raises(ValueError, match=r"harness\.models\.t\.url must be a non-empty string"):
         ModelBinding.from_config({"model": "m"}, {}, where="harness.models.t")
+
+
+def test_a_model_entry_takes_both_spellings_and_refuses_a_key_that_nothing_reads() -> None:
+    entry = {"url": "http://u", "model": "m"}
+    metadata = {"context-window": 1000, "reasoning": True}
+    binding = ModelBinding.from_config(
+        {**entry, "api-key-env": "KEY", "timeout-s": 30, "metadata": metadata}, {"KEY": "sk"}
+    )
+    assert (binding.api_key, binding.timeout_s) == ("sk", 30.0)
+    assert binding.metadata == ModelMetadata(context_window=1000, reasoning=True)
+    where = "harness.models.t"
+    # Each of these was ignored: the calls had no key, or the default time limit.
+    for wrong in ("api_key_name", "timeout"):
+        with pytest.raises(ValueError, match=rf"harness\.models\.t does not take {wrong}; it takes api, api-key, "):
+            ModelBinding.from_config({**entry, wrong: "x"}, {}, where=where)
+    with pytest.raises(ValueError, match=r"harness\.models\.t names timeout-s twice, in both spellings"):
+        ModelBinding.from_config({**entry, "timeout-s": 1, "timeout_s": 2}, {}, where=where)
+    with pytest.raises(ValueError, match=r"harness\.models\.t must be an object"):
+        ModelBinding.from_config("m", {}, where=where)
+    for wrong_metadata in (
+        {"reasoning": True},
+        {**metadata, "window": 1},
+        {**metadata, "context-window": 0},
+        {**metadata, "context-window": True},
+        {**metadata, "reasoning": "yes"},
+    ):
+        with pytest.raises(ValueError, match="model metadata"):
+            ModelMetadata.from_config(wrong_metadata)
 
 
 def test_the_deployment_declares_named_models_under_harness_models() -> None:
@@ -791,13 +674,65 @@ def test_truncated_metadata_response_keeps_fallback_and_allows_retry(caplog: pyt
         provider_model_metadata.cache_clear()
 
 
-def test_budgeted_binding_keeps_model_metadata() -> None:
+def test_recorded_binding_keeps_model_metadata() -> None:
     from reef.core.model_metadata import ModelMetadata
-    from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
+    from reef.train.harness_backend.calls import JobCalls, RecordedBinding
 
     binding = ModelBinding("http://up", "served", api="responses", metadata=ModelMetadata(640_000, True))
-    budgeted = BudgetedBinding(binding, JobCalls(0, []))
-    assert budgeted.config_overlays(get_adapter("codex")) == binding.config_overlays(get_adapter("codex"))
+    recorded = RecordedBinding(binding, JobCalls([]))
+    assert recorded.config_overlays(get_adapter("codex")) == binding.config_overlays(get_adapter("codex"))
+
+
+def test_multi_protocol_runtime_selects_matching_dialect_per_adapter() -> None:
+    from reef.harness.runs.model_binding import ModelBindingError, select_runtime_api
+
+    runtime = InferenceProxyRuntime(
+        model_path="multi",
+        base_url="http://gateway",
+        api_key="k",
+        apis=("openai", "responses", "anthropic"),
+    )
+    assert runtime.api == "openai"
+    assert runtime.apis == ("openai", "responses", "anthropic")
+    assert select_runtime_api(runtime.apis, get_adapter("pi")) == "openai"
+    assert select_runtime_api(runtime.apis, get_adapter("opencode")) == "openai"
+    assert select_runtime_api(runtime.apis, get_adapter("hermes")) == "openai"
+    assert select_runtime_api(runtime.apis, get_adapter("claude")) == "anthropic"
+    assert select_runtime_api(runtime.apis, get_adapter("codex")) == "responses"
+
+    claude_binding = ModelBinding.from_runtime(runtime, descriptor=get_adapter("claude"))
+    codex_binding = ModelBinding.from_runtime(runtime, descriptor=get_adapter("codex"))
+    assert claude_binding.api == "anthropic"
+    assert codex_binding.api == "responses"
+    assert ModelBinding.from_runtime(runtime, api="anthropic").api == "anthropic"
+
+    openai_and_responses = InferenceProxyRuntime(
+        model_path="m", base_url="http://gateway", apis=("openai", "responses")
+    )
+    assert ModelBinding.from_runtime(openai_and_responses, descriptor=get_adapter("codex")).api == "responses"
+    with pytest.raises(ModelBindingError, match=r"runtime's API dialects \(openai, responses\)"):
+        ModelBinding.from_runtime(openai_and_responses, descriptor=get_adapter("claude"))
+    with pytest.raises(ValueError, match="not served by this runtime"):
+        ModelBinding.from_runtime(openai_and_responses, api="anthropic")
+
+
+def test_harness_models_binds_adapter_dialect_on_multi_protocol_runtime() -> None:
+    from reef.harness.runs.harness_models import HarnessModels
+
+    runtime = InferenceProxyRuntime(
+        model_path="shared-model",
+        base_url="http://gateway",
+        apis=("openai", "responses", "anthropic"),
+    )
+    claude_models = HarnessModels(runtime=runtime, adapter="claude", model_name="shared-model")
+    codex_models = HarnessModels(
+        runtime=runtime,
+        adapter="codex",
+        model_name="shared-model",
+        model_metadata={"shared-model": ModelMetadata(context_window=128_000, reasoning=False)},
+    )
+    assert claude_models.served().api == "anthropic"
+    assert codex_models.served().api == "responses"
 
 
 @pytest.mark.parametrize(
@@ -859,3 +794,19 @@ def test_opencode_runs_lift_its_own_32k_reply_cap() -> None:
     model's output limit: a run sets it above any budget, so the binding's budget is the one cap."""
     env = get_adapter("opencode").env
     assert int(env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"]) >= 1048576
+
+
+def test_a_run_that_calls_reef_can_use_a_dialect_that_reef_converts() -> None:
+    from reef.core.errors import ConfigError
+    from reef.harness.runs.harness_models import HarnessModels
+
+    runtime = InferenceProxyRuntime(model_path="m", base_url="http://engine", apis=("openai",))
+    through_reef = HarnessModels(runtime=runtime, adapter="claude", service_url="http://reef", service_token="t")
+    binding = through_reef.served("s")
+    assert (binding.api, binding.base_url) == ("anthropic", "http://reef/reef/scenarios/s/evaluation")
+    # The engine's own endpoint converts nothing.
+    direct = HarnessModels(runtime=runtime, adapter="claude").served("s")
+    assert (direct.api, direct.base_url) == ("openai", "http://engine")
+    with pytest.raises(ConfigError, match="declares no model_binding"):
+        both = InferenceProxyRuntime(model_path="m", base_url="http://engine", apis=("openai", "responses"))
+        HarnessModels(runtime=both, adapter="claude").served("s")

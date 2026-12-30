@@ -8,10 +8,14 @@ from pathlib import Path
 from typing import Any
 
 from reef.core.work.data import check_owner
-from reef.storage.data.item_kinds import ITEM_KIND_RULES, LEGACY_HARNESS_KIND, TaskFilesReference
+from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference
 from reef.storage.data.items import NewItem, StoredItem
 from reef.storage.data.metadata import check_item_id, created_metadata
 from reef.storage.data.tasks import TaskFileStore
+
+#: The old spelling of the artifact kind ``harness`` that a create still takes from a client. The store keeps
+#: ``harness``.
+LEGACY_HARNESS_KIND = "harness_plugin"
 
 
 def generation_origin(
@@ -59,9 +63,10 @@ def prepared_items(
 ) -> list[tuple[NewItem, dict[str, Any], str]]:
     """Check a ``create`` call and return each item with its created metadata and digest.
 
-    Each item's content follows the rules of its kind (``ITEM_KIND_RULES``). A task directory is copied into the
-    owner's task file partition, so its digest names stored files. The copy happens before the store checks for
-    conflicts; files are kept by digest, so a refused call leaves at most an unused copy. Raise ``ValueError`` for
+    Each item's content follows the rules of its kind (``ITEM_KIND_RULES``). An artifact of the kind
+    ``LEGACY_HARNESS_KIND`` gets the kind ``harness``, and its digest covers ``harness``. A task directory is copied
+    into the owner's task file partition, so its digest names stored files. The copy happens before the store checks
+    for conflicts; files are kept by digest, so a refused call leaves at most an unused copy. Raise ``ValueError`` for
     an invalid owner, ID, metadata or content, or for an ID given twice, and ``TaskFilesNotFoundError`` for a task
     reference that the owner's partition does not hold.
     """
@@ -74,14 +79,12 @@ def prepared_items(
             raise ValueError(f"item {item.item_id!r} is given twice")
         seen.add(item.item_id)
         metadata = created_metadata(owner, item.metadata)
-        # Keep the on-disk kind and digest readable by old evaluators until all writers and readers upgrade.
         if (
             metadata["kind"] == "artifact"
-            and isinstance(metadata.get("adapter"), str)
             and isinstance(item.content, Mapping)
-            and item.content.get("kind") == "harness"
+            and item.content.get("kind") == LEGACY_HARNESS_KIND
         ):
-            item = replace(item, content={**item.content, "kind": LEGACY_HARNESS_KIND})
+            item = replace(item, content={**item.content, "kind": "harness"})
         rules = ITEM_KIND_RULES[metadata["kind"]]
         prepared.append((item, metadata, rules.stored_digest(owner, item.item_id, item.content, metadata, task_files)))
     return prepared

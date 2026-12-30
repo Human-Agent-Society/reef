@@ -1,6 +1,6 @@
 """Pure rollout state, stop reason, progress and work-item helpers for artifact evaluations.
 
-``reef.control.operations.evaluation_results`` holds ``EvaluationResults``, which advances and ends evaluations using
+``reef.control.evaluations.results`` holds ``EvaluationResults``, which advances and ends evaluations using
 these functions. ``evaluation_reads``, ``artifact_evaluations`` and ``automatic_evaluations`` import them directly.
 """
 
@@ -11,8 +11,14 @@ from dataclasses import replace
 from typing import cast
 
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
-from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAUSES, TRIAL_EXCEPTION_CAUSES
+from reef.core.evaluation.scores import (
+    OTHER_FAILURE_CAUSE,
+    ROLLOUT_FAILURE_CAUSES,
+    TRIAL_EXCEPTION_CAUSES,
+    RolloutOutcome,
+)
 from reef.core.work.evaluation import (
+    ATTEMPTS_METADATA,
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
     EVALUATION_ROLLOUT_KIND_CONTRACT,
@@ -22,13 +28,18 @@ from reef.core.work.evaluation import (
     TASK_TEMPLATE_KIND,
     TASK_TEMPLATE_KIND_CONTRACT,
     EvaluationRollout,
+    RolloutAttempt,
     RolloutResult,
+    compact_attempt_error,
     item_position,
+    recorded_attempt_metadata,
+    rollout_attempts,
     template_item_id,
 )
 from reef.core.work.queue import NewWork, WorkItem
 from reef.protocol.base import JsonValue, MessageError
 from reef.protocol.evaluation.scores import mean_benchmark_score, mean_score
+from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR
 from reef.storage.scenario.evaluations import StoredEvaluation
 
 #: The error of an evaluation whose rollouts are no longer in the queue, so they never end.
@@ -67,32 +78,48 @@ def rollout_failed(item: WorkItem) -> bool:
     return rollout_result(item).score.is_failed
 
 
+def result_failure_cause(result: RolloutResult) -> str | None:
+    """Why the finished rollout of ``result`` has no score, as ``rollout_failure_cause`` says, or None for a scored
+    one."""
+    if not result.score.is_failed:
+        return None
+    return TRIAL_EXCEPTION_CAUSES.get(result.trial_exception or "", OTHER_FAILURE_CAUSE)
+
+
 def rollout_failure_cause(item: WorkItem) -> str | None:
     """Why ``item``, a final rollout, has no score: a name of ``ROLLOUT_FAILURE_CAUSES``, or None for a scored one.
 
     A rollout that finished with a failed score has the cause of the error that ended its trial
     (``TRIAL_EXCEPTION_CAUSES``). A rollout whose item failed has the cause that the change that failed its last
-    attempt recorded (``FAILURE_CAUSE_METADATA``). Each other one has ``OTHER_FAILURE_CAUSE``: a result of an older
-    Reef, a last attempt that failed with no record, such as one whose lease expired, a name outside the list, and a
-    rollout that Control ended because the queue lost a rollout of its evaluation (``ROLLOUTS_LOST_ERROR``). That end
-    does not change the attempt, so a record of an attempt that its worker failed and the queue let run again still
-    names it. A caller does not ask for a rollout that a cancel or a stop ended (``rollout_cancelled``): its work did
-    not fail.
+    attempt recorded (``FAILURE_CAUSE_METADATA``). A rollout whose last attempt has no record and whose lease expired
+    (``LEASE_EXPIRED_ERROR``) has ``worker_lost``: its worker stopped holding it. The queue writes no cause, so this
+    reader is the one place that reads it from the error text. Each other one has ``OTHER_FAILURE_CAUSE``: a result
+    of an older Reef, a last attempt that failed with no record, a name outside the list, and a rollout that Control
+    ended because the queue lost a rollout of its evaluation (``ROLLOUTS_LOST_ERROR``). That end does not change the
+    attempt, so a record of an attempt that its worker failed and the queue let run again still names it. A caller
+    does not ask for a rollout that a cancel or a stop ended (``rollout_cancelled``): its work did not fail.
     """
     if item.state == "finished":
-        result = rollout_result(item)
-        if not result.score.is_failed:
-            return None
-        return TRIAL_EXCEPTION_CAUSES.get(result.trial_exception or "", OTHER_FAILURE_CAUSE)
-    record = item.metadata.get(FAILURE_CAUSE_METADATA)
-    if (
-        item.error == ROLLOUTS_LOST_ERROR
-        or not isinstance(record, dict)
-        or record.get("attempt") != item.attempt_count
-    ):
+        return result_failure_cause(rollout_result(item))
+    if item.error == ROLLOUTS_LOST_ERROR:
         return OTHER_FAILURE_CAUSE
+    record = item.metadata.get(FAILURE_CAUSE_METADATA)
+    if not isinstance(record, dict) or record.get("attempt") != item.attempt_count:
+        return "worker_lost" if item.error == LEASE_EXPIRED_ERROR else OTHER_FAILURE_CAUSE
     cause = record.get("cause")
     return cause if cause in ROLLOUT_FAILURE_CAUSES else OTHER_FAILURE_CAUSE
+
+
+def rollout_outcome(item: WorkItem) -> RolloutOutcome:
+    """How ``item``, a final rollout that does not wait for a retry (``rollout_ended``), ended: ``cancelled`` when a
+    cancel or a stop ended it (``rollout_cancelled``), ``scored`` when it has a score, and else ``unscored``, with
+    its cause (``rollout_failure_cause``)."""
+    if rollout_cancelled(item):
+        return RolloutOutcome("cancelled")
+    cause = rollout_failure_cause(item)
+    if cause is None:
+        return RolloutOutcome("scored")
+    return RolloutOutcome("unscored", cause)
 
 
 def rollout_timed_out(item: WorkItem) -> bool:
@@ -171,6 +198,71 @@ def rollout_ended(item: WorkItem) -> bool:
     return item.final and not rollout_waits(item)
 
 
+def current_rollout_attempt(item: WorkItem) -> RolloutAttempt | None:
+    """The ended outcome of ``item.attempt_count`` derived from ``item``'s current state, or None when ``item`` has
+    not started or is still held by a worker."""
+    if item.attempt_count < 1 or item.state in ("assigned", "running"):
+        return None
+    started_at = item.attempt_started_at
+    if item.state == "finished":
+        result = rollout_result(item)
+        if result.score.is_failed:
+            return RolloutAttempt(
+                "failed",
+                error=compact_attempt_error(result.error),
+                cause=result_failure_cause(result),
+                score=result.score,
+                trial_exception=compact_attempt_error(result.trial_exception),
+                started_at=started_at,
+                ended_at=item.ended_at,
+            )
+        return RolloutAttempt(
+            "finished",
+            score=result.score,
+            trial_exception=compact_attempt_error(result.trial_exception),
+            started_at=started_at,
+            ended_at=item.ended_at,
+        )
+    if item.state == "failed" and item.error in (CANCELLED_ERROR, FAILURES_ERROR, DECIDED_ERROR):
+        return RolloutAttempt(
+            "cancelled", error=compact_attempt_error(item.error), started_at=started_at, ended_at=item.ended_at
+        )
+    if rollout_parked(item):
+        return RolloutAttempt(
+            "deferred", error=compact_attempt_error(item.error), started_at=started_at, ended_at=item.ended_at
+        )
+    if item.error == LEASE_EXPIRED_ERROR:
+        return RolloutAttempt(
+            "lease_expired", error=LEASE_EXPIRED_ERROR, started_at=started_at, ended_at=item.ended_at
+        )
+    if item.state == "failed":
+        return RolloutAttempt(
+            "failed",
+            error=compact_attempt_error(item.error),
+            cause=rollout_failure_cause(item),
+            started_at=started_at,
+            ended_at=item.ended_at,
+        )
+    if item.error == "the worker stopped":
+        return RolloutAttempt("stopped", error=item.error, started_at=started_at)
+    if item.deferred_attempt_count > 0 and item.error is not None and item.error.startswith("waiting for "):
+        return RolloutAttempt("deferred", error=compact_attempt_error(item.error), started_at=started_at)
+    if item.error is not None:
+        return RolloutAttempt("failed", error=compact_attempt_error(item.error), started_at=started_at)
+    return None
+
+
+def archived_attempt_metadata(item: WorkItem) -> dict[str, JsonValue]:
+    """The ``ATTEMPTS_METADATA`` update that preserves ``item``'s current ended attempt before a retry clears its
+    result and end time, or ``{}`` when that attempt is already recorded or has no ended outcome."""
+    if item.attempt_count < 1 or item.attempt_count in rollout_attempts(item):
+        return {}
+    current = current_rollout_attempt(item)
+    if current is None:
+        return {}
+    return {ATTEMPTS_METADATA: recorded_attempt_metadata(item, item.attempt_count, current)}
+
+
 def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now: float) -> dict[str, JsonValue]:
     """The progress of ``stored`` from ``items``, its rollouts in the queue (RFC #1287): ``{total, ended, scored,
     failed, failed_by_cause, scored_share, cancelled, running, trial_end_known, timed_out, truncated, mean_score,
@@ -194,10 +286,27 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
     in both. It is empty without a collection.
     """
     request = stored.request
+    # Each item is judged once, and its result is read once: a benchmark counts the rollouts of its tasks again.
+    ended_ids: set[str] = set()
+    cancelled_ids: set[str] = set()
+    result_by_id: dict[str, RolloutResult] = {}
+    cause_by_id: dict[str, str | None] = {}
+    for item in items:
+        if not rollout_ended(item):
+            continue
+        if rollout_cancelled(item):
+            cancelled_ids.add(item.id)
+            continue
+        ended_ids.add(item.id)
+        if item.state == "finished":
+            result_by_id[item.id] = rollout_result(item)
+            cause_by_id[item.id] = result_failure_cause(result_by_id[item.id])
+        else:
+            cause_by_id[item.id] = rollout_failure_cause(item)
 
     def _counts(rollouts: Sequence[WorkItem], task_count: int) -> dict[str, JsonValue]:
-        ended = [item for item in rollouts if rollout_ended(item) and not rollout_cancelled(item)]
-        results = [rollout_result(item) for item in ended if item.state == "finished"]
+        ended = [item for item in rollouts if item.id in ended_ids]
+        results = [result_by_id[item.id] for item in ended if item.id in result_by_id]
         scores = [result.score for result in results]
         # The scored rollouts whose trial end is known: a result that an older Reef stored has no trial end.
         known = [result for result in results if not result.score.is_failed and result.truncated_calls is not None]
@@ -205,9 +314,9 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
         scored = len(numbers)
         full = sum(score >= 1 for score in numbers)
         part = sum(0 < score < 1 for score in numbers)
-        cancelled = sum(rollout_cancelled(item) for item in rollouts)
+        cancelled = sum(item.id in cancelled_ids for item in rollouts)
         total = task_count * request.rollouts_per_task
-        causes = [cause for cause in map(rollout_failure_cause, ended) if cause is not None]
+        causes = [cause for cause in (cause_by_id[item.id] for item in ended) if cause is not None]
         return {
             "score_levels": {
                 "full": full,
@@ -232,13 +341,16 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
 
     window = min(ETA_WINDOW_SECONDS, now - stored.created_at)
     recent = sum(
-        rollout_ended(item)
-        and not rollout_cancelled(item)
-        and item.ended_at is not None
-        and item.ended_at >= now - window
-        for item in items
+        item.id in ended_ids and item.ended_at is not None and item.ended_at >= now - window for item in items
     )
-    counts = _counts(items, len(request.task_names))
+    # Older requests have no task list. Their result or retained rollout positions give the plan.
+    task_count = len(request.task_names)
+    if not task_count:
+        if stored.result is not None:
+            task_count = len(stored.result.scores.tasks)
+        else:
+            task_count = max((item_position(item.id)[1] + 1 for item in items), default=0)
+    counts = _counts(items, task_count)
     eta = None
     if stored.state in ("queued", "running") and recent and window > 0:
         eta = (cast(int, counts["total"]) - cast(int, counts["ended"])) * window / recent
@@ -301,6 +413,8 @@ __all__ = [
     "FAILURE_STOP_PREFIX",
     "ROLLOUTS_LOST_ERROR",
     "STOPPED_ERROR",
+    "archived_attempt_metadata",
+    "current_rollout_attempt",
     "evaluation_progress",
     "evaluation_stop_reason",
     "planned_rollout",
@@ -308,6 +422,7 @@ __all__ = [
     "rollout_ended",
     "rollout_failed",
     "rollout_failure_cause",
+    "rollout_outcome",
     "rollout_parked",
     "rollout_result",
     "rollout_timed_out",

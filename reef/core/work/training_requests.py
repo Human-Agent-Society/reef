@@ -64,7 +64,8 @@ TRAINING_REQUEST_KIND_CONTRACT = WorkKind(
 #: The training request queue: control files each ``POST /reef/train`` request and gives it to the trainers.
 TRAINING_REQUESTS_CONTRACT = QueueContract(
     TRAINING_REQUESTS_QUEUE,
-    "The training requests that wait for a commit, in the order they came, one serial key per scenario.",
+    "The training requests that wait for a commit, in the order they came. The serial key is the scenario, with "
+    "``/<component>`` for a request that names its component.",
     producers=("control",),
     consumers=("control",),
     kinds=(TRAINING_REQUEST_KIND_CONTRACT,),
@@ -77,9 +78,14 @@ TRAINING_REQUESTS_CONTRACT = QueueContract(
 
 
 def request_work(scenario: str, request: TrainingRequest) -> NewWork:
-    """Use the scenario for both the work kind suffix and the ordering key."""
+    """The work of ``request``: its kind names the scenario, and its serial key the requests that settle in order.
+
+    The requests of one component settle in the order they came, apart from those of another component. The serial key
+    is ``<scenario>/<component>``, or the scenario for a request that names no component. A scenario name has no ``/``.
+    """
+    serial_key = scenario if request.component is None else f"{scenario}/{request.component}"
     return TRAINING_REQUEST_KIND_CONTRACT.new_work(
-        TRAINING_REQUESTS_QUEUE, request.id, scenario, training_request_kind(scenario), request, serial_key=scenario
+        TRAINING_REQUESTS_QUEUE, request.id, scenario, training_request_kind(scenario), request, serial_key=serial_key
     )
 
 

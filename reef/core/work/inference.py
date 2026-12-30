@@ -202,7 +202,7 @@ class ServeRequest(Message):
       scenario that uses the deployment's model.
 
     Purpose: control makes it in ``ServedModelsPublisher.desired``; inference's ``ServingWorker`` starts it and
-    publishes its routes, and the startup status (``startup_status``) reads the models that it serves.
+    publishes its routes, and the startup status (``StartupStatus``) reads the models that it serves.
     """
 
     artifact_id: str
@@ -291,6 +291,8 @@ class ServePayload(Message):
     - ``serving_config`` (object): the serving fields of the served component; ``{}`` when the scenario sets none.
     - ``redeploy`` (integer): left out unless a person asked to deploy the engines again; then a number that makes
       the request new, so that the engines start again for the same selection.
+    - ``model`` (string): the non-empty model that the scenario named when it was created. Left out for a scenario
+      that uses the deployment's model.
 
     A withdrawal has none of these keys.
 
@@ -373,7 +375,7 @@ class StartupReport(Message):
       ``estimate_seconds`` reads as null.
 
     Purpose: an inference runtime reports it (``reef.inference.startup.report_startup``), and inference's
-    ``ServingWorker`` adds it to the item's progress; the startup status (``startup_status``) reads the reports back as
+    ``ServingWorker`` adds it to the item's progress; the startup status (``StartupStatus``) reads the reports back as
     phases (``reported_steps``).
     """
 

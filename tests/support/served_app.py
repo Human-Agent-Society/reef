@@ -13,9 +13,9 @@ class Served:
     """Reef's app on all interfaces of this host, in a thread of its own, so that a container reaches it."""
 
     def __init__(self, app: web.Application) -> None:
-        with socket.socket() as probe:
-            probe.bind(("0.0.0.0", 0))
-            self.port = probe.getsockname()[1]
+        # The server gets this bound socket: a port that is free now can be another process's a moment later.
+        listener = socket.create_server(("0.0.0.0", 0))
+        self.port = listener.getsockname()[1]
         self.loop = asyncio.new_event_loop()
         self.runner = web.AppRunner(app)
         started = threading.Event()
@@ -23,7 +23,7 @@ class Served:
         def serve() -> None:
             asyncio.set_event_loop(self.loop)
             self.loop.run_until_complete(self.runner.setup())
-            self.loop.run_until_complete(web.TCPSite(self.runner, "0.0.0.0", self.port).start())
+            self.loop.run_until_complete(web.SockSite(self.runner, listener).start())
             started.set()
             self.loop.run_forever()
 

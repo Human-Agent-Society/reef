@@ -8,7 +8,6 @@ the table with :func:`commit_table` and supply their namespace.
 from __future__ import annotations
 
 import json
-from bisect import bisect_left
 from collections.abc import Iterator
 from contextlib import contextmanager
 from threading import RLock
@@ -16,7 +15,7 @@ from threading import RLock
 from sqlalchemy import BigInteger, Column, ForeignKey, Integer, MetaData, String, Table, Text, select
 from sqlalchemy.engine import Connection
 
-from reef.storage.scenario.commit_history import CommitHistory, same_commit
+from reef.storage.scenario.commit_history import CommitHistory, commit_at, same_commit
 from reef.storage.scenario.commits import CommitHistoryError, CommitRecord, encode_commit
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.tables import ScopedTable
@@ -123,13 +122,12 @@ class SQLCommitHistory(CommitHistory):
         encoded = encode_commit(record)
         with self._lock, self._transaction(write=True) as connection:
             records = self._read(connection)
-            if records and record.commit_number <= records[-1].commit_number:
-                index = bisect_left(records, record.commit_number, key=lambda row: row.commit_number)
-                existing = records[index]
-                if existing.commit_number == record.commit_number:
-                    if same_commit(existing, record):
-                        return
-                    raise CommitHistoryError(f"commit {record.commit_number} conflicts with its existing record")
+            existing = commit_at(records, record.commit_number)
+            if existing is not None:
+                if same_commit(existing, record):
+                    return
+                raise CommitHistoryError(f"commit {record.commit_number} conflicts with its existing record")
+            if records and record.commit_number < records[-1].commit_number:
                 raise CommitHistoryError(
                     f"commit {record.commit_number} precedes existing commit {records[-1].commit_number}"
                 )

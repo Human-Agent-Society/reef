@@ -9,10 +9,10 @@ from typing import Any
 from reef.control.evaluation_trajectories import (
     StoredCalls,
     attempt_trajectories,
+    conversation_positions,
     iter_attempt_trajectories,
     verifier_trajectory,
 )
-from reef.control.scenario.access import ScenarioAccess
 from reef.core.evaluation.calls import Caller, EvaluationCall, EvaluationCallSummary
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND,
@@ -29,8 +29,7 @@ from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.items import StoredItem
 from reef.storage.data.metadata import check_evaluation_trajectory, record_source
 from reef.storage.data.store import DataStore
-from reef.storage.data.sync import ScenarioUses
-from reef.storage.scenario.evaluations import StoredEvaluation
+from reef.storage.scenario.evaluations import EvaluationSource, StoredEvaluation
 from reef.storage.scenario.record_items import (
     evaluation_call_items,
     evaluation_call_summary,
@@ -96,8 +95,8 @@ def rollout_call_metadata(
 class EvaluationCallReads:
     """Read one evaluation and export the calls and trajectories of its rollouts.
 
-    Access locks scenarios. The queue holds their rollout work. The scenario settings resolve
-    the owner of each scenario in the optional data store. All four belong to one deployment.
+    The source supplies evaluation records and their owners. The queue holds rollout work.
+    The optional data store holds each owner's calls. All three belong to one deployment.
     The scored rollout processor uses these reads directly. ``EvaluationReads`` adds status and list operations for the HTTP routes.
 
     Lookup and export return None for a missing evaluation. An evaluation with no matching
@@ -107,12 +106,9 @@ class EvaluationCallReads:
     all counted calls arrive or the settlement interval expires.
     """
 
-    def __init__(
-        self, access: ScenarioAccess, queue: WorkQueue, scenarios: ScenarioUses, store: DataStore | None
-    ) -> None:
-        self.access = access
+    def __init__(self, source: EvaluationSource, queue: WorkQueue, store: DataStore | None) -> None:
+        self.source = source
         self.queue = queue
-        self.scenarios = scenarios
         self.store = store
 
     def rollouts(
@@ -143,13 +139,13 @@ class EvaluationCallReads:
 
     def get(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None:
         """The evaluation ``evaluation_id`` of ``scenario``, or None."""
-        with self.access.locked(scenario, wait_for_newest_commit=False) as current:
-            return current.store.evaluations.read(evaluation_id)
+        with self.source.evaluation_store(scenario) as store:
+            return store.read(evaluation_id)
 
     def call_store(self, scenario: str) -> tuple[DataStore, str] | None:
         """The data store that keeps the evaluation calls of ``scenario``, and the scenario's owner; None for a
         deployment without a data store, or for an unknown scenario."""
-        owner = self.scenarios.scenario_owner(scenario)
+        owner = self.source.scenario_owner(scenario)
         data = self.store
         return None if data is None or owner is None else (data, owner)
 
@@ -188,15 +184,36 @@ class EvaluationCallReads:
         return StoredCalls(*place, items) if items else ()
 
     def calls_json(
-        self, scenario: str, evaluation_id: str, task_index: int, repeat: int, caller: Caller = "agent"
+        self,
+        scenario: str,
+        evaluation_id: str,
+        task_index: int,
+        repeat: int,
+        caller: Caller = "agent",
+        *,
+        conversations: bool = False,
     ) -> list[dict[str, JsonValue]] | None:
         """The summaries of the kept calls of ``caller`` of rollout ``(task_index, repeat)`` of one evaluation as JSON,
         in attempt and then index order; None when ``scenario`` has no evaluation ``evaluation_id``. It reads no
-        content."""
+        content.
+
+        With ``conversations``, each summary also has ``conversation``: the number of the call's conversation in its
+        attempt, as in ``extra.reef.evaluation`` of the trajectories that Reef stitches from the calls, or null for a
+        call in none, which failed or which a retry replaced. A store that keeps no links needs the content for it."""
         if self.get(scenario, evaluation_id) is None:
             return None
-        calls = rollout_call_metadata(self.call_store(scenario), scenario, evaluation_id, task_index, repeat, caller)
-        return [summary.to_json() for _, summary in calls]
+        place = self.call_store(scenario)
+        calls = rollout_call_metadata(place, scenario, evaluation_id, task_index, repeat, caller)
+        views = [summary.to_json() for _, summary in calls]
+        if conversations and place is not None:
+            stored = StoredCalls(*place, tuple(item for item, _ in calls))
+            for view in views:
+                view["conversation"] = None
+            for groups in conversation_positions(scenario, evaluation_id, stored).values():
+                for conversation, positions in enumerate(groups):
+                    for position in positions:
+                        views[position]["conversation"] = conversation
+        return views
 
     def call_json(
         self,
@@ -215,24 +232,37 @@ class EvaluationCallReads:
             return None
         data, owner = place
         record_id = evaluation_call_id(evaluation_id, task_index, repeat, attempt, index, caller)
-        item = data.read(owner, f"{scenario}/{record_id}")
+        item = data.read_reference(owner, f"{scenario}/{record_id}")
         if item is None or item.kind != "record" or record_source(item.metadata) != "evaluation":
             return None
         return stored_evaluation_call(item).to_json()
 
     def trajectories_json(
-        self, scenario: str, evaluation_id: str, task_index: int, repeat: int, caller: Caller = "agent"
+        self,
+        scenario: str,
+        evaluation_id: str,
+        task_index: int,
+        repeat: int,
+        caller: Caller = "agent",
+        *,
+        chosen: tuple[int, int] | None = None,
     ) -> list[dict[str, Any]] | None:
         """The trajectories of ``caller`` of each attempt of rollout ``(task_index, repeat)`` of one evaluation, in
         attempt order; None when ``scenario`` has no evaluation ``evaluation_id``. A rollout that the queue does not
         hold has none. The agent's trajectories are stitched from its calls (``attempt_trajectories``). In each
         attempt, the verifier's trajectories are the files that it wrote (``verifier_trajectory``), in name order, and
-        then the trajectories stitched from its calls."""
+        then the trajectories stitched from its calls.
+
+        ``chosen`` is ``(attempt, conversation)``: only the trajectory stitched from the calls of this conversation, or
+        none when the attempt has no such conversation. It reads no other conversation."""
         if self.get(scenario, evaluation_id) is None:
             return None
         item = self.queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, task_index, repeat))
         if item is None:
             return []
+        if chosen is not None:
+            calls = self.rollout_calls(scenario, evaluation_id, task_index, repeat, caller, attempt=chosen[0])
+            return list(iter_attempt_trajectories(scenario, evaluation_id, item, calls, caller, chosen=chosen))
         if caller == "agent":
             return self.rollout_trajectories(scenario, evaluation_id, item, every_attempt=True)
         rollout = rollout_of(item)

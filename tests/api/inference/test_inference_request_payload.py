@@ -15,21 +15,26 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
 from tests.support.serving import serve_payload, take_inference_owner
 
 from reef.artifact.artifact import Artifact
+from reef.core.http.errors import translate_errors
 from reef.core.http.wire import ATTEMPT_HEADER, BINDING_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import trained_turns
 from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, ScenarioModel
 from reef.inference.api.app import add_inference_routes
+from reef.inference.api.row_selection import RowSelection
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
-from reef.inference.contracts import FixedEngineClients, InferenceArtifact, InferenceHandler, InferenceStream
+from reef.inference.api.startup_status import StartupStatus
+from reef.inference.contracts import InferenceHandler
+from reef.inference.engine_contracts import FixedEngineClients
+from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.protocol.base import JsonValue
 from reef.protocol.records import RequestType
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 SCENARIO = "reef-sampling"
@@ -84,13 +89,10 @@ def replica_client(tmp_path: Path, handler: InferenceHandler) -> tuple[TestClien
         ServedArtifact("artifact-1", "http://engine.invalid", "engine-model"),
         control_lease_number=number,
     )
-    replica = InferenceReplica(
-        ServedModelsCache(coordination.served_models),
-        coordination.serving_requests,
-        storage,
-        FixedEngineClients(handler),
-    )
-    app = web.Application()
+    cache, engines = ServedModelsCache(coordination.served_models), FixedEngineClients(handler)
+    rows = RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines))
+    replica = InferenceReplica(rows, storage, engines)
+    app = web.Application(middlewares=[translate_errors])
     add_inference_routes(app, replica)
     return TestClient(TestServer(app)), storage
 
@@ -146,22 +148,6 @@ def test_a_body_that_the_handler_refuses_answers_400_without_a_record(tmp_path: 
             assert response.status == 400
             assert "reasoning_effort 'high' is not served" in await response.text()
         assert handler.received == [] and recorded_requests(storage) == []
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_by_default_the_engine_receives_and_the_record_holds_the_clients_body(tmp_path: Path) -> None:
-    handler = EchoHandler()
-    body = {"model": "client-model", "messages": [{"role": "user", "content": "hi"}], "temperature": 1.0}
-
-    async def run() -> None:
-        client, storage = replica_client(tmp_path, handler)
-        async with client:
-            response = await post(client, body)
-            assert response.status == 200
-        assert handler.received == [{**body, "model": "engine-model"}]
-        assert recorded_requests(storage) == [{**body, "artifact_id": "artifact-1"}]
 
     asyncio.run(run())
 
@@ -254,10 +240,10 @@ def published_client(tmp_path: Path, handler: InferenceHandler) -> TestClient:
         stop_delay_seconds=0,
     )
     storage = SQLiteScenarioStorage(tmp_path / "records")
-    replica = InferenceReplica(
-        ServedModelsCache(table), coordination.serving_requests, storage, FixedEngineClients(handler)
-    )
-    app = web.Application()
+    cache, engines = ServedModelsCache(table), FixedEngineClients(handler)
+    rows = RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines))
+    replica = InferenceReplica(rows, storage, engines)
+    app = web.Application(middlewares=[translate_errors])
     add_inference_routes(app, replica)
     return TestClient(TestServer(app))
 

@@ -39,6 +39,26 @@ def signing_key(queue: SQLWorkQueue) -> str:
         return secret
 
 
+def request_receipt_id(principal: str, method: str, path: str, key: str) -> str:
+    """The deterministic SHA-256 primary key of an idempotency receipt in ``work_request``."""
+    return hashlib.sha256(canonical_json([principal, method, path, key]).encode()).hexdigest()
+
+
+def has_active_receipt(queue: SQLWorkQueue, request_id: str, *, now: float | None = None) -> bool:
+    """Whether ``work_request`` holds an unexpired receipt for ``request_id``, checked without ``WORK_SEQUENCE``."""
+    moment = clock(now)
+    table = queue.database.tables.work_request
+    with queue.database.read() as connection:
+        return (
+            connection.execute(
+                select(table.c.request_id)
+                .where(table.c.request_id == request_id, table.c.expires_at > moment)
+                .limit(1)
+            ).first()
+            is not None
+        )
+
+
 @queue_operation
 def request_transaction(
     queue: SQLWorkQueue,
@@ -74,7 +94,7 @@ def request_transaction(
     expires_at = moment + retention_seconds
     if not math.isfinite(expires_at):
         raise ValueError("request expiry must be finite")
-    request_id = hashlib.sha256(canonical_json([principal, method, path, key]).encode()).hexdigest()
+    request_id = request_receipt_id(principal, method, path, key)
     table = queue.database.tables.work_request
     with queue.transaction() as bound, bound.database.connection(write=True) as connection:
         existing = connection.execute(select(table).where(table.c.request_id == request_id)).mappings().first()

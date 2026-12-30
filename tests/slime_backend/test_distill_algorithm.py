@@ -238,13 +238,13 @@ def test_the_wire_row_is_the_policy_row_plus_the_teacher_sequence(toy_family) ->
     # A sample without a weight of its own carries 1; a recipe's weight rides along.
     assert row == [*expected, 1.0]
     assert toy_family.shape_sample_row(sample.with_training(distill_sample_weight=0))[6] == 0.0
-    data = to_slime_rollout_data(_payload(TEACHER_TOKENS), resolve_loss_family(TOY))
+    data = to_slime_rollout_data(_payload(TEACHER_TOKENS, sample_weight=0.5), resolve_loss_family(TOY))
     assert data["loss"] == "toydistill"
     assert data["tokens"] == [STUDENT_TOKENS]
     assert data["response_lengths"] == [3]
     assert data["rollout_log_probs"] == [STUDENT_LOG_PROBS]
     assert data["teacher_tokens"] == [TEACHER_TOKENS]
-    assert data["distill_sample_weights"] == [1.0]
+    assert data["distill_sample_weights"] == [0.5]
     assert toy_family.rollout_data_keys[:2] == ("teacher_tokens", "distill_sample_weights")
     assert "rollout_log_probs" not in toy_family.external_batch_keys
     assert set(toy_family.external_batch_keys) >= {
@@ -298,8 +298,10 @@ def test_the_payload_rejects_a_teacher_sequence_that_does_not_end_with_the_respo
 def test_the_base_registers_no_family_and_imports_no_adapters() -> None:
     # The base is backend machinery: recipes build their families on it,
     # and it stays family-blind toward reef_adapters like the rest of the backend contract.
-    package = Path(__file__).resolve().parents[2] / "reef" / "train" / "slime_backend" / "distill"
-    for path in sorted(package.rglob("*.py")):
+    package = Path(__file__).resolve().parents[2] / "reef" / "train" / "slime_backend" / "objectives" / "distill"
+    paths = sorted(package.rglob("*.py"))
+    assert paths
+    for path in paths:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module:

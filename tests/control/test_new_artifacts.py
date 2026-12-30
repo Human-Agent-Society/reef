@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.operations.automatic_evaluations import NewArtifact, NewArtifacts
+from reef.control.api.app import assemble_evaluations
+from reef.control.evaluations.automatic import NewArtifact, NewArtifacts
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
@@ -16,7 +16,6 @@ from reef.core.snapshot import SnapshotRef
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import EvaluationRecipeCall, EvaluationStore, StoredEvaluation
-from reef.storage.scenario.observer import ObservedScenarioStorage
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -115,7 +114,7 @@ def evaluation_scenario(idle_dispatcher, monkeypatch):
         monkeypatch.setattr(idle_dispatcher.storage, "read_settings", lambda name: settings)
         if queue is not None:
             monkeypatch.setattr(idle_dispatcher.evaluation_reads, "queue", queue)
-        return ArtifactEvaluations(idle_dispatcher), settings
+        return assemble_evaluations(idle_dispatcher), settings
 
     return bind
 
@@ -123,7 +122,7 @@ def evaluation_scenario(idle_dispatcher, monkeypatch):
 @pytest.mark.unit
 def test_a_commit_that_publishes_a_checkpoint_reports_a_new_artifact(tmp_path: Path) -> None:
     new_artifacts = NewArtifacts()
-    storage = ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), new_artifacts)
+    storage = SQLiteScenarioStorage(tmp_path / "records", observers=(new_artifacts,))
     try:
         session = storage.open("s")
         step = {"algorithm_state": {}, "high_water_sequence": 0, "high_water_offset": 0, "scenario": "s"}
@@ -374,8 +373,8 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     monkeypatch.setattr(evaluations.results, "cancel_active", partial_cancel)
     monkeypatch.setattr(evaluations.reads, "rollouts", lambda eid, s, payload=False: (SimpleNamespace(id="r1"),))
     monkeypatch.setattr(evaluations.reads, "templates", lambda eid, s, payload=False: {})
-    monkeypatch.setattr(evaluations.results, "clear_wait_marks", lambda s, eid, err: None)
-    monkeypatch.setattr(evaluations.results, "keep_progress", lambda s, store, ended_eval: None)
+    monkeypatch.setattr(evaluations.results, "clear_wait_marks", lambda s, eid, err: ())
+    monkeypatch.setattr(evaluations.results, "keep_progress", lambda s, store, ended_eval, *, items=None: None)
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
     assert evaluations.automatic.pending_cancel_cleanup[("s", "model")] == {"active-auto"}
 

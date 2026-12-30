@@ -15,13 +15,13 @@ from reef.control.api.routes.evaluations import register_evaluation_reads, regis
 from reef.control.api.routes.harness import register_harness_routes
 from reef.control.api.routes.recipe_rounds import register_recipe_round_routes
 from reef.control.api.routes.records import register_record_routes
-from reef.control.api.routes.samples import register_next_job_route, register_sample_reads
+from reef.control.api.routes.samples import register_sample_reads
 from reef.control.api.routes.scenario_files import register_scenario_file_routes
 from reef.control.api.routes.scenarios import register_scenario_reads, register_scenario_writes
 from reef.control.api.routes.system import register_system_routes
 from reef.control.api.routes.tasks import register_task_routes
 from reef.control.evaluation_reads import EvaluationReads
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.harness_imports import DirectImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
@@ -54,20 +54,15 @@ def register_routes(
     register_harness_routes(app, request_handling=request_handling, imports=DirectImports(request_handling.dispatcher))
     register_record_routes(app, request_handling=request_handling)
     # Control keeps the rounds, so it alone answers the round routes.
-    register_recipe_round_routes(app, request_handling=request_handling)
+    register_recipe_round_routes(
+        app, request_handling=request_handling, evaluations=evaluations, evaluation_reads=evaluation_reads
+    )
     if request_handling.dispatcher.services.runs_data:
         register_data_routes(app, request_handling=request_handling, max_task_archive_bytes=max_task_archive_bytes)
         register_scenario_file_routes(app, request_handling=request_handling)
     register_task_routes(app, request_handling=request_handling)
     dispatcher = request_handling.dispatcher
-    register_sample_reads(
-        app,
-        records=dispatcher.records,
-        access=dispatcher.lifecycle.access,
-        queue=dispatcher.coordination.work_queue,
-        retention_seconds=dispatcher.work_retention_seconds,
-    )
-    register_next_job_route(app, access=dispatcher.lifecycle.access)
+    register_sample_reads(app, records=dispatcher.records)
     register_artifact_import_routes(app, request_handling=request_handling, imports=imports)
     register_evaluation_reads(app, evaluation_reads=evaluation_reads)
     register_evaluation_writes(app, evaluations=evaluations)

@@ -3,7 +3,6 @@ from __future__ import annotations
 import importlib.util
 import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -33,20 +32,11 @@ def test_judge_scores_independent_submissions_concurrently(monkeypatch, tmp_path
     module = _load_judge_server(server_path, f"test_{server_path.parents[1].name}_judge")
     judge = module.Judge()
 
-    active = 0
-    max_active = 0
-    active_lock = threading.Lock()
+    # Each score waits for the three others, so the judge must run the four at once.
     all_scorers_entered = threading.Barrier(4)
 
     def score(path):
-        nonlocal active, max_active
-        with active_lock:
-            active += 1
-            max_active = max(max_active, active)
-        all_scorers_entered.wait(timeout=2)
-        time.sleep(0.01)
-        with active_lock:
-            active -= 1
+        all_scorers_entered.wait(timeout=30)
         value = float(path.read_text())
         return {"reward": value, "reason": "ok"}
 
@@ -54,7 +44,6 @@ def test_judge_scores_independent_submissions_concurrently(monkeypatch, tmp_path
     with ThreadPoolExecutor(max_workers=4) as pool:
         responses = list(pool.map(lambda value: judge.submit(str(value).encode()), range(1, 5)))
 
-    assert max_active == 4
     assert sorted(payload["n"] for status, payload in responses if status == 200) == [0, 1, 2, 3]
     expected_remaining = None if judge.max_submissions is None else judge.max_submissions - 4
     assert judge.status() == {"used": 4, "remaining": expected_remaining, "best": 4.0, "pending": 0}

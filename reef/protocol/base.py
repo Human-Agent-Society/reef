@@ -2,14 +2,44 @@
 
 import json
 import math
+import re
 from collections.abc import Mapping
 
 #: JSON-compatible values: what ``json.loads`` gives, with the keys of every object strings.
 JsonValue = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 
+#: The form of an error code: lower-case ASCII words joined by ``_``, such as ``scenario_not_found``.
+ERROR_CODE_PATTERN = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
+
+
+def require_error_code(code: object, retryable: object) -> None:
+    """Raise ``ValueError`` unless ``code`` matches ``ERROR_CODE_PATTERN`` and ``retryable`` is a bool."""
+    if not isinstance(code, str) or ERROR_CODE_PATTERN.fullmatch(code) is None:
+        raise ValueError(f"an error code is lower-case words joined by '_', not {code!r}")
+    if type(retryable) is not bool:
+        raise ValueError("an error's retryable is a bool")
+
+
 class ReefError(Exception):
-    """Base class for all Reef-raised exceptions."""
+    """Base class for all Reef-raised exceptions.
+
+    Values: ``code`` is the machine-readable name of the failure, a string that matches ``ERROR_CODE_PATTERN``.
+    ``retryable`` is True when the same request can pass later without a change, and False when the caller must
+    change something first. Each subclass fixes both as class attributes, or keeps the values of its base. A
+    subclass can set them on each instance when they depend on the failure, such as the status of an upstream.
+    The class refuses a subclass with an invalid ``code`` or ``retryable`` when Python makes the subclass.
+
+    Purpose: a Reef service answers a refused request with ``code`` and ``retryable`` in its JSON error body, so a
+    client acts on the code and not on the text of the message. The text may change without notice.
+    """
+
+    code: str = "invalid_request"
+    retryable: bool = False
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        require_error_code(cls.code, cls.retryable)
 
 
 class MessageError(ReefError, ValueError):
