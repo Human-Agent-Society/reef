@@ -238,11 +238,14 @@ def test_a_sync_with_a_lost_append_acknowledgment_reconciles_the_training_start(
         run_step(scenario, jobs, "1")
         active = scenario.artifact_selection()
         state = dict(scenario.trainer.state)
-        append = scenario.commits.append
+        append, attempts = scenario.commits.append, []
 
         def append_then_lose_ack(record):
-            append(record)
-            raise OSError("lost append acknowledgment")
+            attempts.append(record)
+            stored = append(record)
+            if len(attempts) == 1:
+                raise OSError("lost append acknowledgment")
+            return stored
 
         monkeypatch.setattr(scenario.commits, "append", append_then_lose_ack)
         synced = dispatcher.artifacts.sync_artifact(
@@ -250,7 +253,8 @@ def test_a_sync_with_a_lost_append_acknowledgment_reconciles_the_training_start(
         )
         monkeypatch.undo()
 
-        # The durable sync record is reconciled across active selection, commit sequence, and live trainer state.
+        # The same append again returns the stored record, so selection, commit sequence and trainer all follow it.
+        assert len(attempts) == 2 and scenario.store.history()[-1].operation == "sync"
         assert scenario.artifact_selection().components[COMPONENT] == synced.artifact_id
         assert scenario.commit_number == scenario.store.history()[-1].commit_number
         assert scenario.trainer.state != state
