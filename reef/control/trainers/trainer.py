@@ -313,7 +313,11 @@ class Trainer(TrainerJobsBase):
             job_loop = self.job_loop_required()
             loop_state = JobLoopState.from_dict(self._state)
             job_loop.stop_continuing(loop_state)
-            self._state = job_loop.started_from(loop_state, start).to_dict()
+            self.apply_start_locked(job_loop, loop_state, start)
+
+    def apply_start_locked(self, job_loop: JobLoop, state: JobLoopState, start: str) -> None:
+        """Install the new start under the trainer lock. The caller orders cancellation around this change."""
+        self._state = job_loop.started_from(state, start).to_dict()
 
     @contextmanager
     def starting_from(self, start: str) -> Iterator[None]:
@@ -328,13 +332,13 @@ class Trainer(TrainerJobsBase):
         with self._lock:
             if self.pending_commit is not None:
                 raise CommitPendingError("cannot set the training start while a training result waits for its commit")
-            yield
             job_loop = self.job_loop_required()
             loop_state = JobLoopState.from_dict(self._state)
+            yield
             # The trainer takes the start before the component stops the job that continued the start before. When
             # the stop fails, the job stays marked cancelled: its checkpoints publish nothing, and the next start
             # or the cancel of the scenario's jobs (``TrainerJobs.cancel_job``) stops it again.
-            self._state = job_loop.started_from(loop_state, start).to_dict()
+            self.apply_start_locked(job_loop, loop_state, start)
             job_loop.stop_continuing(loop_state)
 
     # ------------------------------------------------------------ jobs
