@@ -830,9 +830,10 @@ def test_response_json_schema_extracts_schema_and_refuses_unsupported_formats() 
         )
         == schema
     )
+    assert response_json_schema({"response_format": {"type": "json_object"}}) == {"type": "object"}
     for bad in (
         "json_object",
-        {"type": "json_object"},
+        {"type": "grammar"},
         {"type": "json_schema"},
         {"type": "json_schema", "json_schema": {"name": "answer"}},
     ):

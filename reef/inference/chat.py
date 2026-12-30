@@ -98,7 +98,7 @@ def requests_logprobs(request: Mapping[str, Any]) -> bool:
 def response_json_schema(request: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """The JSON schema that ``request``'s ``response_format`` asks the engine to hold the reply to, or None.
 
-    Returns None when the request sets no response format or asks for plain text. Raises ``ValueError`` naming
+    Returns None when the request sets no response format or asks for plain text. ``json_object`` asks for any object. Raises ``ValueError`` naming
     ``response_format`` for an unsupported or malformed format.
     """
     response_format = request.get("response_format")
@@ -109,8 +109,10 @@ def response_json_schema(request: Mapping[str, Any]) -> Mapping[str, Any] | None
     kind = response_format.get("type")
     if kind == "text":
         return None
+    if kind == "json_object":
+        return {"type": "object"}
     if kind != "json_schema":
-        raise ValueError(f"response_format type {kind!r} is not supported; only json_schema is")
+        raise ValueError(f"response_format type {kind!r} is not supported; json_object and json_schema are")
     shape = response_format.get("json_schema")
     if not isinstance(shape, Mapping):
         raise ValueError("response_format.json_schema must be an object")
