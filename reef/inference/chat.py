@@ -95,6 +95,33 @@ def requests_logprobs(request: Mapping[str, Any]) -> bool:
     return isinstance(top_logprobs, int) and not isinstance(top_logprobs, bool) and top_logprobs > 0
 
 
+def response_json_schema(request: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The JSON schema that ``request``'s ``response_format`` asks the engine to hold the reply to, or None.
+
+    Returns None when the request sets no response format or asks for plain text. ``json_object`` asks for any object. Raises ``ValueError`` naming
+    ``response_format`` for an unsupported or malformed format.
+    """
+    response_format = request.get("response_format")
+    if response_format is None:
+        return None
+    if not isinstance(response_format, Mapping):
+        raise ValueError("response_format must be an object")
+    kind = response_format.get("type")
+    if kind == "text":
+        return None
+    if kind == "json_object":
+        return {"type": "object"}
+    if kind != "json_schema":
+        raise ValueError(f"response_format type {kind!r} is not supported; json_object and json_schema are")
+    shape = response_format.get("json_schema")
+    if not isinstance(shape, Mapping):
+        raise ValueError("response_format.json_schema must be an object")
+    schema = shape.get("schema")
+    if not isinstance(schema, Mapping):
+        raise ValueError("response_format.json_schema.schema must be an object")
+    return schema
+
+
 def engine_request_id(meta: Mapping[str, Any]) -> str | None:
     """The engine's ID of a request in its public metadata ``meta`` (``CapturedGeneration.public_meta``): SGLang's
     ``id`` or vLLM's ``request_id``, as a string; None when ``meta`` names neither."""
@@ -828,6 +855,7 @@ __all__ = [
     "normalize_finish_reason",
     "positive_max_tokens",
     "requests_logprobs",
+    "response_json_schema",
     "stream_ids",
     "text_only_content",
 ]

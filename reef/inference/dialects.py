@@ -96,6 +96,8 @@ RESPONSES_SERVICE_FIELDS = frozenset(
 )
 #: The fields of the Responses API that need state or work of the provider.
 RESPONSES_REFUSED = frozenset({"background", "conversation", "previous_response_id", "prompt"})
+#: The types of ``text.format`` that LiteLLM gives to Chat Completions, or that ask for plain text.
+RESPONSES_TEXT_FORMATS = ("text", "json_object", "json_schema")
 RESPONSES_ITEMS = frozenset(
     {
         "additional_tools",
@@ -754,6 +756,17 @@ class ResponsesCall(ConvertedCall):
         reasoning = payload.get("reasoning")
         if reasoning is not None and not isinstance(reasoning, Mapping):
             raise refused("reasoning must be an object")
+        text = payload.get("text")
+        if text is not None and not isinstance(text, Mapping):
+            raise refused("text must be an object")
+        shape = (text or {}).get("format")
+        if shape is not None:
+            # LiteLLM drops a type that it does not know and replaces a missing schema by {}: the reply would be free
+            # text that the client takes for the format it asked for.
+            if not isinstance(shape, Mapping) or shape.get("type") not in RESPONSES_TEXT_FORMATS:
+                raise refused(f"text.format must have one of the types {', '.join(RESPONSES_TEXT_FORMATS)}")
+            if shape["type"] == "json_schema" and not isinstance(shape.get("schema"), Mapping):
+                raise refused("text.format of type json_schema needs a schema object")
 
     def extensions(self) -> dict[str, Any]:
         known = RESPONSES_CONVERTED | RESPONSES_SERVICE_FIELDS | RESPONSES_REFUSED

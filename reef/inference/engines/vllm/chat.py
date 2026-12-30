@@ -29,6 +29,7 @@ from reef.inference.chat import (
     integer_tokens,
     normalize_finish_reason,
     positive_max_tokens,
+    response_json_schema,
     stream_ids,
 )
 from reef.inference.chat_streaming import (
@@ -90,6 +91,9 @@ class VLLMGenerateClient(NativeGenerateClient):
         ):
             if key in request:
                 sampling[key] = request[key]
+        schema = response_json_schema(request)
+        if schema is not None:
+            sampling["structured_outputs"] = {"json": dict(schema)}
         for key, value in defaults.items():
             if key != "max_tokens":
                 sampling.setdefault(key, value)

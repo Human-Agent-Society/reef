@@ -16,10 +16,11 @@ from tests.support.chat_backend import BODIES, PATCH, RESPONSES_BODY, USAGE, Cha
 from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.inference import dialects
 from reef.inference.anthropic import BILLING_HEADER, anthropic_request, strip_billing_header_blocks
+from reef.inference.chat import response_json_schema
 from reef.inference.contracts import InferenceHandler
 from reef.inference.dialects import BATCH_SECONDS, MESSAGES_PATH, RESPONSES_PATH, DeltaBatch, NativeCall, model_call
-from reef.inference.engines.sglang.chat import SGLangInferenceHandler
-from reef.inference.engines.vllm.chat import VLLMInferenceHandler
+from reef.inference.engines.sglang.chat import SGLangGenerateClient, SGLangInferenceHandler
+from reef.inference.engines.vllm.chat import VLLMGenerateClient, VLLMInferenceHandler
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.types import InferenceArtifact, converted_apis
@@ -316,6 +317,13 @@ def test_a_tool_of_a_namespace_keeps_its_namespace():
     assert backend.bodies[1]["messages"][1]["tool_calls"][0]["function"]["name"] == "agents__spawn"
 
 
+def test_a_responses_call_can_ask_for_text_or_any_json_object():
+    backend = ChatBackend()
+    send(backend, RESPONSES_PATH, text={"format": {"type": "text"}})
+    send(backend, RESPONSES_PATH, text={"format": {"type": "json_object"}})
+    assert [body.get("response_format") for body in backend.bodies] == [None, {"type": "json_object"}]
+
+
 def test_a_json_schema_reaches_the_backend_from_both_dialects():
     backend = ChatBackend()
     schema = {"type": "object", "properties": {}}
@@ -336,6 +344,10 @@ def test_a_json_schema_reaches_the_backend_from_both_dialects():
         (MESSAGES_PATH, {"tools": [{"type": "web_search_20250305", "name": "web_search"}]}, "web_search_20250305"),
         (MESSAGES_PATH, {"output_config": {"format": {"type": "xml"}}}, "output_config.format"),
         (RESPONSES_PATH, {"previous_response_id": "resp_1"}, "previous_response_id"),
+        (RESPONSES_PATH, {"text": "json"}, "text"),
+        (RESPONSES_PATH, {"text": {"format": "json_schema"}}, "text.format"),
+        (RESPONSES_PATH, {"text": {"format": {"type": "xml"}}}, "text.format"),
+        (RESPONSES_PATH, {"text": {"format": {"type": "json_schema", "name": "out"}}}, "schema object"),
         (RESPONSES_PATH, {"input": []}, "input"),
         (RESPONSES_PATH, {"input": [{"type": "item_reference", "id": "x"}]}, "'item_reference'"),
         (RESPONSES_PATH, {"tools": [{"type": "web_search"}]}, "'web_search'"),
@@ -806,3 +818,61 @@ def test_messages_provider_call_closes_http_client_and_skips_to_thread_after_loa
     assert reply["choices"][0]["message"]["content"] == "ok"
     assert len(created_clients) == 1
     assert created_clients[0].is_closed
+
+
+def test_response_json_schema_extracts_schema_and_refuses_unsupported_formats() -> None:
+    schema = {"type": "object", "properties": {"capital": {"type": "string"}}, "required": ["capital"]}
+    assert response_json_schema({}) is None
+    assert response_json_schema({"response_format": {"type": "text"}}) is None
+    assert (
+        response_json_schema(
+            {"response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}}
+        )
+        == schema
+    )
+    assert response_json_schema({"response_format": {"type": "json_object"}}) == {"type": "object"}
+    for bad in (
+        "json_object",
+        {"type": "grammar"},
+        {"type": "json_schema"},
+        {"type": "json_schema", "json_schema": {"name": "answer"}},
+    ):
+        with pytest.raises(ValueError, match="response_format"):
+            response_json_schema({"response_format": bad})
+
+
+def test_anthropic_request_forwards_json_schema_output_config() -> None:
+    schema = {"type": "object", "properties": {"capital": {"type": "string"}}}
+    req = anthropic_request(
+        {
+            "model": "m",
+            "max_tokens": 9,
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"format": {"type": "json_schema", "schema": schema}},
+        }
+    )
+    assert req["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "output", "schema": schema, "strict": True},
+    }
+    with pytest.raises(ValueError, match="output_config"):
+        anthropic_request(
+            {
+                "model": "m",
+                "max_tokens": 9,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"format": {"type": "json_object"}},
+            }
+        )
+
+
+def test_native_engine_clients_forward_json_schema_in_sampling_params() -> None:
+    schema = {"type": "object", "properties": {"capital": {"type": "string"}}, "required": ["capital"]}
+    request = {
+        "max_tokens": 16,
+        "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}},
+    }
+    sglang_params = SGLangGenerateClient().sampling_params(request, {})
+    assert json.loads(sglang_params["json_schema"]) == schema
+    vllm_params = VLLMGenerateClient().sampling_params(request, {})
+    assert vllm_params["structured_outputs"] == {"json": schema}
