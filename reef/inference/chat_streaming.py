@@ -16,6 +16,11 @@ from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.protocol.base import JsonValue, require_integer
 
 
+#: Finish reasons of an engine reply that stopped inside its output: the token limit, or an abort. A tool
+#: parser announces a call once it reads the name, so a reply cut this way can have a streamed tool call that
+#: the parse of the whole text keeps no closed call for.
+UNFINISHED_FINISH_REASONS = frozenset({"length", "abort"})
+
 #: Responses events that end a stream the model finished; ``incomplete`` is a normal stop at a token limit.
 RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete"})
 
@@ -573,14 +578,19 @@ class ChatStreamRelay:
             )
         return output
 
-    def reconcile(self, message: dict[str, Any]) -> list[bytes]:
+    def reconcile(self, message: dict[str, Any], *, finish_reason: str = "stop") -> list[bytes]:
         """Send what the canonical parse of the full sample holds beyond what streamed.
 
         The message's tool calls are also given the ids the stream already
         announced, so the recorded response and the streamed one agree.
+
+        ``finish_reason`` is the completed choice's finish reason. An engine that ended the reply inside its
+        output, at the token limit or by an abort, announces a tool call while it streams, and the parse of
+        the whole text then holds no closed call for it: the streamed call is left as sent, not an error.
         """
         tool_calls = message.get("tool_calls") or []
-        if any(index >= len(tool_calls) for index in self._tools.ids):
+        unclosed_call_allowed = finish_reason in UNFINISHED_FINISH_REASONS
+        if not unclosed_call_allowed and any(index >= len(tool_calls) for index in self._tools.ids):
             raise ValueError("a streamed tool call is missing from the completed response")
         output: list[bytes] = []
         for name, field, fragments, write in (
@@ -669,6 +679,7 @@ def remaining_tool_arguments(emitted: str, arguments: str, *, allow_raw_prefix: 
 
 __all__ = [
     "ANTHROPIC_TOKEN_FIELDS",
+    "UNFINISHED_FINISH_REASONS",
     "ChatStreamRelay",
     "StreamedToolCall",
     "StreamingToolParser",
