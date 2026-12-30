@@ -15,7 +15,7 @@ import pytest
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 from reef.execution.sandbox.bwrap import TOOL_ISOLATION
 from reef.execution.sandbox.config import build_executor
-from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession, ensure_template
+from reef.execution.sandbox.e2b.executor import DELETE_TIMEOUT_S, E2BExecutor, E2BSession, ensure_template
 from reef.execution.sandbox.process import (
     ProgramLaunchError,
     SandboxCapacityError,
@@ -187,6 +187,8 @@ def test_cleanup_failure_is_reported_and_can_be_retried():
     session.close()
     session.close()
     assert sandbox.kill.call_count == 2 and session.closed
+    # A provider that does not answer holds the end of a run for a limited time.
+    assert sandbox.kill.call_args.kwargs == {"request_timeout": DELETE_TIMEOUT_S}
 
 
 def test_session_preserves_script_command_and_deployment_environment(tmp_path, monkeypatch):
@@ -376,8 +378,8 @@ class Pump:
     running: set[int]
     scopes: set[ProcessScope | None]
 
-    def __init__(self, url, secret, port, *, tunnel_headers):
-        self.port = port
+    def __init__(self, url, secret, destination, *, tunnel_headers):
+        self.port = destination.port
 
     def start(self):
         self.started.wait(timeout=10)

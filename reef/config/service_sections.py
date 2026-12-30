@@ -334,10 +334,11 @@ class DataSection:
 class EvaluationSection:
     """Evaluation-service and sandbox fields of ``ServiceSettings``.
 
-    Values: matches the 8 ``evaluation.*`` fields and 3 ``sandbox.*`` fields of
+    Values: matches the 8 ``evaluation.*`` fields and 4 ``sandbox.*`` fields of
     ``ServiceSettings``. ``task_sandbox_provider`` passes
-    ``checked_task_environment``. ``harness_run_sandbox`` and
-    ``harness_agent_sandbox`` are mappings (or None for ``harness_agent_sandbox``).
+    ``checked_task_environment``. ``harness_run_sandbox``,
+    ``harness_agent_sandbox`` and ``recipe_round_sandbox`` are mappings (or None for
+    the last two).
     ``evaluation_max_sandboxes`` is a positive integer (not bool).
     Purpose: ``ServiceSettings.evaluation`` constructs and validates this view,
     and ``ServiceSettings.from_sections`` reads it.
@@ -347,6 +348,7 @@ class EvaluationSection:
     task_sandbox_provider: str = "docker"
     harness_run_sandbox: Mapping[str, Any] = field(default_factory=dict)
     harness_agent_sandbox: Mapping[str, Any] | None = None
+    recipe_round_sandbox: Mapping[str, Any] | None = None
     evaluation_max_sandboxes: int = 4
     evaluation_on_stop: str = "requeue"
     evaluation_finish_timeout_s: float | None = None
@@ -360,6 +362,7 @@ class EvaluationSection:
         for sandbox, name in (
             (self.harness_run_sandbox, "harness-runs"),
             (self.harness_agent_sandbox, "harness-agent"),
+            (self.recipe_round_sandbox, "recipe-rounds"),
         ):
             if sandbox is not None and not isinstance(sandbox, Mapping):
                 raise ValueError(f"sandbox.{name} must be an object")

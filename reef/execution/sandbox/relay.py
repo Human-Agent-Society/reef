@@ -1,9 +1,10 @@
-"""The relay a remote sandbox (E2B or Modal) runs so its processes reach one loopback port of the Reef host.
+"""The relay a remote sandbox (E2B or Modal) runs so its processes reach a service through the Reef host.
 
 Uploaded into the sandbox and started as root with the standard library only
 (the sandbox's ``python3``); nothing in Reef imports it. It listens on
-``127.0.0.1:<port>`` inside the sandbox, the port the processes were told
-(the Reef gateway's own, so no URL is rewritten), and on ``0.0.0.0:<tunnel>``,
+``<address>:<port>`` inside the sandbox, the address the processes were told
+(``127.0.0.1`` and the Reef gateway's own port, so no URL is rewritten, or the
+address of a container bridge), and on ``0.0.0.0:<tunnel>``,
 which the provider exposes at a public address. The sandbox cannot reach the Reef host,
 so Reef reaches in: it polls ``GET /next`` for the next request a process
 made and answers it with one ``POST /reply/<id>``. A ``TunnelPump`` sends a stream of
@@ -278,7 +279,7 @@ class Relay:
                     for name, value in (first.get("headers") or {}).items():
                         if name.lower() not in ("content-length", "transfer-encoding", "connection"):
                             self.send_header(name, value)
-                    chunked = status not in (204, 304)
+                    chunked = status not in (204, 304) and self.command != "HEAD"
                     if chunked:
                         self.send_header("Transfer-Encoding", "chunked")
                     self.end_headers()
@@ -310,7 +311,19 @@ class Relay:
             def do_GET(self) -> None:
                 self.relay_request()
 
+            def do_HEAD(self) -> None:
+                self.relay_request()
+
             def do_POST(self) -> None:
+                self.relay_request()
+
+            def do_PUT(self) -> None:
+                self.relay_request()
+
+            def do_PATCH(self) -> None:
+                self.relay_request()
+
+            def do_DELETE(self) -> None:
                 self.relay_request()
 
             def log_message(self, format: str, *args: object) -> None:
@@ -487,8 +500,9 @@ class Relay:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--port", type=int, required=True, help="the loopback port the sandbox's processes call; 0 binds a free port"
+        "--port", type=int, required=True, help="the port the sandbox's processes call; 0 binds a free port"
     )
+    parser.add_argument("--address", default="127.0.0.1", help="the sandbox's own address that the processes call")
     parser.add_argument(
         "--tunnel-port", type=int, required=True, help="the port Reef polls from outside; 0 binds a free port"
     )
@@ -496,7 +510,7 @@ def main() -> None:
     parser.add_argument("--tunnel-host", default="0.0.0.0")
     args = parser.parse_args()
     relay = Relay(Path(args.secret_file).read_text(encoding="utf-8").strip())
-    local = ThreadingHTTPServer(("127.0.0.1", args.port), relay.local_handler())
+    local = ThreadingHTTPServer((args.address, args.port), relay.local_handler())
     tunnel = ThreadingHTTPServer((args.tunnel_host, args.tunnel_port), relay.tunnel_handler())
     local.daemon_threads = tunnel.daemon_threads = True
     threading.Thread(target=local.serve_forever, daemon=True).start()

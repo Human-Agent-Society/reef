@@ -10,6 +10,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from reef.storage.data.segments import SegmentLine
 from reef.storage.sql.data.database import SQLDataDatabase
+from reef.storage.sql.data.schema import node_of_scenario_call
 from reef.storage.sql.data.trajectory_nodes import SEGMENT_COLUMNS, node_line
 from reef.storage.sql.data.writes import CREATE_SEGMENT_BYTES
 
@@ -17,6 +18,8 @@ from reef.storage.sql.data.writes import CREATE_SEGMENT_BYTES
 PACK_BYTES = 64 * 2**20
 #: The rows that ``pack`` reads from the database at a time.
 PACK_READ_ROWS = 16
+#: Bound the publication transaction even for a backlog of small record envelopes.
+ARCHIVE_ROWS = 4096
 #: The age in seconds after which ``maintain`` deletes a segment that no row uses. A new segment has no rows
 #: until the transaction that writes them commits.
 UNUSED_SEGMENT_SECONDS = 24 * 3600
@@ -55,69 +58,122 @@ class SegmentCompaction:
 
         The caller holds ``pack_lock(owner)``, so no other call moves the same rows at once.
         """
+        return sum(self.pack_table(owner, table, size, waiting) for table, size, waiting in self.waiting_content())
+
+    def archive_records(self, max_bytes: int) -> None:
+        """Move excess inline inference content to segments. Keep the rows and the node graph.
+
+        Bound the sweep to the sequences present at its start. Each owner can have a partial final segment.
+        A concurrent pack or delete can reduce the excess. A busy owner waits for the next sweep.
+        """
+        items, nodes = self.database.items_table, self.database.nodes_table
+        sources = (
+            (
+                items,
+                items.c.sequence,
+                func.length(items.c.content_json),
+                self.database.is_inference() & items.c.content_json.is_not(None),
+            ),
+            (
+                nodes,
+                nodes.c.node_sequence,
+                nodes.c.body_bytes,
+                node_of_scenario_call(nodes) & nodes.c.entries_json.is_not(None),
+            ),
+        )
+        groups = []
+        with self.database.transaction(read_only=True) as connection:
+            for table, key, size, waiting in sources:
+                query = (
+                    select(table.c.owner, func.min(key), func.max(key), func.sum(size))
+                    .where(waiting)
+                    .group_by(table.c.owner)
+                )
+                for owner, first, last, amount in connection.execute(query):
+                    groups.append((first, owner, int(amount), table, size, waiting & (key <= last)))
+        excess = sum(group[2] for group in groups) - max_bytes
+        for _, owner, amount, table, size, condition in sorted(groups, key=lambda group: group[0]):
+            if excess <= 0:
+                break
+            if self.database.segments is None:
+                raise RuntimeError("record archive requires a segment store")
+            with self.database.pack_lock(owner) as locked:
+                if locked:
+                    self.pack_table(owner, table, size, condition, budget=min(amount, excess))
+                    excess -= amount
+
+    def pack_table(
+        self,
+        owner: str,
+        table: Table,
+        size: ColumnElement[int],
+        waiting: ColumnElement[bool],
+        *,
+        budget: int | None = None,
+    ) -> int:
+        """Pack complete segments, or move at least the given byte budget if enough rows remain."""
         partition = self.database.partition(owner)
         if partition is None:
             return 0
         moved = 0
-        for table, size, waiting in self.waiting_content():
-            is_items = table is self.database.items_table
-            key = table.c.sequence if is_items else table.c.node_sequence
-            texts = (
-                (table.c.content_json, table.c.digest)
-                if is_items
-                else (table.c.entries_json, table.c.shape_json, table.c.call_json)
-            )
-            condition = and_(table.c.owner == owner, waiting)
-            while True:
-                rows: list[dict[str, object]] = []
-                lines: list[str] = []
-                total = 0
-                with self.database.transaction(read_only=True) as connection:
-                    if (connection.scalar(select(func.sum(size)).where(condition)) or 0) < PACK_BYTES:
-                        break
-                    # The query selects all the waiting content of the owner, which can fill many segments. The
-                    # rows come ``PACK_READ_ROWS`` at a time, so the process holds the content of one segment only.
-                    result = connection.execute(
-                        select(key.label("key"), size.label("size"), *texts).where(condition).order_by(key),
-                        execution_options={"yield_per": PACK_READ_ROWS},
-                    ).mappings()
-                    for row in result:
-                        parameters = {"row_key": row["key"]}
-                        rows.append(parameters)
-                        if is_items:
-                            parameters["expected_digest"] = row["digest"]
-                            lines.append(row["content_json"])
-                        else:
-                            lines.append(node_line(row["entries_json"], row["shape_json"], row["call_json"]))
-                        total += int(row["size"])
-                        if total >= PACK_BYTES:
-                            break
-                    result.close()
-                if not rows:
+        is_items = table is self.database.items_table
+        key = table.c.sequence if is_items else table.c.node_sequence
+        texts = (
+            (table.c.content_json, table.c.digest)
+            if is_items
+            else (table.c.entries_json, table.c.shape_json, table.c.call_json)
+        )
+        condition = and_(table.c.owner == owner, waiting)
+        while budget is None or budget > 0:
+            rows: list[dict[str, object]] = []
+            lines: list[str] = []
+            total = 0
+            with self.database.transaction(read_only=True) as connection:
+                if budget is None and (connection.scalar(select(func.sum(size)).where(condition)) or 0) < PACK_BYTES:
                     break
-                places = self.database.write_segment(partition, lines)
-                cleared = (
-                    {"content_json": None}
-                    if is_items
-                    else {"entries_json": None, "shape_json": None, "call_json": None}
+                # The query selects all the waiting content of the owner, which can fill many segments. The
+                # rows come ``PACK_READ_ROWS`` at a time, so the process holds the content of one segment only.
+                result = connection.execute(
+                    select(key.label("key"), size.label("size"), *texts).where(condition).order_by(key),
+                    execution_options={"yield_per": PACK_READ_ROWS},
+                ).mappings()
+                for row in result:
+                    parameters = {"row_key": row["key"]}
+                    rows.append(parameters)
+                    if is_items:
+                        parameters["expected_digest"] = row["digest"]
+                        lines.append(row["content_json"])
+                    else:
+                        lines.append(node_line(row["entries_json"], row["shape_json"], row["call_json"]))
+                    total += int(row["size"])
+                    if total >= PACK_BYTES or (budget is not None and len(rows) >= ARCHIVE_ROWS):
+                        break
+                result.close()
+            if not rows:
+                break
+            places = self.database.write_segment(partition, lines)
+            cleared = (
+                {"content_json": None} if is_items else {"entries_json": None, "shape_json": None, "call_json": None}
+            )
+            matches = condition & (key == bindparam("row_key"))
+            if is_items:
+                matches &= table.c.digest == bindparam("expected_digest")
+            for parameters, place in zip(rows, places, strict=True):
+                parameters.update(
+                    new_segment_id=place.segment_id,
+                    new_segment_offset=place.offset,
+                    new_segment_length=place.length,
                 )
-                matches = condition & (key == bindparam("row_key"))
-                if is_items:
-                    matches &= table.c.digest == bindparam("expected_digest")
-                for parameters, place in zip(rows, places, strict=True):
-                    parameters.update(
-                        new_segment_id=place.segment_id,
-                        new_segment_offset=place.offset,
-                        new_segment_length=place.length,
-                    )
-                with self.database.transaction() as connection:
-                    self.database.check_segments(connection, owner, [places[0].segment_id])
-                    moved += connection.execute(
-                        update(table)
-                        .where(matches)
-                        .values(**cleared, **{name: bindparam(f"new_{name}") for name in SEGMENT_COLUMNS}),
-                        rows,
-                    ).rowcount
+            with self.database.transaction() as connection:
+                self.database.check_segments(connection, owner, [places[0].segment_id])
+                moved += connection.execute(
+                    update(table)
+                    .where(matches)
+                    .values(**cleared, **{name: bindparam(f"new_{name}") for name in SEGMENT_COLUMNS}),
+                    rows,
+                ).rowcount
+            if budget is not None:
+                budget -= total
         return moved
 
     def small_segment_items(self) -> tuple[ColumnElement[bool], ColumnElement[bool]]:

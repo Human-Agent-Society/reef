@@ -643,7 +643,7 @@ def test_a_new_owner_offers_its_runtime_only_the_routes_at_its_url(startup, tmp_
     assert at_activation == [{"active": own} if adopts else {}]
     assert foreign in {stop.served for stop in routes.due_stops(float("inf"))}
     items = control.coordination.work_queue.items(SERVING_QUEUE, scenario="math", kind=SERVING_KIND)
-    assert [item.metadata for item in items].count({"recovery": True}) == 1
+    assert sum(item.metadata.get("recovery") is True for item in items) == 1
 
 
 @pytest.mark.unit
@@ -957,6 +957,40 @@ def test_an_idle_owner_releases_what_no_route_and_no_scheduled_stop_uses(startup
     # No serving work ran since the release, so an idle round releases nothing again.
     worker.run_once()
     assert len(calls) == 2 and runtime.stops == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stoppable", [2], indirect=True)
+def test_multi_slot_serving_worker_releases_unreferenced_only_when_all_slots_are_idle(stoppable, monkeypatch):
+    control, worker, runtime = stoppable
+    control.lifecycle.create_scenario("math")
+    control.lifecycle.create_scenario("code")
+    calls = []
+    monkeypatch.setattr(runtime, "release_unreferenced_artifacts", lambda retained: calls.append(set(retained)))
+
+    # Take both items into the two slots; while either slot is running, release_unreferenced does not run.
+    assert worker.run_once()
+    assert runtime.entered.wait(30)
+    assert worker.run_once()
+    assert worker.has_running_work()
+    assert calls == []
+
+    # Release both items and wait for their threads to commit routes and finish.
+    runtime.release.set()
+    for thread in list(worker.item_threads):
+        thread.join(30)
+    assert not worker.has_running_work()
+
+    # The next idle round releases unreferenced artifacts with both committed routes retained.
+    assert not worker.run_once()
+    expected = {
+        *control.coordination.served_models.read_scenario("math").values(),
+        *control.coordination.served_models.read_scenario("code").values(),
+    }
+    assert calls == [expected]
+    # A subsequent idle round does not release again.
+    assert not worker.run_once()
+    assert len(calls) == 1
 
 
 @pytest.mark.unit

@@ -210,6 +210,9 @@ def test_bound_agent_fills_the_placeholders_wherever_they_sit() -> None:
         ({}, None),
         ({"reward": float("nan")}, None),
         ({"reward": True}, None),
+        ({"reward": 10**308}, 1e308),
+        ({"reward": 10**309}, None),
+        ({"reward": -(10**309)}, None),
     ],
 )
 def test_rollout_reward_is_the_finite_primary_reward(rewards, expected) -> None:

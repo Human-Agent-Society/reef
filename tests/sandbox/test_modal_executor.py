@@ -189,8 +189,10 @@ def test_a_session_starts_a_tagged_sandbox_with_a_tunnel_for_each_forwarded_port
         """Stands in for ``TunnelPump`` in ``RemoteSession.forward``: records each relay's address, the Reef port and
         the session's tunnel headers, and starts no thread. tests/harness/test_e2b_tunnel.py runs the real pump."""
 
-        def __init__(self, url: str, secret: str, port: int, *, tunnel_headers: dict[str, str]) -> None:
-            started.append((url, port, tunnel_headers))
+        def __init__(
+            self, url: str, secret: str, destination: remote.LoopbackPort, *, tunnel_headers: dict[str, str]
+        ) -> None:
+            started.append((url, destination.port, tunnel_headers))
 
         def start(self) -> None:
             pass

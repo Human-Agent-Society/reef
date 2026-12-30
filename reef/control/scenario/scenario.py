@@ -91,7 +91,9 @@ class Scenario:
         self._name = name
         self._binding = binding
         self._components = binding.components
-        self._serving_config = ServingConfig()
+        self.stored_serving_config = ServingConfig()
+        #: Non-empty reason when stored serving settings were refused on load; None when valid.
+        self.serving_config_refusal: str | None = None
         self._serves = True
         self._store = store
         self._closed = False
@@ -172,7 +174,7 @@ class Scenario:
     @property
     def serving_config(self) -> ServingConfig:
         """The serving fields that this scenario sets over the deployment's values (RFC #1097)."""
-        return self._serving_config
+        return self.stored_serving_config
 
     def effective_serving_config(self, config: ServingConfig) -> dict[str, dict[str, JsonValue]]:
         """The serving fields of each component that has some, with their effective values under ``config``.
@@ -195,7 +197,19 @@ class Scenario:
         """Serve with ``config`` from the next serving request on; ``ValueError`` as ``effective_serving_config``
         gives, and then the scenario keeps its config."""
         self.effective_serving_config(config)
-        self._serving_config = config
+        self.stored_serving_config = config
+        self.serving_config_refusal = None
+
+    def refuse_serving_config(self, reason: str) -> None:
+        """Record that the stored serving config was refused with ``reason``, a non-empty string.
+
+        ``serving_config`` stays empty so no caller serves with refused values, and ``serving_config_refusal`` holds
+        ``reason`` until ``set_serving_config`` accepts a valid configuration.
+        """
+        if not reason:
+            raise ValueError("reason must be a non-empty string")
+        self.stored_serving_config = ServingConfig()
+        self.serving_config_refusal = reason
 
     @property
     def serves(self) -> bool:
@@ -216,7 +230,7 @@ class Scenario:
     def served_serving_config(self) -> dict[str, JsonValue]:
         """The override that a serving request carries to inference: the one of the served component."""
         component = self._components.loaded_component
-        return {} if component is None else self._serving_config.component(component)
+        return {} if component is None else self.stored_serving_config.component(component)
 
     @property
     def repository(self) -> Repository:
@@ -493,10 +507,11 @@ class Scenario:
         with self.snapshot_queries.publication_lock:
             return self.commit_artifacts.artifact_status()
 
-    def was_active(self, artifact_id: str, component: str, commit_number: int) -> bool:
-        """Whether ``artifact_id`` was active at ``commit_number`` or later; see :meth:`CommitArtifacts.was_active`."""
+    def was_active(self, artifact_id: str, component: str, commit_number: int, last: int | None = None) -> bool:
+        """Whether ``artifact_id`` was active at ``commit_number`` or later, up to ``last``; see
+        :meth:`CommitArtifacts.was_active`."""
         with self.snapshot_queries.publication_lock:
-            return self.commit_artifacts.was_active(artifact_id, component, commit_number)
+            return self.commit_artifacts.was_active(artifact_id, component, commit_number, last)
 
     def artifact_snapshot(self, artifact_id: str, component: str | None = None) -> tuple[str, SnapshotRef]:
         """The component that ``artifact_id`` names and the ref of the snapshot that minted it, without materializing

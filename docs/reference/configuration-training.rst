@@ -133,6 +133,11 @@ the objective in its own argument, ``objective``.
      - Unset
      - Steps between two saved checkpoints: optimizer steps, or rollout iterations in a task job. Unset saves
        only at the end of the job.
+   * - ``resume_step``
+     - integer
+     - 0
+     - Completed batches of trajectories or completed rollouts of a fixed-consumption dataset.
+       See `Continue an input plan`_. Task jobs do not accept a positive offset.
    * - ``scheduling``
      - object
      - ``{}``
@@ -158,6 +163,33 @@ the objective in its own argument, ``objective``.
 
 A flag that both ``algorithm_options`` and ``training.options`` set fails the job's check. Keep it in
 ``algorithm_options``.
+
+Continue an input plan
+----------------------
+
+Use ``resume_step`` only with weights from the same input plan. Keep the original rows, order, batching, epochs,
+reference model and schedule horizon. A local checkpoint of the job takes precedence. A step at the end of the
+plan runs no more batches. An offset beyond the end fails the job.
+
+Count a partial final batch as one input step. Count a batch even when the optimizer skips its update.
+A dataset rollout must consume a fixed number of prompts. An external offset cannot restore a partial rollout,
+dynamic filtering, oversampling or a custom rollout function.
+
+The input step alone cannot restore the learning rate. For a standalone runner, keep the result of
+``SaveRoot.schedule_progress(rollout_id)`` beside the matching weights. On a fresh worker, call
+``SaveRoot.write_base_start(schedule_progress=progress)`` before submitting the job. The record carries the
+actor's scheduler sample count, any recipe schedule with its confirmed updates, and the next rollout ID.
+An actor can have zero samples after several critic-only rollouts. SAO uses the rollout ID to continue critic
+warm-up. For a positive offset during a run with critic warm-up, supply this record and the matching critic
+weights. Keep the original save interval. One trajectory rollout can span several input batches.
+Set ``--hf-checkpoint`` and ``--load`` to the exported actor. You can set ``--ref-load`` to a separate reference.
+If Slime selects a different checkpoint, the job refuses the startup schedule.
+A fresh start from weights resets Adam and random generator state. Use a full checkpoint to keep optimizer state.
+
+With ``--override-opt-param-scheduler``, a local optimizer resume uses the new schedule settings at the saved
+sample count. If an older checkpoint lacks that count, an optimizer resume keeps the position Megatron loads.
+A weights-only resume from such a checkpoint estimates the count from the rollout size. These older checkpoints
+cannot export exact progress. Start a new input plan at zero if you cannot verify the original progress.
 
 What a job of trajectories trains
 ---------------------------------
@@ -199,6 +231,9 @@ Turns and checkpoints
 - ``save``, ``save-hf`` and ``critic-save`` name the deployment's save root. Each scenario trains in a save root of
   its own under ``reef-scenarios/`` there, with the same layout, so its checkpoint retention keeps its own rollouts.
   A ``load`` in the save root moves with it; a ``load`` elsewhere, such as converted starting weights, stays.
+- On a fresh start, ``load`` can name a supported local Hugging Face actor. A separate ``ref-load`` supplies the
+  reference model. If Slime substitutes another path for an explicit actor directory with ``config.json``, Reef
+  stops before it allocates workers. An empty save root still uses the configured starting weights.
 - A scenario that trained before this layout keeps the deployment's save root. A deleted scenario's save root moves
   to ``reef-scenarios-archive/``.
 - For multi-node training, use a checkpoint directory that the training host can read. See
