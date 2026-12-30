@@ -163,18 +163,24 @@ def same_history_message(
     provider: str,
     *,
     previous_is_simple: bool,
-    separator: str,
+    previous_is_reply: bool,
 ) -> bool:
     """Whether ``current`` is the message ``previous``, in any spelling. ``previous_is_simple`` is the
-    ``simple_history_message`` of ``previous``. ``separator`` joins the text parts of ``previous`` in the trajectory
-    (``folded_steps``), so two messages that the model reads as different texts are not the same."""
+    ``simple_history_message`` of ``previous``.
+
+    A line break joins the text parts of a message in a request (``folded_steps``), so two messages that the model reads
+    as different texts are not the same. Nothing joins the parts of a reply, so ``previous_is_reply`` also takes a
+    message that holds the text of the reply as it was generated."""
     # Python treats several numeric types as equal. Only use direct equality for the string/null wire shape: a message
     # that equals one of that shape has it too.
     if previous_is_simple and previous == current:
         return True
-    return value_bytes(previous) == value_bytes(current) or canonical_json(
-        atif_form(previous, provider, separator=separator)
-    ) == canonical_json(atif_form(current, provider, separator=separator))
+    if value_bytes(previous) == value_bytes(current):
+        return True
+    read = canonical_json(atif_form(current, provider, separator="\n"))
+    if read == canonical_json(atif_form(previous, provider, separator="\n")):
+        return True
+    return previous_is_reply and read == canonical_json(atif_form(previous, provider))
 
 
 @dataclass
@@ -236,10 +242,8 @@ class TrajectoryBuilder:
         for index, (previous, was_simple, current) in enumerate(
             zip(self.history, self.simple_history, request, strict=False)
         ):
-            # A line break joins the parts of a message that the last request held, and nothing those of its reply.
-            separator = "\n" if index < asked else ""
             if not same_history_message(
-                previous, current, provider, previous_is_simple=was_simple, separator=separator
+                previous, current, provider, previous_is_simple=was_simple, previous_is_reply=index >= asked
             ):
                 break
             # A client can spell the message another way, so a message keeps its flag only with its value.
