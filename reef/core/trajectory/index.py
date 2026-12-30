@@ -65,6 +65,16 @@ def value_bytes(value: Any) -> bytes:
     return pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
 
 
+#: How many identities a ``RequestValues`` keeps the trajectory hash of: the tool sets of the agents that a store
+#: serves at one time are few. Each entry holds two hashes, never the tool definitions themselves.
+MAX_KEPT_IDENTITIES = 256
+
+
+def identity_sha256(identity: Mapping[str, Any]) -> str:
+    """The hash that starts the prefix hashes of a call with the shape and tools ``identity``."""
+    return sha256_text("trajectory:" + canonical_json(identity))
+
+
 @dataclass(frozen=True)
 class RequestValue:
     """One request value of a call: its ATIF form and the hash of that form.
@@ -100,6 +110,30 @@ class RequestValues:
     """
 
     made: dict[tuple[str, bool, bytes], RequestValue] = field(default_factory=dict)
+    trajectories: OrderedDict[bytes, str] = field(default_factory=OrderedDict, init=False, repr=False, compare=False)
+    trajectories_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+
+    def trajectory(self, identity: Mapping[str, Any]) -> str:
+        """The trajectory hash of ``identity``, the shape and the tools of a call (``identity_sha256``): the kept
+        one for the same bytes, else a new one, which it keeps (at most ``MAX_KEPT_IDENTITIES``, oldest dropped).
+        Threads may call it at once. Raises ``TypeError`` or ``ValueError`` as ``canonical_json`` does."""
+        try:
+            # Key by SHA-256 of the pickle bytes so tool definitions are not retained in memory.
+            name = hashlib.sha256(value_bytes(identity)).digest()
+        except RecursionError:
+            return identity_sha256(identity)
+        with self.trajectories_lock:
+            found = self.trajectories.get(name)
+            if found is not None:
+                self.trajectories.move_to_end(name)
+                return found
+        made = identity_sha256(identity)
+        with self.trajectories_lock:
+            self.trajectories[name] = made
+            self.trajectories.move_to_end(name)
+            while len(self.trajectories) > MAX_KEPT_IDENTITIES:
+                self.trajectories.popitem(last=False)
+        return made
 
     def value(self, value: Any, provider: str, *, system: bool = False) -> RequestValue:
         """The ``RequestValue`` of the provider value ``value``: the one made before for the same bytes, else a new
@@ -217,6 +251,10 @@ class CreateValues(RequestValues):
             found = self.by_object[name] = self.recent.value(value, provider, system=system)
         return found
 
+    def trajectory(self, identity: Mapping[str, Any]) -> str:
+        """The trajectory hash that ``recent`` keeps, so that the next write of the store finds it."""
+        return self.recent.trajectory(identity)
+
 
 @dataclass(frozen=True)
 class CallKey:
@@ -286,7 +324,7 @@ def call_key(
     if "tools" in payload:
         identity["tools"] = payload["tools"]
     try:
-        trajectory = sha256_text("trajectory:" + canonical_json(identity))
+        trajectory = identity_sha256(identity) if values is None else values.trajectory(identity)
         if values is None:
             request = [RequestValue(atif_form(value, provider, system=system)) for value, system in provider_values]
         else:
