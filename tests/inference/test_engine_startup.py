@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib
 import math
 import random
 import socket
@@ -255,6 +256,14 @@ def test_startup_and_recovery_relaunch_on_port_conflicts(monkeypatch, site):
     assert engines.now == process.PORT_RELEASE_SECONDS
 
 
+#: The ``RouterArgs`` fields that Reef sets, for a host without the router's wheel, such as CI.
+ROUTER_OPTIONS = (
+    *("host", "port", "prometheus_host", "prometheus_port", "pd_disaggregation", "disable_circuit_breaker"),
+    *("disable_health_check", "policy", "model_path", "balance_abs_threshold", "balance_rel_threshold"),
+    "request_timeout_secs",
+)
+
+
 class Routers:
     """Fake router processes on node ``10.0.0.5``, recording each launch's options.
 
@@ -382,14 +391,18 @@ def test_router_uses_configured_loopback_for_listener_and_engine_registration(mo
 def test_the_router_spreads_requests_over_the_engines_unless_the_deployment_sets_its_options(
     monkeypatch, config, expected
 ):
-    router_args = pytest.importorskip("sglang_router.launch_router").RouterArgs
+    try:
+        router_args = importlib.import_module("sglang_router.launch_router").RouterArgs
+    except ImportError:
+        fields = [(name, object, dataclasses.field(default=None)) for name in ROUTER_OPTIONS]
+        router_args = dataclasses.make_dataclass("RouterArgs", fields)
     routers = Routers(monkeypatch)
     monkeypatch.setattr(sys.modules["sglang_router.launch_router"], "RouterArgs", router_args)
     values = {"num_gpus": 2, "router_options": {"request_timeout_secs": 1860}, **config}
     cluster = SGLangCluster(SGLangSettings("model", gpus_per_engine=1, gpus_per_node=2, **values), None)
     cluster._router()
     (options,) = routers.options
-    # The installed router takes each of them.
+    # The router takes each of them.
     router_args(**options)
     addresses = {"host", "port", "prometheus_host", "prometheus_port"}
     fixed = {"pd_disaggregation", "disable_circuit_breaker", "disable_health_check"}

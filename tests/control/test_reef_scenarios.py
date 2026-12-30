@@ -9,7 +9,6 @@ from tests.support.coordination import memory_coordination
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.serving import wait_for_serving
 
-from reef.artifact.artifact import Artifact
 from reef.artifact.backend import DefaultStart
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import DirectorySource
@@ -18,9 +17,8 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.registration import ItemStart
 from reef.control.scenario.registry import InstanceState
 from reef.control.trainers.job_loop import JobLoopState
-from reef.core.snapshot import SCENARIO_METADATA_KEY, ItemIdentity, RootSource
+from reef.core.snapshot import ItemIdentity, RootSource
 from reef.harness.adapters import get_adapter
-from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingComponent
 from reef.train.harness_backend.facts import HarnessFacts
@@ -53,77 +51,6 @@ def test_scenario_metadata_round_trips() -> None:
     assert parse_scenario_metadata(
         {**metadata, "recipe": "legacy-name"}, checkpoint_head=checkpoint_head
     ) == parse_scenario_metadata(metadata, checkpoint_head=checkpoint_head)
-
-
-def test_dispatcher_restores_agent_record_from_configured_directory(dispatcher_stack, tmp_path) -> None:
-    backend = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-    agent_record_dir = tmp_path / "agent-record"
-    first = dispatcher_stack.enter_context(
-        assemble_dispatcher(
-            backend_factory=backend,
-            scenario_storage=SQLiteScenarioStorage(agent_record_dir),
-            coordination=memory_coordination(),
-        ).start()
-    )
-    record = AgentRecord.create(
-        agent_record_id="persisted",
-        scenario="math",
-        request_type=RequestType.REPORT,
-        payload={"score": 1.0},
-        created_at=1.0,
-    )
-    first.lifecycle.registry.get_or_create("math").records.append(record)
-
-    second = dispatcher_stack.enter_context(
-        assemble_dispatcher(
-            backend_factory=backend,
-            scenario_storage=SQLiteScenarioStorage(agent_record_dir),
-            coordination=memory_coordination(),
-        ).start()
-    )
-
-    assert second.lifecycle.registry.get_or_create("math").records.replay("math") == (record,)
-
-
-def test_dispatcher_close_closes_the_processor_of_a_scenario_before_its_records() -> None:
-    dispatcher = assemble_dispatcher(
-        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
-    ).start()
-    scenario = dispatcher.lifecycle.registry.get_or_create("math")
-    calls: list[str] = []
-
-    def _spy(name: str, original):
-        def wrapped() -> None:
-            calls.append(name)
-            original()
-
-        return wrapped
-
-    scenario.trainer._pipeline.close = _spy("processor", scenario.trainer._pipeline.close)
-    scenario.records.close = _spy("records", scenario.records.close)
-
-    dispatcher.close()
-    scenario.close()
-
-    # Processor teardown strictly precedes the store closing (a processor
-    # worker must never observe a closed store), and close is idempotent.
-    assert calls == ["processor", "records"]
-
-
-def test_dispatcher_reload_closes_the_dropped_scenario_instance(dispatcher_stack) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
-    )
-    dropped = dispatcher.lifecycle.registry.get_or_create("math")
-    closed: list[str] = []
-    original = dropped.close
-    dropped.close = lambda: (closed.append("dropped"), original())[-1]
-
-    recovered = dispatcher.lifecycle.registry.reload("math")
-
-    assert closed == ["dropped"]
-    assert recovered is not dropped
-    assert dispatcher.lifecycle.registry.get_or_create("math") is recovered
 
 
 def test_lock_instance_tells_a_replaced_instance_from_a_removed_one() -> None:
@@ -421,26 +348,6 @@ def test_concurrent_creations_of_one_name_register_one_root(tmp_path) -> None:
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_a_scenario_stored_by_an_earlier_reef_is_refused_not_read(tmp_path) -> None:
-    """A registration in ``reef-scenario/4`` named a shared base snapshot; this Reef refuses it with a clear error."""
-    backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-    (tmp_path / "old-root").mkdir()
-    stored = {"format": "reef-scenario/4", "scenario": "math", "base_artifact": {}, "commit_number": 0}
-    backend_factory("math").register(Artifact.local(tmp_path / "old-root"), metadata={SCENARIO_METADATA_KEY: stored})
-    dispatcher = assemble_dispatcher(
-        backend_factory=backend_factory, scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
-    ).start()
-    try:
-        with pytest.raises(
-            ValueError,
-            match=r"'reef-scenario/4'; this Reef reads reef-scenario/8",
-        ):
-            dispatcher.lifecycle.registry.get_or_create("math")
-    finally:
-        dispatcher.close()
-
-
 class _NoArtifactStarts(_RootImportingComponent):
     """A component that, as Slime, starts only from its own default start."""
 
@@ -503,9 +410,9 @@ def test_composite_item_roots_are_checked_before_registration(
 
 
 @pytest.mark.unit
-def test_an_item_root_is_checked_by_the_layout_and_the_training_start_before_it_is_registered(tmp_path) -> None:
-    """A creation from an item writes the item as the root snapshot; an item that the layout or the training
-    component refuses registers nothing."""
+def test_an_item_root_is_checked_by_the_layout_before_it_is_registered(tmp_path) -> None:
+    """A creation from an item writes the item as the root snapshot; an item that the layout refuses
+    registers nothing."""
     weights = tmp_path / "weights"
     weights.mkdir()
     (weights / "config.json").write_text("{}")
@@ -533,17 +440,3 @@ def test_an_item_root_is_checked_by_the_layout_and_the_training_start_before_it_
         assert row["source"] == {"kind": "item", "item": "upload-1", "uri": weights.as_uri(), "version": "v1"}
     finally:
         dispatcher.close()
-
-    component = _NoArtifactStarts("base-model")
-    pinned = assemble_dispatcher(
-        InMemoryRepositoryBackend.factory(),
-        live=live_objects(component, StubInferenceRuntime(shared_by_training_scenarios=True)),
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-    ).start()
-    try:
-        with pytest.raises(ValueError, match="trains only its configured weights"):
-            pinned.lifecycle.create_scenario("refused", item(weights))
-        assert not pinned.scenarios.has("refused")
-    finally:
-        pinned.close()

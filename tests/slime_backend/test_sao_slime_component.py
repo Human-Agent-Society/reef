@@ -2,7 +2,7 @@
 
 These exercise the SAO payload builder (``build_sao_rollout_data`` in
 ``reef.train.slime_backend.objectives.sao.rows``), SAO jobs on ``SlimeJobRunner`` over fake
-actor and critic groups, the critic's arguments and its checkpoint storage.
+actor and critic groups, and the critic's arguments.
 They transitively import ``ray`` and ``torch`` and touch no GPU.
 """
 
@@ -16,7 +16,13 @@ import pytest
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
 from tests.support.job_data import job_data_ref
-from tests.support.slime_component import FakeTrainGroup, RecordingBatchProcessor, checkpoint_storage, finished
+from tests.support.slime_component import (
+    FakeTrainGroup,
+    RecordingBatchProcessor,
+    checkpoint_storage,
+    finished,
+    install_slime_parser_stubs,
+)
 from tests.support.trajectories import policy_trajectory
 
 from reef.core.training_jobs import JobStatus
@@ -142,41 +148,6 @@ def test_sao_row_artifacts_must_match_the_shared_producing_artifacts() -> None:
         to_slime_rollout_data(payload, resolve_loss_family(SAO))
 
 
-@pytest.mark.unit
-def test_sao_rollout_metrics_reports_producing_artifacts_queue_age_and_effective_tokens() -> None:
-    sao = resolve_loss_family(SAO)
-    rollout_data = to_slime_rollout_data(
-        _payload(
-            [
-                _sao_row("a", loss_mask=[1, 1, 1], action_mask=[1, 1, 1], producing_artifact_id="artifact-2"),
-                _sao_row("b", loss_mask=[1, 0, 1], action_mask=[1, 1, 1], producing_artifact_id="artifact-4"),
-                _sao_row("c", loss_mask=[1, 1, 1], action_mask=[1, 1, 1], producing_artifact_id="artifact-4"),
-            ]
-        ),
-        resolve_loss_family(SAO),
-    )
-
-    metrics = sao.rollout_metrics(rollout_data)
-
-    # Two distinct artifacts produced the rollout's three samples.
-    assert metrics["sao/producing_artifacts"] == 2
-    assert metrics["sao/effective_token_rate"] == 8 / 9
-    assert metrics["sao/queue_age_s_max"] >= 0.0
-
-
-@pytest.mark.unit
-def test_sao_rollout_metrics_skip_samples_without_a_producing_artifact() -> None:
-    sao = resolve_loss_family(SAO)
-    rollout_data = to_slime_rollout_data(
-        _payload([_sao_row("a", producing_artifact_id=None)]), resolve_loss_family(SAO)
-    )
-
-    metrics = sao.rollout_metrics(rollout_data)
-
-    assert "sao/producing_artifacts" not in metrics
-    assert metrics["sao/effective_token_rate"] == 1.0
-
-
 class SaoStack:
     """A Slime component whose workers started with SAO, over fake actor and critic groups."""
 
@@ -212,7 +183,6 @@ class SaoStack:
         self.critic = None if critic_root is None else FakeTrainGroup(None, megatron_root=critic_root)
         if self.critic is not None:
             self.critic.train_result = [{"values": [0.25]}]
-        self.critic_external_data: list[object] = []
         self.component = SlimeJobRunner(
             args,
             self.actor,
@@ -356,42 +326,6 @@ def test_sao_requires_a_value_model(tmp_path, sao_stacks) -> None:
     assert status.checkpoints == ()
 
 
-def _install_slime_parser_stubs() -> None:
-    """Stub the GPU-only modules ``utils.arguments`` imports at module scope.
-
-    Only genuinely missing modules are stubbed (mirrors
-    ``test_sao_configs._install_slime_parser_stubs``); inside the full Slime
-    image the real modules win.
-    """
-    import importlib.machinery
-    import sys
-    import types
-
-    stubs: dict[str, dict[str, object]] = {
-        "sglang": {},
-        "sglang.srt": {},
-        "sglang.srt.server_args": {"ServerArgs": type("ServerArgs", (), {})},
-        "sglang_router": {},
-        "sglang_router.launch_router": {"RouterArgs": type("RouterArgs", (), {})},
-        "wandb": {},
-    }
-    for name, attrs in stubs.items():
-        if name in sys.modules:
-            continue
-        try:
-            __import__(name)
-        except ImportError:
-            module = types.ModuleType(name)
-            # A bare ModuleType has __spec__ set to None, and these stubs
-            # stay in sys.modules after the test that installed them. Later
-            # code that asks the import system about the name then fails:
-            # importing peft reaches accelerate, which looks up wandb this way.
-            module.__spec__ = importlib.machinery.ModuleSpec(name, loader=None)
-            for attr, value in attrs.items():
-                setattr(module, attr, value)
-            sys.modules[name] = module
-
-
 def critic_prep_args(**overrides):
     from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 
@@ -472,6 +406,50 @@ def test_prepare_critic_args_starts_the_critic_from_an_init_checkpoint_until_it_
     empty.mkdir()
     with pytest.raises(ValueError, match=r"critic-init.*has no latest"):
         prepare_critic_args(critic_prep_args(critic_save=str(tmp_path / "fresh"), critic_init=str(empty)))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("record", "load_optimizer_state", "is_refused"),
+    [
+        ({"has_optimizer_state": True}, True, False),
+        ({"has_optimizer_state": False}, True, True),
+        ({}, True, True),
+        # The job takes what there is: the live critic keeps its optimizer state.
+        ({"has_optimizer_state": False}, None, False),
+        ({}, None, False),
+    ],
+)
+def test_the_next_job_on_a_live_critic_is_refused_as_in_a_new_driver(
+    tmp_path, sao_stacks, record, load_optimizer_state, is_refused
+) -> None:
+    from reef.storage.durable_files import read_json, write_json
+    from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
+    from reef.train.slime_backend.reef_adapters.training_job.storage import checkpoint_record_path
+
+    stack = sao_stacks(tmp_path, critic_save_interval=2)
+    stack.actor.check_health = stack.critic.check_health = lambda: None
+    stack.component.args.reef_load_optimizer_state = load_optimizer_state
+    stack.run(0)
+    # The critic has no checkpoint yet, which a new driver does not refuse either.
+    stack.component.prepare_next_job()
+    stack.run(1)
+    stack.run(2)
+    # The actor's latest checkpoint is rollout 2, and the critic's is rollout 1.
+    assert stack.critic.saved == [(1, True)]
+    path = checkpoint_record_path(tmp_path, 1)
+    saved = {name: value for name, value in read_json(path).items() if name != "has_optimizer_state"}
+    write_json(path, {**saved, **record})
+
+    critic_args = critic_prep_args(
+        critic_save=str(tmp_path / "megatron-critic"), reef_load_optimizer_state=load_optimizer_state
+    )
+    for prepare in (stack.component.prepare_next_job, lambda: prepare_critic_args(critic_args)):
+        if is_refused:
+            with pytest.raises(ValueError, match=r"load_optimizer_state is true, .* of rollout 1 in"):
+                prepare()
+        else:
+            prepare()
 
 
 @pytest.mark.unit
@@ -610,7 +588,7 @@ def test_megatron_config_critic_role_pins_lambda(tmp_path) -> None:
     from reef.train.slime_backend.reef_adapters.preflight import configure_critic_args_hook
     from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
 
-    _install_slime_parser_stubs()
+    install_slime_parser_stubs()
     config_path = tmp_path / "megatron.yaml"
     config_path.write_text(
         "megatron:\n  - name: critic\n    role: critic\n    overrides: {}\n",
@@ -623,104 +601,3 @@ def test_megatron_config_critic_role_pins_lambda(tmp_path) -> None:
 
     assert critic_args.sao_length_adaptive_lambda is False
     assert critic_args.lambd == 1.0
-
-
-def _logical_bytes(path: Path) -> int:
-    if not path.exists() or path.is_symlink() or path.is_file():
-        return path.lstat().st_size if path.exists() or path.is_symlink() else 0
-    return sum(_logical_bytes(child) for child in path.iterdir())
-
-
-def _write_bytes(path: Path, size: int) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    (path / "data").write_bytes(b"x" * size)
-
-
-def _critic_storage(tmp_path: Path, *, critic: bool = True, cap: int = 1000, free: int = 1000):
-    from collections import namedtuple
-
-    from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings
-
-    usage = namedtuple("Usage", "total used free")
-    root = tmp_path / "checkpoints"
-    source_hf, source_megatron = tmp_path / "source-hf", tmp_path / "source-megatron"
-    _write_bytes(source_hf, 10)
-    _write_bytes(source_megatron / "iter_0000000", 90)
-    (source_megatron / "latest_checkpointed_iteration.txt").write_text("0", encoding="utf-8")
-    return CheckpointStorage(
-        RetentionSettings(max_storage_bytes=cap),
-        hf_template=str(root / "hf" / "{rollout_id}"),
-        megatron_root=root / "megatron",
-        critic_root=(root / "megatron-critic") if critic else None,
-        source_hf=source_hf,
-        source_megatron=source_megatron,
-        measure=_logical_bytes,
-        disk_usage=lambda path: usage(1000, 1000 - free, free),
-    )
-
-
-def _complete_with_critic(storage, rollout_id: int, *, critic_bytes: int | None = 10) -> None:
-    with storage.admit(rollout_id=rollout_id) as plan:
-        assert not plan["blocked"], plan
-        pair = storage.pair_paths(rollout_id)
-        for path, size in zip(pair, (40, 60), strict=True):
-            _write_bytes(path, size)
-        (storage.megatron_root / "latest_checkpointed_iteration.txt").write_text(str(rollout_id), encoding="utf-8")
-        if critic_bytes is not None and storage.critic_root is not None:
-            _write_bytes(storage.critic_root / f"iter_{rollout_id:07d}", critic_bytes)
-            (storage.critic_root / "latest_checkpointed_iteration.txt").write_text(str(rollout_id), encoding="utf-8")
-        storage.complete(f"job-{rollout_id}", rollout_id, reward=None)
-
-
-@pytest.mark.unit
-def test_storage_retention_deletes_the_critic_asset_with_its_pair(tmp_path) -> None:
-    # cap 1000 with a 110-byte reservation and 110-byte groups: admitting
-    # rollout 2 must reclaim rollout 0 — HF, Megatron, and critic assets alike
-    # — while the newest group (recovery pair + critic) stays protected.
-    storage = _critic_storage(tmp_path, cap=330)
-    _complete_with_critic(storage, 0)
-    _complete_with_critic(storage, 1)
-
-    _complete_with_critic(storage, 2)
-
-    for path in storage.asset_paths(0):
-        assert not path.exists(), path
-    for path in storage.asset_paths(2):
-        assert path.is_dir(), path
-
-
-@pytest.mark.unit
-def test_storage_records_from_before_the_critic_root_stay_valid(tmp_path) -> None:
-    # Upgrade path: pairs recorded by an actor-only deployment have no critic
-    # asset. They must stay valid (the recovery-pair invariant is about the HF
-    # + Megatron pair) and reclaimable after a critic root is configured.
-    plain = _critic_storage(tmp_path, critic=False)
-    _complete_with_critic(plain, 0)
-
-    upgraded = _critic_storage(tmp_path, cap=330)
-    _complete_with_critic(upgraded, 1)
-    _complete_with_critic(upgraded, 2)
-    _complete_with_critic(upgraded, 3)
-
-    # Rollout 0 (pair-only) was reclaimed without tripping on the missing
-    # critic asset; the newest group survives whole.
-    for path in upgraded.pair_paths(0):
-        assert not path.exists(), path
-    for path in upgraded.asset_paths(3):
-        assert path.is_dir(), path
-
-
-@pytest.mark.unit
-def test_storage_flags_unknown_assets_in_the_critic_root(tmp_path) -> None:
-    storage = _critic_storage(tmp_path)
-    _complete_with_critic(storage, 0)
-    _write_bytes(storage.critic_root / "not-a-checkpoint", 5)
-
-    plan = storage.validate_capacity()
-
-    assert plan["blocked"]
-    assert any("unowned" in reason for reason in plan["reasons"])
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))

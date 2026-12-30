@@ -53,23 +53,28 @@ class SlimeArguments(Namespace):
     use_wandb: bool
     wandb_key: str | None
     start_rollout_id: int | None
-    custom_megatron_init_path: str | None
+    custom_megatron_init_path: str | None = None
     custom_critic_args_hook_path: str | None = None
     no_save_optim: bool = False
     # Refused by validate_slime_args: the workers keep running through a job.
     release_train: bool
-    keep_old_actor: bool = False
-    ref_update_interval: int | None = None
     custom_model_provider_path: str | None
     custom_rollout_data_keys: tuple[str, ...] | list[str] | None = ()
     rollout_data_transport: str
-    megatron_config_path: str | None
+    megatron_config_path: str | None = None
     disable_grad_buffers_cpu_backup: bool
     disable_param_buffers_cpu_backup: bool
     override_opt_param_scheduler: bool
-    no_load_optim: bool
+    no_load_optim: bool = False
+    # Slime's --keep-old-actor: the workers keep a copy of the checkpoint that they loaded when they started.
+    keep_old_actor: bool = False
+    # Slime's --ref-update-interval: the workers replace the reference model with the trained weights at each interval.
+    ref_update_interval: int | None = None
     no_load_rng: bool
-    finetune: bool
+    # Megatron's --finetune: the workers load the weights of a checkpoint without its optimizer state.
+    finetune: bool = False
+    # Megatron's --moe-router-enable-expert-bias: a training step can change the bias, also if it skips the optimizer.
+    moe_router_enable_expert_bias: bool = False
     ckpt_step: int | None
     reef_executor_backend: str
     reef_train_executor_options: dict[str, object]
@@ -111,6 +116,9 @@ class SlimeArguments(Namespace):
     loss_type: str
     custom_megatron_before_train_step_hook_path: str | None = None
     reef_chained_before_train_step_hook_path: str | None = None
+    # Slime's other hooks that its training workers call at each rollout.
+    custom_megatron_before_log_prob_hook_path: str | None = None
+    rollout_data_postprocess_path: str | None = None
     reef_learning_rate_schedule_state: dict[str, object] | None = None
     decoupled_lr: float | None = None
     reef_chained_megatron_init_path: str | None = None

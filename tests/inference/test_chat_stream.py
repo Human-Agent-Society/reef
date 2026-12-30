@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from tests.support.json_reads import count_json_reads
 
 from reef.inference.chat_streaming import (
     ChatStreamRelay,
@@ -25,16 +26,12 @@ def test_an_anthropic_stream_writer_refuses_a_negative_input_count() -> None:
         _AnthropicEventWriter("message", model="model", input_tokens=-1)
 
 
-@pytest.mark.unit
-def test_a_streamed_tool_delta_refuses_an_empty_name() -> None:
-    with pytest.raises(ValueError, match="tool-call name must be a nonempty string"):
-        StreamedToolCall(0, "", "{}")
-
-
-@pytest.mark.parametrize("index,arguments", [(-1, "{}"), (0.5, "{}"), (True, "{}"), (0, {})])
-def test_a_streamed_tool_delta_requires_a_valid_position_and_string_fragment(index, arguments):
+@pytest.mark.parametrize(
+    "index,name,arguments", [(-1, None, "{}"), (0.5, None, "{}"), (True, None, "{}"), (0, None, {}), (0, "", "{}")]
+)
+def test_a_streamed_tool_delta_requires_a_valid_position_name_and_string_fragment(index, name, arguments):
     with pytest.raises(ValueError):
-        StreamedToolCall(index, None, arguments)
+        StreamedToolCall(index, name, arguments)
 
 
 @pytest.mark.unit
@@ -129,15 +126,7 @@ def test_sse_relay_parses_each_frame_json_once(monkeypatch) -> None:
         async def write(self, data: bytes) -> None:
             self.written.append(data)
 
-    calls = 0
-    real_loads = json.loads
-
-    def counting_loads(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return real_loads(*args, **kwargs)
-
-    monkeypatch.setattr(streaming_module.json, "loads", counting_loads)
+    read = count_json_reads(monkeypatch)
     response = StubResponse()
     relay = streaming_module.SSERelay("/v1/chat/completions", response, for_codex=False, captured_stream=False)
     chunk = (
@@ -148,27 +137,7 @@ def test_sse_relay_parses_each_frame_json_once(monkeypatch) -> None:
         b"data: [DONE]\n\n"
     )
     assert asyncio.run(relay.feed(chunk)) is True
-    assert calls == 2
-
-
-@pytest.mark.unit
-def test_load_litellm_caches_loaded_module(monkeypatch) -> None:
-    import sys
-    from contextvars import ContextVar
-    from types import ModuleType
-
-    import reef.inference.dialects as dialects_module
-
-    marker: ContextVar[bool] = ContextVar("fake_internal_call", default=False)
-    fake_litellm = ModuleType("litellm")
-    fake_context = ModuleType("litellm._internal_context")
-    fake_context.is_internal_call = marker  # type: ignore[attr-defined]
-    monkeypatch.setattr(dialects_module, "LOADED_LITELLM", [])
-    monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
-    monkeypatch.setitem(sys.modules, "litellm._internal_context", fake_context)
-    first = dialects_module.load_litellm()
-    second = dialects_module.load_litellm()
-    assert first is second and first == (fake_litellm, marker)
+    assert len(read) == 2
 
 
 @pytest.mark.unit

@@ -24,7 +24,6 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.trainer_jobs import TrainerJobs
 from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
-from reef.core.work.jobs import JobCheckPayload
 from reef.core.work.training import CHECKS_QUEUE
 from reef.observability.base import ExperimentTracker, NullExperimentLogger
 from reef.storage.data.training_job import TrainingJob
@@ -116,15 +115,17 @@ def checked_commit(
 def wait_for_job_check(scenario: Scenario, component: str | None = None, *, seconds: float = 10.0) -> None:
     """Ask the training service to check the next job of ``component``'s trainer, and wait for its answer: the
     trainer's next cycle then submits the job. ``AssertionError`` when no answer comes within ``seconds``."""
-    job_loop = scenario.trainer_for(component).job_loop_required()
-    queued = job_loop.component
+    trainer = scenario.trainer_for(component)
+    queued = trainer.job_loop_required().component
     assert isinstance(queued, JobQueueComponent)
-    assert scenario.next_commit(component) is None and job_loop.waiting_job is not None
-    item_id = JobCheckPayload.of(job_loop.waiting_job).item_id
+    assert scenario.next_commit(component) is None and trainer.job_check_waits
+    request = trainer.job_data_required().next_request()
+    assert request is not None
+    prefix = f"job:{trainer.job_loop_required().job_id(request)}:"
 
     def answered() -> bool:
-        item = queued.queue.read(CHECKS_QUEUE, item_id)
-        return item is not None and item.final
+        checks = [item for item in queued.queue.items(CHECKS_QUEUE) if item.id.startswith(prefix)]
+        return bool(checks) and all(item.final for item in checks)
 
     assert became_true(answered, timeout_seconds=seconds), "the training service did not check the job"
 
@@ -235,12 +236,10 @@ def commit_submission(scenario: Scenario, component: str) -> str | None:
     if result is None:
         return None
     assert result.metrics["training_job"]["event"] == "submitted"
-    batch = scenario.trainer_for(component).pending_job_data
-    assert batch is not None
+    request = scenario.trainer_for(component).pending_request
+    assert request is not None
     scenario.training_commits.commit(result, component=component)
-    prefix = f"{scenario.name}:request:"
-    assert batch.data_id.startswith(prefix)
-    return batch.data_id.removeprefix(prefix)
+    return request.id
 
 
 def train(
@@ -365,5 +364,5 @@ def advance_job(jobs: TrainerJobs, *, train_from_artifact_id: str | None = None)
     result = jobs.pending_result() or jobs.poll_jobs()
     if result is not None or not jobs.trainer.trains:
         return result
-    data = jobs.reserve_job()
-    return None if data is None else jobs.submit_job(data, train_from_artifact_id=train_from_artifact_id)
+    request = jobs.reserve_job()
+    return None if request is None else jobs.submit_job(request, train_from_artifact_id=train_from_artifact_id)

@@ -91,7 +91,9 @@ class Scenario:
         self._name = name
         self._binding = binding
         self._components = binding.components
-        self._serving_config = ServingConfig()
+        self.stored_serving_config = ServingConfig()
+        #: Non-empty reason when stored serving settings were refused on load; None when valid.
+        self.serving_config_refusal: str | None = None
         self._serves = True
         self._store = store
         self._closed = False
@@ -172,7 +174,7 @@ class Scenario:
     @property
     def serving_config(self) -> ServingConfig:
         """The serving fields that this scenario sets over the deployment's values (RFC #1097)."""
-        return self._serving_config
+        return self.stored_serving_config
 
     def effective_serving_config(self, config: ServingConfig) -> dict[str, dict[str, JsonValue]]:
         """The serving fields of each component that has some, with their effective values under ``config``.
@@ -195,7 +197,19 @@ class Scenario:
         """Serve with ``config`` from the next serving request on; ``ValueError`` as ``effective_serving_config``
         gives, and then the scenario keeps its config."""
         self.effective_serving_config(config)
-        self._serving_config = config
+        self.stored_serving_config = config
+        self.serving_config_refusal = None
+
+    def refuse_serving_config(self, reason: str) -> None:
+        """Record that the stored serving config was refused with ``reason``, a non-empty string.
+
+        ``serving_config`` stays empty so no caller serves with refused values, and ``serving_config_refusal`` holds
+        ``reason`` until ``set_serving_config`` accepts a valid configuration.
+        """
+        if not reason:
+            raise ValueError("reason must be a non-empty string")
+        self.stored_serving_config = ServingConfig()
+        self.serving_config_refusal = reason
 
     @property
     def serves(self) -> bool:
@@ -216,7 +230,7 @@ class Scenario:
     def served_serving_config(self) -> dict[str, JsonValue]:
         """The override that a serving request carries to inference: the one of the served component."""
         component = self._components.loaded_component
-        return {} if component is None else self._serving_config.component(component)
+        return {} if component is None else self.stored_serving_config.component(component)
 
     @property
     def repository(self) -> Repository:
@@ -247,7 +261,7 @@ class Scenario:
         a local step in a scenario with several trainers; the dispatcher still
         runs one step of the scenario at a time. Reading state that is
         not part of a transaction (objective identity, consumption
-        watermarks, stage schema) is safe here; do not reserve job data
+        watermarks, stage schema) is safe here; do not reserve a request
         or replace results through this handle.
         """
         return self.stepping_trainers()[0].trainer
@@ -295,7 +309,7 @@ class Scenario:
         """Prepare ``component``'s next commit: a running job's checkpoint or end, or a job's submission.
 
         The caller runs one step of the scenario at a time, as the dispatcher's cycle lock does. Thus no training
-        commit of another trainer lands while the step runs, and an activation refuses to run while the job data is
+        commit of another trainer lands while the step runs, and an activation refuses to run while a request is
         reserved. News of a running job reads only the job's state, so it takes no commit lock. A submission of a
         lone trainer holds the commit lock. With several trainers it runs outside that lock.
         """
@@ -313,34 +327,33 @@ class Scenario:
             return self.prepare_job(component)
 
     def prepare_job(self, component: str | None) -> TrainingCommit | None:
-        """Submit ``component``'s next job when the job's data is ready. The job of a request that names
-        ``train_from`` starts from that artifact (``ArtifactChanges.request_start``); any other job continues the
-        training start."""
+        """Submit the job of ``component``'s next request, or return None when none waits. The job of a request that
+        names ``train_from`` starts from that artifact (``ArtifactChanges.request_start``); any other job continues the
+        training start. The request is reserved first, so ``fail_pending_request`` finds it after any error."""
         component_trainer = self.commit_artifacts.component_trainer(component)
         trainer = component_trainer.trainer
-        data = trainer.jobs.reserve_job()
-        if data is None:
+        request = trainer.jobs.reserve_job()
+        if request is None:
             return None
         component = component_trainer.component
-        request = data.request
-        failure = None if request is None else trainer.pipeline.requests.failure(request.id)
-        if request is not None and failure is not None and self.training_requests is not None:
+        failure = trainer.request_failure(request.id)
+        if failure is not None and self.training_requests is not None:
             # A submission can add the job and lose the answer, so the job of a failed request may be in the queue.
             recorded = {job.job_id for each in self.trainers for job in each.trainer.running_jobs}
             self.training_requests.cancel_unrecorded_jobs(request.id, failure, recorded)
         # A failed request submits no job, so it takes no start: an import that failed must not fail again.
-        if request is None or request.train_from is None or failure is not None:
+        if request.train_from is None or failure is not None:
             # The job listing names the artifact of the training start, which the commit history holds.
             return trainer.jobs.submit_job(
-                data, train_from_artifact_id=self.artifact_status()[component]["training_start"]
+                request, train_from_artifact_id=self.artifact_status()[component]["training_start"]
             )
         artifact_id = request.train_from
         _, snapshot = self.commit_artifacts.resolve_artifact(artifact_id, component)
         start = training_start(component_trainer, snapshot, single=self.commit_artifacts.binding.components.single)
-        return trainer.jobs.submit_job(data, start=start, train_from_artifact_id=artifact_id)
+        return trainer.jobs.submit_job(request, start=start, train_from_artifact_id=artifact_id)
 
     def fail_pending_request(self, error: str, component: str | None = None) -> bool:
-        """Store that ``component``'s reserved request failed with ``error``, so that its next job data is a skip row,
+        """Store that ``component``'s reserved request failed with ``error``, so that its next step is a skip row,
         also after a reload or a restart; return whether a request was reserved. When the store cannot keep the
         failure, this raises and the request stays queued."""
         trainer = self.trainer_for(component)
@@ -427,7 +440,12 @@ class Scenario:
         component = self.served_component()
         if component is None:
             raise ReefError(f"scenario {self.name!r} has no unique component for inference")
-        active = self.artifact_status()[component]["active"] if self.store.durable else None
+        return self.selected_artifact_id(component, self.artifact_status() if self.store.durable else {})
+
+    def selected_artifact_id(self, component: str, status: Mapping[str, Mapping[str, str | None]]) -> str:
+        """The selected artifact of the served ``component``. ``status`` is the ``artifact_status``, or empty for a
+        store that keeps no history."""
+        active = status[component]["active"] if status else None
         if active is not None:
             return active
         if component == "weights" and self.missing_weights():
@@ -435,6 +453,20 @@ class Scenario:
         return self.repository.selection(self.repository.require_current_artifact(), (component,)).components[
             component
         ]
+
+    def published_artifacts(self) -> tuple[str, tuple[str, ...]]:
+        """The ``serving_artifact_id``, and the active artifact of each component that has one.
+
+        Only for the process that commits the scenario. It reads the commit history again after each of its commits,
+        and no other process adds one, so it needs no read of the store while nothing is committed."""
+        component = self.served_component()
+        if component is None:
+            raise ReefError(f"scenario {self.name!r} has no unique component for inference")
+        with self.snapshot_queries.publication_lock:
+            records = self.snapshot_queries.projection_records(self.commit_number)
+            status = self.commit_artifacts.artifact_status(records)
+        active = tuple(each["active"] for each in status.values() if each["active"] is not None)
+        return self.selected_artifact_id(component, status if self.store.durable else {}), active
 
     def served_artifact_id(self) -> str | None:
         """The artifact that serves requests, or None before inference publishes a route.
@@ -468,17 +500,18 @@ class Scenario:
 
     def used_record(self, record_id: str) -> AgentRecord | None:
         """The record item of another scenario that this scenario uses, read as its record, or None."""
-        return self.stepping_trainers()[0].trainer.data.used_record(record_id)
+        return self.stepping_trainers()[0].trainer.used_record(record_id)
 
     def artifact_status(self) -> dict[str, dict[str, str | None]]:
         """Each component's active artifact and training start; see :meth:`CommitArtifacts.artifact_status`."""
         with self.snapshot_queries.publication_lock:
             return self.commit_artifacts.artifact_status()
 
-    def was_active(self, artifact_id: str, component: str, commit_number: int) -> bool:
-        """Whether ``artifact_id`` was active at ``commit_number`` or later; see :meth:`CommitArtifacts.was_active`."""
+    def was_active(self, artifact_id: str, component: str, commit_number: int, last: int | None = None) -> bool:
+        """Whether ``artifact_id`` was active at ``commit_number`` or later, up to ``last``; see
+        :meth:`CommitArtifacts.was_active`."""
         with self.snapshot_queries.publication_lock:
-            return self.commit_artifacts.was_active(artifact_id, component, commit_number)
+            return self.commit_artifacts.was_active(artifact_id, component, commit_number, last)
 
     def artifact_snapshot(self, artifact_id: str, component: str | None = None) -> tuple[str, SnapshotRef]:
         """The component that ``artifact_id`` names and the ref of the snapshot that minted it, without materializing
@@ -495,9 +528,8 @@ class Scenario:
         """Tear down what this scenario instance owns: trainers, then its storage session.
 
         The dispatcher calls this on shutdown and when a durable reload
-        replaces the instance — the one guarantee stages with background
-        workers rely on (see :meth:`TrainingPipeline.close`). Safe to call more
-        than once; the trainers close first so no stage thread can touch
+        replaces the instance. Safe to call more
+        than once; the trainers close first so no training thread can touch
         the record store after it closes.
         """
         with self.commits.lock:

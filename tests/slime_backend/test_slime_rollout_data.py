@@ -125,25 +125,6 @@ def test_to_slime_rollout_data_aggregates_rollout_mask_sums() -> None:
 
 
 @pytest.mark.unit
-def test_to_slime_rollout_data_omits_optional_empty_log_probs() -> None:
-    converted = rollout_data(wire_payload(log_probs=[[], [], []], loss="sft"))
-
-    assert "rollout_log_probs" not in converted
-
-
-@pytest.mark.unit
-def test_to_slime_rollout_data_keeps_non_empty_log_probs() -> None:
-    converted = rollout_data(
-        wire_payload(
-            log_probs=[[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]],
-            loss="sft",
-        )
-    )
-
-    assert converted["rollout_log_probs"] == [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]]
-
-
-@pytest.mark.unit
 def test_to_slime_rollout_data_rejects_non_empty_log_prob_shape_mismatch() -> None:
     with pytest.raises(ValueError, match="log_prob"):
         rollout_data(
@@ -247,19 +228,6 @@ def grouped_batch(groups: int, size: int, data_id: str = "batch") -> JobData:
 
 
 @pytest.mark.unit
-def test_slime_preparation_step_size_cuts_one_batch_into_steps() -> None:
-    batch = grouped_batch(groups=4, size=2)
-
-    payload = slime_payload(batch, "pg", tuple(range(8)), StepScheduling(), step_size=2)
-
-    assert payload["rollout_ids"] == [0, 0, 1, 1, 2, 2, 3, 3]
-    assert payload["external_step_sizes"] == [2, 2]
-    assert payload["advantages"] == list(range(8))
-    converted = rollout_data(payload)
-    assert converted["external_step_sizes"] == [2, 2]
-
-
-@pytest.mark.unit
 def test_slime_preparation_epochs_repeat_rollouts_with_distinct_ids() -> None:
     batch = grouped_batch(groups=2, size=2)
 
@@ -299,36 +267,6 @@ def test_slime_preparation_shuffle_is_deterministic_per_batch_and_keeps_groups_c
     for row, advantage in zip(first["samples"], first["advantages"], strict=True):
         g, s = int(row[0][1]), int(row[0][-1])
         assert advantage == g * 2 + s
-
-
-@pytest.mark.unit
-def test_slime_preparation_remainder_policy() -> None:
-    batch = grouped_batch(groups=5, size=1)
-
-    dropped = slime_payload(batch, "pg", tuple(range(5)), StepScheduling(remainder="drop"), step_size=2)
-    assert [row[0] for row in dropped["samples"]] == ["g0-s0", "g1-s0", "g2-s0", "g3-s0"]
-    assert dropped["advantages"] == [0, 1, 2, 3]
-    assert dropped["external_step_sizes"] == [2, 2]
-
-    partial = slime_payload(batch, "pg", tuple(range(5)), StepScheduling(epochs=2), step_size=2)
-    assert len(partial["samples"]) == 10
-    assert partial["external_step_sizes"] == [2, 2, 1, 2, 2, 1]
-
-
-@pytest.mark.unit
-def test_slime_preparation_step_size_applies_to_policy_batches() -> None:
-    batch = JobData(
-        "batch",
-        (
-            policy_trajectory("a", (1,), (1,), (-0.1,), 0.2),
-            policy_trajectory("b", (2,), (1,), (-0.2,), 0.8),
-        ),
-    )
-
-    payload = slime_payload(batch, "sft", None, StepScheduling(), step_size=2)
-
-    assert payload["rollout_ids"] == [0, 1]
-    assert payload["external_step_sizes"] == [2]
 
 
 @pytest.mark.unit

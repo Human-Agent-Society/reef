@@ -46,7 +46,7 @@ def sample_ids(dispatcher: Dispatcher) -> list[str]:
         stored.sample_id
         for stored in dispatcher.storage.sample_store(
             "s", dispatcher.lifecycle.registry.get_or_create("s").store
-        ).page()
+        ).listing()
     ]
 
 

@@ -17,9 +17,8 @@ from tests.support.chat_templates import CharTemplate
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
-from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
-from reef.train.slime_backend.objectives.opsd.algorithm import OpsdAlgorithm, OpsdSettings
+from reef.train.slime_backend.objectives.opsd.algorithm import OpsdSettings
 from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
 
@@ -55,19 +54,6 @@ def rendered(sample: TrajectorySample) -> JobData:
     data, left_out = rendered_job_data(JobData("d1", (sample,)), CharTemplate())
     assert left_out == ()
     return data
-
-
-@pytest.mark.unit
-def test_algorithm_trains_every_batch_and_refuses_multiple_epochs() -> None:
-    algorithm = resolve_objective(OPSD)
-
-    signal = algorithm.prepare_job(JobData("d1", (attempt(0.0, hinted=True),)), {"steps": 2})
-
-    assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
-    with pytest.raises(ValueError, match="epochs"):
-        algorithm.validate_scheduling(StepScheduling(epochs=2))
-    # The class names the functions of the GPU workers by reference, so the training service imports no torch.
-    assert OpsdAlgorithm().worker_function_problems() == []
 
 
 @pytest.mark.unit

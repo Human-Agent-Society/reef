@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import fcntl
 from abc import abstractmethod
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any
 
 from reef.artifact.base_root import MODEL_INPUT
 from reef.protocol.samples import TaskSample
@@ -39,9 +38,10 @@ from reef.train.task_rollouts import TooManyRolloutsFailedError, task_name
 ROLLOUT_FILE = "rollout.json"
 #: The settings a job's driver starts with, in the job's directory.
 DRIVER_FILE = "driver.json"
-#: The SHA-256 of the file of ``--megatron-config-path``, ``{"sha256": <digest>}``, in the directory of a job whose
-#: deployment names one. The component writes it before the job gets a driver.
-ROLE_CONFIG_FILE = "role-config.json"
+#: The component's copy of the deployment's ``--megatron-config-path`` file, in the job's directory. The job's driver
+#: reads the copy, so a later change of the deployment's file does not change the job. A job has no copy when a custom
+#: config or a provided algorithm can choose another file (``SlimeTrainingComponent.write_driver_files``).
+ROLE_CONFIG_FILE = "role-config.yaml"
 #: The metrics of a job that its driver finished, in the job's directory.
 DRIVER_RESULT_FILE = "driver-result.json"
 #: The metrics of a job whose driver failed, in the job's directory, always with ``trained_steps``. It has the error too
@@ -52,9 +52,14 @@ DRIVER_ERROR_FILE = "driver-error.json"
 DRIVER_REFUSAL_FILE = "driver-refusal.json"
 #: The output of a job's drivers, in the job's directory.
 DRIVER_LOG = "driver.log"
-#: The empty file whose ``flock`` the driver of a job holds, in the job's directory. A driver can outlive the component
-#: that started it, and the kernel ends the lock only when the driver ends.
-DRIVER_LOCK_FILE = "driver.lock"
+#: The exit status of a driver that could not release its workers, which can then still run. After a failed job or
+#: start, a driver that released its workers exits with 1 instead.
+RELEASE_FAILED_EXIT_STATUS = 4
+#: In the component's save root, the last job of a driver that took workers and has not confirmed their release:
+#: ``{"job": <job ID>}``. Only a process that holds the lock of the drivers (``DRIVER_LOCK_FILE``) uses the file. While
+#: it exists and no driver runs, no component starts a driver or archives a scenario. Only the driver removes it, or an
+#: operator who checked that the driver and its workers ended.
+UNRELEASED_DRIVER_FILE = "reef-unreleased-driver.json"
 #: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.objectives.native``).
 SLIME_NATIVE_FAMILY = "slime"
 
@@ -63,24 +68,6 @@ def recorded_refusal(directory: Path) -> TooManyRolloutsFailedError | None:
     """The refusal in ``DRIVER_REFUSAL_FILE`` of the job in ``directory``, or None when no driver refused the job."""
     refusal = read_json(directory / DRIVER_REFUSAL_FILE)
     return None if refusal is None else TooManyRolloutsFailedError(refusal["error"], refusal["metrics"])
-
-
-def hold_job(directory: Path) -> TextIO | None:
-    """Take the lock of the job in ``directory`` (``DRIVER_LOCK_FILE``), or return None when another process holds it.
-
-    The lock lasts until every process that has the returned file open closed it or ended. A child process that inherits
-    the file so holds the lock without a gap when its parent closes the file or dies.
-    """
-    lock = (directory / DRIVER_LOCK_FILE).open("a")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        lock.close()
-        return None
-    except BaseException:
-        lock.close()
-        raise
-    return lock
 
 
 class SlimeJobs(LocalJobComponent):

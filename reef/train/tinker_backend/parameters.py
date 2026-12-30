@@ -35,7 +35,7 @@ class TinkerJobDefaults:
 
     Purpose: ``of`` reads them from a deployment's ``TinkerServiceSettings``, and ``parameters`` is the mapping
     with which the Tinker and the Spindle facts answer ``job_defaults``
-    (``reef.train.component.TrainingBackendFacts``). Control merges that mapping under the recipe's parameters,
+    (``reef.train.component.TrainingBackendFacts``). Control merges that mapping under the request's parameters,
     and ``TinkerJobParameters.from_parameters`` applies the same values to a job whose parameters still name none.
     """
 

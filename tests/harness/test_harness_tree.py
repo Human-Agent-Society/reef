@@ -64,6 +64,9 @@ def test_a_tree_is_an_immutable_sorted_value_and_refuses_a_file_that_is_also_a_d
         HarnessTree({"skills": "x", "skills/a/SKILL.md": "y"})
     with pytest.raises(ValueError, match="must hold text"):
         HarnessTree({"rules.md": b"bytes"})  # type: ignore[dict-item]
+    # A lone surrogate survives JSON but cannot be written as UTF-8.
+    with pytest.raises(ValueError, match="must be UTF-8 encodable"):
+        HarnessTree({"rules.md": "\udc80"})
     assert HarnessTree({}).files == {}
 
 

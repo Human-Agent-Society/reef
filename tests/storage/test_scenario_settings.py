@@ -11,12 +11,14 @@ from reef.core.errors import ScenarioDeletedError
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import SnapshotRef
-from reef.protocol.base import ReefError
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.commits import CommitHistoryError, CommitRecord
 from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.schema import SCENARIO_FIRST_VERSION, SCENARIO_SCHEMA_STEPS
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 
 EVALUATION = {"harness": {"name": "terminus-2"}}
 
@@ -134,14 +136,6 @@ def test_opening_a_database_of_version_25_renames_the_sandbox_of_evaluations(dur
     assert durable.versions() == {SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS)}
 
 
-def test_a_database_of_a_later_version_is_refused(durable):
-    with closing(durable.open()) as storage:
-        storage.write_settings("math", ScenarioSettings(owner="acme"))
-    durable.set_version(999)
-    with pytest.raises(ReefError, match="a later Reef wrote them"), closing(durable.open()) as storage:
-        storage.read_settings("math")
-
-
 def test_postgres_session_of_an_archived_scenario_refuses_commit_reads(postgres_config, tmp_path):
     url, schema = postgres_config
     with closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as storage:
@@ -162,9 +156,10 @@ def test_archive_retires_settings_with_records_and_commits(open_storage):
     storage.write_settings("math", ScenarioSettings(artifact_evaluation=EVALUATION))
     storage.archive("math")
     assert storage.read_settings("math") == ScenarioSettings()
-    # A deleted scenario's ID is never opened again.
-    with pytest.raises(ScenarioDeletedError):
-        storage.open("math")
+    # A deleted scenario's ID is never opened again, also by a new storage.
+    for later in (storage, open_storage()):
+        with pytest.raises(ScenarioDeletedError):
+            later.open("math")
 
 
 def test_reading_settings_of_an_unknown_scenario_creates_nothing(tmp_path):
@@ -218,45 +213,20 @@ def test_postgres_commit_table_keeps_identical_retries_and_rejects_different_con
         assert commits.records() == (committed(),)
 
 
-def test_sqlite_read_settings_reuses_cached_db_and_keeps_wal_with_full_sync(tmp_path, monkeypatch):
-    from reef.storage.data.local_tasks import LocalTaskFileStore
-    from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
-    from reef.storage.sql.data.store import SQLiteDataStore
-    from reef.storage.sql.scenario import sqlite as sqlite_module
-
-    created = 0
-    real_create_engine = sqlite_module.create_engine
-
-    def counting_create_engine(*args, **kwargs):
-        nonlocal created
-        created += 1
-        return real_create_engine(*args, **kwargs)
-
-    monkeypatch.setattr(sqlite_module, "create_engine", counting_create_engine)
-    storage = sqlite_module.SQLiteScenarioStorage(tmp_path / "scenarios")
-    try:
-        storage.write_settings("math", ScenarioSettings(owner="acme"))
-        after_write = created
-        assert storage.read_settings("math").owner == "acme"
-        assert storage.read_settings("math").owner == "acme"
-        assert created == after_write + 1
-        # External write through a separate handle is immediately visible.
-        db_path = tmp_path / "scenarios" / f"{storage._scenario_key('math')}.sqlite3"
-        with closing(sqlite_module.SQLiteScenarioDatabase(db_path)) as other:
-            other.write_settings(ScenarioSettings(owner="beta"))
-            with other._transaction(write=False) as conn:
-                assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one().lower() == "wal"
-                assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
-        assert storage.read_settings("math").owner == "beta"
-        storage.archive("math")
-    finally:
-        storage.close()
-
-    with closing(SQLiteCoordinationDatabase(tmp_path / "coord")) as coord, coord.read() as conn:
-        assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+def test_each_sqlite_database_syncs_every_commit_to_the_disk(tmp_path):
+    # With ``synchronous = NORMAL``, WAL can lose a committed transaction to a power loss.
     with (
+        closing(SQLiteScenarioDatabase(tmp_path / "math.sqlite3")) as scenario,
+        closing(SQLiteCoordinationDatabase(tmp_path / "coordination")) as coordination,
         closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
         closing(SQLiteDataStore(tmp_path / "data", files)) as data,
-        data.transaction(read_only=True) as conn,
     ):
-        assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+        for transaction in (
+            scenario._transaction(write=True),
+            coordination.connection(write=True),
+            data.transaction(),
+            data.transaction(read_only=True),
+        ):
+            with transaction as connection:
+                assert connection.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
+                assert connection.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2

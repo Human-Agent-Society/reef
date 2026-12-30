@@ -2,7 +2,7 @@
 
 ``read_tree`` gives the files of an artifact of the scenario's file component, such as a harness, and the parts that its
 tree takes. ``import_artifact`` stores a whole tree that ``src`` wrote as a new artifact of that component, beside the
-artifact chain, as an artifact import does (``ArtifactChanges.publish_import``). It activates nothing and moves no
+artifact chain, as an artifact import does (``ArtifactOperations.publish_import``). It activates nothing and moves no
 training start.
 
 ``propose`` adds an artifact to the candidates of the round, and the round loop serves only a candidate.

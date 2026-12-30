@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import asyncio
 
-import pytest
 from aiohttp.test_utils import TestClient
 from tests.support.runtime_stubs import RecordedJob
 from tests.support.trajectory_uploads import DATA, HEADERS, dispatcher_for, served, upload_live, upload_trajectories
 
-from reef.control.trainers import pipeline_job_data
-from reef.train.jobs.base import Jobs
-from reef.train.jobs.sft import SFTJobData
+from reef.control.trainers import request_job_data
 
 AUTH = {"Authorization": HEADERS["Authorization"]}
 
@@ -145,11 +142,9 @@ def test_a_request_trains_the_trajectories_of_the_sets_that_it_names(tmp_path):
     served(dispatcher, check)
 
 
-@pytest.mark.parametrize("batches", [False, True])
-def test_a_repeated_set_trains_several_times_in_one_job(tmp_path, monkeypatch, batches):
-    monkeypatch.setattr(Jobs, "builds_job_data_in_batches", batches)
+def test_a_repeated_set_trains_several_times_in_one_job(tmp_path, monkeypatch):
     # One entry for each batch, so the copies of the set span several batches.
-    monkeypatch.setattr(pipeline_job_data, "REQUEST_BATCH_SAMPLES", 1)
+    monkeypatch.setattr(request_job_data, "REQUEST_BATCH_SAMPLES", 1)
     recorded: list[RecordedJob] = []
     dispatcher = dispatcher_for(tmp_path, live=upload_live(recorded))
     train = {"x-reef-scenario": "s", **AUTH}
@@ -191,30 +186,6 @@ def test_a_repeated_set_trains_several_times_in_one_job(tmp_path, monkeypatch, b
             {"kind": "set", "name": "short", "repeat": 3, "count": 2},
             {"kind": "set", "name": "long", "count": 1},
         ]
-
-    served(dispatcher, check)
-
-
-def test_the_copies_of_a_repeated_set_count_toward_the_limit_of_a_job(tmp_path, monkeypatch):
-    class LimitedJobData(SFTJobData):
-        def __init__(self, *args, **kwargs) -> None:
-            super().__init__(*args, **kwargs)
-            self.max_job_samples = 4
-
-    # The jobs class of a weights trainer.
-    monkeypatch.setattr("reef.control.scenario.factory.SFTJobData", LimitedJobData)
-    dispatcher = dispatcher_for(tmp_path, live=upload_live())
-    train = {"x-reef-scenario": "s", **AUTH}
-
-    async def check(client: TestClient) -> None:
-        await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
-        await upload_trajectories(client, HEADERS, "t1")
-        patch = {"ids": ["t1"], "patch": {"trajectory_sets": ["short"]}}
-        assert (await client.post(f"{DATA}/metadata", headers=AUTH, json=patch)).status == 200
-        for record_id, repeat, status in (("r1", 5, 400), ("r2", 4, 200)):
-            body = {**train_body(record_id), "sets": [{"name": "short", "repeat": repeat}]}
-            answer = await client.post("/reef/train", headers=train, json=body)
-            assert answer.status == status, await answer.text()
 
     served(dispatcher, check)
 

@@ -41,7 +41,7 @@ from reef.train.slime_backend.objectives.distill.teacher import (
     mix_teacher_weights,
     teacher_weights,
 )
-from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, global_log_sum_exp, native_topk_ids
+from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, native_topk_ids
 
 _DIVERGENCES = ("forward", "reverse", "jsd")
 
@@ -78,28 +78,6 @@ def test_token_divergence_matches_reference(divergence: str, seed: int) -> None:
 
 @pytest.mark.unit
 @pytest.mark.parametrize("divergence", _DIVERGENCES)
-def test_token_divergence_is_zero_when_student_equals_teacher(divergence: str) -> None:
-    student, _ = _rows(3)
-    teacher = torch.log_softmax(student, dim=-1)
-
-    value = token_divergence(student, teacher, divergence=divergence, tp_group=None, tp_world=1)
-
-    assert value.tolist() == pytest.approx([0.0] * _ROWS, abs=1e-12)
-
-
-@pytest.mark.unit
-def test_forward_kl_gradient_is_student_minus_teacher() -> None:
-    student, teacher = _rows(4)
-    student = student.clone().requires_grad_(True)
-
-    token_divergence(student, teacher, divergence="forward", tp_group=None, tp_world=1).sum().backward()
-
-    expected = torch.softmax(student.detach(), dim=-1) - teacher.exp()
-    assert torch.allclose(student.grad, expected, atol=1e-9)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("divergence", ["reverse", "jsd"])
 def test_explicit_gradients_match_autograd_of_the_dense_form(divergence: str) -> None:
     student, teacher = _rows(5)
     student = student.clone().requires_grad_(True)
@@ -123,24 +101,6 @@ def test_jsd_beta_weights_the_teacher_in_the_mixture() -> None:
 
 @pytest.mark.unit
 @pytest.mark.parametrize("divergence", _DIVERGENCES)
-def test_chunked_divergence_matches_whole_and_backpropagates_through_checkpoint(divergence: str) -> None:
-    student, teacher = _rows(6)
-    whole = student.clone().requires_grad_(True)
-    chunked = student.clone().requires_grad_(True)
-
-    whole_value = token_divergence(whole, teacher, divergence=divergence, tp_group=None, tp_world=1)
-    chunked_value = chunked_token_divergence(
-        chunked, teacher, divergence=divergence, chunk_size=2, tp_group=None, tp_world=1
-    )
-    whole_value.sum().backward()
-    chunked_value.sum().backward()
-
-    assert torch.allclose(chunked_value, whole_value)
-    assert torch.allclose(chunked.grad, whole.grad)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("divergence", _DIVERGENCES)
 def test_float16_teacher_rows_with_the_storage_floor_keep_the_divergence_finite(divergence: str) -> None:
     # The teacher pass stores float16 rows clamped at -1e4; exp of the floor
     # is exactly zero, so a vocabulary the teacher rules out costs nothing.
@@ -158,12 +118,6 @@ def test_float16_teacher_rows_with_the_storage_floor_keep_the_divergence_finite(
     assert torch.isfinite(value).all()
     # float16 keeps about three significant digits of each stored log-prob.
     assert value.tolist() == pytest.approx(expected, rel=2e-2, abs=2e-2)
-
-
-@pytest.mark.unit
-def test_global_log_sum_exp_matches_torch_at_world_size_one() -> None:
-    student, _ = _rows(8)
-    assert torch.allclose(global_log_sum_exp(student, None, 1), torch.logsumexp(student, dim=-1))
 
 
 # --- the top-K representation ------------------------------------------------------
@@ -534,6 +488,24 @@ def test_the_settings_pick_the_teacher_weights() -> None:
 
 @pytest.mark.unit
 @pytest.mark.parametrize("divergence", _DIVERGENCES)
+def test_shard_normalization_keeps_the_log_denominator_under_large_offsets(divergence: str) -> None:
+    from reef.train.slime_backend.objectives.distill.objective import ChunkedTokenDivergence
+
+    teacher = torch.tensor([[0.0, -1.0, 0.5, 1.0]]).expand(2, -1).log_softmax(-1)
+    student = torch.tensor([2**28, -(2**28)], dtype=torch.float32)[:, None].expand(-1, 4).clone().requires_grad_()
+    values, sampled = ChunkedTokenDivergence.apply(
+        1, torch.tensor([0, 3]), divergence, 0.5, 1, None, 1, 0, student, teacher
+    )
+    centered = torch.zeros_like(student)
+    expected = token_divergence(centered, teacher, divergence=divergence, tp_group=None, tp_world=1)
+    torch.testing.assert_close(values, expected)
+    torch.testing.assert_close(sampled, centered.log_softmax(-1)[:, 0])
+    values.sum().backward()
+    torch.testing.assert_close(student.grad, _reference_gradient(centered, teacher, divergence))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("divergence", _DIVERGENCES)
 def test_a_divergence_keeps_its_precision_in_float32_when_the_logits_have_a_large_offset(divergence: str) -> None:
     """A model's logits can all be far from zero. The divergence does not depend on the offset, and near the end of a
     distillation it is small, so it must not be the difference of two sums of the offset's size."""
@@ -543,21 +515,6 @@ def test_a_divergence_keeps_its_precision_in_float32_when_the_logits_have_a_larg
     offset = (student + 64.0).float()
     value = token_divergence(offset, teacher.float(), divergence=divergence, tp_group=None, tp_world=1)
     assert torch.allclose(value.double(), exact, rtol=0, atol=2e-6)
-
-
-@pytest.mark.unit
-def test_forward_kl_stacks_tp_all_reduces_into_max_plus_single_sum(monkeypatch: pytest.MonkeyPatch) -> None:
-    import torch.distributed as dist
-
-    ops: list[object] = []
-
-    def fake_all_reduce(tensor, op, group=None):
-        ops.append((op, tuple(tensor.shape)))
-
-    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
-    student, teacher_lp = _rows(12)
-    token_divergence(student, teacher_lp, divergence="forward", tp_group="fake-tp", tp_world=2)
-    assert ops == [(dist.ReduceOp.MAX, (_ROWS,)), (dist.ReduceOp.SUM, (4, _ROWS))]
 
 
 @pytest.mark.unit

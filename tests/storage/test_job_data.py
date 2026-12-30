@@ -20,7 +20,6 @@ from reef.storage.data.job_data import (
     JobDataRef,
     JobTask,
     LocalJobData,
-    WrittenJobData,
     job_data_key,
     job_data_rows,
     job_data_samples,
@@ -56,6 +55,7 @@ def test_a_directory_keeps_the_samples_in_order_and_names_each_task_in_the_task_
     trajectories = JobData("s:data:1", (policy_trajectory("a", (1, 2), (1,), (-0.1,), 1.0),) * 2)
     write_job_data(trajectories, tmp_path / "trajectories")
     assert read_job_data(tmp_path / "trajectories", (), "s:data:1") == trajectories
+    assert read_job_data(tmp_path / "trajectories", ()).data_id == job_data_key(trajectories)
     assert job_task_files(tmp_path / "trajectories") == ()
     assert list(job_task_samples(tmp_path / "trajectories")) == []
     assert json.loads((tmp_path / "trajectories" / JOB_FILE).read_text()) == {
@@ -104,13 +104,6 @@ def test_a_directory_keeps_the_samples_in_order_and_names_each_task_in_the_task_
     with pytest.raises(ValueError, match="the task file store does not keep the task directory"):
         write_job_data(JobData("loose", (TaskSample(task_dir(tmp_path / "c", "add")),)), tmp_path / "loose")
     assert not (tmp_path / "loose").exists()
-
-
-def test_the_header_is_one_typed_value(tmp_path):
-    samples = JobData("s:data:1", (policy_trajectory("a", (1, 2), (1,), (-0.1,), 1.0),))
-    written = write_job_data(samples, tmp_path / "job")
-    assert job_header(tmp_path / "job") == written == WrittenJobData(job_data_key(samples), 1, "trajectory")
-    assert read_job_data(tmp_path / "job", ()).data_id == written.key
 
 
 KEY = "0" * 64

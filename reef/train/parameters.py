@@ -16,7 +16,7 @@ from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSch
 OBJECTIVE_SCHEMA: dict[str, Any] = {
     "type": "string",
     "minLength": 1,
-    "description": ("An algorithm of the recipe, a built-in one, or a 'package.module:WeightAlgorithm' reference."),
+    "description": "A built-in algorithm, or a 'package.module:WeightAlgorithm' reference.",
 }
 LEARNING_RATE_SCHEDULE_SCHEMA: dict[str, Any] = {
     "type": ["object", "null"],

@@ -1,6 +1,6 @@
 """The worker side of a distillation family: the divergences over the vocabulary shards, the loss and the teacher hook.
 
-A recipe's worker module holds the two worker functions of its algorithm: its
+An algorithm's worker module holds its two worker functions: the algorithm's
 class names them in ``loss`` and ``before_train``. A function
 either forwards to :func:`distill_loss` and :func:`distill_actor_pre_train`,
 which cover every setting of a distillation family, or it writes the steps of
@@ -101,18 +101,6 @@ def chunk_slice(
     return torch.cat([samples[sample_index][start:end] for sample_index, start, end in spans], dim=0).to(work_dtype)
 
 
-def reverse_kl_shard_sums(student_lp: torch.Tensor, teacher_chunk: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per row of one chunk, the reverse-KL sum and the probability sum of a student normalized over its shard.
-
-    ``student_lp`` is ``[rows, V_local]``: the student's logits minus the shard's rounded log-sum-exp. The rounding
-    makes the probabilities ``exp(student_lp)`` sum to a value near 1, not to 1, so the caller needs their sum too.
-    Returns ``(sum(p * (student_lp - teacher_chunk)), sum(p))``. The chunk-sized temporaries end with the call.
-    """
-    probs = student_lp.exp()
-    prob_sum = probs.sum(dim=-1)
-    return probs.mul_(student_lp - teacher_chunk).sum(dim=-1), prob_sum
-
-
 class ChunkedTokenDivergence(torch.autograd.Function):
     """Per-position full-vocabulary divergence and optional sampled log-prob, chunked with 0 backward collectives.
 
@@ -176,57 +164,53 @@ class ChunkedTokenDivergence(torch.autograd.Function):
             in_shard = first_student.new_empty(0, dtype=torch.bool)
             local_sampled = first_student.new_empty(0, dtype=torch.long)
 
-        # One pass over the vocabulary takes the log-sum-exp ``shard_lse`` of this shard for each row, and the sums
-        # of ``accum``. Scalars of each row then give the values over all shards.
-        shard_lse = torch.empty(rows, dtype=work_dtype, device=device)
-        # Rows: 0=the shard's share of the softmax, then the sums of the divergence, and last the raw sampled logit.
-        sum_count = {"forward": 3, "reverse": 2, "jsd": 0}[divergence]
-        accum = torch.zeros((1 + sum_count + int(want_sampled), rows), dtype=work_dtype, device=device)
+        # Keep the maximum separate from the log denominator. Adding them first can round away
+        # the entire denominator for a large common offset. Each shard uses its own maximum here.
+        shard_max = torch.empty(rows, dtype=work_dtype, device=device)
+        fields = {"forward": 4, "reverse": 2, "jsd": 1}[divergence]
+        accum = torch.empty((fields + int(want_sampled), rows), dtype=work_dtype, device=device)
         for global_start, global_end, spans in spans_list:
             pos = slice(global_start, global_end)
             student_chunk = chunk_slice(student_samples, spans, work_dtype)
-            shard_lse[pos] = torch.logsumexp(student_chunk, dim=-1)
+            shard_max[pos] = student_chunk.amax(dim=-1)
             if want_sampled:
                 gathered = torch.gather(student_chunk, dim=-1, index=local_sampled[pos, None]).squeeze(-1)
                 accum[-1, pos] = torch.where(in_shard[pos], gathered, torch.zeros_like(gathered))
-            if divergence == "jsd":
-                continue
-            # The student normalized over the shard alone: small terms, which keep the precision of float32.
-            student_lp = student_chunk - shard_lse[pos, None]
+            shifted = student_chunk - shard_max[pos, None]
+            weights = shifted.exp()
+            accum[0, pos] = weights.sum(dim=-1)
             if divergence == "forward":
                 teacher_chunk = chunk_slice(teacher_samples, spans, work_dtype)
                 teacher_probs = teacher_chunk.exp()
                 accum[1, pos] = teacher_probs.sum(dim=-1)
-                accum[2, pos] = (teacher_probs * student_lp).sum(dim=-1)
+                accum[2, pos] = (teacher_probs * shifted).sum(dim=-1)
                 accum[3, pos] = (teacher_probs * teacher_chunk).sum(dim=-1)
-            else:
-                accum[1, pos], accum[2, pos] = reverse_kl_shard_sums(
-                    student_lp, chunk_slice(teacher_samples, spans, work_dtype)
-                )
-        lse_max = shard_lse.clone()
+            elif divergence == "reverse":
+                teacher_chunk = chunk_slice(teacher_samples, spans, work_dtype)
+                accum[1, pos] = weights.mul_(shifted - teacher_chunk).sum(dim=-1)
+
+        # Move each shard's sums to the global maximum using only row scalars.
+        row_max = shard_max.clone()
         if tp_world > 1:
-            dist.all_reduce(lse_max, op=dist.ReduceOp.MAX, group=tp_group)
-        shard_log_share = shard_lse - lse_max
-        accum[0] = shard_log_share.exp()
+            dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=tp_group)
+        delta = shard_max - row_max
+        scale = delta.exp()
         if divergence == "forward":
-            accum[2] += accum[1] * shard_log_share
+            accum[2] += accum[1] * delta
         elif divergence == "reverse":
-            accum[2] *= accum[0]
-            accum[1] = accum[0] * accum[1] + shard_log_share * accum[2]
+            accum[1] = scale * (accum[1] + delta * accum[0])
+        accum[0] *= scale
         if tp_world > 1:
             dist.all_reduce(accum, op=dist.ReduceOp.SUM, group=tp_group)
-        log_share_sum = accum[0].log()
-        lse = lse_max + log_share_sum
-        sampled_lp = (accum[-1] - lse).detach() if want_sampled else first_student.new_zeros(0, dtype=work_dtype)
+        log_sum = accum[0].log()
+        sampled_lp = (
+            (accum[-1] - row_max - log_sum).detach() if want_sampled else first_student.new_zeros(0, dtype=work_dtype)
+        )
         if divergence == "forward":
             row_scale = accum[1]
-            values = accum[3] - accum[2] + row_scale * log_share_sum
+            values = accum[3] - accum[2] + row_scale * log_sum
         elif divergence == "reverse":
-            # The backward pass takes the student's log-probabilities from the rounded ``lse``, and ``values`` is the
-            # scale of its gradient. So ``values`` moves each shard's sums to that same ``lse``. With the unrounded
-            # ``log_share_sum`` the gradient has an error of the rounding of ``lse``, which grows with the logits.
-            lse_over_max = lse - lse_max
-            values = (-lse_over_max).exp() * (accum[1] - lse_over_max * accum[2])
+            values = accum[1] / accum[0] - log_sum
             row_scale = values
         else:
             # The mixture needs the student's probabilities over all shards, so it takes a second pass.
@@ -234,7 +218,7 @@ class ChunkedTokenDivergence(torch.autograd.Function):
             for global_start, global_end, spans in spans_list:
                 pos = slice(global_start, global_end)
                 teacher_chunk = chunk_slice(teacher_samples, spans, work_dtype)
-                student_lp = chunk_slice(student_samples, spans, work_dtype) - lse[pos, None]
+                student_lp = chunk_slice(student_samples, spans, work_dtype) - row_max[pos, None] - log_sum[pos, None]
                 mixture = torch.logaddexp(teacher_chunk + math.log(jsd_beta), student_lp + math.log1p(-jsd_beta))
                 student_total = (1.0 - jsd_beta) * (student_lp.exp() * (student_lp - mixture)).sum(dim=-1)
                 totals[0, pos] = (
@@ -245,7 +229,7 @@ class ChunkedTokenDivergence(torch.autograd.Function):
                 dist.all_reduce(totals, op=dist.ReduceOp.SUM, group=tp_group)
             values, row_scale = totals[0], totals[1]
 
-        ctx.save_for_backward(lse, row_scale, *student_samples, *teacher_samples)
+        ctx.save_for_backward(row_max, log_sum, row_scale, *student_samples, *teacher_samples)
         ctx.empty = False
         ctx.sample_count = sample_count
         ctx.spans_list = spans_list
@@ -264,15 +248,15 @@ class ChunkedTokenDivergence(torch.autograd.Function):
         if ctx.empty:
             return prefix + tuple(torch.zeros_like(sample) for sample in ctx.saved_tensors) + none_teachers
 
-        lse, row_scale = ctx.saved_tensors[:2]
-        student_samples = ctx.saved_tensors[2 : 2 + ctx.sample_count]
-        teacher_samples = ctx.saved_tensors[2 + ctx.sample_count :]
+        row_max, log_sum, row_scale = ctx.saved_tensors[:3]
+        student_samples = ctx.saved_tensors[3 : 3 + ctx.sample_count]
+        teacher_samples = ctx.saved_tensors[3 + ctx.sample_count :]
         grads = [torch.empty_like(sample) for sample in student_samples]
         for global_start, global_end, spans in ctx.spans_list:
             pos = slice(global_start, global_end)
             student_chunk = chunk_slice(student_samples, spans, ctx.work_dtype)
             teacher_chunk = chunk_slice(teacher_samples, spans, ctx.work_dtype)
-            student_lp = student_chunk - lse[pos, None]
+            student_lp = student_chunk - row_max[pos, None] - log_sum[pos, None]
             probs = student_lp.exp()
             if ctx.divergence == "forward":
                 chunk_grad = grad_output[pos, None] * (row_scale[pos, None] * probs - teacher_chunk.exp())
@@ -930,8 +914,8 @@ def distill_loss(
     global batch size, which yields the batch mean. The metrics stay
     unweighted: they describe every sample the step saw.
 
-    The loss is the sequence of the step functions above, for every setting of a distillation family. A recipe
-    whose method uses a part of the settings can write the same steps in its own hook.
+    The loss is the sequence of the step functions above, for every setting of a distillation family. An
+    algorithm that uses a part of the settings can write the same steps in its own hook.
     """
     student_rows = student_response_rows(args, batch, logits)
     settings = settings_from_args(args)

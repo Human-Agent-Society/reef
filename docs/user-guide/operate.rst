@@ -69,11 +69,21 @@ Read the runs, or one run with its newest 20 rounds:
    * - ``running``
      - The rounds go on. They also go on after a restart of control
    * - ``finished``
-     - A script of the recipe finished the run, or the deadline of its budget passed. ``reason`` says which
+     - A script of the recipe finished the run, or its deadline passed. ``reason`` says which
    * - ``stopped``
      - A person stopped the run
    * - ``failed``
-     - A round failed three times. ``reason`` says why
+     - A round failed three times. ``reason`` says why the last attempt failed, and ``attempts`` of the round why each
+       one did
+
+Read what the scripts of round 0 printed:
+
+.. code:: bash
+
+   reef recipe output demo RUN_ID 0 --url "$REEF_URL"
+
+``--attempt`` names an attempt that is not the newest one. Reef keeps the end of each output, for the newest 20 rounds
+(`reef recipe output <../reference/cli.rst#reef-recipe-output>`__).
 
 A scenario runs one recipe at a time: a second start answers 409 ``run_conflict``. To replace the recipe or its
 config, stop the run and start another one:
@@ -346,11 +356,19 @@ Then read ``reef recipe status demo`` and ``reef recipe status demo RUN_ID``:
      - Set ``reef.tokens``
    * - ``the evaluation service has no value of the secrets``
      - Set each named variable in the environment of the evaluation service, and restart it
+   * - ``src failed``, or a round with more than one entry in ``attempts``
+     - Read what the scripts printed: ``reef recipe output demo RUN_ID ROUND --attempt N``
    * - ``src failed``, with a connection error
      - The sandbox does not reach ``reef.recipe-api-url``. On Linux, Docker gives a container no
        ``host.docker.internal``
    * - An error of Harbor or of Docker
      - Check that the evaluation host runs Docker, or has the credentials of ``sandbox.tasks.provider``
+   * - ``src.secrets names``, and the run does not start
+     - The deployment sets ``sandbox.recipe-rounds``, and its rounds get no secrets (`Run each round in a one-time
+       sandbox <production.rst#run-each-round-in-a-one-time-sandbox>`__)
+   * - ``the round's image did not build``
+     - Read the end of the message, which is the output of ``docker build``. The build and the start of the sandbox get
+       15 minutes together
 
 A harness does not change
 ~~~~~~~~~~~~~~~~~~~~~~~~~

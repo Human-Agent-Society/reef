@@ -19,11 +19,8 @@ from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 from runtime.validate import validate_runtime, validate_training_walkthrough
 
-from reef.core.trajectory.rendering import trained_turns
 from reef.core.work.catalog import QUEUES
-from reef.core.work.samples import MadeSamples
 from reef.protocol.base import JsonValue
-from reef.protocol.samples import TrajectorySample
 
 DIRECTORY = Path(__file__).resolve().parent
 
@@ -128,7 +125,6 @@ def validate_messages(document: dict[str, JsonValue], registry: Registry) -> int
     definitions = cast(dict[str, dict[str, JsonValue]], document["$defs"])
     kinds = [kind for queue in QUEUES for kind in queue.kinds]
     parsed_count = 0
-    trajectory_count = 0
     for schema_name, field in (
         ("TaskMessage", "payload"),
         ("ResultMessage", "result"),
@@ -149,17 +145,11 @@ def validate_messages(document: dict[str, JsonValue], registry: Registry) -> int
             parsed = message.from_json(cast(dict, example[field]))
             if parsed.to_json() != example[field]:
                 raise ValueError(f"{schema_name} example for {name!r} is not a canonical serialized message")
-            if isinstance(parsed, MadeSamples):
-                for made_set in parsed.sets:
-                    for sample in made_set.samples:
-                        if isinstance(sample, TrajectorySample):
-                            trained_turns(sample.trajectory)
-                            trajectory_count += 1
             if validator.is_valid({"kind": name, field: "not an object"}):
                 raise ValueError(f"{schema_name} accepts a non-object {field} for {name!r}")
             for extra_field, extra_value in {
                 "unexpected": True,
-                "queue": "samples",
+                "queue": "training_jobs",
                 "lease": {"token": "example-opaque-lease-token"},
                 "payload_ref": {"uri": "s3://example-bucket/payload"},
             }.items():
@@ -175,8 +165,6 @@ def validate_messages(document: dict[str, JsonValue], registry: Registry) -> int
             if covered != {kind.kind for kind in kinds}:
                 raise ValueError("TaskMessage examples do not cover every registered kind family")
 
-    if not trajectory_count:
-        raise ValueError("make_samples result examples contain no trajectory to check for render preconditions")
     return parsed_count
 
 

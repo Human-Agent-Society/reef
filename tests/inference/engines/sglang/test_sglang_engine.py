@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import importlib.util
-import pickle
 import pkgutil
 import sys
 import types
@@ -16,7 +15,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from reef.core.weight_layout import ArtifactFormat
 from reef.inference.engines.sglang import engine as engine_module
 from reef.inference.engines.sglang import plugin as sglang_plugin
 from reef.inference.engines.sglang.config import SGLangSettings
@@ -27,7 +25,6 @@ from reef.inference.engines.sglang.plugin import (
     install_colocated_retract_offload,
     install_runtime_load_id_updates,
 )
-from reef.inference.remote.runtime import serving_engine_config
 
 
 @pytest.fixture
@@ -117,31 +114,6 @@ def test_disk_weight_update_does_not_implicitly_flush_kv_cache(engine) -> None:
             {"model_path": "/weights/v2", "flush_cache": False, "weight_version": "engine:2"},
         )
     ]
-
-
-@pytest.mark.unit
-def test_reef_engine_carries_lora_server_args_across_ray_process() -> None:
-    values = serving_engine_config(
-        "sglang",
-        model_path="model",
-        num_gpus=1,
-        tensor_parallel_size=1,
-        options={},
-        artifact_format=ArtifactFormat("adapter", 8, ("q_proj",)),
-        adapter_capacity=1,
-        prefix_sharing=False,
-        executor="auto",
-        executor_options={},
-        inference_timeout_s=300,
-        environ={},
-    )
-    config = pickle.loads(pickle.dumps(SGLangSettings(**values)))
-    engine = ReefSGLangEngine(config, 0)
-    assert engine.config.options["enable_lora"] is True
-    assert engine.config.options["lora_target_modules"] == ["q_proj"]
-    assert engine.config.options["max_lora_rank"] == 8
-    assert engine.config.options["max_loaded_loras"] == 1
-    assert engine.config.options["tokenizer_worker_num"] == 1
 
 
 @pytest.mark.unit

@@ -183,6 +183,30 @@ def test_kept_request_values_change_the_work_and_not_the_keys() -> None:
     assert kept == plain and kept.trajectory("b") == ("a", "b")
 
 
+def test_a_reader_that_keeps_its_request_values_links_a_call_with_a_value_too_deep_for_pickle() -> None:
+    """JSON can encode a deeper value than pickle can. Such a value has no name in ``RequestValues``, and it still has
+    a key, so ``conversations`` links its call."""
+    nested: dict[str, object] = {}
+    for _ in range(6000):
+        nested = {"a": nested}
+    function = {"name": "read", "arguments": nested}
+    reply = {"role": "assistant", "content": "ok"}
+    first = {"messages": [SYSTEM, USER], "response": {"choices": [{"message": reply}]}}
+    deep = {"role": "assistant", "content": None, "tool_calls": [{"id": "call", "function": function}]}
+    second = {"messages": [SYSTEM, USER, reply, deep], "response": {"choices": [{"message": reply}]}}
+    records = [
+        AgentRecord(name, "s", RequestType.INFERENCE, payload, float(index))
+        for index, (name, payload) in enumerate([("first", first), ("second", second)])
+    ]
+    (linked,) = conversations(records)
+    assert [record.agent_record_id for record in linked] == ["first", "second"]
+    values = RequestValues()
+    kept, plain = call_key(second, values), call_key(second)
+    assert kept is not None and plain is not None
+    assert kept.prefix_sha256 == plain.prefix_sha256
+    assert [name[2] for name in values.made] == [value_bytes(message) for message in (SYSTEM, USER, reply)]
+
+
 def test_a_retry_takes_the_place_of_the_call_with_the_same_request() -> None:
     assert trajectory_calls([("a", 2), ("b", 3), ("b-retry", 3), ("c", 5)]) == ("a", "b-retry", "c")
     assert trajectory_calls([("a", 2)]) == ("a",)

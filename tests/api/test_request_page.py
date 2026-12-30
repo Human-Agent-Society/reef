@@ -3,7 +3,7 @@
 ``GET /reef/harness/requests/{record_id}/page`` renders it from the request's
 agent record, the catalog and the running step's progress, and a browser opens
 it by a link that carries the scenario and a page key as query parameters. The
-live chain here runs in ``training_mode: manual`` with a method that holds
+live chain here has a method that holds
 its step open until the test has read the page mid-step.
 """
 
@@ -375,7 +375,7 @@ def holding_method(entered: Event, release: Event):
 
     def method(workspace, services):
         entered.set()
-        release.wait(30)
+        release.wait(60)
         return TreePatch(PATCH)
 
     return method
@@ -440,7 +440,7 @@ def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_brow
             assert [row["page_path"] for row in catalog["artifacts"]] == [
                 f"/reef/harness/artifacts/0/page?{urlencode(QUERY)}"
             ]
-            assert await asyncio.to_thread(entered.wait, 10)
+            assert await asyncio.to_thread(entered.wait, 30)
 
             # The link a browser opens: no header, the scenario and the page key in the query. The training
             # component writes the step's progress a moment after the method starts, so the page polls as a

@@ -13,7 +13,7 @@ import tarfile
 import threading
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, BinaryIO, Self
+from typing import Any, Self
 from urllib.parse import urlencode
 
 import httpx
@@ -37,11 +37,6 @@ HEALTH_TIMEOUT_S = 30
 #: pause of the engines themselves. Two health checks of ``HEALTH_TIMEOUT_S`` come before it.
 PAUSE_MARGIN_S = 300
 UPLOAD_STREAM_CHUNK_BYTES = 1024 * 1024
-
-
-def read_upload_chunks(upload: BinaryIO) -> Iterator[bytes]:
-    while chunk := upload.read(UPLOAD_STREAM_CHUNK_BYTES):
-        yield chunk
 
 
 class UploadAbortedError(ReefError):
@@ -234,15 +229,11 @@ class RemoteControl:
         route: str,
         *,
         payload: Mapping[str, Any] | None = None,
-        upload: BinaryIO | None = None,
-        upload_bytes: int = 0,
         upload_stream: Iterator[bytes] | None = None,
         query: Mapping[str, str] | None = None,
         timeout_s: float = CONTROL_TIMEOUT_S,
     ) -> Any:
-        """Send one control request with a JSON ``payload``, a sized ``upload``, or a chunked ``upload_stream``."""
-        if upload is not None and upload_stream is not None:
-            raise ValueError("pass either upload or upload_stream, not both")
+        """Send one control request with a JSON ``payload`` or a chunked ``upload_stream``."""
         headers = {"Authorization": f"Bearer {self.token}"}
         if self.owner_sequence is not None:
             headers[OWNER_SEQUENCE_HEADER] = str(self.owner_sequence)
@@ -250,9 +241,6 @@ class RemoteControl:
         if upload_stream is not None:
             content = upload_stream
             headers["Content-Type"] = "application/x-tar"
-        elif upload is not None:
-            content = read_upload_chunks(upload)
-            headers.update({"Content-Type": "application/x-tar", "Content-Length": str(upload_bytes)})
         elif payload is not None:
             content = json.dumps(payload).encode()
             headers["Content-Type"] = "application/json"

@@ -33,7 +33,7 @@ from reef.inference.chat_streaming import (
     StreamedToolCall,
     StreamingToolParser,
     argument_text,
-    sse_json_events,
+    sse_json_event_batches,
     stream_error_frame,
 )
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
@@ -221,8 +221,7 @@ class SGLangStreamingToolParser(StreamingToolParser):
 class NativeStreamCapture:
     """Accumulate the disjoint incremental events of one SGLang stream into its complete native response.
 
-    ``text_fragments`` starts empty. Assigning a string to ``text`` replaces the fragments with that string as
-    their seed, or clears them for an empty string. Each later event appends its nonempty text delta.
+    ``text_fragments`` starts empty. Each event appends its nonempty text delta.
     Reading ``text`` joins the fragments. ``output_ids`` joins the events' output token IDs.
     ``meta`` holds each list field of ``_LIST_META_KEYS`` joined over the events in order, and the newest value of
     every other ``meta_info`` field. ``last_output_logprobs`` holds the newest event's own
@@ -257,12 +256,6 @@ class NativeStreamCapture:
     def text(self) -> str:
         """The text received so far."""
         return "".join(self.text_fragments)
-
-    @text.setter
-    def text(self, value: str) -> None:
-        if not isinstance(value, str):
-            raise TypeError("capture text must be a string")
-        self.text_fragments = [value] if value else []
 
     def accept(self, event: Mapping[str, Any]) -> str:
         meta = event.get("meta_info")
@@ -380,10 +373,13 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
         # SGLang's disjoint incremental output mode.
         call.sampling_params.setdefault("stream_interval", 1)
         native_payload = self.client.payload(call.request, call.prompt_ids, call.sampling_params, stream=True)
-        upstream = await HttpInferenceHandler.inference_stream(self, artifact, SGLANG_GENERATE_PATH, native_payload)
         chat_id, message_id, created = stream_ids()
+        # The OpenAI writer encodes the model's name when it is made, which can fail: make it before a stream is open.
+        # The Anthropic writer encodes the name in its first frame, so that failure comes after the stream is open.
+        writer = self._stream_writer(call, chat_id, message_id, created)
+        upstream = await HttpInferenceHandler.inference_stream(self, artifact, SGLANG_GENERATE_PATH, native_payload)
         parser = SGLangStreamingToolParser(call.tool_parser) if call.tool_parser is not None else None
-        relay = ChatStreamRelay(self._stream_writer(call, chat_id, message_id, created), parser)
+        relay = ChatStreamRelay(writer, parser)
 
         async def chunks() -> AsyncIterator[bytes]:
             # ``stream`` is bound below, before the first chunk is pulled; the
@@ -420,19 +416,31 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
         try:
             for frame in relay.writer.start():
                 yield frame
-            async for native_event in sse_json_events(upstream.chunks):
-                delta = capture.accept(native_event)
-                for kind, value in reasoning.feed(delta):
-                    for frame in relay.piece(kind, value):
-                        yield frame
-                if wants_logprobs and capture.last_output_logprobs:
-                    token_ids, log_probs = output_tensors({"output_token_logprobs": capture.last_output_logprobs})
-                    if self._token_logprob_cache_ready(token_ids):
-                        decoded_logprobs = self._openai_logprobs(token_ids, log_probs)
-                    else:
-                        decoded_logprobs = await asyncio.to_thread(self._openai_logprobs, token_ids, log_probs)
-                    for frame in relay.writer.logprobs(decoded_logprobs):
-                        yield frame
+            # The frames of the events that arrived in one chunk leave in one chunk: an engine that is ahead of
+            # this relay costs one write for each chunk, not one for each token.
+            async for native_events in sse_json_event_batches(upstream.chunks):
+                frames: list[bytes] = []
+                try:
+                    for native_event in native_events:
+                        delta = capture.accept(native_event)
+                        for kind, value in reasoning.feed(delta):
+                            frames.extend(relay.piece(kind, value))
+                        if wants_logprobs and capture.last_output_logprobs:
+                            token_ids, log_probs = output_tensors(
+                                {"output_token_logprobs": capture.last_output_logprobs}
+                            )
+                            if self._token_logprob_cache_ready(token_ids):
+                                decoded_logprobs = self._openai_logprobs(token_ids, log_probs)
+                            else:
+                                decoded_logprobs = await asyncio.to_thread(self._openai_logprobs, token_ids, log_probs)
+                            frames.extend(relay.writer.logprobs(decoded_logprobs))
+                except Exception:
+                    # The client gets what the events before the failed one gave.
+                    if frames:
+                        yield b"".join(frames)
+                    raise
+                if frames:
+                    yield b"".join(frames)
             for kind, value in reasoning.finish():
                 for frame in relay.piece(kind, value):
                     yield frame

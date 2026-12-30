@@ -14,7 +14,7 @@ appends each record as its record item and reads the record items that ``s`` mad
 
 Another scenario ``t`` of ``o`` uses a record item ``i`` whose ``scenarios`` names ``t``. A trainer of ``t`` reads it from
 the data store as ``copied_record(i, t)``, with the record ID ``i.item_id``, and each reference ``x`` of ``i`` becomes
-``<origin>/x`` (``used_records``). Nothing is stored in ``t``, so when ``i`` leaves ``t``, the read stops
+``<origin>/x`` (``used_records_named``). Nothing is stored in ``t``, so when ``i`` leaves ``t``, the read stops
 giving it (RFC #1219).
 
 An evaluation of ``s`` keeps each model call of its rollouts as an evaluation call: a record item of ``o`` whose
@@ -61,7 +61,7 @@ from reef.storage.data.store import DataStore
 from reef.storage.scenario.observer import RecordObserver, notify_accepted
 from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore, StoredRecord
 
-#: The most record items that one ``used_records`` call reads, and that a read by ID reads at once.
+#: The most record items that a read by ID reads at once.
 RECORD_PAGE_SIZE = 256
 #: The calls of a run's session whose bodies ``run_session_trajectories`` holds at a time. Each body holds the whole
 #: conversation of its call.
@@ -349,22 +349,6 @@ def origin_of(item: StoredItem) -> str:
     return item.metadata["origin"]["scenario"]
 
 
-def used_records(
-    data: DataStore, owner: str, scenario: str, *, after_sequence: int = 0, limit: int = RECORD_PAGE_SIZE
-) -> tuple[int, tuple[AgentRecord, ...]]:
-    """The next record items of ``owner`` that another scenario made and that ``scenario`` uses, read as records of
-    ``scenario`` (``copied_record``), with the cursor of the next call. The cursor is a use sequence. It moves past the
-    scenario's own record items too, so a later call does not read them again."""
-    newest = data.uses.last_sequence(owner, scenario)
-    uses = data.uses.page(
-        owner, scenario, kinds=("record",), after=after_sequence, limit=limit, excluding_origin=scenario
-    )
-    records = tuple(read_as(use.item, scenario) for use in uses)
-    if len(uses) == limit:
-        return uses[-1].sequence, records
-    return max(newest, uses[-1].sequence if uses else after_sequence), records
-
-
 def used_record(data: DataStore, owner: str, scenario: str, record_id: str) -> AgentRecord | None:
     """The record ``record_id`` when it names a record item of another scenario that ``scenario`` uses, else None."""
     return used_records_named(data, owner, scenario, [record_id]).get(record_id)
@@ -381,19 +365,6 @@ def used_records_named(
         for item in data.read_many(owner, batch)
         if item.kind == "record" and scenario in item.scenarios and origin_of(item) != scenario
     }
-
-
-def scenario_records_named(
-    records: RecordStore, data: DataStore, owner: str, scenario: str, record_ids: Sequence[str]
-) -> dict[str, AgentRecord]:
-    """Each record of ``record_ids`` that ``scenario`` holds now, by ID: a record of the scenario
-    (``RecordStore.read_many``), else a record item of another scenario that the scenario uses
-    (``used_records_named``)."""
-    found = records.read_many(scenario, record_ids)
-    others = [record_id for record_id in record_ids if record_id not in found]
-    if not others:
-        return found
-    return {**found, **used_records_named(data, owner, scenario, others)}
 
 
 def read_as(item: StoredItem, scenario: str) -> AgentRecord:
@@ -517,7 +488,7 @@ class ItemRecordStore(RecordStore):
 
     def records_filter(self, request_type: RequestType | None) -> ItemFilter:
         """The record items that the scenario made and uses, only those of ``request_type`` when it is given: the
-        items of ``page``, ``count``, ``has_records`` and ``last_sequence``."""
+        items of ``page``, ``count`` and ``last_sequence``."""
         return ItemFilter(
             kind="record",
             scenario=self.scenario,
@@ -541,7 +512,12 @@ class ItemRecordStore(RecordStore):
     def append_result(self, item: AgentRecord) -> AppendResult:
         return self.append_many([item])[0]
 
-    def append_many(self, items: Sequence[AgentRecord]) -> tuple[AppendResult, ...]:
+    def create_new(
+        self, items: Sequence[AgentRecord], *, notifies: bool
+    ) -> tuple[dict[str, AgentRecord], dict[str, StoredItem]]:
+        """Store the records of ``items`` that the scenario does not hold in one write, and with ``notifies`` give
+        them to the observers. Return the first of ``items`` with each record ID, and for each such ID the item that
+        the data store holds now, which says whether this write stored it."""
         if any(item.scenario != self.scenario for item in items):
             raise ValueError(f"the records of this store belong to scenario {self.scenario!r}")
         # A batch can give one record twice: the later one is a retry of the first.
@@ -556,8 +532,33 @@ class ItemRecordStore(RecordStore):
             )
         except ItemConflictError as error:
             raise RecordConflictError(str(error)) from error
-        stored = dict(zip(first, created, strict=True))
-        retry_ids = [result.item_id for result in created if not result.inserted]
+        if notifies:
+            # Before any read of the retried records: the items are stored now, also when such a read fails.
+            notify_accepted(
+                self.observers,
+                [AppendResult(item, True) for item, new in zip(first.values(), created, strict=True) if new.inserted],
+            )
+        return first, dict(zip(first, created, strict=True))
+
+    def store_new(self, items: Sequence[AgentRecord]) -> tuple[AppendResult | None, ...]:
+        """Store the records of ``items`` that the scenario does not hold in one write. Return
+        ``AppendResult(item, True)`` for each item that this write stored, and None for each other one: the scenario
+        held a record of its ID, or an earlier item has it. It reads no stored record, so a retry gets no receipt
+        here; ``append_many`` gives it one.
+
+        It does not give the stored records to the observers. Its caller does, with ``notify_accepted``, once it
+        kept the answers: the records can be those of several calls, and an interruption of an observer must not
+        cost another call its answer (``ItemScenarioStorage.append_record``)."""
+        _, stored = self.create_new(items, notifies=False)
+        results: list[AppendResult | None] = []
+        for item in items:
+            result = stored.pop(item.agent_record_id, None)
+            results.append(AppendResult(item, True) if result is not None and result.inserted else None)
+        return tuple(results)
+
+    def append_many(self, items: Sequence[AgentRecord]) -> tuple[AppendResult, ...]:
+        first, stored = self.create_new(items, notifies=True)
+        retry_ids = [result.item_id for result in stored.values() if not result.inserted]
         retried = (
             {item.item_id: self.record(item) for item in self.data.read_many(self.owner, retry_ids)}
             if retry_ids
@@ -571,7 +572,6 @@ class ItemRecordStore(RecordStore):
             else:
                 receipt = retried.get(f"{self.scenario}/{item.agent_record_id}", first[item.agent_record_id])
                 results.append(AppendResult(receipt, False))
-        notify_accepted(self.observers, results)
         return tuple(results)
 
     def existing_receipt(self, item: AgentRecord) -> AgentRecord | None:
@@ -621,15 +621,6 @@ class ItemRecordStore(RecordStore):
         if scenario != self.scenario:
             return 0
         return self.data.count(self.owner, self.records_filter(request_type), after=after_sequence)
-
-    def has_records(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> bool:
-        if scenario != self.scenario:
-            return False
-        return bool(
-            self.data.query(
-                self.owner, self.records_filter(request_type), after=after_sequence, limit=1, content=False
-            )
-        )
 
     def last_sequence(self, scenario: str) -> int:
         if scenario != self.scenario:
@@ -722,9 +713,7 @@ __all__ = [
     "run_call_summary",
     "run_session_calls",
     "run_session_trajectories",
-    "scenario_records_named",
     "stored_evaluation_call",
     "used_record",
-    "used_records",
     "used_records_named",
 ]

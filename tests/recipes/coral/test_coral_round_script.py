@@ -16,7 +16,6 @@ from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round, set_plan_sizes
 from tests.support.stale_samples import StaleSampleTests
 
-from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.training.job_data import JobData, trajectory_groups
 from reef.train.entropic_advantages import comparison_set_advantages
@@ -310,20 +309,6 @@ def test_an_attempt_whose_calls_have_different_tools_is_left_and_its_group_takes
 
     job = reef.wait_for_job()
     assert sorted(trajectory_reward(sample) for sample in job.samples) == [0.1, 0.4, 0.9]
-
-
-@pytest.mark.unit
-def test_the_recipe_directory_reads_as_reef_reads_it() -> None:
-    manifest = read_recipe_manifest(RECIPE)
-    assert (manifest.name, manifest.target, str(manifest.src.entry), manifest.tests) == (
-        "coral",
-        "weights",
-        "src/run.py",
-        None,
-    )
-    assert manifest.permissions.actions == frozenset({"register_set", "train"})
-    assert manifest.permissions.objectives == ("tttd",)
-    assert (manifest.config["group_size"], manifest.config["job_samples"]) == (4, 4)
 
 
 class TestStaleSamples(StaleSampleTests):

@@ -8,9 +8,7 @@ import pytest
 
 from reef.core.messages import EmptyMessage, Message, read_text
 from reef.core.work import catalog
-from reef.core.work import samples as sample_queues
 from reef.core.work.queue import QueueContract, WorkItem, WorkKind
-from reef.protocol import samples
 from reef.protocol.base import JsonValue, MessageError
 
 
@@ -80,40 +78,6 @@ def test_a_contract_refuses_a_wrong_kind_a_wrong_payload_type_and_a_malformed_pa
         JOB.payload_of(stored("job:slime", {}))
     with pytest.raises(MessageError, match=re.escape("is not a 'job:{component}' item")):
         JOB.payload_of(stored("check:slime", {"backend": "slime"}))
-
-
-@pytest.mark.unit
-def test_sample_work_and_job_data_share_the_protocol() -> None:
-    stored = {
-        "sets": [
-            {
-                "set_id": "s",
-                "status": "ready",
-                "samples": [
-                    {
-                        "kind": "task",
-                        "task_path": "tasks/a",
-                        "source_agent_record_ids": ["s"],
-                        "metadata": {},
-                        "files": None,
-                    }
-                ],
-            }
-        ]
-    }
-    made = sample_queues.MadeSamples.from_json(stored)
-    assert isinstance(made.sets[0].samples[0], samples.TaskSample)
-    assert made.to_json() == stored
-
-
-@pytest.mark.unit
-def test_sample_messages_refuse_invalid_direct_construction() -> None:
-    with pytest.raises(MessageError, match="attempt"):
-        sample_queues.SelectionProgress(0, 2, 1, 3.0)
-    with pytest.raises(MessageError, match="generation"):
-        sample_queues.GeneratedTasks(-1, True, "")
-    with pytest.raises(MessageError, match="record IDs"):
-        sample_queues.SetToMake("s", "trajectory", ("", "s"))
 
 
 @pytest.mark.unit

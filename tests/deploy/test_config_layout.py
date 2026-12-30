@@ -307,6 +307,14 @@ def named_model(name, **entry):
         (named_model("judge", url="http://u", token="t"), "inference.models.judge"),
         (named_model("judge", url="http://u", **{"timeout-s": 0}), "inference.models.judge"),
         (named_model("judge", url="http://u", **{"timeout-s": float("inf")}), "inference.models.judge"),
+        (
+            {"sandbox": {"recipe-rounds": {"provider": "none"}}},
+            "sandbox.recipe-rounds.provider none does not start a sandbox for each round",
+        ),
+        (
+            {"sandbox": {"recipe-rounds": {"provider": "e2b"}}},
+            "sandbox.recipe-rounds needs e2b_template: an image with Docker and Harbor",
+        ),
         ({"harness": {"multimodal": {"preset": "nope"}}}, "harness.multimodal.preset must be one of"),
         ({"harness": {"multimodal": {"url": "gw.example"}}}, "harness.multimodal.url must be an absolute http"),
     ],
@@ -450,6 +458,7 @@ def test_the_sandbox_section_reaches_the_service_settings(tmp_path):
             "tasks": {"provider": "e2b"},
             "harness-runs": {"provider": "host", "egress_hosts": ["api.e2b.dev"]},
             "harness-agent": {"provider": "none"},
+            "recipe-rounds": {"provider": "e2b", "e2b_template": "reef-recipe-round"},
         },
     }
     resolved, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
@@ -457,6 +466,7 @@ def test_the_sandbox_section_reaches_the_service_settings(tmp_path):
     assert settings.task_sandbox_provider == "e2b"
     assert settings.harness_run_sandbox == {"provider": "host", "egress_hosts": ["api.e2b.dev"]}
     assert settings.harness_agent_sandbox == {"provider": "none"}
+    assert settings.recipe_round_sandbox == {"provider": "e2b", "e2b_template": "reef-recipe-round"}
     provider = {"inference": {"upstream-url": "http://localhost:8000"}}
     defaults = service_config_from_mapping(
         orchestrator.resolve_deployment_config(provider, None, tmp_path / "c.yaml")[0]
@@ -466,6 +476,7 @@ def test_the_sandbox_section_reaches_the_service_settings(tmp_path):
         {},
         None,
     )
+    assert defaults.recipe_round_sandbox is None
 
 
 @pytest.mark.parametrize(

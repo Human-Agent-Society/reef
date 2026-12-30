@@ -191,17 +191,17 @@ def job_json(item: WorkItem) -> dict[str, JsonValue]:
       gives it, with its ``changed_parts``. A progress entry that another release of Reef wrote in another form
       is left out: such a job reads as failed (``JobQueueComponent.status``).
     - ``result``: ``{"state": "finished", "metrics": {...}}`` once the job finished, else None.
-    - ``parameters``: the job's parameters, a JSON object: the recipe's parameters for the kind of the job's
+    - ``parameters``: the job's parameters, a JSON object: the backend's defaults for the kind of the job's
       samples, with the request's parameters merged in. They hold the training ``method`` and the
-      ``scheduling`` when the recipe or the request gives them.
+      ``scheduling`` when one of the two gives them.
     - ``sources``: selected inputs and their counts at admission, when known. Sources may overlap.
-      Automatic jobs have no explicit selection.
+      A job without a selection has none.
     - ``sample_count``: the number of samples in the job's data, an integer from 0.
     - ``sample_kind``: ``"trajectory"`` or ``"task"``, the kind of the job's samples, which one job never mixes;
       None for data with no sample.
     - ``request``: ``{id, text, parameters}`` of the training request (``POST /reef/train``) that the job
       trains, where ``parameters`` is the JSON object that the request gave, ``{}`` when it gave none; None for
-      a job that the training mode ``auto`` made without a request.
+      a job that an older Reef made without a request.
     - ``train_from_artifact_id``: the artifact that the job started from.
     - ``created_at``, ``started_at`` and ``ended_at``: ISO 8601 UTC times of the item, when control added the job,
       when a worker first took it, and when it finished or failed. ``started_at`` is None until a worker takes the
@@ -544,7 +544,7 @@ class JobExperimentRecorder(ExperimentTracker):
     job (its submission, its checkpoints and its end) records the same run, so a write after the first changes
     nothing.
 
-    Purpose: the dispatcher of control wraps its tracker in it when the recipe trains with a training component.
+    Purpose: the dispatcher of control wraps its tracker in it when the deployment has a training component.
     The tracker reports from control's report thread (``ExperimentReportQueue``), after each commit lands. The
     run is open in this process, so its URL is the one that the run gives; the job listing of any service reads
     it from the item (``job_json``).

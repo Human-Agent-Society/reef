@@ -118,6 +118,17 @@ class ScenarioTrainingRequests:
             self.mark_failed(request_id, REQUEST_CANCELLED_ERROR)
         return item
 
+    def cancel_all(self, error: str) -> int:
+        """End every queued request with ``error``; return how many this call ended. Control's cleanup of a deleted
+        scenario calls it (``DeletedScenarioCleanup``): no trainer is left to consume a request, so its item would
+        stay queued for good, and the sweep of ended items would never delete it."""
+        ended = 0
+        # One cancel for each request, as in ``cancel_scenario_jobs``: a remote queue then cancels only the item read.
+        for item in self.queued_items():
+            changed = self.queue.cancel(TRAINING_REQUESTS_QUEUE, item.id, error)
+            ended += changed is not None and changed.cancelled
+        return ended
+
     def cancel_unrecorded_jobs(self, request_id: str, error: str, recorded: Collection[str]) -> None:
         """Cancel each job of the request ``request_id`` that has not ended and whose ID is not in ``recorded``, the
         running jobs that the scenario's trainers committed; the job fails with ``error``."""

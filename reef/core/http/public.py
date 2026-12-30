@@ -133,6 +133,7 @@ ROUTES = MappingProxyType(
         "recipe_runs.post_start": PublicRoute("POST", RECIPE_RUNS, access="manage"),
         "recipe_runs.get_runs": PublicRoute("GET", RECIPE_RUNS, access="read"),
         "recipe_runs.get_run": PublicRoute("GET", RECIPE_RUNS + "/{run_id}", access="read"),
+        "recipe_runs.get_output": PublicRoute("GET", RECIPE_RUNS + "/{run_id}/rounds/{round}/output", access="read"),
         "recipe_runs.post_stop": PublicRoute("POST", RECIPE_RUNS + "/{run_id}/stop", access="manage"),
         "recipe_rounds.get_round": PublicRoute("GET", ROUND + "/round", access="read", credentials=ROUND_SCRIPT),
         "recipe_rounds.get_state_keys": PublicRoute("GET", ROUND_STATE, access="read", credentials=ROUND_SCRIPT),
@@ -251,14 +252,6 @@ ROUTES = MappingProxyType(
         ),
         "system.get_status": PublicRoute("GET", "/reef/status", access="read"),
         "tasks.get_tasks": PublicRoute("GET", "/reef/scenarios/{scenario}/tasks", access="read"),
-        "tasks.get_record_reads": PublicRoute("GET", "/reef/scenarios/{scenario}/record-reads", access="read"),
-        "tasks.get_task_store": PublicRoute("GET", "/reef/scenarios/{scenario}/task-store", access="read"),
-        "tasks.get_store_documents": PublicRoute(
-            "GET", "/reef/scenarios/{scenario}/task-store/documents", access="read"
-        ),
-        "tasks.get_state_documents": PublicRoute(
-            "GET", "/reef/scenarios/{scenario}/task-store/state-documents", access="read"
-        ),
         "inference.post_chat_completions": PublicRoute(
             "POST", "/v1/chat/completions", access="use", scenario_header=True, credentials=CLIENT_ROUTE
         ),

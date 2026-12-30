@@ -89,8 +89,6 @@ def test_an_older_row_without_the_rewards_mapping_still_scores() -> None:
 
 
 def test_the_scorer_resolves_from_its_class_reference() -> None:
-    scorer = TaskScorer.from_setting(
-        "reef.plugins.evaluation:VerifierRewardScorer", setting="evolution.evaluation.scorer"
-    )
+    scorer = TaskScorer.from_setting("reef.plugins.evaluation:VerifierRewardScorer", setting="evaluation.scorer")
     assert isinstance(scorer, VerifierRewardScorer)
     assert scorer.score(TASK, task_run(verifier({"reward": 0.5}))) == 0.5

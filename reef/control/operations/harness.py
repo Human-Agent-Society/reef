@@ -270,8 +270,8 @@ def harness_request_progress(dispatcher: Dispatcher, scenario_name: str, record_
                 "activity": [],
             }
         progress = step_progress(scenario)
-        reserved = files_trainer(scenario).pending_job_data
-        consumed = reserved is not None and reserved.request is not None and reserved.request.id == record_id
+        reserved = files_trainer(scenario).pending_request
+        consumed = reserved is not None and reserved.id == record_id
         state = request_state(view, progress, consumed)
         mine = progress if progress is not None and progress.request_id == record_id else None
         return {
@@ -379,10 +379,10 @@ def step_progress(scenario: Scenario) -> JobProgress | None:
 
 
 def running_request_id(scenario: Scenario) -> str | None:
-    """The id of the request the scenario's step is running: the reserved job data's, else the step's progress."""
-    reserved = files_trainer(scenario).pending_job_data
-    if reserved is not None and reserved.request is not None:
-        return str(reserved.request.id)
+    """The id of the request the scenario's step is running: the reserved one, else the step's progress."""
+    reserved = files_trainer(scenario).pending_request
+    if reserved is not None:
+        return reserved.id
     progress = step_progress(scenario)
     return None if progress is None or progress.request_id is None else str(progress.request_id)
 

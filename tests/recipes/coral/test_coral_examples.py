@@ -3,7 +3,6 @@ the recipe, and ``run_coral.py`` connects the adapter to a stand-in CORAL. The t
 
 from __future__ import annotations
 
-import json
 import runpy
 import shutil
 import sys
@@ -17,7 +16,6 @@ from tests.support.config_helpers import load_deployment
 from recipes.beta.coral.examples.adapter.middleware import ReefGatewayMiddleware
 from recipes.beta.coral.examples.adapter.watcher import AttemptWatcher
 from reef.config.parsing import service_config_from_mapping
-from reef.core.recipe_rounds.manifest import read_recipe_manifest
 
 CORAL = Path(__file__).resolve().parents[3] / "recipes" / "beta" / "coral"
 EXAMPLES = CORAL / "examples"
@@ -32,18 +30,6 @@ def test_the_deployment_keeps_recipe_directories_and_gives_the_rounds_its_addres
     assert settings.recipe_api_url == "http://host.docker.internal:8900"
     assert settings.training_backend == "slime"
     assert settings.inference_profiles["default"]["options"]["router-host"] == "127.0.0.1"
-
-
-@pytest.mark.unit
-def test_the_run_config_trains_one_job_of_the_manifest_in_one_step() -> None:
-    config = read_recipe_manifest(CORAL / "recipe").config
-    run_config = json.loads((EXAMPLES / "config.json").read_text(encoding="utf-8"))
-    assert set(run_config) == {"job_parameters"}
-    options = run_config["job_parameters"]["options"]
-    assert options["global-batch-size"] == config["job_samples"]
-    assert options["n-samples-per-prompt"] == config["group_size"]
-    assert options["rollout-batch-size"] == config["job_samples"] // config["group_size"]
-    assert options["kl-coef"] > 0
 
 
 @pytest.mark.unit

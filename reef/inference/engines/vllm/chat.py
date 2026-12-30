@@ -35,7 +35,7 @@ from reef.inference.chat_streaming import (
     ChatStreamRelay,
     StreamedToolCall,
     StreamingToolParser,
-    sse_json_events,
+    sse_json_event_batches,
     stream_error_frame,
 )
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
@@ -44,6 +44,8 @@ from reef.inference.types import EngineAnswerError, InferenceArtifact, Inference
 VLLM_GENERATE_PATH = "/inference/v1/generate"
 #: Maximum token window kept after the last non-whitespace anchor in ``IncrementalTokenDecoder``.
 MAX_DECODE_WINDOW_TOKENS = 64
+# The most tokens of one chunk that ``relay_stream`` decodes on the event loop, so that a large chunk does not hold it.
+MAX_INLINE_DECODE_TOKENS = 16
 
 
 def require_full_distribution_sampling(sampling: Mapping[str, Any]) -> None:
@@ -258,56 +260,70 @@ class IncrementalTokenDecoder:
         self.prefix_text = ""
 
     def push(self, new_ids: Sequence[int]) -> str:
-        """Append ``new_ids`` and return the newly completed text delta."""
+        """Append ``new_ids`` and return the newly completed text delta. It waits for ``lock``."""
+        with self.lock:
+            return self.push_locked(new_ids)
+
+    def push_now(self, new_ids: Sequence[int]) -> str | None:
+        """As ``push`` when no other thread holds ``lock`` and the decode is short. Otherwise return None and change
+        nothing. The window outgrows its limit while its text does not end in a complete character."""
+        if len(self.token_ids) - self.tail_offset > MAX_DECODE_WINDOW_TOKENS or not self.lock.acquire(blocking=False):
+            return None
+        try:
+            return self.push_locked(new_ids)
+        finally:
+            self.lock.release()
+
+    def push_locked(self, new_ids: Sequence[int]) -> str:
+        """``push`` for a caller that holds ``lock``."""
         if not new_ids:
             return ""
         self.token_ids.extend(new_ids)
-        with self.lock:
-            if self.anchor_id is None:
-                decode_ids = self.token_ids[self.prefix_offset :]
-            else:
-                decode_ids = [self.anchor_id, *self.token_ids[self.tail_offset :]]
-            window = self.tokenizer.decode(decode_ids, skip_special_tokens=True)
-            if window.endswith("\ufffd") or not window.startswith(self.prefix_text):
-                return ""
-            delta = window[len(self.prefix_text) :]
-            last_index = len(self.token_ids) - 1
-            if self.anchor_id is None or last_index > self.prefix_offset:
-                anchor = self.tokenizer.decode(self.token_ids[last_index:], skip_special_tokens=True)
-                if anchor.strip() and "\ufffd" not in anchor:
-                    self.prefix_offset = last_index
-                    self.tail_offset = last_index + 1
-                    self.anchor_id = self.token_ids[last_index]
-                    self.anchor_text = anchor
-                    self.prefix_text = anchor
-                    return delta
-            self.prefix_text = window
-            if len(self.token_ids) - self.tail_offset > MAX_DECODE_WINDOW_TOKENS:
-                base = len(self.token_ids) - (MAX_DECODE_WINDOW_TOKENS // 2)
-                for new_tail in range(max(self.tail_offset + 1, base), min(len(self.token_ids), base + 8)):
-                    if self.anchor_id is None:
-                        if new_tail <= self.prefix_offset:
-                            continue
-                        candidate = self.tokenizer.decode(self.token_ids[new_tail:], skip_special_tokens=True)
-                        # An empty window, such as a run of bare leading spaces, trims to an empty suffix.
-                        if (candidate or not window) and "\ufffd" not in candidate and window.endswith(candidate):
-                            self.prefix_offset = new_tail
-                            self.tail_offset = new_tail
-                            self.prefix_text = candidate
-                            break
-                    else:
-                        candidate = self.tokenizer.decode(
-                            [self.anchor_id, *self.token_ids[new_tail:]], skip_special_tokens=True
-                        )
-                        tail_text = candidate[len(self.anchor_text) :]
-                        if (
-                            "\ufffd" not in candidate
-                            and candidate.startswith(self.anchor_text)
-                            and window.endswith(tail_text)
-                        ):
-                            self.tail_offset = new_tail
-                            self.prefix_text = candidate
-                            break
+        if self.anchor_id is None:
+            decode_ids = self.token_ids[self.prefix_offset :]
+        else:
+            decode_ids = [self.anchor_id, *self.token_ids[self.tail_offset :]]
+        window = self.tokenizer.decode(decode_ids, skip_special_tokens=True)
+        if window.endswith("\ufffd") or not window.startswith(self.prefix_text):
+            return ""
+        delta = window[len(self.prefix_text) :]
+        last_index = len(self.token_ids) - 1
+        if self.anchor_id is None or last_index > self.prefix_offset:
+            anchor = self.tokenizer.decode(self.token_ids[last_index:], skip_special_tokens=True)
+            if anchor.strip() and "\ufffd" not in anchor:
+                self.prefix_offset = last_index
+                self.tail_offset = last_index + 1
+                self.anchor_id = self.token_ids[last_index]
+                self.anchor_text = anchor
+                self.prefix_text = anchor
+                return delta
+        self.prefix_text = window
+        if len(self.token_ids) - self.tail_offset > MAX_DECODE_WINDOW_TOKENS:
+            base = len(self.token_ids) - (MAX_DECODE_WINDOW_TOKENS // 2)
+            for new_tail in range(max(self.tail_offset + 1, base), min(len(self.token_ids), base + 8)):
+                if self.anchor_id is None:
+                    if new_tail <= self.prefix_offset:
+                        continue
+                    candidate = self.tokenizer.decode(self.token_ids[new_tail:], skip_special_tokens=True)
+                    # An empty window, such as a run of bare leading spaces, trims to an empty suffix.
+                    if (candidate or not window) and "\ufffd" not in candidate and window.endswith(candidate):
+                        self.prefix_offset = new_tail
+                        self.tail_offset = new_tail
+                        self.prefix_text = candidate
+                        break
+                else:
+                    candidate = self.tokenizer.decode(
+                        [self.anchor_id, *self.token_ids[new_tail:]], skip_special_tokens=True
+                    )
+                    tail_text = candidate[len(self.anchor_text) :]
+                    if (
+                        "\ufffd" not in candidate
+                        and candidate.startswith(self.anchor_text)
+                        and window.endswith(tail_text)
+                    ):
+                        self.tail_offset = new_tail
+                        self.prefix_text = candidate
+                        break
         return delta
 
 
@@ -467,12 +483,15 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
         self._validate_stream_path(path)
         call = await asyncio.to_thread(self._chat_call, path, payload)
         native_payload = self.client.payload(call.request, call.prompt_ids, call.sampling_params, stream=True)
+        chat_id, message_id, created = stream_ids()
+        # The OpenAI writer encodes the model's name when it is made, which can fail: make it before a stream is open.
+        # The Anthropic writer encodes the name in its first frame, so that failure comes after the stream is open.
+        writer = self._stream_writer(call, chat_id, message_id, created)
         upstream = await HttpInferenceHandler.inference_stream(
             self, artifact, self.client.generate_path, native_payload
         )
-        chat_id, message_id, created = stream_ids()
         parser = DeferredStreamingToolParser() if call.tool_parser is not None else None
-        relay = ChatStreamRelay(self._stream_writer(call, chat_id, message_id, created), parser)
+        relay = ChatStreamRelay(writer, parser)
 
         async def chunks() -> AsyncIterator[bytes]:
             # ``stream`` is bound below, before the first chunk is pulled; the
@@ -511,6 +530,24 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
             decoded_logprobs = self._openai_logprobs(new_ids, new_logprobs) if wants_logprobs and new_ids else None
             return delta, decoded_logprobs
 
+        def decode_steps(
+            accepted: list[tuple[list[int], list[float]]], decoded: list[tuple[str, list[dict[str, Any]] | None]]
+        ) -> None:
+            """Add to ``decoded`` what ``decode_step`` gives for each of ``accepted``, in order. When one raises,
+            ``decoded`` holds those before it."""
+            for new_ids, new_logprobs in accepted:
+                decoded.append(decode_step(new_ids, new_logprobs))
+
+        def decode_steps_now(
+            accepted: list[tuple[list[int], list[float]]], decoded: list[tuple[str, list[dict[str, Any]] | None]]
+        ) -> None:
+            """As ``decode_steps`` without log probabilities, up to the first event that ``push_now`` refuses."""
+            for new_ids, _ in accepted:
+                delta = decoder.push_now(new_ids) if new_ids else ""
+                if delta is None:
+                    return
+                decoded.append((delta, None))
+
         def assemble_response() -> dict[str, Any]:
             captured = self.client.parse(capture.response())
             return self._response_from_capture(call, captured, call.tool_parser)
@@ -520,18 +557,39 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
             reasoning = ReasoningStreamSplitter(enabled=self.SPLIT_REASONING, force_reasoning=pre_opened)
             for frame in relay.writer.start():
                 yield frame
-            async for native_event in sse_json_events(upstream.chunks):
-                new_ids, new_logprobs = capture.accept(native_event)
-                if new_ids:
-                    delta, decoded_logprobs = await asyncio.to_thread(decode_step, new_ids, new_logprobs)
-                else:
-                    delta, decoded_logprobs = "", None
-                for kind, value in reasoning.feed(delta):
-                    for frame in relay.piece(kind, value):
-                        yield frame
-                if decoded_logprobs is not None:
-                    for frame in relay.writer.logprobs(decoded_logprobs):
-                        yield frame
+            # The events that arrived in one chunk are decoded together, and their frames leave in one chunk. A few
+            # tokens cost less to decode than to hand to a thread and back, so they are decoded here while no other
+            # thread holds the tokenizer. The event loop never waits for it: one call of a thread decodes what is
+            # left, a chunk of more than ``MAX_INLINE_DECODE_TOKENS`` tokens, and the log probabilities.
+            async for native_events in sse_json_event_batches(upstream.chunks):
+                accepted: list[tuple[list[int], list[float]]] = []
+                decoded: list[tuple[str, list[dict[str, Any]] | None]] = []
+                frames: list[bytes] = []
+                try:
+                    # An event that fails ends the chunk. The events before it are still decoded, and their frames
+                    # still leave: the engine does not send them again.
+                    try:
+                        # ``extend`` keeps the events that it read before one raised.
+                        accepted.extend(map(capture.accept, native_events))
+                    finally:
+                        try:
+                            token_count = sum(len(new_ids) for new_ids, _ in accepted)
+                            if not token_count or (not wants_logprobs and token_count <= MAX_INLINE_DECODE_TOKENS):
+                                decode_steps_now(accepted, decoded)
+                            if len(decoded) < len(accepted):
+                                await asyncio.to_thread(decode_steps, accepted[len(decoded) :], decoded)
+                        finally:
+                            for delta, decoded_logprobs in decoded:
+                                for kind, value in reasoning.feed(delta):
+                                    frames.extend(relay.piece(kind, value))
+                                if decoded_logprobs is not None:
+                                    frames.extend(relay.writer.logprobs(decoded_logprobs))
+                except Exception:
+                    if frames:
+                        yield b"".join(frames)
+                    raise
+                if frames:
+                    yield b"".join(frames)
             for kind, value in reasoning.finish():
                 for frame in relay.piece(kind, value):
                     yield frame

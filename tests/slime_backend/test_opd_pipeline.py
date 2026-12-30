@@ -13,7 +13,7 @@ from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
-from reef.train.slime_backend.objectives.opd.algorithm import OpdAlgorithm, OpdSettings
+from reef.train.slime_backend.objectives.opd.algorithm import OpdSettings
 from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
 
@@ -90,17 +90,6 @@ def test_opd_scores_the_sampled_reply_even_when_text_cannot_reproduce_it(
     assert data["tokens"] == data["teacher_tokens"] == [prompt_ids + reply_ids]
     assert data["response_lengths"] == [len(reply_ids)]
     assert rendered.samples[0].training["loss_mask"] == [1] * len(reply_ids)
-
-
-@pytest.mark.unit
-def test_the_built_in_name_resolves_to_the_algorithm_which_refuses_multiple_epochs() -> None:
-    assert OpdAlgorithm.loss_family == "opd"
-    assert OpdAlgorithm.rollout_unit == "sample"
-    # A job's ``objective`` parameter, the built-in name, resolves to the algorithm class.
-    algorithm = resolve_objective(OPD)
-    assert type(algorithm) is OpdAlgorithm
-    with pytest.raises(ValueError, match="epochs"):
-        algorithm.validate_scheduling(StepScheduling(epochs=2))
 
 
 @pytest.mark.unit

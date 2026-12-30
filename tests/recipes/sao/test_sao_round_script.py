@@ -12,7 +12,6 @@ import pytest
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
 
-from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.trajectory.atif import trajectory_reward
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -111,20 +110,3 @@ def test_a_round_without_enough_rollouts_waits_for_the_missing_ones(reef: Served
     assert resume is not None
     assert (resume.new_records, resume.after_sequence, resume.request_type) == (2, last, "report")
     assert not reef.batches
-
-
-@pytest.mark.unit
-def test_the_recipe_directory_reads_as_reef_reads_it() -> None:
-    manifest = read_recipe_manifest(RECIPE)
-    assert (manifest.name, manifest.target, str(manifest.src.entry), manifest.tests) == (
-        "sao",
-        "weights",
-        "src/run.py",
-        None,
-    )
-    assert manifest.permissions.objectives == ("sao",)
-    assert manifest.config == {
-        "job_samples": 8,
-        "max_artifact_lag": 64,
-        "job_parameters": {"algorithm_options": {"length-adaptive-lambda": True}},
-    }

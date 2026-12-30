@@ -46,7 +46,7 @@ def stores(tmp_path) -> Iterator[Stores]:
 
 
 def sample_ids(storage, session) -> list[str]:
-    return [stored.sample_id for stored in sample_store(storage, "math", session).page()]
+    return [stored.sample_id for stored in sample_store(storage, "math", session).listing()]
 
 
 def test_the_first_load_sets_the_owner_and_each_open_reads_the_owners_items(stores):
@@ -90,14 +90,7 @@ def test_one_queued_sync_covers_each_request_of_its_scenario_and_owner():
             {"owner": "acme"},
             "data_sync:math/acme",
         )
-
-
-def test_a_sync_request_of_a_second_owner_gets_its_own_item():
-    # Before the owner was part of the serial key, the second request got the first owner's queued item, so the
-    # sync ran with the first owner.
-    with closing(SQLiteCoordinationDatabase(None)) as database:
-        queue = SQLWorkQueue(database)
-        first = request_data_sync(queue, "acme", "math")
+        # A second owner gets its own item, so that its sync does not run with the first owner.
         second = request_data_sync(queue, "beta", "math")
         assert second.id != first.id
         assert DATA_SYNC_KIND_CONTRACT.payload_of(second) == DataSyncRequest("beta")

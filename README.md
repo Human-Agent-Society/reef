@@ -137,8 +137,8 @@ Each learning cycle has four steps:
 | Step | What happens | Where it lives |
 |---|---|---|
 | **1&nbsp;·&nbsp;Inference** | Serve agent requests and record each call and its feedback. | [`inference/api/`](reef/inference/api) — model requests and streaming<br>[`control/api/`](reef/control/api) — interaction records<br>[`inference/`](reef/inference) — inference and artifact updates |
-| **2&nbsp;·&nbsp;Sample** | Turn reports and the calls they reference into training samples. | [`storage/scenario/records.py`](reef/storage/scenario/records.py) — stored interactions and feedback<br>[`samples/`](reef/samples) — feedback matching, eligibility, and samples |
-| **3&nbsp;·&nbsp;Train** | Train new weights or a new harness from the samples. | [`control/recipe/`](reef/control/recipe) — recipe integration<br>[`train/`](reef/train) — the training pipeline, job data, and training jobs |
+| **2&nbsp;·&nbsp;Sample** | Turn reports and the calls they reference into training samples. | [`storage/scenario/records.py`](reef/storage/scenario/records.py) — stored interactions and feedback<br>[`samples/`](reef/samples) — samples from reports and calls |
+| **3&nbsp;·&nbsp;Train** | Train new weights or a new harness from the samples. | [`control/recipe/`](reef/control/recipe) — the rounds of a recipe<br>[`train/`](reef/train) — training backends and training jobs |
 | **4&nbsp;·&nbsp;Evaluate** | Decide whether the new version serves, and keep every version. | [`evaluation/`](reef/evaluation) — candidate evaluation<br>[`artifact/`](reef/artifact) — version history and snapshot components |
 
 ## 📦 Installation
@@ -197,7 +197,8 @@ minimal/recipe/
     run.py         the script of each round: reads reports, trains, proposes versions
 ```
 
-[The recipe format](docs/user-guide/recipes/recipe-directory.rst) explains each file.
+[The recipe format](docs/user-guide/recipes/recipe-directory.rst) explains each file, and
+[How a recipe talks to Reef](docs/user-guide/recipes/recipe-protocol.rst) shows what a script can call.
 The catalog of the recipes is further down on this page.
 
 To run `minimal`, you need two GPUs and the

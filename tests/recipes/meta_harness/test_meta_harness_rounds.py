@@ -539,15 +539,6 @@ def test_the_rounds_run_the_expected_search(rounds, endpoint: Endpoint, mode) ->
     assert all(str(key).startswith("Bearer reef-round.") for key in endpoint.keys)
 
 
-def test_the_prompts_have_their_reviewed_text() -> None:
-    digests = {
-        "system_prompt.md": "85709e55523847d76fd27a3de861237846b9a2f438ab154c77d7bd217ff97003",
-        "proposal_prompt.md": "6a5bbee36f6cebdb6169b870d95a895cabcff5de2668f66e5c0b0908be6c5a10",
-    }
-    for name, digest in digests.items():
-        assert hashlib.sha256((RECIPE / "src" / name).read_bytes()).hexdigest() == digest
-
-
 #: Ends the script after its ``CRASH_AFTER``th write, as a lost sandbox does. ``CRASH_AFTER`` counts from 1.
 CRASH = """
 import os

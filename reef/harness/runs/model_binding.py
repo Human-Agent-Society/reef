@@ -2,10 +2,10 @@
 
 A :class:`ModelBinding` is one model endpoint as a value: where it is, which
 model to request, how to authenticate, and which API dialect it speaks. The
-recipe derives the served model's binding from its inference runtime, so the
+deployment derives the served model's binding from its inference runtime, so the
 URL and credential come from the deployment config, never from the method's
 own environment reads; a method's auxiliary models (a stronger proposer, a
-judge) are declared in the recipe config and resolved the same way.
+judge) are declared in ``harness.models`` of the deployment and resolved the same way.
 
 :class:`ModelBindings` is the set a method receives: ``served`` is the model
 under test - what the Reef server proxies to and what evaluation runs
@@ -511,7 +511,7 @@ class ModelBindings(Mapping[str, ModelBinding]):
 
     ``served`` is the model under test - the one the Reef server proxies to
     and evaluation tasks run against. The named bindings come from the
-    recipe's ``harness.models`` section; ``models["teacher"]`` looks one up
+    deployment's ``harness.models`` section; ``models["teacher"]`` looks one up
     and raises :class:`KeyError` naming what is declared when it is missing.
     """
 

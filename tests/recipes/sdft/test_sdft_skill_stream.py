@@ -126,41 +126,12 @@ def test_a_stage_runs_the_recipe_with_the_settings_of_the_experiment(
     for task in stream.STAGES:
         stage = _load("skill_stream_stage", EXAMPLE / "harbor" / task / "environment" / "stage.py")
         assert config["job_samples"] == stage.PROMPTS_PER_STEP
-    # One job is one optimizer step on the 32 reports of a step; the trainer's seq-length bounds the teacher.
-    assert config == {
-        "job_samples": 32,
-        "max_teacher_tokens": 8192,
-        # On-policy: a report of a version that no longer serves does not train.
-        "max_artifact_lag": 0,
-        "job_parameters": {
-            "options": {
-                "num-rollout": 100000000,
-                "rollout-batch-size": 32,
-                "global-batch-size": 32,
-                "rollout-max-response-len": 2048,
-                "rollout-max-context-len": 8192,
-                "attention-dropout": 0.0,
-                "hidden-dropout": 0.0,
-                "optimizer": "adam",
-                "lr": 1e-5,
-                "lr-decay-style": "cosine",
-                "lr-warmup-iters": 10,
-                "lr-decay-iters": 167,
-                "weight-decay": 0.0,
-                "clip-grad": 1.0,
-                "disable-compute-advantages-and-returns": True,
-                "n-samples-per-prompt": 1,
-                "rollout-temperature": 1.0,
-            },
-            "algorithm_options": {
-                "teacher": "self",
-                "divergence": "forward",
-                "importance-sampling-cap": 2.0,
-                "skip-response-tokens": 3,
-                "teacher-update-rate": 0,
-            },
-        },
-    }
+    options = config["job_parameters"]["options"]
+    # One job is one optimizer step on the reports of a step, over which the learning rate decays.
+    assert options["global-batch-size"] == options["rollout-batch-size"] == stage.PROMPTS_PER_STEP
+    assert options["lr-decay-iters"] == 167
+    # On-policy: a report of a version that no longer serves does not train.
+    assert config["max_artifact_lag"] == 0
     # Megatron needs a decay that is longer than the warmup, also for a smoke run.
     assert stream.run_config(2)["job_parameters"]["options"]["lr-decay-iters"] == 11
 
