@@ -470,6 +470,8 @@ class ModelBinding:
             "model": self.model,
             "max_output_tokens": self.reply_tokens,
             "context_window": self.context_window_tokens,
+            # The window for an environment variable: a value of ``env`` in Claude Code's settings is a string.
+            "context_window_text": str(self.context_window_tokens),
             "model_metadata": metadata,
         }
         choices = [self.model]
@@ -485,8 +487,8 @@ def writes_model_metadata(descriptor: AdapterDescriptor) -> bool:
     """Whether a key or a string value of a template of ``descriptor``'s model binding holds ``{model_metadata}``,
     the metadata of the bound models by name, as the model catalog of ``codex`` does.
 
-    ``HarnessModels.served`` binds the configured metadata, or reads the provider's ``/models``, only for such an
-    adapter.
+    ``HarnessModels.served`` binds configured metadata for every adapter, and reads the provider's ``/models`` only
+    for such an adapter.
     """
 
     def holds_placeholder(value: Any) -> bool:
