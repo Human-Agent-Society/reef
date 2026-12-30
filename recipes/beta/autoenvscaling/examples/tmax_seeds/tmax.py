@@ -373,8 +373,9 @@ def harbor_task_seed(task_dir: Path) -> HarborTask:
         if path.is_file()
     }
     # A seed is one container, and the Dockerfile names its platform too.
-    if "docker-compose.yaml" in environment and only_names_platform(environment["docker-compose.yaml"]):
-        del environment["docker-compose.yaml"]
+    for name in tuple(environment):
+        if name.casefold() == "docker-compose.yaml" and only_names_platform(environment[name]):
+            del environment[name]
     environment["Dockerfile"] = environment["Dockerfile"].rstrip("\n") + "\n" + "\n".join(HARBOR_TOOL_STEPS) + "\n"
     tests = {
         path.relative_to(task_dir / "tests").as_posix(): text_file(path)
