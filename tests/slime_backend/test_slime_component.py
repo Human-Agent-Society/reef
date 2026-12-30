@@ -246,6 +246,49 @@ def test_a_job_trains_one_rollout_and_saves_it_as_the_start_of_the_next_job(tmp_
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("interval", [1, 2, 4, 7, 20])
+def test_checkpoint_slices_do_not_copy_the_trained_prefix(tmp_path, stacks, monkeypatch, interval) -> None:
+    class StepSizes(list):
+        copied = 0
+
+        def __getitem__(self, index):
+            result = super().__getitem__(index)
+            if isinstance(index, slice):
+                self.copied += len(result)
+            return result
+
+    sizes = StepSizes()
+    prepare = slime_runner.prepare_slime_job
+
+    def track_sizes(*args, **kwargs):
+        prepared = prepare(*args, **kwargs)
+        sizes.extend(prepared.payload["external_step_sizes"])
+        return replace(prepared, payload={**prepared.payload, "external_step_sizes": sizes})
+
+    monkeypatch.setattr(slime_runner, "prepare_slime_job", track_sizes)
+    stack = stacks(tmp_path, global_batch_size=2)
+    stack.component.submit(
+        TrainingJob(
+            "job-0",
+            "slime",
+            stack.component.base_start,
+            job_data_ref(batch_for(0, rewards=(1.0,) * 5)),
+            {**parameters("sft"), "save_interval": interval, "scheduling": {"epochs": 3}},
+            scenario="s",
+        )
+    )
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    expected = [2, 2, 1] * 3
+    assert sizes == expected
+    assert [call["external_step_sizes"] for call in stack.processor.calls] == [
+        expected[i : i + interval] for i in range(0, len(expected), interval)
+    ]
+    # Allow one copy of the plan and one of each emitted step, regardless of the number of saves.
+    assert sizes.copied <= 2 * len(sizes)
+
+
+@pytest.mark.unit
 def test_a_save_interval_trains_each_run_of_steps_as_its_own_rollout_and_checkpoint(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     job = TrainingJob(
