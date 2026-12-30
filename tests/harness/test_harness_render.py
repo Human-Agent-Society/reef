@@ -1261,6 +1261,21 @@ def test_a_resume_invocation_of_an_agent_that_reads_stdin_has_the_task_in_tokens
         load_descriptor(write_descriptor(tmp_path, data))
 
 
+def test_a_descriptor_declares_its_stream_rewrites_and_refuses_unknown_names(tmp_path) -> None:
+    assert get_adapter("pi").stream_rewrites == ()
+    assert get_adapter("codex").stream_rewrites == ("openrouter_web_search",)
+
+    custom = descriptor_data("pi")
+    custom["run"] = {**custom["run"], "stream_rewrites": ["openrouter_web_search"]}
+    loaded = load_descriptor(write_descriptor(tmp_path, custom))
+    assert loaded.stream_rewrites == ("openrouter_web_search",)
+
+    invalid = descriptor_data("pi")
+    invalid["run"] = {**invalid["run"], "stream_rewrites": ["unknown_rewrite"]}
+    with pytest.raises(DescriptorError, match="unknown rewrites: unknown_rewrite"):
+        load_descriptor(write_descriptor(tmp_path, invalid))
+
+
 def test_opencode_alone_of_the_bundled_adapters_reads_its_task_from_stdin() -> None:
     assert [name for name in BUILTIN_ADAPTERS if get_adapter(name).task_on_stdin] == ["opencode"]
 

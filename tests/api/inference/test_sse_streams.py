@@ -251,7 +251,7 @@ def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() 
         ("/v1/responses", responses_sse),
         ("/v1/chat/completions", openai_tools),
     ):
-        relay = SSERelay(path, SinkResponse(), for_codex=False, captured_stream=False)  # type: ignore[arg-type]
+        relay = SSERelay(path, SinkResponse(), stream_rewrites=(), captured_stream=False)  # type: ignore[arg-type]
         asyncio.run(relay.feed(body.encode("utf-8")))
         asyncio.run(relay.finish())
         assert relay.aggregated_text == aggregate_sse_text(body)
@@ -262,7 +262,7 @@ def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() 
         'data: {"choices":[{"index":0,"delta":{},"finish_reason":"abort"}]}\n\n'
         "data: [DONE]\n\n"
     )
-    relay = SSERelay("/v1/chat/completions", SinkResponse(), for_codex=False, captured_stream=False)  # type: ignore[arg-type]
+    relay = SSERelay("/v1/chat/completions", SinkResponse(), stream_rewrites=(), captured_stream=False)  # type: ignore[arg-type]
     asyncio.run(relay.feed(joined.encode("utf-8")))
     asyncio.run(relay.finish())
     assert relay.aggregated_text == aggregate_sse_text(joined) == "partial"
@@ -274,7 +274,7 @@ def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() 
         'data: {"choices":[{"index":0,"delta":{"content":"B"}}]}\n\n'
         "data: [DONE]\n\n"
     )
-    relay = SSERelay("/v1/chat/completions", SinkResponse(), for_codex=False, captured_stream=False)  # type: ignore[arg-type]
+    relay = SSERelay("/v1/chat/completions", SinkResponse(), stream_rewrites=(), captured_stream=False)  # type: ignore[arg-type]
     asyncio.run(relay.feed(after_done.encode("utf-8")))
     asyncio.run(relay.finish())
     assert relay.aggregated_text == aggregate_sse_text(after_done) == "A"
@@ -295,7 +295,7 @@ def test_a_relay_reads_a_payload_that_json_cannot_read_as_no_payload() -> None:
         b"data: [DONE]\n\n",
     )
     sink = WrittenFrames()
-    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=False)
+    relay = SSERelay("/v1/chat/completions", sink, stream_rewrites=(), captured_stream=False)
     for frame in frames:
         asyncio.run(relay.feed(frame))
     assert relay.terminal == frames[-1] and relay.error is None
@@ -330,7 +330,7 @@ def test_a_captured_stream_is_relayed_without_reading_the_frames_that_change_not
         chat_chunk(index=0, delta={}, finish_reason="stop"),
     ]
     sink = WrittenFrames()
-    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=True)
+    relay = SSERelay("/v1/chat/completions", sink, stream_rewrites=(), captured_stream=True)
     assert asyncio.run(relay.feed(b"".join(frames) + b"data: [DONE]\n\n")) is True
     assert asyncio.run(relay.finish()) is True
 
@@ -377,12 +377,12 @@ def test_a_captured_stream_still_reports_a_failure_and_data_after_its_terminal_e
         if path == "/v1/chat/completions"
         else b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}\n\n'
     )
-    relay = SSERelay(path, WrittenFrames(), for_codex=False, captured_stream=True)
+    relay = SSERelay(path, WrittenFrames(), stream_rewrites=(), captured_stream=True)
     asyncio.run(relay.feed(plain + plain + frame))
     assert relay.error == error
 
     terminal = b"data: [DONE]\n\n" if path == "/v1/chat/completions" else b'data: {"type":"message_stop"}\n\n'
-    relay = SSERelay(path, WrittenFrames(), for_codex=False, captured_stream=True)
+    relay = SSERelay(path, WrittenFrames(), stream_rewrites=(), captured_stream=True)
     assert asyncio.run(relay.feed(plain + terminal)) is True
     with pytest.raises(ValueError, match="after its terminal event"):
         asyncio.run(relay.feed(plain))
@@ -391,7 +391,7 @@ def test_a_captured_stream_still_reports_a_failure_and_data_after_its_terminal_e
 def test_a_captured_stream_ends_at_a_terminal_event_with_an_escaped_letter() -> None:
     terminal = b'data: {"type":"message_\\u0073top"}\n\n'
     sink = WrittenFrames()
-    relay = SSERelay("/v1/messages", sink, for_codex=False, captured_stream=True)
+    relay = SSERelay("/v1/messages", sink, stream_rewrites=(), captured_stream=True)
     assert asyncio.run(relay.feed(terminal)) is True
     assert relay.terminal == terminal and sink.written == []
 
@@ -423,7 +423,7 @@ def test_the_checked_bytes_cover_each_failure_and_terminal_check_of_the_relay(
 
     def relayed() -> tuple[str | None, str | None, bytes | None, list[bytes], str | None]:
         sink = WrittenFrames()
-        relay = SSERelay(path, sink, for_codex=False, captured_stream=captured_stream)
+        relay = SSERelay(path, sink, stream_rewrites=(), captured_stream=captured_stream)
         asyncio.run(relay.feed(plain + plain + frame))
         return relay.error, relay.stream_error, relay.terminal, sink.written, relay.aggregated_text
 
@@ -438,7 +438,7 @@ def test_the_checked_bytes_cover_each_failure_and_terminal_check_of_the_relay(
 def test_the_frames_before_data_after_the_terminal_event_reach_the_client() -> None:
     plain = chat_chunk(index=0, delta={"content": "partial"})
     sink = WrittenFrames()
-    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=True)
+    relay = SSERelay("/v1/chat/completions", sink, stream_rewrites=(), captured_stream=True)
     with pytest.raises(ValueError, match="after its terminal event"):
         asyncio.run(relay.feed(plain + plain + b"data: [DONE]\n\n" + plain))
     assert sink.written == [plain + plain]
@@ -465,7 +465,7 @@ def test_a_client_that_left_ends_the_stream_at_the_frames_before_a_failure_of_th
     plain = chat_chunk(index=0, delta={"content": "partial"})
 
     def relayed(chunk: bytes) -> SSERelay:
-        relay = SSERelay("/v1/chat/completions", ClientThatLeft(), for_codex=False, captured_stream=captured_stream)
+        relay = SSERelay("/v1/chat/completions", ClientThatLeft(), stream_rewrites=(), captured_stream=captured_stream)
         with pytest.raises(ConnectionResetError):
             asyncio.run(relay.feed(chunk))
         return relay
@@ -477,7 +477,7 @@ def test_a_client_that_left_ends_the_stream_at_the_frames_before_a_failure_of_th
     assert relayed(failure + plain).error is not None
 
     sink = WrittenFrames()
-    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=captured_stream)
+    relay = SSERelay("/v1/chat/completions", sink, stream_rewrites=(), captured_stream=captured_stream)
     asyncio.run(relay.feed(plain + plain + failure + plain))
     assert sink.written == [plain + plain, failure + plain]
     assert relay.error is not None

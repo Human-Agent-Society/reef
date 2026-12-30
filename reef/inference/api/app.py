@@ -161,7 +161,7 @@ def deployment_replica(
     *,
     upstream_api_key: str | None,
     inference_timeout_s: float,
-    for_codex: bool,
+    stream_rewrites: tuple[str, ...],
     inference_handler: InferenceHandler | None = None,
     connection_limit: int | None = None,
     scenarios: KnownScenarios | None = None,
@@ -190,7 +190,7 @@ def deployment_replica(
         storage,
         engines,
         timeout_seconds,
-        for_codex,
+        stream_rewrites,
         ProviderConnections(connection_limit),
         NamedModels({}) if named_models is None else named_models,
     )

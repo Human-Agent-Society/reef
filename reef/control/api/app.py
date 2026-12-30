@@ -35,6 +35,7 @@ from reef.core.http.auth import RequestAuthorizer, normalize_tokens
 from reef.core.http.cors import configure_browser_access
 from reef.core.http.errors import MODEL_ROUTES, error_response, raised_answer
 from reef.core.http.web import add_public_route, service_application
+from reef.harness.adapters import adapter_stream_rewrites
 from reef.inference.api.app import deployment_replica
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy
@@ -247,7 +248,7 @@ def register_routed_chat(app: web.Application, *, request_handling: RequestHandl
             # Before the upload: a managed deployment already captured its adapter when it admitted this request.
             request.get(ADMITTED_ROUTING, request_handling.routing),
             request_handling.routed,
-            for_codex=harness_adapter(request_handling.dispatcher.live) == "codex",
+            stream_rewrites=adapter_stream_rewrites(harness_adapter(request_handling.dispatcher.live)),
         )
 
     # A routed chat is a model call: its client reads a provider's error bodies (``MODEL_ROUTES``).
@@ -549,7 +550,7 @@ def create_app(
                 dispatcher.live.runtime,
                 upstream_api_key=upstream_api_key,
                 inference_timeout_s=inference_timeout_s,
-                for_codex=harness_adapter(dispatcher.live) == "codex",
+                stream_rewrites=adapter_stream_rewrites(harness_adapter(dispatcher.live)),
                 inference_handler=inference_handler,
                 connection_limit=inference_connection_limit,
                 scenarios=DirectoryScenarios(dispatcher.scenarios),

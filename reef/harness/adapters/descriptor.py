@@ -23,8 +23,10 @@ declares four things and, optionally, the checks of the agent's config files:
   ``stdin``, true when the agent reads the task from stdin once its
   ``{task}`` arguments are left out (``task_on_stdin``), ``skills``, the directory under the root where the agent reads the skills
   that a Harbor task gives it, and ``mcp``, how the agent reads the MCP
-  servers that a Harbor task gives it (``TaskMcpServers``); and ``layer``,
-  how a person's machine runs the agent (``AdapterLayer``).
+  servers that a Harbor task gives it (``TaskMcpServers``); ``layer``,
+  how a person's machine runs the agent (``AdapterLayer``); and
+  ``stream_rewrites``, the changes that Reef makes to the model streams it
+  relays to this agent (``STREAM_REWRITES`` lists the names).
 - ``config`` (optional checks): named JSON config files with their enforced
   defaults (a ``primary`` target is required) and their checks (a key of the
   merged config and the matcher every value there must match; see
@@ -452,6 +454,8 @@ class AdapterDescriptor:
     #: How a person's machine runs the agent with a snapshot over its own configuration; ``None`` when the adapter
     #: does not run on a person's machine.
     layer: AdapterLayer | None = None
+    #: The names of the changes that Reef makes to the model streams it relays to this agent (``STREAM_REWRITES``).
+    stream_rewrites: tuple[str, ...] = ()
     #: Commands the agent needs on its PATH in a Harbor trial, regardless of how the agent installs.
     deps: tuple[str, ...] = ()
 

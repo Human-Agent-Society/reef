@@ -158,7 +158,8 @@ class InferenceReplica:
     (``CallRecords``), and ``streams`` relays a streaming call and appends its record (``StreamRelay``). The replica
     makes both from its other values.
     ``engines`` gives the handler of each row's engine; ``timeout_seconds`` is the positive time that the replica
-    waits for an engine; ``for_codex`` is whether streams are rewritten for a Codex client. ``connections`` is the
+    waits for an engine; ``stream_rewrites`` are the names of the changes to its streams
+    (``run.stream_rewrites`` of the adapter). ``connections`` is the
     replica's own outbound session (``ProviderConnections``), which it gives to each handler that answers a request
     and to the handlers that this handler gives the call to.
     ``named_models`` are the models outside Reef that scripts call by name (``answer_named``).
@@ -171,7 +172,7 @@ class InferenceReplica:
     storage: ScenarioStorage
     engines: EngineClients
     timeout_seconds: float = 300.0
-    for_codex: bool = False
+    stream_rewrites: tuple[str, ...] = ()
     connections: ProviderConnections = field(default_factory=ProviderConnections)
     named_models: NamedModels = field(default_factory=lambda: NamedModels({}))
     records: CallRecords = field(init=False)
@@ -181,7 +182,7 @@ class InferenceReplica:
         if not self.timeout_seconds > 0:
             raise ValueError("timeout_seconds is positive")
         self.records = CallRecords(self.storage)
-        self.streams = StreamRelay(self.records, self.timeout_seconds, self.for_codex)
+        self.streams = StreamRelay(self.records, self.timeout_seconds, self.stream_rewrites)
 
     def handler(self, served: ServedArtifact) -> InferenceHandler:
         """The handler of ``served``'s engine, which sends its calls through ``connections``; 503 without one."""
@@ -421,7 +422,7 @@ class InferenceReplica:
         try:
             await response.prepare(request)
             async with asyncio.timeout_at(deadline):
-                relay = SSERelay(path, response, for_codex=False, captured_stream=False)
+                relay = SSERelay(path, response, stream_rewrites=(), captured_stream=False)
                 async for chunk in named.handler.visible_events(upstream.chunks):
                     if await relay.feed(chunk):
                         break

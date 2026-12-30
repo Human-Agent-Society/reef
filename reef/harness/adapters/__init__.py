@@ -41,6 +41,12 @@ def get_adapter(name: str) -> AdapterDescriptor:
     return descriptor
 
 
+def adapter_stream_rewrites(name: str | None) -> tuple[str, ...]:
+    """The ``stream_rewrites`` of the adapter ``name``; none when ``name`` is None, for a deployment without a
+    harness."""
+    return () if name is None else get_adapter(name).stream_rewrites
+
+
 def available_adapters() -> tuple[str, ...]:
     """Every adapter name ``get_adapter`` can serve."""
     return tuple(sorted({*BUILTIN_ADAPTERS, *external_descriptors()}))

@@ -37,6 +37,10 @@ from reef.harness.adapters.parts import TreeLayoutError, layout_from_evolve
 from reef.harness.deps import dependency_names
 
 
+#: The changes to a relayed model stream that ``run.stream_rewrites`` can name (``reef.inference.api.streaming``).
+STREAM_REWRITES = frozenset({"openrouter_web_search"})
+
+
 def require_str(data: Mapping[str, Any], key: str, where: str) -> str:
     value = data.get(key)
     if not isinstance(value, str) or not value:
@@ -102,8 +106,10 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         raise DescriptorError(f"{where} 'dirs' must map directories to the variable that moves each, or null")
     state = relative_paths([str(directory) for directory in dirs], f"{where} 'dirs'")
     run = data.get("run")
-    if not isinstance(run, Mapping) or not set(run) <= {"task", "layer"}:
-        raise DescriptorError(f"{where} requires 'run': its task command, and optionally its layer")
+    if not isinstance(run, Mapping) or not set(run) <= {"task", "layer", "stream_rewrites"}:
+        raise DescriptorError(
+            f"{where} requires 'run': its task command, and optionally its layer and stream_rewrites"
+        )
     task_run = run.get("task")
     task_keys = {"argv", "resume_argv", "container_argv", "env", "container_env", "stdin", "skills", "mcp"}
     if not isinstance(task_run, Mapping) or not set(task_run) <= task_keys:
@@ -138,6 +144,7 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         execution_validator = validator_class()
     model_binding = parse_model_binding(data.get("model"), config_targets, where)
     layer = parse_layer(run.get("layer"), where)
+    stream_rewrites = parse_stream_rewrites(run.get("stream_rewrites"), where)
     try:
         deps = dependency_names(data.get("deps", []))
     except ValueError as exc:
@@ -169,6 +176,7 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         model_binding=model_binding,
         execution_validator=execution_validator,
         layer=layer,
+        stream_rewrites=stream_rewrites,
     )
 
 
@@ -244,6 +252,18 @@ def parse_layer(raw: Any, where: str) -> AdapterLayer | None:
         )
     except DescriptorError as exc:
         raise DescriptorError(f"{where}: {exc}") from exc
+
+
+def parse_stream_rewrites(raw: object, where: str) -> tuple[str, ...]:
+    """``run.stream_rewrites`` without repeats, or none without one; DescriptorError for a name that Reef does not
+    know."""
+    if raw is None:
+        return ()
+    names = str_list(raw, f"{where} run 'stream_rewrites'")
+    unknown = [name for name in names if name not in STREAM_REWRITES]
+    if unknown:
+        raise DescriptorError(f"{where} run 'stream_rewrites' has unknown rewrites: {', '.join(unknown)}")
+    return tuple(dict.fromkeys(names))
 
 
 def parse_config_targets(raw: Any, where: str) -> dict[str, ConfigTarget]:
