@@ -695,8 +695,9 @@ def test_commit_preserves_experiment_metadata_and_isolates_tracker_failures(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("lose_ack", [False, True])
 def test_experiment_events_follow_durable_commits_and_a_new_training_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lose_ack: bool
 ) -> None:
     tracker = RecordingExperimentTracker()
     value, runtime, _ = dispatcher(tmp_path, experiment_tracker=tracker)
@@ -730,6 +731,17 @@ def test_experiment_events_follow_durable_commits_and_a_new_training_start(
         assert all(stored_step >= event_step for event_step, stored_step in observed)
         assert observed[-1] == (3, 3)
         observed.clear()
+        if lose_ack:
+            store = scenario.store
+            assert isinstance(store, CommitHistoryScenarioStore)
+            append = store.append_checked_commit
+
+            def lose_first_ack(expected_commit_number: int, commit: CommitRecord) -> CommitRecord:
+                append(expected_commit_number, commit)
+                monkeypatch.setattr(store, "append_checked_commit", append)
+                raise OSError("lost acknowledgment before observer notification")
+
+            monkeypatch.setattr(store, "append_checked_commit", lose_first_ack)
         # The creation's artifact is the scenario's root snapshot.
         value.artifacts.train_from(
             "math", scenario.repository.materialize(scenario.repository.start_artifact).artifact_id

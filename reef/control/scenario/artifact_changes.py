@@ -17,6 +17,7 @@ from reef.core.components import COMPONENTS_METADATA_KEY
 from reef.core.snapshot import ItemIdentity, SnapshotRef
 from reef.core.work.inference import ServedBesideArtifact
 from reef.protocol.base import ReefError
+from reef.storage.scenario.commit_history import same_commit
 from reef.storage.scenario.commits import CommitOperation, CommitRecord, active_record
 from reef.train.types.results import SavedArtifactPublication
 
@@ -470,4 +471,14 @@ class ArtifactChanges:
             components=components,
             selection=selection or self.artifacts.recorded_selection(snapshot),
         )
-        return self.commits.append(record)
+        try:
+            return self.commits.append(record)
+        except Exception:
+            if operation != "train_from":
+                raise
+            # The write can land before the store notifies observers. Retry only that exact durable start.
+            # The idempotent append delivers the notification and returns the original record.
+            history = self.commits.store.history()
+            if not history or not same_commit(history[-1], record):
+                raise
+            return self.commits.append(record)
