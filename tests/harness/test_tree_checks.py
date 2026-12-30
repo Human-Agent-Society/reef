@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from reef.harness.adapters import get_adapter
-from reef.harness.tree.checks import directive_shaped, redact_secret_shaped
+from reef.harness.tree.checks import SECRET_TEXT, directive_shaped, redact_secret_shaped
 from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.validate import validate_tree
 
@@ -145,3 +145,20 @@ def test_repo_task_prompts_and_topic_prose_pass() -> None:
 def test_a_private_key_is_redacted_as_a_whole(body: str, left: str) -> None:
     text = "Before. -----BEGIN RSA PRIVATE " + "KEY-----" + body
     assert redact_secret_shaped(text) == "Before. [redacted credential]" + left
+
+
+@pytest.mark.parametrize("before", ["", " ", '"', "KEY=", "\n", "\\n", "\\t", "\\\\n", "\\u00a0", "key%3D"])
+def test_a_key_that_starts_a_token_is_redacted(before: str) -> None:
+    assert redact_secret_shaped(before + "sk-" + "a1B2" * 6) == before + "[redacted credential]"
+
+
+@pytest.mark.parametrize("text", ["task-decomposition-and-planning", "ask-before-you-change-anything", "sk-local"])
+def test_a_hyphenated_phrase_is_no_key(text: str) -> None:
+    assert redact_secret_shaped(text) == text
+
+
+@pytest.mark.parametrize("copy", ["ace/recipe/src/playbook.py", "reasoning_bank/recipe/src/algorithm.py"])
+def test_a_recipe_that_screens_its_text_has_the_same_rule_for_a_key(copy: str) -> None:
+    """A recipe runs without Reef, so it holds a copy. A text that only one side refuses fails the round."""
+    rule = SECRET_TEXT.pattern.split("|ghp_")[0]
+    assert rule in (Path(__file__).parents[2] / "recipes" / copy).read_text(encoding="utf-8")
