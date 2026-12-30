@@ -16,7 +16,7 @@ from tests.support.artifact_evaluations import AUTH, TOKEN, ArtifactRuntime, cre
 from tests.support.harbor_tasks import task_for
 from tests.support.polling import WAIT_SECONDS
 from tests.support.runtime_stubs import served_weights_live
-from tests.support.trajectory_uploads import dispatcher_for
+from tests.support.trajectory_uploads import dispatcher_for, install_policy
 
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluation_progress import CANCELLED_ERROR, ROLLOUTS_LOST_ERROR
@@ -218,6 +218,71 @@ def test_a_task_lookup_reads_the_task_directory_outside_the_scenario_lock(
             dispatcher.lifecycle.candidates.candidate_task_version("s", "missing")
     finally:
         dispatcher.close()
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("archived", [False, True])
+def test_a_retry_keeps_access_to_an_archived_eval_task(dispatcher_stack, tmp_path: Path, pinned, archived) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    install_policy(dispatcher)
+    store = dispatcher.data.require_store()
+    queue = dispatcher.coordination.work_queue
+    endpoints = LocalCandidateEndpoints(dispatcher.lifecycle.candidates)
+
+    async def run() -> None:
+        service = assemble_evaluations(dispatcher, pin_task_files=pinned)
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=service))) as client:
+            artifact = await created(client, tmp_path, "add", owner="team")
+            body = {"artifact_id": artifact, "harness": {"name": "terminus-2"}, "task_names": ["add"]}
+            base = "/reef/scenarios/s/evaluations"
+            accepted = await client.post(base, headers=AUTH, json=body)
+            assert accepted.status == 202, await accepted.text()
+            route = f"{base}/{(await accepted.json())['evaluation_id']}"
+            first = await taken(queue)
+            original = endpoints.task_version(rollout_of(first))
+            assert (rollout_of(first).task_digest is not None) is pinned
+            queue.fail(EVALUATIONS_QUEUE, first.id, "w", "test failure", retryable=False)
+            if archived:
+                removed = await client.delete("/reef/namespaces/team/data/add", headers=AUTH)
+                assert removed.status == 200, await removed.text()
+                refused = await client.post(base, headers=AUTH, json=body)
+                assert refused.status == 400, await refused.text()
+
+            retry = await client.post(f"{route}/retry", headers=AUTH)
+            assert retry.status == 202, await retry.text()
+            second = await taken(queue)
+            assert second.id == first.id and second.attempt_count == 2
+            assert endpoints.task_version(rollout_of(second)) == original
+            assert endpoints.stored_task_version(rollout_of(second)) == original
+            if archived:
+                assert store.read("team", "add") is None
+                assert not store.uses.splits("team", "s", ["add"])
+
+    asyncio.run(run())
+
+
+def test_archived_task_access_requires_managed_retention_and_the_original_eval_split(dispatcher_stack, tmp_path):
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    store = dispatcher.data.require_store()
+    candidates = dispatcher.lifecycle.candidates
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            await created(client, tmp_path, "add", "sort", "other", owner="team")
+            store.update("team", ["sort"], {"scenarios": {"s": "train"}})
+            store.update("team", ["other"], {"scenarios": {"s": None, "peer": "eval"}})
+            original = candidates.candidate_task_version("s", "add")
+            store.delete_many("team", ["add", "sort", "other"])
+            with pytest.raises(ReefError, match="uses no task"):
+                candidates.candidate_task_version("s", "add")
+            install_policy(dispatcher)
+            assert candidates.candidate_task_version("s", "add") == original
+            assert store.deleted_items.purge("team", "add")
+            for name in ("add", "sort", "other"):
+                with pytest.raises(ReefError, match="uses no task"):
+                    candidates.candidate_task_version("s", name)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("pin_task_files", [False, True])

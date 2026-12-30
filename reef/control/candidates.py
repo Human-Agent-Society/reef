@@ -90,7 +90,8 @@ class ScenarioCandidates(CandidateArtifacts):
         self, scenario: str, task_name: str, *, stored: bool = False
     ) -> tuple[Path, str | None]:
         """The directory and stored digest of the current task used by ``scenario``; with ``stored``, the directory
-        of the stored files (``TaskFileStore.stored_path``).
+        of the stored files (``TaskFileStore.stored_path``). A managed archive keeps the last version of a task
+        that belonged to this scenario's eval split.
 
         The scenario's lock covers the read of the task's item, not the read of its directory. The task file store
         can wait for a long time before it gives a directory, and every lookup of the scenario in this process waits
@@ -98,6 +99,12 @@ class ScenarioCandidates(CandidateArtifacts):
         with self.access.locked(scenario) as current:
             samples = self.access.registry.storage.sample_store(scenario, current.store)
             item = None if samples is None else samples.task_item(task_name)
+            # An unpinned evaluation has only a name. Archival withdraws its live use, but the
+            # retained metadata still records which scenario could evaluate that task.
+            if samples is not None and item is None and samples.data.deleted_items.lifecycle is not None:
+                retained = samples.data.read_reference(samples.owner, task_name)
+                if retained is not None and retained.kind == "task" and retained.scenarios.get(scenario) == "eval":
+                    item = retained
         if samples is None or item is None:
             raise ReefError(f"scenario {scenario!r} uses no task {task_name!r}")
         if stored:
@@ -122,7 +129,7 @@ class ScenarioCandidates(CandidateArtifacts):
         return path
 
     def package_uri(self, owner: str, item: str) -> str:
-        current = self.data_store.read(owner, item) if self.data_store is not None else None
+        current = self.data_store.read_reference(owner, item) if self.data_store is not None else None
         if (
             current is None
             or current.kind != "artifact"
