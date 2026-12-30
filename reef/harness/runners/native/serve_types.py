@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import re
+import stat
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -29,8 +32,9 @@ SOURCE_DIR = "source"
 FOLLOW_MODES = ("head", "pinned")
 DEFAULT_POLL_INTERVAL_S = 60.0
 DEFAULT_TURN_TIMEOUT_S = 600.0
-#: Longer than this and the socket path does not fit ``sun_path``; a short one under /tmp stands in.
+#: Longer than this and the socket path does not fit ``sun_path``; a short one in a private directory under /tmp stands in.
 MAX_SOCKET_PATH_BYTES = 100
+SHORT_SOCKET_ROOT = Path("/tmp")
 _SESSION_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -60,14 +64,27 @@ def tree_layout(tree: Path) -> tuple[Path, Path]:
     )
 
 
+def private_socket_directory() -> Path:
+    """The directory under /tmp for the sockets of this user, made on first use. ``ServeError`` when the entry is not a
+    directory that this user owns and that is closed to every other user: another user could listen in it."""
+    directory = SHORT_SOCKET_ROOT / f"reef-native-{os.getuid()}"
+    with contextlib.suppress(FileExistsError):  # an existing entry is checked below, whoever made it
+        directory.mkdir(mode=0o700)
+    entry = directory.lstat()
+    if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.getuid() or stat.S_IMODE(entry.st_mode) & 0o077:
+        raise ServeError(f"{directory} is not a private directory of this user; name a socket with --socket")
+    return directory
+
+
 def socket_path(tree: Path, override: Path | None = None) -> Path:
-    """``native/serve.sock`` under the tree, or a short path under /tmp when that one does not fit a socket address."""
+    """``native/serve.sock`` under the tree, or a short path in ``private_socket_directory`` when that one does not fit
+    a socket address."""
     if override is not None:
         return override
     dest, native = tree_layout(tree)
     path = native / SOCKET_NAME
     if len(str(path).encode("utf-8")) > MAX_SOCKET_PATH_BYTES:
-        return Path("/tmp") / f"reef-native-{hashlib.sha256(str(dest).encode('utf-8')).hexdigest()[:12]}.sock"
+        return private_socket_directory() / f"{hashlib.sha256(str(dest).encode('utf-8')).hexdigest()[:12]}.sock"
     return path
 
 
@@ -232,6 +249,7 @@ __all__ = [
     "MAX_SOCKET_PATH_BYTES",
     "MOUNTS_DIR",
     "SERVE_LOG",
+    "SHORT_SOCKET_ROOT",
     "SOCKET_NAME",
     "SOURCE_DIR",
     "BuiltinToolEnforcer",
@@ -239,6 +257,7 @@ __all__ = [
     "EventSink",
     "ServeError",
     "ServeSession",
+    "private_socket_directory",
     "read_artifact_info",
     "read_source",
     "socket_path",

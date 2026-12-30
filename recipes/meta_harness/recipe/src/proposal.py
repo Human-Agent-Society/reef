@@ -19,9 +19,10 @@ NAME_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 def parse_proposal(reply: str) -> dict[str, Any]:
     """The proposal object in the reply: ``parent_id``, ``hypothesis``, ``changes`` and ``files``.
 
-    The object is the text from the first ``{`` to the last ``}``, so a Markdown fence or words around it do not matter.
-    ``ValueError`` when the reply holds no such object.
+    The object is the text from the first ``{`` to the last ``}`` of the answer, the text after the last ``</think>``, so
+    a Markdown fence or words around it do not matter. ``ValueError`` when the answer holds no such object.
     """
+    reply = reply.rpartition("</think>")[2]
     start, end = reply.find("{"), reply.rfind("}")
     if start < 0 or end <= start:
         raise ValueError("proposer response contains no JSON object")

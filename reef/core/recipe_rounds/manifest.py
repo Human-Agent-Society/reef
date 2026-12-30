@@ -20,6 +20,7 @@ from harbor.models.task.config import NetworkMode, PhaseNetworkPolicyConfig
 from pydantic import ValidationError
 
 from reef.core.recipe_rounds.round_values import finite_number
+from reef.core.yaml_loading import MarkedSafeLoader
 from reef.protocol.base import JsonValue, ReefError, object_copy
 
 #: The value of ``schema`` that this module reads.
@@ -294,7 +295,7 @@ def read_recipe_manifest(directory: Path) -> RecipeManifest:
     if not manifest_path.is_file():
         raise RecipeManifestError(f"the recipe directory {directory} has no {MANIFEST_FILE}")
     try:
-        document = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+        document = yaml.load(manifest_path.read_text(encoding="utf-8"), Loader=MarkedSafeLoader)
     except yaml.MarkedYAMLError as exc:
         # The position and the problem only: PyYAML's own text quotes the source line, which can hold a secret.
         mark = exc.problem_mark

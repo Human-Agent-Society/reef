@@ -170,7 +170,8 @@ def verifier_output(
             except (ValueError, TypeError, RecursionError):
                 skipped += 1
             continue
-        for line in text.splitlines():
+        # str.splitlines also splits on U+2028 and similar separators, which JSON leaves unescaped in strings.
+        for line in text.split("\n"):
             if not line.strip():
                 continue
             if len(calls) == MAX_VERIFIER_CALLS:

@@ -481,3 +481,24 @@ def test_a_client_that_left_ends_the_stream_at_the_frames_before_a_failure_of_th
     asyncio.run(relay.feed(plain + plain + failure + plain))
     assert sink.written == [plain + plain, failure + plain]
     assert relay.error is not None
+
+
+def test_chat_completion_receipt_follows_usage_without_replacing_it() -> None:
+    usage = {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15}
+    usage_frame = f'data: {json.dumps({"choices": [], "usage": usage})}\n\n'.encode()
+    terminal = b"data: [DONE]\n\n"
+
+    receipt_frame, done_frame = receipt_sse_events("/v1/chat/completions", {}, terminal, "record-usage")
+
+    assert done_frame == terminal
+    receipt = json.loads(receipt_frame.removeprefix(b"data: ").strip())
+    assert receipt["choices"] == []
+    assert receipt["reef"] == {"agent_record_id": "record-usage"}
+    assert "usage" not in receipt
+
+    latest_usage = None
+    for frame in (usage_frame, receipt_frame):
+        event = json.loads(frame.removeprefix(b"data: ").strip())
+        if event.get("usage") is not None:
+            latest_usage = event["usage"]
+    assert latest_usage == usage

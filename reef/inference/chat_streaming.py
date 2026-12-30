@@ -6,7 +6,7 @@ import json
 import re
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +15,11 @@ from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.protocol.base import JsonValue, require_integer
 
+
+#: Finish reasons of an engine reply that stopped inside its output: the token limit, or an abort. A tool
+#: parser announces a call once it reads the name, so a reply cut this way can have a streamed tool call that
+#: the parse of the whole text keeps no closed call for.
+UNFINISHED_FINISH_REASONS = frozenset({"length", "abort"})
 
 #: Responses events that end a stream the model finished; ``incomplete`` is a normal stop at a token limit.
 RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete"})
@@ -541,9 +546,9 @@ class ChatStreamRelay:
 
     ``reconcile`` takes the completed assistant message. It emits missing suffixes and assigns the streamed IDs
     to matching completed calls. It raises ``ValueError`` if any emitted field and its completed value disagree
-    or the protocol cannot append to an earlier block. When the completed message has tool calls, its text may
-    lack the leading and trailing whitespace of the streamed text: a tool parser can strip the text before a call.
-    The caller sends a terminal event only on success.
+    or the protocol cannot append to an earlier block. When the completed message has tool calls, streamed and
+    completed text may differ in leading and trailing whitespace: a tool parser can strip the text before a call,
+    and a stream can emit whitespace between calls. The caller sends a terminal event only on success.
     """
 
     def __init__(self, writer: _StreamWriter, stream_tool_parser: StreamingToolParser | None) -> None:
@@ -592,16 +597,18 @@ class ChatStreamRelay:
             )
         return output
 
-    def reconcile(self, message: dict[str, Any]) -> list[bytes]:
+    def reconcile(self, message: dict[str, Any], *, finish_reason: str = "stop") -> list[bytes]:
         """Send what the canonical parse of the full sample holds beyond what streamed.
 
         The message's tool calls are also given the ids the stream already
         announced, so the recorded response and the streamed one agree.
+
+        ``finish_reason`` is the engine's own reason. A streamed call can be absent from the completed message in two
+        cases, and then stays as sent: the engine ended the reply inside the call (``UNFINISHED_FINISH_REASONS``), or
+        the arguments are no JSON object, which the parse of the whole text skips.
         """
-        tool_calls = message.get("tool_calls") or []
-        if any(index >= len(tool_calls) for index in self._tools.ids):
-            raise ValueError("a streamed tool call is missing from the completed response")
         output: list[bytes] = []
+        tool_calls = message.get("tool_calls") or []
         for name, field, fragments, write in (
             ("reasoning", "reasoning_content", self.reasoning_fragments, self.writer.thinking),
             ("text", "content", self.text_fragments, self.writer.text),
@@ -609,33 +616,68 @@ class ChatStreamRelay:
             final = message.get(field) or ""
             emitted = "".join(fragments)
             if field == "content" and tool_calls and not final.startswith(emitted):
-                # A tool parser can strip the text before a call in the completed parse (SGLang's ``detect_and_parse``
-                # does), after the stream sent that text's whitespace. Only that whitespace may differ.
+                # A tool parser can strip the text before a call in the completed parse, after the stream sent that
+                # text's whitespace. A stream can also emit whitespace between calls that the completed parse drops.
+                # Only that outer whitespace may differ; compare both texts without it.
                 emitted = emitted.lstrip()
-                if emitted.rstrip() == final:
+                if emitted.rstrip() == final.rstrip():
                     emitted = final
             if not final.startswith(emitted):
                 raise ValueError(f"streamed {name} differs from the completed response")
             if len(final) > len(emitted):
                 output.extend(write(final[len(emitted) :]))
-        for index, call in enumerate(tool_calls):
-            function = call["function"]
-            name = function["name"]
-            announced = index in self._tools.ids
-            if announced:
-                if self._tools.names[index] != name:
-                    raise ValueError("the streamed tool-call name differs from the completed response")
+        # Both lists are in the order of the text, so a completed call belongs to a streamed one after the last match.
+        streamed = sorted(self._tools.ids)
+        next_index = max(streamed, default=-1) + 1
+        for position, call in enumerate(tool_calls):
+            name, arguments = call["function"]["name"], argument_text(call["function"]["arguments"])
+            skipped = next(
+                (count for count, index in enumerate(streamed) if self.completes(index, name, arguments)), None
+            )
+            if skipped is None and streamed and len(tool_calls) - position >= len(streamed):
+                # No streamed call was left out, so the next one of this name is this call: report how they differ.
+                skipped = 0 if self._tools.names[streamed[0]] == name else None
+            if skipped is None:
+                index, announced, emitted = next_index, True, ""
+                next_index += 1
+            else:
+                self.check_absent(streamed[:skipped], finish_reason)
+                index, announced = streamed[skipped], False
+                streamed = streamed[skipped + 1 :]
                 call["id"] = self._tools.ids[index]
-            arguments = argument_text(function["arguments"])
-            emitted = "".join(self._tools.arguments.get(index, ()))
+                emitted = "".join(self._tools.arguments.get(index, ()))
             missing = remaining_tool_arguments(emitted, arguments, allow_raw_prefix=self.writer.accepts_raw_arguments)
-            if missing or not announced:
-                output.extend(self.writer.tool_call(index, call["id"], name, missing, announced=not announced))
+            if missing or announced:
+                output.extend(self.writer.tool_call(index, call["id"], name, missing, announced=announced))
+        self.check_absent(streamed, finish_reason)
         return output
+
+    def completes(self, index: int, name: str, arguments: str) -> bool:
+        """Whether the completed call ``name`` with ``arguments`` continues the streamed call ``index``."""
+        emitted = "".join(self._tools.arguments.get(index, ()))
+        try:
+            remaining_tool_arguments(emitted, arguments, allow_raw_prefix=self.writer.accepts_raw_arguments)
+        except ValueError:
+            return False
+        return self._tools.names[index] == name
+
+    def check_absent(self, indexes: Sequence[int], finish_reason: str) -> None:
+        """Raise ``ValueError`` when the completed message must hold a streamed call of ``indexes``."""
+        if finish_reason in UNFINISHED_FINISH_REASONS:
+            return
+        if any(is_json_object("".join(self._tools.arguments.get(index, ()))) for index in indexes):
+            raise ValueError("a streamed tool call is missing from the completed response")
 
 
 def argument_text(arguments: Any) -> str:
     return arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False)
+
+
+def is_json_object(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), dict)
+    except JSON_READ_ERRORS:
+        return False
 
 
 def without_json_whitespace(value: str) -> str:
@@ -688,6 +730,7 @@ def remaining_tool_arguments(emitted: str, arguments: str, *, allow_raw_prefix: 
 
 __all__ = [
     "ANTHROPIC_TOKEN_FIELDS",
+    "UNFINISHED_FINISH_REASONS",
     "ChatStreamRelay",
     "StreamedToolCall",
     "StreamingToolParser",
