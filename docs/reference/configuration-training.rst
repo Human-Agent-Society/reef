@@ -199,6 +199,9 @@ Turns and checkpoints
 - ``save``, ``save-hf`` and ``critic-save`` name the deployment's save root. Each scenario trains in a save root of
   its own under ``reef-scenarios/`` there, with the same layout, so its checkpoint retention keeps its own rollouts.
   A ``load`` in the save root moves with it; a ``load`` elsewhere, such as converted starting weights, stays.
+- On a fresh start, ``load`` can name a supported local Hugging Face actor. A separate ``ref-load`` supplies the
+  reference model. If Slime substitutes another path for an explicit actor directory with ``config.json``, Reef
+  stops before it allocates workers. An empty save root still uses the configured starting weights.
 - A scenario that trained before this layout keeps the deployment's save root. A deleted scenario's save root moves
   to ``reef-scenarios-archive/``.
 - For multi-node training, use a checkpoint directory that the training host can read. See

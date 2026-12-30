@@ -97,6 +97,10 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         # Ray can give the worker variables that the service never saw, such as an external cluster's.
         validate_training_worker_environment(args, os.environ)
         result = super().init(args, role, with_ref=with_ref, with_opd_teacher=with_opd_teacher)
+        # Slime leaves the last reference or teacher in the live model unless it offloads the actor.
+        # A worker hook can copy these weights over the actor backup before Slime switches back.
+        if role == "actor" and (with_ref or with_opd_teacher) and not args.offload_train:
+            self._switch_model("actor")
         if isinstance(result, int):
             restore_scheduler_progress(args, result, self.opt_param_scheduler)
         # A LoRA actor's save converts its adapter through Megatron Bridge; the critic saves no adapter.

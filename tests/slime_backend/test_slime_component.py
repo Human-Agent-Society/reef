@@ -246,6 +246,49 @@ def test_a_job_trains_one_rollout_and_saves_it_as_the_start_of_the_next_job(tmp_
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("interval", [1, 2, 4, 7, 20])
+def test_checkpoint_slices_do_not_copy_the_trained_prefix(tmp_path, stacks, monkeypatch, interval) -> None:
+    class StepSizes(list):
+        copied = 0
+
+        def __getitem__(self, index):
+            result = super().__getitem__(index)
+            if isinstance(index, slice):
+                self.copied += len(result)
+            return result
+
+    sizes = StepSizes()
+    prepare = slime_runner.prepare_slime_job
+
+    def track_sizes(*args, **kwargs):
+        prepared = prepare(*args, **kwargs)
+        sizes.extend(prepared.payload["external_step_sizes"])
+        return replace(prepared, payload={**prepared.payload, "external_step_sizes": sizes})
+
+    monkeypatch.setattr(slime_runner, "prepare_slime_job", track_sizes)
+    stack = stacks(tmp_path, global_batch_size=2)
+    stack.component.submit(
+        TrainingJob(
+            "job-0",
+            "slime",
+            stack.component.base_start,
+            job_data_ref(batch_for(0, rewards=(1.0,) * 5)),
+            {**parameters("sft"), "save_interval": interval, "scheduling": {"epochs": 3}},
+            scenario="s",
+        )
+    )
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    expected = [2, 2, 1] * 3
+    assert sizes == expected
+    assert [call["external_step_sizes"] for call in stack.processor.calls] == [
+        expected[i : i + interval] for i in range(0, len(expected), interval)
+    ]
+    # Allow one copy of the plan and one of each emitted step, regardless of the number of saves.
+    assert sizes.copied <= 2 * len(sizes)
+
+
+@pytest.mark.unit
 def test_a_save_interval_trains_each_run_of_steps_as_its_own_rollout_and_checkpoint(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     job = TrainingJob(
@@ -2336,6 +2379,37 @@ def test_the_component_stamps_a_dotted_family_reference_for_the_workers() -> Non
     unreferenced = SimpleNamespace(loss_family="toy")
     startup.stamp_loss_family_reference(unreferenced, "toy")
     assert vars(unreferenced) == {"loss_family": "toy"}
+
+
+@pytest.mark.unit
+def test_bridge_keeps_the_actor_when_slime_recognizes_its_hf_weights(tmp_path: Path) -> None:
+    actor = tmp_path / "actor"
+    actor.mkdir()
+    (actor / "config.json").write_text('{"model_type": "qwen3"}')
+    reference = str(tmp_path / "reference")
+    args = SimpleNamespace(
+        megatron_to_hf_mode="bridge", load=str(actor), ref_load=reference, hf_checkpoint=str(actor), start_rollout_id=0
+    )
+    startup.use_megatron_bridge_first_start_load(args)
+    assert (args.load, args.ref_load, args.start_rollout_id) == (str(actor), reference, 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["bridge", "raw"])
+def test_reject_a_reference_substituted_for_an_explicit_actor_before_workers_start(tmp_path, build_calls, mode):
+    job, directory = first_job(tmp_path)
+    actor = tmp_path / "actor"
+    actor.mkdir()
+    (actor / "config.json").write_text('{"model_type": "unsupported"}')
+    args = build_calls["args"]
+    args.megatron_to_hf_mode = mode
+    args.hf_checkpoint = str(actor)
+    args.load = args.ref_load = str(tmp_path / "reference")
+    with pytest.raises(ValueError, match="explicit actor"):
+        start_slime_runner(
+            settings(f"--load={actor}", f"--hf-checkpoint={actor}", f"--ref-load={args.ref_load}"), job, directory
+        )
+    assert "start" not in build_calls["events"]
 
 
 @pytest.mark.unit
