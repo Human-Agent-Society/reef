@@ -110,6 +110,21 @@ def test_a_refusing_chat_template_raises_a_value_error_with_the_reason() -> None
         handler._render_prompt({"messages": [SYSTEM]})
 
 
+class BrokenTokenizer(RefusingTokenizer):
+    """A tokenizer whose deployed template does not compile; Transformers compiles it at the render."""
+
+    def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, **kwargs):
+        return jinja2.Environment().from_string("{% for m in messages %}").render(messages=messages)
+
+
+@pytest.mark.unit
+def test_a_chat_template_that_does_not_compile_is_no_refusal_of_the_messages() -> None:
+    """No change of the messages repairs the template, so the service answers with its own error, not a 400."""
+    handler = SGLangInferenceHandler("http://127.0.0.1:9", model_path="m", tokenizer=BrokenTokenizer())
+    with pytest.raises(jinja2.TemplateSyntaxError):
+        handler._render_prompt({"messages": [USER]})
+
+
 @pytest.mark.unit
 def test_a_chat_template_that_renders_answers_as_before() -> None:
     """A template that renders is untouched: the render returns its token IDs."""
