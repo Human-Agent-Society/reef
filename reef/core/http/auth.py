@@ -56,7 +56,7 @@ def token_digest(token: str) -> bytes:
     return hashlib.sha256(token.encode("utf-8")).digest()
 
 
-def _presented_digest(credential: str) -> bytes | None:
+def credential_digest(credential: str) -> bytes | None:
     """The digest of an incoming request credential, or ``None`` when it is not valid UTF-8."""
     try:
         return token_digest(credential)
@@ -655,7 +655,7 @@ def scoped_credential_caller(
     so a custom authorizer can never bypass or widen a client token either.
     """
     presented = presented_credential(request)
-    presented_digest = _presented_digest(presented) if presented is not None and accepted else None
+    presented_digest = credential_digest(presented) if presented is not None and accepted else None
     # A configured service token is no scoped credential, whatever its prefix: the authorizer judges it.
     signed = None if presented_digest is not None and constant_time_match(presented_digest, accepted) else presented
     if (
@@ -664,7 +664,7 @@ def scoped_credential_caller(
         and evaluation_accepted
         and request.method == "POST"
         and EVALUATION_ROUTES.match(request.rel_url.raw_path) is not None
-        and (signed_digest := _presented_digest(signed)) is not None
+        and (signed_digest := credential_digest(signed)) is not None
         and constant_time_match(signed_digest, evaluation_accepted)
     ):
         return Caller(principal="evaluation", admin=False)
@@ -706,7 +706,7 @@ def request_authorized(
     """
     credential = presented_credential(request)
     if credential is not None and accepted:
-        presented = _presented_digest(credential)
+        presented = credential_digest(credential)
         if presented is not None and constant_time_match(presented, accepted):
             if page_key_opens(request, accepted):
                 return Caller(principal="page", admin=False)
@@ -765,7 +765,7 @@ class BearerTokenAuthorizer(RequestAuthorizer):
             # tokens, so an authorizer with none admits no request here instead of turning authentication off.
             credential = presented_credential(request)
             if credential is not None:
-                presented = _presented_digest(credential)
+                presented = credential_digest(credential)
                 if presented is not None and constant_time_match(presented, self.accepted):
                     request[TOKEN_DIGEST] = presented
                     return Caller(principal="service", admin=True)
