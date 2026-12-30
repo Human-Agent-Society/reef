@@ -387,8 +387,8 @@ class ServiceSettings:
         "docker",
         public_path=("sandbox", "tasks", "provider"),
         help=(
-            "Where Harbor task trials run, for the evaluations and for the rounds of a recipe run: docker, e2b "
-            "or modal. An evaluation request that names no sandbox uses it."
+            "Where Harbor task trials run, for the evaluations and, without sandbox.recipe-rounds, for the rounds of a "
+            "recipe run: docker, e2b or modal. An evaluation request that names no sandbox uses it."
         ),
     )
     #: The sandbox of each run of a harness evaluation: ``provider`` and that provider's options
@@ -413,6 +413,18 @@ class ServiceSettings:
             "Where a harness method's own coding agent (harness.agent) runs: provider (host, none, e2b, modal or a "
             "package.module:ClassName) and its options. Unset runs the agent in the host's sandbox where the "
             "host has one, and runs no agent where it has none."
+        ),
+    )
+    #: The one-time sandbox of each recipe round: ``provider`` and that provider's options
+    #: (``reef.execution.sandbox.config.round_executor``); None runs the rounds in ``task_sandbox_provider``.
+    recipe_round_sandbox: Mapping[str, Any] | None = config_option(
+        None,
+        public_path=("sandbox", "recipe_rounds"),
+        help=(
+            "The cloud sandbox in which each recipe round runs, with a sandbox of its own: provider (e2b, or a "
+            "package.module:ClassName that limits the network of a running sandbox) and its options, among them an "
+            "image with Docker and Harbor (docker/Dockerfile.recipe-round). A recipe with src.secrets does not "
+            "start then. Unset runs Harbor on the evaluation service's host, in sandbox.tasks.provider."
         ),
     )
     #: The rollouts that one process of the evaluation service runs at once, across evaluations. Each one holds a
@@ -607,7 +619,8 @@ class ServiceSettings:
         public_path=("reef", "recipe_api_url"),
         help=(
             "The http or https URL at which the scripts of a recipe run reach control's recipe API from their "
-            "sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. "
+            "sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. With "
+            "sandbox.recipe-rounds, only the evaluation service must reach it. "
             "Unset refuses the start of a recipe run."
         ),
     )
@@ -617,7 +630,8 @@ class ServiceSettings:
         public_path=("reef", "recipe_harbor"),
         help=(
             "The Harbor program that the evaluation service runs each round of a recipe run with: a name on PATH or "
-            "a path. Each round runs in the sandbox provider of sandbox.tasks.provider."
+            "a path. Each round runs in the sandbox provider of sandbox.tasks.provider. With "
+            "sandbox.recipe-rounds, the harbor program of each round's sandbox runs it, and Reef does not read this key."
         ),
     )
     task_import_manifest: str | None = config_option(
@@ -867,6 +881,7 @@ class ServiceSettings:
             task_sandbox_provider=self.task_sandbox_provider,
             harness_run_sandbox=self.harness_run_sandbox,
             harness_agent_sandbox=self.harness_agent_sandbox,
+            recipe_round_sandbox=self.recipe_round_sandbox,
             evaluation_max_sandboxes=self.evaluation_max_sandboxes,
             evaluation_on_stop=self.evaluation_on_stop,
             evaluation_finish_timeout_s=self.evaluation_finish_timeout_s,
@@ -962,6 +977,7 @@ class ServiceSettings:
             task_sandbox_provider=evl.task_sandbox_provider,
             harness_run_sandbox=evl.harness_run_sandbox,
             harness_agent_sandbox=evl.harness_agent_sandbox,
+            recipe_round_sandbox=evl.recipe_round_sandbox,
             evaluation_max_sandboxes=evl.evaluation_max_sandboxes,
             evaluation_on_stop=evl.evaluation_on_stop,
             evaluation_finish_timeout_s=evl.evaluation_finish_timeout_s,

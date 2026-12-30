@@ -436,6 +436,13 @@
     "credentials": []
   },
   {
+    "operation": "recipe_runs.get_output",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/recipe-runs/{run_id}/rounds/{round}/output",
+    "access": "read",
+    "credentials": []
+  },
+  {
     "operation": "recipe_runs.post_stop",
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/recipe-runs/{run_id}/stop",

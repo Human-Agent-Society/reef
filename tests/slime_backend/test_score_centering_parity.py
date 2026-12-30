@@ -365,3 +365,36 @@ def test_float32_inputs_track_the_float64_term_when_the_head_covers_nearly_every
     # Float32 storage still rounds the result, but the arithmetic behind it must not add error of its own.
     assert (narrow_value - wide_value).abs().max() < 1e-6
     assert (narrow_gradient - wide_gradient).norm() / wide_gradient.norm() < 1e-6
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("width", [1, 2, 8])
+@pytest.mark.parametrize("weight", WEIGHTS)
+def test_score_centering_preserves_small_tails_above_the_configured_floor(width, weight):
+    """The floor applies to the unobserved mass, after accounting for every runner-up."""
+    import math
+
+    settings = ScoreCentering(top_k=width, min_tail_mass=2.0**-90)
+    # exp(-x) rounds to one in float64 for these x. The input log probabilities still distinguish the tails.
+    trainer = torch.full((2, width), -1000.0)
+    sampler = trainer.clone()
+    trainer[:, 0] = torch.tensor([-(2.0**-60), -(2.0**-72)])
+    sampler[:, 0] = trainer[:, 0] * 2
+    if width > 1:
+        trainer[:, -1] = sampler[:, -1] = torch.tensor([-62.0, -74.0]) * math.log(2)
+    if width > 2:
+        trainer, sampler = trainer.flip(1), sampler.flip(1)
+    trainer.requires_grad_()
+    result = centering_term(trainer, sampler, torch.ones(2), weight, settings.min_tail_mass)
+
+    def tail(row):
+        values = sorted(row, reverse=True)
+        return -math.expm1(values[0]) - math.fsum(map(math.exp, values[1:]))
+
+    rho = torch.tensor([tail(q) / tail(p) for q, p in zip(sampler.tolist(), trainer.tolist(), strict=True)])
+    torch.testing.assert_close(result.tail_ratio, rho)
+    assert not result.tail_clipped.any()
+    expected = sampler.exp() * importance_weight((trainer.detach() - sampler).exp(), weight)
+    expected -= (rho * importance_weight(1 / rho, weight))[:, None] * trainer.detach().exp()
+    result.term.sum().backward()
+    torch.testing.assert_close(trainer.grad, expected)

@@ -12,8 +12,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from tests.support.local_rounds import run_rounds
 from tests.support.polling import wait_for_value, wait_until
 from tests.support.records import inference, report
@@ -70,7 +68,7 @@ class ServedTraining:
     """The app on a port of this host, at ``url``. ``component`` holds the training jobs. ``start_recipe``
     runs the recipe directory, whose rounds run as processes on this host."""
 
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, tmp_path: Path) -> None:
         self.component = HeldComponent([], DefaultStart(inputs={MODEL_INPUT: MODEL}))
         self.component.checkpoint_root = tmp_path / "checkpoints"
         runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
@@ -81,7 +79,7 @@ class ServedTraining:
         self.dispatcher = dispatcher_for(tmp_path, live=live)
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN))
         self.url = f"http://127.0.0.1:{self.served.port}"
-        run_rounds(self.dispatcher, self.url, tmp_path / "rounds", monkeypatch)
+        run_rounds(self.dispatcher, self.url, tmp_path / "rounds")
 
     def start_recipe(self) -> None:
         """Run the recipe as ``run.sh`` of the examples does, with the grid ``GRID``, and return once the scenario

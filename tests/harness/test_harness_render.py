@@ -1205,6 +1205,14 @@ def test_a_descriptor_made_in_code_sends_the_instruction_on_stdin_alone(fields) 
         ("hermes", {"packages": ["tool@1"]}, "'packages' and 'commands' are only for the npm kind"),
         ("pi", {"extras": ["mcp"]}, "'extras' is only for the git kind"),
         ("hermes", {"extras": ["mcp]; x"]}, "'extras' must be a list of names"),
+        ("pi", {"overrides": ["pillow>=12.2.0,<13"]}, "'overrides' is only for the git kind"),
+        ("hermes", {"overrides": ["pillow"]}, "'overrides' must be a list of versioned package requirements"),
+        ("hermes", {"overrides": ["-r /etc/passwd"]}, "'overrides' must be a list of versioned package requirements"),
+        (
+            "hermes",
+            {"overrides": ["pillow @ https://example.com/p.whl"]},
+            "'overrides' must be a list of versioned package requirements",
+        ),
     ],
 )
 def test_an_npm_install_alone_adds_packages_and_commands(tmp_path, adapter: str, install, message: str) -> None:

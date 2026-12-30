@@ -446,10 +446,16 @@ def register_one_item_routes(app: web.Application, data: DataAccess) -> None:
             url, expires_at = signed_download_url(request, download_seconds(request))
             return web.json_response({"url": url, "expires_at": expires_at})
         owner, item_id = request.match_info["owner"], request.match_info["item_id"]
-        return await archive_response(request, lambda work: item_archive(data, owner, item_id, work))
+        return await archive_response(request, lambda work: item_archive(data, owner, item_id, work, reference=True))
 
     async def read(request: web.Request) -> web.Response:
-        item = await asyncio.to_thread(read_item, data, request.match_info["owner"], request.match_info["item_id"])
+        item = await asyncio.to_thread(
+            read_item,
+            data,
+            request.match_info["owner"],
+            request.match_info["item_id"],
+            reference=request.query.get("reference") == "1",
+        )
         return web.json_response(item)
 
     async def delete(request: web.Request) -> web.Response:

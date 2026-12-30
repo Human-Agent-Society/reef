@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import http.client
 import io
 import json
@@ -35,7 +36,17 @@ from reef.execution.sandbox.process import (
     SandboxUnavailableError,
 )
 from reef.execution.sandbox.relay import Relay
-from reef.execution.sandbox.remote import RELAY_SCRIPT, TunnelPump, pack, remote_command, remote_root, unpack
+from reef.execution.sandbox.remote import (
+    RELAY_SCRIPT,
+    LoopbackPort,
+    RelayDestination,
+    TunnelPump,
+    pack,
+    remote_command,
+    remote_root,
+    unpack,
+)
+from reef.harness.harbor import bridge_client
 
 
 @pytest.mark.unit
@@ -104,9 +115,11 @@ def test_reconnecting_does_not_extend_the_command_deadline(tmp_path, monkeypatch
     rpc = pytest.importorskip("connectrpc.errors")
     from connectrpc.code import Code
 
-    import reef.execution.sandbox.e2b.executor as executor
+    from reef.execution.sandbox.e2b import commands, executor
 
-    monkeypatch.setattr(executor, "time", SimpleNamespace(monotonic=Mock(side_effect=[0.0, 61.0])))
+    clock = SimpleNamespace(monotonic=Mock(side_effect=[0.0, 61.0]))
+    for module in (executor, commands):
+        monkeypatch.setattr(module, "time", clock)
     sandbox = Mock()
     process = sandbox.commands.run.return_value
     process.pid = 42
@@ -218,7 +231,7 @@ def tunnel(tmp_path: Path):
     assert ready is not None
     local_port, tunnel_port = int(ready[1]), int(ready[2])
     assert 0 not in (local_port, tunnel_port) and local_port != tunnel_port
-    pump = TunnelPump(f"http://127.0.0.1:{tunnel_port}", "s3cret", gateway.port, pollers=3)
+    pump = TunnelPump(f"http://127.0.0.1:{tunnel_port}", "s3cret", LoopbackPort(gateway.port), pollers=3)
     pump.start(timeout=60)
     try:
         yield gateway, local_port, tunnel_port
@@ -259,7 +272,7 @@ def connected(
     pump = TunnelPump(
         f"http://127.0.0.1:{tunnel_server.server_port}",
         "test-secret",
-        gateway.port,
+        LoopbackPort(gateway.port),
         pollers=pollers,
         tunnel_headers=tunnel_headers,
     )
@@ -431,7 +444,7 @@ def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content(drop_at:
                 return
             super().answer(status, body)
 
-        def handle_stream_reply(self) -> None:
+        def handle_stream_reply(self, reader) -> None:
             if drop_at == "mid_stream" and not dropped:
                 dropped.append("mid_stream")
                 request_id = self.path[len("/reply/") :]
@@ -444,7 +457,7 @@ def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content(drop_at:
                 self.close_connection = True
                 self.connection.shutdown(socket.SHUT_RDWR)
                 return
-            super().handle_stream_reply()
+            super().handle_stream_reply(reader)
 
     with connected(relay, LoseAcknowledgement) as (gateway, local_url):
         gateway.release.set()
@@ -456,6 +469,103 @@ def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content(drop_at:
                     response.read()
         # The client has the whole content before the relay answers the post that carried it.
         wait_until(lambda: dropped == [drop_at])
+
+
+@pytest.mark.unit
+def test_a_reply_that_a_proxy_sends_on_with_its_length_reaches_the_process(monkeypatch) -> None:
+    # Let the last idle GET finish during teardown, before another test captures stderr.
+    monkeypatch.setattr(relay_module, "POLL_SECONDS", 0.2)
+    # A proxy that has the whole chunked reply before it sends the headers on can give it a Content-Length.
+    relay = Relay("test-secret")
+    relay_server = serve(relay.tunnel_handler())
+    framings: list[tuple[str, int]] = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def send_on(self, body: bytes) -> None:
+            connection = http.client.HTTPConnection("127.0.0.1", relay_server.server_port, timeout=60)
+            try:
+                sent = {
+                    name: value
+                    for name, value in self.headers.items()
+                    if name.lower() not in ("host", "transfer-encoding", "content-length")
+                }
+                connection.request(self.command, self.path, body=body or None, headers=sent)
+                answer = connection.getresponse()
+                data = answer.read()
+            finally:
+                connection.close()
+            if self.command == "POST":
+                framings.append((self.headers["Transfer-Encoding"], answer.status))
+            self.send_response(answer.status)
+            if answer.status != 204:
+                self.send_header("Content-Type", answer.getheader("Content-Type", ""))
+                self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if data:  # A 204 has no body. The stopped pump can already have closed its poll.
+                self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            self.send_on(b"")
+
+        def do_POST(self) -> None:
+            body = b""
+            while size := int(self.rfile.readline(), 16):
+                body += self.rfile.read(size)
+                self.rfile.readline()
+            self.rfile.readline()
+            self.send_on(body)
+
+        def log_message(self, *args) -> None:
+            pass
+
+    try:
+        with connected(relay, Proxy) as (gateway, local_url):
+            with urllib.request.urlopen(post(f"{local_url}/echo", {"n": 1}), timeout=60) as response:
+                assert response.status == 201
+                assert json.loads(response.read())["body"] == {"n": 1}
+            assert len(gateway.received) == 1
+            wait_until(lambda: framings == [("chunked", 200)])
+    finally:
+        relay_server.shutdown()
+        relay_server.server_close()
+
+
+@pytest.mark.unit
+def test_a_json_piece_of_the_harbor_bridge_client_reaches_the_process(tmp_path: Path) -> None:
+    relay = Relay("test-secret")
+    local_server, tunnel_server = serve(relay.local_handler()), serve(relay.tunnel_handler())
+    secret, piece = tmp_path / "secret", tmp_path / "piece.json"
+    secret.write_text("test-secret")
+    answers: list[tuple[int, bytes]] = []
+
+    def exchange(*reply: str) -> str:
+        command = [sys.executable, bridge_client.__file__, str(tunnel_server.server_port), str(secret), *reply]
+        return subprocess.run(command, capture_output=True, text=True, timeout=60, check=True).stdout
+
+    def call() -> None:
+        with urllib.request.urlopen(
+            post(f"http://127.0.0.1:{local_server.server_port}/echo", {}), timeout=60
+        ) as reply:
+            answers.append((reply.status, reply.read()))
+
+    caller = threading.Thread(target=call)
+    caller.start()
+    try:
+        request = json.loads(exchange())
+        data = base64.b64encode(b"from the bridge").decode()
+        piece.write_text(json.dumps({"status": 201, "headers": {}, "data": data, "end": True, "sequence": 0}))
+        # The client posts the piece, then waits for the next request: let it find one.
+        relay.enqueue("GET", "/next-call", {}, b"")
+        assert json.loads(exchange(request["id"], str(piece)))["path"] == "/next-call"
+        caller.join(60)
+        assert answers == [(201, b"from the bridge")]
+        assert not piece.exists()
+    finally:
+        for server in (local_server, tunnel_server):
+            server.shutdown()
+            server.server_close()
 
 
 @pytest.mark.unit
@@ -502,7 +612,10 @@ def test_tunnel_pump_streams_each_reply_in_one_post_and_bounds_completed_ids() -
     local_server = serve(relay.local_handler())
     tunnel_server = serve(CountingTunnel)
     pump = TunnelPump(
-        f"http://127.0.0.1:{tunnel_server.server_port}", "test-secret", gateway_server.server_port, pollers=2
+        f"http://127.0.0.1:{tunnel_server.server_port}",
+        "test-secret",
+        LoopbackPort(gateway_server.server_port),
+        pollers=2,
     )
     try:
         pump.start(timeout=60)
@@ -699,7 +812,7 @@ def test_a_tunnel_header_cannot_replace_the_relay_secret_or_break_a_request(
     tunnel_headers: dict, message: str
 ) -> None:
     with pytest.raises(ValueError, match=message) as refused:
-        TunnelPump("https://relay.example", "test-secret", 9000, tunnel_headers=tunnel_headers)
+        TunnelPump("https://relay.example", "test-secret", LoopbackPort(9000), tunnel_headers=tunnel_headers)
     # The message names the header and never its value.
     assert not any(value and value in str(refused.value) for value in tunnel_headers.values())
 
@@ -870,7 +983,7 @@ def test_a_run_longer_than_e2bs_ceiling_opens_within_it_and_keeps_its_sandbox_al
             extended.append(seconds)
             renewed.set()
 
-        def kill(self):
+        def kill(self, *, request_timeout):
             return True
 
     def create(**options):
@@ -911,7 +1024,7 @@ class CreatedSandbox:
     def set_timeout(self, seconds: int) -> None:
         pass
 
-    def kill(self) -> bool:
+    def kill(self, *, request_timeout: float) -> bool:
         return True
 
 
@@ -935,7 +1048,9 @@ def test_an_e2b_relay_gets_the_sandboxs_traffic_token_when_the_service_returns_o
         """Stands in for ``TunnelPump`` in ``RemoteSession.forward``: records the relay's address and the session's
         tunnel headers, and starts no thread. The relay tests above run the real pump."""
 
-        def __init__(self, url: str, secret: str, port: int, *, tunnel_headers: dict[str, str]) -> None:
+        def __init__(
+            self, url: str, secret: str, destination: RelayDestination, *, tunnel_headers: dict[str, str]
+        ) -> None:
             started.append((url, tunnel_headers))
 
         def start(self) -> None:
@@ -994,7 +1109,7 @@ def test_a_request_whose_reply_never_reaches_the_relay_reaches_the_gateway_once(
     lost: list[str] = []
 
     class LoseEachReply(relay.tunnel_handler()):
-        def handle_stream_reply(self) -> None:
+        def handle_stream_reply(self, reader) -> None:
             lost.append(self.path)
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)
@@ -1044,17 +1159,19 @@ def test_a_reply_that_the_relay_stops_reading_fails_and_frees_its_poller(monkeyp
             pass
 
     class StopReadingTheFirstReply(relay.tunnel_handler()):
-        def handle_stream_reply(self) -> None:
+        def handle_stream_reply(self, reader) -> None:
             replies.append(self.path)
             if len(replies) == 1:
                 hold.wait(120)
                 self.close_connection = True
                 return
-            super().handle_stream_reply()
+            super().handle_stream_reply(reader)
 
     gateway_server = serve(LargeAnswer)
     local_server, tunnel_server = serve(relay.local_handler()), serve(StopReadingTheFirstReply)
-    pump = TunnelPump(f"http://127.0.0.1:{tunnel_server.server_port}", "test-secret", gateway_server.server_port)
+    pump = TunnelPump(
+        f"http://127.0.0.1:{tunnel_server.server_port}", "test-secret", LoopbackPort(gateway_server.server_port)
+    )
     caller = threading.Thread(
         target=lambda: urllib.request.urlopen(
             post(f"http://127.0.0.1:{local_server.server_port}/large", {}), timeout=10

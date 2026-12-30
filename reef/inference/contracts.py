@@ -379,8 +379,8 @@ class InferenceRuntime(ABC):
         also of a stop that is not due yet. A value of ``retained`` uses what the runtime holds at its URL under
         its model name, whatever its artifact ID is (as ``ServedModels.is_referenced``). So the call releases only
         what a serving work loaded and did not publish, because the work failed or stopped, and what waits for its
-        scheduled stop stays. Only the inference worker that owns the runtime calls it, between two serving works,
-        while none runs. A runtime with more than one serving slot (``serving_slots``) gets no call. A release that
+        scheduled stop stays. Only the inference worker that owns the runtime calls it, while no serving work runs:
+        after each work with one slot, and whenever all slots are idle with more than one slot. A release that
         fails raises, and the next call tries it again. The call adds no way to serve an artifact that is not
         deployed (``serves_any_artifact``).
         """

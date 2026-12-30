@@ -109,7 +109,7 @@ def test_recent_request_values_keep_the_values_used_last_within_their_limit() ->
     """A store keeps the request values of its writes for its lifetime, so the memory of them has a limit."""
     messages = [{"role": "user", "content": f"message {index}"} for index in range(4)]
     sizes = [
-        kept_bytes(value_bytes(message), RequestValues().value(message, OPENAI_CHAT).form) for message in messages
+        kept_bytes(value_bytes(message), RecentRequestValues().value(message, OPENAI_CHAT)) for message in messages
     ]
     values = RecentRequestValues(max_bytes=sum(sizes[:3]))
     grown = [{"messages": messages[:count]} for count in (2, 3, 4)]
@@ -145,7 +145,7 @@ def test_recent_request_values_keep_the_values_used_last_within_their_limit() ->
     arguments = '{"rows":[' + ",".join('{"a":1}' for _ in range(1000)) + "]}"
     function = {"name": "write", "arguments": arguments}
     rows = {"role": "assistant", "tool_calls": [{"id": "call", "function": function}]}
-    assert kept_bytes(value_bytes(rows), values.value(rows, OPENAI_CHAT).form) > 10 * len(arguments)
+    assert kept_bytes(value_bytes(rows), values.value(rows, OPENAI_CHAT)) > 10 * len(arguments)
 
     # A value that alone passes the limit is made, and not kept.
     large = RecentRequestValues(max_bytes=1)

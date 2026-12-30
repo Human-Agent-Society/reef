@@ -1284,3 +1284,31 @@ def test_opsd_loss_all_masked_microbatch_keeps_gradient_path(monkeypatch: pytest
     assert loss.item() == 0.0
     assert grad is not None
     assert torch.count_nonzero(grad).item() == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("divergence", ["forward", "reverse", "jsd"])
+@pytest.mark.parametrize("distribution", ["renormalized", "tail"])
+def test_block_top_k_preserves_shifted_probabilities_and_gradients(divergence, distribution):
+    args = SimpleNamespace()
+    OpsdAlgorithm().apply_driver_options(
+        args, OpsdSettings(divergence=divergence, top_k=2, top_k_distribution=distribution)
+    )
+    settings = worker.settings_from_args(args)
+    teacher = torch.tensor([[1.0, 0.0, -1.0, -2.0]]).log_softmax(-1).expand(2, -1)
+    ids = torch.tensor([[0, 1, 1], [0, 1, 3]])
+    if divergence == "reverse" and distribution == "renormalized":
+        ids = ids[:, -1:]
+    sampled = teacher.gather(1, ids[:, -1:]).flatten()
+
+    def evaluate(offsets):
+        logits = offsets[:, None].expand(-1, 4).clone().requires_grad_()
+        values, log_probs = worker.BlockTopKDivergence.apply(
+            logits, torch.arange(2), ids, teacher[:, :2], sampled, 1.0, settings, 1, None, 1, 0
+        )
+        values.sum().backward()
+        return values, log_probs, logits.grad
+
+    expected = evaluate(torch.zeros(2))
+    shifted = evaluate(torch.tensor([2**28, -(2**28)], dtype=torch.float32))
+    torch.testing.assert_close(shifted, expected)

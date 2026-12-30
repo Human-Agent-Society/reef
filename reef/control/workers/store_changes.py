@@ -19,7 +19,7 @@ from threading import Lock
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.training import LocalTrainingWorkers
-from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
+from reef.core.work.evaluation import round_result_of
 from reef.core.work.inference import SERVE_KIND_CONTRACT, SERVING_KIND, SERVING_QUEUE
 from reef.core.work.recipe_rounds import RECIPE_ROUNDS_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, CheckMetadata
@@ -221,7 +221,7 @@ class StoreChangesWatcher(IntervalWorker):
             self.checks_sequence = changed[-1].changed_sequence
         if changed := self.queue.read_changes(RECIPE_ROUNDS_QUEUE, self.rounds_sequence, limit=ROUNDS_PER_READ):
             for item in changed:
-                trial_result = RECIPE_ROUND_KIND_CONTRACT.result_of(item)
+                trial_result = round_result_of(item)
                 # A failed trial wakes nothing: the next attempt waits for the loop's interval, so that a short outage
                 # of the sandboxes does not use up every attempt of the round.
                 if trial_result is not None and trial_result.error is None:
