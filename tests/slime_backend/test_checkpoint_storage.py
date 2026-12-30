@@ -759,3 +759,72 @@ def test_recovery_checks_the_save_receipt_before_admitting_another_rollout(
         (missing / "reef_scheduler_samples.txt").write_text("0\n")
         with pytest.raises(ValueError, match="scheduler"):
             checkpoint_storage.saved_progress(missing.parent, 1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("published", [False, True])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ({"saves_optimizer": True}, {"saves_optimizer": False}),
+        ({"saves_optimizer": False}, {"saves_optimizer": True}),
+        ({"critic": True}, {"critic": False}),
+        ({"critic": True}, {"critic": True, "critic_save_interval": 3}),
+        ({"critic": False}, {"critic": True}),
+    ],
+)
+def test_a_new_driver_finishes_an_interrupted_save_with_the_settings_that_wrote_it(
+    tmp_path, monkeypatch, before, after, published
+):
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    storage = _storage(tmp_path, **before)
+    complete = storage.complete
+
+    def interrupt(*args, **kwargs):
+        if published:
+            complete(*args, **kwargs)
+        raise OSError("interrupted publication")
+
+    with storage.admit(rollout_id=1):
+        hf, *iterations = storage.required_assets(1)
+        _write_bytes(hf, 10)
+        for path in iterations:
+            save_scheduler_progress(path.parent, 1, 16)
+            _write_bytes(path, 10)
+            (path.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("1")
+        monkeypatch.setattr(storage, "complete", interrupt)
+        with pytest.raises(OSError, match="interrupted publication"):
+            storage.record_saved("job", 1, reward=0.75, schedule_state=None)
+
+    restarted = _storage(tmp_path, **after)
+    assert not restarted.validate_capacity()["blocked"]
+    assert not restarted.receipt_path.exists()
+    record = durable_io.read_json(storage._record_path(1))
+    assert record["has_optimizer_state"] is before.get("saves_optimizer", True)
+    # The record covers every role that the earlier driver saved, also one that this driver does not train.
+    assert record["scheduler_samples"] == {path.parent.name: 16 for path in iterations}
+    assert record["bytes"] == sum(_logical_bytes(path) for path in (hf, *iterations))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["other/iter_0000002", "../iter_0000001", "iter_0000001"])
+def test_a_save_receipt_cannot_name_an_asset_outside_the_rollout(tmp_path, name):
+    storage = _storage(tmp_path)
+    with storage.admit(rollout_id=1):
+        hf, actor = storage.pair_paths(1)
+        _write_bytes(hf, 10)
+        _write_bytes(actor, 10)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("1")
+    receipt = {
+        "job_id": "job",
+        "rollout_id": 1,
+        "has_optimizer_state": True,
+        "assets": {**storage.saved_assets(1, (hf, actor)), name: None},
+        "reward": None,
+        "schedule_state": None,
+    }
+    durable_io.write_json(storage.receipt_path, receipt)
+    with pytest.raises(CheckpointStorageError, match="receipt"):
+        storage.validate_capacity()
+    assert not storage.check_rollout_owner("job", 1)
