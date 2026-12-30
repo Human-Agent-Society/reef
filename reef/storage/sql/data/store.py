@@ -273,11 +273,20 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem:
         return self.item_writes.replace_trajectory(owner, item_id, content)
 
+    def read_reference(self, owner: str, item_id: str) -> StoredItem | None:
+        current = self.read(owner, item_id)
+        if current is not None or self.deleted_items.lifecycle is None:
+            return current
+        return self.deleted_items.reference(owner, item_id)
+
+    def deactivate_many(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+        return self.deleted_items.delete_many(owner, item_ids)
+
     def delete(self, owner: str, item_id: str) -> bool:
-        return self.deleted_items.delete(owner, item_id)
+        return self.deleted_items.delete(owner, item_id, permanent=self.deleted_items.lifecycle is not None)
 
     def delete_many(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
-        return self.deleted_items.delete_many(owner, item_ids)
+        return self.deleted_items.delete_many(owner, item_ids, permanent=self.deleted_items.lifecycle is not None)
 
     def maintain(self) -> None:
         super().maintain()

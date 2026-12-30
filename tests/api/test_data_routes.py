@@ -117,6 +117,15 @@ def test_a_query_pages_by_sequence_and_a_task_item_reads_without_content(tmp_pat
             assert (await client.get(base + query, headers=AUTH)).status == 400, query
         assert (await client.delete(f"{base}/missing", headers=AUTH)).status == 404
 
+        install_policy(dispatcher)
+        assert (await client.delete(f"{base}/task-a", headers=AUTH)).status == 200
+        assert (await client.get(f"{base}/task-a", headers=AUTH)).status == 404
+        assert (await (await client.get(f"{base}?kind=task", headers=AUTH)).json())["items"] == []
+        download = await client.get(f"{base}/task-a/archive", headers=AUTH)
+        assert download.status == 200, await download.text()
+        with tarfile.open(fileobj=io.BytesIO(await download.read()), mode="r:gz") as files:
+            assert "task-a/instruction.md" in files.getnames()
+
     served(dispatcher, check)
 
 
@@ -214,8 +223,26 @@ def test_a_batch_read_and_a_count_answer_for_one_owner(tmp_path: Path) -> None:
     served(dispatcher, check)
 
 
-def test_a_delete_of_several_items_takes_them_out_of_their_scenario_until_a_restore(tmp_path: Path) -> None:
+def install_policy(dispatcher):
+    from reef.storage.data.deleted_items import ItemLifecycle
+
+    class Policy(ItemLifecycle):
+        def archive(self, owner, item_ids):
+            return dispatcher.data.store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    dispatcher.data.store.deleted_items.lifecycle = Policy()
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_a_delete_of_several_items_takes_them_out_of_their_scenario_until_a_restore(
+    tmp_path: Path, managed: bool
+) -> None:
     dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    if managed:
+        install_policy(dispatcher)
 
     async def samples(client: TestClient) -> list[str]:
         page = await (await client.get("/reef/scenarios/math/samples", headers=AUTH)).json()
@@ -248,8 +275,11 @@ def test_a_delete_of_several_items_takes_them_out_of_their_scenario_until_a_rest
     served(dispatcher, check)
 
 
-def test_a_deleted_item_is_listed_restored_to_its_scenario_and_purged(tmp_path: Path) -> None:
+@pytest.mark.parametrize("managed", [True, False])
+def test_a_deleted_item_is_listed_restored_to_its_scenario_and_purged(tmp_path: Path, managed: bool) -> None:
     dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    if managed:
+        install_policy(dispatcher)
 
     async def samples(client: TestClient) -> list[str]:
         page = await (await client.get("/reef/scenarios/math/samples", headers=AUTH)).json()
@@ -269,7 +299,14 @@ def test_a_deleted_item_is_listed_restored_to_its_scenario_and_purged(tmp_path: 
         listing = await (await client.get(f"{deleted}?kind=trajectory&limit=1", headers=AUTH)).json()
         (newest,) = listing["items"]
         assert newest["id"] == "t2" and "content" not in newest
-        assert newest["purge_at"] - newest["deleted_at"] == 30 * 24 * 3600
+        reference = await client.get(f"{base}/t1?reference=1", headers=AUTH)
+        if managed:
+            assert newest["purge_at"] is None
+            assert (await reference.json())["id"] == "t1"
+            assert await samples(client) == ["t3"]
+        else:
+            assert reference.status == 404
+            assert newest["purge_at"] - newest["deleted_at"] == 30 * 24 * 3600
         assert listing["next"] == newest["sequence"]
         rest = await (await client.get(f"{deleted}?before={listing['next']}", headers=AUTH)).json()
         assert ([item["id"] for item in rest["items"]], rest["next"]) == (["t1"], None)
