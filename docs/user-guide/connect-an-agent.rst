@@ -205,9 +205,9 @@ A recipe can say what a report must hold, in a JSON Schema (`The reports that a 
 that does not fit, with the name of the field. Without a schema, Reef stores every report, and the recipe's script
 reads it.
 
-When your client knows which call a call follows, it can say so: send the earlier call's receipt in the header
-``x-reef-parent`` of the later call. Reef then links the two exactly, instead of choosing among calls with the same
-messages (`Headers <../reference/http-api.rst#headers>`__). With ``reef-client``, pass it in ``extra_headers``.
+To separate conversations with identical prompts, give each a distinct ``x-reef-session-key`` and repeat it
+on every turn. If you know the parent, also send its receipt in ``x-reef-parent``. Reef prefers that call
+when it belongs to the same session and its request is a prefix of the new request (`Headers <../reference/http-api.rst#headers>`__). With ``reef-client``, pass it in ``extra_headers``.
 
 `The client contract <../developer-guide/production-interfaces.rst#the-client-contract-http>`__ lists every header and
 field of the two calls.

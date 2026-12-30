@@ -70,14 +70,14 @@ def trajectory_batches[T](values: Iterable[tuple[T, int]]) -> Iterator[list[T]]:
 class PendingCreate:
     """A ``create`` call whose rows are ready, and that waits for a transaction that writes them. ``parents`` holds
     the stored nodes that can be the parent of a node in ``calls`` (``TrajectoryNodes.candidates``), read before the
-    lock; the transaction uses them when this is its only create with calls. ``expected_instance_ids`` is None, or the instance of each stored set that the transaction checks before it
+    lock. None asks the transaction to read them under the lock. ``expected_instance_ids`` is None, or the instance of each stored set that the transaction checks before it
     writes the rows (``check_expected_instances``)."""
 
     prepared: list[tuple[NewItem, dict[str, Any], str]]
     values: dict[str, dict[str, Any]]
     calls: dict[str, NewNode]
     generation: tuple[str, str] | None
-    parents: dict[tuple[str, str], list[ParentCandidate]] = field(default_factory=dict)
+    parents: dict[tuple[str, str], list[ParentCandidate]] | None = None
     expected_instance_ids: dict[str, dict[str, str]] | None = None
     done: Event = field(default_factory=Event)
     lead: bool = False
@@ -191,8 +191,10 @@ class ItemWrites:
                 "segment_offset": None if place is None else place.offset,
                 "segment_length": None if place is None else place.length,
             }
-        parents: dict[tuple[str, str], list[ParentCandidate]] = {}
-        if calls:
+        # A second identical reply can arrive after an optimistic read. Resolve ties at write time,
+        # even when this batch also has ordinary calls and some of its inserts are duplicates.
+        parents = None
+        if calls and not any(call.key.require_unique_reply for call in calls.values()):
             # The parents are read here, so the transaction that holds the lock does not wait for these reads.
             with self.database.transaction(read_only=True) as connection:
                 parents = self.database.trajectory_nodes(owner).candidates(connection, list(calls.values()))

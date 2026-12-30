@@ -10,8 +10,9 @@ Let ``P`` be a payload with a message list (``call_shape``), and ``canonical(v)`
 keys and compact separators. The request values of ``P`` are its ``system`` or ``instructions`` value, when it has
 one, and then each message of its message list, each in its ATIF form (``atif_form``, RFC #1300), so that a
 provider's spelling of one message, such as ``cache_control``, cannot split a conversation. ``trajectory_sha256(P)`` is the SHA-256 of ``"trajectory:" +
-canonical(shape)``, where the shape holds the provider, the field names and ``P["tools"]``: two calls have one value
-if and only if they have the same API format and the same tools. ``prefix_sha256(P)[i]`` chains the first ``i + 1``
+canonical(shape)``, where the shape holds the provider, the field names, ``P["tools"]`` and any caller scope
+and session digest. A scoped call without a session requires a unique continuation unless it declares its parent.
+``prefix_sha256(P)[i]`` chains the first ``i + 1``
 request values onto it, so two calls of one trajectory have a common prefix of ``i + 1`` request values if and only
 if their ``i``-th prefix hashes are equal.
 """
@@ -278,6 +279,7 @@ class CallKey:
     prefix_sha256: tuple[str, ...]
     reply_count: int
     reply_sha256: str | None
+    require_unique_reply: bool = False
 
     def __post_init__(self) -> None:
         if len(self.request) != len(self.prefix_sha256):
@@ -327,6 +329,15 @@ def call_key(
     identity: dict[str, Any] = {"provider": provider, "message_field": message_field, "system_field": system_field}
     if "tools" in payload:
         identity["tools"] = payload["tools"]
+    metadata = payload.get("metadata")
+    if isinstance(metadata, Mapping):
+        tags = metadata.get("tags")
+        scope = tags.get("trajectory-scope") if isinstance(tags, Mapping) else None
+        session = metadata.get("session_key_sha256")
+        if isinstance(scope, str) and scope:
+            identity["scope"] = scope
+        if isinstance(session, str) and session:
+            identity["session"] = session
     try:
         trajectory = identity_sha256(identity) if values is None else values.trajectory(identity)
         if values is None:
@@ -342,7 +353,12 @@ def call_key(
         prefixes.append(previous)
     replies = [atif_form(message, provider) for message in reply_messages(payload.get("response")) or []]
     return CallKey(
-        trajectory, tuple(request), tuple(prefixes), len(replies), reply_sha256(replies) if replies else None
+        trajectory,
+        tuple(request),
+        tuple(prefixes),
+        len(replies),
+        reply_sha256(replies) if replies else None,
+        require_unique_reply="scope" in identity and "session" not in identity,
     )
 
 
@@ -369,7 +385,8 @@ def best_parent(
     """The parent of the call of ``key`` among ``candidates``: the candidate whose ``record_id`` is ``declared``, the
     call that the client named (``declared_parent``); else the longest prefix; among one length, a call whose reply
     the request resends; then the newest. ``None`` when there is no candidate. A declared call that is no candidate
-    is not the parent: its messages are not a prefix of the call's."""
+    is not the parent. A scoped request without a session or a valid declaration instead requires a unique
+    longest request followed by its recorded reply."""
     found = list(candidates)
     if not found:
         return None
@@ -377,6 +394,18 @@ def best_parent(
         named = [candidate for candidate in found if candidate.record_id == declared]
         if named:
             return named[0]
+    if key.require_unique_reply:
+        # Shared prompts and repeated requests do not establish a continuation. Never break a tie by time.
+        matching = [
+            candidate
+            for candidate in found
+            if key.continues(candidate.entry_count, candidate.reply_count, candidate.reply_sha256)
+        ]
+        if not matching:
+            return None
+        longest = max(candidate.entry_count for candidate in matching)
+        winners = [candidate for candidate in matching if candidate.entry_count == longest]
+        return winners[0] if len(winners) == 1 else None
     # Only the longest prefix can win, so only its candidates need the hash of the span that follows it, once per
     # reply length.
     longest = max(candidate.entry_count for candidate in found)

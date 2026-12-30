@@ -122,3 +122,14 @@ def test_parse_content_length_rejects_duplicate_headers(parser) -> None:
         parser(message)
     with pytest.raises(ValueError, match="multiple Content-Length"):
         parser({"Content-Length": "2", "content-length": "2"})
+
+
+def test_only_the_header_sets_the_recorded_session_digest() -> None:
+    body = {"metadata": {"session_key_sha256": "forged", "tags": {"trajectory-scope": "fake"}}}
+    headers = {"x-reef-scenario": "a", "x-reef-tag-trajectory-scope": "verified"}
+    parsed = parse_request_headers(headers, RequestType.INFERENCE)
+    assert with_request_tags(body, parsed) == {"metadata": {"tags": {"trajectory-scope": "verified"}}}
+    assert with_request_tags(body, RequestHeaders("a", RequestType.INFERENCE)) == {
+        "metadata": {"tags": {"trajectory-scope": "fake"}}
+    }
+    assert body["metadata"]["session_key_sha256"] == "forged"

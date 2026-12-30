@@ -33,6 +33,7 @@ from reef.core.evaluation.calls import (
     EvaluationCallTotals,
     EvaluationTrajectory,
 )
+from reef.core.http.wire import parse_request_headers, with_request_tags
 from reef.core.model_calls import CallSummary
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import (
@@ -4270,3 +4271,55 @@ def test_a_postgres_store_that_fails_to_start_releases_its_private_job_directory
     with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, pytest.raises(RuntimeError, match="no engine"):
         PostgresDataStore("postgresql://localhost/reef", files)
     assert list(temp.glob("reef-job-directories-*")) == []
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_live_session_matching_in_memory_and_in_storage(store, batch):
+    def call(name, turns, session="", caller="one", parent="", reply="", filler=""):
+        record = conversation(name, turns, filler=filler)
+        headers = {
+            "x-reef-scenario": "math",
+            "x-reef-session-key": session,
+            "x-reef-tag-trajectory-scope": caller,
+            "x-reef-parent": parent,
+        }
+        request = parse_request_headers(headers, RequestType.INFERENCE)
+        payload = dict(with_request_tags(record.payload, request))
+        if reply:
+            payload["response"] = {"choices": [{"message": {"role": "assistant", "content": reply}}]}
+        return replace(record, payload=payload)
+
+    cases = [
+        (call("a", 1, "alpha"), None),
+        (call("b", 1, "beta", parent="a"), None),
+        (call("other", 1, "alpha", caller="two"), None),
+        (call("follow", 3, "alpha", parent="b"), "a"),
+        (call("branch", 5, "alpha", parent="a"), "a"),
+        (call("summary", 1, "alpha", filler="compressed"), None),
+        (call("omitted", 3), None),
+        (call("first", 1), None),
+        (call("same", 1), None),
+        (call("ambiguous", 3), None),
+        (call("explicit", 3, parent="first"), "first"),
+        (call("unique", 1, caller="third"), None),
+        (call("different", 1, caller="third", reply="different"), None),
+        (call("continued", 3, caller="third"), "unique"),
+        (call("far", 1 + 2 * PROBED_PREFIXES, caller="third"), "continued"),
+        (call("farther", 3 + 2 * PROBED_PREFIXES, caller="third"), "far"),
+        (call("wrong", 1, caller="fourth", reply="wrong"), None),
+        (call("unrelated", 3, caller="fourth"), None),
+    ]
+    items = [record_item(record) for record, _ in cases]
+    if batch:
+        store.create("acme", items)
+    else:
+        for item in items:
+            store.create("acme", [item])
+    index = TrajectoryIndex()
+    for record, _ in cases:
+        index.add(record, named_parent=declared_parent(record.payload))
+    links = store.record_links("acme", [item.item_id for item in items])
+    for (record, parent), item in zip(cases, items, strict=True):
+        assert links[item.item_id].parent == (f"math/{parent}" if parent else None), item.item_id
+        assert index.calls[record.agent_record_id].parent == parent, item.item_id
+        assert store.read("acme", item.item_id).content == item.content

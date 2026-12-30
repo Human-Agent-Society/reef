@@ -7,6 +7,7 @@ record in ``reef.protocol.records``.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections.abc import Mapping
@@ -66,6 +67,8 @@ class RequestHeaders:
     tags: Mapping[str, str] = field(default_factory=dict)
     #: The receipt that ``x-reef-parent`` names, or None.
     parent: str | None = None
+    #: A digest for grouping records. Do not put the routing key itself in the record.
+    session_digest: str | None = None
 
 
 def scenario_header(headers: Mapping[str, str]) -> str:
@@ -87,11 +90,13 @@ def parse_request_headers(headers: Mapping[str, str], request_type: RequestType)
         if key.startswith(TAG_HEADER_PREFIX) and len(key) > len(TAG_HEADER_PREFIX) and value.strip()
     }
 
+    session = normalized.get(SESSION_KEY_HEADER, "").strip()
     return RequestHeaders(
         scenario=scenario,
         request_type=request_type,
         tags=tags,
         parent=normalized.get(PARENT_HEADER, "").strip() or None,
+        session_digest=hashlib.sha256(session.encode()).hexdigest() if session else None,
     )
 
 
@@ -165,17 +170,19 @@ class ReportPayload:
 
 
 def with_request_tags(payload: Mapping[str, Any], parsed: RequestHeaders) -> Mapping[str, Any]:
-    """Carry ``x-reef-tag-*`` and ``x-reef-parent`` through to the INFERENCE record's metadata, as ``tags`` and
-    ``parent``.
-
-    Only inference: a tag is context about a served exchange, and its
-    readers correlate on the inference side. This stores
-    every pair as sent; the service reads no value. The store reads ``parent`` when it links the call
-    (``reef.core.trajectory.index.declared_parent``).
-    """
-    if parsed.request_type is not RequestType.INFERENCE or not (parsed.tags or parsed.parent):
+    """Copy inference tags, the declared parent and a digest of the session header into record metadata.
+    Only the header can set the digest. A proxy can set the trajectory-scope tag to partition its callers."""
+    if parsed.request_type is not RequestType.INFERENCE:
         return payload
-    metadata = dict(payload.get("metadata") or {})
+    supplied = payload.get("metadata")
+    if not (parsed.tags or parsed.parent or parsed.session_digest) and not (
+        isinstance(supplied, Mapping) and "session_key_sha256" in supplied
+    ):
+        return payload
+    metadata = dict(supplied or {})
+    metadata.pop("session_key_sha256", None)
+    if parsed.session_digest:
+        metadata["session_key_sha256"] = parsed.session_digest
     if parsed.tags:
         metadata["tags"] = {**(metadata.get("tags") or {}), **parsed.tags}
     if parsed.parent:
