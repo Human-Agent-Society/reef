@@ -106,6 +106,10 @@ the served adapter.
    ``reef.agent_record_id`` : stream field
        The receipt of a stream, in a chunk with empty ``choices`` before ``data: [DONE]``.
 
+With ``"stream_options": {"include_usage": true}``, the chunk with the token usage comes before the receipt chunk. The
+receipt chunk has no ``usage``. A client that reads only the last chunk therefore misses the usage: keep the last
+``usage`` that is not null until ``data: [DONE]``.
+
 **Example:**
 
 .. container:: example

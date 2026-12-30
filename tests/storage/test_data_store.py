@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 import sqlite3
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +15,7 @@ from dataclasses import asdict, replace
 from itertools import batched
 from pathlib import Path
 from types import MappingProxyType
+from unittest.mock import Mock
 
 import pytest
 import sqlalchemy
@@ -408,6 +410,46 @@ def test_metadata_says_what_an_item_is_and_which_scenarios_use_it(store):
         store.create("acme", [trajectory("y"), trajectory("y")])
     with pytest.raises(ValueError, match="owner"):
         store.create("a/b", [trajectory("y")])
+
+
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_content_or_metadata_is_refused(store, number):
+    with pytest.raises(ValueError, match="finite numbers"):
+        store.create(
+            "acme",
+            [NewItem("t", {**ATIF, "extra": {"reef": {"reward": number}}}, {"kind": "trajectory"})],
+        )
+    with pytest.raises(ValueError, match="finite numbers"):
+        store.create("acme", [NewItem("t", ATIF, {"kind": "trajectory", "score": number})])
+    store.create("acme", [trajectory("plain")])
+    with pytest.raises(ValueError, match="finite numbers"):
+        store.update("acme", ["plain"], {"score": number})
+    assert store.read("acme", "plain").metadata == {"kind": "trajectory", "owner": "acme", "scenarios": {}}
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["plain"]
+
+
+def test_a_captured_call_with_a_non_finite_number_is_kept(store):
+    content = record_content("r1")
+    content["payload"] = {**content["payload"], "logprob": float("-inf")}
+    store.create("acme", [NewItem("coding/r1", content, {"kind": "record", "origin": ORIGIN})])
+    assert store.read("acme", "coding/r1").content["payload"]["logprob"] == float("-inf")
+
+
+def test_nul_in_metadata_and_ids_is_refused_and_a_nul_read_is_missing(store):
+    with pytest.raises(ValueError, match="NUL"):
+        store.create("acme", [NewItem("t\0", ATIF, {"kind": "trajectory"})])
+    with pytest.raises(ValueError, match="NUL"):
+        store.create("acme", [trajectory("t", note="a\0b")])
+    with pytest.raises(ValueError, match="NUL"):
+        store.create("acme", [trajectory("t", **{"note\0": "x"})])
+    (plain,) = store.create("acme", [trajectory("plain")])
+    with pytest.raises(ValueError, match="NUL"):
+        store.update("acme", ["plain"], {"note": "a\0b"})
+    with pytest.raises(ValueError, match="NUL"):
+        store.create("owner\0", [trajectory("t")])
+    assert store.read("acme", "a\0b") is None
+    assert [item.item_id for item in store.read_many("acme", ["plain", "a\0b"])] == [plain.item_id]
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["plain"]
 
 
 @pytest.mark.parametrize("kind", ["harness", "harness_plugin"])
@@ -4203,3 +4245,28 @@ def test_external_retention_keeps_references_out_of_training(store, monkeypatch)
     assert store.delete("acme", "t1")
     assert store.read_reference("acme", "t1") is None
     assert store.deleted_items.page("acme") == ()
+
+
+def use_temporary_directory(tmp_path, monkeypatch):
+    """Send the private job directory of a new store to ``tmp_path / "temp"``, and return that folder."""
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    return temp
+
+
+def test_a_sqlite_store_that_fails_to_start_releases_its_private_job_directory(tmp_path, monkeypatch):
+    # A store that fails to start is never returned, so nothing can close it: its private directory must go.
+    temp = use_temporary_directory(tmp_path, monkeypatch)
+    monkeypatch.setattr("reef.storage.sql.data.store.upgrade_schema", Mock(side_effect=RuntimeError("schema failed")))
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, pytest.raises(RuntimeError, match="schema failed"):
+        SQLiteDataStore(None, files)
+    assert list(temp.glob("reef-job-directories-*")) == []
+
+
+def test_a_postgres_store_that_fails_to_start_releases_its_private_job_directory(tmp_path, monkeypatch):
+    temp = use_temporary_directory(tmp_path, monkeypatch)
+    monkeypatch.setattr("reef.storage.sql.data.store.create_engine", Mock(side_effect=RuntimeError("no engine")))
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, pytest.raises(RuntimeError, match="no engine"):
+        PostgresDataStore("postgresql://localhost/reef", files)
+    assert list(temp.glob("reef-job-directories-*")) == []

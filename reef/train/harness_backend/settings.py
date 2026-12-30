@@ -61,8 +61,9 @@ class HarnessDeploymentSettings(Settings):
         default_factory=dict,
         help=(
             "Model metadata by exact model name: context-window, a positive token count, and reasoning, a"
-            " boolean. Reef binds it only for an adapter whose model binding writes {model_metadata}, such as"
-            " codex. Without an entry for the model, such an adapter's binding reads the provider's /models."
+            " boolean. Reef gives the window to each adapter whose model binding states one. Without an entry for the"
+            " model, an adapter whose binding writes {model_metadata}, such as codex, reads the provider's /models;"
+            " the others state a default window."
         ),
     )
     state_dir: str = config_option(

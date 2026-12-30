@@ -4,6 +4,7 @@ import dataclasses
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -876,3 +877,258 @@ def test_checkpoint_upload_runs_outside_run_lock_drains_on_close_and_prunes_lock
     del lock_ref
     gc.collect()
     assert "ephemeral-run" not in tracker._run_locks
+
+
+@pytest.mark.unit
+def test_failed_init_retries_after_backoff_and_logs_subsequent_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    from reef.observability import wandb as wandb_module
+
+    now = [1000.0]
+    monkeypatch.setattr(wandb_module.time, "monotonic", lambda: now[0])
+    released: list[str] = []
+    monkeypatch.setattr(wandb_module, "release_failed_run_id", released.append)
+
+    class FlakyClient(_StubClient):
+        def __init__(self, failures: int) -> None:
+            super().__init__()
+            self.remaining_failures = failures
+
+        def init(self, **kwargs):
+            self.init_calls.append(kwargs)
+            if self.remaining_failures > 0:
+                self.remaining_failures -= 1
+                raise RuntimeError("transient outage")
+            run = _StubRun(config=kwargs.get("config"))
+            self.runs.append(run)
+            return run
+
+    client = FlakyClient(failures=1)
+    tracker = _tracker(client, mode="online")
+    context = _context()
+    scenario_logger = tracker.bind_scenario(
+        scenario=context.scenario,
+        recipe=context.recipe,
+        source_artifacts=context.source_artifacts,
+        run_segment=0,
+    )
+    assert len(client.init_calls) == 1
+    assert released == [client.init_calls[0]["id"]]
+    assert tracker.experiment_run(context) is None
+
+    # Within the retry backoff window, neither training commits nor namespace metrics retry init.
+    now[0] += wandb_module.INIT_RETRY_BACKOFF_SECONDS - 1.0
+    tracker.record(_event(commit_number=1, run_step=0))
+    scenario_logger.log({"training/queue": 1}, namespace="operations")
+    assert len(client.init_calls) == 1
+    assert client.runs == []
+
+    # Once the backoff window elapses, the next call retries with the same run ID and resumes logging.
+    now[0] += 1.0
+    tracker.record(_event(commit_number=2, run_step=1))
+    scenario_logger.log({"training/queue": 2}, namespace="operations")
+    assert len(client.init_calls) == 2
+    assert client.init_calls[0]["id"] == client.init_calls[1]["id"]
+    assert len(client.runs) == 1
+    assert len(client.runs[0].logged) == 2
+    assert client.runs[0].logged[0][0]["train/step"] == 1
+    assert client.runs[0].logged[1][0]["operations/training/queue"] == 2
+    tracker.close()
+
+
+@pytest.mark.unit
+def test_failed_define_metric_finishes_partial_run_and_retries_after_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from reef.observability import wandb as wandb_module
+
+    now = [2000.0]
+    monkeypatch.setattr(wandb_module.time, "monotonic", lambda: now[0])
+
+    class FailingDefineRun(_StubRun):
+        def define_metric(self, *args, **kwargs) -> None:
+            raise RuntimeError("define_metric failed")
+
+    class PartialFailureClient(_StubClient):
+        def init(self, **kwargs):
+            self.init_calls.append(kwargs)
+            run = (
+                FailingDefineRun(config=kwargs.get("config"))
+                if len(self.init_calls) == 1
+                else _StubRun(config=kwargs.get("config"))
+            )
+            self.runs.append(run)
+            return run
+
+    client = PartialFailureClient()
+    tracker = _tracker(client, mode="online")
+    tracker.record(_event(commit_number=1, run_step=0))
+    assert len(client.runs) == 1
+    assert client.runs[0].finished is True
+
+    now[0] += wandb_module.INIT_RETRY_BACKOFF_SECONDS
+    tracker.record(_event(commit_number=2, run_step=1))
+    assert len(client.runs) == 2
+    assert client.runs[1].finished is False
+    assert client.runs[1].logged[0][0]["train/step"] == 1
+    tracker.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fail_stage", ["init", "define_metric"])
+def test_failed_component_init_defines_component_metrics_after_recovery(
+    monkeypatch: pytest.MonkeyPatch, fail_stage: str
+) -> None:
+    from reef.observability import wandb as wandb_module
+
+    now = [3000.0]
+    monkeypatch.setattr(wandb_module.time, "monotonic", lambda: now[0])
+
+    class FailingDefineRun(_StubRun):
+        def define_metric(self, *args, **kwargs) -> None:
+            raise RuntimeError("base define_metric failed")
+
+    class FlakyComponentClient(_StubClient):
+        def init(self, **kwargs):
+            self.init_calls.append(kwargs)
+            if len(self.init_calls) == 1:
+                if fail_stage == "init":
+                    raise RuntimeError("transient outage")
+                run: _StubRun = FailingDefineRun(config=kwargs.get("config"))
+            else:
+                run = _StubRun(config=kwargs.get("config"))
+            self.runs.append(run)
+            return run
+
+    client = FlakyComponentClient()
+    tracker = _tracker(client, mode="online")
+    first_event = dataclasses.replace(
+        _event(commit_number=1, run_step=0),
+        context=dataclasses.replace(_context(commit_number=1, run_step=0), component="harness"),
+    )
+    second_event = dataclasses.replace(
+        _event(commit_number=2, run_step=1),
+        context=dataclasses.replace(_context(commit_number=2, run_step=1), component="harness"),
+    )
+
+    tracker.record(first_event)
+    assert tracker.run_components == {}
+
+    now[0] += wandb_module.INIT_RETRY_BACKOFF_SECONDS
+    tracker.record(second_event)
+
+    recovered = client.runs[-1]
+    assert (("harness/*",), {"step_metric": "train/step"}) in recovered.defined
+    assert (("harness/step/step",), {}) in recovered.defined
+    assert recovered.logged[0][0]["harness/train/loss"] == pytest.approx(0.25)
+    tracker.close()
+
+
+@pytest.mark.unit
+def test_release_failed_run_id_uses_current_process_service_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import sys
+    import types
+
+    from reef.observability import wandb as wandb_module
+
+    finished: list[str] = []
+
+    class FakeConnection:
+        def inform_finish(self, run_id: str) -> None:
+            finished.append(run_id)
+
+    fake_setup = types.ModuleType("wandb.sdk.wandb_setup")
+    monkeypatch.setattr(
+        fake_setup, "_singleton", types.SimpleNamespace(_pid=os.getpid(), _connection=FakeConnection()), raising=False
+    )
+    monkeypatch.setitem(sys.modules, "wandb.sdk.wandb_setup", fake_setup)
+
+    wandb_module.release_failed_run_id("run-123")
+    assert finished == ["run-123"]
+
+    # Stale singleton from a parent process after fork must be ignored.
+    monkeypatch.setattr(
+        fake_setup,
+        "_singleton",
+        types.SimpleNamespace(_pid=os.getpid() + 1, _connection=FakeConnection()),
+        raising=False,
+    )
+    wandb_module.release_failed_run_id("run-456")
+    assert finished == ["run-123"]
+
+
+@pytest.mark.unit
+def test_failed_init_recovers_with_real_wandb_sdk_after_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    wandb = pytest.importorskip("wandb")
+
+    from reef.observability import wandb as wandb_module
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        refused_port = probe.getsockname()[1]
+
+    monkeypatch.setenv("WANDB_BASE_URL", f"http://127.0.0.1:{refused_port}")
+    monkeypatch.setenv("WANDB_API_KEY", "0" * 40)
+    monkeypatch.setenv("WANDB_SILENT", "true")
+    monkeypatch.setenv("WANDB_INIT_TIMEOUT", "3")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setenv("WANDB_DIR", str(tmp_path))
+
+    now = [time.monotonic()]
+    monkeypatch.setattr(wandb_module.time, "monotonic", lambda: now[0])
+
+    class OutageThenOfflineClient:
+        Artifact = wandb.Artifact
+
+        def __init__(self) -> None:
+            self.starts = 0
+            self.runs: list[Any] = []
+
+        def init(self, **options: Any) -> Any:
+            self.starts += 1
+            if self.starts == 1:
+                options["settings"] = wandb.Settings(
+                    console="off",
+                    init_timeout=2,
+                    x_graphql_timeout_seconds=1,
+                    x_graphql_retry_max=0,
+                )
+            else:
+                options["mode"] = "offline"
+            run = wandb.init(**options)
+            self.runs.append(run)
+            return run
+
+    client = OutageThenOfflineClient()
+    tracker = WandbExperimentTracker(
+        WandbSettings(enabled=True, project="reef-tests", mode="online", directory=str(tmp_path / "run")),
+        model="Qwen/test",
+        training_config={},
+        client=client,
+    )
+    try:
+        context = _context(scenario="retry-sdk")
+        scenario_logger = tracker.bind_scenario(
+            scenario=context.scenario,
+            recipe=context.recipe,
+            source_artifacts=context.source_artifacts,
+            run_segment=0,
+        )
+        assert client.starts == 1
+        assert client.runs == []
+
+        now[0] += wandb_module.INIT_RETRY_BACKOFF_SECONDS
+        tracker.record(_event(scenario="retry-sdk", commit_number=1, run_step=0))
+        scenario_logger.log({"training/queue": 1}, namespace="operations")
+
+        assert client.starts == 2
+        assert len(client.runs) == 1
+        assert client.runs[0].summary.get("train/step") == 0
+        assert client.runs[0].summary.get("reef/operations_events") == 1
+    finally:
+        tracker.close()

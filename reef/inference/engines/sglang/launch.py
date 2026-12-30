@@ -24,7 +24,7 @@ from reef.inference.engines.process import (
 )
 from reef.inference.engines.sglang.config import SGLangSettings
 from reef.inference.engines.sglang.engine import ReefSGLangEngine
-from reef.inference.engines.sglang.process import launch_router
+from reef.inference.engines.sglang.process import launch_router, typed_options
 
 logger = logging.getLogger(__name__)
 
@@ -140,11 +140,14 @@ class SGLangCluster:
         configured_port = self.config.router_port
         names = {item.name for item in fields(RouterArgs)}
         # A router version without one of these options does not get it.
-        options = {
-            key: value
-            for key, value in {**self.router_defaults(), **self.config.router_options}.items()
-            if key in names
-        }
+        options = typed_options(
+            RouterArgs,
+            {
+                key: value
+                for key, value in {**self.router_defaults(), **self.config.router_options}.items()
+                if key in names
+            },
+        )
         # Probe, bind and connect on the same address, including when the deployment selects loopback.
         probe_port = partial(node_address_and_port, host=self.config.router_options.get("host"))
         start_port, metrics_start_port, attempt = 3000, 4000, 1

@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from reef.control.data_access import DataAccess
+from reef.core.values import finite_json_number, reject_json_constant
 from reef.core.work.data import (
     DATA_SYNC_QUEUE,
     ITEM_KINDS,
@@ -186,7 +187,7 @@ def jsonl_trajectories(texts: Iterable[tuple[str, Iterable[str]]]) -> Iterator[t
             if not line.strip():
                 continue
             try:
-                document = json.loads(line)
+                document = json.loads(line, parse_float=finite_json_number, parse_constant=reject_json_constant)
                 TrajectorySample(document)
                 item_id = check_item_id(document.get("session_id"))
             except (ValueError, TypeError, AttributeError) as exc:
