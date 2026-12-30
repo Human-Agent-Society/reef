@@ -105,7 +105,7 @@ def tttd_loss(
     loss = tinker_loss_sum * int(step_global_batch_size)
 
     if log_probs.numel() == 0:
-        loss = loss + 0 * logits.sum()
+        loss = loss + logits[..., :0].sum()
 
     ratio = torch.exp(log_probs.detach().float() - rollout_log_probs.float())
     old_policy_kl = rollout_log_probs.float() - log_probs.detach().float()

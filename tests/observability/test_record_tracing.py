@@ -10,6 +10,7 @@ from collections.abc import Sequence
 import pytest
 from tests.support.artifact_versions import ImportingComponent
 from tests.support.coordination import memory_coordination
+from tests.support.json_reads import count_json_reads
 from tests.support.records import report, token_inference
 from tests.support.request_training import train_on_request
 from tests.support.runtime_stubs import live_objects
@@ -704,21 +705,13 @@ def test_stream_token_usage_skips_delta_chunks_without_json_loads(monkeypatch) -
     pytest.importorskip("opentelemetry.sdk")
     from reef.observability import open_telemetry
 
-    real_loads = json.loads
-    load_calls = 0
-
-    def counting_loads(*args, **kwargs):
-        nonlocal load_calls
-        load_calls += 1
-        return real_loads(*args, **kwargs)
-
-    monkeypatch.setattr(open_telemetry.json, "loads", counting_loads)
+    read = count_json_reads(monkeypatch)
     chunks = [f'data: {{"choices":[{{"delta":{{"content":"t{index}"}}}}],"usage":null}}\n\n' for index in range(500)]
     chunks.append('data: {"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":17}}\n\n')
     chunks.append("data: [DONE]\n\n")
     usage = open_telemetry.stream_token_usage("".join(chunks))
     assert usage == {"input_tokens": 42, "output_tokens": 17}
-    assert load_calls <= 2
+    assert len(read) <= 2
 
 
 @pytest.mark.unit

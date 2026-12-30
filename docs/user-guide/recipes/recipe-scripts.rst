@@ -180,7 +180,9 @@ Network and secrets
 
 ``src`` reaches Reef's round routes, the served model, the models of ``inference.models`` and the hosts of
 ``src.egress``. The tests reach the round routes only. Docker cannot enforce this: there, both scripts reach the whole
-network.
+network. When the deployment `runs each round in a one-time sandbox
+<../production.rst#run-each-round-in-a-one-time-sandbox>`__, the limit holds for the whole sandbox: the tests also reach
+the hosts of ``src.egress``.
 
 To call a model outside Reef, such as a judge, name it in `inference.models
 <../../reference/configuration-inference.rst#name-models-outside-reef>`__ of the deployment. Reef sends the call and
@@ -188,7 +190,10 @@ keeps the provider's key.
 
 ``src.secrets`` names variables, such as ``HF_TOKEN``. Set each one in the environment of the evaluation service,
 which is the process of ``reef serve`` when one process runs every service. A round fails when a variable is
-missing. A name has upper case letters, digits and ``_``, and does not start with ``REEF_``.
+missing. A name has upper case letters, digits and ``_``, and does not start with ``REEF_``. Reef keeps what the scripts
+print, and hides each value of at least 8 bytes in it (`Read the output of a round
+<../../reference/http-api-recipe-runs.rst#read-the-output-of-a-round>`__). A deployment that runs each round in a
+one-time sandbox gives no secrets: it refuses the start of a recipe that names one.
 
 .. warning::
 

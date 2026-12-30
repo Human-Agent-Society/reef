@@ -260,6 +260,59 @@ def test_a_sao_job_runs_k_critic_steps_then_the_actor(tmp_path, sao_stacks, sett
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("interval", "warmup"), [(1, 1), (2, 2)])
+def test_fresh_sao_workers_continue_critic_warmup(tmp_path, sao_stacks, monkeypatch, interval, warmup):
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+    from reef.train.slime_backend.single_job import SaveRoot
+
+    data = JobData(
+        "batch",
+        tuple(
+            policy_trajectory(
+                f"s{index}", (9, 1, 2, 3), (1, 1, 1), (-0.1, -0.2, -0.3), 0.5, action_mask=(1, 1, 1)
+            ).with_training(artifact_id="artifact-1")
+            for index in range(6 * interval)
+        ),
+    )
+
+    def attempt(name, offset, stop, progress=None):
+        path = tmp_path / name
+        stack = sao_stacks(path, critic_only_steps=warmup)
+        root = SaveRoot(path, stack.component.storage.megatron_root)
+        start = root.write_base_start(schedule_progress=progress)
+        save = stack.actor.save_model
+
+        def checkpoint(rollout_id, force_sync):
+            samples = progress["scheduler_samples"] if progress else 0
+            save_scheduler_progress(
+                root.megatron_root, rollout_id, samples + 2 * interval * len(stack.actor.train_calls)
+            )
+            save(rollout_id, force_sync)
+
+        monkeypatch.setattr(stack.actor, "save_model", checkpoint)
+        monkeypatch.setattr(stack.component, "stopping", lambda _: offset + interval * len(stack.actor.saved) == stop)
+        options = {"objective": SAO, "resume_step": offset, "save_interval": interval}
+        job = TrainingJob("job", "slime", str(start), job_data_ref(data), options, scenario="s")
+        directory = stack.component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+        assert stack.component.run(job, directory)["trained_steps"] == stop
+        actors = [index for index, _ in stack.actor.train_calls]
+        critics = [index for index, _ in stack.critic.train_calls]
+        return actors, critics, root.schedule_progress(stack.actor.saved[-1][0])
+
+    with pytest.raises(ValueError, match="saved rollout position"):
+        attempt("missing", interval, 3 * interval)
+    expected_actors, expected_critics, end = attempt("reference", 0, 3 * interval)
+    assert expected_actors == list(range(warmup, 3))
+    split = 2 if interval == 1 else interval
+    actors, critics, progress = attempt("before", 0, split)
+    more_actors, more_critics, resumed = attempt("after", split, 3 * interval, progress)
+    assert actors + more_actors == expected_actors
+    assert critics + more_critics == expected_critics
+    assert resumed == end
+
+
+@pytest.mark.unit
 def test_ten_valid_batches_warm_up_critic_before_first_actor_update(tmp_path, sao_stacks) -> None:
     stack = sao_stacks(tmp_path, critic_only_steps=10)
     for step in range(11):

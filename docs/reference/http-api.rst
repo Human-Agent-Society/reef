@@ -602,6 +602,8 @@ Start, read and stop a scenario's recipe run; what the scripts of its rounds rea
      - List the recipe runs
    * - `GET /reef/scenarios/{scenario}/recipe-runs/{run_id} <http-api-recipe-runs.rst#get-reef-scenarios-scenario-recipe-runs-run-id>`__
      - Read a recipe run
+   * - `GET /reef/scenarios/{scenario}/recipe-runs/{run_id}/rounds/{round}/output <http-api-recipe-runs.rst#get-reef-scenarios-scenario-recipe-runs-run-id-rounds-round-output>`__
+     - Read the output of a round
    * - `POST /reef/scenarios/{scenario}/recipe-runs/{run_id}/stop <http-api-recipe-runs.rst#post-reef-scenarios-scenario-recipe-runs-run-id-stop>`__
      - Stop a recipe run
    * - `GET /reef/scenarios/{scenario}/rounds/v1/round <http-api-recipe-runs.rst#get-reef-scenarios-scenario-rounds-v1-round>`__

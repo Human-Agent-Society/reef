@@ -69,3 +69,5 @@ def test_sections_validate_invariants_standalone() -> None:
         DataSection(task_import_manifest="manifest.json")
     with pytest.raises(ValueError, match=r"evaluation\.max-sandboxes"):
         EvaluationSection(evaluation_max_sandboxes=0)
+    with pytest.raises(ValueError, match=r"sandbox\.recipe-rounds must be an object"):
+        EvaluationSection(recipe_round_sandbox="e2b")

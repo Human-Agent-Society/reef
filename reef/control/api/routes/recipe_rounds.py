@@ -1,5 +1,5 @@
-"""The routes of recipe runs (RFC #2370): a person starts, reads and stops a scenario's recipe run with the
-service token, and the scripts of each round call the round routes with their round token.
+"""The routes of recipe runs (RFC #2370): a person starts, reads and stops a scenario's recipe run, and reads what its
+rounds printed, with the service token, and the scripts of each round call the round routes with their round token.
 
 Every route needs a round token (``reef.core.http.auth.round_token_for``) whose round is open in the token's phase
 (``reef.control.operations.recipe_rounds.open_round``). ``src`` reads and writes its state (``state/src``) and proposes
@@ -29,6 +29,7 @@ from reef.control.operations.recipe_rounds import (
     check_recipe_run,
     open_round,
     read_recipe_run,
+    read_round_output,
     start_recipe_run,
     stop_recipe_run,
 )
@@ -302,6 +303,21 @@ def register_recipe_round_routes(
         body = await asyncio.to_thread(read_runs, request.match_info["scenario"], request.match_info.get("run_id"))
         return web.json_response(body, headers={"Cache-Control": "no-store"})
 
+    async def get_output(request: web.Request) -> web.Response:
+        require_service_token(request)
+        scenario, run_id = request.match_info["scenario"], request.match_info["run_id"]
+        try:
+            round_number = int(request.match_info["round"])
+            attempt = int(request.query["attempt"]) if "attempt" in request.query else None
+        except ValueError:
+            raise ValueError("a round and an attempt are integers") from None
+        if round_number < 0:
+            raise ValueError("a round is an integer from 0")
+        body = await asyncio.to_thread(
+            read_round_output, dispatcher.lifecycle.access, scenario, run_id, round_number, attempt
+        )
+        return web.json_response(body, headers={"Cache-Control": "no-store"})
+
     async def post_stop(request: web.Request) -> web.Response:
         require_service_token(request)
         scenario, run_id = request.match_info["scenario"], request.match_info["run_id"]
@@ -311,6 +327,7 @@ def register_recipe_round_routes(
     add_public_route(app, "recipe_runs.post_start", post_start)
     add_public_route(app, "recipe_runs.get_runs", get_runs)
     add_public_route(app, "recipe_runs.get_run", get_runs)
+    add_public_route(app, "recipe_runs.get_output", get_output)
     add_public_route(app, "recipe_runs.post_stop", post_stop)
     add_public_route(app, "recipe_rounds.get_round", get_round)
     add_public_route(app, "recipe_rounds.get_state_keys", get_state)
