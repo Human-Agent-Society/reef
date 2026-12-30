@@ -168,6 +168,18 @@ REFUSED_REPLIES = {
     "a file that is no text": (with_file("tests", "a.json", {"a": 1}), "tests/a.json must be text"),
     "a path above the task": (with_file("tests", "../a", "x"), "a file the task cannot hold: '../a'"),
     "a path of five levels": (with_file("tests", "a/b/c/d/e", "x"), "a file the task cannot hold: 'a/b/c/d/e'"),
+    "a compose file in the environment": (
+        with_file("environment", "docker-compose.yaml", "services:\n  main:\n    volumes:\n      - /:/host\n"),
+        "must not hold a docker-compose.yaml",
+    ),
+    "a compose file in the tests": (
+        with_file("tests", "docker-compose.yaml", "services:\n  main:\n    image: python:3.12-slim\n"),
+        "must not hold a docker-compose.yaml",
+    ),
+    "a compose file in another case": (
+        with_file("environment", "Docker-Compose.yaml", "services:\n  main:\n    platform: linux/amd64\n"),
+        "must not hold a docker-compose.yaml",
+    ),
     "a hint among the files": (with_file("solution", "hint.txt", "x"), "must not name hint.txt"),
     "a hint that is no text": (with_key("hint", ["x"]), "hint must be non-empty text"),
     "a lone surrogate": (with_key("hint", "\ud83d"), "hint is not valid text"),
