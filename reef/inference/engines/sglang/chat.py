@@ -9,6 +9,7 @@ stream so clients see tokens as they are produced.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
@@ -97,7 +98,7 @@ class SGLangGenerateClient(NativeGenerateClient):
             sampling["sampling_seed"] = request["seed"]
         schema = response_json_schema(request)
         if schema is not None:
-            sampling["json_schema"] = dict(schema)
+            sampling["json_schema"] = json.dumps(schema)
         for key, value in defaults.items():
             if key != "max_new_tokens":
                 sampling.setdefault(key, value)

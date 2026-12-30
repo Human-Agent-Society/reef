@@ -109,8 +109,12 @@ def anthropic_request(payload: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("Anthropic output_config must be an object")
         shape = output_config.get("format")
         if shape is not None:
-            if not isinstance(shape, Mapping) or shape.get("type") != "json_schema" or "schema" not in shape:
-                raise ValueError("output_config.format must be a json_schema with a schema")
+            if (
+                not isinstance(shape, Mapping)
+                or shape.get("type") != "json_schema"
+                or not isinstance(shape.get("schema"), Mapping)
+            ):
+                raise ValueError("output_config.format must be a json_schema with an object schema")
             request["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {"name": "output", "schema": shape["schema"], "strict": True},

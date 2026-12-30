@@ -317,6 +317,13 @@ def test_a_tool_of_a_namespace_keeps_its_namespace():
     assert backend.bodies[1]["messages"][1]["tool_calls"][0]["function"]["name"] == "agents__spawn"
 
 
+def test_a_responses_call_can_ask_for_text_or_any_json_object():
+    backend = ChatBackend()
+    send(backend, RESPONSES_PATH, text={"format": {"type": "text"}})
+    send(backend, RESPONSES_PATH, text={"format": {"type": "json_object"}})
+    assert [body.get("response_format") for body in backend.bodies] == [None, {"type": "json_object"}]
+
+
 def test_a_json_schema_reaches_the_backend_from_both_dialects():
     backend = ChatBackend()
     schema = {"type": "object", "properties": {}}
@@ -337,6 +344,10 @@ def test_a_json_schema_reaches_the_backend_from_both_dialects():
         (MESSAGES_PATH, {"tools": [{"type": "web_search_20250305", "name": "web_search"}]}, "web_search_20250305"),
         (MESSAGES_PATH, {"output_config": {"format": {"type": "xml"}}}, "output_config.format"),
         (RESPONSES_PATH, {"previous_response_id": "resp_1"}, "previous_response_id"),
+        (RESPONSES_PATH, {"text": "json"}, "text"),
+        (RESPONSES_PATH, {"text": {"format": "json_schema"}}, "text.format"),
+        (RESPONSES_PATH, {"text": {"format": {"type": "xml"}}}, "text.format"),
+        (RESPONSES_PATH, {"text": {"format": {"type": "json_schema", "name": "out"}}}, "schema object"),
         (RESPONSES_PATH, {"input": []}, "input"),
         (RESPONSES_PATH, {"input": [{"type": "item_reference", "id": "x"}]}, "'item_reference'"),
         (RESPONSES_PATH, {"tools": [{"type": "web_search"}]}, "'web_search'"),
@@ -861,6 +872,6 @@ def test_native_engine_clients_forward_json_schema_in_sampling_params() -> None:
         "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}},
     }
     sglang_params = SGLangGenerateClient().sampling_params(request, {})
-    assert sglang_params["json_schema"] == schema
+    assert json.loads(sglang_params["json_schema"]) == schema
     vllm_params = VLLMGenerateClient().sampling_params(request, {})
     assert vllm_params["structured_outputs"] == {"json": schema}
