@@ -53,13 +53,26 @@ def retry_after_from_headers(headers: Mapping[str, str] | None) -> float | None:
     return max(0.0, epoch_seconds - time.time())
 
 
+def retryable_tinker_errors() -> tuple[type[Exception], ...]:
+    """The installed SDK's ``RetryableException`` in a tuple, or an empty tuple when unavailable.
+
+    In Tinker, ``RetryableException`` subclasses ``Exception`` rather than ``TinkerError`` and escapes a request
+    future's ``.result()`` on HTTP 410 when retries are disabled.
+    """
+    try:
+        return (importlib.import_module("tinker.lib.retryable_exception").RetryableException,)
+    except ImportError:
+        return ()
+
+
 def upstream_error_from_tinker(exc: Exception) -> UpstreamStatusError:
-    """Translate a Tinker SDK ``TinkerError`` into an ``UpstreamStatusError`` with its status and reason.
+    """Translate a Tinker SDK error into an ``UpstreamStatusError`` with its status and reason.
 
     An ``APIStatusError`` keeps its 4xx status (prefixing 400 context-window errors with
     ``CONTEXT_LENGTH_EXCEEDED``) and maps 5xx or other statuses to 502 while forwarding any valid
     ``Retry-After`` header. An ``APITimeoutError`` maps to 504, an ``APIConnectionError`` to 502, a
-    ``RequestFailedError`` to 400 for category ``"user"`` and 502 otherwise, and any other ``TinkerError`` to 502.
+    ``RequestFailedError`` to 400 for category ``"user"`` and 502 otherwise, and any other ``TinkerError`` or
+    SDK exception (such as ``RetryableException``) to 502.
     """
     sdk = tinker_sdk()
     message = str(exc)
@@ -108,14 +121,16 @@ def close_service(sdk: Any, service: Any, status: str, *, timeout_s: float | Non
     timed-out close is logged as a warning so it never discards the caller's result or masks the caller's error.
     """
     try:
-        retryable: tuple[type[BaseException], ...] = (
-            importlib.import_module("tinker.lib.retryable_exception").RetryableException,
-        )
-    except ImportError:
-        retryable = ()
-    try:
         service.close(status).result(timeout=timeout_s)
     except sdk.NotFoundError:
         return
-    except (sdk.TinkerError, TimeoutError, ValueError, OSError, RuntimeError, httpx.HTTPError, *retryable) as exc:
+    except (
+        sdk.TinkerError,
+        TimeoutError,
+        ValueError,
+        OSError,
+        RuntimeError,
+        httpx.HTTPError,
+        *retryable_tinker_errors(),
+    ) as exc:
         logger.warning("could not close Tinker session with status %s: %s", status, exc)

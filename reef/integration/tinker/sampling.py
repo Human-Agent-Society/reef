@@ -31,6 +31,7 @@ from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_r
 from reef.core.trajectory.rendering import merge_leading_system
 from reef.integration.tinker.service import (
     close_service,
+    retryable_tinker_errors,
     served_context_windows,
     tinker_sdk,
     upstream_error_from_tinker,
@@ -153,7 +154,7 @@ class TinkerSDKSampler(TinkerSampler):
         if self.base_client is None:
             try:
                 self.base_client = self._service.create_sampling_client(base_model=self._model)
-            except self._sdk.TinkerError as exc:
+            except (self._sdk.TinkerError, *retryable_tinker_errors()) as exc:
                 raise upstream_error_from_tinker(exc) from exc
         return self.base_client
 
@@ -162,7 +163,7 @@ class TinkerSDKSampler(TinkerSampler):
         if self.tokenizer is None:
             try:
                 self.tokenizer = self.base_sampler().get_tokenizer()
-            except self._sdk.TinkerError as exc:
+            except (self._sdk.TinkerError, *retryable_tinker_errors()) as exc:
                 raise upstream_error_from_tinker(exc) from exc
         return self.tokenizer
 
@@ -195,7 +196,7 @@ class TinkerSDKSampler(TinkerSampler):
             try:
                 sampler = self._service.create_sampling_client(model_path=sampler_path)
                 base_model = sampler.get_base_model()
-            except self._sdk.TinkerError as exc:
+            except (self._sdk.TinkerError, *retryable_tinker_errors()) as exc:
                 raise upstream_error_from_tinker(exc) from exc
             if base_model != self._model:
                 raise ValueError("remote Tinker sampler checkpoint does not match the configured model")
@@ -228,7 +229,7 @@ class TinkerSDKSampler(TinkerSampler):
                     self.forget_client(sampler_path)
                     continue
                 raise upstream_error_from_tinker(exc) from exc
-            except self._sdk.TinkerError as exc:
+            except (self._sdk.TinkerError, *retryable_tinker_errors()) as exc:
                 raise upstream_error_from_tinker(exc) from exc
         if len(result.sequences) != 1:
             raise ValueError("Tinker returned an unexpected number of sequences")

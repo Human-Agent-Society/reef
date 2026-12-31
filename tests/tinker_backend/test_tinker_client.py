@@ -1,6 +1,7 @@
 """SDK call-order tests without credentials, model downloads, or GPU dependencies."""
 
 import asyncio
+import sys
 from dataclasses import replace
 from enum import Enum
 from types import SimpleNamespace
@@ -1201,3 +1202,34 @@ def test_sampler_creation_tokenizer_and_context_windows_translate_sdk_errors(cli
     with pytest.raises(UpstreamStatusError, match="unreachable service") as cap_exc:
         sampler.context_window()
     assert cap_exc.value.status == 502
+
+
+@pytest.mark.unit
+def test_sampler_translates_retryable_exception_from_sample_future(client, sampler, monkeypatch):
+    try:
+        from tinker.lib.retryable_exception import RetryableException as SDKRetryableError
+    except ImportError:
+
+        class FakeRetryableError(Exception):
+            pass
+
+        SDKRetryableError = FakeRetryableError
+        monkeypatch.setitem(sys.modules, "tinker", SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "tinker.lib", SimpleNamespace())
+        monkeypatch.setitem(
+            sys.modules,
+            "tinker.lib.retryable_exception",
+            SimpleNamespace(RetryableException=SDKRetryableError),
+        )
+
+    error = SDKRetryableError("Promise expired/broken")
+
+    def fail_future(*, prompt, num_samples, sampling_params, topk_sample_logprobs):
+        return FailingCloseFuture(error)
+
+    monkeypatch.setattr(sampler.base_client, "sample", fail_future)
+    with pytest.raises(UpstreamStatusError, match="Promise expired/broken") as exc_info:
+        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert exc_info.value.status == 502
+    assert exc_info.value.retry_after_seconds is None
+    assert exc_info.value.__cause__ is error
