@@ -450,6 +450,28 @@ def retained_export(temporary: Path, target: Path) -> ExportResult | None:
     return ExportResult(existing[1], existing[2])
 
 
+def sync_regular_file(path: Path) -> None:
+    """Fsync the regular file at ``path`` without following a final symlink or truncating it."""
+    if sys.platform == "win32":
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise OSError(f"retained export target is not a regular file: {path}")
+        descriptor = os.open(path, os.O_RDWR | os.O_BINARY)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise OSError(f"retained export target is not a regular file: {path}")
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        return
+    descriptor = open_plain(path)
+    if descriptor is None:
+        raise OSError(f"retained export target is not a regular file: {path}")
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def publish_exclusive_copy(temporary: Path, target: Path) -> ExportResult | None:
     """Publish ``temporary`` to ``target`` via exclusive create + copy + fsync when hard links are unsupported."""
     try:
@@ -457,16 +479,17 @@ def publish_exclusive_copy(temporary: Path, target: Path) -> ExportResult | None
     except FileExistsError:
         retained = retained_export(temporary, target)
         if retained is not None:
+            sync_regular_file(target)
             fsync_dir(target.parent)
             return retained
         raise
     try:
         with written, temporary.open("rb") as source:
             copy_and_sync(source, written)
-        fsync_dir(target.parent)
     except BaseException:
         target.unlink(missing_ok=True)
         raise
+    fsync_dir(target.parent)
     return None
 
 
@@ -477,13 +500,17 @@ class FileWriter(ArchiveWriter):
     the process umask and directory default ACLs), fsyncs it, and publishes it with ``os.link`` so a failed write
     leaves no partial target behind. If ``os.link`` reports that hard links are unsupported (``EOPNOTSUPP``,
     ``ENOTSUP``, ``EPERM``, ``EXDEV``, ``EMLINK``, ``ENOSYS``, or ``EINVAL``), it falls back to exclusive creation
-    (``open("xb")``), copying, fsyncing, and unlinking the newly created target on error. This fallback is not
-    atomic: a worker killed or losing power mid-copy can leave a partial target that a retry will refuse.
+    (``open("xb")``), copying, fsyncing the target, unlinking the newly created target if the copy or target
+    ``fsync`` fails, and then syncing ``target.parent`` without removing a complete target if the directory sync
+    fails. This fallback is not atomic: a worker killed or losing power mid-copy can leave a partial target that a
+    retry will refuse, and a narrow window remains if a stale attempt's file ``fsync`` fails and unlinks the target
+    after a retry has already accepted it.
 
     If ``target`` already exists (via either ``os.link`` or the fallback), it succeeds only when both archives are
     complete regular tar.gz files carrying the same non-empty ``REEF.export`` PAX header and a single regular
-    ``manifest.jsonl`` member (a retry after a worker stopped before reporting its result). ``write_export`` returns
-    the retained archive's ``ExportResult`` when retaining an existing target, or ``None`` when publishing a new one.
+    ``manifest.jsonl`` member (a retry after a worker stopped before reporting its result); it then fsyncs the
+    retained target and ``target.parent``. ``write_export`` returns the retained archive's ``ExportResult`` when
+    retaining an existing target, or ``None`` when publishing a new one.
     """
 
     @property
@@ -515,6 +542,7 @@ class FileWriter(ArchiveWriter):
             except FileExistsError:
                 retained = retained_export(temporary, target)
                 if retained is not None:
+                    sync_regular_file(target)
                     fsync_dir(target.parent)
                     return retained
                 raise

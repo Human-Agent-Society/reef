@@ -516,3 +516,93 @@ def test_export_archive_info_counts_large_crlf_and_chunk_boundary_manifests(tmp_
     ) as tar:
         add_bytes(tar, "manifest.jsonl", manifest)
     assert export_archive_info(archive) == ("data_export:boundary", 3, archive.stat().st_size)
+
+
+@pytest.mark.parametrize("hard_links_supported", [True, False])
+def test_retained_export_fsyncs_target_before_dir_and_propagates_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hard_links_supported: bool
+) -> None:
+    import reef.control.operations.data_transfer as data_transfer
+
+    writer = FileWriter()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    archive = tmp_path / "export.tar.gz"
+    write_sample_archive(archive, export_id="data_export:expected", payload=b'{"id":"t1"}\n{"id":"t2"}\n')
+    target = out_dir / "retained.tar.gz"
+    write_sample_archive(target, export_id="data_export:expected", payload=b'{"id":"t1"}\n')
+    target_stat = target.stat()
+    retained_bytes = target.read_bytes()
+
+    if not hard_links_supported:
+
+        def no_hard_links(src: object, dst: object) -> None:
+            raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+        monkeypatch.setattr(os, "link", no_hard_links)
+
+    real_fsync = os.fsync
+    real_fsync_dir = data_transfer.fsync_dir
+    events: list[str] = []
+
+    def record_fsync(fd: int) -> None:
+        if os.path.samestat(os.fstat(fd), target_stat):
+            events.append("target")
+        real_fsync(fd)
+
+    def record_fsync_dir(path: Path) -> None:
+        if path == out_dir:
+            events.append("dir")
+        real_fsync_dir(path)
+
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    monkeypatch.setattr(data_transfer, "fsync_dir", record_fsync_dir)
+
+    result = writer.write_export(target.as_uri(), archive)
+    assert result is not None
+    assert result.items == 1
+    assert result.size_bytes == len(retained_bytes)
+    assert events == ["target", "dir"]
+    assert target.read_bytes() == retained_bytes
+
+    events.clear()
+
+    def fail_target_fsync(fd: int) -> None:
+        if os.path.samestat(os.fstat(fd), target_stat):
+            events.append("target-fail")
+            raise OSError(errno.EIO, "Input/output error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_target_fsync)
+    with pytest.raises(OSError) as exc_info:
+        writer.write_export(target.as_uri(), archive)
+    assert exc_info.value.errno == errno.EIO
+    assert events == ["target-fail"]
+    assert target.read_bytes() == retained_bytes
+    assert leftover_temp_files(out_dir) == []
+
+
+def test_fallback_keeps_complete_target_when_fsync_dir_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import reef.control.operations.data_transfer as data_transfer
+
+    writer = FileWriter()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    archive = tmp_path / "export.tar.gz"
+    write_sample_archive(archive, export_id="data_export:expected")
+    target = out_dir / "export.tar.gz"
+
+    def no_hard_links(src: object, dst: object) -> None:
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    def fail_fsync_dir(path: Path) -> None:
+        raise OSError(errno.EIO, "Directory sync failed")
+
+    monkeypatch.setattr(os, "link", no_hard_links)
+    monkeypatch.setattr(data_transfer, "fsync_dir", fail_fsync_dir)
+
+    with pytest.raises(OSError) as exc_info:
+        writer.write_export(target.as_uri(), archive)
+    assert exc_info.value.errno == errno.EIO
+    assert target.read_bytes() == archive.read_bytes()
+    assert leftover_temp_files(out_dir) == []
