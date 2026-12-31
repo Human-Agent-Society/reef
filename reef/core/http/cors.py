@@ -4,7 +4,7 @@ from collections.abc import Iterable
 
 from aiohttp import web
 
-from reef.core.http.auth import APP_AUTH_ENABLED
+from reef.core.http.auth import APP_AUTH_ENABLED, QUEUE_ROUTES
 from reef.core.http.errors import error_response, model_route, raised_answer
 from reef.core.http.origins import allowed_request_hostnames, console_origins, host_header_allowed
 
@@ -33,7 +33,8 @@ def configure_browser_access(
     When authentication is disabled (``APP_AUTH_ENABLED`` is False, as recorded by ``service_application`` when no
     tokens and no custom authorizer are configured) or ``enforce_host`` is True, the middleware rejects any request
     with duplicate, malformed, or unlisted ``Host`` headers with HTTP 403 (plain text on model routes, JSON
-    ``forbidden`` elsewhere). Loopback names (``localhost`` and ``*.localhost``), IP literals, hostnames parsed from
+    ``forbidden`` elsewhere), except role-authenticated queue routes (``QUEUE_ROUTES``) when ``enforce_host`` is
+    None. Loopback names (``localhost`` and ``*.localhost``), IP literals, hostnames parsed from
     ``origins``, a non-wildcard ``bind_host``, and ``allowed_hosts`` entries are accepted. Authenticated deployments
     and apps without ``APP_AUTH_ENABLED`` (unless ``enforce_host=True``) do not enforce the ``Host`` check.
     """
@@ -43,6 +44,8 @@ def configure_browser_access(
     @web.middleware
     async def browser_access(request: web.Request, handler):
         check_host = not request.app.get(APP_AUTH_ENABLED, True) if enforce_host is None else enforce_host
+        if enforce_host is None and request.match_info.route in request.app.get(QUEUE_ROUTES, ()):
+            check_host = False
         if check_host:
             raw_hosts = request.headers.getall("Host", ())
             if len(raw_hosts) > 1 or (len(raw_hosts) == 1 and not host_header_allowed(raw_hosts[0], permitted_hosts)):

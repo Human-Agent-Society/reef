@@ -288,10 +288,10 @@ Browser consoles
 get 403.
 
 When authentication is disabled (no ``reef.tokens`` and no custom authorizer), Reef also checks the HTTP ``Host``
-header on every service to limit DNS rebinding. It accepts ``localhost``, ``*.localhost``, IP literals, hostnames in
-``reef.console-origins``, a non-wildcard ``reef.host``, and entries in ``reef.allowed-hosts``. Other, duplicate, or
-malformed ``Host`` headers get 403. Deployments with ``reef.tokens`` or a custom authorizer do not enforce this ``Host``
-check.
+header on every service (except role-authenticated internal queue routes under ``/internal/v1``) to limit DNS
+rebinding. It accepts ``localhost``, ``*.localhost``, IP literals, hostnames in ``reef.console-origins``, a
+non-wildcard ``reef.host``, and entries in ``reef.allowed-hosts``. Other, duplicate, or malformed ``Host`` headers get
+403. Deployments with ``reef.tokens`` or a custom authorizer do not enforce this ``Host`` check.
 
 Routes
 ------

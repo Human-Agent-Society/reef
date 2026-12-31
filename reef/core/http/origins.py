@@ -11,16 +11,54 @@ DISALLOWED_HOST_CHARS = frozenset("/\\?#@%*\t\r\n ")
 
 def valid_port(port_text: str) -> bool:
     """Whether ``port_text`` is a base-10 TCP port between 1 and 65535."""
-    return bool(port_text) and port_text.isascii() and port_text.isdigit() and 1 <= int(port_text) <= 65535
+    if not port_text or not port_text.isascii() or not port_text.isdigit():
+        return False
+    stripped = port_text.lstrip("0")
+    return bool(stripped) and len(stripped) <= 5 and 1 <= int(stripped) <= 65535
+
+
+def normalize_dns_hostname(host: str) -> str | None:
+    """Return the lowercased IDNA ASCII form of a DNS hostname without a single trailing dot, else ``None``.
+
+    Rejects empty names, leading or repeated dots, multiple trailing dots, names longer than 253 ASCII characters,
+    trailing-dot or IDNA-mapped IP literals, and labels that fail IDNA encoding or map to disallowed Host header
+    characters.
+    """
+    try:
+        encoded = host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return None
+    # IDNA2003 maps fullwidth punctuation and ideographic dots (e.g. U+3002 -> "."), so check the ASCII form too.
+    if any(
+        character in DISALLOWED_HOST_CHARS or character in ":[]" or ord(character) < 32 or ord(character) == 127
+        for character in encoded
+    ):
+        return None
+    normalized = encoded.removesuffix(".")
+    if (
+        not normalized
+        or len(normalized) > 253
+        or normalized.startswith(".")
+        or normalized.endswith(".")
+        or ".." in normalized
+    ):
+        return None
+    try:
+        ip_address(normalized)
+    except ValueError:
+        return normalized
+    # Reject trailing-dot or IDNA-mapped IP literals such as "127.0.0.1." or "127。0。0。1".
+    return None
 
 
 def parse_host_header(value: str) -> str | None:
     """Return the normalized hostname or canonical IP literal from an HTTP ``Host`` value, else ``None``.
 
-    Accepts ``hostname[:port]``, ``ipv4[:port]``, and ``[ipv6][:port]`` per RFC 9110 §7.2. Hostnames are lowercased
-    with at most one trailing dot removed. Rejects whitespace, control characters, URI delimiters, wildcards, empty or
-    out-of-range ports, unbracketed IPv6 literals, bracketed IPv4 literals, trailing-dot IP literals, empty labels, and
-    leading or repeated dots.
+    Accepts ``hostname[:port]``, ``ipv4[:port]``, and ``[ipv6][:port]`` per RFC 9110 §7.2. DNS hostnames are
+    normalized to lowercased IDNA ASCII with at most one trailing dot removed. Rejects whitespace, control
+    characters, URI delimiters, wildcards, empty or out-of-range ports, unbracketed IPv6 literals, bracketed IPv4
+    literals, trailing-dot or IDNA-mapped IP literals, invalid IDNA labels, names longer than 253 ASCII characters,
+    empty labels, and leading or repeated dots.
     """
     if not isinstance(value, str) or not value:
         return None
@@ -46,22 +84,13 @@ def parse_host_header(value: str) -> str | None:
         return None
     if not host:
         return None
-    normalized = host.lower()
     try:
-        literal = ip_address(normalized)
+        literal = ip_address(host.lower())
     except ValueError:
         pass
     else:
         return str(literal) if literal.version == 4 else None
-    normalized = normalized.removesuffix(".")
-    if not normalized or normalized.startswith(".") or normalized.endswith(".") or ".." in normalized:
-        return None
-    try:
-        ip_address(normalized)
-    except ValueError:
-        return normalized
-    # Reject trailing-dot IP literals such as "127.0.0.1.".
-    return None
+    return normalize_dns_hostname(host)
 
 
 def allowed_hosts(values: Iterable[str]) -> tuple[str, ...]:
@@ -104,9 +133,8 @@ def allowed_request_hostnames(
         try:
             names.add(str(ip_address(hostname)))
         except ValueError:
-            normalized = hostname.lower()
-            normalized = normalized.removesuffix(".")
-            if normalized:
+            normalized = normalize_dns_hostname(hostname)
+            if normalized is not None:
                 names.add(normalized)
     names.update(allowed_hosts(extra_hosts))
     if bind_host is not None:

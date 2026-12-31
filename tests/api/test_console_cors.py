@@ -413,6 +413,10 @@ def test_host_header_allows_loopback_and_ip_literals(host):
         "localhost:",
         "localhost:0",
         "localhost:99999",
+        "localhost:" + "9" * 4301,
+        "localhost:" + "0" * 4301,
+        "localhost:" + "0" * 4300 + "99999",
+        "[::1]:" + "9" * 4301,
         "localhost:abc",
         "localhost:80:80",
         "evil@localhost",
@@ -421,6 +425,15 @@ def test_host_header_allows_loopback_and_ip_literals(host):
         "*.localhost",
         "fe80::1%eth0",
         "[fe80::1%eth0]",
+        "a" * 64 + ".example",
+        "a" * 63 + "." + "b" * 63 + "." + "c" * 63 + "." + "d" * 62,
+        "127.0.0.1\u3002",
+        "127\u30020\u30020\u30021",
+        "a.example\u3002.",
+        "a\uff0fb.example",
+        "a\uff1ab.example",
+        "a\uff20b.example",
+        "a\uff3bb.example",
     ],
 )
 def test_host_header_rejects_foreign_and_malformed_hosts(host):
@@ -443,6 +456,9 @@ def test_host_header_rejects_foreign_and_malformed_hosts(host):
         ["bad host"],
         ["127.0.0.1."],
         ["[127.0.0.1]"],
+        ["a" * 64 + ".example"],
+        ["a\uff0fb.example"],
+        ["127\u30020\u30020\u30021"],
     ],
 )
 def test_config_rejects_invalid_allowed_hosts(hosts):
@@ -453,8 +469,42 @@ def test_config_rejects_invalid_allowed_hosts(hosts):
 def test_config_defaults_and_normalizes_allowed_hosts():
     assert service_config_from_mapping({"reef": {}}).allowed_hosts == ()
     assert service_config_from_mapping(
-        {"reef": {"allowed_hosts": ["Reef.Internal.", "reef.internal", "10.0.0.5", "[::1]", "0:0:0:0:0:0:0:1"]}}
-    ).allowed_hosts == ("reef.internal", "10.0.0.5", "::1")
+        {
+            "reef": {
+                "allowed_hosts": [
+                    "Reef.Internal.",
+                    "reef.internal",
+                    "bücher.example",
+                    "BÜCHER.EXAMPLE.",
+                    "xn--bcher-kva.example",
+                    "my_service.internal",
+                    "10.0.0.5",
+                    "[::1]",
+                    "0:0:0:0:0:0:0:1",
+                ]
+            }
+        }
+    ).allowed_hosts == ("reef.internal", "xn--bcher-kva.example", "my_service.internal", "10.0.0.5", "::1")
+
+
+def test_host_header_normalizes_idna_and_accepts_leading_zero_ports():
+    from reef.core.http.origins import allowed_request_hostnames, host_header_allowed
+
+    assert host_header_allowed("localhost:080", frozenset())
+    for allowed in (
+        allowed_request_hostnames((), extra_hosts=("bücher.example",)),
+        allowed_request_hostnames(("https://bücher.example",)),
+        allowed_request_hostnames((), bind_host="bücher.example"),
+    ):
+        assert allowed == frozenset({"xn--bcher-kva.example"})
+        for host in (
+            "xn--bcher-kva.example",
+            "XN--BCHER-KVA.EXAMPLE:8900",
+            "bücher.example",
+            "BÜCHER.EXAMPLE.",
+        ):
+            assert host_header_allowed(host, allowed), host
+        assert not host_header_allowed("evil.example", allowed)
 
 
 def test_unauthenticated_services_enforce_host_header_protection(tmp_path):
@@ -536,20 +586,29 @@ def test_unauthenticated_services_enforce_host_header_protection(tmp_path):
             assert model_denied.content_type == "text/plain"
             assert await model_denied.text() == "host header is not allowed"
 
-        # Configured console_origins, allowed_hosts, and non-wildcard bind_host are accepted.
+        # Configured console_origins, allowed_hosts, and non-wildcard bind_host (including IDNA names) are accepted.
         configured = replace(
             base,
             console_origins=("https://console.example",),
-            allowed_hosts=("internal.example",),
+            allowed_hosts=("internal.example", "bücher.example"),
             host="bound.example",
         )
         configured_app = build_service_app("evaluation", configured, environ={})
         async with TestClient(TestServer(configured_app)) as client:
-            for host in ("console.example:8900", "internal.example:8900", "bound.example:8900", "internal.example."):
+            for host in (
+                "console.example:8900",
+                "internal.example:8900",
+                "bound.example:8900",
+                "internal.example.",
+                "xn--bcher-kva.example:8900",
+                "XN--BCHER-KVA.EXAMPLE",
+            ):
                 ok = await client.get("/healthz", headers={"Host": host})
                 assert ok.status == 200, host
-            denied = await client.get("/healthz", headers={"Host": "evil.example"})
-            assert denied.status == 403
+            for host in ("evil.example", "localhost:" + "9" * 4301):
+                denied = await client.get("/healthz", headers={"Host": host})
+                assert denied.status == 403, host
+                assert (await denied.json())["error"]["code"] == "forbidden"
 
         # Authenticated deployments (tokens or custom authorizer) do not block DNS Host headers.
         token_app = build_service_app("evaluation", replace(base, tokens=("local-secret",)), environ={})
@@ -589,5 +648,63 @@ def test_duplicate_host_header_is_rejected_when_unauthenticated():
         with pytest.raises(web.HTTPError) as exc_info:
             await middleware(request, ok_handler)
         assert exc_info.value.status == 403
+
+    asyncio.run(run())
+
+
+def test_queue_routes_exempt_from_host_check_unless_enforced(tmp_path):
+    from reef.config.settings import ServiceSettings
+    from reef.core.http.auth import QUEUE_ROUTES
+    from reef.core.http.web import service_application
+    from reef.data.app import create_data_app
+
+    base = ServiceSettings(
+        agent_record_dir=str(tmp_path / "records"),
+        artifact_work_dir=str(tmp_path / "work"),
+        artifact_cache_dir=str(tmp_path / "cache"),
+        artifact_backend={
+            "module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend",
+            "config": {"label": "memory"},
+        },
+        tokens=(),
+        host="0.0.0.0",
+    )
+
+    async def run():
+        dispatcher = assembly.build_dispatcher(base, environ={}, components=frozenset({"data"}))
+        data_app = create_data_app(dispatcher, tokens=None, internal_api=("dep", {"control": "secret"}))
+        async with TestClient(TestServer(data_app)) as client:
+            # Queue route with a DNS Host reaches queue auth instead of hitting the Host check.
+            unauth = await client.get("/internal/v1/training/jobs/missing", headers={"Host": "data.example"})
+            assert unauth.status == 401
+            assert (await unauth.json())["error"]["code"] == "unauthenticated"
+            authed = await client.get(
+                "/internal/v1/training/jobs/missing",
+                headers={
+                    "Host": "data.example",
+                    "Authorization": "Bearer secret",
+                    "X-Reef-Deployment": "dep",
+                },
+            )
+            assert authed.status == 404
+            # Public data route, /healthz, and unmatched 404 routes still reject foreign Host headers.
+            for path in ("/reef/scenarios", "/healthz", "/does-not-exist"):
+                denied = await client.get(path, headers={"Host": "evil.example"})
+                assert denied.status == 403, path
+                assert (await denied.json())["error"]["code"] == "forbidden"
+
+        # Explicit enforce_host=True still enforces the Host check on QUEUE_ROUTES.
+        enforced_app = service_application()
+
+        async def queue_handler(request):
+            return web.json_response({"ok": True})
+
+        route = enforced_app.router.add_get("/internal/v1/check", queue_handler)
+        enforced_app[QUEUE_ROUTES] = {route}
+        configure_browser_access(enforced_app, (), enforce_host=True)
+        async with TestClient(TestServer(enforced_app)) as client:
+            denied = await client.get("/internal/v1/check", headers={"Host": "data.example"})
+            assert denied.status == 403
+            assert (await denied.json())["error"]["code"] == "forbidden"
 
     asyncio.run(run())
