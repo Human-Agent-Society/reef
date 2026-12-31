@@ -1,6 +1,7 @@
 """Shared streaming protocol contracts for native chat handlers."""
 
 import json
+from itertools import combinations, product
 
 import pytest
 from tests.support.json_reads import count_json_reads
@@ -325,3 +326,47 @@ def test_two_calls_of_one_tool_match_in_order_when_only_the_second_streamed_whol
     (delta,) = json.loads(frame.decode()[len("data: ") :])["choices"][0]["delta"]["tool_calls"]
     assert (delta["index"], delta["function"]["arguments"]) == (0, '"}')
     assert [call["id"] for call in calls] == [relay._tools.ids[0], relay._tools.ids[1]]
+
+
+# Fixes: 8eb099207, 4cae813ad
+@pytest.mark.unit
+def test_finished_tool_sequences_follow_the_ordered_prefix_model() -> None:
+    """Check every pair of lists through length three over this alphabet, including duplicate calls.
+
+    Enumerate subsequences, keeping every complete object. Among the longest legal prefixes, the
+    earliest matching announcements retain their IDs. A suffix of new calls follows those matches.
+    """
+    complete = (("read", "{}"), ("read", '{"x":1}'), ("write", "{}"))
+    alphabet = (*complete, ("read", "invalid"), ("write", "invalid"), ("read", "{"), ("write", "{"))
+    streams = [calls for size in range(4) for calls in product(alphabet, repeat=size)]
+    completions = [calls for size in range(4) for calls in product(complete, repeat=size)]
+    for stream, final in product(streams, completions):
+        deltas = [StreamedToolCall(i, name, args) for i, (name, args) in enumerate(stream)]
+        relay = openai_relay(FixedToolParser(deltas))
+        relay.piece("text", "<tool_call>")
+        required = {i for i, call in enumerate(stream) if call in complete}
+        kept = next(
+            (
+                candidate
+                for length in range(min(len(stream), len(final)), len(required) - 1, -1)
+                for candidate in combinations(range(len(stream)), length)
+                if required.issubset(candidate)
+                and all(
+                    stream[i][0] == final[j][0] and final[j][1].startswith(stream[i][1])
+                    for j, i in enumerate(candidate)
+                )
+            ),
+            None,
+        )
+        calls = [
+            {"id": f"new-{i}", "type": "function", "function": {"name": name, "arguments": args}}
+            for i, (name, args) in enumerate(final)
+        ]
+        if kept is None:
+            with pytest.raises(ValueError):
+                relay.reconcile({"tool_calls": calls})
+            continue
+        frames = relay.reconcile({"tool_calls": calls})
+        expected = [relay._tools.ids[i] for i in kept] + [f"new-{i}" for i in range(len(kept), len(final))]
+        assert [call["id"] for call in calls] == expected, (stream, final)
+        assert len(frames) == len(final) - len(required)

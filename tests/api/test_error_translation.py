@@ -22,6 +22,8 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given
+from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_live
@@ -314,6 +316,22 @@ def test_a_refusal_without_a_limit_keeps_its_plain_message(upstream_status: int)
     assert translated.status == upstream_status
     assert translated.content_type == "text/plain"
     assert translated.text == "refused"
+
+
+# Fixes: 12487c007
+@pytest.mark.unit
+@given(st.sampled_from([401, 402, 403, 429]), st.sampled_from(tuple(UpstreamLimit)), st.floats(0, 86400))
+@example(403, UpstreamLimit.PAYMENT, 2.2)
+@example(429, UpstreamLimit.RATE, 0)
+def test_both_error_translators_keep_the_provider_limit_and_never_shorten_the_wait(status, limit, delay):
+    error = UpstreamStatusError("denied", status=status, limit=limit, retry_after_seconds=delay)
+    for translated in (translate_error(error), translate_model_error(error)):
+        assert translated.status == status
+        wait = int(translated.headers["Retry-After"])
+        assert wait - 1 < delay <= wait
+        body = json.loads(translated.text)
+        assert body["error"]["code"] == limit.value
+        assert refusal_limit(status, body) is limit
 
 
 @pytest.mark.unit
