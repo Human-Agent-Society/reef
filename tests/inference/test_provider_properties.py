@@ -121,10 +121,14 @@ def test_routed_stream_persists_once_before_receipting_or_closing(text, outcome,
     events, records = [], []
 
     class Response:
+        prepared = False
+
         async def prepare(self, request):
-            pass
+            assert not self.prepared
+            self.prepared = True
 
         async def write(self, frame):
+            assert self.prepared
             if any("reef" in event for event in stored_stream_events(frame)):
                 events.append("receipt")
 
