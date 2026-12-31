@@ -2065,6 +2065,143 @@ def test_standby_serving_worker_throttles_requeue_expired_and_skips_existing_due
 
 
 @pytest.mark.unit
+def test_serving_worker_withdraws_dropped_scenario_keeps_healthy_peer_and_acknowledges(tmp_path, monkeypatch):
+    class PerScenarioDroppingRuntime(PausedRuntime):
+        """A shared adapter runtime whose recovery can drop individual scenarios."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.release.set()
+            self.loads: dict[str, tuple[str, str]] = {}
+            self.dropped: dict[str, int] = {}
+            self.drop_sequence = 0
+            self.fail_scenarios: set[str] = set()
+            self.acknowledged: list[dict[str, int]] = []
+            self.activation_calls: list[str] = []
+
+        @property
+        def per_scenario_adapters(self) -> bool:
+            return True
+
+        @property
+        def shared_by_training_scenarios(self) -> bool:
+            return True
+
+        def activate_checkpoint(self, artifact, *, scenario=None):
+            assert scenario is not None
+            self.activation_calls.append(scenario)
+            if scenario in self.fail_scenarios:
+                raise ValueError(f"scenario {scenario} adapter files missing")
+            version = f"{scenario}-v{len(self.activation_calls)}"
+            self.loads[scenario] = (artifact.artifact_id, version)
+            self.dropped.pop(scenario, None)
+            return version
+
+        def serving_adapter_runtime_load_id(self, scenario: str) -> str | None:
+            bound = self.loads.get(scenario)
+            return None if bound is None else bound[1]
+
+        def served_artifact(self, artifact_id: str, scenario: str) -> ServedArtifact | None:
+            bound = self.loads.get(scenario)
+            if bound is None or bound[0] != artifact_id:
+                return None
+            return ServedArtifact(artifact_id, self.base_url, f"{scenario}:{bound[1]}")
+
+        def drop_scenario(self, scenario: str) -> int:
+            self.loads.pop(scenario, None)
+            self.drop_sequence += 1
+            self.dropped[scenario] = self.drop_sequence
+            return self.drop_sequence
+
+        def dropped_scenarios(self) -> dict[str, int]:
+            return dict(self.dropped)
+
+        def acknowledge_dropped_scenarios(self, acknowledged) -> None:
+            self.acknowledged.append(dict(acknowledged))
+            for scenario, generation in acknowledged.items():
+                if self.dropped.get(scenario) == generation:
+                    self.dropped.pop(scenario, None)
+
+    runtime = PerScenarioDroppingRuntime()
+    live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
+    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    coordination = memory_coordination()
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    control = assemble_dispatcher(
+        backends,
+        live=live,
+        scenario_storage=storage,
+        coordination=coordination,
+        components=frozenset({"control"}),
+        local_artifact_dir=tmp_path / "control",
+    ).start()
+    worker = ServingWorker(
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+    )
+    try:
+        control.lifecycle.create_scenario("alpha")
+        control.lifecycle.create_scenario("beta")
+        while worker.run_once():
+            pass
+        routes = coordination.served_models
+        requests = coordination.serving_requests
+        alpha_routes = dict(routes.read_scenario("alpha"))
+        beta_routes = dict(routes.read_scenario("beta"))
+        alpha_route = alpha_routes["active"]
+        beta_route = beta_routes["active"]
+        assert worker.activated == {"alpha": alpha_route.artifact_id, "beta": beta_route.artifact_id}
+
+        # Recovery drops alpha while beta remains resident; alpha stays broken on subsequent activation.
+        drop_gen = runtime.drop_scenario("alpha")
+        runtime.fail_scenarios.add("alpha")
+        runtime.activation_calls.clear()
+
+        recover_calls = 0
+        original_recover = worker.requests.recover_completed
+
+        def flaky_recover(*args, **kwargs):
+            nonlocal recover_calls
+            recover_calls += 1
+            if recover_calls == 1:
+                raise OSError("coordination temporarily unavailable")
+            return original_recover(*args, **kwargs)
+
+        monkeypatch.setattr(worker.requests, "recover_completed", flaky_recover)
+        with pytest.raises(OSError, match="temporarily unavailable"):
+            worker.run_once()
+        # Drop is not acknowledged until recover_completed succeeds.
+        assert runtime.acknowledged == []
+        assert runtime.dropped_scenarios() == {"alpha": drop_gen}
+        assert routes.read_scenario("alpha") == alpha_routes
+
+        # Next run_once retries recover_completed, withdraws alpha, keeps beta live, clears alpha's cached
+        # activation, acknowledges the drop, and runs one requeued item.
+        assert worker.run_once()
+        assert recover_calls == 2
+        assert routes.read_scenario("alpha") == {}
+        assert routes.read_scenario("beta") == beta_routes
+        assert "alpha" not in worker.activated
+        assert worker.activated["beta"] == beta_route.artifact_id
+        assert runtime.acknowledged == [{"alpha": drop_gen}]
+        assert runtime.dropped_scenarios() == {}
+
+        # Drain remaining requeued items; alpha fails permanently and beta short-circuits without reloading.
+        while worker.run_once():
+            pass
+        assert requests.current_request("alpha").state == "failed"
+        assert routes.read_scenario("alpha") == {}
+        assert requests.current_request("beta").state == "finished"
+        assert routes.read_scenario("beta") == beta_routes
+        assert runtime.activation_calls == ["alpha"]
+        # Subsequent idle run_once is a no-op and does not invoke recover_completed again.
+        assert not worker.run_once()
+        assert recover_calls == 2
+    finally:
+        worker.stop()
+        control.close()
+
+
+@pytest.mark.unit
 def test_cancel_during_registration_releases_the_late_request(startup, monkeypatch):
     control, worker, runtime, _ = startup
     routes = control.coordination.served_models
