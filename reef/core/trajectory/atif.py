@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import itertools
 import json
-import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -19,7 +18,7 @@ from reef.core.trajectory.atif_calls import folded_steps, payload_provider, resp
 from reef.core.trajectory.index import atif_form, value_bytes
 from reef.core.trajectory.payloads import OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, message_entry
 from reef.core.trajectory.streams import recorded_response
-from reef.protocol.base import canonical_json
+from reef.protocol.base import canonical_json, finite_float
 from reef.protocol.records import AgentRecord
 from reef.protocol.samples import TrajectorySample
 
@@ -36,10 +35,10 @@ def source_record_id(item: TrajectorySample) -> str:
 
 def trajectory_reward(item: TrajectorySample) -> float:
     """Read the finite reward required by a policy objective."""
-    reward = item.metadata.get("reward")
-    if isinstance(reward, bool) or not isinstance(reward, (float, int)) or not math.isfinite(reward):
+    reward = finite_float(item.metadata.get("reward"))
+    if reward is None:
         raise ValueError("training requires a finite reward in ATIF extra.reef.reward")
-    return float(reward)
+    return reward
 
 
 #: The fields of a provider payload that hold a call's conversation, its tools or its answer. The steps and
