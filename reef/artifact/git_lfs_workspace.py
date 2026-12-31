@@ -1249,10 +1249,11 @@ class GitWorkspace:
             )
             self.pending_fsync_version += 1
             to_persist = self.pending_fsync
-        resolved = self.local_repository.resolve()
-        marker = resolved / PENDING_FSYNC_FILE
-        lock_file = resolved / PENDING_FSYNC_LOCK_FILE
+        marker = self.local_repository / PENDING_FSYNC_FILE
         try:
+            resolved = self.local_repository.resolve()
+            marker = resolved / PENDING_FSYNC_FILE
+            lock_file = resolved / PENDING_FSYNC_LOCK_FILE
             with checkout_lock(lock_file), exclusive_file_lock(lock_file):
                 existing = read_pending_fsync(marker)
                 merged = merge_pending_fsync(to_persist, existing)

@@ -5,6 +5,7 @@ import contextlib
 import errno
 import hashlib
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -3620,6 +3621,75 @@ def test_pending_fsync_keeps_in_memory_record_when_marker_write_fails(
     assert fsync_calls == 3
     assert backend._workspace.pending_fsync is None
     assert repository.backend_head == committed
+
+
+@pytest.mark.integration
+def test_pending_fsync_keeps_in_memory_record_when_path_resolve_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """If ``Path.resolve()`` raises ``OSError`` while persisting a pending flush record, the original push flush
+    ``OSError`` still propagates, the warning logs the unresolved marker path, and the in-memory record replays
+    on ``ensure_durable()``."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    remote = tmp_path / "artifacts.git"
+    backend = GitLFSRepositoryBackend("agent", remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
+    root = backend.register(root_tree(tmp_path / "root", {"seed.txt": "seed\n"}), metadata={})
+    committed = backend.publish(
+        root_tree(tmp_path / "next", {"rules.md": "updated\n"}), expected_parent=root, advance_head=False
+    )
+    local_repo = backend._workspace.local_repository
+    assert local_repo is not None
+    fallback_marker = local_repo / git_lfs_workspace.PENDING_FSYNC_FILE
+
+    real_fsync_push = git_lfs_workspace.fsync_local_push
+    real_resolve = Path.resolve
+    fail_fsync = True
+    fail_resolve = False
+    fsync_calls = 0
+    resolve_failures = 0
+
+    def maybe_fail_fsync(
+        repo: Path,
+        updates: Sequence[RefUpdate],
+        before: Mapping[str, tuple[int, int, int]],
+        *,
+        before_packed_refs: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        nonlocal fail_resolve, fsync_calls
+        fsync_calls += 1
+        if fail_fsync:
+            fail_resolve = True
+            raise OSError(errno.EIO, "original push fsync failure")
+        real_fsync_push(repo, updates, before, before_packed_refs=before_packed_refs)
+
+    def maybe_fail_resolve(self: Path, strict: bool = False) -> Path:
+        nonlocal resolve_failures
+        if fail_resolve and self == local_repo:
+            resolve_failures += 1
+            raise OSError(errno.EACCES, "cannot resolve local repository")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(git_lfs_workspace, "fsync_local_push", maybe_fail_fsync)
+    monkeypatch.setattr(Path, "resolve", maybe_fail_resolve)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="reef.artifact.git_lfs_workspace"),
+        pytest.raises(OSError, match="original push fsync failure"),
+    ):
+        backend.commit_snapshot(committed, expected_parent=root)
+    assert fsync_calls == 1
+    assert resolve_failures == 1
+    assert not fallback_marker.exists()
+    assert backend._workspace.pending_fsync is not None
+    assert str(fallback_marker) in caplog.text
+    assert "cannot resolve local repository" in caplog.text
+
+    fail_fsync = False
+    fail_resolve = False
+    backend.ensure_durable(committed)
+    assert fsync_calls == 2
+    assert backend._workspace.pending_fsync is None
 
 
 @pytest.mark.integration
