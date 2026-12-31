@@ -89,7 +89,9 @@ class FakeEvaluations:
         if existing is not None and (finished_at is None or existing.finished_at == finished_at):
             self.pending.pop(evaluation_id, None)
 
-    def keep_ended_progress(self, evaluation_id: str, finished_at: float, progress: object) -> None:
+    def keep_ended_progress(
+        self, evaluation_id: str, finished_at: float, progress: object, *, only_if_missing: bool = False
+    ) -> None:
         pass
 
 

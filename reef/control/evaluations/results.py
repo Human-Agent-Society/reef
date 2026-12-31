@@ -206,14 +206,12 @@ class EvaluationResults:
         evaluation_id = cancelled.evaluation_id
         items = self.reads.rollouts(evaluation_id, scenario, payload=False)
         templates = self.reads.templates(evaluation_id, scenario, payload=False)
-        # Preserve stored ended progress when a repeated cancel arrives after retention pruned all items.
-        if not items and not templates and evaluation_id in store.ended_progress([evaluation_id]):
-            return
-        self.reads.queue.cancel_items(
-            EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], CANCELLED_ERROR
-        )
+        item_ids = [item.id for item in (*items, *templates.values())]
+        if item_ids:
+            self.reads.queue.cancel_items(EVALUATIONS_QUEUE, item_ids, CANCELLED_ERROR)
         updated_items = self.clear_wait_marks(scenario, evaluation_id, CANCELLED_ERROR)
-        self.keep_progress(scenario, store, cancelled, items=updated_items)
+        # Preserve progress already saved for this end, even if retention pruned some or all items.
+        self.keep_progress(scenario, store, cancelled, items=updated_items, only_if_missing=True)
 
     def clear_wait_marks(self, scenario: str, evaluation_id: str, error: str) -> tuple[WorkItem, ...]:
         """Take ``RETRY_WAIT_METADATA`` off each rollout of an evaluation whose items a cancel or a stop just ended
@@ -252,19 +250,22 @@ class EvaluationResults:
         ended: StoredEvaluation,
         *,
         items: tuple[WorkItem, ...] | None = None,
+        only_if_missing: bool = False,
     ) -> None:
         """Keep in ``store`` the progress of ``ended``, an evaluation that just ended
         (``EvaluationStore.keep_ended_progress``): the ``evaluation_progress`` that its rollouts give now, or None
         without rollouts or a dedicated start. Later reads can use that progress even after the queue deletes the
-        items. The caller holds the scenario's lock and ended the rollouts
-        before the call; it keeps nothing while a rollout has not ended."""
+        items. With ``only_if_missing``, preserve any value already saved for that end. The caller holds the
+        scenario's lock and ended the rollouts before the call; it keeps nothing while a rollout has not ended."""
         try:
             current_items = (
                 self.reads.rollouts(ended.evaluation_id, scenario, payload=False) if items is None else items
             )
             if ended.finished_at is not None and all(rollout_ended(item) for item in current_items):
                 progress = self.reads.progress(ended, current_items, time.time())
-                store.keep_ended_progress(ended.evaluation_id, ended.finished_at, progress)
+                store.keep_ended_progress(
+                    ended.evaluation_id, ended.finished_at, progress, only_if_missing=only_if_missing
+                )
         except (ReefError, OSError, ValueError):
             self.settle_after(
                 scenario, ended.evaluation_id, self.reads.queue.current_time() + DUE_SETTLE_RETRY_SECONDS

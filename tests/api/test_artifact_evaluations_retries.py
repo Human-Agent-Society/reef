@@ -130,6 +130,74 @@ def test_a_repeated_cancel_finishes_a_cancel_whose_queue_write_failed(
     asyncio.run(run())
 
 
+def test_a_repeated_cancel_after_partial_retention_preserves_saved_progress(
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    queue = dispatcher.coordination.work_queue
+    evaluations = assemble_evaluations(dispatcher)
+    real_cancel_items = queue.cancel_items
+    fail_next = False
+
+    def fail_once(queue_name: str, item_ids: Sequence[str], error: str) -> int:
+        nonlocal fail_next
+        if fail_next:
+            fail_next = False
+            raise RuntimeError("coordination database refused cancel_items")
+        return real_cancel_items(queue_name, item_ids, error)
+
+    monkeypatch.setattr(queue, "cancel_items", fail_once)
+
+    async def run() -> None:
+        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "rollouts_per_task": 2}
+            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
+            evaluation_id = accepted["evaluation_id"]
+            route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
+            await open_items(queue, 4)
+
+            # Finish one rollout early with a score so its end time precedes the remaining cancellations.
+            early = await taken(queue)
+            queue.finish(EVALUATIONS_QUEUE, early.id, "w", {"score": RolloutScore(1.0).to_json()})
+            early_after = queue.read(EVALUATIONS_QUEUE, early.id)
+            assert early_after is not None and early_after.ended_at is not None
+            early_ended_at = early_after.ended_at
+
+            # First cancel stores failed/cancelled, then fails while cancelling the remaining rollout items.
+            nonlocal fail_next
+            fail_next = True
+            first = await client.post(f"{route}/cancel", headers=AUTH)
+            assert first.status == 500
+
+            # Second cancel runs much later, ends the remaining three rollouts, and saves complete progress.
+            monkeypatch.setattr(queue.database, "current_time", lambda: early_ended_at + 10.0)
+            second = await client.post(f"{route}/cancel", headers=AUTH)
+            assert second.status == 200, await second.text()
+            with dispatcher.lifecycle.access.locked("s") as current:
+                saved = current.store.evaluations.ended_progress([evaluation_id])[evaluation_id][1]
+            assert saved is not None
+            assert (saved["scored"], saved["cancelled"], saved["mean_score"]) == (1, 3, 1.0)
+
+            # Retention removes only the earlier scored rollout; the three cancelled rollouts remain.
+            queue.maintenance.delete_final(finished_before=early_ended_at + 1.0)
+            remaining = queue.items(EVALUATIONS_QUEUE, scenario="s")
+            assert len(remaining) == 3
+            assert all(item.id != early.id for item in remaining)
+
+            # Repeating cancel while only some items remain preserves the complete saved progress.
+            third = await client.post(f"{route}/cancel", headers=AUTH)
+            assert third.status == 200, await third.text()
+            with dispatcher.lifecycle.access.locked("s") as current:
+                assert current.store.evaluations.ended_progress([evaluation_id])[evaluation_id][1] == saved
+            status = await (await client.get(route, headers=AUTH)).json()
+            assert (status["progress"]["scored"], status["progress"]["cancelled"]) == (1, 3)
+            assert status["progress"]["mean_score"] == 1.0
+
+    asyncio.run(run())
+
+
 def test_a_repeated_cancel_also_cancels_open_template_and_preparation_items(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
