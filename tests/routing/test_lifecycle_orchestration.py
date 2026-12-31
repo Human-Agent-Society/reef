@@ -193,6 +193,7 @@ def test_an_ordinary_deployment_stops_on_sighup_and_makes_no_routing_controller(
         installed.append((signum, handler))
         return ("before reef serve", signum)
 
+    monkeypatch.setattr(orchestrator.signal, "getsignal", lambda signum: signal.SIG_DFL)
     monkeypatch.setattr(orchestrator.signal, "signal", install)
 
     class Stack(_Stack):
