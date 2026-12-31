@@ -31,7 +31,7 @@ from .prompts import (
 )
 from .run_controller import SearchHarness
 from .scorer import JudgeUnavailableError, Scorer, extract_solution_code
-from .search import guidance_chat_request, openai_action
+from .search import guidance_chat_request, openai_action, openai_finish_reason
 from .state import LibraryEntry, LibraryNode, LLMRequest, VerificationResult
 
 
@@ -48,6 +48,7 @@ class GuidanceRolloutResult:
     verification: VerificationResult
     entry_id: str
     child_node_id: str | None
+    guidance_finish_reason: str | None = None
 
     @property
     def reward(self) -> float:
@@ -215,6 +216,7 @@ class ReefGuidanceTTTHarness(SearchHarness):
             payload,
         )
         guidance_text = openai_action(response)
+        guidance_finish_reason = openai_finish_reason(response)
         guidance, guidance_error = extract_strict_guidance(guidance_text)
         execution_text = ""
         execution_reasoning = ""
@@ -357,4 +359,5 @@ class ReefGuidanceTTTHarness(SearchHarness):
             verification=verification,
             entry_id=entry.id,
             child_node_id=None if child is None else child.id,
+            guidance_finish_reason=guidance_finish_reason,
         )

@@ -431,3 +431,259 @@ def test_executor_output_budget_configuration(monkeypatch):
     monkeypatch.setenv("GUIDANCE_EXECUTOR_MAX_TOKENS", "0")
     with pytest.raises(ValueError, match="max_tokens"):
         RunConfig.load()
+
+
+def start_protocol_judge(judge, *, max_workers: int = 1) -> str:
+    import contextlib
+    import socket
+    import time
+    import urllib.request
+
+    from recipes.tttd.examples.guidance_ttt.judges.protocol import serve
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    thread = threading.Thread(
+        target=serve, args=(judge,), kwargs={"port": port, "max_workers": max_workers}, daemon=True
+    )
+    thread.start()
+    url = f"http://127.0.0.1:{port}"
+    for _ in range(200):
+        with contextlib.suppress(OSError):
+            urllib.request.urlopen(f"{url}/health", timeout=1).close()
+            return url
+        time.sleep(0.02)
+    raise RuntimeError("protocol judge server did not start")
+
+
+def test_judge_queue_wait_does_not_exhaust_candidate_timeout():
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from recipes.tttd.examples.guidance_ttt.judges.protocol import Judge
+
+    first_started = threading.Event()
+
+    class SlowThenFastJudge(Judge):
+        def __call__(self, pid: str, language: str, code: str) -> dict:
+            if "slow" in code:
+                first_started.set()
+                time.sleep(0.35)
+                return {"valid": False, "score": 0.0, "message": "candidate timed out"}
+            time.sleep(0.08)
+            return {"valid": True, "score": 1.5, "message": "ok"}
+
+    url = start_protocol_judge(SlowThenFastJudge(), max_workers=1)
+    scorer = JudgeScorer(url, problem_id="trimul", language="python", timeout_s=0.45, poll_interval_s=0.02)
+
+    def _submit_fast(index: int):
+        return scorer(f"# fast {index}\nx = 1\n")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        slow_future = pool.submit(scorer, "# slow\nx = 1\n")
+        assert first_started.wait(timeout=5)
+        fast_futures = [pool.submit(_submit_fast, index) for index in range(3)]
+        slow_result = slow_future.result(timeout=10)
+        fast_results = [future.result(timeout=10) for future in fast_futures]
+
+    assert (slow_result.valid, slow_result.reward, slow_result.status) == (False, 0.0, "invalid")
+    assert [(result.valid, result.reward) for result in fast_results] == [(True, 1.5)] * 3
+
+
+def test_judge_protocol_reports_queued_and_running_and_times_out_running():
+    import time
+    import urllib.request
+
+    from recipes.tttd.examples.guidance_ttt.harness.scorer import _submit
+    from recipes.tttd.examples.guidance_ttt.judges.protocol import Judge
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingJudge(Judge):
+        def __call__(self, pid: str, language: str, code: str) -> dict:
+            started.set()
+            release.wait(timeout=5)
+            return {"valid": True, "score": 1.0}
+
+    url = start_protocol_judge(BlockingJudge(), max_workers=1)
+    try:
+        first_sid = _submit(url, problem_id="trimul", language="python", code="# first", timeout_s=5)
+        assert started.wait(timeout=5)
+        with urllib.request.urlopen(f"{url}/result/{first_sid}", timeout=5) as response:
+            assert json.loads(response.read())["status"] == "running"
+        second_sid = _submit(url, problem_id="trimul", language="python", code="# second", timeout_s=5)
+        with urllib.request.urlopen(f"{url}/result/{second_sid}", timeout=5) as response:
+            assert json.loads(response.read())["status"] == "queued"
+
+        # A running candidate that never finishes still raises JudgeUnavailableError.
+        running_url = start_protocol_judge(BlockingJudge(), max_workers=1)
+        impatient = JudgeScorer(
+            running_url, problem_id="trimul", language="python", timeout_s=0.15, poll_interval_s=0.02
+        )
+        started_at = time.monotonic()
+        with pytest.raises(JudgeUnavailableError, match="evaluation timed out"):
+            impatient("# hangs")
+        assert time.monotonic() - started_at < 2.0
+    finally:
+        release.set()
+
+
+def test_judge_protocol_preserves_non_ascii_utf8_programs():
+    import contextlib
+    import io
+
+    from recipes.tttd.examples.guidance_ttt.judges.protocol import Judge, parse_submission
+
+    received: list[str] = []
+
+    class CapturingJudge(Judge):
+        def __call__(self, pid: str, language: str, code: str) -> dict:
+            received.append(code)
+            if pid == "trimul":
+                return {"valid": True, "score": 1.0}
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                exec(compile(code, "candidate", "exec"), {})
+            return {"valid": True, "score": 1.0, "message": output.getvalue().strip()}
+
+    url = start_protocol_judge(CapturingJudge(), max_workers=1)
+    programs = [
+        ("# λ is the penalty, α ≤ 1\nprint(0.5)\n", "0.5"),
+        ("label = 'α → β'\nprint(len(label))\n", "5"),
+        ("λ_max = 0.5\nprint(λ_max)\n", "0.5"),
+    ]
+    for code, expected in programs:
+        result = JudgeScorer(url, language="python", poll_interval_s=0.02)(code)
+        assert result.valid is True
+        assert result.message == expected
+        assert received[-1] == code
+
+    released = (EXAMPLE_DIR / "solutions" / "trimul_qwen3_14b.py").read_text(encoding="utf-8").strip()
+    result = JudgeScorer(url, problem_id="trimul", language="python", poll_interval_s=0.02)(released)
+    assert result.valid is True
+    assert received[-1] == released
+
+    boundary = "test-boundary"
+    bad_body = (
+        (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="code"; filename="solution.py"\r\n'
+            "Content-Type: text/x-python\r\n\r\n"
+        ).encode()
+        + b"\xff\xfe"
+        + f"\r\n--{boundary}--\r\n".encode()
+    )
+    with pytest.raises(UnicodeDecodeError):
+        parse_submission(f"multipart/form-data; boundary={boundary}", bad_body)
+
+
+@pytest.mark.parametrize(
+    ("task", "initial_env", "expected_url"),
+    [
+        ("polyomino_packing", None, "http://host.docker.internal:8081"),
+        ("polyomino_packing", "", "http://host.docker.internal:8081"),
+        ("polyomino_packing", "http://custom-judge:9999", "http://custom-judge:9999"),
+        ("lasso_path", None, "http://host.docker.internal:8082"),
+        ("ahc058", None, "http://host.docker.internal:8082"),
+        ("trimul", None, "http://host.docker.internal:8082"),
+    ],
+)
+def test_run_py_sets_documented_judge_container_default_and_clears_compose_vars(
+    tmp_path, task: str, initial_env: str | None, expected_url: str
+):
+    import os
+
+    compose = (EXAMPLE_DIR / "harbor" / task / "environment" / "docker-compose.yaml").read_text()
+    assert "FRONTIERCS_JUDGE_URL" not in compose
+    assert "FRONTIERCS_PROBLEM_ID" not in compose
+
+    stub = """
+import json, os, runpy
+from pathlib import Path
+from types import SimpleNamespace
+import reef_eval
+from reef_eval.executors import _unset_compose_vars
+
+class _StubLab:
+    def __init__(self, path):
+        self.store = SimpleNamespace(delete_prefix=lambda _key: None)
+    async def run(self, task_dir, agent):
+        unset = _unset_compose_vars(Path(task_dir))
+        print(json.dumps({"url": os.environ.get("GUIDANCE_JUDGE_CONTAINER_URL"), "unset": unset}))
+        return SimpleNamespace(key="k", tags={}, rewards={"reward": 1.0}, uri="u")
+
+reef_eval.Lab = _StubLab
+runpy.run_path("run.py", run_name="__main__")
+"""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"GUIDANCE_JUDGE_CONTAINER_URL", "FRONTIERCS_JUDGE_URL", "FRONTIERCS_PROBLEM_ID"}
+    }
+    if initial_env is not None:
+        env["GUIDANCE_JUDGE_CONTAINER_URL"] = initial_env
+    env.update(
+        GUIDANCE_TASK=task,
+        GUIDANCE_STATE_DIR=str(tmp_path / "state"),
+        PYTHONPATH=str(EXAMPLE_DIR),
+    )
+    done = subprocess.run([sys.executable, "-c", stub], cwd=EXAMPLE_DIR, env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    reported = json.loads(done.stdout.splitlines()[0])
+    assert reported == {"url": expected_url, "unset": []}
+
+
+def test_run_py_retries_failed_or_rewardless_trial_and_keeps_success(tmp_path):
+    import os
+
+    stub = """
+import os, runpy
+from pathlib import Path
+from reef_eval.executors import HarborExecutor
+from reef_eval.types import EpisodeResult
+
+log = Path(os.environ["TRIAL_LOG"])
+
+async def execute(self, spec):
+    attempt = len(log.read_text().splitlines()) + 1 if log.exists() else 1
+    with log.open("a") as handle:
+        handle.write(f"attempt-{attempt}\\n")
+    if attempt == 1:
+        return EpisodeResult(rewards={}, uri="trial-1", error="transient failure")
+    if attempt == 2:
+        return EpisodeResult(rewards={}, uri="trial-2")
+    return EpisodeResult(rewards={"reward": 2.6}, uri="trial-3")
+
+HarborExecutor.execute = execute
+runpy.run_path("run.py", run_name="__main__")
+"""
+    trial_log = tmp_path / "trials.log"
+    env = {
+        **os.environ,
+        "GUIDANCE_TASK": "lasso_path",
+        "GUIDANCE_STATE_DIR": str(tmp_path / "state"),
+        "TRIAL_LOG": str(trial_log),
+        "PYTHONPATH": str(EXAMPLE_DIR),
+    }
+
+    def run_once() -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-c", stub], cwd=EXAMPLE_DIR, env=env, capture_output=True, text=True)
+
+    first = run_once()
+    assert first.returncode != 0
+    assert "Harbor trial failed: transient failure" in first.stderr
+
+    second = run_once()
+    assert second.returncode != 0
+    assert "Harbor trial returned no rewards: trial-2" in second.stderr
+
+    third = run_once()
+    assert third.returncode == 0, third.stderr
+    assert "rollout reward: {'reward': 2.6}" in third.stdout
+
+    fourth = run_once()
+    assert fourth.returncode == 0, fourth.stderr
+    assert "rollout reward: {'reward': 2.6}" in fourth.stdout
+    assert len(trial_log.read_text().splitlines()) == 3

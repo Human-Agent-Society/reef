@@ -153,6 +153,10 @@ class JudgeScorer(Scorer):
 
             if result is not None:
                 status = str(result.get("status") or "")
+                if status == "queued":
+                    # Time spent waiting behind another submission does not
+                    # consume this candidate's evaluation timeout.
+                    deadline = time.monotonic() + self.timeout_s
                 if status == "environment_error" or result.get("failureDomain") == "infrastructure":
                     raise JudgeUnavailableError(str(result.get("message") or "judge infrastructure failure"))
                 if status == "done":

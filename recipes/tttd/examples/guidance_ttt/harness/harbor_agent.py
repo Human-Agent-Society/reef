@@ -49,6 +49,9 @@ TRAIN_TIMEOUT_S = 14_400.0
 TRAIN_POLL_S = 2.0
 TASK_CONTRACT = TASK_DIR / "contract.json"
 WORKSPACE = "/workspace"
+# Multiple of 4 so each base64 chunk decodes independently while staying well
+# below Linux's 128 KiB single-argument exec limit.
+SOLUTION_CHUNK_CHARS = 64_000
 
 
 class HarborAgent(BaseAgent):
@@ -159,9 +162,12 @@ class HarborAgent(BaseAgent):
         # The file the task's verifier reads, named for the candidate's language.
         solution_path = f"{WORKSPACE}/{SOURCE_FILES[contract.solution_language.lower()][0]}"
         encoded = base64.b64encode(solution.encode()).decode()
-        result = await environment.exec(f"printf %s {encoded} | base64 -d > {solution_path}")
-        if result.return_code != 0:
-            raise RuntimeError(f"writing {solution_path} failed: {result.stderr}")
+        for offset in range(0, len(encoded), SOLUTION_CHUNK_CHARS):
+            chunk = encoded[offset : offset + SOLUTION_CHUNK_CHARS]
+            redirect = ">" if offset == 0 else ">>"
+            result = await environment.exec(f"printf %s {chunk} | base64 -d {redirect} {solution_path}")
+            if result.return_code != 0:
+                raise RuntimeError(f"writing {solution_path} failed: {result.stderr}")
 
         metadata = dict(context.metadata or {})
         metadata["reef"] = {
