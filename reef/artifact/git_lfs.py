@@ -619,6 +619,14 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         # Git changes nothing when the head is at the snapshot already.
         self.push_snapshot(ref.revision, None, RefUpdate(self.ref_name, ref.revision, expected_parent.revision))
 
+    def ensure_durable(self, ref: SnapshotRef) -> None:
+        """Replay any pending local repository durability flush before reporting ``ref`` synchronized.
+
+        Flushes all pending local updates for the repository so an earlier failed post-push flush is not masked
+        when the head already matches ``ref``. A no-op for remote repositories.
+        """
+        self._workspace.ensure_durable()
+
 
 def own_files(parent: str | None, metadata: Mapping[str, object]) -> dict[str, str]:
     """The two files, by path, that the backend writes to the root of each snapshot: its LFS attributes, and the

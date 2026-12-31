@@ -446,15 +446,29 @@ def test_local_flush_oserror_is_reported_settled_and_retried(local_scenario, mon
     backend = scenario.repository.backend
     first = _prepare(scenario)
     message = "failed to flush local repository"
+    real_commit_snapshot = backend.commit_snapshot
+    flush_pending = False
+    ensure_calls = []
 
-    def fail_flush(*args, **kwargs):
+    def fail_flush(ref, *, expected_parent):
+        nonlocal flush_pending
+        # Move the head before failing the flush to exercise the head == checkpoint path on retry.
+        real_commit_snapshot(ref, expected_parent=expected_parent)
+        flush_pending = True
         raise OSError(message)
+
+    def ensure_durable(ref):
+        ensure_calls.append(ref)
+        if flush_pending:
+            raise OSError(message)
 
     with monkeypatch.context() as patch:
         patch.setattr(backend, "commit_snapshot", fail_flush)
+        patch.setattr(backend, "ensure_durable", ensure_durable)
         scenario.training_commits.commit(first)
         committed = scenario.repository.require_current_artifact()
-        # finish_commit settles the trainer and advances the commit number despite the flush OSError.
+        # The head already moved to committed, while finish_commit settles the trainer despite the flush OSError.
+        assert backend.current() == committed
         assert scenario.commit_number == 2
         assert scenario.trainer.state == first.state
         assert scenario.repository.checkpoint_artifact == committed
@@ -463,6 +477,7 @@ def test_local_flush_oserror_is_reported_settled_and_retried(local_scenario, mon
             "error": message,
         }
 
+        ensure_calls.clear()
         ended = _next_commit(scenario)
         assert ended.artifact is None
         message = "failed to flush local repository on retry"
@@ -473,6 +488,7 @@ def test_local_flush_oserror_is_reported_settled_and_retried(local_scenario, mon
         patch.setattr(backend, "publish", unexpected_publish)
         with pytest.raises(OSError, match=message):
             scenario.training_commits.commit(ended)
+        assert ensure_calls == [committed]
         assert scenario.commit_number == 2
         assert len(scenario.store.history()) == 2
         assert scenario.repository.require_current_artifact() == committed
@@ -481,7 +497,9 @@ def test_local_flush_oserror_is_reported_settled_and_retried(local_scenario, mon
             "error": message,
         }
 
-    scenario.training_commits.commit(ended)
+        flush_pending = False
+        scenario.training_commits.commit(ended)
+        assert ensure_calls == [committed, committed]
     assert scenario.commit_number == 3
     assert len(scenario.store.history()) == 3
     assert scenario.repository.checkpoint_artifact == backend.current()
