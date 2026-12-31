@@ -5,18 +5,15 @@ import tomllib
 from pathlib import Path
 
 import yaml
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-LOCKED = {
-    package["name"]: package["version"]
-    for package in tomllib.loads((ROOT / "uv.lock").read_text())["package"]
-    if "version" in package
-}
+PACKAGES = tomllib.loads((ROOT / "uv.lock").read_text())["package"]
+LOCKED = {package["name"]: package["version"] for package in PACKAGES if "version" in package}
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
 
 
@@ -89,3 +86,20 @@ def test_examples_importing_reef_eval_declare_it_and_resolve_harbor_at_the_right
     assert requirements_by_name["reef-eval"].extras == ({"harbor"} if separate else set())
     if not separate:
         assert requirements_by_name["harbor"].specifier.contains(LOCKED["harbor"])
+
+
+# Fixes: 9d89c79aa
+@given(st.integers(0, 25), st.integers(0, 9))
+@example(21, 0)
+@example(21, 1)
+@example(21, 2)
+def test_tokenizer_minimum_is_enforced_by_both_project_and_locked_requirements(minor, patch):
+    from packaging.specifiers import SpecifierSet
+
+    declared = requirements(PROJECT["dependencies"])["tokenizers"]
+    [reef] = [p for p in PACKAGES if p["name"] == "reef-infra"]
+    [locked] = [r for r in reef["metadata"]["requires-dist"] if r["name"] == "tokenizers"]
+    assert declared.marker is None and "marker" not in locked
+    for spec in (declared.specifier, SpecifierSet(locked["specifier"])):
+        assert spec.contains(f"0.{minor}.{patch}") == ((minor, patch) >= (21, 2))
+        assert spec.contains(LOCKED["tokenizers"])
