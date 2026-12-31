@@ -24,10 +24,12 @@ a scenario.
 
 from __future__ import annotations
 
+import errno
 import gzip
 import json
 import os
 import stat
+import sys
 import tarfile
 import tempfile
 import uuid
@@ -38,7 +40,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 from urllib.parse import unquote, urlsplit
 
 from reef.artifact.sources import ArtifactSources
@@ -46,6 +48,7 @@ from reef.control.data_access import DataAccess
 from reef.control.operations.data import MAX_ITEMS_PER_CREATE, create_trajectory_items, jsonl_trajectories
 from reef.control.operations.data_tasks import create_task_directories
 from reef.core.http.public import TRANSFER_KINDS
+from reef.core.plain_files import open_plain
 from reef.core.work.data import (
     DATA_EXPORT_KIND_CONTRACT,
     DATA_IMPORT_KIND,
@@ -74,6 +77,19 @@ MAX_IMPORT_BATCH_CHARACTERS = 32 * 1024 * 1024
 EXPORT_READ_ITEMS = 16
 #: Global PAX header storing the export work item ID so retries recognize their own completed archive.
 EXPORT_HEADER = "REEF.export"
+#: ``os.link`` error codes indicating a filesystem cannot publish a hard link, so ``FileWriter`` falls back to
+#: exclusive create + copy + fsync (without swallowing permission or space errors such as ``EACCES`` or ``ENOSPC``).
+HARD_LINK_UNSUPPORTED = frozenset(
+    {
+        errno.EOPNOTSUPP,
+        errno.ENOTSUP,
+        errno.EPERM,
+        errno.EXDEV,
+        errno.EMLINK,
+        errno.ENOSYS,
+        errno.EINVAL,
+    }
+)
 
 
 def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
@@ -273,8 +289,8 @@ def run_export(
                 )
             add_bytes(tar, "manifest.jsonl", ("\n".join(lines) + "\n" if lines else "").encode())
         size = archive.stat().st_size
-        writers.write(request.uri, archive)
-    return ExportResult(len(lines), size)
+        retained = writers.write_export(request.uri, archive)
+    return retained if retained is not None else ExportResult(len(lines), size)
 
 
 def item_archive(
@@ -326,37 +342,148 @@ class ArchiveWriter(ABC):
         """Write the file ``archive`` at ``uri``; ``ValueError`` for a URI that it cannot write."""
 
 
-def export_archive_id(path: Path) -> str | None:
-    """Return the non-empty ``REEF.export`` PAX header of the complete tar.gz regular file at ``path``, or None."""
-    try:
+def open_regular_file(path: Path) -> IO[bytes] | None:
+    """Open ``path`` for reading only if it is a regular file (never following a final symlink)."""
+    if os.name == "nt":
         if not stat.S_ISREG(path.lstat().st_mode):
             return None
-        with gzip.open(path, "rb") as raw, tarfile.open(fileobj=raw, mode="r:") as tar:
-            export_id = tar.pax_headers.get(EXPORT_HEADER)
-            if not export_id:
-                return None
-            # Stream through every member and drain the gzip trailer so truncated files never match.
-            for member in tar:
-                if member.isfile():
-                    extracted = tar.extractfile(member)
-                    if extracted is not None:
+        return path.open("rb")
+    descriptor = open_plain(path)
+    if descriptor is None:
+        return None
+    try:
+        return os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def count_non_empty_lines(stream: IO[bytes]) -> int:
+    """Count non-empty LF/CRLF-delimited lines in ``stream`` using bounded memory."""
+    count = 0
+    in_content = False
+    while chunk := stream.read(1024 * 1024):
+        parts = chunk.split(b"\n")
+        for part in parts[:-1]:
+            if in_content or part.rstrip(b"\r"):
+                count += 1
+            in_content = False
+        if parts[-1].rstrip(b"\r"):
+            in_content = True
+    if in_content:
+        count += 1
+    return count
+
+
+def export_archive_info(path: Path) -> tuple[str, int, int] | None:
+    """Return ``(export_id, item_count, byte_size)`` for the complete tar.gz regular file at ``path``, or None.
+
+    Requires a regular file (not a symlink), a non-empty ``REEF.export`` global PAX header, a single regular
+    ``manifest.jsonl`` member, and a complete tar/gzip stream through the trailer.
+    """
+    try:
+        handle = open_regular_file(path)
+        if handle is None:
+            return None
+        with handle:
+            byte_size = os.fstat(handle.fileno()).st_size
+            with gzip.GzipFile(fileobj=handle, mode="rb") as raw, tarfile.open(fileobj=raw, mode="r:") as tar:
+                export_id = tar.pax_headers.get(EXPORT_HEADER)
+                if not export_id:
+                    return None
+                item_count: int | None = None
+                # Stream through every member and drain the gzip trailer so truncated files never match.
+                for member in tar:
+                    if member.name == "manifest.jsonl":
+                        if not member.isfile() or item_count is not None:
+                            return None
+                        extracted = tar.extractfile(member)
+                        if extracted is None:
+                            return None
                         with extracted:
-                            while extracted.read(1024 * 1024):
-                                pass
-            while raw.read(1024 * 1024):
-                pass
+                            item_count = count_non_empty_lines(extracted)
+                    elif member.isfile():
+                        extracted = tar.extractfile(member)
+                        if extracted is not None:
+                            with extracted:
+                                while extracted.read(1024 * 1024):
+                                    pass
+                while raw.read(1024 * 1024):
+                    pass
     except (OSError, EOFError, zlib.error, tarfile.TarError):
         return None
-    return export_id
+    if item_count is None:
+        return None
+    return export_id, item_count, byte_size
+
+
+def create_staging_file(directory: Path) -> tuple[Path, int]:
+    """Create a uniquely named staging file in ``directory`` respecting process umask and directory default ACLs."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if sys.platform == "win32":
+        flags |= os.O_BINARY
+    else:
+        flags |= os.O_CLOEXEC
+    for _ in range(16):
+        candidate = directory / f".reef-export-{uuid.uuid4().hex}.tmp"
+        try:
+            return candidate, os.open(candidate, flags, 0o666)
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"could not create a unique staging file in {directory}")
+
+
+def copy_and_sync(source: IO[bytes], destination: IO[bytes]) -> None:
+    while chunk := source.read(1024 * 1024):
+        destination.write(chunk)
+    destination.flush()
+    os.fsync(destination.fileno())
+
+
+def retained_export(temporary: Path, target: Path) -> ExportResult | None:
+    expected = export_archive_info(temporary)
+    if expected is None:
+        return None
+    existing = export_archive_info(target)
+    if existing is None or existing[0] != expected[0]:
+        return None
+    return ExportResult(existing[1], existing[2])
+
+
+def publish_exclusive_copy(temporary: Path, target: Path) -> ExportResult | None:
+    """Publish ``temporary`` to ``target`` via exclusive create + copy + fsync when hard links are unsupported."""
+    try:
+        written = target.open("xb")
+    except FileExistsError:
+        retained = retained_export(temporary, target)
+        if retained is not None:
+            fsync_dir(target.parent)
+            return retained
+        raise
+    try:
+        with written, temporary.open("rb") as source:
+            copy_and_sync(source, written)
+        fsync_dir(target.parent)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+    return None
 
 
 class FileWriter(ArchiveWriter):
     """Writes ``file:///path``: a new file on the service's file system. It never replaces an existing file.
 
-    Stages the archive in ``target.parent``, fsyncs it, and publishes it with ``os.link`` so a failed write leaves no
-    partial target behind. If ``target`` already exists, it succeeds only when both archives are complete tar.gz
-    files carrying the same non-empty ``REEF.export`` PAX header (a retry after a worker stopped before reporting
-    its result).
+    Stages the archive under a short fixed ASCII name in ``target.parent`` opened with mode ``0o666`` (respecting
+    the process umask and directory default ACLs), fsyncs it, and publishes it with ``os.link`` so a failed write
+    leaves no partial target behind. If ``os.link`` reports that hard links are unsupported (``EOPNOTSUPP``,
+    ``ENOTSUP``, ``EPERM``, ``EXDEV``, ``EMLINK``, ``ENOSYS``, or ``EINVAL``), it falls back to exclusive creation
+    (``open("xb")``), copying, fsyncing, and unlinking the newly created target on error. This fallback is not
+    atomic: a worker killed or losing power mid-copy can leave a partial target that a retry will refuse.
+
+    If ``target`` already exists (via either ``os.link`` or the fallback), it succeeds only when both archives are
+    complete regular tar.gz files carrying the same non-empty ``REEF.export`` PAX header and a single regular
+    ``manifest.jsonl`` member (a retry after a worker stopped before reporting its result). ``write_export`` returns
+    the retained archive's ``ExportResult`` when retaining an existing target, or ``None`` when publishing a new one.
     """
 
     @property
@@ -364,35 +491,39 @@ class FileWriter(ArchiveWriter):
         return ("file",)
 
     def write(self, uri: str, archive: Path) -> None:
+        self.write_export(uri, archive)
+
+    def write_export(self, uri: str, archive: Path) -> ExportResult | None:
+        """Write ``archive`` to ``uri``; return the retained archive's metadata on an idempotent retry, else None."""
         target = Path(unquote(uri.removeprefix("file://"), errors="surrogateescape"))
         if not target.is_absolute() or not target.parent.is_dir():
             raise ValueError(f"{uri} does not name a file in an existing absolute directory")
         temporary: Path | None = None
         try:
-            with (
-                archive.open("rb") as source,
-                tempfile.NamedTemporaryFile(
-                    "wb",
-                    dir=target.parent,
-                    prefix=f".{target.name[:64].lstrip('.')}.",
-                    suffix=".tmp",
-                    delete=False,
-                ) as written,
-            ):
-                temporary = Path(written.name)
-                while chunk := source.read(1024 * 1024):
-                    written.write(chunk)
-                written.flush()
-                os.fsync(written.fileno())
+            with archive.open("rb") as source:
+                temp_path, fd = create_staging_file(target.parent)
+                temporary = temp_path
+                try:
+                    written = os.fdopen(fd, "wb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with written:
+                    copy_and_sync(source, written)
             try:
                 os.link(temporary, target)
             except FileExistsError:
-                expected = export_archive_id(temporary)
-                if expected is not None and export_archive_id(target) == expected:
+                retained = retained_export(temporary, target)
+                if retained is not None:
                     fsync_dir(target.parent)
-                    return
+                    return retained
                 raise
+            except OSError as exc:
+                if exc.errno not in HARD_LINK_UNSUPPORTED:
+                    raise
+                return publish_exclusive_copy(temporary, target)
             fsync_dir(target.parent)
+            return None
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -435,13 +566,23 @@ class ArchiveWriters:
         if len(schemes) != len(set(schemes)):
             raise ValueError(f"two archive writers write one scheme: {sorted(schemes)}")
 
-    def write(self, uri: str, archive: Path) -> None:
+    def writer_for(self, uri: str) -> ArchiveWriter:
         scheme = uri.partition("://")[0]
         writer = next((writer for writer in self.writers if scheme in writer.schemes), None)
         if writer is None:
             known = sorted(scheme for writer in self.writers for scheme in writer.schemes)
             raise ValueError(f"{uri!r} is no URI that an export writes; the writers write {known}")
+        return writer
+
+    def write(self, uri: str, archive: Path) -> None:
+        self.writer_for(uri).write(uri, archive)
+
+    def write_export(self, uri: str, archive: Path) -> ExportResult | None:
+        writer = self.writer_for(uri)
+        if isinstance(writer, FileWriter) and type(writer).write is FileWriter.write:
+            return writer.write_export(uri, archive)
         writer.write(uri, archive)
+        return None
 
 
 __all__ = [

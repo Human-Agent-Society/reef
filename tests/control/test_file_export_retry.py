@@ -7,10 +7,10 @@ import gzip
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
-import tempfile
 import textwrap
 import time
 from pathlib import Path
@@ -24,9 +24,12 @@ from reef.control.operations.data_transfer import (
     ArchiveWriters,
     FileWriter,
     add_bytes,
+    export_archive_info,
+    run_export,
     start_transfer,
     transfer_status,
 )
+from reef.core.work.data import DataExportRequest
 from reef.data.worker import DataExport, DataWorker
 from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
@@ -81,15 +84,14 @@ def test_file_export_retries_after_mid_write_enospc_without_leaving_partial_targ
     target = out_dir / "export.tar.gz"
     transfer_id = str(start_transfer(data, "acme", "exports", {"uri": target.as_uri()})["id"])
 
-    real_named_temp = tempfile.NamedTemporaryFile
+    real_fdopen = os.fdopen
     failures: list[int] = []
 
     class FullDiskFile:
-        """Wraps a staging temp file to fail the first write with ``ENOSPC`` after writing partial bytes."""
+        """Wraps a staging file to fail the first write with ``ENOSPC`` after writing partial bytes."""
 
         def __init__(self, wrapped: Any) -> None:
             self.wrapped = wrapped
-            self.name = wrapped.name
 
         def __enter__(self) -> FullDiskFile:
             return self
@@ -107,21 +109,22 @@ def test_file_export_retries_after_mid_write_enospc_without_leaving_partial_targ
         def fileno(self) -> int:
             return self.wrapped.fileno()
 
-    def fail_once(*args: Any, **kwargs: Any) -> Any:
-        handle = real_named_temp(*args, **kwargs)
-        if kwargs.get("dir") == out_dir and not failures:
-            failures.append(1)
-            return FullDiskFile(handle)
-        return handle
+    def fail_once(fd: int, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if mode == "wb" and not failures:
+            fd_stat = os.fstat(fd)
+            if any(os.path.samestat(fd_stat, entry.stat()) for entry in out_dir.iterdir()):
+                failures.append(1)
+                return FullDiskFile(real_fdopen(fd, mode, *args, **kwargs))
+        return real_fdopen(fd, mode, *args, **kwargs)
 
-    monkeypatch.setattr(tempfile, "NamedTemporaryFile", fail_once)
+    monkeypatch.setattr(os, "fdopen", fail_once)
     failing_worker = DataWorker(data.queue, [DataExport(data, ArchiveWriters())], worker_id="failing-worker")
     assert failing_worker.run_once()
     assert failures == [1]
     assert not target.exists()
     assert leftover_temp_files(out_dir) == []
 
-    monkeypatch.setattr(tempfile, "NamedTemporaryFile", real_named_temp)
+    monkeypatch.setattr(os, "fdopen", real_fdopen)
     status = wait_for_transfer(data, transfer_id)
     assert status["state"] == "finished", status
     assert status["result"]["items"] == 1
@@ -235,6 +238,9 @@ def test_distinct_exports_of_same_items_in_same_second_refuse_existing_target(
         "mismatched_header",
         "truncated_mid_stream",
         "truncated_trailer",
+        "missing_manifest",
+        "duplicate_manifest",
+        "symlink_manifest",
         "symlink_to_matching",
         "directory",
     ],
@@ -267,6 +273,29 @@ def test_file_writer_refuses_invalid_or_unrelated_existing_target(tmp_path: Path
     elif case == "truncated_trailer":
         expected_bytes = archive.read_bytes()[:-1]
         target.write_bytes(expected_bytes)
+    elif case == "missing_manifest":
+        with tarfile.open(
+            target, "w:gz", format=tarfile.PAX_FORMAT, pax_headers={EXPORT_HEADER: "data_export:expected"}
+        ) as tar:
+            add_bytes(tar, "items/0.json", b'{"id":"t1"}\n')
+        expected_bytes = target.read_bytes()
+    elif case == "duplicate_manifest":
+        with tarfile.open(
+            target, "w:gz", format=tarfile.PAX_FORMAT, pax_headers={EXPORT_HEADER: "data_export:expected"}
+        ) as tar:
+            add_bytes(tar, "manifest.jsonl", b'{"id":"t1"}\n')
+            add_bytes(tar, "manifest.jsonl", b'{"id":"t2"}\n')
+        expected_bytes = target.read_bytes()
+    elif case == "symlink_manifest":
+        with tarfile.open(
+            target, "w:gz", format=tarfile.PAX_FORMAT, pax_headers={EXPORT_HEADER: "data_export:expected"}
+        ) as tar:
+            link = tarfile.TarInfo("manifest.jsonl")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "items/0.json"
+            tar.addfile(link)
+            add_bytes(tar, "items/0.json", b'{"id":"t1"}\n')
+        expected_bytes = target.read_bytes()
     elif case == "symlink_to_matching":
         real = tmp_path / "real.tar.gz"
         real.write_bytes(archive.read_bytes())
@@ -308,3 +337,182 @@ def test_file_writer_refuses_matching_bytes_without_header_and_truncated_source(
     with pytest.raises(FileExistsError):
         writer.write(matching.as_uri(), truncated_source)
     assert leftover_temp_files(out_dir) == []
+
+
+def test_file_writer_preserves_umask_permissions_and_handles_long_utf8_filename(tmp_path: Path) -> None:
+    writer = FileWriter()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    archive = tmp_path / "export.tar.gz"
+    write_sample_archive(archive, export_id="data_export:expected")
+    name = "😀" * 61 + ".tar.gz"
+    assert len(name.encode("utf-8")) == 251
+    target = out_dir / name
+
+    previous_umask = os.umask(0o022)
+    try:
+        writer.write(target.as_uri(), archive)
+    finally:
+        os.umask(previous_umask)
+
+    assert target.read_bytes() == archive.read_bytes()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    assert leftover_temp_files(out_dir) == []
+
+
+def test_file_writer_falls_back_when_hard_links_unsupported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    writer = FileWriter()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    archive = tmp_path / "export.tar.gz"
+    write_sample_archive(archive, export_id="data_export:expected", payload=b'{"id":"t1"}\n{"id":"t2"}\n')
+
+    def no_hard_links(src: object, dst: object) -> None:
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    monkeypatch.setattr(os, "link", no_hard_links)
+
+    target = out_dir / "export.tar.gz"
+    previous_umask = os.umask(0o022)
+    try:
+        assert writer.write_export(target.as_uri(), archive) is None
+    finally:
+        os.umask(previous_umask)
+    assert target.read_bytes() == archive.read_bytes()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    assert leftover_temp_files(out_dir) == []
+
+    # Matching existing target is retained and reports the retained archive's metadata.
+    retained_target = out_dir / "retained.tar.gz"
+    write_sample_archive(retained_target, export_id="data_export:expected", payload=b'{"id":"t1"}\n')
+    retained_bytes = retained_target.read_bytes()
+    retained = writer.write_export(retained_target.as_uri(), archive)
+    assert retained is not None
+    assert retained.items == 1
+    assert retained.size_bytes == len(retained_bytes)
+    assert retained_target.read_bytes() == retained_bytes
+    assert leftover_temp_files(out_dir) == []
+
+    # Mismatched existing target is refused untouched.
+    other_target = out_dir / "other.tar.gz"
+    write_sample_archive(other_target, export_id="data_export:other")
+    other_bytes = other_target.read_bytes()
+    with pytest.raises(FileExistsError):
+        writer.write_export(other_target.as_uri(), archive)
+    assert other_target.read_bytes() == other_bytes
+    assert leftover_temp_files(out_dir) == []
+
+    # Copy failure after exclusive creation removes the partial target.
+    failed_target = out_dir / "partial.tar.gz"
+    real_path_open = Path.open
+
+    class FailingWriter:
+        """Wraps a newly created fallback target file to fail mid-copy with ``ENOSPC``."""
+
+        def __init__(self, wrapped: Any) -> None:
+            self.wrapped = wrapped
+
+        def __enter__(self) -> FailingWriter:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.wrapped.close()
+
+        def write(self, chunk: bytes) -> int:
+            self.wrapped.write(chunk[:16])
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def flush(self) -> None:
+            self.wrapped.flush()
+
+        def fileno(self) -> int:
+            return self.wrapped.fileno()
+
+    def fail_target_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        handle = real_path_open(self, mode, *args, **kwargs)
+        if self == failed_target and mode == "xb":
+            return FailingWriter(handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", fail_target_open)
+    with pytest.raises(OSError) as exc_info:
+        writer.write_export(failed_target.as_uri(), archive)
+    assert exc_info.value.errno == errno.ENOSPC
+    assert not failed_target.exists()
+    assert leftover_temp_files(out_dir) == []
+
+
+def test_file_writer_does_not_fall_back_on_eacces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    writer = FileWriter()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    archive = tmp_path / "export.tar.gz"
+    write_sample_archive(archive, export_id="data_export:expected")
+    target = out_dir / "export.tar.gz"
+
+    def deny_link(src: object, dst: object) -> None:
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(os, "link", deny_link)
+    with pytest.raises(PermissionError) as exc_info:
+        writer.write_export(target.as_uri(), archive)
+    assert exc_info.value.errno == errno.EACCES
+    assert not target.exists()
+    assert leftover_temp_files(out_dir) == []
+
+
+def test_retry_reports_retained_archive_metadata_when_selection_grows(tmp_path: Path) -> None:
+    data = opened_data(tmp_path)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    target = out_dir / "export.tar.gz"
+
+    # First exercise a 0-item retained archive to ensure ExportResult(0, size) is not treated as falsy.
+    empty_id = str(start_transfer(data, "acme", "exports", {"uri": target.as_uri()})["id"])
+    request = DataExportRequest(owner="acme", uri=target.as_uri())
+    first_empty = run_export(data, ArchiveWriters(), request, export_id=empty_id)
+    assert first_empty.items == 0
+    empty_inode = target.stat().st_ino
+    empty_bytes = target.read_bytes()
+
+    data.require_store().create("acme", [NewItem("t1", TRAJECTORY, {"kind": "trajectory"})])
+    empty_status = wait_for_transfer(data, empty_id)
+    assert empty_status["state"] == "finished", empty_status
+    assert empty_status["result"] == {"items": 0, "bytes": len(empty_bytes)}
+    assert target.stat().st_ino == empty_inode
+    assert target.read_bytes() == empty_bytes
+
+    # Now exercise a 1-item retained archive retried after a second item enters the selection.
+    second_target = out_dir / "export-growing.tar.gz"
+    transfer_id = str(start_transfer(data, "acme", "exports", {"uri": second_target.as_uri()})["id"])
+    first_result = run_export(
+        data, ArchiveWriters(), DataExportRequest(owner="acme", uri=second_target.as_uri()), export_id=transfer_id
+    )
+    assert first_result.items == 1
+    original_inode = second_target.stat().st_ino
+    retained_bytes = second_target.read_bytes()
+
+    second_trajectory = {**TRAJECTORY, "session_id": "t2"}
+    data.require_store().create("acme", [NewItem("t2", second_trajectory, {"kind": "trajectory"})])
+
+    status = wait_for_transfer(data, transfer_id)
+    assert status["state"] == "finished", status
+    assert status["result"] == {"items": 1, "bytes": len(retained_bytes)}
+    assert second_target.stat().st_ino == original_inode
+    assert second_target.read_bytes() == retained_bytes
+    assert leftover_temp_files(out_dir) == []
+    with tarfile.open(second_target, "r:gz") as tar:
+        manifest = [json.loads(line) for line in tar.extractfile("manifest.jsonl").read().splitlines()]
+        assert [entry["id"] for entry in manifest] == ["t1"]
+
+
+def test_export_archive_info_counts_large_crlf_and_chunk_boundary_manifests(tmp_path: Path) -> None:
+    archive = tmp_path / "manifest-boundary.tar.gz"
+    # Place CRLF right across the 1 MiB read boundary, followed by blank lines and a line with no trailing newline.
+    first_line = b'{"id":"t1","pad":"' + b"x" * (1024 * 1024 - len(b'{"id":"t1","pad":"') - 3) + b'"}\r'
+    manifest = first_line + b'\n\n\r\n{"id":"t2"}\n{"id":"t3"}'
+    with tarfile.open(
+        archive, "w:gz", format=tarfile.PAX_FORMAT, pax_headers={EXPORT_HEADER: "data_export:boundary"}
+    ) as tar:
+        add_bytes(tar, "manifest.jsonl", manifest)
+    assert export_archive_info(archive) == ("data_export:boundary", 3, archive.stat().st_size)
