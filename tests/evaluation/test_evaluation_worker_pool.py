@@ -161,7 +161,11 @@ def test_pool_cancel_aborts_active_batch_without_deadlocking():
         assert not pool.can_run()
         thread.join(timeout=5.0)
         assert not thread.is_alive()
-        assert len(errors) == 1 and isinstance(errors[0], RuntimeError) and "closed" in str(errors[0])
+        assert (
+            len(errors) == 1
+            and isinstance(errors[0], RuntimeError)
+            and ("closed" in str(errors[0]) or "shut down" in str(errors[0]))
+        )
     finally:
         release.set()
         pool.close()
@@ -270,7 +274,11 @@ def test_pool_cancel_stops_active_in_process_subprocess_before_returning(tmp_pat
         assert time.monotonic() - started < 2.0
         thread.join(timeout=5.0)
         assert not thread.is_alive()
-        assert len(errors) == 1 and isinstance(errors[0], RuntimeError) and "closed" in str(errors[0])
+        assert (
+            len(errors) == 1
+            and isinstance(errors[0], RuntimeError)
+            and ("closed" in str(errors[0]) or "shut down" in str(errors[0]))
+        )
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
         assert not parent_scope.closed
@@ -422,6 +430,196 @@ def test_pool_interrupt_during_collection_waits_for_batch_scope_cleanup(tmp_path
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
         pool.close()
+
+
+def test_pool_cancel_and_close_wait_for_ray_shutdown_after_worker_cancel():
+    from collections.abc import Mapping
+    from typing import Any
+
+    from reef.execution.executor.base import ExecutorFuture
+    from reef.execution.executor.ray import RayExecutor
+
+    events: list[tuple[str, str | None]] = []
+    rpc_entered = threading.Event()
+    release_shutdown = threading.Event()
+    shutdown_entered = threading.Event()
+    cancel_called = threading.Event()
+
+    class HeldFuture(ExecutorFuture):
+        def __init__(self, done: threading.Event) -> None:
+            self.done = done
+
+        def result(self, timeout: float | None = None) -> Any:
+            self.done.wait(timeout=5.0)
+            raise RuntimeError("cancelled")
+
+    class HeldRayExecutor(RayExecutor):
+        held_lock = threading.Lock()
+        held_closed = False
+
+        def rpc(
+            self,
+            rank: int,
+            method: str,
+            *,
+            args: tuple[Any, ...] = (),
+            kwargs: Mapping[str, Any] | None = None,
+            timeout: float | None = None,
+            non_block: bool = False,
+        ) -> Any:
+            rpc_entered.set()
+            return HeldFuture(release_shutdown)
+
+        def collective_rpc_in_group(
+            self,
+            method: str,
+            concurrency_group: str,
+            *,
+            timeout: float | None = None,
+        ) -> list[Any]:
+            events.append((method, concurrency_group))
+            cancel_called.set()
+            return [None]
+
+        def shutdown(self) -> None:
+            with self.held_lock:
+                if self.held_closed:
+                    return
+                self.held_closed = True
+            events.append(("shutdown-start", None))
+            shutdown_entered.set()
+            release_shutdown.wait(timeout=5.0)
+            events.append(("shutdown-end", None))
+
+    selection, requirements = evaluation_selection(Scorer(), ExecutorSettings("ray", workers=1))
+    pool = EvaluationWorkerPool(selection, requirements, WorkerSpec(BlockingWorker))
+    pool.executor = HeldRayExecutor.from_workers([object()], owned=True)
+    batch_done = threading.Event()
+    close_done = threading.Event()
+    errors: list[BaseException] = []
+
+    def run_batch() -> None:
+        try:
+            pool.run_batch(["one"], None)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            batch_done.set()
+
+    batch_thread = threading.Thread(target=run_batch, daemon=True)
+    batch_thread.start()
+    try:
+        assert rpc_entered.wait(5.0)
+        started = time.monotonic()
+        pool.cancel()
+        assert time.monotonic() - started < 1.0
+        assert cancel_called.wait(5.0)
+        assert shutdown_entered.wait(5.0)
+        close_thread = threading.Thread(target=lambda: (pool.close(), close_done.set()), daemon=True)
+        close_thread.start()
+        assert not batch_done.wait(0.15)
+        assert not close_done.wait(0.15)
+        release_shutdown.set()
+        assert batch_done.wait(5.0)
+        assert close_done.wait(5.0)
+        batch_thread.join(timeout=5.0)
+        close_thread.join(timeout=5.0)
+        assert (
+            len(errors) == 1
+            and isinstance(errors[0], RuntimeError)
+            and ("closed" in str(errors[0]) or "shut down" in str(errors[0]))
+        )
+        assert events == [("cancel", "cancel"), ("shutdown-start", None), ("shutdown-end", None)]
+    finally:
+        release_shutdown.set()
+        pool.close()
+
+
+def test_task_evaluation_worker_is_pickleable_and_cancel_stops_active_scope(tmp_path: Path, monkeypatch):
+    import pickle
+    import signal
+    import sys
+
+    from tests.support.polling import wait_for_value
+
+    from reef.evaluation.harness.runner import TaskEvaluationWorker, TaskRun
+    from reef.evaluation.harness.scoring import ScoredRun
+    from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessRequest
+    from reef.execution.sandbox.process import LocalExecutor
+    from reef.harness.adapters import get_adapter
+    from reef.protocol.evaluation.scores import RolloutScore
+
+    worker = TaskEvaluationWorker(
+        descriptor=get_adapter("pi"),
+        scorer=Scorer(),
+        binary=None,
+        timeout=30.0,
+        executor=LocalExecutor(),
+        forbid_residue=False,
+    )
+    restored = pickle.loads(pickle.dumps(worker))
+    assert isinstance(restored, TaskEvaluationWorker)
+
+    pid_file = tmp_path / "worker.pid"
+    ready_file = tmp_path / "worker.ready"
+    errors: list[BaseException] = []
+
+    def fake_run_and_score(*args, **kwargs):
+        scope = CURRENT_PROCESS_SCOPE.get()
+        assert scope is not None
+        script = (
+            "import os, pathlib, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+            f"pathlib.Path({str(ready_file)!r}).write_text('ready'); "
+            "time.sleep(15)"
+        )
+        scope.run(
+            ProcessRequest(
+                argv=(sys.executable, "-c", script),
+                cwd=tmp_path,
+                env={},
+                timeout_seconds=30.0,
+                grace_seconds=0.3,
+            )
+        )
+        return ScoredRun(RolloutScore.scored(1.0), None)
+
+    monkeypatch.setattr(restored, "run_and_score", fake_run_and_score)
+    thread = threading.Thread(
+        target=lambda: capture_error(lambda: restored.run(TaskRun({}, "task", None), None), errors),
+        daemon=True,
+    )
+    thread.start()
+    pid: int | None = None
+    try:
+        wait_for_value(
+            lambda: (ready_file.is_file() and ready_file.read_text().strip() == "ready") or None,
+            timeout_seconds=5.0,
+            interval_seconds=0.02,
+            message="worker subprocess never started",
+        )
+        pid = read_pid_file(pid_file)
+        assert pid is not None
+        restored.cancel(timeout_seconds=5.0)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert not errors
+        with pytest.raises(RuntimeError, match="cancelled"):
+            restored.run(TaskRun({}, "task", None), None)
+    finally:
+        if pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
+def capture_error(action, errors: list[BaseException]) -> None:
+    try:
+        action()
+    except BaseException as exc:
+        errors.append(exc)
 
 
 class IsolationScorer(TaskScorer):

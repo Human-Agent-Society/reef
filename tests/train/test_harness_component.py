@@ -116,7 +116,10 @@ def job(component: HarnessTrainingComponent, name: str, *, start: str, previous:
 
 def ended(component: HarnessTrainingComponent, job_id: str, seconds: float = 30.0) -> JobStatus:
     def read_status() -> JobStatus | None:
-        status = component.status(job_id)
+        try:
+            status = component.status(job_id)
+        except KeyError:
+            return None
         return status if status.state != "running" else None
 
     return wait_for_value(

@@ -92,9 +92,19 @@ class FakeMethod:
     def __init__(self, actor, method):
         self.actor = actor
         self.method = method
+        self.options_used = None
+
+    def options(self, **options):
+        self.options_used = options
+        return self
 
     def remote(self, *args, **kwargs):
-        self.actor.ray.events.append(("submit", self.actor.worker.rank, self.method))
+        event = (
+            ("submit", self.actor.worker.rank, self.method)
+            if self.options_used is None
+            else ("submit", self.actor.worker.rank, self.method, self.options_used)
+        )
+        self.actor.ray.events.append(event)
         if self.method == "__ray_ready__":
             return FakeRef(error=self.actor.init_error)
         try:
@@ -118,12 +128,13 @@ class FakeActor:
 
 
 class FakeActorBuilder:
-    def __init__(self, ray, worker_cls):
+    def __init__(self, ray, worker_cls, remote_options=None):
         self.ray = ray
         self.worker_cls = worker_cls
+        self.remote_options = remote_options or {}
 
     def options(self, **options):
-        self.ray.options.append(options)
+        self.ray.options.append({**self.remote_options, **options})
         return self
 
     def remote(self, *args, **kwargs):
@@ -141,8 +152,10 @@ class FakeRay:
         self.killed = []
         self.options = []
 
-    def remote(self, worker_cls):
-        return FakeActorBuilder(self, worker_cls)
+    def remote(self, worker_cls=None, **options):
+        if worker_cls is None:
+            return lambda cls: FakeActorBuilder(self, cls, options)
+        return FakeActorBuilder(self, worker_cls, options)
 
     def is_initialized(self):
         return True
@@ -376,6 +389,37 @@ def test_ray_attachment_preserves_ownership_and_is_pickleable(fake_ray, owned):
     assert fake_ray.killed == (actors if owned else [])
     with pytest.raises(RuntimeError, match="shut down"):
         executor.collective_rpc("compute", args=(0,))
+
+
+def test_ray_concurrency_groups_and_group_collective_rpc(fake_ray):
+    class GroupWorker:
+        def __init__(self, rank=0):
+            self.rank = rank
+
+        def ping(self):
+            return self.rank
+
+    executor = Executor.create(
+        ExecutorLaunch(
+            backend="ray",
+            options={"concurrency_groups": {"cancel": 1}},
+            workers=(WorkerSpec(GroupWorker, args=(0,)), WorkerSpec(GroupWorker, args=(1,))),
+        )
+    )
+    try:
+        assert fake_ray.options == [
+            {"max_restarts": 0, "max_task_retries": 0, "concurrency_groups": {"cancel": 1}},
+            {"max_restarts": 0, "max_task_retries": 0, "concurrency_groups": {"cancel": 1}},
+        ]
+        fake_ray.events.clear()
+        assert executor.collective_rpc_in_group("ping", "cancel", timeout=5.0) == [0, 1]
+        assert fake_ray.events == [
+            ("submit", 0, "ping", {"concurrency_group": "cancel"}),
+            ("submit", 1, "ping", {"concurrency_group": "cancel"}),
+            ("wait", 0.1),
+        ]
+    finally:
+        executor.shutdown()
 
 
 def test_ray_launch_rolls_back_partial_allocation(fake_ray):
