@@ -21,6 +21,7 @@ The final submission, after the last step, is the stage's result.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import time
@@ -65,7 +66,7 @@ def submit(step: int) -> dict:
             if error.code not in TRANSIENT_HTTP_STATUSES or attempt + 1 >= SUBMIT_ATTEMPTS:
                 raise
             error.close()
-        except (urllib.error.URLError, TimeoutError):
+        except (OSError, http.client.HTTPException):
             if attempt + 1 >= SUBMIT_ATTEMPTS:
                 raise
         time.sleep(SUBMIT_RETRY_S * (2**attempt))

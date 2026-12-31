@@ -910,6 +910,66 @@ def test_the_run_goes_on_when_a_person_takes_a_task_of_the_pool(
 
 
 @pytest.mark.integration
+def test_a_task_removed_from_its_original_benchmark_is_kept_when_still_registrable(
+    start: Callable[..., Rounds]
+) -> None:
+    rounds = start(NamedTasks(("one", "two", "three")))
+    rounds.accept(*failed_window("a", "b"))
+    drain(rounds, lambda: rounds.job() is not None)
+    rounds.end_job(dict.fromkeys(rounds.job(), (1.0, 0.0)))
+    gone, kept = [*rounds.progress()["pool"]["queue"], *rounds.progress()["job"]["tasks"]][:2]
+    store = rounds.dispatcher.data.require_store()
+    # Remove the kept task from its recorded benchmark while deleting another task in the same job.
+    store.update(SCENARIO, [kept], {"benchmarks": []})
+    assert store.delete(SCENARIO, gone)
+    rounds.step()
+    progress = rounds.progress()
+    assert progress["job"]["filed"] is True
+    assert gone not in progress["job"]["tasks"]
+    assert gone not in progress["pool"]["tasks"]
+    assert kept in progress["job"]["tasks"]
+    assert kept in progress["pool"]["tasks"]
+    assert len(progress["job"]["tasks"]) == 2
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("change", ["deleted", "held out"])
+def test_a_replayed_probe_key_drops_a_task_that_became_unavailable(start: Callable[..., Rounds], change: str) -> None:
+    rounds = start(NamedTasks(("one", "two", "three")))
+    rounds.accept(*failed_window("a", "b"))
+    drain(rounds, lambda: rounds.job() is not None)
+    rounds.end_job(dict.fromkeys(rounds.job(), (1.0, 0.0)))
+    # Simulate state written before pool benchmarks were tracked so the probe key is reused on retry.
+    pool_state = dict(rounds.progress()["pool"])
+    pool_state.pop("benchmarks", None)
+    rounds.change_progress(pool=pool_state)
+    first, second = [*rounds.progress()["pool"]["queue"], *rounds.progress()["job"]["tasks"]][:2]
+    next_number = rounds.progress()["jobs"]
+    store = rounds.dispatcher.data.require_store()
+    store.join_set(SCENARIO, "benchmark", "held-out", [second])
+    store.holds.hold(SCENARIO, SCENARIO, "benchmark", "held-out", "eval")
+    rounds.script_stops.waiting.clear()
+    rounds.script_stops.add(Stop("POST", "/tasks", count=1, key=f"job-{next_number}-check-0"))
+    rounds.step()
+    assert rounds.stops == 1
+    assert rounds.progress()["job"] == {"number": next_number, "tasks": [first, second], "filed": False}
+    if change == "deleted":
+        assert store.delete(SCENARIO, first)
+    else:
+        store.join_set(SCENARIO, "benchmark", "held-out-first", [first])
+        store.holds.hold(SCENARIO, SCENARIO, "benchmark", "held-out-first", "eval")
+    assert store.holds.release(SCENARIO, SCENARIO, "benchmark", "held-out", "eval")
+    rounds.step()
+    progress = rounds.progress()
+    assert progress["job"]["filed"] is True
+    assert first not in progress["job"]["tasks"]
+    assert first not in progress["pool"]["tasks"]
+    assert second in progress["job"]["tasks"]
+    assert second in progress["pool"]["tasks"]
+    assert len(progress["job"]["tasks"]) == 2
+
+
+@pytest.mark.integration
 def test_a_job_whose_tasks_are_all_deleted_waits_for_new_tasks(start: Callable[..., Rounds]) -> None:
     rounds = start(NamedTasks(("one", "two")))
     rounds.accept(*failed_window("a", "b"))

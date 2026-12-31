@@ -508,14 +508,14 @@ def is_there(task: str, benchmark: str) -> bool:
 
 
 def can_register(key: str, task: str) -> bool:
-    """Whether ``task``, whose benchmark older state did not keep, can still be registered in ``train``."""
+    """Whether ``task`` can still be registered in ``train``, checking the live rows of the benchmark it registers."""
     try:
-        reef.register_tasks(key=key, tasks=[task], split="train")
+        made = reef.register_tasks(key=key, tasks=[task], split="train")
     except ReefClientError as exc:
         if exc.status not in (400, 404):
             raise
         return False
-    return True
+    return is_there(task, made.name)
 
 
 def lost_tasks(refusal: ReefClientError, key: str, tasks: Sequence[str]) -> set[str]:
@@ -527,10 +527,9 @@ def lost_tasks(refusal: ReefClientError, key: str, tasks: Sequence[str]) -> set[
     lost: set[str] = set()
     for index, task in enumerate(tasks):
         benchmark = benchmarks.get(task)
-        if benchmark is not None:
-            if not is_there(task, benchmark):
-                lost.add(task)
-        elif not can_register(f"{key}-check-{index}", task):
+        if benchmark is not None and is_there(task, benchmark):
+            continue
+        if not can_register(f"{key}-check-{index}", task):
             lost.add(task)
     if not lost:
         raise refusal

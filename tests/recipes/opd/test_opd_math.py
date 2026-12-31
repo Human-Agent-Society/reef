@@ -663,7 +663,14 @@ def test_the_routing_tutorial_waits_until_the_student_serves_before_calling_infe
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    state = {"created": False, "status_reads": 0, "ready": False, "run_state": "running", "inferred_when_ready": []}
+    state = {
+        "created": False,
+        "status_reads": 0,
+        "run_reads": 0,
+        "ready": False,
+        "run_state": "running",
+        "inferred_when_ready": [],
+    }
 
     class Native(BaseHTTPRequestHandler):
         def reply(self, status: int, body: dict) -> None:
@@ -686,6 +693,10 @@ def test_the_routing_tutorial_waits_until_the_student_serves_before_calling_infe
                     state["ready"] = True
                 self.reply(200, {"state": "ready" if state["ready"] else "starting", "artifact_id": "a0"})
             elif self.path.endswith("/recipe-runs"):
+                state["run_reads"] += 1
+                if state["run_reads"] == 1:
+                    self.reply(503, {"error": {"message": "control busy"}})
+                    return
                 self.reply(200, {"runs": [{"run_id": "r", "state": state["run_state"], "reason": "stopped"}]})
             elif "/recipe-runs/" in self.path:
                 self.reply(200, {"rounds": []})
@@ -722,17 +733,31 @@ def test_the_routing_tutorial_waits_until_the_student_serves_before_calling_infe
             "await_update",
             lambda native, before, reports, timeout: ([*before, {"artifact_id": "a1"}], {}),
         )
+        real_serves = globals_dict["serves"]
+        dropped_once = [False]
+
+        def flaky_serves(native, scenario, artifact_id=None):
+            if not dropped_once[0]:
+                dropped_once[0] = True
+                raise ConnectionResetError("connection reset during startup")
+            return real_serves(native, scenario, artifact_id)
+
+        monkeypatch.setitem(globals_dict, "serves", flaky_serves)
         args = argparse.Namespace(update_timeout=5.0, recipe_config="c", model="m", steps=1, train_tokens=16)
         questions = [routing_driver["Question"]("1", "one"), routing_driver["Question"]("2", "two")]
         output = tmp_path / "ok"
         output.mkdir()
         routing_driver["run"](args, questions, output, None)
+        assert dropped_once == [True]
+        assert state["run_reads"] >= 2
         assert state["status_reads"] == 3
         assert state["inferred_when_ready"]
         assert all(ready for _, ready in state["inferred_when_ready"])
 
         # A stopped recipe run fails fast while engines are still starting.
-        state.update(created=False, status_reads=0, ready=False, run_state="stopped", inferred_when_ready=[])
+        state.update(
+            created=False, status_reads=0, run_reads=1, ready=False, run_state="stopped", inferred_when_ready=[]
+        )
         monkeypatch.setitem(
             globals_dict,
             "serves",

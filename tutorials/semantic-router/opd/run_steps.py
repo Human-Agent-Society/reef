@@ -2,6 +2,7 @@
 frontend, and verify the published student."""
 
 import argparse
+import http.client
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -215,11 +216,24 @@ def run(args: argparse.Namespace, questions: list[Question], output: Path, recor
         raise RuntimeError("Expected a fresh weight history")
     # The student engines start after the scenario exists and answer 503 until ready.
     deadline = time.monotonic() + args.update_timeout
-    while not serves(native, SCENARIO, history[-1]["artifact_id"]):
-        check_recipe_run(native, SCENARIO)
+    last_error: Exception | None = None
+    while True:
+        try:
+            if serves(native, SCENARIO, history[-1]["artifact_id"]):
+                break
+            check_recipe_run(native, SCENARIO)
+            last_error = None
+        except ReefClientError as error:
+            if error.status != 503:
+                raise
+            last_error = error
+        except (OSError, http.client.HTTPException) as error:
+            last_error = error
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError(f"Timed out waiting for {SCENARIO} to serve {history[-1]['artifact_id']}")
+            raise TimeoutError(
+                f"Timed out waiting for {SCENARIO} to serve {history[-1]['artifact_id']}"
+            ) from last_error
         time.sleep(min(2.0, remaining))
     infer = partial(sample, outer, native, records)
     for step in range(1, args.steps + 1):

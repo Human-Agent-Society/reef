@@ -1,7 +1,7 @@
-"""The judge server of the skill stream: reef-eval's template judge with three changes.
+"""The judge server of the skill stream: reef-eval's template judge with four changes.
 
 Copied from reef-eval's ``tasks/_template/environment/judge_server.py``
-(the protocol below is the template's, verbatim) with three differences for
+(the protocol below is the template's, verbatim) with four differences for
 a stage whose submissions are evaluation requests rather than solutions:
 
 - ``score.py`` may return ``data`` (here: the step and every skill's
@@ -12,6 +12,9 @@ a stage whose submissions are evaluation requests rather than solutions:
 - When ``score.py`` raises (an evaluation or inference infrastructure error;
   malformed submissions are scored 0.0 inside ``score.py``), ``/submit``
   returns HTTP 503 without appending a 0.0 entry to the submission log.
+- A repeated ``/submit`` with a body that was already scored returns the
+  recorded response without re-running ``score.py`` or appending a duplicate
+  log entry.
 
 The template's own documentation follows.
 
@@ -109,6 +112,7 @@ class Judge:
         self.min_interval_sec = float(config.get("min_interval_sec", 0))
         self.t0 = time.monotonic()
         self.log: list[dict] = []
+        self.scored: dict[bytes, dict] = {}
         self.finalized: dict | None = None
         self.lock = threading.Lock()
         DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -117,6 +121,8 @@ class Judge:
         with self.lock:
             if self.finalized is not None:
                 return 429, {"error": "session finalized, no more submissions"}
+            if body in self.scored:
+                return 200, dict(self.scored[body])
             now = time.monotonic() - self.t0
             if self.max_submissions is not None and len(self.log) >= int(self.max_submissions):
                 return 429, {
@@ -142,13 +148,15 @@ class Judge:
             self.log.append({**data, **entry})
             best = max(entry["score"] for entry in self.log)
             remaining = None if self.max_submissions is None else int(self.max_submissions) - len(self.log)
-            return 200, {
+            response = {
                 "n": n,
                 "score": score,
                 "reason": reason,
                 "best": best,
                 "remaining": remaining,
             }
+            self.scored[body] = response
+            return 200, dict(response)
 
     def status(self) -> dict:
         with self.lock:
