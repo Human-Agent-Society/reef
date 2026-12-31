@@ -33,6 +33,7 @@ FENCE_LANGUAGES = {
     "python": ("python", "py"),
 }
 SOURCE_FILES = {"cpp": ("solution.cpp", "text/x-c++src"), "python": ("solution.py", "text/x-python")}
+DEFAULT_QUEUE_TIMEOUT_MULTIPLIER = 8.0
 
 
 class JudgeUnavailableError(RuntimeError):
@@ -78,17 +79,23 @@ class JudgeScorer(Scorer):
         language: str = "cpp",
         timeout_s: float = 340.0,
         poll_interval_s: float = 2.0,
+        queue_timeout_s: float | None = None,
         base_dir: str | Path | None = None,
     ) -> None:
         if not judge_url.strip():
             raise ValueError("the judge URL must be non-empty")
         if timeout_s <= 0 or poll_interval_s < 0:
             raise ValueError("invalid judge timeout or poll interval")
+        if queue_timeout_s is not None and (not math.isfinite(queue_timeout_s) or queue_timeout_s <= 0):
+            raise ValueError("invalid judge queue timeout")
         self.judge_url = judge_url.rstrip("/")
         self.problem_id = str(problem_id)
         self.language = language
         self.timeout_s = float(timeout_s)
         self.poll_interval_s = float(poll_interval_s)
+        self.queue_timeout_s = (
+            float(timeout_s) * DEFAULT_QUEUE_TIMEOUT_MULTIPLIER if queue_timeout_s is None else float(queue_timeout_s)
+        )
         self.base_dir = Path(base_dir).expanduser().resolve() if base_dir else None
 
     def __call__(self, code: str) -> VerificationResult:
@@ -118,7 +125,10 @@ class JudgeScorer(Scorer):
         if not code.strip():
             raise ValueError("a judge submission must be non-empty")
 
-        deadline = time.monotonic() + self.timeout_s
+        started_at = time.monotonic()
+        deadline = started_at + self.timeout_s
+        queue_deadline = started_at + self.queue_timeout_s
+        in_queue = False
         submission_id = _submit(
             self.judge_url,
             problem_id=self.problem_id,
@@ -133,8 +143,11 @@ class JudgeScorer(Scorer):
         if self.base_dir is not None:
             artifacts["judge_base_dir"] = str(self.base_dir)
 
-        while time.monotonic() < deadline:
-            remaining_s = deadline - time.monotonic()
+        while True:
+            effective_deadline = min(deadline, queue_deadline) if in_queue else deadline
+            remaining_s = effective_deadline - time.monotonic()
+            if remaining_s <= 0:
+                break
             try:
                 result = _get_json(
                     f"{self.judge_url}/result/{urllib.parse.quote(submission_id, safe='')}",
@@ -154,9 +167,16 @@ class JudgeScorer(Scorer):
             if result is not None:
                 status = str(result.get("status") or "")
                 if status == "queued":
+                    now = time.monotonic()
+                    if now >= queue_deadline:
+                        artifacts["judge_status"] = "timeout"
+                        raise JudgeUnavailableError(f"judge queue wait timed out after {self.queue_timeout_s:g}s")
                     # Time spent waiting behind another submission does not
-                    # consume this candidate's evaluation timeout.
-                    deadline = time.monotonic() + self.timeout_s
+                    # consume this candidate's evaluation timeout, up to queue_deadline.
+                    in_queue = True
+                    deadline = now + self.timeout_s
+                else:
+                    in_queue = False
                 if status == "environment_error" or result.get("failureDomain") == "infrastructure":
                     raise JudgeUnavailableError(str(result.get("message") or "judge infrastructure failure"))
                 if status == "done":
@@ -187,11 +207,14 @@ class JudgeScorer(Scorer):
                     message = result.get("message") or result.get("error") or "judge evaluation failed"
                     return JudgeResult(False, None, str(message), artifacts)
 
-            delay_s = min(self.poll_interval_s, max(0.0, deadline - time.monotonic()))
+            effective_deadline = min(deadline, queue_deadline) if in_queue else deadline
+            delay_s = min(self.poll_interval_s, max(0.0, effective_deadline - time.monotonic()))
             if delay_s:
                 time.sleep(delay_s)
 
         artifacts["judge_status"] = "timeout"
+        if in_queue and time.monotonic() >= queue_deadline:
+            raise JudgeUnavailableError(f"judge queue wait timed out after {self.queue_timeout_s:g}s")
         raise JudgeUnavailableError(f"evaluation timed out after {self.timeout_s:g}s")
 
 

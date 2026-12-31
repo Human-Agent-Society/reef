@@ -491,6 +491,68 @@ def test_judge_queue_wait_does_not_exhaust_candidate_timeout():
     assert [(result.valid, result.reward) for result in fast_results] == [(True, 1.5)] * 3
 
 
+def test_judge_stalled_queue_times_out_and_keeps_running_budget(monkeypatch):
+    import urllib.error
+
+    from recipes.tttd.examples.guidance_ttt.harness import scorer as scorer_module
+
+    with pytest.raises(ValueError, match="queue timeout"):
+        JudgeScorer("http://judge.invalid", timeout_s=5.0, queue_timeout_s=0.0)
+    with pytest.raises(ValueError, match="queue timeout"):
+        JudgeScorer("http://judge.invalid", timeout_s=5.0, queue_timeout_s=float("inf"))
+
+    now = [0.0]
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(scorer_module.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(scorer_module.time, "sleep", fake_sleep)
+    monkeypatch.setattr(scorer_module, "_submit", lambda *args, **kwargs: "sid-1")
+
+    # Infinite queued responses must fail at queue_timeout_s rather than extending forever.
+    now[0] = 0.0
+    monkeypatch.setattr(scorer_module, "_get_json", lambda *args, **kwargs: {"status": "queued"})
+    stalled = JudgeScorer("http://judge.invalid", timeout_s=5.0, queue_timeout_s=12.0, poll_interval_s=2.0)
+    with pytest.raises(JudgeUnavailableError, match="queue wait timed out after 12s"):
+        stalled("int main() {}")
+    assert now[0] == 12.0
+
+    # A queued submission followed by transient poll errors still stops at queue_timeout_s
+    # instead of waiting until the extended evaluation deadline (8 + 5 = 13s).
+    now[0] = 0.0
+
+    def queued_then_unreachable(*args, **kwargs):
+        if now[0] <= 8.0:
+            return {"status": "queued"}
+        raise urllib.error.URLError("temporary network drop")
+
+    monkeypatch.setattr(scorer_module, "_get_json", queued_then_unreachable)
+    with pytest.raises(JudgeUnavailableError, match="queue wait timed out after 12s"):
+        stalled("int main() {}")
+    assert now[0] == 12.0
+
+    # Healthy queue wait does not shorten the candidate's running evaluation budget,
+    # even when the running candidate finishes after queue_timeout_s.
+    now[0] = 0.0
+
+    def queued_then_running_then_done(*args, **kwargs):
+        if now[0] < 10.0:
+            return {"status": "queued"}
+        if now[0] < 13.0:
+            return {"status": "running"}
+        return {"status": "done", "score": 2.0, "scoreUnbounded": 2.0, "valid": True}
+
+    monkeypatch.setattr(scorer_module, "_get_json", queued_then_running_then_done)
+    healthy = JudgeScorer("http://judge.invalid", timeout_s=5.0, queue_timeout_s=12.0, poll_interval_s=1.0)
+    result = healthy("int main() {}")
+    assert (result.valid, result.reward) == (True, 2.0)
+    assert now[0] == 13.0
+
+
 def test_judge_protocol_reports_queued_and_running_and_times_out_running():
     import time
     import urllib.request
@@ -595,6 +657,7 @@ def test_run_py_sets_documented_judge_container_default_and_clears_compose_vars(
 ):
     import os
 
+    pytest.importorskip("reef_eval")
     compose = (EXAMPLE_DIR / "harbor" / task / "environment" / "docker-compose.yaml").read_text()
     assert "FRONTIERCS_JUDGE_URL" not in compose
     assert "FRONTIERCS_PROBLEM_ID" not in compose
@@ -635,9 +698,63 @@ runpy.run_path("run.py", run_name="__main__")
     assert reported == {"url": expected_url, "unset": []}
 
 
+@pytest.mark.parametrize(
+    ("dotenv_contents", "expected_url"),
+    [
+        ("GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n", None),
+        ("export GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n", None),
+        ("# GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n", "http://host.docker.internal:8082"),
+    ],
+)
+def test_run_py_preserves_judge_container_url_from_dotenv(tmp_path, dotenv_contents: str, expected_url: str | None):
+    import os
+
+    example_root = tmp_path / "example"
+    env_dir = example_root / "harbor" / "lasso_path" / "environment"
+    env_dir.mkdir(parents=True)
+    (env_dir / ".env").write_text(dotenv_contents, encoding="utf-8")
+
+    stub = """
+import json, os, runpy, sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+import harness.config as config_module
+
+fake_task_dir = Path(os.environ["FAKE_TASK_DIR"])
+config_module.RunConfig.task_dir = property(lambda self: fake_task_dir)
+
+class _StubLab:
+    def __init__(self, path):
+        self.store = SimpleNamespace(delete_prefix=lambda _key: None)
+    async def run(self, task_dir, agent):
+        print(json.dumps({"url": os.environ.get("GUIDANCE_JUDGE_CONTAINER_URL")}))
+        return SimpleNamespace(key="k", tags={}, rewards={"reward": 1.0}, uri="u")
+
+reef_eval = ModuleType("reef_eval")
+reef_eval.Lab = _StubLab
+sys.modules["reef_eval"] = reef_eval
+runpy.run_path("run.py", run_name="__main__")
+"""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"GUIDANCE_JUDGE_CONTAINER_URL", "FRONTIERCS_JUDGE_URL", "FRONTIERCS_PROBLEM_ID"}
+    }
+    env.update(
+        GUIDANCE_TASK="lasso_path",
+        GUIDANCE_STATE_DIR=str(tmp_path / "state"),
+        FAKE_TASK_DIR=str(example_root / "harbor" / "lasso_path"),
+        PYTHONPATH=str(EXAMPLE_DIR),
+    )
+    done = subprocess.run([sys.executable, "-c", stub], cwd=EXAMPLE_DIR, env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.splitlines()[0]) == {"url": expected_url}
+
+
 def test_run_py_retries_failed_or_rewardless_trial_and_keeps_success(tmp_path):
     import os
 
+    pytest.importorskip("reef_eval")
     stub = """
 import os, runpy
 from pathlib import Path

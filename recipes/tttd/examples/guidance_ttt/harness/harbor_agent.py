@@ -89,6 +89,7 @@ class HarborAgent(BaseAgent):
             problem_id=contract.judge_problem_id,
             language=contract.solution_language,
             timeout_s=VERIFIER_TIMEOUT_S,
+            queue_timeout_s=VERIFIER_TIMEOUT_S * max(1, min(MAX_WORKERS, GROUPS_PER_STEP * ROLLOUTS_PER_GROUP)) + 60.0,
         )
 
         RUN_DIR.mkdir(parents=True, exist_ok=True)
