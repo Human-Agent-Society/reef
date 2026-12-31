@@ -4,9 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited, labeled, unlabeled]
   workflow_dispatch:
     inputs:
+      fix_base:
+        description: Check fix commits since this revision (defaults to the last commit)
+        type: string
+        required: false
       platform_checks:
         description: Also run Seatbelt on macOS and Docker Harbor and local Ray on Linux
         type: boolean
@@ -32,10 +36,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Require a new property for every declared fix
+        run: python -m verification.fixes --event "$GITHUB_EVENT_PATH"
       # Cache uv itself as well as packages; only a cold cache needs pip.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: uv-cache
@@ -119,9 +126,20 @@ jobs:
       # workflow that passed completely, from a branch of this repository, on the last head of the pull request that
       # this push merged. Another branch can run another workflow file, but not on that head. If a request fails or
       # takes more than a minute, the suites run.
+      # A squash can introduce a fix title even if the PR was unlabelled. Do not reuse a run
+      # that never checked generation for the newly declared regression.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check for fixes on main
+        id: fixes
+        if: github.event_name == 'push'
+        run: python3 -m verification.fixes --event "$GITHUB_EVENT_PATH" --output "$GITHUB_OUTPUT"
       - name: Look for a pull request run that passed on the same files
         id: tested
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && steps.fixes.outputs.fixes == 'false'
         timeout-minutes: 1
         continue-on-error: true
         env:
@@ -334,7 +352,7 @@ jobs:
             selection=(-m sandbox -n 0)
           else
             test_paths=(tests)
-            selection=(-m "not sandbox" -n 8 --dist worksteal --junitxml=source.xml)
+            selection=(-p verification.property_runs -m "not sandbox" -n 8 --dist worksteal --junitxml=source.xml)
           fi
           python -m pytest "${test_paths[@]}" "${selection[@]}" --cov --cov-report= --cov-fail-under=0
         env:
@@ -344,6 +362,7 @@ jobs:
       - name: Verify the regression inventory and replay retired contracts
         if: matrix.suite == 'source'
         run: |
+          python -m verification.fixes --event "$GITHUB_EVENT_PATH" --junit source.xml
           python -m pytest verification/retired --junitxml=retired.xml
           python verification/history.py --full --junit source.xml --junit retired.xml
           python verification/history.py --required-report source.xml --modules \
@@ -352,6 +371,14 @@ jobs:
         env:
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_SYSTEM: /dev/null
+      - name: Compare the pinned Codex CLI with the adapter on a local model server
+        if: matrix.suite == 'source'
+        run: |
+          version=$(python -c 'import yaml; print(yaml.safe_load(open("reef/harness/adapters/codex/adapter.yaml"))["install"]["version"])')
+          npm install --prefix "$RUNNER_TEMP/codex" "@openai/codex@$version"
+          export REEF_REAL_CODEX_BINARY="$RUNNER_TEMP/codex/node_modules/.bin/codex"
+          python -m pytest -n 0 --runxfail tests/smoke/test_real_codex.py --junitxml=codex.xml
+          python verification/history.py --required-report codex.xml --modules tests/smoke/test_real_codex.py
       - name: Run offline SDK contracts and reject missing or skipped cases
         if: matrix.suite == 'source'
         env:

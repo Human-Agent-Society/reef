@@ -9,6 +9,28 @@ comparing results across machines.
 
 Run `verification/quickstart "$(mktemp -d)/reef"` for the CLI journey and saved HTTP output.
 
+## New fixes
+
+Use a `fix(scope):` commit and add a new top-level Hypothesis test in `tests/**/test_*.py`.
+Use `@given`, check an observable result with `assert` or `with pytest.raises(...)`, and keep
+the smallest failing case with `@example`. Verify that it fails on the old implementation.
+No commit hash is needed. In a multi-fix branch, add each property in its fix commit.
+For one fix a separate test commit in the same range also works.
+
+```bash
+python -m verification.fixes --base origin/main
+python -m pytest -p verification.property_runs tests -m "not sandbox" -n 8 --junitxml=source.xml
+python -m verification.fixes --base origin/main --junit source.xml
+```
+
+CI checks the PR head against the merge base and main pushes against the previous tip.
+It recognizes commit and PR titles starting with fix, fixes, fixed, bug, bugfix or hotfix,
+a `Fixes #123` reference or the PR's `bug` label. A manual dispatch can supply `fix_base`.
+The source report must show at least two valid Hypothesis generation cases for every
+parameter variant of each selected test. Skips, expected failures and example-only tests
+do not qualify. Run these regressions without external services or sandbox privileges.
+The check cannot identify undeclared fixes or judge whether a property captures the bug.
+
 ## Regression suite
 
 Set `REEF_TEST_POSTGRES_URL` to a disposable PostgreSQL database. From a full checkout
@@ -30,7 +52,7 @@ For the site, set `CHROME_BIN` to a local Chrome or Chromium executable or insta
 Playwright browser with `./node_modules/.bin/playwright-core install --only-shell chromium`.
 The build requires GitHub statistics or a complete local cache.
 
-Preserve a minimized example with `@example`. Place `# Fixes: 123456789` above the first
+For backfilling the historical inventory, place `# Fixes: 123456789` above the first
 decorator or use `// Fixes: 123456789` above a Node test. Separate multiple prefixes with
 a comma and a space. The hook checks adjacency and test shape. The full check requires
 all fix titles through the audited revision, rejects unknown or ambiguous links and checks
@@ -40,7 +62,9 @@ SDK modules after installing the optional dependencies and requires each module 
 selected source from fixed Git revisions, sometimes with substituted dependencies.
 They preserve old behavior separately from tests of the live package.
 
-The Linux source job installs `setproctitle` and rejects skips in the engine cleanup,
+The Linux source job compares the adapter with the real Codex CLI pinned in `adapter.yaml`
+using a local model server. It rejects skips and runs through any expected-failure marks.
+It also installs `setproctitle` and rejects skips in the engine cleanup,
 data store and file limit modules. For a manual CI run, enable `platform_checks` to
 require the macOS Seatbelt tests, the two Docker Harbor rounds and the real Ray
 tests using logical GPU allocations. These jobs need no model credentials.
@@ -49,7 +73,7 @@ tests using logical GPU allocations. These jobs need no model credentials.
 
 [Transition proofs](../tests/core/test_transition_proofs.py) check satisfiable preconditions
 and ask Z3 for a violation of the joint postcondition. A model, an unknown result or a timeout
-fails the check. Each model is an atomic transition with mathematical integers. The tests in
+fails the check. Each model is an atomic transition with mathematical integers or real-valued clock readings. The tests in
 the right column compare Reef behavior with concrete expectations.
 
 | Model | Claim and assumptions | Concrete checks under tests/ |
@@ -64,6 +88,9 @@ the right column compare Reef behavior with concrete expectations.
 | Activation | Two successful auto-activations of known commit numbers on one component choose the same maximum in either order. Manual restore is outside the model. | control/test_evaluation_properties.py |
 | Worker exit | Under the worker lock, a retiring worker leaves a successor alone and can restart only for a registered scenario. | control/test_worker_lifetime_properties.py |
 | Minimum scored count | With a reachable, monotone scored-share threshold, each search step retains the first qualifying count and shrinks the interval. | evaluation/test_numeric_properties.py |
+| Endpoint retirement | A due stop stays due after clock rollback. One queue timestamp bounds a deferred retry by both backoff and the remaining deadline. | control/test_serving_worker_properties.py |
+| Record eviction | With unique positive sequences and rows locked through deletion, replaying a scanned eviction cannot remove a replacement or charge twice. | storage/test_lifecycle_properties.py |
+| Shared trajectories | With disjoint releases and no intervening writes, paging and release order preserve total bytes charged when the last reference leaves. | storage/test_data_store.py |
 | Tool announcements | For path-independent matches, the earliest path for each prefix stays optimal under skip and take transitions. | inference/test_chat_stream.py |
 
 [Validator checks](../tests/core/test_state_invariants.py) enumerate 320 work-state tuples and

@@ -131,7 +131,7 @@ def check_history(properties: dict[str, list[str]]) -> None:
     print(f"Verified {len(required)} fix titles and {len(properties) - len(required)} additional references.")
 
 
-def check_results(properties: dict[str, list[str]], reports: list[Path]) -> None:
+def check_results(properties: dict[str, list[str]], reports: list[Path], *, require_generated: bool = False) -> None:
     """CI runs Node separately. Every linked Python test must pass, including all collected variations."""
     pending = set()
     for nodes in properties.values():
@@ -144,12 +144,30 @@ def check_results(properties: dict[str, list[str]], reports: list[Path]) -> None
     for report in reports:
         for case in ElementTree.parse(report).iter("testcase"):
             key = case.get("classname"), case.get("name", "").partition("[")[0]
-            if any(case.find(tag) is not None for tag in ("skipped", "failure", "error")):
+            if key not in covered:
+                continue
+            passed = all(case.find(tag) is None for tag in ("skipped", "failure", "error"))
+            if not passed or (require_generated and not generated_examples(case)):
                 failed.add(key)
             else:
                 pending.discard(key)
-    if missing := pending | (failed & covered):
-        raise ValueError(f"Linked tests missing, skipped or failed: {sorted(missing)}")
+    if missing := pending | failed:
+        requirement = " Each case needs at least two valid generated examples." if require_generated else ""
+        raise ValueError(f"Linked tests missing, skipped or failed: {sorted(missing)}.{requirement}")
+
+
+def generated_examples(case: ElementTree.Element) -> bool:
+    """Require a single count from the property_runs plugin for this exact variation."""
+    counts = case.findall("properties/property[@name='reef_generated']")
+    if len(counts) != 1:
+        return False
+    value = counts[0].get("value", "")
+    return value.isdecimal() and int(value) >= 2
+
+
+def check_generated(nodes: set[str], report: Path) -> None:
+    """Require passing Hypothesis results for every selected Python regression."""
+    check_results({"regressions": list(nodes)}, [report], require_generated=True)
 
 
 def check_required_modules(report: Path, modules: list[Path]) -> None:
