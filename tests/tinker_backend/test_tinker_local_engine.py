@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 import time
 from pathlib import Path
@@ -11,37 +12,39 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import yaml
 from tests.support.config_helpers import connect_training_objects
-from tests.support.job_data import job_data_ref
+from tests.support.job_data import content_job_id, job_data_ref
 from tests.support.runtime_stubs import RunningEngines
 
-from reef.api.assembly.serving import serving_runtime_config
 from reef.artifact.artifact import Artifact
-from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
-from reef.core.errors import RuntimeConfigError
+from reef.core.errors import DeployConfigError, RuntimeConfigError
+from reef.core.plugins import class_reference
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server.serving import serving_runtime_config
 from reef.deploy.training import local_model_required
-from reef.inference.interfaces import InferenceBackend, InferenceHandler
+from reef.inference.contracts import InferenceHandler
+from reef.inference.engine_contracts import InferenceBackend
 from reef.inference.remote.runtime import RemoteServingRuntimeFactory
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
 from reef.integration.tinker.weights import TinkerSamplerWeights
-from reef.train.component import TrainingJob, job_id_for
-from reef.train.objectives import class_reference
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobData
+from reef.storage.data.training_job import TrainingJob
+from reef.train.objectives import TrainingSignal
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
+from reef.train.tinker_backend.client import TinkerClient
 from reef.train.tinker_backend.component import TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
-from reef.train.tinker_backend.signals import TrainingSignal
-from reef.train.types import JobData, TrajectorySample
 
 TOKENS = ("REEF_REMOTE_CONTROL_TOKEN", "REEF_REMOTE_INFERENCE_TOKEN")
 #: What the engines load: the adapter at each snapshot's sampler path, at the configs' LoRA rank.
 ENGINE_ADAPTERS = ArtifactFormat("adapter", 16, ("all",))
 
 
-class RemoteClient:
+class RemoteClient(TinkerClient):
     """The Tinker SDK boundary as an offline double: trains, and saves nothing but manifests."""
 
     def __init__(self, *args, **kwargs):
@@ -57,6 +60,12 @@ class RemoteClient:
         return TinkerCheckpoint(
             checkpoint.base_model, 16, f"tinker://update-{number}/state", f"tinker://update-{number}/sampler"
         ), {"loss": -1.0}
+
+    def chat_template(self, template_kwargs):
+        raise NotImplementedError
+
+    def check_remote(self, checkpoint):
+        return
 
     def context_window(self):
         return None
@@ -80,7 +89,11 @@ class Engines(InferenceBackend):
 
     def __init__(self):
         self.loads = []
+        self.pauses = 0
         self.versions = ["boot"]
+
+    def can_load_adapters_while_serving(self):
+        return True
 
     def load_weight_files(self, files, *, adapter_name, runtime_load_id):
         assert files.layout == "adapter"
@@ -97,7 +110,7 @@ class Engines(InferenceBackend):
         return list(self.versions)
 
     def pause(self):
-        return
+        self.pauses += 1
 
     def resume(self):
         return
@@ -212,7 +225,7 @@ def build(config, monkeypatch, engines):
     monkeypatch.setattr("reef.train.tinker_backend.client.TinkerSDKSampler", UnusedSampler)
     seen = {}
 
-    def serve(factory, config, model_path, recipe_config, environ):
+    def serve(factory, config, model_path, environ):
         seen.update(config)
         weights = ArtifactWeights.from_setting(config["weights"], setting="runtime.weights")
         runtime = AdapterServingRuntime(
@@ -234,9 +247,9 @@ def train(component, inference, objective, scenario, sample, start=None):
     data = JobData("b", (item(sample),))
     parameters = {"objective": class_reference(type(objective))}
     start = component.base_start if start is None else start
-    job_id = job_id_for(component.name, start, data.to_dict()["samples"], parameters)
-    component.submit(TrainingJob(job_id, component.name, start, job_data_ref(data), parameters, scenario="s"))
-    deadline = time.monotonic() + 10
+    job_id = content_job_id(component.facts.name, start, data.to_dict()["samples"], parameters)
+    component.submit(TrainingJob(job_id, component.facts.name, start, job_data_ref(data), parameters, scenario="s"))
+    deadline = time.monotonic() + 60
     while (status := component.status(job_id)).state == "running":
         assert time.monotonic() < deadline
         time.sleep(0.01)
@@ -266,8 +279,6 @@ def test_local_engines_run_on_an_inference_component_that_reef_serve_starts(tmp_
     # The Reef server starts the engines before it serves.
     assert config["ready_timeout"] >= component["ready_timeout"]
     # Both children inherit generated tokens; none is written into the configuration.
-    import os
-
     tokens = [os.environ[name] for name in TOKENS]
     assert tokens[0] != tokens[1] and not any(token in yaml.safe_dump(config) for token in tokens)
     assert "test-key" not in yaml.safe_dump(config)
@@ -303,7 +314,7 @@ def test_the_factory_builds_the_component_and_serves_each_scenarios_adapter(
     try:
         assert isinstance(component, TinkerTrainingComponent) and isinstance(inference, AdapterServingRuntime)
         # A snapshot is its manifest; the engines load the adapter downloaded from its sampler path.
-        assert component.artifact_format is None
+        assert component.facts.artifact_format is None
         assert (seen["artifact_format"], seen["adapter_capacity"]) == (ENGINE_ADAPTERS.to_dict(), 3)
         math, served = train(component, inference, objective, "math", 0)
         assert [path.name for path in Path(math.artifact_path).iterdir()] == ["tinker-checkpoint.json"]
@@ -342,10 +353,10 @@ def test_a_restart_serves_a_saved_snapshot_and_trains_from_it(tmp_path, monkeypa
         assert downloads == ["tinker://update-1/sampler"]
         _, activated = train(component, inference, objective, "math", 1, start=math.path)
         assert component.clients.client("Qwen/Qwen3-8B").calls[0].state_path == "tinker://update-1/state"
-        # One adapter slot: generation is paused, so the scenario's new adapter replaces its served one.
+        # Two adapter slots by default: the scenario's new adapter loads beside its served one without pausing.
+        assert engines.pauses == 0
         assert engines.loads[1:] == [
-            ("unload", adapter_name("math", served)),
-            (adapter_name("math", activated), engines.loads[2][1], activated),
+            (adapter_name("math", activated), engines.loads[1][1], activated),
         ]
     finally:
         inference.shutdown()

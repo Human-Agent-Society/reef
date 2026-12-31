@@ -6,10 +6,11 @@ from collections.abc import Iterable
 from contextlib import closing
 
 from reef.control.workers.data_sync import DataSyncWorker, ItemSync
-from reef.storage.coordination.work_queue import NewWork
-from reef.storage.data.queue import DATA_SYNC_KIND, DATA_SYNC_QUEUE
+from reef.core.work.data import DATA_SYNC_KIND, DATA_SYNC_QUEUE
+from reef.core.work.queue import NewWork
 from reef.storage.data.sync import request_data_sync
-from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
 class RecordedSyncs(ItemSync):

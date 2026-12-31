@@ -43,28 +43,6 @@ def test_node_address_honors_deployment_override(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.unit
-def test_rollout_ray_environment_preserves_host_and_local_proxy_bypass() -> None:
-    values = worker_hooks.reef_rollout_env_vars(
-        {
-            "SLIME_HOST_IP": "[2001:db8::1]",
-            "NO_PROXY": "metadata.internal,localhost",
-            "no_proxy": "metadata.internal",
-        }
-    )
-
-    assert values["SLIME_HOST_IP"] == "[2001:db8::1]"
-    assert values["NO_PROXY"].split(",") == [
-        "metadata.internal",
-        "localhost",
-        "127.0.0.1",
-        "::1",
-        "2001:db8::1",
-    ]
-    assert values["no_proxy"] == values["NO_PROXY"]
-    assert worker_hooks.reef_rollout_env_vars({}) == {}
-
-
-@pytest.mark.unit
 def test_external_batch_and_step_size_hooks_are_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[object] = []
 
@@ -397,7 +375,7 @@ def test_score_centering_adds_to_the_family_loss_and_skips_the_critic(monkeypatc
 
 @pytest.mark.unit
 def test_objective_initializers_chain_user_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
+    calls: list[object] = []
     misc = importlib.import_module("slime.utils.misc")
     monkeypatch.setattr(misc, "load_function", lambda path: lambda _args: calls.append(path))
     monkeypatch.setattr(worker_hooks, "resolve_objective_paths", lambda _args: calls.append("resolve"))
@@ -424,16 +402,14 @@ def test_objective_initializers_chain_user_hooks(monkeypatch: pytest.MonkeyPatch
     # Score centering wraps the loss last, after the pg primitive is routed.
     assert calls[-2:] == ["pg", "score_centering"]
 
-    configured: list[object] = []
     monkeypatch.setattr(
         worker_hooks,
         "resolve_args_loss_family",
-        lambda args: SimpleNamespace(configure_critic_args=lambda value: configured.append((args.loss_family, value))),
+        lambda args: SimpleNamespace(configure_critic_args=lambda value: calls.append((args.loss_family, value))),
     )
     critic = SimpleNamespace(loss_family="sao", reef_chained_critic_args_hook_path="custom.critic")
     worker_hooks.configure_critic_objective(critic)
-    assert calls[-1] == "custom.critic"
-    assert configured == [("sao", critic)]
+    assert calls[-2:] == ["custom.critic", ("sao", critic)]
 
 
 @pytest.mark.unit

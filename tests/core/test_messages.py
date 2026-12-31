@@ -8,7 +8,6 @@ import pytest
 from reef.core.messages import (
     EmptyMessage,
     Message,
-    MessageError,
     read_bool,
     read_int,
     read_number,
@@ -16,9 +15,11 @@ from reef.core.messages import (
     read_optional_text,
     read_string,
     read_text,
+    read_text_map,
     read_texts,
+    stored_object,
 )
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue, MessageError
 
 
 @dataclass(frozen=True)
@@ -45,20 +46,32 @@ def test_a_message_round_trips_and_reads_a_legacy_default() -> None:
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("read", "value", "message"),
+    ("read", "value"),
     [
-        (lambda v: read_text(v, "k"), {"k": ""}, "k must be a non-empty string"),
-        (lambda v: read_int(v, "k"), {"k": True}, "k must be an integer from 0"),
-        (lambda v: read_number(v, "k"), {"k": float("nan")}, "k must be a finite number"),
-        (lambda v: read_bool(v, "k"), {"k": 1}, "k must be true or false"),
-        (lambda v: read_object(v, "k"), {"k": []}, "k must be a JSON object"),
-        (lambda v: read_texts(v, "k"), {"k": ["a", ""]}, "k must be a list of non-empty strings"),
-        (lambda v: read_string(v, "k"), {}, "k must be a string"),
+        (lambda v: read_text(v, "k"), {"k": ""}),
+        (lambda v: read_int(v, "k"), {"k": True}),
+        (lambda v: read_number(v, "k"), {"k": float("nan")}),
+        (lambda v: read_bool(v, "k"), {"k": 1}),
+        (lambda v: read_object(v, "k"), {"k": []}),
+        (lambda v: read_texts(v, "k"), {"k": ["a", ""]}),
+        (lambda v: read_texts(v, "k"), {"k": "a"}),
+        (lambda v: read_text_map(v, "k"), {"k": {"a": 1}}),
+        (lambda v: read_string(v, "k"), {}),
     ],
 )
-def test_a_reader_names_the_key_that_is_wrong(read, value, message) -> None:
-    with pytest.raises(MessageError, match=message):
+def test_a_reader_names_the_key_that_is_wrong(read, value) -> None:
+    """The error's ``key`` is the contract; its text is for a person and may change (RFC #2188)."""
+    with pytest.raises(MessageError) as error:
         read(value)
+    assert error.value.key == "k"
+    assert "k" in str(error.value)
+
+
+@pytest.mark.unit
+def test_an_error_of_a_whole_object_names_no_key() -> None:
+    with pytest.raises(MessageError) as error:
+        stored_object([], "payload")
+    assert error.value.key is None
 
 
 @pytest.mark.unit

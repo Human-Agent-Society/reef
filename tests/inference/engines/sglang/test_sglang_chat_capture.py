@@ -11,18 +11,28 @@ from aiohttp import ClientPayloadError, web
 from aiohttp.test_utils import TestClient, TestServer
 from reef_client.provider_protocol import fold_stream, stream_events
 from tests.support import tokenizers
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
 
-from recipes.openclawrl.turns import main_turn_message, turn_request_messages
-from reef.api.inference.service import build_inference_app
-from reef.api.streaming import stream_record
-from reef.artifact import Artifact
-from reef.core.errors import inference_aborted
-from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
+from reef.artifact.artifact import Artifact
+from reef.core.errors import UpstreamStatusError, inference_aborted
+from reef.core.serving import ServedArtifact
+from reef.core.trajectory.atif import exchange_messages
+from reef.core.trajectory.rendering import normalize_messages_for_template
+from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.harness.capture import call_answered
-from reef.inference.chat import ChatStreamRelay, _AnthropicEventWriter, remaining_tool_arguments, sse_json_events
+from reef.inference.api.streaming import stream_record
+from reef.inference.chat_streaming import (
+    ChatStreamRelay,
+    _AnthropicEventWriter,
+    _OpenAIChunkWriter,
+    remaining_tool_arguments,
+    sse_failure,
+    sse_json_event_batches,
+)
+from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.engines.sglang.chat import NativeStreamCapture, SGLangGenerateClient, SGLangInferenceHandler
-from reef.inference.interfaces import FixedEngineClients, InferenceArtifact, full_weight_name
-from reef.storage.sql.coordination.store import memory_coordination
+from reef.inference.types import InferenceArtifact, full_weight_name
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
@@ -65,20 +75,6 @@ class HybridThinkingTokenizer(FakeTokenizer):
 
 
 @pytest.mark.unit
-def test_reasoning_check_reads_the_rendered_prompt() -> None:
-    tokenizer = HybridThinkingTokenizer()
-    thinking = tokenizer.apply_chat_template([], tokenize=True, add_generation_prompt=True)
-    answering = tokenizer.apply_chat_template([], tokenize=True, add_generation_prompt=True, enable_thinking=False)
-
-    backend = SGLangInferenceHandler("http://unused", model_path="model", tokenizer=tokenizer)
-    assert backend.reasoning_is_pre_opened(thinking) is True
-    assert backend.reasoning_is_pre_opened(answering) is False
-
-    pinned = SGLangInferenceHandler("http://unused", model_path="model", tokenizer=tokenizer, force_reasoning=True)
-    assert pinned.reasoning_is_pre_opened(answering) is True
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("text", "force_reasoning", "message"),
     [
@@ -102,15 +98,24 @@ def test_reasoning_split_follows_sglang_qwen3_parser(text, force_reasoning, mess
     assert split == message
 
 
+THINKING = {"role": "assistant", "content": "", "reasoning_content": "The answer is 5."}
+ANSWERING = {"role": "assistant", "content": "The answer is 5."}
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("template_kwargs", "message"),
+    ("handler_kwargs", "request_kwargs", "message"),
     [
-        ({}, {"role": "assistant", "content": "", "reasoning_content": "The answer is 5."}),
-        ({"enable_thinking": False}, {"role": "assistant", "content": "The answer is 5."}),
+        (None, {}, THINKING),
+        (None, {"enable_thinking": False}, ANSWERING),
+        # The handler's own default applies when the request omits the key; the request's key wins.
+        ({"enable_thinking": False}, None, ANSWERING),
+        ({"enable_thinking": False}, {"enable_thinking": True}, THINKING),
     ],
 )
-def test_chat_facade_splits_a_tag_free_reply_by_the_rendered_prompt(tmp_path, template_kwargs, message) -> None:
+def test_chat_facade_splits_a_tag_free_reply_by_the_rendered_prompt(
+    tmp_path, handler_kwargs, request_kwargs, message
+) -> None:
     """A tag-free sample is truncated reasoning after an open <think>, and the answer after a closed one."""
 
     async def run() -> None:
@@ -128,26 +133,21 @@ def test_chat_facade_splits_a_tag_free_reply_by_the_rendered_prompt(tmp_path, te
 
         app = web.Application()
         app.router.add_post("/generate", generate)
-        server = TestServer(app)
-        await server.start_server()
-        try:
+        payload = {
+            "model": "served-model",
+            "messages": [{"role": "user", "content": "what is 2+3?"}],
+            "max_completion_tokens": 2,
+        }
+        if request_kwargs is not None:
+            payload["chat_template_kwargs"] = request_kwargs
+        async with TestServer(app) as server:
             backend = SGLangInferenceHandler(
                 str(server.make_url("")).rstrip("/"),
                 model_path="model",
                 tokenizer=HybridThinkingTokenizer(),
+                chat_template_kwargs=handler_kwargs,
             )
-            response = await backend.inference(
-                local_artifact(tmp_path),
-                "/v1/chat/completions",
-                {
-                    "model": "served-model",
-                    "messages": [{"role": "user", "content": "what is 2+3?"}],
-                    "chat_template_kwargs": template_kwargs,
-                    "max_completion_tokens": 2,
-                },
-            )
-        finally:
-            await server.close()
+            response = await backend.inference(local_artifact(tmp_path), "/v1/chat/completions", payload)
 
         assert response["choices"][0]["message"] == message
         assert "prompt_token_ids" not in response and "token_ids" not in response["choices"][0]
@@ -157,51 +157,38 @@ def test_chat_facade_splits_a_tag_free_reply_by_the_rendered_prompt(tmp_path, te
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("request_kwargs", "message"),
+    "answer",
     [
-        (None, {"role": "assistant", "content": "The answer is 5."}),
-        ({"enable_thinking": True}, {"role": "assistant", "content": "", "reasoning_content": "The answer is 5."}),
+        {"text": "The answer is 5."},
+        {"text": "The answer is 5.", "meta_info": {"finish_reason": {"type": "stop"}}},
+        {"meta_info": {"finish_reason": {"type": "stop"}, "output_token_logprobs": [[-0.25, 20]]}},
+        {"text": "", "meta_info": {"finish_reason": {"type": "stop"}, "output_token_logprobs": []}},
     ],
 )
-def test_handler_chat_template_kwargs_apply_when_the_request_omits_them(tmp_path, request_kwargs, message) -> None:
-    """The handler's default renders non-thinking prompts; a request's own key wins."""
+def test_an_engine_answer_without_the_sample_is_the_engines_failure_not_a_bad_request(tmp_path, answer) -> None:
+    """The service gives a caller the status of an ``UpstreamStatusError``: 502 here, where a ``ValueError`` is 400."""
 
     async def run() -> None:
         async def generate(request):
-            return web.json_response(
-                {
-                    "text": "The answer is 5.",
-                    "meta_info": {
-                        "finish_reason": {"type": "stop"},
-                        "output_token_logprobs": [[-0.25, 20], [-0.5, 21]],
-                        "weight_version": "wv-9",
-                    },
-                }
-            )
+            return web.json_response(answer)
 
         app = web.Application()
         app.router.add_post("/generate", generate)
         server = TestServer(app)
         await server.start_server()
-        payload = {
-            "model": "served-model",
-            "messages": [{"role": "user", "content": "what is 2+3?"}],
-            "max_completion_tokens": 2,
-        }
-        if request_kwargs is not None:
-            payload["chat_template_kwargs"] = request_kwargs
         try:
             backend = SGLangInferenceHandler(
-                str(server.make_url("")).rstrip("/"),
-                model_path="model",
-                tokenizer=HybridThinkingTokenizer(),
-                chat_template_kwargs={"enable_thinking": False},
+                str(server.make_url("")).rstrip("/"), model_path="model", tokenizer=FakeTokenizer()
             )
-            response = await backend.inference(local_artifact(tmp_path), "/v1/chat/completions", payload)
+            with pytest.raises(UpstreamStatusError, match="the engine's answer is not usable") as failure:
+                await backend.inference(
+                    local_artifact(tmp_path),
+                    "/v1/chat/completions",
+                    {"model": "served-model", "messages": [{"role": "user", "content": "what is 2+3?"}]},
+                )
         finally:
             await server.close()
-
-        assert response["choices"][0]["message"] == message
+        assert failure.value.status == 502 and failure.value.is_unusable_answer
 
     asyncio.run(run())
 
@@ -229,21 +216,67 @@ def test_native_terminal_marker_does_not_hide_a_late_failure(failure) -> None:
         yield b'data: {"text":"answer"}\n\ndata: [DONE]\n\n'
         if failure == "transport":
             raise ClientPayloadError("truncated body")
-        yield b'data: {"error":{"message":"late failure"}}\n\n'
+        yield b'data: {"text":"unexpected continuation"}\n\n'
 
     async def run():
         with pytest.raises((ClientPayloadError, ValueError)):
-            [event async for event in sse_json_events(chunks())]
+            [events async for events in sse_json_event_batches(chunks())]
 
     asyncio.run(run())
 
 
 @pytest.mark.unit
-def test_native_stream_capture_requires_a_finish_reason() -> None:
-    capture = NativeStreamCapture()
-    capture.accept({"text": "partial", "meta_info": {"completion_tokens": 1, "output_token_logprobs": [[-0.5, 20]]}})
-    with pytest.raises(ValueError, match="without a finish reason"):
-        capture.response()
+def test_the_events_of_a_chunk_come_as_one_list_and_those_before_a_bad_event_come_first() -> None:
+    async def read(*chunks: bytes) -> tuple[list[list[dict]], str | None]:
+        async def given():
+            for chunk in chunks:
+                yield chunk
+
+        batches = []
+        try:
+            async for events in sse_json_event_batches(given()):
+                batches.append(events)
+        except ValueError as error:
+            return batches, str(error)
+        return batches, None
+
+    first, second, third = (f'data: {{"text":"{text}"}}\n\n'.encode() for text in "abc")
+    done = b"data: [DONE]\n\n"
+    assert asyncio.run(read(first + second, b": comment\n\n", third[:9], third[9:] + done)) == (
+        [[{"text": "a"}, {"text": "b"}], [{"text": "c"}]],
+        None,
+    )
+    assert asyncio.run(read(first + b"data: 7\n\n" + second)) == (
+        [[{"text": "a"}]],
+        "native stream event must be a JSON object",
+    )
+    # An event that the last chunk leaves without its empty line is read at the end.
+    assert asyncio.run(read(first + second[:-2])) == ([[{"text": "a"}], [{"text": "b"}]], None)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("include_usage", [False, True])
+@pytest.mark.parametrize("value", ["plain", 'quote " and \\ and \n', "é 你好 \U0001f600 \x00 \u2028"])
+def test_a_delta_chunk_has_the_bytes_of_the_chunk_that_is_encoded_whole(include_usage: bool, value: str) -> None:
+    writer = _OpenAIChunkWriter('chat "1"', model="m é", created=7, include_usage=include_usage)
+    assert writer.text(value) == [writer._chunk({"content": value})]
+    assert writer.thinking(value) == [writer._chunk({"reasoning_content": value})]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("include_usage", [False, True])
+def test_a_delta_chunk_that_does_not_encode_raises_the_error_of_the_chunk_that_is_encoded_whole(
+    include_usage: bool,
+) -> None:
+    """Text with a lone surrogate has no UTF-8 form. The message of the error goes to the client and to the record,
+    and it names the position in the frame."""
+    writer = _OpenAIChunkWriter("chat-1", model="m", created=7, include_usage=include_usage)
+    for write, field in ((writer.text, "content"), (writer.thinking, "reasoning_content")):
+        with pytest.raises(UnicodeEncodeError) as whole:
+            writer._chunk({field: "ab\ud83dcd"})
+        with pytest.raises(UnicodeEncodeError) as delta:
+            write("ab\ud83dcd")
+        assert str(delta.value) == str(whole.value)
 
 
 @pytest.mark.unit
@@ -274,33 +307,6 @@ def test_native_stream_capture_rejects_cumulative_chunks() -> None:
 
 
 @pytest.mark.unit
-def test_native_stream_capture_joins_many_disjoint_text_chunks() -> None:
-    capture = NativeStreamCapture()
-    capture.text = "prefix-"
-    chunks = [f"chunk-{index};" for index in range(2048)]
-    for index, text in enumerate(chunks, start=1):
-        capture.accept(
-            {
-                "text": text,
-                "meta_info": {
-                    "finish_reason": {"type": "stop"} if index == len(chunks) else None,
-                    "completion_tokens": index,
-                    "output_token_logprobs": [[-0.5, 20]],
-                },
-            }
-        )
-
-    assert capture.text == "prefix-" + "".join(chunks)
-    response = capture.response()
-    assert response["text"] == capture.text
-    capture.text = ""
-    assert capture.text_fragments == []
-    assert capture.response() == {**response, "text": ""}
-    with pytest.raises(TypeError, match="must be a string"):
-        capture.text = None
-
-
-@pytest.mark.unit
 def test_chat_facade_forwards_only_an_explicit_lora_path() -> None:
     backend = SGLangInferenceHandler(
         "http://unused",
@@ -313,6 +319,70 @@ def test_chat_facade_forwards_only_an_explicit_lora_path() -> None:
 
     assert "lora_path" not in without_adapter
     assert with_adapter["lora_path"] == "reef_lora"
+
+
+@pytest.mark.unit
+def test_developer_message_reaches_the_template_as_a_system_message(tmp_path) -> None:
+    async def run() -> None:
+        async def generate(request):
+            return web.json_response(
+                {
+                    "text": "Paris",
+                    "output_ids": [20],
+                    "meta_info": {"finish_reason": {"type": "stop"}, "completion_tokens": 1},
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            tokenizer = FakeTokenizer()
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"), model_path="model", tokenizer=tokenizer
+            )
+            response = await backend.inference(
+                local_artifact(tmp_path),
+                "/v1/chat/completions",
+                {
+                    "model": "served-model",
+                    "messages": [
+                        {"role": "developer", "content": "Answer in French."},
+                        {"role": "user", "content": "What is the capital of Italy?"},
+                    ],
+                    "max_tokens": 5,
+                },
+            )
+        finally:
+            await server.close()
+
+        assert tokenizer.rendered_messages == (
+            [
+                {"role": "system", "content": "Answer in French."},
+                {"role": "user", "content": "What is the capital of Italy?"},
+            ],
+            {},
+        )
+        assert response["choices"][0]["message"]["content"] == "Paris"
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_leading_system_and_developer_messages_become_one() -> None:
+    messages = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "developer", "content": "Answer in French."},
+        {"role": "user", "content": "hello"},
+    ]
+    served = SGLangInferenceHandler._template_messages(messages)
+    assert served == [
+        {"role": "system", "content": "Be brief.\n\nAnswer in French."},
+        {"role": "user", "content": "hello"},
+    ]
+    # Training renders the same request with the shared normalizer, so its prompt matches the served one.
+    assert normalize_messages_for_template(messages) == served
 
 
 @pytest.mark.unit
@@ -372,7 +442,8 @@ def test_chat_facade_answers_from_engine_native_ids_without_retokenizing(tmp_pat
 
         assert tokenizer.rendered_messages == ([{"role": "user", "content": "hello"}], {})
         assert response["choices"][0]["message"]["content"] == "decoded answer"
-        assert "output_token_logprobs" not in response["choices"][0]["meta_info"]
+        meta = response["choices"][0]["meta_info"]
+        assert meta["runtime_load_id"] == "wv-7" and "output_token_logprobs" not in meta
         logprobs = response["choices"][0]["logprobs"]["content"]
         assert [(item["token"], item["logprob"]) for item in logprobs] == [("<20>", -0.25), ("<21>", -0.5)]
         assert (response["prompt_token_ids"], response["choices"][0]["token_ids"]) == ([10, 11], [20, 21])
@@ -410,55 +481,6 @@ def test_pinned_chat_sends_the_selected_weight_name_and_the_base_model() -> None
             assert (await handler.inference(artifact, "/v1/chat/completions", payload))["choices"]
 
     asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_chat_facade_reports_the_engine_weight_version_as_the_runtime_load_id(tmp_path) -> None:
-    body = {
-        "text": "answer",
-        "meta_info": {
-            "finish_reason": {"type": "stop"},
-            "completion_tokens": 3,
-            "output_token_logprobs": [[-0.1, 20], [-0.2, 21], [-0.3, 22]],
-            "weight_version": "engine:8",
-        },
-    }
-    artifact = local_artifact(tmp_path)
-
-    async def run() -> None:
-        async def generate(request):
-            native = await request.json()
-            assert native["stream"] is False
-            assert "stream_interval" not in native["sampling_params"]
-            return web.json_response(body)
-
-        app = web.Application()
-        app.router.add_post("/generate", generate)
-        server = TestServer(app)
-        await server.start_server()
-        try:
-            backend = SGLangInferenceHandler(
-                str(server.make_url("")).rstrip("/"),
-                model_path="model",
-                tokenizer=FakeTokenizer(),
-            )
-            response = await backend.inference(
-                artifact,
-                "/v1/chat/completions",
-                {
-                    "messages": [{"role": "user", "content": "hello"}],
-                    "max_completion_tokens": 3,
-                },
-            )
-        finally:
-            await server.close()
-
-        assert "training" not in response
-        assert response["choices"][0]["meta_info"]["runtime_load_id"] == "engine:8"
-
-    asyncio.run(run())
-    captured = SGLangGenerateClient().parse(body)
-    assert captured.rollout_log_probs == [-0.1, -0.2, -0.3]
 
 
 @pytest.mark.unit
@@ -555,6 +577,102 @@ def test_chat_facade_parses_tool_calls(tmp_path) -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize(("engine_reason", "expected"), [("stop", "tool_calls"), ("length", "length")])
+def test_a_tool_call_cut_by_the_token_limit_keeps_its_length_finish_reason(
+    tmp_path, path, engine_reason, expected
+) -> None:
+    """A parser that reads a call the token limit cut short must not report the reply as whole.
+
+    A tool parser (SGLang's ``qwen3_coder``, for one) reads a call that is not closed, so a reply the token limit
+    ends inside an argument comes with a call and the engine's ``length``. The client must hear ``length`` (and
+    ``max_tokens`` from the Anthropic endpoint), not ``tool_calls`` (``tool_use``), so that no client runs half of
+    a call and the cut turn does not train.
+    """
+    call_text = '<tool_call>{"name":"write_file","arguments":{"content":"keep()"}}</tool_call>'
+    arguments = '{"content":"keep()"}'
+
+    class FakeToolParser:
+        @staticmethod
+        def has_tool_call(text):
+            return "<tool_call>" in text
+
+        @staticmethod
+        def parse_stream_chunk(text):
+            if text != call_text:
+                return text, []
+            return "", [SimpleNamespace(name="write_file", parameters=arguments, tool_index=0)]
+
+        @staticmethod
+        def parse_non_stream(text):
+            return text.partition("<tool_call>")[0], [
+                SimpleNamespace(name="write_file", parameters=arguments, tool_index=0)
+            ]
+
+    async def run() -> None:
+        async def generate(request):
+            meta = {"finish_reason": {"type": engine_reason}, "completion_tokens": 1}
+            event = {"text": call_text, "output_ids": [20], "meta_info": meta}
+            if not (await request.json())["stream"]:
+                return web.json_response(event)
+            return web.Response(
+                text=f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n", content_type="text/event-stream"
+            )
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+                tool_call_parser="qwen25",
+                client=RecordingClient(FakeToolParser),
+            )
+            artifact = local_artifact(tmp_path)
+            schema = {"type": "object", "properties": {"content": {"type": "string"}}}
+            tool = (
+                {"name": "write_file", "input_schema": schema}
+                if path == "/v1/messages"
+                else {"type": "function", "function": {"name": "write_file", "parameters": schema}}
+            )
+            payload = {
+                "model": "served-model",
+                "messages": [{"role": "user", "content": "write it"}],
+                "tools": [tool],
+                "max_tokens": 2,
+            }
+            buffered = await backend.inference(artifact, path, payload)
+            stream = await backend.inference_stream(artifact, path, {**payload, "stream": True})
+            body = b"".join([chunk async for chunk in stream.chunks])
+            recorded = stream_record(stream, body, complete=True)
+        finally:
+            await server.close()
+
+        if path == "/v1/messages":
+            expected_stop = {"tool_calls": "tool_use", "length": "max_tokens"}[expected]
+            assert buffered["stop_reason"] == recorded["stop_reason"] == expected_stop
+            assert buffered["content"][-1]["type"] == "tool_use"
+            assert recorded["content"][-1]["type"] == "tool_use"
+        else:
+            assert buffered["choices"][0]["finish_reason"] == expected
+            assert recorded["choices"][0]["finish_reason"] == expected
+            assert buffered["choices"][0]["message"]["tool_calls"]
+            closing = [
+                choice["finish_reason"]
+                for line in body.splitlines()
+                if line.startswith(b"data: {")
+                for choice in json.loads(line[6:]).get("choices", [])
+                if choice.get("finish_reason") is not None
+            ]
+            assert closing[-1] == expected
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("asks_for_tokens", [False, True])
 def test_anthropic_facade_normalizes_messages_and_returns_no_training_block(tmp_path, asks_for_tokens) -> None:
     """Reef's extension of Anthropic Messages: ``logprobs`` and ``return_token_ids`` add the sampled tokens' log
@@ -570,11 +688,11 @@ def test_anthropic_facade_normalizes_messages_and_returns_no_training_block(tmp_
                     "temperature": 0.4,
                     "stop": ["DONE"],
                 },
-                "return_logprob": True,
+                "return_logprob": asks_for_tokens,
                 "stream": False,
             }
-            return web.json_response(
-                {
+            if asks_for_tokens:
+                body = {
                     "text": "working\n</think>\nFinished.",
                     "meta_info": {
                         "finish_reason": {"type": "stop"},
@@ -582,7 +700,16 @@ def test_anthropic_facade_normalizes_messages_and_returns_no_training_block(tmp_
                         "weight_version": "wv-anthropic",
                     },
                 }
-            )
+            else:
+                body = {
+                    "text": "working\n</think>\nFinished.",
+                    "output_ids": [20, 21],
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "weight_version": "wv-anthropic",
+                    },
+                }
+            return web.json_response(body)
 
         app = web.Application()
         app.router.add_post("/generate", generate)
@@ -765,7 +892,7 @@ def test_anthropic_facade_converts_tool_history_and_sampled_tool_use(tmp_path) -
                             },
                         }
                     ],
-                    "tool_choice": {"type": "any"},
+                    "tool_choice": {"type": "auto"},
                     "max_tokens": 1,
                 },
             )
@@ -853,11 +980,13 @@ def test_pinned_stream_ends_with_its_terminal_event_only_after_a_finish_reason(f
             assert b'"content": "later"' in body
             assert body.endswith(b"data: [DONE]\n\n") is finished
             assert (stream.record_response is not None) is finished
+            error_frames = [frame for frame in bytes(body).split(b"\n\n") if sse_failure(frame) is not None]
+            assert bool(error_frames) is (not finished)
             streamed = [
                 (entry["token"], entry["logprob"])
                 for line in bytes(body).split(b"\n")
                 if line.startswith(b"data: {")
-                for choice in json.loads(line.removeprefix(b"data: "))["choices"]
+                for choice in json.loads(line.removeprefix(b"data: ")).get("choices", ())
                 for entry in (choice.get("logprobs") or {}).get("content", [])
             ]
             assert streamed == sampled
@@ -1010,10 +1139,11 @@ def test_streaming_anthropic_messages_emits_native_sse_and_records_the_message(t
                 },
             )
             iterator = stream.chunks.__aiter__()
-            chunks = [await anext(iterator), await anext(iterator), await anext(iterator)]
             # message_start and the first real content delta arrive while the
             # upstream generation is still blocked before its final token.
-            assert b'"type": "text_delta", "text": "ans"' in chunks[-1]
+            chunks = [await anext(iterator)]
+            while b'"type": "text_delta", "text": "ans"' not in chunks[-1]:
+                chunks.append(await anext(iterator))
             assert stream.record_response is None
             release_final.set()
             chunks.extend([chunk async for chunk in iterator])
@@ -1033,6 +1163,62 @@ def test_streaming_anthropic_messages_emits_native_sse_and_records_the_message(t
         assert recorded["content"] == [{"type": "text", "text": "answer"}]
         assert "training" not in recorded
         assert recorded["stream_delivery"]["complete"] is True
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_sglang_omits_logprobs_when_unrequested_for_buffered_and_streaming(tmp_path) -> None:
+    received = []
+    artifact = local_artifact(tmp_path)
+
+    async def run() -> None:
+        async def generate(request):
+            payload = await request.json()
+            received.append(payload)
+            if payload["stream"]:
+                response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await response.prepare(request)
+                event = {
+                    "text": "ok",
+                    "output_ids": [20],
+                    "meta_info": {"completion_tokens": 1, "finish_reason": {"type": "stop"}},
+                }
+                await response.write(f"data: {json.dumps(event)}\n\n".encode())
+                await response.write(b"data: [DONE]\n\n")
+                return response
+            return web.json_response(
+                {"text": "ok", "output_ids": [20], "meta_info": {"finish_reason": {"type": "stop"}}}
+            )
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            handler = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"), model_path="model", tokenizer=FakeTokenizer()
+            )
+            buffered = await handler.inference(
+                artifact,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 2},
+            )
+            assert buffered["choices"][0]["message"]["content"] == "ok"
+            stream = await handler.inference_stream(
+                artifact,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 2, "stream": True},
+            )
+            [frame async for frame in stream.chunks]
+            assert stream.record_response["choices"][0]["message"]["content"] == "ok"
+            assert received[0]["return_logprob"] is False and received[1]["return_logprob"] is False
+            with pytest.raises(UpstreamStatusError, match="log probabilities") as failure:
+                await handler.inference(
+                    artifact,
+                    "/v1/chat/completions",
+                    {"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 2, "logprobs": True},
+                )
+            assert failure.value.status == 502 and failure.value.is_unusable_answer
+            assert received[2]["return_logprob"] is True
 
     asyncio.run(run())
 
@@ -1150,6 +1336,183 @@ def test_a_stream_that_does_not_reconcile_logs_a_warning_with_its_request_ids(ca
     with caplog.at_level("WARNING", logger="reef.inference.chat"), pytest.raises(ValueError, match="differs"):
         backend._finish_frames(None, relay, response, "chatcmpl-1", "msg-1", 0)
     assert "chatcmpl-1" in caplog.text and "rid-7" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("arguments", ["{not-json", "[]"])
+def test_anthropic_live_stream_emits_error_frame_for_unusable_tool_call_arguments(arguments: str) -> None:
+    class UnusableToolParser:
+        @staticmethod
+        def has_tool_call(text: str) -> bool:
+            return True
+
+        @staticmethod
+        def parse_stream_chunk(text: str) -> tuple[str, list[object]]:
+            return "", []
+
+        @staticmethod
+        def parse_non_stream(text: str) -> tuple[str, list[SimpleNamespace]]:
+            return "", [SimpleNamespace(name="bash", parameters=arguments)]
+
+    async def run() -> None:
+        async def generate(request):
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            event = {
+                "text": "call",
+                "output_ids": [20],
+                "meta_info": {
+                    "completion_tokens": 1,
+                    "output_token_logprobs": [[-0.5, 20]],
+                    "finish_reason": {"type": "stop"},
+                },
+            }
+            await response.write(f"data: {json.dumps(event)}\n\n".encode())
+            await response.write(b"data: [DONE]\n\n")
+            return response
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+                tool_call_parser="qwen25",
+                client=RecordingClient(UnusableToolParser),
+            )
+            stream = await backend.inference_stream(
+                live_artifact(),
+                "/v1/messages",
+                {
+                    "model": "served-model",
+                    "messages": [{"role": "user", "content": "run"}],
+                    "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+                    "max_tokens": 2,
+                    "stream": True,
+                },
+            )
+            body = bytearray()
+            try:
+                with pytest.raises(ValueError, match="completed tool-call arguments"):
+                    async for chunk in stream.chunks:
+                        body.extend(chunk)
+            finally:
+                await stream.close()
+        assert b"event: message_start" in body
+        assert b"event: error" in body
+        assert b"message_stop" not in body
+        assert any(sse_failure(frame) is not None for frame in bytes(body).split(b"\n\n"))
+        assert stream.record_response is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("malformed_call", ["not-json", "[]", "missing-function"])
+def test_anthropic_buffered_tool_call_errors_become_502_unusable_answer(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, malformed_call: str
+) -> None:
+    async def run() -> None:
+        async def generate(request):
+            return web.json_response(
+                {
+                    "text": "call",
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "output_token_logprobs": [[-0.5, 20]],
+                    },
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"), model_path="model", tokenizer=FakeTokenizer()
+            )
+            tool_call: object = (
+                "invalid"
+                if malformed_call == "missing-function"
+                else {"id": "call-1", "type": "function", "function": {"name": "bash", "arguments": malformed_call}}
+            )
+
+            def fake_message(cls, text, tool_parser, *, force_reasoning=False):
+                return {"role": "assistant", "content": None, "tool_calls": [tool_call]}, True
+
+            monkeypatch.setattr(SGLangInferenceHandler, "_assistant_message", classmethod(fake_message))
+            with pytest.raises(UpstreamStatusError, match="the engine's answer is not usable") as failure:
+                await backend.inference(
+                    local_artifact(tmp_path),
+                    "/v1/messages",
+                    {
+                        "model": "served-model",
+                        "messages": [{"role": "user", "content": "run"}],
+                        "max_tokens": 2,
+                    },
+                )
+            assert failure.value.status == 502 and failure.value.is_unusable_answer
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_anthropic_live_stream_turns_unusable_finish_error_into_sse_error_and_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        async def generate(request):
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            event = {
+                "text": "answer",
+                "output_ids": [20],
+                "meta_info": {
+                    "completion_tokens": 1,
+                    "output_token_logprobs": [[-0.5, 20]],
+                    "finish_reason": {"type": "stop"},
+                },
+            }
+            await response.write(f"data: {json.dumps(event)}\n\n".encode())
+            await response.write(b"data: [DONE]\n\n")
+            return response
+
+        def fail_finish(self, call, relay, response, chat_id, message_id, created, *, engine_finish_reason=None):
+            raise UpstreamStatusError(
+                "the engine's answer is not usable: bad tool call", status=502, is_unusable_answer=True
+            )
+
+        monkeypatch.setattr(SGLangInferenceHandler, "_finish_frames", fail_finish)
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"), model_path="model", tokenizer=FakeTokenizer()
+            )
+            stream = await backend.inference_stream(
+                live_artifact(),
+                "/v1/messages",
+                {
+                    "model": "served-model",
+                    "messages": [{"role": "user", "content": "run"}],
+                    "max_tokens": 2,
+                    "stream": True,
+                },
+            )
+            body = bytearray()
+            try:
+                with pytest.raises(ValueError, match="the engine's answer is not usable: bad tool call"):
+                    async for chunk in stream.chunks:
+                        body.extend(chunk)
+            finally:
+                await stream.close()
+        assert b"event: message_start" in body
+        assert b"event: error" in body
+        assert b"message_stop" not in body
+        assert any(sse_failure(frame) is not None for frame in bytes(body).split(b"\n\n"))
+        assert stream.record_response is None
+
+    asyncio.run(run())
 
 
 @pytest.mark.unit
@@ -1385,9 +1748,7 @@ def test_streamed_tool_turns_agree_with_the_buffered_result(
                     ServedArtifact("artifact", str(server.make_url("/")), "served-model"),
                     control_lease_number=lease.number,
                 )
-                replica = build_inference_app(
-                    coordination.served_models, storage, FixedEngineClients(backend), tokens=None
-                )
+                replica = build_inference_app(coordination, storage, FixedEngineClients(backend), tokens=None)
                 async with TestClient(TestServer(replica)) as client:
                     response = await client.post(
                         path, json={**payload, "stream": True}, headers={"x-reef-scenario": scenario}
@@ -1402,6 +1763,10 @@ def test_streamed_tool_turns_agree_with_the_buffered_result(
                     assert failed["complete"] is False
                     assert failure in failed["error"]
                     assert "[DONE]" not in failed["body"] and "message_stop" not in failed["body"]
+                    error_frames = [
+                        frame for frame in failed["body"].encode().split(b"\n\n") if sse_failure(frame) is not None
+                    ]
+                    assert error_frames
                 finally:
                     store.close()
                 return
@@ -1473,6 +1838,174 @@ def test_streamed_tool_turns_agree_with_the_buffered_result(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+def test_a_stream_cut_inside_a_tool_call_ends_at_the_token_limit(tmp_path, path) -> None:
+    # SGLang's parser names a call as soon as it has read the name; a reply the token limit cut inside the
+    # arguments has no closed call in the parse of the whole text. The stream ends as the buffered reply does.
+    cut_call = '<tool_call>{"name":"write_file","arguments":{"path":"out'
+
+    class CutToolParser:
+        """A call the stream announces, which the whole cut reply does not close."""
+
+        @staticmethod
+        def has_tool_call(text):
+            return "<tool_call>" in text
+
+        @staticmethod
+        def parse_stream_chunk(text):
+            return "", [SimpleNamespace(name="write_file", parameters='{"path":"out', tool_index=0)]
+
+        @staticmethod
+        def parse_non_stream(text):
+            return text.partition("<tool_call>")[0], []
+
+    async def run() -> tuple[object, dict[str, object], bytes]:
+        async def generate(request):
+            event = {
+                "text": cut_call,
+                "output_ids": [20],
+                "meta_info": {
+                    "finish_reason": {"type": "length"},
+                    "completion_tokens": 1,
+                    "output_token_logprobs": [[-0.5, 20]],
+                },
+            }
+            if not (await request.json())["stream"]:
+                return web.json_response(event)
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(f"data: {json.dumps(event)}\n\n".encode())
+            await response.write(b"data: [DONE]\n\n")
+            return response
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+                tool_call_parser="qwen25",
+                client=RecordingClient(CutToolParser),
+            )
+            artifact = local_artifact(tmp_path)
+            schema = {"type": "object", "properties": {"path": {"type": "string"}}}
+            tool = {"name": "write_file", "input_schema": schema}
+            if path != "/v1/messages":
+                tool = {"type": "function", "function": {"name": "write_file", "parameters": schema}}
+            payload = {
+                "model": "served-model",
+                "messages": [{"role": "user", "content": "write it"}],
+                "tools": [tool],
+                "max_tokens": 1,
+            }
+            buffered = await backend.inference(artifact, path, payload)
+            stream = await backend.inference_stream(artifact, path, {**payload, "stream": True})
+            body = b"".join([chunk async for chunk in stream.chunks])
+            return buffered, stream_record(stream, body, complete=True), body
+
+    buffered, recorded, body = asyncio.run(run())
+    events = [json.loads(line[6:]) for line in body.splitlines() if line.startswith(b"data: {")]
+    if path == "/v1/messages":
+        assert buffered["stop_reason"] == recorded["stop_reason"] == "max_tokens"
+        assert [event for event in events if event["type"] == "message_delta"][-1]["delta"][
+            "stop_reason"
+        ] == "max_tokens"
+        assert events[-1]["type"] == "message_stop"
+        return
+    assert buffered["choices"][0]["finish_reason"] == recorded["choices"][0]["finish_reason"] == "length"
+    assert events[-1]["choices"][0]["finish_reason"] == "length"
+    assert body.endswith(b"data: [DONE]\n\n")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+def test_a_stream_with_one_closed_and_one_cut_tool_call_finishes(tmp_path, path) -> None:
+    # One call closes before the token limit cuts a second announced call. The reply keeps the engine's ``length``, as
+    # SGLang and vLLM report it, and the second unclosed call does not fail the stream.
+    mixed = (
+        '<tool_call>{"name":"write_file","arguments":{"path":"a"}}</tool_call>'
+        '<tool_call>{"name":"write_file","arguments":{"path":"b'
+    )
+
+    class MixedToolParser:
+        """Streams two calls; the whole-text parse keeps only the first closed call."""
+
+        @staticmethod
+        def has_tool_call(text):
+            return "<tool_call>" in text
+
+        @staticmethod
+        def parse_stream_chunk(text):
+            return "", [
+                SimpleNamespace(name="write_file", parameters='{"path":"a"}', tool_index=0),
+                SimpleNamespace(name="write_file", parameters='{"path":"b', tool_index=1),
+            ]
+
+        @staticmethod
+        def parse_non_stream(text):
+            return "", [SimpleNamespace(name="write_file", parameters='{"path":"a"}')]
+
+    async def run() -> tuple[object, dict[str, object], bytes]:
+        async def generate(request):
+            event = {
+                "text": mixed,
+                "output_ids": [20],
+                "meta_info": {
+                    "finish_reason": {"type": "length"},
+                    "completion_tokens": 1,
+                    "output_token_logprobs": [[-0.5, 20]],
+                },
+            }
+            if not (await request.json())["stream"]:
+                return web.json_response(event)
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(f"data: {json.dumps(event)}\n\n".encode())
+            await response.write(b"data: [DONE]\n\n")
+            return response
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+                tool_call_parser="qwen25",
+                client=RecordingClient(MixedToolParser),
+            )
+            artifact = local_artifact(tmp_path)
+            schema = {"type": "object", "properties": {"path": {"type": "string"}}}
+            tool = {"name": "write_file", "input_schema": schema}
+            if path != "/v1/messages":
+                tool = {"type": "function", "function": {"name": "write_file", "parameters": schema}}
+            payload = {
+                "model": "served-model",
+                "messages": [{"role": "user", "content": "write both"}],
+                "tools": [tool],
+                "max_tokens": 1,
+            }
+            buffered = await backend.inference(artifact, path, payload)
+            stream = await backend.inference_stream(artifact, path, {**payload, "stream": True})
+            body = b"".join([chunk async for chunk in stream.chunks])
+            return buffered, stream_record(stream, body, complete=True), body
+
+    buffered, recorded, body = asyncio.run(run())
+    events = [json.loads(line[6:]) for line in body.splitlines() if line.startswith(b"data: {")]
+    if path == "/v1/messages":
+        assert buffered["stop_reason"] == recorded["stop_reason"] == "max_tokens"
+        assert [event for event in events if event["type"] == "message_delta"][-1]["delta"][
+            "stop_reason"
+        ] == "max_tokens"
+        assert events[-1]["type"] == "message_stop"
+        return
+    assert buffered["choices"][0]["finish_reason"] == recorded["choices"][0]["finish_reason"] == "length"
+    assert events[-1]["choices"][0]["finish_reason"] == "length"
+    assert body.endswith(b"data: [DONE]\n\n")
+
+
+@pytest.mark.unit
 def test_tool_argument_json_comparison_ignores_layout_without_coercing_types() -> None:
     assert (
         remaining_tool_arguments('{"path":"out.txt","enabled":true}', '{ "enabled": true, "path": "out.txt" }') == ""
@@ -1482,103 +2015,7 @@ def test_tool_argument_json_comparison_ignores_layout_without_coercing_types() -
 
 
 @pytest.mark.unit
-def test_streaming_openai_tool_arguments_are_not_duplicated_when_json_spacing_differs(tmp_path) -> None:
-    raw_tool_call = '<tool_call>{"name":"write_file","arguments":{"path":"out.txt"}}</tool_call>'
-
-    class FakeStreamingToolParser:
-        @staticmethod
-        def has_tool_call(text):
-            return text.startswith("<tool_call>")
-
-        @staticmethod
-        def parse_stream_chunk(text):
-            del text
-            return "", [
-                SimpleNamespace(
-                    name="write_file",
-                    parameters='{"path": "out.txt"}',
-                    tool_index=0,
-                )
-            ]
-
-        @staticmethod
-        def parse_non_stream(text):
-            del text
-            return "", [SimpleNamespace(name="write_file", parameters='{"path":"out.txt"}')]
-
-    async def run() -> None:
-        async def generate(request):
-            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-            await response.prepare(request)
-            event = {
-                "text": raw_tool_call,
-                "output_ids": [20],
-                "meta_info": {
-                    "finish_reason": {"type": "stop"},
-                    "completion_tokens": 1,
-                    "output_token_logprobs": [[-0.5, 20]],
-                    "weight_version": "wv-tools",
-                },
-            }
-            await response.write(f"data: {json.dumps(event)}\n\n".encode())
-            await response.write(b"data: [DONE]\n\n")
-            return response
-
-        app = web.Application()
-        app.router.add_post("/generate", generate)
-        server = TestServer(app)
-        await server.start_server()
-        try:
-            backend = SGLangInferenceHandler(
-                str(server.make_url("")).rstrip("/"),
-                model_path="model",
-                tokenizer=FakeTokenizer(),
-                tool_call_parser="qwen25",
-                client=RecordingClient(FakeStreamingToolParser),
-            )
-            stream = await backend.inference_stream(
-                local_artifact(tmp_path),
-                "/v1/chat/completions",
-                {
-                    "model": "served-model",
-                    "messages": [{"role": "user", "content": "write it"}],
-                    "tools": [
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": "write_file",
-                                "parameters": {
-                                    "type": "object",
-                                    "properties": {"path": {"type": "string"}},
-                                },
-                            },
-                        }
-                    ],
-                    "max_completion_tokens": 1,
-                    "stream": True,
-                },
-            )
-            body = b"".join([chunk async for chunk in stream.chunks])
-        finally:
-            await server.close()
-
-        payloads = [json.loads(frame[6:]) for frame in body.split(b"\n\n") if frame.startswith(b"data: {")]
-        assert all("usage" not in payload for payload in payloads)
-        deltas = [
-            tool_call
-            for payload in payloads
-            for choice in payload["choices"]
-            for tool_call in choice["delta"].get("tool_calls", [])
-        ]
-        assert [tool_call["function"].get("arguments") for tool_call in deltas] == ['{"path": "out.txt"}']
-        recorded = stream_record(stream, body, complete=True)
-        assert recorded["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == '{"path":"out.txt"}'
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_openclaw_reads_canonical_anthropic_exchange_from_private_training_block() -> None:
+def test_a_recorded_anthropic_exchange_reads_from_its_private_training_block() -> None:
     canonical_messages = [{"role": "user", "content": "hello"}]
     canonical_message = {"role": "assistant", "content": "answer"}
     payload = {
@@ -1595,8 +2032,7 @@ def test_openclaw_reads_canonical_anthropic_exchange_from_private_training_block
         },
     }
 
-    assert main_turn_message(payload) == canonical_message
-    assert turn_request_messages(payload) == canonical_messages
+    assert exchange_messages(payload) == (canonical_messages, [canonical_message])
 
 
 @pytest.mark.unit
@@ -1609,6 +2045,12 @@ def test_openclaw_reads_canonical_anthropic_exchange_from_private_training_block
             {"messages": [{"role": "user", "content": [{"type": "image_url"}]}]},
             "text-only message content",
         ),
+        (
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "image_url"}]}]},
+            "text-only message content",
+        ),
+        ({"messages": [{"role": "user", "content": []}]}, "text-only message content"),
+        ({"messages": [{"role": "user", "content": [{"type": "text"}]}]}, "text-only message content"),
         ({"max_completion_tokens": 0}, "positive integer"),
     ],
 )
@@ -1629,20 +2071,91 @@ def test_chat_facade_rejects_requests_it_cannot_capture_exactly(tmp_path, overri
     asyncio.run(run())
 
 
+#: An assistant tool call as a request carries it, and as the chat template takes it: with object arguments.
+TOOL_CALL = {"id": "c", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+RENDERED_TOOL_CALL = {"id": "c", "type": "function", "function": {"name": "read", "arguments": {}}}
+
+
 @pytest.mark.unit
-@pytest.mark.parametrize("split_reasoning", [True, False])
-def test_chat_facade_splits_reasoning_out_of_visible_content(tmp_path, split_reasoning: bool) -> None:
-    """Thinking text must ride reasoning_content, never the visible reply.
+@pytest.mark.parametrize(
+    ("messages", "rendered"),
+    [
+        (
+            [{"role": "user", "content": [{"type": "text", "text": "Say hi."}]}],
+            [{"role": "user", "content": "Say hi."}],
+        ),
+        (
+            [
+                {"role": "system", "content": [{"type": "text", "text": "Be brief."}]},
+                {"role": "user", "content": "Go."},
+            ],
+            [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Go."}],
+        ),
+        (
+            [
+                {"role": "user", "content": "Go."},
+                {"role": "assistant", "content": [{"type": "text", "text": "One."}, {"type": "text", "text": "Two."}]},
+                {"role": "user", "content": "On."},
+            ],
+            [
+                {"role": "user", "content": "Go."},
+                {"role": "assistant", "content": "One.\nTwo."},
+                {"role": "user", "content": "On."},
+            ],
+        ),
+        (
+            [
+                {"role": "user", "content": "Go."},
+                {"role": "assistant", "content": None, "tool_calls": [TOOL_CALL]},
+                {"role": "tool", "tool_call_id": "c", "content": [{"type": "text", "text": "42"}]},
+            ],
+            [
+                {"role": "user", "content": "Go."},
+                {"role": "assistant", "content": None, "tool_calls": [RENDERED_TOOL_CALL]},
+                {"role": "tool", "tool_call_id": "c", "content": "42"},
+            ],
+        ),
+    ],
+)
+def test_chat_facade_renders_content_of_text_parts_as_one_string(tmp_path, messages, rendered) -> None:
+    """pi sends each user message as a list of text parts, which a chat template takes as one string."""
 
-    The chat template auto-opens <think>, so sampled text carries only the
-    closing tag; everything before the LAST </think> is chain-of-thought.
-    OpenAI-shaped consumers (agents, judges, user simulators) read content
-    verbatim — leaking reasoning there made every downstream judgment grade
-    the monologue instead of the reply. A subclass can preserve raw tags.
-    """
+    async def run() -> None:
+        async def generate(request):
+            return web.json_response(
+                {
+                    "text": "Hello there.",
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "output_token_logprobs": [[-0.25, 20], [-0.5, 21]],
+                    },
+                }
+            )
 
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            tokenizer = FakeTokenizer()
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=tokenizer,
+            )
+            response = await backend.inference(
+                local_artifact(tmp_path),
+                "/v1/chat/completions",
+                {"model": "served-model", "messages": messages, "max_completion_tokens": 2},
+            )
+        assert tokenizer.rendered_messages == (rendered, {})
+        assert response["choices"][0]["message"]["content"] == "Hello there."
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_handler_that_does_not_split_reasoning_keeps_the_raw_tags_in_the_content(tmp_path) -> None:
     class ConfiguredHandler(SGLangInferenceHandler):
-        SPLIT_REASONING = split_reasoning
+        SPLIT_REASONING = False
 
     async def run() -> None:
         async def generate(request):
@@ -1681,16 +2194,396 @@ def test_chat_facade_splits_reasoning_out_of_visible_content(tmp_path, split_rea
         finally:
             await server.close()
 
-        message = response["choices"][0]["message"]
-        if split_reasoning:
-            assert message["content"] == "The answer is 5."
-            assert message["reasoning_content"] == "Okay, let me think. 2+3 is 5."
-        else:
-            assert message == {
-                "role": "assistant",
-                "content": "Okay, let me think. 2+3 is 5.\n</think>\n\nThe answer is 5.",
+        assert response["choices"][0]["message"] == {
+            "role": "assistant",
+            "content": "Okay, let me think. 2+3 is 5.\n</think>\n\nThe answer is 5.",
+        }
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("path", "tools", "tool_choice"),
+    [
+        ("/v1/chat/completions", [{"type": "function", "function": {"name": "write_file"}}], "required"),
+        (
+            "/v1/chat/completions",
+            [{"type": "function", "function": {"name": "write_file"}}],
+            {"type": "function", "function": {"name": "write_file"}},
+        ),
+        ("/v1/messages", [{"name": "write_file", "input_schema": {"type": "object"}}], {"type": "any"}),
+        (
+            "/v1/messages",
+            [{"name": "write_file", "input_schema": {"type": "object"}}],
+            {"type": "tool", "name": "write_file"},
+        ),
+    ],
+    ids=["chat-required", "chat-named", "messages-any", "messages-tool"],
+)
+def test_sglang_refuses_a_tool_choice_that_forces_a_tool(tmp_path, path, tools, tool_choice) -> None:
+    """SGLang's generate route takes no tool choice, so a reply that must call a tool is refused, not dropped."""
+    backend = SGLangInferenceHandler(
+        "http://unused", model_path="model", tokenizer=FakeTokenizer(), tool_call_parser="p"
+    )
+
+    with pytest.raises(ValueError, match="tool_choice"):
+        asyncio.run(
+            backend.inference(
+                local_artifact(tmp_path),
+                path,
+                {
+                    "model": "model",
+                    "messages": [{"role": "user", "content": "Write it"}],
+                    "max_tokens": 4,
+                    "tools": tools,
+                    "tool_choice": tool_choice,
+                },
+            )
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("tool_choice", [None, "auto", "none"])
+def test_sglang_refused_tool_choice_leaves_a_free_choice_to_the_model(tool_choice) -> None:
+    """A choice that leaves the model free is served: only a required call is refused."""
+    request = {
+        "messages": [{"role": "user", "content": "Write it"}],
+        "tools": [{"type": "function", "function": {"name": "write_file"}}],
+    }
+    if tool_choice is not None:
+        request["tool_choice"] = tool_choice
+
+    from reef.inference.chat import refused_tool_choice
+
+    assert refused_tool_choice(request) is None
+
+
+@pytest.mark.unit
+def test_a_streamed_sentence_with_parallel_tool_calls_finishes_when_the_text_ends_in_a_break(tmp_path) -> None:
+    """SGLang's qwen3_coder stream emits the newline between calls; the completed parse keeps the sentence's breaks."""
+    first = '<tool_call>{"name":"read","arguments":{"path":"a.py"}}</tool_call>'
+    second = '<tool_call>{"name":"read","arguments":{"path":"b.py"}}</tool_call>'
+    chunks = ("I will read.\n\n", first, "\n", second)
+
+    class ParallelCallParser:
+        def __init__(self) -> None:
+            self.block = None
+            self.count = 0
+
+        def has_tool_call(self, text):
+            return "<tool_call>" in text
+
+        def parse_non_stream(self, text):
+            paths = []
+            rest = text
+            while "<tool_call>" in rest:
+                _, _, rest = rest.partition("<tool_call>")
+                body, _, rest = rest.partition("</tool_call>")
+                paths.append(json.loads(body)["arguments"]["path"])
+            return text[: text.find("<tool_call>")], [
+                SimpleNamespace(name="read", parameters=json.dumps({"path": path})) for path in paths
+            ]
+
+        def parse_stream_chunk(self, text):
+            # Complete calls arrive as one chunk; the newline between them is ordinary streamed text.
+            if self.block is None and "<tool_call>" not in text:
+                return text, []
+            self.block = (self.block or "") + text
+            if "</tool_call>" not in self.block:
+                return "", []
+            call = self.parse_non_stream(self.block)[1][0]
+            index, self.block = self.count, None
+            self.count += 1
+            return "", [SimpleNamespace(tool_index=index, name=call.name, parameters=call.parameters)]
+
+    async def run() -> None:
+        async def generate(request):
+            native = await request.json()
+
+            def event(text, token_ids, total, *, finished):
+                return {
+                    "text": text,
+                    "output_ids": token_ids,
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"} if finished else None,
+                        "completion_tokens": total,
+                        "output_token_logprobs": [[-0.5, token_id] for token_id in token_ids],
+                    },
+                }
+
+            if not native["stream"]:
+                return web.json_response(
+                    event("".join(chunks), list(range(20, 20 + len(chunks))), len(chunks), finished=True)
+                )
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            for index, chunk in enumerate(chunks):
+                item = event(chunk, [20 + index], index + 1, finished=index + 1 == len(chunks))
+                await response.write(f"data: {json.dumps(item)}\n\n".encode())
+            await response.write(b"data: [DONE]\n\n")
+            return response
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+                tool_call_parser="qwen3_coder",
+                client=RecordingClient(ParallelCallParser),
+            )
+            payload = {
+                "model": "served-model",
+                "messages": [{"role": "user", "content": "read them"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {"name": "read", "parameters": {"type": "object"}},
+                    }
+                ],
+                "max_tokens": len(chunks),
             }
-        assert response["usage"]["completion_tokens"] == 3
-        assert "training" not in response
+            artifact = local_artifact(tmp_path)
+            buffered = await backend.inference(artifact, "/v1/chat/completions", payload)
+            stream = await backend.inference_stream(artifact, "/v1/chat/completions", {**payload, "stream": True})
+            body = b"".join([chunk async for chunk in stream.chunks])
+
+        recorded = stream_record(stream, body, complete=True)
+        events = [json.loads(line[6:]) for line in body.splitlines() if line.startswith(b"data: {")]
+        streamed_text = "".join(
+            choice["delta"].get("content") or "" for event in events for choice in event["choices"]
+        )
+        announced = [
+            delta
+            for event in events
+            for choice in event["choices"]
+            for delta in choice["delta"].get("tool_calls", [])
+            if "id" in delta
+        ]
+        assert body.endswith(b"data: [DONE]\n\n")
+        assert streamed_text == "I will read.\n\n\n"
+        assert [delta["index"] for delta in announced] == [0, 1]
+        assert recorded["choices"][0]["message"]["content"] == buffered["choices"][0]["message"]["content"]
+        assert recorded["choices"][0]["message"]["content"] == "I will read.\n\n"
+        assert [
+            json.loads(call["function"]["arguments"]) for call in recorded["choices"][0]["message"]["tool_calls"]
+        ] == [{"path": "a.py"}, {"path": "b.py"}]
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+def test_a_streamed_tool_call_with_invalid_json_completes_without_an_error(path: str) -> None:
+    broken = '{"path": "a.py", "content": "print(s.replace(\'"\', \'&quot;\'))"}'
+
+    class BrokenCallParser:
+        @staticmethod
+        def has_tool_call(text: str) -> bool:
+            return True
+
+        @staticmethod
+        def parse_stream_chunk(text: str) -> tuple[str, list[SimpleNamespace]]:
+            return text, [SimpleNamespace(name="write_file", parameters=broken, tool_index=0)]
+
+        @staticmethod
+        def parse_non_stream(text: str) -> tuple[str, list[SimpleNamespace]]:
+            # SGLang's whole-text parser skips the call when json.loads refuses its arguments.
+            return text, []
+
+    async def run() -> None:
+        async def generate(request):
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            event = {
+                "text": "call",
+                "output_ids": [20],
+                "meta_info": {
+                    "completion_tokens": 1,
+                    "output_token_logprobs": [[-0.5, 20]],
+                    "finish_reason": {"type": "stop"},
+                },
+            }
+            await response.write(f"data: {json.dumps(event)}\n\n".encode())
+            await response.write(b"data: [DONE]\n\n")
+            return response
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+                tool_call_parser="qwen25",
+                client=RecordingClient(BrokenCallParser),
+            )
+            stream = await backend.inference_stream(
+                live_artifact(),
+                path,
+                {
+                    "model": "served-model",
+                    "messages": [{"role": "user", "content": "write it"}],
+                    "tools": [{"name": "write_file", "input_schema": {"type": "object"}}],
+                    "max_tokens": 2,
+                    "stream": True,
+                },
+            )
+            body = b"".join([chunk async for chunk in stream.chunks])
+            await stream.close()
+
+        assert stream.record_response is not None
+        assert not any(sse_failure(frame) is not None for frame in body.split(b"\n\n") if frame.strip())
+        assert b"event: error" not in body
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("stop_sequences", "finish_reason", "expected_reason", "expected_sequence"),
+    [
+        (["STOP", "END"], {"type": "stop", "matched": "END"}, "stop_sequence", "END"),
+        (["STOP", "END"], {"type": "stop", "matched": 2}, "end_turn", None),
+        (["STOP", "END"], {"type": "stop", "matched": "<|eot|>"}, "end_turn", None),
+        (None, {"type": "stop", "matched": "END"}, "end_turn", None),
+        (["STOP", "END"], {"type": "stop"}, "end_turn", None),
+        (["STOP", "END"], {"type": "length"}, "max_tokens", None),
+        (["STOP", "END"], {"type": "abort", "matched": "END"}, "end_turn", None),
+    ],
+    ids=[
+        "matched-stop-string",
+        "eos-token-id",
+        "unrequested-stop-string",
+        "no-stop-sequences",
+        "no-matched-field",
+        "max-tokens",
+        "abort",
+    ],
+)
+def test_sglang_anthropic_reports_matched_stop_sequence_buffered_and_streamed(
+    stop_sequences: list[str] | None,
+    finish_reason: dict[str, object],
+    expected_reason: str,
+    expected_sequence: str | None,
+) -> None:
+    async def run() -> None:
+        answer = {
+            "text": "1 2 ",
+            "output_ids": [20, 21],
+            "meta_info": {
+                "id": "sg-stop-1",
+                "finish_reason": finish_reason,
+                "completion_tokens": 2,
+                "output_token_logprobs": [[-0.1, 20, None], [-0.1, 21, None]],
+            },
+        }
+
+        async def generate(request):
+            body = await request.json()
+            if not body["stream"]:
+                return web.json_response(answer)
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(f"data: {json.dumps(answer)}\n\ndata: [DONE]\n\n".encode())
+            return response
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+            )
+            payload: dict[str, object] = {
+                "model": "served-model",
+                "messages": [{"role": "user", "content": "count"}],
+                "max_tokens": 32,
+            }
+            if stop_sequences is not None:
+                payload["stop_sequences"] = stop_sequences
+
+            buffered = await backend.inference(live_artifact(), "/v1/messages", dict(payload))
+            assert buffered["stop_reason"] == expected_reason
+            assert buffered["stop_sequence"] == expected_sequence
+
+            stream = await backend.inference_stream(live_artifact(), "/v1/messages", {**payload, "stream": True})
+            frames = [frame async for frame in stream.chunks]
+            events = list(stream_events(frames))
+            (delta,) = [event["delta"] for event in events if event.get("type") == "message_delta"]
+            assert delta["stop_reason"] == expected_reason
+            assert delta["stop_sequence"] == expected_sequence
+            folded = fold_stream(events)
+            assert folded["stop_reason"] == expected_reason
+            assert folded["stop_sequence"] == expected_sequence
+            assert stream.record_response is not None
+            assert stream.record_response["stop_reason"] == expected_reason
+            assert stream.record_response["stop_sequence"] == expected_sequence
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_sglang_anthropic_tool_use_takes_precedence_over_matched_stop_sequence() -> None:
+    class FakeToolParser:
+        def has_tool_call(self, text: str) -> bool:
+            return True
+
+        def parse_non_stream(self, text: str):
+            return "", [SimpleNamespace(name="lookup", parameters='{"q": "x"}')]
+
+    async def run() -> None:
+        answer = {
+            "text": '<tool_call>{"name": "lookup", "arguments": {"q": "x"}}</tool_call>',
+            "output_ids": [20, 21],
+            "meta_info": {
+                "id": "sg-tool-stop",
+                "finish_reason": {"type": "stop", "matched": "END"},
+                "completion_tokens": 2,
+                "output_token_logprobs": [[-0.1, 20, None], [-0.1, 21, None]],
+            },
+        }
+
+        async def generate(request):
+            body = await request.json()
+            if not body["stream"]:
+                return web.json_response(answer)
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(f"data: {json.dumps(answer)}\n\ndata: [DONE]\n\n".encode())
+            return response
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+                tool_call_parser="hermes",
+                client=RecordingClient(FakeToolParser),
+            )
+            payload = {
+                "model": "served-model",
+                "messages": [{"role": "user", "content": "search"}],
+                "tools": [{"name": "lookup", "input_schema": {"type": "object"}}],
+                "max_tokens": 32,
+                "stop_sequences": ["END"],
+            }
+            buffered = await backend.inference(live_artifact(), "/v1/messages", dict(payload))
+            assert buffered["stop_reason"] == "tool_use"
+            assert buffered["stop_sequence"] is None
+
+            stream = await backend.inference_stream(live_artifact(), "/v1/messages", {**payload, "stream": True})
+            frames = [frame async for frame in stream.chunks]
+            (delta,) = [event["delta"] for event in stream_events(frames) if event.get("type") == "message_delta"]
+            assert delta["stop_reason"] == "tool_use"
+            assert delta["stop_sequence"] is None
+            assert stream.record_response is not None
+            assert stream.record_response["stop_reason"] == "tool_use"
+            assert stream.record_response["stop_sequence"] is None
 
     asyncio.run(run())

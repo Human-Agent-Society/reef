@@ -17,35 +17,36 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
-from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import replace
 from enum import Enum
-from pathlib import Path
-from threading import Lock, RLock, Thread, current_thread
+from threading import Lock, RLock
 from typing import Any
 
-from reef.artifact.repository import (
-    CachedRepositoryBackendFactory,
-    EnumerableRepositoryBackendFactory,
-    RepositoryBackendFactory,
-)
-from reef.control.recipe.errors import RecipeConfigError
 from reef.control.scenario.admission import LoadedScenario, ScenarioAdmission, ScenarioLimits
-from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader, ScenarioFactory
-from reef.control.scenario.live_objects import LiveObjects, harness_adapter
+from reef.control.scenario.factory import ScenarioFactory
+from reef.control.scenario.live_objects import harness_adapter
+from reef.control.scenario.registration import ItemStart, ModelStart
 from reef.control.scenario.scenario import Scenario
 from reef.core.activation import ActivationRule
-from reef.core.errors import ReefError, ScenarioCapacityFullError, ScenarioNotFoundError
+from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
 from reef.core.plugins import PluginConfigError
-from reef.evaluation.activation import activation_setting, scenario_activation_reference
-from reef.observability import ExperimentTracker, NullExperimentTracker
-from reef.observability.commits import ExperimentReportQueue
-from reef.storage.coordination.served_models import ServedModels
-from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, checked_recipe
-from reef.train.training_requests import TrainingRequestQueue
+from reef.core.work.data import check_owner
+from reef.core.work.scenario import DELETES_QUEUE
+from reef.evaluation.activation import check_rule_can_activate, scenario_activation_reference
+from reef.protocol.base import ReefError
+from reef.protocol.samples import SAMPLE_KINDS
+from reef.storage.coordination.work_queue import WorkQueue
+from reef.storage.scenario.store import ScenarioSettings
 
 logger = logging.getLogger(__name__)
+
+#: The longest time, in seconds, that one read of a scenario's deletion mark lets the deletes queue answer for it
+#: (``ScenarioRegistry.was_deleted``).
+MARK_READ_SECONDS = 60.0
+#: How long, in seconds, ``ScenarioRegistry.was_deleted`` reads the artifact store alone after a read of the deletes
+#: queue failed. A failed read can take its client's retries, so each check would wait for them again.
+QUEUE_RETRY_SECONDS = 10.0
 
 
 class ScenarioLifecycle(ABC):
@@ -60,15 +61,11 @@ class ScenarioLifecycle(ABC):
         """
 
     @abstractmethod
-    def scenario_reloaded(self, instance: Scenario) -> None:
-        """React to ``instance``, which a reload built from durable state after a failure. It holds only the
-        progress of the commit history, so the records after it need a record selection again."""
-
-    @abstractmethod
-    def scenario_committed(self, instance: Scenario) -> None:
+    def scenario_committed(self, instance: Scenario, *, publish_served: bool = True) -> None:
         """React to a commit of ``instance`` that can change what it serves: a training step, an activation, a
-        served or stopped artifact. The commit is durable already, so this does not raise. The caller holds the
-        scenario's lock."""
+        served or stopped artifact. When ``publish_served`` is false, the caller already published the scenario's
+        serving request. The commit is durable already, so this does not raise. The caller holds the scenario's
+        lock."""
 
     @abstractmethod
     def close_replaced(self, instance: Scenario) -> None:
@@ -92,58 +89,93 @@ class InstanceState(Enum):
     REMOVED = "removed"
 
 
+class ScenarioDirectory:
+    """Read the loaded and durably registered scenarios of one registry without loading them.
+
+    Membership includes a name present in either source. Each listing takes a snapshot of loaded
+    instances after reading durable names. Names are unique and sorted. Only list reads bindings
+    and stored owners.
+    """
+
+    def __init__(self, registry: ScenarioRegistry) -> None:
+        self.registry = registry
+
+    def has(self, scenario: str) -> bool:
+        """Whether the scenario is loaded or registered, without allocating a per-name lock."""
+        return self.registry.get_optional(
+            scenario
+        ) is not None or self.registry.factory.backend_factory.has_registration(scenario)
+
+    def names(self) -> tuple[str, ...]:
+        """The registered and loaded names, including registrations whose preload failed."""
+        registered = self.registry.factory.backend_factory.list_registrations()
+        return tuple(sorted(set(registered).union(current.name for current in self.registry.loaded_scenarios())))
+
+    def list(self, *, owner: str | None = None) -> tuple[dict[str, Any], ...]:
+        """Known scenarios: loaded ones with their binding, durable ones by name, each with its owner and adapter.
+
+        When ``owner`` is not None, ``check_owner`` validates it and the result keeps only scenarios whose owner
+        equals ``owner``. Each scenario's owner is its stored ``ScenarioSettings.owner``, or its name when none is
+        stored. The adapter is the deployment's, so a scenario still loading or one whose preload failed names it too;
+        a deployment with no harness names none.
+        """
+        if owner is not None:
+            check_owner(owner)
+        registered = self.registry.factory.backend_factory.list_registrations()
+        loaded = {current.name: current for current in self.registry.loaded_scenarios()}
+        adapter = harness_adapter(self.registry.factory.live)
+        rows = []
+        for name in sorted(set(registered) | set(loaded)):
+            scenario_owner = self.registry.factory.storage.read_settings(name).owner or name
+            if owner is not None and scenario_owner != owner:
+                continue
+            current = loaded.get(name)
+            row: dict[str, Any] = {"scenario": name, "owner": scenario_owner, "loaded": current is not None}
+            if current is not None:
+                row["components"] = current.active_artifact_ids()
+            if adapter is not None:
+                row["adapter"] = adapter
+            rows.append(row)
+        return tuple(rows)
+
+
 class ScenarioRegistry:
     """In-memory scenario table with factory, per-scenario locks, and the
     single-training-scenario invariant.
 
-    Owns the scenario dict, per-scenario RLocks, the scenario factory, and the
-    training-binding invariant (at most one training scenario per process).
-    All table access goes through this registry; the dispatcher delegates
-    scenario resolution and uses the registry for lookups.
+    DispatcherLifecycle supplies a ScenarioFactory (factory). The registry's storage, training_slot
+    and experiment_reports are the factory's ScenarioStorage, TrainingSlot and ExperimentReportQueue.
+    The registry owns the scenario dict, per-scenario RLocks, the scenario factory, and the
+    training-binding invariant (``TrainingSlot``: at most one training scenario per process, unless the training
+    and the runtime share their scenarios). All table access goes through this registry; the dispatcher delegates
+    scenario resolution and uses the registry for lookups. Each loaded name maps to one instance.
+    The queue holds the cleanup items of deleted scenarios, and work_retention_seconds is the positive time that
+    control keeps an ended item in it; was_deleted reads both.
     """
 
     def __init__(
         self,
-        backend_factory: RepositoryBackendFactory,
+        factory: ScenarioFactory,
         *,
-        live: LiveObjects | None = None,
-        local_artifact_dir: Path | None = None,
-        allow_implicit_creation: bool = True,
-        experiment_tracker: ExperimentTracker | None = None,
-        scenario_storage: ScenarioStorage,
-        admission: ScenarioAdmission | None = None,
         lifecycle: ScenarioLifecycle,
-        served_models: ServedModels | None = None,
-        training_requests: TrainingRequestQueue | None = None,
-        recipes: RecipeLoader | None = None,
-        runs_control: bool = True,
+        queue: WorkQueue,
+        work_retention_seconds: float,
+        allow_implicit_creation: bool = True,
+        admission: ScenarioAdmission | None = None,
     ) -> None:
-        """``recipes`` gives each scenario its recipe (``ScenarioFactory``); None loads none, so a scenario cannot
-        mount a recipe and runs the record-only ``Recipe``. ``runs_control`` is True exactly in the process that runs
-        control: only that process stores the training mode of a scenario that it loads (``apply_stored_settings``).
-        """
-        self._storage = scenario_storage
-        self.runs_control = runs_control
-        tracker = experiment_tracker if experiment_tracker is not None else NullExperimentTracker()
-        #: Delivers the experiment events of every scenario in this registry.
-        self.experiment_reports = ExperimentReportQueue(tracker)
-        self._scenario_factory = ScenarioFactory(
-            backend_factory,
-            live=live,
-            local_artifact_dir=local_artifact_dir,
-            scenario_storage=scenario_storage,
-            experiment_reports=self.experiment_reports,
-            experiment_tracker=tracker,
-            served_models=served_models,
-            training_requests=training_requests,
-            recipes=recipes,
-        )
-        self._backend_factory = backend_factory
+        if not work_retention_seconds > 0:
+            raise ValueError("work_retention_seconds is positive")
+        self.factory = factory
+        self.queue = queue
+        self.directory = ScenarioDirectory(self)
+        self.storage = factory.storage
+        self.experiment_reports = factory.experiment_reports
         self._scenarios: dict[str, Scenario] = {}
         self._scenario_locks: dict[str, RLock] = {}
+        self._procedure_locks: dict[str, Lock] = {}
         self._lock = Lock()
-        #: Every training scenario in binding order; the first is the one a single-scenario runtime binds.
-        self._training_scenarios: list[str] = []
+        #: The scenarios that train in this process: each trainer binds it when a job reaches the component.
+        self.training_slot = self.factory.training_slot
         self._preload_errors: dict[str, str] = {}
         self.lifecycle = lifecycle
         self._allow_implicit_creation = allow_implicit_creation
@@ -152,6 +184,16 @@ class ScenarioRegistry:
         self.admission_lock = Lock()
         #: The ``time.monotonic()`` value of the last request, record or local cycle of each loaded scenario.
         self.last_used_at: dict[str, float] = {}
+        #: The ``time.time()``, ``time.monotonic()`` and ``queue.current_time()`` values before the last read of the
+        #: artifact store that found no deletion mark, for each loaded scenario that ``was_deleted`` checked.
+        self.unmarked_at: dict[str, tuple[float, float, float]] = {}
+        #: How long after ``unmarked_at`` the deletes queue answers ``was_deleted``, by each of its three clocks. Half of
+        #: the retention stays for the time between a delete's cleanup item and its mark, and for a step of the clock
+        #: that times the items and their retention (``WorkQueue.current_time``) that this process has not seen yet.
+        self.queue_answer_seconds = min(MARK_READ_SECONDS, work_retention_seconds / 2)
+        #: The ``time.monotonic()`` value before which ``was_deleted`` does not read the deletes queue, after a read of
+        #: it failed.
+        self.queue_retry_at = 0.0
         #: The scenarios that admission let load and that are not loaded yet. Each one holds a load slot.
         self.loading: set[str] = set()
 
@@ -185,12 +227,6 @@ class ScenarioRegistry:
         """The loaded scenarios with no use after the ``time.monotonic()`` value ``monotonic_seconds``."""
         with self._lock:
             return tuple(name for name in self._scenarios if self.last_used_at[name] < monotonic_seconds)
-
-    def has(self, scenario: str) -> bool:
-        """True when the scenario exists in memory or in durable registration."""
-        with self._lock:
-            loaded = scenario in self._scenarios
-        return loaded or self._scenario_factory.has_registration(scenario)
 
     def get(self, scenario: str) -> Scenario:
         """Get a loaded scenario by name (must exist in memory)."""
@@ -227,6 +263,17 @@ class ScenarioRegistry:
         with self.lock_for(instance.name):
             yield self.instance_state(instance)
 
+    def bind_loaded_training(self, current: Scenario) -> None:
+        """Bind the process's training (``training_slot``) to ``current``, which just loaded, for each trainer that
+        holds it: its committed state names a job (``Trainer.has_trained``), whose weights the scenario serves or
+        trains. Any other trainer binds it at
+        its first job (``JobLoop.submit``), so a process can hold any number of scenarios that train nothing. Raise
+        ``ReefError`` when another scenario holds the training."""
+        for component_trainer in current.trainers:
+            trainer = component_trainer.trainer
+            if trainer.has_trained:
+                trainer.job_loop_required().bind_training()
+
     def get_or_create(
         self,
         scenario: str,
@@ -234,7 +281,8 @@ class ScenarioRegistry:
         *,
         allow_implicit_creation: bool | None = None,
         serves: bool = True,
-        recipe: Mapping[str, Any] | None = None,
+        owner: str | None = None,
+        activation: Mapping[str, object] | None = None,
     ) -> Scenario | None:
         """Resolve a scenario, creating it when allowed.
 
@@ -242,20 +290,32 @@ class ScenarioRegistry:
         (defaulting to the registry's deployment flag); otherwise ``None`` is
         returned so the caller can surface an unknown-scenario error. A
         created scenario's root snapshot holds the artifact item ``start``, or
-        the recipe's default start, of the model of a ``ModelStart``, when ``start`` is no item
+        the default start, of the model of a ``ModelStart``, when ``start`` is no item
         (``ScenarioFactory.load_or_create``). A created scenario serves its start when ``serves`` is true, and
-        nothing when it is false (``ScenarioSettings.serves``); an existing scenario ignores ``serves``. A created
-        scenario mounts ``recipe`` (``ScenarioSettings.recipe``) before its root is written, so the root holds the
-        default start of that recipe, such as a harness recipe's seed tree; when the first load with it fails, the
-        scenario keeps no recipe. An existing scenario ignores ``recipe``, which ``set_recipe`` mounts. The caller
-        checks ``recipe`` first (``check_recipe``).
+        nothing when it is false (``ScenarioSettings.serves``); an existing scenario ignores ``serves``. A
+        created scenario has the owner ``owner``, or its own name when it
+        is None, from its first load on; an existing scenario ignores ``owner``. ``check_owner_change`` checks
+        ``owner`` here, and raises ``ValueError`` for one that the new scenario cannot have. A created scenario stores
+        ``activation`` as its ``ScenarioSettings.activation``, with the other settings and before it is registered, so no
+        reader sees it with another rule; an existing scenario ignores ``activation``. The caller checks it first
+        (``DispatcherSettings.creation_activation``).
+
+        The settings of a name count only once the name is registered. A creation stores its settings, then registers
+        the scenario, so a process that stops between the two leaves settings of no scenario. The next creation of the
+        name replaces them.
+
+        A creation that is refused before the registration stores nothing. When the first load fails after it, the
+        scenario exists, with its start, ``serves``, ``owner`` and ``activation``: the next call loads it. The
+        registration is not undone, because another process that follows the registrations may already use it.
         """
         if allow_implicit_creation is None:
             allow_implicit_creation = self._allow_implicit_creation
         with self.lock_for(scenario):
-            if not allow_implicit_creation and not self.has(scenario):
-                return None
-            return self._resolve(scenario, start, serves, recipe)
+            if not allow_implicit_creation:
+                if not self.directory.has(scenario):
+                    return None
+                return self._resolve(scenario, start, serves, owner, known_existing=True)
+            return self._resolve(scenario, start, serves, owner, activation)
 
     def get_loaded(self, scenario: str) -> Scenario | None:
         """The loaded instance, or None: nothing is created or recovered, and the scenario's lock is not taken.
@@ -272,32 +332,15 @@ class ScenarioRegistry:
 
     def require(self, scenario: str) -> Scenario:
         """Resolve an existing scenario; raise ScenarioNotFoundError if not found."""
-        if not self.has(scenario):
+        if not self.directory.has(scenario):
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-        return self._resolve(scenario, None, True)
-
-    def list(self) -> tuple[dict[str, Any], ...]:
-        """Known scenarios: loaded ones with their binding, durable ones by name, each with the harness adapter.
-
-        The adapter is the recipe's, so a scenario still loading or one whose
-        preload failed names it too; a recipe with no harness names none.
-        """
-        registered: tuple[str, ...] = ()
-        if isinstance(self._backend_factory, EnumerableRepositoryBackendFactory):
-            registered = self._backend_factory.list_registrations()
-        with self._lock:
-            loaded = dict(self._scenarios)
-        adapter = harness_adapter(self._scenario_factory.live)
-        rows = []
-        for name in sorted(set(registered) | set(loaded)):
-            current = loaded.get(name)
-            row: dict[str, Any] = {"scenario": name, "loaded": current is not None}
-            if current is not None:
-                row["components"] = current.artifact_selection().artifact_ids
-            if adapter is not None:
-                row["adapter"] = adapter
-            rows.append(row)
-        return tuple(rows)
+        current = self.get_loaded(scenario)
+        if current is not None:
+            return current
+        with self.lock_for(scenario):
+            if not self.directory.has(scenario):
+                raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+            return self._resolve(scenario, None, True, known_existing=True)
 
     @contextmanager
     def lock_for(self, scenario: str, *, blocking: bool = True) -> Iterator[bool]:
@@ -317,235 +360,48 @@ class ScenarioRegistry:
             if acquired:
                 lock.release()
 
-    def set_training_mode(self, scenario: str, training_mode: str) -> Scenario:
-        """Select an existing scenario's mode and store it, so reloads and restarts apply it again."""
-        with self.lock_for(scenario):
-            current = self.require(scenario)
-            current.set_training_mode(training_mode)
-            settings = self._storage.read_settings(scenario)
-            self._storage.write_settings(scenario, replace(settings, training_mode=training_mode))
-            return current
+    def procedure_lock(self, scenario: str) -> Lock:
+        """Return the lock that serializes procedure journal commits with reload, remove and unload.
 
-    def set_evaluation_and_activation(
-        self,
-        scenario: str,
-        *,
-        artifact_evaluation: Mapping[str, object] | None,
-        activation: object,
-    ) -> Mapping[str, object] | None:
-        """Store how Reef evaluates and activates each new artifact of an existing scenario, together.
-
-        ``artifact_evaluation`` is the checked ``ArtifactEvaluationSettings`` as JSON, or None to evaluate none.
-        ``activation`` is the scenario's own rule, a built-in rule in the mapping form, or None to follow the
-        deployment's rule. Return the rule as stored. Raise ``PluginConfigError`` for an ``activation`` that names
-        no built-in rule. Raise ``ValueError`` when the rule that would apply is ``evaluated`` and
-        ``artifact_evaluation`` is None, because then no new artifact activates. A refused pair stores nothing.
-        The loaded instance applies the rule to the artifacts that training makes from now on.
+        Lock order: cycle lock -> ``lock_for`` -> trainer lock -> ``procedure_lock`` -> ``_lock``.
         """
-        stored_activation = (
-            None if activation is None else activation_setting(scenario_activation_reference(activation))
-        )
-        with self.lock_for(scenario):
-            current = self.require(scenario)
-            settings = replace(
-                self._storage.read_settings(scenario),
-                artifact_evaluation=artifact_evaluation,
-                activation=stored_activation,
-            )
-            rule = self.activation_rule(scenario, settings)
-            if artifact_evaluation is None and rule.reads_scores():
-                raise ValueError(
-                    "the evaluated activation activates an artifact only after its evaluation: "
-                    "set artifact_evaluation, or select another activation"
-                )
-            self._storage.write_settings(scenario, settings)
-            current.set_activation_rule(rule)
-        return stored_activation
+        with self._lock:
+            lock = self._procedure_locks.get(scenario)
+            if lock is None:
+                lock = Lock()
+                self._procedure_locks[scenario] = lock
+            return lock
 
-    def set_serving_config(self, scenario: str, update: Mapping[str, object]) -> Scenario:
-        """Change the stored serving config of an existing scenario by ``update`` (``ServingConfig.updated``),
-        check it with the scenario's runtime, and serve with it from the next serving request on.
-
-        ``ValueError`` for an update that the config or the runtime refuses; then nothing is stored.
-        """
-        with self.lock_for(scenario):
-            current = self.require(scenario)
-            settings = self._storage.read_settings(scenario)
-            config = settings.serving_config.updated(update)
-            current.effective_serving_config(config)
-            self._storage.write_settings(scenario, replace(settings, serving_config=config))
-            current.set_serving_config(config)
-            return current
-
-    def set_samples_config(self, scenario: str, config: Mapping[str, Mapping[str, Any]]) -> Scenario:
-        """Store ``config`` as the ``ScenarioSettings.samples_config`` of an existing scenario, and load the
-        scenario again, so that its trainers build their samples classes with it.
-
-        The new instance recovers as a restart does: each trainer reads the records after its committed progress
-        again. ``config`` replaces the stored mapping as a whole; an empty mapping goes back to the deployment's
-        config. Raise ``ValueError`` when ``config`` names a component that has no trainer, or when a stage refuses
-        its config; then the stored setting and the loaded instance stay as they were.
-
-        A scenario whose stored config no longer loads, such as one that sets a removed key, loads with ``config``
-        in its place, so this call repairs it.
-        """
-        with self.lock_for(scenario):
-            settings = self._storage.read_settings(scenario)
-            changed = replace(settings, samples_config=config)
-            try:
-                current = self.require(scenario)
-            except (PluginConfigError, RecipeConfigError):
-                return self.replace_refused_samples_config(scenario, settings, changed)
-            trainers = {component_trainer.component for component_trainer in current.trainers}
-            unknown = sorted(set(changed.samples_config) - trainers)
-            if unknown:
-                raise ValueError(
-                    f"samples_config names {unknown}; scenario {scenario!r} has trainers for {sorted(trainers)}"
-                )
-            if changed.samples_config == current.samples_config:
-                return current
-            self._storage.write_settings(scenario, changed)
-            try:
-                return self.reload(scenario)
-            except BaseException as exc:
-                # The new instance failed before it replaced ``current``, which keeps serving with its own config.
-                # A stored config that no instance builds with would fail every later load.
-                self._storage.write_settings(scenario, settings)
-                if isinstance(exc, RecipeConfigError):
-                    raise ValueError(f"scenario {scenario!r} refused samples_config: {exc}") from exc
-                raise
-
-    def replace_refused_samples_config(
-        self, scenario: str, settings: ScenarioSettings, changed: ScenarioSettings
-    ) -> Scenario:
-        """Store ``changed`` in place of ``settings``, whose samples config the scenario refuses to load
-        with, and load the scenario with it. Raise ``ValueError``, and store ``settings`` again, when the scenario
-        refuses ``changed`` too or when it names a component that has no trainer. The caller holds the scenario's
-        lock."""
-        self._storage.write_settings(scenario, changed)
-        try:
-            current = self.require(scenario)
-        except (PluginConfigError, RecipeConfigError) as exc:
-            self._storage.write_settings(scenario, settings)
-            raise ValueError(f"scenario {scenario!r} refused samples_config: {exc}") from exc
-        trainers = {component_trainer.component for component_trainer in current.trainers}
-        unknown = sorted(set(changed.samples_config) - trainers)
-        if unknown:
-            self._storage.write_settings(scenario, settings)
-            dropped = self.remove(scenario)
-            if dropped is not None:
-                dropped.close()
-            raise ValueError(
-                f"samples_config names {unknown}; scenario {scenario!r} has trainers for {sorted(trainers)}"
-            )
-        return current
-
-    def check_recipe(self, scenario: str, recipe: Mapping[str, Any]) -> None:
-        """Check that ``scenario`` can mount ``recipe`` as its ``ScenarioSettings.recipe``
-        (``ScenarioFactory.mounted_recipe``); the scenario need not exist. Raise ``ValueError`` for a recipe of
-        another shape, or one that the checks refuse."""
-        try:
-            self._scenario_factory.mounted_recipe(scenario, checked_recipe(recipe))
-        except RecipeConfigError as exc:
-            raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
-
-    def set_recipe(self, scenario: str, recipe: Mapping[str, Any] | None) -> Scenario:
-        """Store ``recipe`` as the ``ScenarioSettings.recipe`` of an existing scenario, and load the scenario again,
-        so that it runs that recipe; None unmounts the scenario's recipe, and the scenario runs the recipe of a
-        scenario that mounts none (``RecipeLoader.unmounted``).
-
-        The recipe is checked first (``check_recipe``). The new instance recovers as a restart does: a running job
-        goes on, and each trainer reads the records after its committed progress again, so the new recipe makes the
-        samples of the records that no job consumed. The training start stays. Raise ``ScenarioNotFoundError`` for an
-        unknown scenario, and ``ValueError`` for a recipe that the checks or the load refuse; then the stored setting
-        and the loaded instance stay as they were.
-
-        A scenario whose stored recipe no longer loads, such as after a change of the deployment, is not loaded: it
-        loads with ``recipe`` in its place, so this call repairs it.
-
-        The scenario keeps its stored training mode (``apply_stored_settings``): the mode of ``recipe`` applies only
-        to a scenario that stores none. A recipe that does not implement the stored mode raises ``ValueError``.
-        """
-        with self.lock_for(scenario):
-            if not self.has(scenario):
-                raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            if recipe is not None:
-                self.check_recipe(scenario, recipe)
-            settings = self._storage.read_settings(scenario)
-            changed = replace(settings, recipe=recipe)
-            current = self.get_optional(scenario)
-            if current is not None and changed.recipe == current.recipe_setting:
-                return current
-            self._storage.write_settings(scenario, changed)
-            try:
-                if current is None:
-                    return self._resolve(scenario, None, True, mounting=True)
-                return self.reload(scenario, mounting=True)
-            except BaseException as exc:
-                # The new instance failed before it replaced ``current``. A setting that no instance loads with would
-                # fail every later load.
-                self._storage.write_settings(scenario, settings)
-                if isinstance(exc, PluginConfigError | RecipeConfigError):
-                    raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
-                raise
-
-    def set_serves(self, scenario: str, serves: bool) -> Scenario:
-        """Store ``serves`` for an existing scenario (``ScenarioSettings.serves``) and apply it to the loaded
-        instance, so reloads and restarts apply it again."""
-        with self.lock_for(scenario):
-            current = self.require(scenario)
-            settings = self._storage.read_settings(scenario)
-            if settings.serves != serves:
-                self._storage.write_settings(scenario, replace(settings, serves=serves))
-            current.set_serves(serves)
-            return current
-
-    def stored_settings(self, scenario: str) -> ScenarioSettings:
-        """The settings stored for ``scenario``; defaults when none are stored."""
-        return self._storage.read_settings(scenario)
-
-    def activation_rule(self, scenario: str, settings: ScenarioSettings) -> ActivationRule:
-        """The rule that applies to ``scenario`` with ``settings``: its own rule, else the rule of the recipe that
-        it runs (``ScenarioFactory.scenario_recipe``, ``Recipe.activation_rule``)."""
-        recipe = self._scenario_factory.scenario_recipe(scenario, settings)
-        if settings.activation is None:
-            return recipe.activation_rule()
-        return recipe.activation_rule(scenario_activation_reference(settings.activation))
-
-    def effective_activation(self, scenario: str, settings: ScenarioSettings) -> Mapping[str, object]:
-        """The JSON form of the rule that applies to ``scenario`` with ``settings``: its own ``activation``, else the
-        ``activation`` section of the recipe that it runs (``ScenarioFactory.scenario_recipe``)."""
-        if settings.activation is not None:
-            return settings.activation
-        return activation_setting(self._scenario_factory.scenario_recipe(scenario, settings).activation)
-
-    def reload(self, scenario: str, *, mounting: bool = False) -> Scenario:
-        """Rebuild a scenario from durable state after a training failure, or after ``set_recipe`` stored a new
-        recipe (``mounting``, as in ``apply_stored_settings``).
+    def reload(self, scenario: str) -> Scenario:
+        """Rebuild a scenario from durable state after a training failure, or after its owner changed.
 
         Accepts and inference reach the new instance at once; the replaced
-        instance goes to the lifecycle's ``close_replaced``. The new instance
-        goes to ``scenario_reloaded``, so its trainers queue a record selection
-        for the records after their recovered progress.
+        instance goes to the lifecycle's ``close_replaced``.
         """
         with self.lock_for(scenario):
-            recovered = self._scenario_factory.load_or_create(scenario)
-            self.apply_stored_settings(recovered, mounting=mounting)
-            with self._lock:
-                dropped = self._scenarios.get(scenario)
-                self._scenarios[scenario] = recovered
-                self.last_used_at[scenario] = time.monotonic()
+            recovered = self.factory.load_or_create(scenario)
+            with self.procedure_lock(scenario):
+                self.apply_stored_settings(recovered)
+                try:
+                    # The same rule as a first load: a refused binding keeps the instance that serves.
+                    self.bind_loaded_training(recovered)
+                except BaseException:
+                    recovered.close()
+                    raise
+                with self._lock:
+                    dropped = self._scenarios.get(scenario)
+                    self._scenarios[scenario] = recovered
+                    self.last_used_at[scenario] = time.monotonic()
             if dropped is not None:
                 # Close outside the state lock: teardown may join the stages'
                 # worker threads. Accepts reach the recovered instance, so
                 # nothing observes the dropped instance mid-close.
                 self.lifecycle.close_replaced(dropped)
-            self.lifecycle.scenario_reloaded(recovered)
             return recovered
 
     def load_newer(self, current: Scenario) -> bool:
         """Load the scenario of ``current`` again from durable state, and put the new instance in place of
-        ``current``. A process that follows the commits of another process's control calls it (``CommitFollower``).
+        ``current``. A process that follows the commits of another process's control calls it (``ScenarioAccess``).
 
         Unlike ``reload``, the load does not take the scenario's lock, so requests on ``current`` go on meanwhile;
         only the swap takes the registry's state lock. Return True when the new instance replaced ``current``: a
@@ -553,7 +409,7 @@ class ScenarioRegistry:
         Return False when ``current`` left the table meanwhile (an unload, a delete or another replace): the new
         instance is closed, and the table does not change.
         """
-        recovered = self._scenario_factory.load_or_create(current.name)
+        recovered = self.factory.load_or_create(current.name)
         self.apply_stored_settings(recovered)
         with self._lock:
             replaced = self._scenarios.get(current.name) is current
@@ -570,10 +426,11 @@ class ScenarioRegistry:
         Any preload error goes with it. The stored settings stay until
         ``archive_store``. Call under ``lock_for(scenario)``.
         """
-        with self._lock:
+        with self.procedure_lock(scenario), self._lock:
             dropped = self._scenarios.pop(scenario, None)
             self.last_used_at.pop(scenario, None)
-            self._training_scenarios = [name for name in self._training_scenarios if name != scenario]
+            self.unmarked_at.pop(scenario, None)
+            self.training_slot.release(scenario)
             self._preload_errors.pop(scenario, None)
         return dropped
 
@@ -583,184 +440,252 @@ class ScenarioRegistry:
         All durable state stays, and the next request loads the scenario
         again. Call this method under ``lock_for(scenario)``.
         """
-        with self._lock:
+        with self.procedure_lock(scenario), self._lock:
             dropped = self._scenarios.pop(scenario, None)
             self.last_used_at.pop(scenario, None)
+            self.unmarked_at.pop(scenario, None)
         return dropped
 
     def require_archivable(self) -> None:
         """Raise ``NotImplementedError`` when the repository backend cannot archive a scenario's registration, so a
         delete refuses before it changes anything."""
-        factory = self._backend_factory
-        if not isinstance(factory, CachedRepositoryBackendFactory) or not factory.archives_registrations:
+        if not self.factory.backend_factory.archives_registrations:
             raise NotImplementedError("this repository backend cannot archive a scenario")
 
     def archive_registration(self, scenario: str) -> tuple[str, ...]:
         """Move the scenario's durable registration aside and forget its cached backend; what was archived. The
-        archived registration marks the scenario deleted (``was_deleted``)."""
-        factory = self._backend_factory
-        if not isinstance(factory, CachedRepositoryBackendFactory) or not factory.archives_registrations:
-            raise NotImplementedError("this repository backend cannot archive a scenario")
-        return factory.archive_registration(scenario)
+        archived registration marks the scenario deleted (``was_deleted``). The caller first adds the scenario's
+        cleanup item (``request_cleanup``), because ``was_deleted`` relies on that order."""
+        self.require_archivable()
+        return self.factory.backend_factory.archive_registration(scenario)
 
     def was_deleted(self, scenario: str) -> bool:
         """Whether a delete archived the scenario's registration
-        (``CachedRepositoryBackendFactory.has_archived_registration``). It stays true for good."""
-        factory = self._backend_factory
-        return isinstance(factory, CachedRepositoryBackendFactory) and factory.has_archived_registration(scenario)
+        (``ArtifactBackend.has_archived_registration``). It stays true for good.
+
+        Only the artifact store says that a scenario was deleted. For a loaded scenario, the deletes queue can say
+        that it was not, which is cheaper than a read of a Git repository. A delete adds a cleanup item before it
+        archives the registration, and control keeps an ended item for the work retention. So a scenario has no mark
+        while two conditions hold: the artifact store had none at most ``queue_answer_seconds`` ago, and the queue
+        holds no item of the scenario. In every other case, and when the queue is not available, this method reads the
+        artifact store, and after a failed read of the queue it reads the artifact store alone for
+        ``QUEUE_RETRY_SECONDS``. A failed read of the artifact store raises, so no caller takes a failure for a scenario
+        that exists. A mark without an item, such as one that a person made in the repository, is found
+        ``queue_answer_seconds`` after the last read at the latest.
+        """
+        with self._lock:
+            unmarked_at = self.unmarked_at.get(scenario)
+            queue_readable = time.monotonic() >= self.queue_retry_at
+        if unmarked_at is not None and queue_readable:
+            # The queue only saves a read of the artifact store, which still answers without it.
+            try:
+                cleanups = self.queue.items(DELETES_QUEUE, scenario=scenario, payload=False)
+            except self.queue.unavailable_errors:
+                with self._lock:
+                    self.queue_retry_at = time.monotonic() + QUEUE_RETRY_SECONDS
+            else:
+                # The clocks come after the queue: a process that slept through the retention before its read must not
+                # trust the empty queue. The wall clock counts a sleep of the host, and the monotonic clock counts the
+                # time of a wall clock that steps back. The queue's clock, which times the retention of the items,
+                # counts a step of that clock on another host, such as the database server. The answer is recent only
+                # when all three say so.
+                wall_seconds = time.time() - unmarked_at[0]
+                monotonic_seconds = time.monotonic() - unmarked_at[1]
+                queue_seconds = self.queue.current_time() - unmarked_at[2]
+                limit_seconds = self.queue_answer_seconds
+                if (
+                    not cleanups
+                    and 0 <= wall_seconds < limit_seconds
+                    and monotonic_seconds < limit_seconds
+                    and 0 <= queue_seconds < limit_seconds
+                ):
+                    return False
+        read_at = (time.time(), time.monotonic(), self.queue.current_time())
+        deleted = self.factory.backend_factory.has_archived_registration(scenario)
+        with self._lock:
+            if deleted or scenario not in self._scenarios:
+                self.unmarked_at.pop(scenario, None)
+            else:
+                self.unmarked_at[scenario] = read_at
+        return deleted
 
     def drop_deleted(self, scenario: str) -> bool:
-        """When ``was_deleted(scenario)``, close its loaded instance, if any, drop its backend and its local state
-        (``RepositoryBackendFactory.forget_scenario``), and return True; else change nothing and return False. A
-        process that does not run control calls it."""
-        if not self.was_deleted(scenario):
+        """When the artifact store marks ``scenario`` deleted (``ArtifactBackend.has_archived_registration``), close
+        its loaded instance, if any, drop its backend and its local state (``ArtifactBackend.forget_scenario``), and
+        return True; else change nothing and return False. A process that does not run control calls it.
+
+        It reads the artifact store and not the deletes queue (``was_deleted``): a caller learns of a delete from
+        the queue, and the item of that delete can leave the queue before this read."""
+        if not self.factory.backend_factory.has_archived_registration(scenario):
             return False
         with self.lock_for(scenario):
             dropped = self.remove(scenario)
             if dropped is not None:
                 dropped.close()
-            self._backend_factory.forget_scenario(scenario)
+            self.factory.backend_factory.forget_scenario(scenario)
         self.forget_lock(scenario)
         return True
 
     def drop_deleted_local_scenarios(self) -> None:
         """``drop_deleted`` for every scenario of which the backend factory keeps something in this process
-        (``RepositoryBackendFactory.local_scenarios``), such as a clone that an earlier run left."""
-        for scenario in self._backend_factory.local_scenarios():
+        (``ArtifactBackend.local_scenarios``), such as a clone that an earlier run left."""
+        for scenario in self.factory.backend_factory.local_scenarios():
             self.drop_deleted(scenario)
 
     def forget_lock(self, scenario: str) -> None:
         """Release the per-scenario lock's slot once nothing holds it; a later create makes a fresh one."""
         with self._lock:
             self._scenario_locks.pop(scenario, None)
+            self._procedure_locks.pop(scenario, None)
 
     def archive_store(self, scenario: str) -> tuple[str, ...]:
-        return self._storage.archive(scenario)
+        return self.storage.archive(scenario)
 
     def loaded_scenarios(self) -> tuple[Scenario, ...]:
         """Return the currently loaded scenario instances as a tuple."""
         with self._lock:
             return tuple(self._scenarios.values())
 
-    def apply_stored_settings(self, instance: Scenario, *, created: bool = False, mounting: bool = False) -> None:
-        """Select the training mode, the activation rule, the serving config and ``serves`` that are stored for
-        the scenario on a newly built instance.
+    def check_owner_change(self, scenario: str, present: str, owner: str) -> None:
+        """Check that ``scenario``, whose owner is ``present``, can have the owner ``owner``: the same one, or another
+        while ``present`` is the default, the scenario's own name, and the scenario uses no trajectory or task item of
+        it. A new scenario has the default. Raise ``ValueError`` otherwise.
 
-        The stored training mode (``ScenarioSettings.training_mode``) is the mode of an instance that trains. Its
-        recipe's mode applies only when the scenario stores none, or when the recipe does not implement the stored
-        mode. Control then stores the mode that the instance runs, so the stored mode is the mode that runs; so
-        does the process that ``created`` the scenario. A process that does not run control writes no setting of
-        an existing scenario. When ``mounting`` a new recipe (``set_recipe``), a stored mode that the recipe does
-        not implement raises ``ValueError`` instead. An instance that does not train, such as one of the
-        record-only recipe, runs its recipe's mode, and the stored mode stays for the next recipe that trains.
-
-        A scenario whose rule is ``evaluated`` without ``artifact_evaluation`` loads with a
-        warning: it activates no new artifact. A serving config that the runtime
-        now refuses loads with a warning: the scenario serves with the
-        deployment's values, and the stored config stays for a person to change.
-        Any other failure closes the instance.
+        The caller holds the scenario's lock until it stored the owner. A data write takes no scenario lock, so an item
+        that a client stores for the scenario after this check stays with ``present``, and the scenario does not use
+        it.
         """
-        settings = self._storage.read_settings(instance.name)
+        check_owner(owner)
+        if present == owner:
+            return
+        data = self.storage.data_store
+        if present != scenario or (
+            data is not None and data.uses.page(present, scenario, kinds=SAMPLE_KINDS, after=0, limit=1)
+        ):
+            raise ValueError(f"scenario {scenario!r} has the owner {present!r}; it is set at creation")
+
+    def activation_rule(self, settings: ScenarioSettings) -> ActivationRule:
+        """The rule that applies to a scenario with ``settings``: its own rule, else the default rule
+        (``ScenarioFactory.activation_rule``)."""
+        return self.factory.activation_rule(settings)
+
+    def effective_activation(self, settings: ScenarioSettings) -> Mapping[str, object]:
+        """The JSON form of the rule that applies to a scenario with ``settings``
+        (``ScenarioFactory.effective_activation``)."""
+        return self.factory.effective_activation(settings)
+
+    def apply_stored_settings_in_place(self, instance: Scenario, settings: ScenarioSettings) -> None:
+        """Apply already-read ``settings`` to ``instance`` without closing it on error."""
+        rule = self.activation_rule(settings)
+        instance.set_activation_rule(rule)
+        instance.set_serves(settings.serves)
         try:
-            trains = instance.stepping_trainers()[0].trainer.trains
-            stored_mode = settings.training_mode
-            if trains and stored_mode is not None and instance.training_mode != stored_mode:
-                try:
-                    instance.set_training_mode(stored_mode)
-                except NotImplementedError as exc:
-                    if mounting:
-                        raise ValueError(
-                            f"scenario {instance.name!r} runs training_mode {stored_mode!r}, and the recipe does not "
-                            f"implement it ({exc}): select a training_mode that the recipe implements first"
-                        ) from exc
-                    logger.warning(
-                        "Scenario %r runs its recipe's training mode %r: the stored mode %r is not supported (%s)",
-                        instance.name,
-                        instance.training_mode,
-                        stored_mode,
-                        exc,
-                    )
-                    stored_mode = None
-            if stored_mode is None and trains and (self.runs_control or created):
-                settings = replace(settings, training_mode=instance.training_mode)
-                self._storage.write_settings(instance.name, settings)
-            rule = self.activation_rule(instance.name, settings)
-            instance.set_activation_rule(rule)
-            instance.set_serves(settings.serves)
-            try:
-                instance.set_serving_config(settings.serving_config)
-            except ValueError as exc:
-                logger.warning(
-                    "Scenario %r serves with the deployment's values: its stored serving config is refused (%s)",
-                    instance.name,
-                    exc,
-                )
-        except BaseException:
-            instance.close()
-            raise
+            instance.set_serving_config(settings.serving_config)
+        except ValueError as exc:
+            instance.refuse_serving_config(str(exc))
+            logger.error(
+                "Scenario %r keeps its published serving route and queues no new serving work: "
+                "its stored serving config is refused (%s)",
+                instance.name,
+                exc,
+            )
+        try:
+            check_rule_can_activate(rule)
+        except PluginConfigError as exc:
+            logger.warning(
+                "Scenario %r keeps serving, but its activation rule is refused as a new setting: %s",
+                instance.name,
+                exc,
+            )
+            return
         if settings.artifact_evaluation is None and rule.reads_scores():
             logger.warning(
                 "Scenario %r activates no new artifact: its activation reads scores, and it has no artifact_evaluation",
                 instance.name,
             )
 
+    def apply_stored_settings(self, instance: Scenario) -> None:
+        """Apply the stored settings and bind the procedures before publishing a newly built instance.
+
+        A scenario whose rule is ``evaluated`` without ``artifact_evaluation`` loads with a
+        warning: it activates no new artifact. So does a scenario whose rule Reef refuses
+        as a new setting (``check_rule_can_activate``): the scenario keeps serving. A serving config
+        that the runtime now refuses loads with an error in the log: ``Scenario.serving_config_refusal`` records why,
+        control keeps any published route intact and queues no new serving request or model evaluation with deployment
+        defaults, and the stored config stays for a person to change. A stored ``activation`` that Reef
+        now refuses loads with an error in the log: the rule is ``never`` (``ScenarioFactory.own_activation``) until a
+        person sets another one, and the stored value stays.
+        Any other failure closes the instance.
+        """
+        try:
+            settings = self.storage.read_settings(instance.name)
+            self.apply_stored_settings_in_place(instance, settings)
+            if settings.activation is not None:
+                try:
+                    scenario_activation_reference(settings.activation)
+                except PluginConfigError as exc:
+                    logger.error(
+                        "scenario %r activates no new artifact: Reef refuses its stored activation (%s). Set another "
+                        "one with POST /reef/scenarios/%s/update",
+                        instance.name,
+                        exc,
+                        instance.name,
+                    )
+        except BaseException:
+            instance.close()
+            raise
+
     def _resolve(
         self,
         scenario: str,
         start: ItemStart | ModelStart | None,
         serves: bool,
-        recipe: Mapping[str, Any] | None = None,
+        owner: str | None = None,
+        activation: Mapping[str, object] | None = None,
         *,
-        mounting: bool = False,
+        known_existing: bool = False,
     ) -> Scenario:
         with self._lock:
             current = self._scenarios.get(scenario)
         if current is not None:
             self.touch(scenario)
             return current
-        created = not self._scenario_factory.has_registration(scenario)
+        created = False if known_existing else not self.factory.backend_factory.has_registration(scenario)
         if created:
             self.check_creation(scenario)
-        mounted = created and recipe is not None
-        if created and recipe is not None:
-            # Stored before the root, so that the root holds the recipe's default start.
-            self._storage.write_settings(scenario, replace(self._storage.read_settings(scenario), recipe=dict(recipe)))
+            if owner is not None:
+                self.check_owner_change(scenario, scenario, owner)
         self.take_load_slot(scenario)
         try:
+            stored = self.storage.read_settings(scenario)
+            # Without a registration, ``stored`` is of a creation that did not finish.
+            initial = ScenarioSettings(serves=serves, owner=owner, activation=activation) if created else stored
+            if initial != stored:
+                # Stored before the first load, which reads the items of the owner.
+                self.storage.write_settings(scenario, initial)
             try:
-                current = self._scenario_factory.load_or_create(scenario, start)
+                current = self.factory.load_or_create(scenario, start)
             except BaseException:
-                if mounted:
-                    # A recipe that fails the first load is not kept: the scenario loads with no recipe of its own.
-                    self._storage.write_settings(scenario, replace(self._storage.read_settings(scenario), recipe=None))
+                if (
+                    created
+                    and stored != initial
+                    and not self.factory.backend_factory.has_registration(scenario, fresh=True)
+                ):
+                    self.storage.write_settings(scenario, stored)
                 raise
-            if created and not serves:
+            if created and current.snapshot_queries.root_source.empty_weights:
                 # The setting is stored before control can see the instance, so control never asks for its engine.
-                self._storage.write_settings(scenario, replace(self._storage.read_settings(scenario), serves=False))
-            self.apply_stored_settings(current, created=created, mounting=mounting)
+                self.storage.write_settings(scenario, replace(self.storage.read_settings(scenario), serves=False))
+            self.apply_stored_settings(current)
         finally:
             with self._lock:
                 self.loading.discard(scenario)
-        trains = current.training_component is not None
+        try:
+            self.bind_loaded_training(current)
+        except BaseException:
+            current.close()
+            raise
         with self._lock:
-            # Scenarios share a deployment only when its training component trains each job from the job's own
-            # start and its runtime serves each scenario its own weights, such as its own adapter.
-            shared = (
-                current.training_component is not None
-                and current.training_component.shares_scenarios
-                and current.runtime is not None
-                and current.runtime.shared_by_training_scenarios
-            )
-            bound_scenario = self._training_scenarios[0] if self._training_scenarios else None
-            if trains and not shared and bound_scenario not in (None, scenario):
-                current.close()
-                raise ReefError(
-                    f"training is already bound to scenario {bound_scenario!r}: a reef process "
-                    f"trains one scenario for its lifetime, so {scenario!r} needs its own stack "
-                    f"(restart this one, or run a second stack on other ports)"
-                )
-            if trains and scenario not in self._training_scenarios:
-                self._training_scenarios.append(scenario)
             self._scenarios[scenario] = current
             self.last_used_at[scenario] = time.monotonic()
         self.lifecycle.scenario_loaded(current)
@@ -768,11 +693,9 @@ class ScenarioRegistry:
 
     def check_creation(self, scenario: str) -> None:
         """Ask admission whether the new ``scenario`` may be created. If admission refuses it, the error propagates."""
-        if isinstance(self._backend_factory, EnumerableRepositoryBackendFactory):
-            registered_count = len(self._backend_factory.list_registrations())
-        else:
-            with self._lock:
-                registered_count = len(self._scenarios)
+        registered_count = (
+            len(self.factory.backend_factory.list_registrations()) if self.admission.needs_registered_count() else 0
+        )
         try:
             self.admission.check_creation(scenario, registered_count=registered_count)
         except ReefError as exc:
@@ -816,79 +739,3 @@ class ScenarioRegistry:
                 )
             with self._lock:
                 self.loading.add(scenario)
-
-
-class CommitFollower:
-    """The loads of newer scenario instances in a process that does not run control, at most one per scenario.
-
-    Control commits in another process, so the instance that this process loaded falls behind the scenario's commit
-    history. ``newer`` starts a load of the newer instance on a thread of its own (``ScenarioRegistry.load_newer``),
-    so the load holds no scenario lock: a request that needs the newest commit waits for the load, and any other
-    request goes on with the loaded instance.
-
-    Values: ``registry`` holds the loaded instances. ``loads`` maps each scenario whose load runs to the load's
-    future; a load leaves it before its future ends. ``threads`` holds the thread of each load until the thread
-    ends, after the close of the replaced instance. ``closed`` is set by ``close``, after which no load starts.
-    """
-
-    def __init__(self, registry: ScenarioRegistry) -> None:
-        self.registry = registry
-        self.lock = Lock()
-        self.loads: dict[str, Future[None]] = {}
-        self.threads: set[Thread] = set()
-        self.closed = False
-
-    def newer(self, current: Scenario) -> Future[None] | None:
-        """The load of the instance of ``current``'s scenario at its newest commit and with its stored recipe: the
-        one that runs, else one that starts now. None when ``current`` is at the newest commit and runs the stored
-        recipe (``ScenarioSettings.recipe``, which control changes without a commit), or after ``close``.
-
-        Call it under the scenario's lock, so that nothing closes ``current`` meanwhile. The future ends when the
-        new instance is in the registry's table, or when ``current`` left the table, and raises the load's error.
-        """
-        history = current.store.history()
-        behind = bool(history) and history[-1].commit_number > current.commit_number
-        if not behind and self.registry.stored_settings(current.name).recipe == current.recipe_setting:
-            return None
-        with self.lock:
-            if self.closed:
-                return None
-            if current.name in self.loads:
-                return self.loads[current.name]
-            load: Future[None] = Future()
-            thread = Thread(target=self.load, args=(current, load), name=f"reef-follow-{current.name}", daemon=True)
-            self.loads[current.name] = load
-            self.threads.add(thread)
-            thread.start()
-            return load
-
-    def load(self, current: Scenario, load: Future[None]) -> None:
-        """Put the newer instance in place of ``current`` and end ``load``. Then close ``current`` once no request
-        holds the scenario's lock."""
-        try:
-            try:
-                replaced = self.registry.load_newer(current)
-            except BaseException as exc:
-                logger.exception("scenario %r: the load of its newest commit failed", current.name)
-                with self.lock:
-                    self.loads.pop(current.name)
-                load.set_exception(exc)
-                return
-            with self.lock:
-                self.loads.pop(current.name)
-            # End the load before the close: a request that waits for the load may hold the scenario's lock.
-            load.set_result(None)
-            if replaced:
-                with self.registry.lock_for(current.name):
-                    self.registry.lifecycle.close_replaced(current)
-        finally:
-            with self.lock:
-                self.threads.discard(current_thread())
-
-    def close(self) -> None:
-        """Start no load any more, and wait for the loads that run."""
-        with self.lock:
-            self.closed = True
-            threads = tuple(self.threads)
-        for thread in threads:
-            thread.join()

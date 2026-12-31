@@ -17,13 +17,14 @@ import copy
 import io
 import logging
 import os
+import re
 import sys
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from reef.execution.sandbox.task_environment import TASK_IMAGES_VARIABLE
+from reef.execution.sandbox.task_environment import E2B_TRIAL_ENVIRONMENT_VARIABLE, TASK_IMAGES_VARIABLE
 from reef.train.slime_backend.facts import option_values
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, loss_family_reference
@@ -67,6 +68,14 @@ def prepare_slime_arguments(
     configure_executors(args, execution, remaining)
     validate_tracking_args(args)
     use_megatron_bridge_first_start_load(args)
+    # Slime can replace an unsupported HF actor with --ref-load before Reef sees its namespace.
+    requested = option_values(remaining, "--load")
+    if (
+        requested
+        and (Path(requested[-1]) / "config.json").is_file()
+        and (not args.load or Path(args.load).resolve() != Path(requested[-1]).resolve())
+    ):
+        raise ValueError("Slime did not select the explicit actor in --load")
     validate_slime_args(args, None)
     # The workers get the Ray cluster's environment, usually this process's; each worker checks its own again
     # (ReefMegatronTrainRayActor.init).
@@ -201,18 +210,20 @@ def validate_tracking_args(args: SlimeArguments) -> None:
 
 
 def use_megatron_bridge_first_start_load(args: SlimeArguments) -> None:
-    """Load the Hugging Face checkpoint on a Megatron Bridge first start, and the save directory after it.
+    """Keep the checkpoint Slime recognized. Supply a fallback for an empty save root.
 
-    ``--load`` always names the persistent save directory. On a first start it
-    has no checkpoint tracker, and Slime's parse normalizes such a ``--load`` to
-    ``ref_load``, ``None`` here; the HF checkpoint is then the source. Without
-    ``--ref-load`` and ``--hf-checkpoint`` the arguments are a deployment's that
-    names no model, and ``--load`` stays.
+    Slime can select an explicit Hugging Face actor even when the KL reference
+    is a different model. Only a first start without such a selection needs
+    the reference or the deployment's Hugging Face model.
     """
     if args.megatron_to_hf_mode != "bridge":
         return
     load = args.load
-    if isinstance(load, str) and load.strip() and (Path(load) / MEGATRON_TRACKER).is_file():
+    if (
+        isinstance(load, str)
+        and load.strip()
+        and ((Path(load) / MEGATRON_TRACKER).is_file() or (Path(load) / "config.json").is_file())
+    ):
         return
     first_start_load = args.ref_load or args.hf_checkpoint
     if not isinstance(first_start_load, str) or not first_start_load.strip():
@@ -220,6 +231,22 @@ def use_megatron_bridge_first_start_load(args: SlimeArguments) -> None:
         return
     args.load = first_start_load
     args.start_rollout_id = 0
+
+
+def set_startup_schedule(args: SlimeArguments, samples: int | None) -> None:
+    """Apply external progress only to the HF actor. Slime reads a native checkpoint first if both exist."""
+    if samples is not None:
+        actor = Path(args.load) if args.load else None
+        if (
+            actor is None
+            or not args.hf_checkpoint
+            or actor.resolve() != Path(args.hf_checkpoint).resolve()
+            or not (actor / "config.json").is_file()
+            or (actor / MEGATRON_TRACKER).is_file()
+            or re.fullmatch(r"iter_\d{7}", actor.name)
+        ):
+            raise ValueError("the startup schedule requires the actor weights from --hf-checkpoint")
+    args.reef_startup_scheduler_samples = samples
 
 
 def check_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_optimizer_state: bool | None) -> bool:
@@ -231,7 +258,11 @@ def check_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_op
     job asks for an optimizer state that the checkpoint does not hold, or the save root holds a checkpoint, after
     which only Slime's first start loads the startup weights.
     """
-    save = Path(args.save)
+    return check_start_in_save_root(Path(args.save), rollout_id, load_optimizer_state)
+
+
+def check_start_in_save_root(save: Path, rollout_id: int | None, load_optimizer_state: bool | None) -> bool:
+    """``check_start_checkpoint`` for the directory of the Megatron checkpoints, ``save``, with no Slime arguments."""
     if rollout_id is None:
         if load_optimizer_state:
             raise ValueError("the startup weights hold no optimizer state; set load_optimizer_state to false or null")
@@ -292,8 +323,15 @@ def stamp_loss_family_reference(args: SlimeArguments, reference: str) -> None:
 #: The credentials of Harbor's cloud task environments, which Ray's actors do not inherit from this process.
 TASK_ENVIRONMENT_CREDENTIALS = ("E2B_API_KEY", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")
 #: The endpoints of a self-hosted service for the ``e2b`` task environment, which Ray's actors do not inherit either,
-#: and the manifest of the prepared images of the job's tasks (``TASK_IMAGES_VARIABLE``).
-TASK_ENVIRONMENT_ENDPOINTS = ("E2B_API_URL", "E2B_SANDBOX_URL", "E2B_DOMAIN", TASK_IMAGES_VARIABLE)
+#: the class of its trial environment (``E2B_TRIAL_ENVIRONMENT_VARIABLE``), and the manifest of the prepared images of
+#: the job's tasks (``TASK_IMAGES_VARIABLE``).
+TASK_ENVIRONMENT_ENDPOINTS = (
+    "E2B_API_URL",
+    "E2B_SANDBOX_URL",
+    "E2B_DOMAIN",
+    E2B_TRIAL_ENVIRONMENT_VARIABLE,
+    TASK_IMAGES_VARIABLE,
+)
 
 
 def job_runtime_env(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -302,8 +340,8 @@ def job_runtime_env(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
     Ray actors are forked from the raylet, whose environment predates the
     service. The workers get ``CUDA_DEVICE_MAX_CONNECTIONS=1`` and
     ``NCCL_NVLS_ENABLE=0`` unless this process sets them, and the service's
-    ``PYTHONPATH``: cookbook loss families resolve inside the workers, so
-    without it the first actor fails to import ``recipes``. A task job's
+    ``PYTHONPATH``: the workers import an algorithm that a job names by its
+    reference, which can live there. A task job's
     Harbor rollouts run in Slime's rollout manager, an actor too, so it gets the
     non-empty credentials of a cloud task environment that this process sets.
     It also gets each ``TASK_ENVIRONMENT_ENDPOINTS`` variable that this process

@@ -1,0 +1,338 @@
+"""``ScenarioReads``: standalone and in-process reads of scenarios, owners, and evaluations."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import subprocess
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from reef.assembly import ScenarioReads, ServiceSettings, build_dispatcher, open_coordination
+from reef.control.scenario.registration import ModelStart
+from reef.core.work.evaluation import item_position
+from reef.plugins.data_store import evaluation_call_item
+from reef.plugins.evaluation import ArtifactEvaluationRequest, EvaluationReads, PolicyModel
+from reef.plugins.work_queue import (
+    EVALUATION_ROLLOUT_KIND_CONTRACT,
+    EVALUATIONS_QUEUE,
+    EvaluationCall,
+    EvaluationCallSummary,
+    EvaluationRollout,
+)
+from reef.protocol.evaluation.scores import RolloutScore
+from reef.storage.data.queries import ItemFilter
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.testing.samples import scenario_samples
+from reef.testing.scenarios import scenario_session
+
+MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
+
+
+def settings(tmp_path: Path, **overrides: object) -> ServiceSettings:
+    values: dict[str, object] = {
+        "agent_record_dir": str(tmp_path / "records"),
+        "artifact_work_dir": str(tmp_path / "work"),
+        "artifact_cache_dir": str(tmp_path / "cache"),
+    }
+    if "artifact_backend" not in overrides:
+        values["artifact_repository"] = str(tmp_path / "artifacts.git")
+    values.update(overrides)
+    return ServiceSettings(**values)
+
+
+@pytest.mark.unit
+def test_a_scenario_reads_its_owner_and_its_stored_evaluations(tmp_path: Path) -> None:
+    deployment = settings(tmp_path)
+    request = ArtifactEvaluationRequest("artifact-1", "weights", {"name": "native"}, task_names=("task",))
+    with scenario_session(deployment, "math", owner="acme") as session:
+        session.evaluations.create(evaluation_id="e1", request=request, owner="worker", created_at=1)
+        session.evaluations.fail("e1", error="failed", finished_at=2)
+    reads = ScenarioReads.open(deployment)
+    try:
+        assert reads.scenario_owner("math") == "acme"
+        # A scenario without settings is its own owner.
+        assert reads.scenario_owner("other") == "other"
+        stored = reads.evaluation("math", "e1")
+        assert stored is not None and (stored.state, stored.request.artifact_id) == ("failed", "artifact-1")
+        assert reads.evaluation("math", "missing") is None
+        # A status query leaves older terminal rows unchanged.
+        with closing(
+            open_coordination("sqlite", agent_record_dir=deployment.agent_record_dir, record_database_url=None)
+        ) as coordination:
+            reader = EvaluationReads(reads, coordination.work_queue, reads.data)
+
+            assert reader.status_json("math", [stored])[0]["progress"] is None
+            assert reader.summaries_json("math")[0]["progress"] is None
+            with reads.evaluation_store("math") as evaluations:
+                assert evaluations.ended_progress(["e1"]) == {}
+            # A later settlement must take precedence over the earlier queue fallback.
+            with scenario_session(deployment, "math", owner="acme") as session:
+                assert session.evaluations.keep_ended_progress("e1", 2, {"total": 1, "scored": 0, "benchmarks": []})
+            assert reader.status_json("math", [stored])[0]["progress"]["total"] == 1
+            assert reader.summaries_json("math")[0]["progress"]["total"] == 1
+        # The data store keeps the items of the owner; the scenario has none yet.
+        assert list(reads.data.query("acme", ItemFilter(kind="record", scenario="math"))) == []
+        assert list(scenario_samples(reads.data, "acme", "math").read([])) == []
+    finally:
+        reads.close()
+
+
+@pytest.mark.integration
+def test_standalone_reader_exports_stored_trajectory_after_reopen(tmp_path: Path) -> None:
+    deployment = settings(tmp_path)
+    request = ArtifactEvaluationRequest("a", "weights", {"name": "native"}, task_names=("add",))
+    with scenario_session(deployment, "math", owner="acme") as session:
+        session.evaluations.create(evaluation_id="eval", request=request, owner="worker", created_at=1)
+    rollout = EvaluationRollout(
+        "math", "eval", "a", "weights", 0, "add", 0, PolicyModel("m"), {"name": "native"}, "docker", {}
+    )
+    call = EvaluationCall(
+        EvaluationCallSummary(0, 0, 1, 0, "/v1/chat/completions", 200, 2.0, 0.5, None, None, "stop", 0),
+        {"model": "m", "messages": [{"role": "user", "content": "Add one"}]},
+        {"choices": [{"message": {"role": "assistant", "content": "Two"}, "finish_reason": "stop"}]},
+    )
+    with closing(ScenarioReads.open(deployment)) as writer:
+        writer.data.create("acme", [evaluation_call_item("math", "a", "eval", call)])
+    with (
+        closing(
+            open_coordination("sqlite", agent_record_dir=deployment.agent_record_dir, record_database_url=None)
+        ) as coordination,
+        closing(ScenarioReads.open(deployment)) as source,
+    ):
+        queue = coordination.work_queue
+        kind = EVALUATION_ROLLOUT_KIND_CONTRACT
+        queue.append(kind.new_work(EVALUATIONS_QUEUE, rollout.item_id(), "math", kind.kind, rollout))
+        reader = EvaluationReads(source, queue, source.data)
+        assert reader.trajectories_json("math", "missing", 0, 0) is None
+        (trajectory,) = reader.trajectories_json("math", "eval", 0, 0)
+        assert trajectory["extra"]["reef"]["records"][0]["agent_record_id"] == "eval:0:0:1:0"
+
+
+@pytest.mark.unit
+def test_the_status_of_a_running_evaluation_reads_only_the_rollouts_that_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deployment = settings(tmp_path)
+    request = ArtifactEvaluationRequest(
+        "artifact-1", "weights", {"name": "native"}, task_names=("a", "b"), rollouts_per_task=2
+    )
+    with scenario_session(deployment, "math", owner="acme") as session:
+        session.evaluations.create(evaluation_id="e1", request=request, owner="worker", created_at=1)
+        stored = session.evaluations.read("e1")
+    with (
+        closing(
+            open_coordination("sqlite", agent_record_dir=deployment.agent_record_dir, record_database_url=None)
+        ) as coordination,
+        closing(ScenarioReads.open(deployment)) as reads,
+    ):
+        queue = coordination.work_queue
+        kind = EVALUATION_ROLLOUT_KIND_CONTRACT
+
+        def add(task_index: int, repeat: int) -> None:
+            name = request.task_names[task_index]
+            rollout = EvaluationRollout(
+                "math",
+                "e1",
+                "artifact-1",
+                "weights",
+                task_index,
+                name,
+                repeat,
+                PolicyModel("m"),
+                {"name": "native"},
+                "docker",
+                {},
+            )
+            queue.append(kind.new_work(EVALUATIONS_QUEUE, rollout.item_id(), "math", kind.kind, rollout))
+
+        # The rollouts enter the queue out of their order.
+        for position in ((1, 0), (0, 1), (0, 0)):
+            add(*position)
+        reader = EvaluationReads(reads, queue, reads.data)
+        whole_reads: list[str] = []
+        items = queue.items
+        monkeypatch.setattr(
+            queue, "items", lambda *args, **kwargs: whole_reads.append(args[0]) or items(*args, **kwargs)
+        )
+
+        def progress(*, reads_all: bool = False) -> dict:
+            before = len(whole_reads)
+            (status,) = reader.status_json("math", [stored])
+            assert (len(whole_reads) > before) == reads_all
+            assert reader.running_rollouts("e1", "math") == reader.rollouts("e1", "math", payload=False)
+            return status["progress"]
+
+        assert (progress()["ended"], progress()["running"]) == (0, 0)
+        taken = queue.take(EVALUATIONS_QUEUE, "worker", [kind.kind])
+        assert progress()["running"] == 1
+        queue.finish(EVALUATIONS_QUEUE, taken.id, "worker", {"score": RolloutScore(1.0).to_json()})
+        assert (progress()["ended"], progress()["running"], progress()["mean_score"]) == (1, 0, 1.0)
+        # A rollout that comes later takes its place in the order.
+        add(1, 1)
+        assert progress()["ended"] == 1
+        assert [item_position(item.id)[1:] for item in reader.running_rollouts("e1", "math")] == [
+            (0, 0),
+            (0, 1),
+            (1, 0),
+            (1, 1),
+        ]
+        # A removed rollout changes no other one: the reader counts them and reads them all again.
+        cursors: list[int] = []
+        prefix_changes = queue.prefix_changes
+        monkeypatch.setattr(
+            queue,
+            "prefix_changes",
+            lambda name, after, **kwargs: cursors.append(after) or prefix_changes(name, after, **kwargs),
+        )
+        rollouts = reader.rollouts
+
+        def changed_before_the_whole_read(*args, **kwargs):
+            # A rollout changes after the reader read the changes and before the whole read.
+            queue.write_metadata(EVALUATIONS_QUEUE, rollout_ids[0], "note", 1)
+            return rollouts(*args, **kwargs)
+
+        rollout_ids = [item.id for item in reader.running_rollouts("e1", "math")]
+        assert queue.maintenance.delete_final(finished_before=float("inf")) == 1
+        monkeypatch.setattr(reader, "rollouts", changed_before_the_whole_read)
+        assert len(reader.running_rollouts("e1", "math")) == 3
+        monkeypatch.setattr(reader, "rollouts", rollouts)
+        assert progress()["ended"] == 0
+        # The whole read gives no cursor: a queue can read it in pages, one after the other. The next read goes on
+        # after the changes that the reader read before it.
+        assert cursors[-2] == cursors[-3]
+
+
+@pytest.mark.unit
+def test_status_does_not_mix_progress_from_two_ends_of_an_evaluation(tmp_path: Path) -> None:
+    deployment = settings(tmp_path)
+    request = ArtifactEvaluationRequest("artifact-1", "weights", {"name": "native"}, task_names=("task",))
+    with scenario_session(deployment, "math", owner="acme") as session:
+        store = session.evaluations
+        store.create(evaluation_id="e1", request=request, owner="worker", created_at=1)
+        first = store.fail("e1", error="first", finished_at=2)
+        store.reopen("e1")
+        second = store.fail("e1", error="second", finished_at=3)
+        assert store.keep_ended_progress("e1", 3, {"total": 1, "scored": 0, "benchmarks": []})
+
+    with (
+        closing(
+            open_coordination("sqlite", agent_record_dir=deployment.agent_record_dir, record_database_url=None)
+        ) as coordination,
+        closing(ScenarioReads.open(deployment)) as reads,
+    ):
+        reader = EvaluationReads(reads, coordination.work_queue, reads.data)
+        assert reader.status_json("math", [first])[0]["progress"] is None
+        assert reader.status_json("math", [second])[0]["progress"]["total"] == 1
+
+
+@pytest.mark.integration
+def test_open_lists_registered_scenarios_lazily_without_touching_missing_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    git_lfs = fake_bin / "git-lfs"
+    git_lfs.write_text("#!/bin/sh\nexit 0\n")
+    git_lfs.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+
+    uninitialized = settings(tmp_path / "empty")
+    missing_db = Path(uninitialized.agent_record_dir) / f"{hashlib.sha256(b'missing').hexdigest()}.sqlite3"
+    with closing(ScenarioReads.open(uninitialized)) as reads:
+        assert reads.owns_stores is True
+        assert reads.backend_factory is None
+        assert reads.has_scenario("missing") is False
+        assert reads.list_scenarios() == ()
+        assert reads.backend_factory is not None
+        assert not Path(uninitialized.artifact_repository).exists()
+        assert not missing_db.exists()
+
+    registered = settings(tmp_path / "registered")
+    subprocess.run(["git", "init", "--bare", registered.artifact_repository], check=True, capture_output=True)
+    dispatcher = build_dispatcher(registered, environ={})
+    try:
+        dispatcher.lifecycle.create_scenario("math", ModelStart("reef"))
+    finally:
+        dispatcher.close()
+
+    registered_missing_db = Path(registered.agent_record_dir) / f"{hashlib.sha256(b'missing').hexdigest()}.sqlite3"
+    with closing(ScenarioReads.open(registered)) as reads:
+        assert reads.backend_factory is None
+        assert reads.has_scenario("math") is True
+        assert reads.has_scenario("missing") is False
+        assert reads.list_scenarios() == ("math",)
+        assert not registered_missing_db.exists()
+
+
+@pytest.mark.unit
+def test_from_dispatcher_borrows_stores_and_reads_scenarios(tmp_path: Path) -> None:
+    deployment = settings(tmp_path, artifact_backend={"module": MEMORY_BACKEND, "config": {"label": "memory"}})
+    request = ArtifactEvaluationRequest("artifact-1", "weights", {"name": "native"}, task_names=("task",))
+    missing_db = Path(deployment.agent_record_dir) / f"{hashlib.sha256(b'missing').hexdigest()}.sqlite3"
+    dispatcher = build_dispatcher(deployment, environ={})
+    try:
+        dispatcher.lifecycle.create_scenario("math", ModelStart("reef"))
+        dispatcher.settings.set_scenario_owner("math", "acme")
+        reads = ScenarioReads.from_dispatcher(dispatcher)
+        assert reads.owns_stores is False
+        assert reads.has_scenario("math") is True
+        assert reads.has_scenario("missing") is False
+        assert reads.list_scenarios() == ("math",)
+        assert not missing_db.exists()
+        assert reads.scenario_owner("math") == "acme"
+        with reads.evaluation_store("math") as store:
+            store.create(evaluation_id="e1", request=request, owner="worker", created_at=1)
+        stored = reads.evaluation("math", "e1")
+        assert stored is not None and stored.request.artifact_id == "artifact-1"
+        assert reads.evaluation("math", "missing") is None
+        reads.close()
+        # Closing borrowed reads must leave the live dispatcher and its stores open.
+        assert not dispatcher.lifecycle.local_workers.closed.is_set()
+        assert dispatcher.scenarios.has("math") is True
+        assert dispatcher.storage.read_settings("math").owner == "acme"
+        assert dispatcher.evaluation_reads.get("math", "e1") is not None
+        assert list(dispatcher.data.require_store().query("acme", ItemFilter(kind="record", scenario="math"))) == []
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_plain_scenario_reads_requires_open_or_from_dispatcher_to_list(tmp_path: Path) -> None:
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    with closing(ScenarioReads(storage, storage.data)) as reads:
+        assert reads.owns_stores is True
+        with pytest.raises(RuntimeError, match="open\\(settings\\) or from_dispatcher\\(dispatcher\\)"):
+            reads.has_scenario("math")
+        with pytest.raises(RuntimeError, match="open\\(settings\\) or from_dispatcher\\(dispatcher\\)"):
+            reads.list_scenarios()
+
+
+@pytest.mark.unit
+def test_scenario_reads_rejects_mismatched_registry_and_non_bool_ownership(tmp_path: Path) -> None:
+    first = build_dispatcher(
+        settings(tmp_path / "first", artifact_backend={"module": MEMORY_BACKEND, "config": {"label": "first"}}),
+        environ={},
+    )
+    second = build_dispatcher(
+        settings(tmp_path / "second", artifact_backend={"module": MEMORY_BACKEND, "config": {"label": "second"}}),
+        environ={},
+    )
+    try:
+        with pytest.raises(ValueError, match="same scenario registry"):
+            ScenarioReads(
+                first.storage,
+                first.data.require_store(),
+                owns_stores=False,
+                directory=first.scenarios,
+                dispatcher_settings=second.settings,
+            )
+        with pytest.raises(TypeError, match="owns_stores must be a boolean"):
+            ScenarioReads(first.storage, first.data.require_store(), owns_stores="no")  # type: ignore[arg-type]
+    finally:
+        first.close()
+        second.close()

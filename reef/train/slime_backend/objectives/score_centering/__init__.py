@@ -15,7 +15,7 @@ approximated as ``rho * p`` with ``rho = (1 - q(head)) / (1 - p(head))`` and
 
 It is not a loss family. ``--score-centering`` (with ``--score-centering-top-k``
 and ``--score-centering-min-tail-mass``) in a job's ``options`` adds the term
-to whatever loss the recipe's family computes. The term must mirror that loss
+to whatever loss the job's family computes. The term must mirror that loss
 (its advantages, weight ``f``, mask and reduction), so the family declares
 ``f`` (:meth:`SlimeAlgorithm.policy_gradient_weight`); a family that declares
 none is refused.
@@ -47,8 +47,8 @@ from dataclasses import dataclass
 from numbers import Integral
 from typing import Any
 
+from reef.protocol.samples import TrajectorySample
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, is_finite_number
-from reef.train.types import TrajectorySample
 
 #: Payload and rollout-data keys of the sampler's top-K: one ``[R, top_k]`` block per sample.
 TOPK_INDICES_KEY = "sampler_topk_indices"
@@ -57,7 +57,7 @@ ROLLOUT_KEYS = (TOPK_INDICES_KEY, TOPK_LOG_PROBS_KEY)
 
 
 @dataclass(frozen=True)
-class ScoreCenteringSettings:
+class ScoreCentering:
     """The term's own settings.
 
     ``top_k`` is the number of sampler log-probs per position the term reads;
@@ -77,11 +77,11 @@ class ScoreCenteringSettings:
             raise ValueError("score centering min_tail_mass must be a number in (0, 1)")
 
 
-def settings_from_args(args: Namespace) -> ScoreCenteringSettings | None:
+def settings_from_args(args: Namespace) -> ScoreCentering | None:
     """The term's settings from the parsed driver arguments, or ``None`` when it is off."""
     if not args.score_centering:
         return None
-    return ScoreCenteringSettings(top_k=args.score_centering_top_k, min_tail_mass=args.score_centering_min_tail_mass)
+    return ScoreCentering(top_k=args.score_centering_top_k, min_tail_mass=args.score_centering_min_tail_mass)
 
 
 def configure_score_centering(args: Namespace, spec: SlimeAlgorithm) -> None:
@@ -136,7 +136,7 @@ __all__ = [
     "ROLLOUT_KEYS",
     "TOPK_INDICES_KEY",
     "TOPK_LOG_PROBS_KEY",
-    "ScoreCenteringSettings",
+    "ScoreCentering",
     "configure_score_centering",
     "sampler_topk_columns",
     "settings_from_args",

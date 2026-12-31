@@ -33,11 +33,13 @@ class PortConflictError(InternalError, RuntimeError):
     """Another process listens on the port of an engine's server."""
 
 
-def node_address_and_port(start_port: int = 15000, consecutive: int = 1) -> tuple[str, int]:
-    """This node's serving address and the first port of a free range of ``consecutive`` ports."""
+def node_address_and_port(
+    start_port: int = 15000, consecutive: int = 1, *, host: str | None = None
+) -> tuple[str, int]:
+    """The explicit or default serving address and the first port of a free range of ``consecutive`` ports."""
     import ray
 
-    address = os.environ.get("REEF_INFERENCE_HOST") or ray.util.get_node_ip_address()
+    address = host if host is not None else os.environ.get("REEF_INFERENCE_HOST") or ray.util.get_node_ip_address()
     address = address.strip("[]")
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
     for port in range(start_port, 65536 - consecutive):
@@ -129,14 +131,15 @@ def local_gpu_id(physical_gpu: int) -> int:
 def wait_ready(url: str, process: Any, timeout: float, *, path: str = "/health_generate") -> None:
     """Poll ``url + path`` until it answers 200, the process dies, or ``timeout`` seconds pass."""
     deadline = time.monotonic() + timeout
-    while process.is_alive() and time.monotonic() < deadline:
-        try:
-            response = requests.get(url + path, timeout=5)
-            if response.status_code == 200:
-                return
-        except requests.RequestException:
-            pass
-        time.sleep(1)
+    with requests.Session() as session:
+        while process.is_alive() and time.monotonic() < deadline:
+            try:
+                response = session.get(url + path, timeout=5)
+                if response.status_code == 200:
+                    return
+            except requests.RequestException:
+                pass
+            time.sleep(1)
     raise RuntimeError(f"inference process did not become ready at {url}")
 
 
@@ -168,11 +171,19 @@ class EngineGroup(ABC):
     port_ranges: dict[int, tuple[str, range]]
 
     @abstractmethod
+    def launch_actor(self, index: int) -> Any:
+        """Start the actor of engine ``index`` on the placement reserved for it, and return the actor."""
+
     def start_engines(self, cursors: dict[str, int]) -> dict[int, Any]:
         """Launch an actor for every empty slot; return each new slot's pending ``init`` call.
 
-        ``cursors`` holds the next port to probe on each host.
+        ``cursors`` holds the next port to probe on each host, so the engines of one deployment never take the same
+        ports.
         """
+        created = [index for index, engine in enumerate(self.all_engines) if engine is None]
+        for index in created:
+            self.all_engines[index] = self.launch_actor(index)
+        return self.init_engines(created, cursors)
 
     @abstractmethod
     def init_engines(self, slots: list[int], cursors: dict[str, int]) -> dict[int, Any]:
@@ -181,6 +192,12 @@ class EngineGroup(ABC):
         Returns:
             The pending ``init`` call of each slot in ``slots``.
         """
+
+    def recover(self) -> None:
+        """Relaunch the dead engines, and wait until they serve."""
+        startup = EngineStartup()
+        startup.start(self)
+        startup.wait()
 
 
 class EngineStartup:

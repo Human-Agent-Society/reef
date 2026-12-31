@@ -37,13 +37,14 @@ engine served it and Reef recorded it, but the trainer could not hold it,
 so it stays evaluation-only.
 """
 
+import http.client
 import json
 import logging
 import re
 import statistics
 import threading
 import time
-import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from abc import ABC, abstractmethod
@@ -109,6 +110,41 @@ class ScoreScale:
         return max(-SCORE_CAP, min(SCORE_CAP, clipped / scale))
 
 
+class TurnRecord(TypedDict):
+    """A successfully served turn linked to its receipt and simulated week.
+
+    ``decision`` is the company-changing call the turn made, or ``None`` when it only read. ``finish_reason`` is that
+    of the chat completion, or ``None`` when it gives none.
+    """
+
+    receipt: str
+    tokens: int
+    week: int
+    decision: str | None
+    finish_reason: str | None
+
+
+#: The finish reasons of a chat completion with which a reply does not train: its token limit, an abort of the engine,
+#: a filter, an error. The recipe leaves such a turn out (``recipe/src/replies.py``).
+UNTRAINED_FINISH_REASONS = frozenset({"length", "abort", "content_filter", "error"})
+
+
+def turn_trains(turn: TurnRecord, max_tokens: int) -> bool:
+    """Whether ``turn`` is reported and trains: a decision whose reply ended normally, of at most ``max_tokens`` tokens
+    when that is above 0."""
+    return (
+        turn["decision"] is not None
+        and turn["finish_reason"] not in UNTRAINED_FINISH_REASONS
+        and (not max_tokens or turn["tokens"] <= max_tokens)
+    )
+
+
+def turn_finish_reason(turn: dict) -> str | None:
+    """The finish reason of a captured turn's first choice, or ``None`` when its response gives none."""
+    choices = (turn.get("response") or {}).get("choices") or []
+    return choices[0].get("finish_reason") if choices else None
+
+
 def post_week_reports(
     client: ReefClient,
     scenario: str,
@@ -121,26 +157,26 @@ def post_week_reports(
     value_end: float,
     credit: float,
     score: float,
-    turns: Sequence[tuple[str, int, str | None]],
+    turns: Sequence[TurnRecord],
     max_tokens: int = 0,
 ) -> list[dict]:
     """Report one finished week against the receipts of its decision turns.
 
-    ``turns`` are ``(receipt, tokens, decision)`` triples in call order, the
-    decision being the company-changing call the turn made or ``None`` when
-    it only read; ``score`` is the scaled ``credit`` and is what Reef trains
+    ``turns`` are the week's turns in call order. The ones that train
+    (``turn_trains``) are reported; ``score`` is the scaled ``credit`` and is what Reef trains
     on, the rest travels along for the record.
     """
-    decisions = sum(1 for receipt, tokens, decision in turns if decision is not None)
+    decisions = sum(1 for turn in turns if turn["decision"] is not None)
     feedback = (
         f"ceobench week {week} (from day {day}): credit {credit:.4f}, score {score:.2f};"
         f" value {value_start:.0f} -> {value_end:.0f} (cash {cash_start:.0f} -> {cash_end:.0f})"
         f" over {decisions} decision turns of {len(turns)}"
     )
     posted = []
-    for index, (receipt, tokens, decision) in enumerate(turns):
-        if decision is None or (max_tokens and tokens > max_tokens):
+    for index, turn in enumerate(turns):
+        if not turn_trains(turn, max_tokens):
             continue
+        receipt = turn["receipt"]
         payload = {
             # A report id derived from the receipt makes a duplicate post a
             # no-op on Reef's side, not a second report about the same turn.
@@ -157,7 +193,7 @@ def post_week_reports(
                     "value_start": value_start,
                     "value_end": value_end,
                     "credit": credit,
-                    "decision": decision,
+                    "decision": turn["decision"],
                     "turn": index,
                     "turns": len(turns),
                     "decisions": decisions,
@@ -242,16 +278,7 @@ class WeekRecord:
     """The opening state and captured decision turns of one simulated week."""
 
     start: WeekStart
-    turns: list[tuple[str, int, str | None]] = field(default_factory=list)
-
-
-class TurnRecord(TypedDict):
-    """A successfully served turn linked to its receipt and simulated week."""
-
-    receipt: str
-    tokens: int
-    week: int
-    decision: str | None
+    turns: list[TurnRecord] = field(default_factory=list)
 
 
 def dashboards(content: str) -> list[WeekStart]:
@@ -373,9 +400,10 @@ class WeekRecords:
                 "tokens": turn_tokens(turn),
                 "week": week,
                 "decision": turn_decision(turn, self.scripts),
+                "finish_reason": turn_finish_reason(turn),
             }
             self.turns.append(record)
-            self.weeks[week].turns.append((record["receipt"], record["tokens"], record["decision"]))
+            self.weeks[week].turns.append(record)
             records.append(record)
         return records
 
@@ -447,7 +475,7 @@ class WeekRecords:
                     "credit": closing[2],
                     "score": self.scores.get(week),
                     "turns": len(entry.turns),
-                    "decisions": sum(1 for receipt, tokens, decision in entry.turns if decision is not None),
+                    "decisions": sum(1 for turn in entry.turns if turn["decision"] is not None),
                     "reported": week in self.posted,
                 }
             )
@@ -455,7 +483,7 @@ class WeekRecords:
 
 
 class TrainingStepCount(ABC):
-    """Where the pacer reads how many training steps the scenario has committed."""
+    """Where the pacer reads how many training steps the scenario has made whose versions served."""
 
     @abstractmethod
     def training_steps(self) -> int | None:
@@ -463,35 +491,48 @@ class TrainingStepCount(ABC):
 
 
 class ScenarioStatus(TrainingStepCount):
-    """The scenario's step on the Reef server status.
+    """The trained versions of the scenario that served, on the Reef server.
 
-    The run activates nothing and sets no training start, so each commit of the scenario is a training step.
+    Each job of the recipe is one training step and makes one version. The version serves once the recipe's next
+    round proposed it, so the count grows then and not when the job ends.
     """
 
     def __init__(self, service_url: str, scenario: str, token: str) -> None:
-        self.url = f"{service_url}/reef/status"
-        self.scenario = scenario
+        self.url = f"{service_url}/reef/scenarios/{urllib.parse.quote(scenario, safe='')}"
         self.token = token
 
-    def training_steps(self) -> int | None:
-        request = urllib.request.Request(self.url, headers={"Authorization": f"Bearer {self.token}"})
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                payload = json.loads(response.read())
-        except (urllib.error.URLError, TimeoutError, ValueError):
+    def read(self, path: str) -> dict:
+        """The JSON answer of ``path`` of the scenario."""
+        request = urllib.request.Request(f"{self.url}/{path}", headers={"Authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read())
+
+    def served_steps(self) -> int | None:
+        """The count, or ``None`` while the engines do not answer with the active version. The errors of ``urllib``
+        when the service does not answer."""
+        artifacts = self.read("artifacts")["artifacts"]
+        status = self.read("inference/status")
+        active = [row["artifact_id"] for row in artifacts if row["active"]]
+        if status["state"] != "ready" or status["artifact_id"] not in active:
             return None
-        scenario = payload["scenarios"].get(self.scenario)
-        return 0 if scenario is None else int(scenario["commit_number"])
+        return sum(1 for row in artifacts if row["operation"] == "training" and row["activated"])
+
+    def training_steps(self) -> int | None:
+        try:
+            return self.served_steps()
+        except (OSError, http.client.HTTPException, ValueError):  # no answer, or one that broke off
+            return None
 
 
 class TrainingPacer:
     """Hold the game until the trainer has consumed the turns reported so far.
 
     The reported turns fill batches of ``batch_size``; each full batch must
-    have produced one training step. ``wait`` blocks until the scenario
-    has that many steps beyond the count at rollout start, or the timeout
-    passes, in which case the shortfall is forgiven so later weeks do not
-    wait for a batch the recipe declined.
+    have produced one training step, whose version serves. ``wait`` blocks
+    until the scenario has that many steps beyond the count at rollout start,
+    or the timeout passes, in which case the shortfall is forgiven so later
+    weeks do not wait for a batch the recipe declined or whose job failed.
+    The first ``wait`` also waits until the engines answer.
     """
 
     def __init__(self, batch_size: int, timeout_s: float, steps: TrainingStepCount, logger: logging.Logger) -> None:
@@ -510,17 +551,25 @@ class TrainingPacer:
         """Block until the trainer caught up; return the seconds spent waiting."""
         started = time.time()
         with self.lock:
-            if self.base is None:
-                self.base = self.steps.training_steps() or 0
+            while self.base is None:
+                self.base = self.steps.training_steps()
+                if self.base is None:
+                    if time.time() - started >= self.timeout_s:
+                        self.base = 0
+                    else:
+                        time.sleep(PACE_POLL_S)
             expected = self.expected_steps(posted_turns)
+            observed = 0
             while True:
-                observed = (self.steps.training_steps() or 0) - self.base
+                count = self.steps.training_steps()
+                if count is not None:
+                    observed = count - self.base
                 if observed >= expected:
                     break
                 if time.time() - started >= self.timeout_s:
                     self.forgiven += expected - observed
                     self.logger.warning(
-                        "week %d: trainer committed %d of %d expected steps after %.0fs; going on",
+                        "week %d: %d of %d expected training steps serve after %.0fs; going on",
                         week,
                         observed,
                         expected,

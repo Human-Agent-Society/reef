@@ -17,21 +17,3 @@
   through the actor's backups), the teacher of a worker process, and the
   forward-only pass over every sample's teacher sequence.
 """
-
-from reef.train.slime_backend.objectives.distill.algorithm import (
-    DIVERGENCES,
-    TEACHER_BATCH_KEYS,
-    TEACHER_SOURCES,
-    DistillAlgorithm,
-    DistillAlgorithmSettings,
-    settings_from_args,
-)
-
-__all__ = [
-    "DIVERGENCES",
-    "TEACHER_BATCH_KEYS",
-    "TEACHER_SOURCES",
-    "DistillAlgorithm",
-    "DistillAlgorithmSettings",
-    "settings_from_args",
-]

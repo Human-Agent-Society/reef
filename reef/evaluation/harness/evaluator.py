@@ -2,7 +2,7 @@
 
 :class:`HarnessTaskEvaluator` renders a tree with the served model
 binding, runs each task as a run in a worker pool, and scores it with
-the deployment's :class:`TaskScorer` (``evolution.evaluation.scorer``).
+the job's :class:`TaskScorer`.
 It is the harness tree runner of ``RolloutRunner``: :meth:`HarnessTaskEvaluator.run_rollouts`
 runs ``RolloutRequest`` values without the cache.
 :meth:`HarnessTaskEvaluator.runs` scores any tree on any tasks, for a
@@ -19,41 +19,32 @@ import hashlib
 import json
 import math
 import tarfile
-import urllib.parse
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from reef.core.evaluation import (
-    EVALUATION_SIDES,
-    CandidateEvaluator,
-    EvaluationResult,
-    PolicyHarness,
-    PolicyModel,
-    RolloutRequest,
-    RolloutRunner,
-    RolloutScore,
-    RolloutScores,
-    UpdateCandidate,
-)
+from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest, RolloutRunner
+from reef.core.evaluation.selection import CandidateEvaluator, EvaluationResult, UpdateCandidate
 from reef.evaluation.harness.history import History, RunRecord
-from reef.evaluation.harness.runner import EvaluationWorkerPool, TaskEvaluationWorker, TaskRun
+from reef.evaluation.harness.runner import BatchRuns, EvaluationWorkerPool, TaskEvaluationWorker, TaskRun
 from reef.evaluation.harness.scoring import ScoredRun, TaskScorer
-from reef.execution.executor import WorkerSpec
+from reef.execution.executor.base import WorkerSpec
 from reef.execution.executor.config import ExecutorSelection
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.execution.sandbox.process import ProgramExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.harness.harbor.agent import can_run_in_task_container
-from reef.harness.runs.model_binding import ModelBinding, ModelBindings
+from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.run import TrajectoryKeepError
 from reef.harness.runs.trajectory import sum_agents
-from reef.harness.tree import HarnessTree, TreePatch, render_tree
 from reef.harness.tree.checks import clip_record_text
-from reef.storage.data.tasks import files_digest
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.protocol.evaluation.selection import EVALUATION_SIDES
+from reef.storage.data.local_tasks import files_digest
 
 #: How many candidate runs an evaluation summarizes, and how much of each text it keeps: a summary for the
 #: pages, never the traffic.
@@ -147,20 +138,6 @@ class HarnessCandidateEvaluator(CandidateEvaluator, ABC):
         """The scores of ``candidate`` on the named ``sides``, from ``EVALUATION_SIDES``."""
 
 
-#: The hosts that name the Reef host only from the Reef host itself.
-LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
-
-
-def container_binding(binding: ModelBinding, agent_host: str) -> ModelBinding:
-    """``binding`` as a task's container reaches it: ``agent_host`` in place of a loopback host of its base URL,
-    the port and path kept. A base URL with any other host is reachable as it is and stays."""
-    parts = urllib.parse.urlsplit(binding.base_url)
-    if parts.hostname not in LOOPBACK_HOSTS:
-        return binding
-    netloc = agent_host if parts.port is None else f"{agent_host}:{parts.port}"
-    return replace(binding, base_url=urllib.parse.urlunsplit(parts._replace(netloc=netloc)))
-
-
 class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
     """Score harness trees on tasks by running runs, reusing the scores that the history holds.
 
@@ -171,11 +148,7 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
     run; ``binary_setting`` is the deployment's ``harness.binary``, which
     the evaluation context names, and ``executor_setting`` is the run
     executor's configuration as canonical JSON text, which the context
-    digests. ``task_directories`` says that every task is a Harbor task
-    directory. An adapter whose command takes the task as text then plays
-    each task in the task's own container (``task_containers``), and the
-    served model's base URL there names ``agent_host``, the address at which
-    the container reaches Reef. The evaluator owns the worker pool, so the
+    digests. The evaluator owns the worker pool, so the
     caller must :meth:`close` it.
     """
 
@@ -196,20 +169,9 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         worker_selection: ExecutorSelection,
         worker_requirements: ExecutionRequirements,
         history: History,
-        task_directories: bool,
-        agent_host: str = "host.docker.internal",
     ) -> None:
         if task_repeats < 1:
             raise ValueError("task_repeats must be at least 1")
-        self.task_directories = task_directories
-        self.task_containers = task_directories and not descriptor.takes_task_directory
-        if self.task_containers and not can_run_in_task_container(descriptor):
-            raise ValueError(
-                f"adapter {descriptor.name!r} cannot play a Harbor task directory: it needs an npm, uv or git install"
-            )
-        if not agent_host:
-            raise ValueError("agent_host must name the address at which a task container reaches Reef")
-        self.agent_host = agent_host
         self.descriptor = descriptor
         self.scorer_name = scorer_name
         self.binary_setting = binary_setting
@@ -223,6 +185,8 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         models.served.config_overlays(descriptor)
         #: The served binding renders into each tree, and scorers receive all of them.
         self.models = models
+        # These workers may run on another host, where a path of this host means nothing.
+        is_remote = worker_selection.settings.backend not in ("uni", "mp")
         self.worker_pool = EvaluationWorkerPool(
             worker_selection,
             worker_requirements,
@@ -236,14 +200,21 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
                     executor,
                     forbid_residue,
                     worker_selection.settings.backend != "uni",
-                    worker_selection.settings.backend not in ("uni", "mp"),
-                    self.task_containers,
+                    is_remote,
                 ),
             ),
         )
 
     def close(self) -> None:
         self.worker_pool.close()
+
+    def can_run(self) -> bool:
+        """Whether this evaluator can still run: its worker pool can (``EvaluationWorkerPool.can_run``).
+
+        A pool that a run worker or a start failure retired never restarts itself, so the caller replaces the
+        evaluator, and the backend that owns it, for the next job.
+        """
+        return self.worker_pool.can_run()
 
     def context(self) -> EvaluationContext:
         """The evaluation context of the current models."""
@@ -265,12 +236,8 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         return PolicyModel(self.models.served.model)
 
     def render(self, tree: HarnessTree) -> dict[str, str]:
-        """``tree``'s files for one run, pointed at the served model: through ``agent_host`` in a task's
-        container, which cannot reach the Reef host's loopback by its own name."""
-        served = self.models.served
-        if self.task_containers:
-            served = container_binding(served, self.agent_host)
-        return render_tree(tree, self.descriptor, served.config_overlays(self.descriptor))
+        """``tree``'s files for one run, pointed at the served model."""
+        return render_tree(tree, self.descriptor, self.models.served.config_overlays(self.descriptor))
 
     def policy_harness(self, tree: HarnessTree) -> PolicyHarness:
         """``tree`` as a run request's harness: this adapter, with ``tree``'s rendered files as its plugin."""
@@ -280,9 +247,23 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         """Run and score one run of each request in the worker pool, in request order, without the cache.
 
         Raise ``ValueError`` before any task runs when a request names
+        another adapter than this one, or another model than the served one.
+        Raise the first error of a run that raised, after every run has finished.
+        """
+        return self.run_batch(requests).scored()
+
+    def run_batch(self, requests: Sequence[RolloutRequest]) -> BatchRuns:
+        """Run and score one run of each request in the worker pool, without the cache, and return the batch: the
+        runs that finished, by the position of their request, and the first error of a run that raised.
+
+        Raise ``ValueError`` before any task runs when a request names
         another adapter than this one, or another model than the served one. A
         remote worker returns the kept record as an archive; it is extracted
-        here into the request's ``record_dir``.
+        here into the request's ``record_dir``. A run whose archive does not
+        extract does not finish: the other runs still finish, and the first
+        such failure is the batch error when no run raised. When a run
+        raised, that error stays the batch error and the extraction failure
+        is a note on it.
         """
         served = self.policy_model
         for request in requests:
@@ -293,12 +274,27 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
             if request.model != served:
                 raise ValueError(f"this runner serves {served}, not {request.model}")
         runs = [TaskRun(dict(request.harness.plugin), request.task, request.record_dir) for request in requests]
-        scored = self.worker_pool.run(runs, self.models)
-        for run, result in zip(runs, scored, strict=True):
+        batch = self.worker_pool.run_batch(runs, self.models)
+        finished: dict[int, ScoredRun] = {}
+        keep_error: TrajectoryKeepError | None = None
+        for position, result in sorted(batch.finished.items()):
             # A worker returns an archive only for a run that keeps its record.
-            if result.record_archive is not None and run.record_dir is not None:
-                keep_remote_record(result.record_archive, run.record_dir)
-        return scored
+            record_dir = runs[position].record_dir
+            if result.record_archive is not None and record_dir is not None:
+                try:
+                    keep_remote_record(result.record_archive, record_dir)
+                except TrajectoryKeepError as exc:
+                    # This run has no record on disk, so it did not finish; the other runs keep theirs.
+                    if keep_error is None:
+                        keep_error = exc
+                    continue
+            finished[position] = result
+        if keep_error is None:
+            return batch
+        if batch.error is None:
+            return BatchRuns(batch.count, finished, keep_error)
+        batch.error.add_note(f"a finished run's record also failed to extract: {keep_error}")
+        return BatchRuns(batch.count, finished, batch.error)
 
     def rollout_score(self, task_run: ScoredRun) -> RolloutScore:
         return task_run.score
@@ -307,7 +303,7 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         """What identifies a task's content: the digest of a task directory's files, or of a prompt's text."""
         key = self.task_keys.get(task)
         if key is None:
-            if self.task_directories:
+            if self.descriptor.takes_task_directory:
                 key = files_digest(Path(task))
             else:
                 key = hashlib.sha256(task.encode("utf-8")).hexdigest()
@@ -319,8 +315,10 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
 
         Every tree must be a candidate of the history. A request that the
         cache holds takes the cached record. The other requests run as one
-        wave of ``run_rollouts``, in request order, and their records join the
-        history.
+        wave of ``run_batch``, in request order, and their records join the
+        history. When a run of the wave raises, the records of the runs that
+        finished join the history first, and then the first error is raised:
+        a later call takes those records from the cache.
         """
         context = self.context().key()
         checksums = [tree.checksum() for tree, _, _ in requests]
@@ -343,13 +341,14 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
             task_run, record_dir = self.history.new_run()
             task_runs.append(task_run)
             to_run.append(RolloutRequest(harnesses[checksums[index]], self.policy_model, task, record_dir))
-        scored = self.run_rollouts(to_run)
-        for index, task_run, request, result in zip(missing, task_runs, to_run, scored, strict=True):
+        batch = self.run_batch(to_run)
+        for position, result in sorted(batch.finished.items()):
+            index = missing[position]
             record = RunRecord.from_scored(
                 result,
-                run_id=task_run,
+                run_id=task_runs[position],
                 tree=checksums[index],
-                task=request.task,
+                task=to_run[position].task,
                 task_key=keys[index],
                 repeat=requests[index][2],
                 context=context,
@@ -357,20 +356,20 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
             )
             self.history.add_run(record)
             records[index] = record
+        if batch.error is not None:
+            raise batch.error
         return [records[index] for index in range(len(requests))]
+
+    def check_runs(self, tasks: Sequence[str], *, repeats: int) -> None:
+        """Raise what :meth:`runs` would raise for these ``tasks`` and ``repeats`` before its first run: ``ValueError``
+        for ``repeats`` below 1, and the error of a task directory that cannot be read."""
+        require_repeats(repeats)
+        for task in tasks:
+            self.task_key(task)
 
     def runs(self, tree: HarnessTree, tasks: Sequence[str], *, repeats: int, step: int) -> tuple[RunRecord, ...]:
         """``repeats`` run records of ``tree`` on each task, task by task; cached ones are reused."""
         return tuple(self.run(run_requests(tree, tasks, repeats), step=step))
-
-    def runs_to_run(self, tree: HarnessTree, tasks: Sequence[str], *, repeats: int) -> int:
-        """How many of the runs that :meth:`runs` asks for the cache does not hold, so they would run."""
-        context = self.context().key()
-        checksum = tree.checksum()
-        return sum(
-            self.history.cached(checksum, self.task_key(task), repeat, context) is None
-            for _, task, repeat in run_requests(tree, tasks, repeats)
-        )
 
     def run_count(self, candidate: HarnessCandidate, side_count: int) -> int:
         """How many runs :meth:`evaluate` asks for on ``side_count`` sides, cached ones included."""
@@ -453,13 +452,17 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         return EvaluationResult(evaluator="harness_runs", evaluator_version="2", metrics=metrics)
 
 
+def require_repeats(repeats: int) -> None:
+    if repeats < 1:
+        raise ValueError("repeats must be at least 1")
+
+
 def run_requests(tree: HarnessTree, tasks: Sequence[str], repeats: int) -> list[tuple[HarnessTree, str, int]]:
     """The ``(tree, task, repeat)`` requests of ``repeats`` runs of ``tree`` on each task, task by task.
 
     ``ValueError`` when ``repeats`` is below 1.
     """
-    if repeats < 1:
-        raise ValueError("repeats must be at least 1")
+    require_repeats(repeats)
     return [(tree, task, repeat) for task in tasks for repeat in range(repeats)]
 
 
@@ -478,7 +481,6 @@ def keep_remote_record(archive: bytes, record_dir: Path) -> None:
 
 
 __all__ = [
-    "EVALUATION_SIDES",
     "RUN_SUMMARIES",
     "RUN_SUMMARY_CHARS",
     "EvaluationContext",

@@ -1,13 +1,16 @@
-"""The relay a remote sandbox (E2B or Modal) runs so its processes reach one loopback port of the Reef host.
+"""The relay a remote sandbox (E2B or Modal) runs so its processes reach a service through the Reef host.
 
 Uploaded into the sandbox and started as root with the standard library only
 (the sandbox's ``python3``); nothing in Reef imports it. It listens on
-``127.0.0.1:<port>`` inside the sandbox, the port the processes were told
-(the Reef gateway's own, so no URL is rewritten), and on ``0.0.0.0:<tunnel>``,
+``<address>:<port>`` inside the sandbox, the address the processes were told
+(``127.0.0.1`` and the Reef gateway's own port, so no URL is rewritten, or the
+address of a container bridge), and on ``0.0.0.0:<tunnel>``,
 which the provider exposes at a public address. The sandbox cannot reach the Reef host,
 so Reef reaches in: it polls ``GET /next`` for the next request a process
-made and answers it with ``POST /reply/<id>`` pieces, the first carrying the
-status and headers, the last ``end``. A request that Reef took but did not
+made and answers it with one ``POST /reply/<id>``. A ``TunnelPump`` sends a stream of
+binary frames: the first carries the status and headers, the last one ends the answer.
+The bridge of a Harbor run (``reef.harness.harbor.bridge_client``) sends JSON pieces.
+The content type tells the two apart. A request that Reef took but did not
 answer within ``REOFFER_SECONDS`` goes back to ``/next``: the exchange that took
 it can fail before Reef reads it, and Reef ignores a request that it already
 answers. The tunnel refuses a request without
@@ -20,12 +23,18 @@ from __future__ import annotations
 
 import argparse
 import base64
+import io
 import json
 import queue
+import re
+import struct
 import threading
 import time
 import uuid
+from abc import ABC, abstractmethod
 from collections import OrderedDict
+from collections.abc import Mapping
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -35,6 +44,145 @@ POLL_SECONDS = 20.0
 ANSWER_SECONDS = 3600.0
 #: How long a request that ``/next`` gave out can go without a reply piece before ``/next`` gives it out again.
 REOFFER_SECONDS = 60.0
+#: Content type of a reply on ``POST /reply/<id>`` that is a stream of binary frames.
+STREAM_CONTENT_TYPE = "application/x-reef-reply-stream"
+#: Maximum payload size allowed in one binary reply frame (16 MiB).
+MAX_STREAM_FRAME_BYTES = 16 * 1024 * 1024
+CONTENT_LENGTH_DIGITS = re.compile(r"^[0-9]+$")
+
+
+class ReplyReader(ABC):
+    """Decode the binary frames of one ``POST /reply/<id>`` as they arrive, without waiting for its end.
+
+    Values: ``stream`` is the readable HTTP request body stream. ``done`` is True after the body's last byte was read.
+    Purpose: Reef sends each reply chunked, but a proxy in between can send a short one on with its length, so a
+    subclass reads the bytes of each framing and ``Relay.tunnel_handler`` reads the same frames from both.
+    """
+
+    def __init__(self, stream: io.BufferedIOBase) -> None:
+        self.stream = stream
+        self.done = False
+
+    @abstractmethod
+    def read_some(self, max_bytes: int) -> bytes:
+        """At least one and at most ``max_bytes`` bytes of the body, or none after its end. ``EOFError`` when the
+        connection ends first, ``ValueError`` for a malformed framing."""
+
+    def read_exact(self, count: int) -> bytes:
+        parts: list[bytes] = []
+        needed = count
+        while needed > 0:
+            chunk = self.read_some(needed)
+            if not chunk:
+                raise EOFError("truncated binary reply frame")
+            parts.append(chunk)
+            needed -= len(chunk)
+        return b"".join(parts)
+
+    def read_frame(self) -> tuple[bytes, bytes] | None:
+        first = self.read_some(1)
+        if not first:
+            return None
+        rest = self.read_exact(4)
+        tag = first
+        (length,) = struct.unpack("!I", rest)
+        if length > MAX_STREAM_FRAME_BYTES:
+            raise ValueError(f"reply frame exceeds {MAX_STREAM_FRAME_BYTES} bytes")
+        payload = self.read_exact(length) if length else b""
+        return tag, payload
+
+    def finish(self) -> None:
+        while not self.done:
+            if not self.read_some(65536):
+                break
+
+
+class ChunkedReplyReader(ReplyReader):
+    """A reply with ``Transfer-Encoding: chunked``, as Reef sends it.
+
+    Values: ``remaining`` is the unread byte count in the current HTTP chunk. ``done`` is True after the zero-length
+    terminal chunk and its trailers have been read.
+    Purpose: see ``ReplyReader``.
+    """
+
+    def __init__(self, stream: io.BufferedIOBase) -> None:
+        super().__init__(stream)
+        self.remaining = 0
+
+    def read_some(self, max_bytes: int) -> bytes:
+        if self.done or max_bytes <= 0:
+            return b""
+        while self.remaining == 0:
+            size_line = self.stream.readline()
+            if not size_line:
+                raise EOFError("truncated chunked stream header")
+            size_text = size_line.split(b";", 1)[0].strip()
+            size = int(size_text, 16)
+            if size < 0:
+                raise ValueError("negative chunk size")
+            if size == 0:
+                while True:
+                    trailer = self.stream.readline()
+                    if not trailer:
+                        raise EOFError("truncated chunked stream trailer")
+                    if trailer in (b"\r\n", b"\n"):
+                        break
+                self.done = True
+                return b""
+            self.remaining = size
+        chunk = self.stream.read(min(self.remaining, max_bytes))
+        if not chunk:
+            raise EOFError("truncated chunked stream body")
+        self.remaining -= len(chunk)
+        if self.remaining == 0:
+            terminator = self.stream.readline()
+            if terminator not in (b"\r\n", b"\n"):
+                raise ValueError("malformed chunked stream terminator")
+        return chunk
+
+
+class SizedReplyReader(ReplyReader):
+    """A reply with ``Content-Length``, as a proxy sends on a short one that it received whole.
+
+    Values: ``remaining`` is the unread byte count of the body, 0 or more.
+    Purpose: see ``ReplyReader``.
+    """
+
+    def __init__(self, stream: io.BufferedIOBase, length: int) -> None:
+        super().__init__(stream)
+        self.remaining = length
+        self.done = length == 0
+
+    def read_some(self, max_bytes: int) -> bytes:
+        if self.done or max_bytes <= 0:
+            return b""
+        data = self.stream.read(min(self.remaining, max_bytes))
+        if not data:
+            raise EOFError("truncated reply body")
+        self.remaining -= len(data)
+        self.done = self.remaining == 0
+        return data
+
+
+def parse_content_length(headers: Mapping[str, str] | Message) -> int:
+    """Parse a non-negative integer ``Content-Length`` header value, or 0 when absent.
+
+    This relay runs standalone in remote sandboxes with the standard library only, so this helper
+    mirrors ``reef.core.http.wire.parse_content_length`` without importing ``reef``.
+    """
+    if isinstance(headers, Message):
+        values = headers.get_all("Content-Length") or []
+    else:
+        values = [value for key, value in headers.items() if key.lower() == "content-length"]
+    if not values:
+        return 0
+    if len(values) != 1:
+        raise ValueError("multiple Content-Length headers are not allowed")
+    raw = values[0]
+    stripped = raw.strip(" \t")
+    if not CONTENT_LENGTH_DIGITS.fullmatch(stripped):
+        raise ValueError(f"invalid Content-Length: {raw!r}")
+    return int(stripped)
 
 
 class Pending:
@@ -108,9 +256,19 @@ class Relay:
         class Local(BaseHTTPRequestHandler):
             # Chunk framing makes an interrupted answer distinguishable from a complete one.
             protocol_version = "HTTP/1.1"
+            # A reply leaves in two writes or more. With Nagle's algorithm the second one waits for the client's
+            # acknowledgement of the first, which a client that waits for the reply delays by about 40 ms.
+            disable_nagle_algorithm = True
 
             def relay_request(self) -> None:
-                length = int(self.headers.get("Content-Length") or 0)
+                try:
+                    length = parse_content_length(self.headers)
+                except ValueError:
+                    self.close_connection = True
+                    self.send_response(400)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 headers = {name: value for name, value in self.headers.items() if name.lower() != "host"}
                 pending = relay.enqueue(self.command, self.path, headers, self.rfile.read(length) if length else b"")
                 first = None
@@ -121,13 +279,14 @@ class Relay:
                     for name, value in (first.get("headers") or {}).items():
                         if name.lower() not in ("content-length", "transfer-encoding", "connection"):
                             self.send_header(name, value)
-                    chunked = status not in (204, 304)
+                    chunked = status not in (204, 304) and self.command != "HEAD"
                     if chunked:
                         self.send_header("Transfer-Encoding", "chunked")
                     self.end_headers()
                     piece = first
                     while True:
-                        data = base64.b64decode(piece.get("data") or "")
+                        raw_data = piece.get("data")
+                        data = raw_data if isinstance(raw_data, bytes) else base64.b64decode(raw_data or "")
                         if data and chunked:
                             self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
                             self.wfile.flush()
@@ -152,7 +311,19 @@ class Relay:
             def do_GET(self) -> None:
                 self.relay_request()
 
+            def do_HEAD(self) -> None:
+                self.relay_request()
+
             def do_POST(self) -> None:
+                self.relay_request()
+
+            def do_PUT(self) -> None:
+                self.relay_request()
+
+            def do_PATCH(self) -> None:
+                self.relay_request()
+
+            def do_DELETE(self) -> None:
                 self.relay_request()
 
             def log_message(self, format: str, *args: object) -> None:
@@ -165,6 +336,9 @@ class Relay:
 
         class Tunnel(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            # A reply leaves in two writes or more. With Nagle's algorithm the second one waits for the client's
+            # acknowledgement of the first, which a client that waits for the reply delays by about 40 ms.
+            disable_nagle_algorithm = True
 
             def answer(self, status: int, body: bytes = b"") -> None:
                 try:
@@ -199,8 +373,90 @@ class Relay:
                     return
                 self.answer(200, json.dumps(request).encode())
 
+            def handle_stream_reply(self, reader: ReplyReader) -> None:
+                if not self.allowed():
+                    self.close_connection = True
+                    return
+                if not self.path.startswith("/reply/"):
+                    self.close_connection = True
+                    self.answer(404)
+                    return
+                request_id = self.path[len("/reply/") :]
+                with relay.lock:
+                    pending = relay.open.get(request_id)
+                    if pending is None:
+                        self.close_connection = True
+                        status = 410
+                    else:
+                        relay.given.pop(request_id, None)
+                        relay.waiting.pop(request_id, None)
+                        status = 200
+                if status != 200 or pending is None:
+                    self.answer(status)
+                    return
+                finished = False
+                try:
+                    while (record := reader.read_frame()) is not None:
+                        tag, payload = record
+                        if tag == b"H":
+                            head = json.loads(payload.decode("utf-8"))
+                            if not isinstance(head, dict):
+                                raise ValueError("reply head must be a JSON object")
+                            pending.pieces.put(
+                                {
+                                    "status": int(head.get("status") or 502),
+                                    "headers": head.get("headers") or {},
+                                    "data": b"",
+                                    "end": False,
+                                }
+                            )
+                        elif tag == b"D":
+                            if payload:
+                                pending.pieces.put({"data": payload, "end": False})
+                        elif tag == b"E":
+                            pending.pieces.put({"data": b"", "end": True})
+                            finished = True
+                            break
+                        elif tag == b"X":
+                            pending.pieces.put({"data": b"", "end": True, "error": True})
+                            finished = True
+                            break
+                        else:
+                            raise ValueError(f"unknown reply frame tag: {tag!r}")
+                except (EOFError, OSError, ValueError):
+                    finished = False
+                if finished:
+                    try:
+                        reader.finish()
+                    except (EOFError, OSError, ValueError):
+                        self.close_connection = True
+                    self.answer(200)
+                else:
+                    pending.pieces.put({"data": b"", "end": True, "error": True})
+                    self.close_connection = True
+
             def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length") or 0)
+                transfer_encodings = [value.lower() for value in (self.headers.get_all("Transfer-Encoding") or [])]
+                is_chunked = any("chunked" in value for value in transfer_encodings)
+                try:
+                    if is_chunked and self.headers.get_all("Content-Length"):
+                        raise ValueError("a reply has one framing")
+                    length = parse_content_length(self.headers)
+                except ValueError:
+                    self.close_connection = True
+                    self.answer(400)
+                    return
+                content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if content_type == STREAM_CONTENT_TYPE:
+                    # Reef sends a stream chunked, but a proxy can send a short one on with its length.
+                    self.handle_stream_reply(
+                        ChunkedReplyReader(self.rfile) if is_chunked else SizedReplyReader(self.rfile, length)
+                    )
+                    return
+                if is_chunked:
+                    self.close_connection = True
+                    self.answer(415)
+                    return
                 raw = self.rfile.read(length) if length else b""
                 if not self.allowed():
                     return
@@ -244,8 +500,9 @@ class Relay:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--port", type=int, required=True, help="the loopback port the sandbox's processes call; 0 binds a free port"
+        "--port", type=int, required=True, help="the port the sandbox's processes call; 0 binds a free port"
     )
+    parser.add_argument("--address", default="127.0.0.1", help="the sandbox's own address that the processes call")
     parser.add_argument(
         "--tunnel-port", type=int, required=True, help="the port Reef polls from outside; 0 binds a free port"
     )
@@ -253,7 +510,7 @@ def main() -> None:
     parser.add_argument("--tunnel-host", default="0.0.0.0")
     args = parser.parse_args()
     relay = Relay(Path(args.secret_file).read_text(encoding="utf-8").strip())
-    local = ThreadingHTTPServer(("127.0.0.1", args.port), relay.local_handler())
+    local = ThreadingHTTPServer((args.address, args.port), relay.local_handler())
     tunnel = ThreadingHTTPServer((args.tunnel_host, args.tunnel_port), relay.tunnel_handler())
     local.daemon_threads = tunnel.daemon_threads = True
     threading.Thread(target=local.serve_forever, daemon=True).start()

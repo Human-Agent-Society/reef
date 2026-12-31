@@ -16,8 +16,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from reef.core.config import config_value, interpolate_config
+from reef.core.config import interpolate_config
 from reef.core.errors import DeployConfigError
+from reef.core.yaml_loading import MarkedSafeLoader
 
 try:
     import yaml
@@ -61,7 +62,7 @@ def interpolate_environment(config: Mapping[str, Any], config_path: str | Path) 
         details = "\n".join(f"  {name} ({', '.join(locations)})" for name, locations in missing.items())
         raise DeployConfigError(
             f"config {config_path}: missing or empty required environment variables:\n{details}\n"
-            "Set these variables before running reef serve, or override the corresponding config fields."
+            "Set these variables, or give these fields another value."
         )
     return resolved
 
@@ -100,7 +101,7 @@ def _repeated_keys(node: yaml.Node, path: str = "") -> list[str]:
 
 def _load_yaml_document(handle: Any) -> tuple[Any, list[str]]:
     """Load one YAML document as ``yaml.safe_load`` does, also reporting repeated mapping keys."""
-    loader = yaml.SafeLoader(handle)
+    loader = MarkedSafeLoader(handle)
     try:
         node = loader.get_single_node()
         if node is None:
@@ -123,6 +124,8 @@ def load_config(config_path: str | Path, *, interpolate_env: bool = True) -> dic
             config, repeated = _load_yaml_document(handle)
     except yaml.YAMLError as exc:
         raise DeployConfigError(f"config {path} is not valid YAML: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise DeployConfigError(f"config {path} is not a text file: {exc}") from exc
     except OSError as exc:
         raise DeployConfigError(f"cannot read config {path}: {exc.strerror}") from exc
     if config is None:
@@ -141,12 +144,12 @@ COOKBOOK_PACKAGE = "recipes"
 def recipe_source_root(config_path: str | Path) -> Path | None:
     """The directory that the recipe cookbook (``COOKBOOK_PACKAGE``) imports from, found beside the deployment file.
 
-    A scenario mounts a recipe such as ``recipes.tttd.recipe:TTTDRecipe``, whose package is not pip-installed: the
-    ``recipes/`` cookbook ships at the root of the source checkout, beside its ``pyproject.toml`` and above the
-    deployment file that serves it. Walk up from the file to the nearest project root that holds the package and
-    return it, so ``reef serve`` can put it on the import path of every process. A ``recipes`` package below the
-    root, such as the one of the test suite, is not the cookbook. ``None`` when no project root holds it; a mounted
-    class then imports from the installed packages and ``PYTHONPATH`` alone.
+    A deployment file can name a plugin class of the cookbook, whose
+    package is not pip-installed: the ``recipes/`` cookbook ships at the root of the source checkout, beside its
+    ``pyproject.toml`` and above the deployment file that serves it. Walk up from the file to the nearest project
+    root that holds the package and return it, so ``reef serve`` can put it on the import path of every process. A
+    ``recipes`` package below the root, such as the one of the test suite, is not the cookbook. ``None`` when no
+    project root holds it; the class then imports from the installed packages and ``PYTHONPATH`` alone.
     """
     config_dir = Path(config_path).resolve().parent
     for ancestor in (config_dir, *config_dir.parents):
@@ -155,10 +158,4 @@ def recipe_source_root(config_path: str | Path) -> Path | None:
     return None
 
 
-__all__ = [
-    "PROJECT_ROOT",
-    "DeployConfigError",
-    "config_value",
-    "interpolate_config",
-    "load_config",
-]
+__all__ = ["PROJECT_ROOT", "load_config"]

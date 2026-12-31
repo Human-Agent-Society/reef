@@ -1,6 +1,6 @@
 """Read-channel guarantees of the harness routes: the snapshot catalog with each step's evaluation metrics,
 version-addressed pulls, served files that are byte for byte the evaluated source tree rendered for the
-adapter, the source form, and the routes the wrapper used that are gone. Hermetic: tasks run a fake pi
+adapter, and the source form. Hermetic: tasks run a fake pi
 binary through the real adapter path, and the reads go through the real HTTP app."""
 
 from __future__ import annotations
@@ -19,17 +19,19 @@ from tests.api.harness.harness_channel import (
     UPDATE_TIMEOUT_S,
     channel_dispatcher,
     evaluated_step,
-    scored_exchange,
+    request_step,
     served,
 )
 from tests.support.harness_jobs import changed_rules
 from tests.support.harness_render import descriptor_data, write_descriptor
 from tests.support.harness_service import job_backend
 
-from reef.core.evaluation import EvaluationResult, UpdateCandidate
+from reef.core.evaluation.selection import EvaluationResult, UpdateCandidate
 from reef.harness.adapters import get_adapter
-from reef.harness.adapters.descriptor import DescriptorError, load_descriptor
-from reef.harness.tree import HarnessTree, TreePatch, render_tree
+from reef.harness.adapters.descriptor import DescriptorError
+from reef.harness.adapters.descriptor_parser import load_descriptor
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree, TreePatch
 
 TREE_V1 = HarnessTree(changed_rules("marker rules\n"))
 TREE_V2 = HarnessTree(changed_rules("marker marker rules\n"))
@@ -61,7 +63,7 @@ def test_status_reports_a_commit_that_published_no_harness(tmp_path) -> None:
         async with served(channel_dispatcher(tmp_path, ())) as client:
             status = await (await client.get("/reef/status")).json()
             assert status["scenarios"]["delivery"]["last_training_commit"] is None
-            await scored_exchange(client)
+            await request_step(client)
             scenario = await committed_step(client)
             committed = scenario["last_training_commit"]
             # The step's job committed its submission, then its end.
@@ -79,7 +81,7 @@ def test_status_reports_a_commit_that_published_no_harness(tmp_path) -> None:
 def test_status_reports_a_committed_rejection(tmp_path) -> None:
     async def run() -> None:
         async with served(channel_dispatcher(tmp_path, (TreePatch(changed_rules("no help\n")),))) as client:
-            await scored_exchange(client)
+            await request_step(client)
             scenario = await committed_step(client)
             committed = scenario["last_training_commit"]
             assert scenario["commit_number"] == committed["commit_number"] == 2
@@ -110,21 +112,24 @@ def test_adapters_endpoint_lists_bundled_adapters_with_install_pins(tmp_path) ->
 @pytest.mark.unit
 def test_a_published_step_reaches_the_served_files_and_the_catalog(tmp_path) -> None:
     """One evaluated step: the served files are exactly the evaluated tree rendered for the adapter, the source is
-    one query away, and the catalog row repeats the manifest's evaluation."""
+    one query away, and the catalog row repeats the manifest's evaluation. No step translates a line end."""
+    rules = changed_rules("marker win\r\nrules\n")
+    tree = HarnessTree(rules)
 
     async def run() -> None:
-        async with served(channel_dispatcher(tmp_path, PATCHES[:1])) as client:
+        async with served(channel_dispatcher(tmp_path, (TreePatch(rules),))) as client:
             rows = (await (await client.get("/reef/scenarios/delivery/artifacts")).json())["artifacts"]
             current = next(row["artifact_id"] for row in rows if row["active"])
             manifest = await evaluated_step(client)
             assert manifest["artifact_id"] != current
 
             # The served files are exactly the tree the evaluation measured, rendered without a model binding.
-            assert manifest["files"] == render_tree(TREE_V1, PI)
+            assert manifest["files"] == render_tree(tree, PI)
+            assert "marker win\r\nrules" in manifest["files"]["plugin/rules.md"]
             source = await client.get("/reef/harness", params={"form": "source"}, headers=HEADERS)
             assert source.status == 200
             pulled = await source.json()
-            assert pulled["files"] == dict(TREE_V1.files) and pulled["artifact_id"] == manifest["artifact_id"]
+            assert pulled["files"] == dict(tree.files) and pulled["artifact_id"] == manifest["artifact_id"]
             invalid = await client.get("/reef/harness", params={"form": "zip"}, headers=HEADERS)
             assert invalid.status == 400 and "form must be 'rendered', 'source' or 'client'" in await invalid.text()
 
@@ -152,36 +157,19 @@ def test_version_addressed_pull_returns_the_superseded_tree(tmp_path) -> None:
             second = await evaluated_step(client)
             assert first["artifact_id"] != second["artifact_id"]
             response = await client.get("/reef/harness", params={"artifact_id": first["artifact_id"]}, headers=HEADERS)
-            assert response.status == 200 and "x-reef-release-id" not in response.headers
-            manifest = await response.json()
-            assert manifest["artifact_id"] == first["artifact_id"]
-            assert manifest["files"] == render_tree(TREE_V1, PI)
+            assert response.status == 200 and response.headers["x-reef-artifact-id"] == first["artifact_id"]
+            assert await response.json() == first
+            assert first["files"] == render_tree(TREE_V1, PI)
             assert second["files"] == render_tree(TREE_V2, PI)
             source = await client.get(
                 "/reef/harness", params={"artifact_id": first["artifact_id"], "form": "source"}, headers=HEADERS
             )
             assert (await source.json())["files"] == dict(TREE_V1.files)
-            selected = await client.get("/reef/harness", params={"artifact_id": first["artifact_id"]}, headers=HEADERS)
-            assert selected.headers["x-reef-artifact-id"] == first["artifact_id"]
-            assert await selected.json() == first
             catalog = await (await client.get("/reef/harness/artifacts", headers=HEADERS)).json()
             assert [row["artifact_id"] for row in catalog["artifacts"] if row["active"]] == [second["artifact_id"]]
-            assert all("release_id" not in row and "content_id" not in row for row in catalog["artifacts"])
             assert second["parent_artifact_id"] == first["artifact_id"]
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_an_unknown_version_is_a_404_naming_it_and_the_install_route_is_gone(tmp_path) -> None:
-    """A client renders or pulls the tree itself: the route that served the wrapper's install script is gone."""
-
-    async def run() -> None:
-        async with served(channel_dispatcher(tmp_path, ())) as client:
-            response = await client.get("/reef/harness", params={"artifact_id": "no-such-version"}, headers=HEADERS)
-            assert response.status == 404 and "no-such-version" in await response.text()
-            response = await client.get("/reef/harness/install", params={"adapter": "pi"}, headers=HEADERS)
-            assert response.status == 404
+            unknown = await client.get("/reef/harness", params={"artifact_id": "no-such-version"}, headers=HEADERS)
+            assert unknown.status == 404 and "no-such-version" in await unknown.text()
 
     asyncio.run(run())
 
@@ -193,7 +181,7 @@ def test_artifact_reads_stay_responsive_during_evaluation(tmp_path, monkeypatch)
 
     async def run() -> None:
         dispatcher = channel_dispatcher(tmp_path, PATCHES)
-        backend = job_backend(dispatcher.get_or_create_scenario("delivery").trainer, dispatcher=dispatcher)
+        backend = job_backend(dispatcher.lifecycle.registry.get_or_create("delivery").trainer, dispatcher=dispatcher)
         evaluate_candidate = backend.evaluate
 
         def blocked_evaluate(candidate: UpdateCandidate, **options) -> EvaluationResult:
@@ -223,7 +211,8 @@ def test_artifact_reads_stay_responsive_during_evaluation(tmp_path, monkeypatch)
                         read_artifact("/reef/harness"),
                         read_artifact("/reef/harness", first["artifact_id"]),
                     ),
-                    timeout=1.0,
+                    # Less than the time that the blocked evaluation waits for its release.
+                    timeout=UPDATE_TIMEOUT_S / 2,
                 )
                 assert current == pinned == first
                 head = catalog["artifacts"][-1]
@@ -249,23 +238,8 @@ def test_artifact_reads_stay_responsive_during_evaluation(tmp_path, monkeypatch)
 
 
 @pytest.mark.unit
-def test_crlf_content_survives_the_manifest_byte_exact(tmp_path) -> None:
-    """No newline translation ever rewrites served bytes."""
-    crlf = TreePatch(changed_rules("marker win\r\nrules\n"))
-
-    async def run() -> None:
-        async with served(channel_dispatcher(tmp_path, (crlf,))) as client:
-            manifest = await evaluated_step(client)
-            assert "marker win\r\nrules" in manifest["files"]["plugin/rules.md"]
-            source = await (await client.get("/reef/harness", params={"form": "source"}, headers=HEADERS)).json()
-            assert source["files"]["rules.md"] == "marker win\r\nrules\n"
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_a_seeded_recipe_serves_a_fresh_scenario_before_any_step(tmp_path) -> None:
-    """A fresh scenario against a recipe with a seed answers the manifest at once with the seed rendered for the
+def test_a_scenario_that_starts_from_a_tree_serves_it_before_any_step(tmp_path) -> None:
+    """A fresh scenario that starts from a tree answers the manifest at once with the tree rendered for the
     adapter, without a model binding; no step is needed."""
     seed = HarnessTree({"skills/answer-style/SKILL.md": "# seed skill\n"})
     dispatcher = channel_dispatcher(tmp_path, (), seed=seed)
@@ -282,36 +256,6 @@ def test_a_seeded_recipe_serves_a_fresh_scenario_before_any_step(tmp_path) -> No
             assert "pi-agent/models.json" in files and "reef" not in files["pi-agent/models.json"]
             source = await (await client.get("/reef/harness", params={"form": "source"}, headers=HEADERS)).json()
             assert source["files"] == dict(seed.files)
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_record_only_traffic_fires_a_step_and_publishes(tmp_path) -> None:
-    """The report-free policy end to end through the real service: recorded inference traffic alone fills the
-    batch, one step runs on the unscored samples, and the read channel serves the winner."""
-
-    async def run() -> None:
-        async with served(channel_dispatcher(tmp_path, PATCHES[:1], inference_stages=True, job_samples=2)) as client:
-            for prompt in ("first", "second"):
-                response = await client.post(
-                    "/v1/chat/completions", headers=HEADERS, json={"messages": [{"role": "user", "content": prompt}]}
-                )
-                assert response.status == 200
-                await response.read()
-            deadline = asyncio.get_running_loop().time() + UPDATE_TIMEOUT_S
-            while True:
-                response = await client.get("/reef/harness", headers=HEADERS)
-                if response.status == 200:
-                    manifest = await response.json()
-                    assert manifest["evaluation"]["selected"] is True
-                    assert "marker rules" in manifest["files"]["plugin/rules.md"]
-                    break
-                assert response.status == 404
-                await response.read()
-                if asyncio.get_running_loop().time() >= deadline:
-                    pytest.fail("record-driven step did not publish")
-                await asyncio.sleep(UPDATE_POLL_S)
 
     asyncio.run(run())
 

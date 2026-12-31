@@ -14,8 +14,8 @@ from urllib.parse import quote
 from reef.core.errors import ConfigError
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.adapters import get_adapter
-from reef.harness.runs.model_binding import ModelBinding, ModelBindings, writes_model_metadata
-from reef.inference.interfaces import InferenceRuntime
+from reef.harness.runs.model_binding import ModelBinding, ModelBindingError, ModelBindings, writes_model_metadata
+from reef.inference.contracts import InferenceRuntime
 
 
 @dataclass(frozen=True)
@@ -24,9 +24,9 @@ class HarnessModels:
 
     Values: ``runtime`` is the deployment's inference runtime, the model under test, ``None`` when the deployment
     has none; ``model_name`` names its model when the runtime names none. ``adapter`` names the harness adapter, and
-    ``model_metadata`` the configured metadata by model name, which ``served`` binds only for an adapter whose model
-    templates write ``{model_metadata}`` (``writes_model_metadata``). ``named`` are the method's own models
-    (``harness.models``), none named ``served``. ``service_url`` is the base URL at which
+    ``model_metadata`` the configured metadata by model name, which ``served`` binds. For a model without an entry, only
+    an adapter whose model templates write ``{model_metadata}`` (``writes_model_metadata``) reads the endpoint's.
+    ``named`` are the method's own models (``harness.models``), none named ``served``. ``service_url`` is the base URL at which
     this Reef answers inference, ``None`` when a run calls the runtime's own endpoint; ``service_token`` is a bearer
     token that the service accepts, and ``service_component`` names the snapshot component that the harness is when
     the snapshot has several.
@@ -62,13 +62,23 @@ class HarnessModels:
                 "harness evolution requires an inference runtime: set inference.upstream-url "
                 "in the deployment config"
             )
+        descriptor = get_adapter(self.adapter)
+        through_reef = self.service_url is not None and scenario is not None
+        apis = self.runtime.client_apis if through_reef else self.runtime.apis
         try:
-            binding = ModelBinding.from_runtime(self.runtime, model=model or self.model_name)
-        except ValueError as exc:
+            binding = ModelBinding.from_runtime(
+                self.runtime,
+                model=model or self.model_name,
+                descriptor=descriptor if len(apis) > 1 else None,
+                through_reef=through_reef,
+            )
+        except (ValueError, ModelBindingError) as exc:
             raise ConfigError(str(exc)) from exc
-        if writes_model_metadata(get_adapter(self.adapter)):
-            # Only an adapter that writes the metadata needs it; the others start without reading /models.
-            binding = binding.with_metadata(self.model_metadata.get(binding.model))
+        configured = self.model_metadata.get(binding.model)
+        if configured is not None or writes_model_metadata(descriptor):
+            # Configured metadata sets the window that each adapter states. Without it, only an adapter that writes the
+            # metadata needs it; the others start without reading /models.
+            binding = binding.with_metadata(configured)
         if self.service_url is None or scenario is None:
             return binding
         # The name is free form: quoted, so a slash or a space stays one segment.

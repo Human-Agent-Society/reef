@@ -3,7 +3,7 @@
 Deployment/config discovery does not import the SDK. ``launch`` is the deployment definition, and ``settings`` holds
 its settings. ``component`` is the training component that runs each job in process
 (``reef.train.local_jobs.LocalJobComponent``). ``parameters`` parses the job's parameters, and ``objectives/`` holds
-the algorithm classes and resolves a job's algorithm by name. ``signals`` is what the method computes. ``schedule``
+the algorithm classes and resolves a job's algorithm by name. ``schedule``
 is the step schedule that ``preparation`` cuts the job's data into optimizer steps with. ``checkpoints`` is the
 manifest of the checkpoint that a job starts from and saves, and ``rollouts`` runs a task job's rollouts. ``client``
 is the training SDK boundary. ``facts`` is what each backend states from its settings without a client

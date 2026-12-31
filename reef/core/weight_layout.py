@@ -18,29 +18,10 @@ from reef.core.plugins import ConfiguredPlugin
 #: ``"full"`` is a Hugging Face checkpoint of every model weight; ``"adapter"`` is a PEFT adapter directory.
 WeightLayout = Literal["full", "adapter"]
 WEIGHT_LAYOUTS: tuple[WeightLayout, ...] = ("full", "adapter")
+
+
 #: The directory of a snapshot in the ``"adapter"`` layout that holds its PEFT adapter.
 ADAPTER_DIR = "adapter"
-
-
-@dataclass(frozen=True)
-class WeightFiles:
-    """Saved weights as files, for the serving engines to load.
-
-    ``path`` is a directory on the control plane's node. ``layout`` names what
-    it holds: ``"full"`` is a Hugging Face checkpoint of every model weight,
-    and ``"adapter"`` is a PEFT adapter directory. The serving runtimes in
-    ``reef.inference.serving`` make the values from a published snapshot and pass
-    them to ``InferenceBackend.load_weight_files``.
-    """
-
-    path: Path
-    layout: WeightLayout
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.path, Path):
-            raise TypeError("weight files path must be a Path")
-        if self.layout not in WEIGHT_LAYOUTS:
-            raise ValueError(f"weight files layout must be full or adapter, got {self.layout!r}")
 
 
 @dataclass(frozen=True)
@@ -53,7 +34,7 @@ class ArtifactFormat:
     positive LoRA rank, and ``adapter_target_modules`` the non-empty names of
     the modules it adapts in the serving engine's naming (``("all",)`` for
     every linear module); both are set exactly for ``"adapter"``. A training
-    component declares the value (``TrainingComponent.artifact_format``), and
+    backend's facts declare the value (``TrainingBackendFacts.artifact_format``), and
     the serving assembly reads it to configure the engines and to refuse a
     serving runtime that cannot load the snapshots.
     """
@@ -101,6 +82,27 @@ class ArtifactFormat:
         if not isinstance(modules, (list, tuple)):
             raise ValueError("a artifact format's adapter_target_modules is a list of module names")
         return cls(value["layout"], value.get("adapter_rank"), tuple(modules))
+
+
+@dataclass(frozen=True)
+class WeightFiles:
+    """Saved weights as files, for the serving engines to load.
+
+    ``path`` is a directory on the control plane's node. ``layout`` names what
+    it holds: ``"full"`` is a Hugging Face checkpoint of every model weight,
+    and ``"adapter"`` is a PEFT adapter directory. The serving runtimes in
+    ``reef.inference.serving`` make the values from a published snapshot and pass
+    them to ``InferenceBackend.load_weight_files``.
+    """
+
+    path: Path
+    layout: WeightLayout
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.path, Path):
+            raise TypeError("weight files path must be a Path")
+        if self.layout not in WEIGHT_LAYOUTS:
+            raise ValueError(f"weight files layout must be full or adapter, got {self.layout!r}")
 
 
 class ArtifactWeights(ConfiguredPlugin, ABC):

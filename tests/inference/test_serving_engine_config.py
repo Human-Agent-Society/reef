@@ -8,9 +8,10 @@ import sys
 
 import pytest
 
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 from reef.core.weight_layout import ArtifactFormat
 from reef.inference.engines.sglang import config as sglang_config
-from reef.inference.engines.sglang.launch import engine_environment
 from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
 from reef.inference.engines.sglang.service import SGLangInferenceService
 from reef.inference.engines.vllm.config import VLLMSettings
@@ -29,6 +30,7 @@ def engine_input(
     adapter_capacity: int = 1,
     num_gpus: int = 1,
     tensor_parallel_size: int = 1,
+    inference_timeout_s: float = 300,
     environ: dict | None = None,
 ) -> dict:
     return serving_engine_config(
@@ -42,6 +44,7 @@ def engine_input(
         prefix_sharing=prefix_sharing,
         executor="auto",
         executor_options={},
+        inference_timeout_s=inference_timeout_s,
         environ=environ or {},
     )
 
@@ -62,7 +65,7 @@ def test_sglang_input_loads_the_model_with_the_flags_reef_serving_relies_on(monk
     assert "enable_lora" not in config.options
     # An in-place pause keeps in-flight KV across a load, so no prefix is shared.
     assert config.pause_mode == "in_place" and config.options["disable_radix_cache"] is True
-    environment = engine_environment(config)
+    environment = config.engine_environment()
     assert environment[REEF_SGLANG_PLUGIN_ENV] == "1"
     assert environment["SGLANG_PLUGINS"] == "telemetry,reef"
     assert os.environ["SGLANG_PLUGINS"] == "telemetry"
@@ -70,7 +73,7 @@ def test_sglang_input_loads_the_model_with_the_flags_reef_serving_relies_on(monk
 
 def test_sglang_input_enables_reefs_plugin_without_other_plugins(monkeypatch):
     monkeypatch.delenv("SGLANG_PLUGINS", raising=False)
-    assert engine_environment(SGLangInferenceService.from_config(engine_input()).config)["SGLANG_PLUGINS"] == "reef"
+    assert SGLangInferenceService.from_config(engine_input()).config.engine_environment()["SGLANG_PLUGINS"] == "reef"
     assert "SGLANG_PLUGINS" not in os.environ
 
 
@@ -130,7 +133,7 @@ def test_only_sglang_variables_reach_the_engines_on_the_component_host():
 def test_router_options_configure_the_router_and_router_port_binds_it():
     values = engine_input(options={"router-policy": "cache_aware", "router-port": 30000, "context-length": 4096})
     config = SGLangInferenceService.from_config(values).config
-    assert config.router_options == {"policy": "cache_aware"}
+    assert config.router_options["policy"] == "cache_aware"
     assert config.router_port == 30000
     assert config.options["context_length"] == 4096
     assert not [name for name in config.options if name.startswith("router")]
@@ -139,10 +142,26 @@ def test_router_options_configure_the_router_and_router_port_binds_it():
     assert engine_input(options={"router-port": "23000"})["router_port"] == 23000
 
 
+@pytest.mark.parametrize(
+    ("inference_timeout_s", "options", "expected"),
+    [
+        (300, {}, 14400),
+        (14400, {}, 14460),
+        (20000.5, {}, 20061),
+        (20000, {"router-request-timeout-secs": 900}, 900),
+    ],
+)
+def test_the_router_waits_longer_for_a_call_than_reef_unless_the_deployment_sets_its_time(
+    inference_timeout_s, options, expected
+):
+    values = engine_input(options=options, inference_timeout_s=inference_timeout_s)
+    assert values["router_options"]["request_timeout_secs"] == expected
+
+
 def test_another_engine_name_gets_the_sglang_input():
     values = engine_input("my.engines:create", artifact_format=ADAPTER)
     assert values["options"]["enable_lora"] is True
-    assert values["env_vars"] == {} and values["router_options"] == {}
+    assert values["env_vars"] == {} and values["router_options"] == {"request_timeout_secs": 14400}
 
 
 def test_vllm_input_keeps_vllm_option_names_and_the_pause_mode():
@@ -173,7 +192,7 @@ from reef.inference.remote.runtime import serving_engine_config
 from reef.train.component import ArtifactFormat
 values = serving_engine_config('sglang', model_path='model', num_gpus=1, tensor_parallel_size=1, options={},
     artifact_format=ArtifactFormat('adapter', 8, ('all',)), adapter_capacity=1, prefix_sharing=False,
-    executor='auto', executor_options={}, environ={})
+    executor='auto', executor_options={}, inference_timeout_s=300, environ={})
 json.dumps(values)
 assert 'ray' not in sys.modules
 assert {name for name in sys.modules if name.startswith('reef.inference.engines.sglang.')} <= {'reef.inference.engines.sglang.chat'}

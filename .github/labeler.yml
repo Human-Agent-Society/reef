@@ -21,7 +21,6 @@
 "area: examples":
   - changed-files:
       - any-glob-to-any-file: "recipes/*/examples/**"
-      - any-glob-to-any-file: "recipes/basic/**"
 
 "area: harness":
   - changed-files:
@@ -48,7 +47,12 @@
   - changed-files:
       - any-glob-to-any-file:
           - "reef/cli.py"
-          - "reef/api/**"
+          - "reef/control/api/**"
+          - "reef/inference/api/**"
+          - "reef/core/http/**"
+          - "reef/data/**"
+          - "reef/deploy/server/**"
+          - "reef/routing/lifecycle.py"
           - "tests/api/**"
 
 "area: training":

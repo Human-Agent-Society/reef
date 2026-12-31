@@ -1,15 +1,18 @@
 """Agent records and record stores for tests.
 
-``inference``, ``token_inference`` and ``report`` build one record each. ``item_records`` and ``memory_records``
-open the record items of one scenario in a data store.
+``inference``, ``token_inference``, ``report`` and ``recorded_call`` build one record each.
+``item_records`` and ``memory_records`` open the record items of one scenario in a data store.
 """
 
 from __future__ import annotations
 
-from reef.core import AgentRecord, RequestType
-from reef.storage.data.store import DataStore, MemoryDataStore
-from reef.storage.data.tasks import LocalTaskFileStore
+from typing import Any
+
+from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.store import DataStore
 from reef.storage.scenario.record_items import ItemRecordStore
+from reef.storage.sql.data.store import SQLiteDataStore
 
 
 def item_records(data: DataStore, scenario: str = "math", owner: str | None = None) -> ItemRecordStore:
@@ -19,8 +22,8 @@ def item_records(data: DataStore, scenario: str = "math", owner: str | None = No
 
 
 def memory_records(scenario: str = "math", owner: str | None = None) -> ItemRecordStore:
-    """The ``ItemRecordStore`` of ``scenario`` in a new ``MemoryDataStore``."""
-    return item_records(MemoryDataStore(LocalTaskFileStore(None)), scenario, owner)
+    """The ``ItemRecordStore`` of ``scenario`` in a new in-memory ``SQLiteDataStore``."""
+    return item_records(SQLiteDataStore(None, LocalTaskFileStore(None)), scenario, owner)
 
 
 def inference(record_id: str, *, scenario: str = "math", **payload: object) -> AgentRecord:
@@ -51,4 +54,19 @@ def report(
     body = {"score": score, "references": list(references), **payload}
     return AgentRecord.create(
         scenario=scenario, request_type=RequestType.REPORT, payload=body, agent_record_id=record_id
+    )
+
+
+def recorded_call(record: str, task: str | None, *, calls_tool: bool = False, scenario: str = "s") -> AgentRecord:
+    """One recorded model call of ``scenario``: it answers the user prompt ``task``, or a request without a user
+    message for None, and it ends with a reply, or with a tool call when ``calls_tool``."""
+    message: dict[str, Any] = {"role": "assistant", "content": "my answer"}
+    if calls_tool:
+        message["tool_calls"] = [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+    messages = [{"role": "system", "content": "rules"}]
+    if task is not None:
+        messages.append({"role": "user", "content": task})
+    payload = {"messages": messages, "response": {"choices": [{"message": message}]}}
+    return AgentRecord.create(
+        scenario=scenario, request_type=RequestType.INFERENCE, payload=payload, agent_record_id=record, created_at=0.0
     )

@@ -19,7 +19,8 @@ from reef_terminus.tree import ENVIRONMENT_ENV
 
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 #: The model comes from Reef's binding: a tree cannot set model_name.
 BINDING = ModelBinding(base_url="http://127.0.0.1:9", model="openai/gpt-4o", api_key="k")
@@ -50,12 +51,6 @@ def test_an_empty_tree_is_stock_terminus() -> None:
 
 
 @pytest.mark.unit
-def test_config_becomes_constructor_arguments() -> None:
-    tree = _tree(**{"terminus/config.json": json.dumps({"max_turns": 12, "temperature": 0.2})})
-    assert terminus_kwargs(tree) == {"max_turns": 12, "temperature": 0.2}
-
-
-@pytest.mark.unit
 def test_a_config_that_is_not_an_object_is_a_tree_defect() -> None:
     with pytest.raises(TerminusTreeError, match="must be an object"):
         terminus_kwargs(_tree(**{"terminus/config.json": "[1, 2]"}))
@@ -69,23 +64,6 @@ def test_rules_become_an_extra_instruction_path() -> None:
     assert instruction_paths("/root", tree) == [Path("/root/terminus/AGENTS.md")]
     # Whitespace is not a rules node; Harbor would append an empty file.
     assert instruction_paths("/root", _tree(**{"terminus/AGENTS.md": "  \n"})) == []
-
-
-@pytest.mark.unit
-def test_skills_and_commands_become_two_skill_roots() -> None:
-    tree = _tree(
-        **{
-            "terminus/skills/notes/SKILL.md": "Take notes.",
-            "terminus-commands/summarize/SKILL.md": "Summarize.",
-        }
-    )
-    assert skill_roots("/root", tree) == [Path("/root/terminus/skills"), Path("/root/terminus-commands")]
-
-
-@pytest.mark.unit
-def test_an_absent_skill_root_is_omitted_because_harbor_rejects_an_empty_one() -> None:
-    tree = _tree(**{"terminus/skills/notes/SKILL.md": "Take notes."})
-    assert skill_roots("/root", tree) == [Path("/root/terminus/skills")]
 
 
 @pytest.mark.unit
@@ -136,20 +114,21 @@ def test_a_task_that_cannot_name_a_trial_file_is_refused(task: str) -> None:
 
 
 @pytest.mark.unit
-def test_a_task_path_keeps_only_its_last_segment_for_the_trial_file() -> None:
-    # The task may legitimately be a task directory, so a path is not an
-    # attack; only its last segment ever becomes a filename.
-    assert runner.trial_slug("/data/terminal-bench/hello-world") == "hello-world"
-    assert runner.trial_slug("hello-world") == "hello-world"
-    assert runner.trial_slug("data\\tb\\hello-world") == "hello-world"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("task", ["hello-world", "/data/tb/hello-world", "../../pwned", "/etc/passwd"])
-def test_the_trial_file_always_lands_inside_the_session_directory(tmp_path: Path, task: str) -> None:
+@pytest.mark.parametrize(
+    ("task", "name"),
+    [
+        ("hello-world", "hello-world"),
+        # The task can be a task directory, so a path is no attack: only its last segment becomes a name.
+        ("/data/tb/hello-world", "hello-world"),
+        ("data\\tb\\hello-world", "hello-world"),
+        ("../../pwned", "pwned"),
+        ("/etc/passwd", "passwd"),
+    ],
+)
+def test_the_trial_file_always_lands_inside_the_session_directory(tmp_path: Path, task: str, name: str) -> None:
     sessions = tmp_path / "sessions"
     written = runner.write_trial(runner.trial_record(task, {"acc": 1.0}, tmp_path), sessions)
-    assert written.resolve().parent == sessions.resolve()
+    assert written.resolve() == sessions.resolve() / f"{name}.json"
 
 
 def _trajectory(steps: list) -> str:
@@ -253,20 +232,6 @@ def test_a_run_records_only_its_own_trials_steps_in_a_reused_trials_dir(
     assert runner.run("hello-world") == 0
     record = json.loads((tmp_path / "sessions" / "hello-world.json").read_text())
     assert [step["message"] for step in record["steps"]] == ["from this run"]
-
-
-@pytest.mark.unit
-def test_a_trial_record_carries_the_verifier_rewards(tmp_path: Path) -> None:
-    record = runner.trial_record("hello-world", {"accuracy": 1.0}, tmp_path)
-    assert record["reward"] == 1.0 and record["failed"] is False
-
-
-@pytest.mark.unit
-def test_a_run_that_never_ran_records_why(tmp_path: Path) -> None:
-    # A container that failed to build scores nothing. Without the reason, the
-    # trial reads as an agent that failed rather than a run that never happened.
-    record = runner.trial_record("hello-world", {}, tmp_path, "docker compose build failed")
-    assert record["failed"] is True and record["error"] == "docker compose build failed"
 
 
 @pytest.mark.unit

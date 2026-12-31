@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from reef.core.tasks import (
+from reef.core.tasks.document import BINARY_FILE_KEY
+from reef.core.tasks.harbor import (
     TASK_CONFIG_VERSION,
     HarborTask,
     HarborTaskConflictError,
@@ -19,7 +20,6 @@ from reef.core.tasks import (
     read_harbor_task,
     write_harbor_task,
 )
-from reef.core.tasks.harbor import BINARY_FILE_KEY
 
 VERIFIER = (
     "#!/bin/sh\nset -eu\n"
@@ -87,8 +87,8 @@ def files_of(root: Path) -> list[str]:
 
 
 def test_write_lays_out_the_directory_harbor_loads(tmp_path: Path) -> None:
-    root = write_harbor_task(task(), tmp_path / "tasks")
-    assert root == tmp_path / "tasks" / "sum-391"
+    root = write_harbor_task(task(), tmp_path / "not-made" / "tasks")
+    assert root == tmp_path / "not-made" / "tasks" / "sum-391"
     assert files_of(root) == ["environment/Dockerfile", "instruction.md", "task.toml", "tests/test.sh"]
     assert (root / "instruction.md").read_text() == task().files["instruction.md"]
     assert (root / "environment" / "Dockerfile").read_text().startswith("FROM python")
@@ -115,17 +115,17 @@ def test_the_published_directory_has_the_umask_mode_not_a_private_one(tmp_path: 
 
 
 def test_helpers_solution_and_nested_environment_files_are_written(tmp_path: Path) -> None:
-    root = write_harbor_task(
-        task(
-            tests={"test.sh": "#!/bin/sh\npython3 /tests/grade.py\n", "grade.py": "print('graded')\n"},
-            environment={"Dockerfile": "FROM python:3.12-slim\n", "data/input.csv": "id,value\n1,2\n"},
-            solution={"solve.sh": "#!/bin/sh\necho 391 > /workspace/answer.txt\n"},
-        ),
-        tmp_path,
+    spec = task(
+        tests={"test.sh": "#!/bin/sh\npython3 /tests/grade.py\n", "grade.py": "print('graded')\n"},
+        environment={"Dockerfile": "FROM python:3.12-slim\n", "data/input.csv": "id,value\n1,2\n"},
+        solution={"solve.sh": "#!/bin/sh\necho 391 > /workspace/answer.txt\n"},
     )
+    root = write_harbor_task(spec, tmp_path)
     assert (root / "tests" / "grade.py").read_text() == "print('graded')\n"
     assert (root / "environment" / "data" / "input.csv").read_text() == "id,value\n1,2\n"
     assert (root / "solution" / "solve.sh").read_text().startswith("#!/bin/sh")
+    restored = read_harbor_task(root)
+    assert restored == spec and restored.digest == spec.digest
 
 
 def test_carriage_returns_survive_the_round_trip(tmp_path: Path) -> None:
@@ -246,19 +246,7 @@ def test_a_writer_that_lost_the_race_accepts_the_same_task(tmp_path: Path, monke
     assert read_harbor_task(tmp_path / "sum-391") == task()
 
 
-def test_root_is_created_when_missing(tmp_path: Path) -> None:
-    root = write_harbor_task(task(), tmp_path / "a" / "b")
-    assert root.is_dir()
-
-
 # ----------------------------------------------------------------------------------------------- reading
-
-
-def test_read_returns_the_task_that_was_written(tmp_path: Path) -> None:
-    written = task(solution={"solve.sh": "#!/bin/sh\necho 391 > /workspace/answer.txt\n"})
-    root = write_harbor_task(written, tmp_path)
-    assert read_harbor_task(root) == written
-    assert read_harbor_task(root).digest == written.digest
 
 
 @pytest.mark.parametrize(
@@ -468,52 +456,6 @@ def test_root_files_and_a_multi_step_task_round_trip_and_harbor_loads_them(tmp_p
     assert loaded.has_steps and [step.name for step in loaded.config.steps or []] == ["one", "two"]
 
 
-def test_a_prebuilt_image_needs_no_dockerfile() -> None:
-    spec = task(environment={"notes.txt": "x"}, config={"environment": {"docker_image": "python:3.12-slim"}})
-    assert spec.config["environment"]["docker_image"] == "python:3.12-slim"
-
-
-def test_a_verifier_may_write_reward_json_through_a_helper() -> None:
-    spec = task(tests={"test.sh": "#!/bin/sh\npython3 /tests/grade.py\n", "grade.py": "..."})
-    assert "tests/grade.py" in spec.files
-
-
-def test_the_allowlist_form_round_trips(tmp_path: Path) -> None:
-    spec = task(config={"environment": {"network_mode": "allowlist", "allowed_hosts": ["pypi.org"]}})
-    root = write_harbor_task(spec, tmp_path)
-    document = tomllib.loads((root / "task.toml").read_text())
-    assert document["environment"] == {"network_mode": "allowlist", "allowed_hosts": ["pypi.org"]}
-    assert read_harbor_task(root) == spec
-
-
-# ----------------------------------------------------------------------------------------------- the consumer
-
-
-def test_harbor_itself_loads_what_reef_wrote(tmp_path: Path) -> None:
-    """The directory is read by Harbor's own task model, not only by reef's reader."""
-    config_module = pytest.importorskip("harbor.models.task.config")
-    paths_module = pytest.importorskip("harbor.models.task.paths")
-    spec = task(
-        config={
-            "verifier": {"timeout_sec": 30},
-            "agent": {"timeout_sec": 300},
-            "environment": {"network_mode": "allowlist", "allowed_hosts": ["*.pythonhosted.org", "2001:db8::/32"]},
-        }
-    )
-    root = write_harbor_task(spec, tmp_path)
-    config = config_module.TaskConfig.model_validate_toml((root / "task.toml").read_text())
-    assert config.schema_version == TASK_CONFIG_VERSION
-    assert config.verifier.timeout_sec == 30.0
-    assert config.agent.timeout_sec == 300.0
-    assert config.environment.allowed_hosts == ["*.pythonhosted.org", "2001:db8::/32"]
-    assert config.metadata["reef"]["digest"] == spec.digest
-    paths = paths_module.TaskPaths(root)
-    assert paths.instruction_path.is_file()
-    assert paths.config_path.is_file()
-    assert paths.environment_dir.is_dir()
-    assert paths.test_path.is_file()
-
-
 # ----------------------------------------------------------------------------------------------- round two
 
 
@@ -584,9 +526,13 @@ def test_a_lone_surrogate_anywhere_is_refused_at_construction(overrides: dict[st
         {"Dockerfile": "FROM x\n", "A/b": "x", "a": "y"},
         {"Dockerfile": "FROM x\n", "a": "y", "A/b": "x"},
         {"Dockerfile": "FROM x\n", "caf\u00e9/b": "x", "cafe\u0301": "y"},
+        # Two directories.
+        {"Dockerfile": "FROM x\n", "A/x": "1", "a/y": "2"},
+        {"Dockerfile": "FROM x\n", "caf\u00e9/x": "1", "cafe\u0301/y": "2"},
+        {"Dockerfile": "FROM x\n", "lib/a/x": "1", "LIB/b/y": "2"},
     ],
 )
-def test_a_file_that_folds_onto_a_directory_is_refused(environment: dict[str, str]) -> None:
+def test_paths_that_fold_together_are_refused(environment: dict[str, str]) -> None:
     with pytest.raises(HarborTaskError, match="fold together"):
         task(environment=environment)
 
@@ -670,31 +616,22 @@ def test_extra_keys_under_the_reef_table_are_refused(tmp_path: Path) -> None:
         read_harbor_task(root)
 
 
-def test_the_user_env_and_workdir_keys_harbor_reads_round_trip(tmp_path: Path) -> None:
-    spec = task(
-        config={
-            "verifier": {"timeout_sec": 30, "user": "root"},
-            "agent": {"timeout_sec": 300, "user": 1000},
-            "environment": {"env": {"HOME": "/workspace"}, "workdir": "/workspace"},
-        }
-    )
-    root = write_harbor_task(spec, tmp_path)
-    document = tomllib.loads((root / "task.toml").read_text())
-    assert document["agent"] == {"timeout_sec": 300.0, "user": 1000}
-    assert document["verifier"] == {"timeout_sec": 30.0, "user": "root"}
-    assert document["environment"] == {"env": {"HOME": "/workspace"}, "workdir": "/workspace"}
-    assert read_harbor_task(root) == spec
-
-
 def test_every_key_harbor_reads_round_trips_and_harbor_loads_it(tmp_path: Path) -> None:
     from harbor.models.task.task import Task as HarborTaskLoader
 
     spec = task(
         config={
             "source": "reef-tests",
-            "verifier": {"timeout_sec": 30, "environment_mode": "shared"},
-            "agent": {"timeout_sec": 300, "network_mode": "no-network"},
-            "environment": {"os": "linux", "cpus": 2},
+            "verifier": {"timeout_sec": 30, "environment_mode": "shared", "user": "root"},
+            "agent": {"timeout_sec": 300, "network_mode": "no-network", "user": 1000},
+            "environment": {
+                "os": "linux",
+                "cpus": 2,
+                "env": {"HOME": "/workspace"},
+                "workdir": "/workspace",
+                "network_mode": "allowlist",
+                "allowed_hosts": ["*.pythonhosted.org", "2001:db8::/32"],
+            },
             "solution": {"env": {"MODE": "oracle"}},
             "artifacts": ["/workspace/answer.txt"],
         }
@@ -702,33 +639,13 @@ def test_every_key_harbor_reads_round_trips_and_harbor_loads_it(tmp_path: Path) 
     root = write_harbor_task(spec, tmp_path)
     assert read_harbor_task(root) == spec
     loaded = HarborTaskLoader(root).config
+    assert loaded.schema_version == TASK_CONFIG_VERSION and loaded.metadata["reef"]["digest"] == spec.digest
+    assert (loaded.verifier.timeout_sec, loaded.verifier.user) == (30.0, "root")
+    assert (loaded.agent.timeout_sec, loaded.agent.user) == (300.0, 1000)
+    assert loaded.environment.env == {"HOME": "/workspace"} and loaded.environment.workdir == "/workspace"
+    assert loaded.environment.allowed_hosts == ["*.pythonhosted.org", "2001:db8::/32"]
     assert loaded.source == "reef-tests" and loaded.verifier.environment_mode == "shared"
     assert loaded.solution.env == {"MODE": "oracle"} and loaded.artifacts == ["/workspace/answer.txt"]
-
-
-@pytest.mark.parametrize(
-    "environment",
-    [
-        {"Dockerfile": "FROM x\n", "A/x": "1", "a/y": "2"},
-        {"Dockerfile": "FROM x\n", "caf\u00e9/x": "1", "cafe\u0301/y": "2"},
-        {"Dockerfile": "FROM x\n", "lib/a/x": "1", "LIB/b/y": "2"},
-    ],
-)
-def test_directory_spellings_that_fold_together_are_refused(environment: dict[str, str]) -> None:
-    with pytest.raises(HarborTaskError, match="fold together"):
-        task(environment=environment)
-
-
-def test_the_same_directory_spelled_the_same_way_twice_is_fine() -> None:
-    spec = task(environment={"Dockerfile": "FROM x\n", "lib/a": "1", "lib/b": "2", "lib/sub/c": "3"})
-    assert sorted(spec.files) == [
-        "environment/Dockerfile",
-        "environment/lib/a",
-        "environment/lib/b",
-        "environment/lib/sub/c",
-        "instruction.md",
-        "tests/test.sh",
-    ]
 
 
 def test_a_volume_that_merges_names_is_reported_as_such(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -752,3 +669,69 @@ def test_a_renamed_task_directory_is_refused_with_the_reason(tmp_path: Path) -> 
     moved = root.rename(tmp_path / "sum-392")
     with pytest.raises(HarborTaskError, match="edited, renamed or read through another name"):
         read_harbor_task(moved)
+
+
+def test_read_harbor_task_validates_in_place_and_caches_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tempfile
+
+    import reef.core.tasks.harbor as harbor_module
+
+    created = task()
+    expected_digest = created.digest
+    root = write_harbor_task(created, tmp_path)
+
+    def forbid_tempdir(*args, **kwargs):
+        raise AssertionError("read_harbor_task must validate the existing directory in place")
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", forbid_tempdir)
+    loaded = read_harbor_task(root)
+    calls = 0
+    real_task_document = harbor_module.task_document
+
+    def counted_task_document(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_task_document(*args, **kwargs)
+
+    monkeypatch.setattr(harbor_module, "task_document", counted_task_document)
+    assert loaded.digest == expected_digest
+    assert loaded.digest == expected_digest
+    assert calls == 0
+
+
+@pytest.mark.unit
+def test_a_directory_of_another_task_does_not_stand_for_an_invalid_one(tmp_path: Path) -> None:
+    """Harbor must load the task itself: a valid directory with other files proves nothing about it."""
+    directory = write_harbor_task(task(), tmp_path)
+    with pytest.raises(HarborTaskError, match="Harbor cannot load the task"):
+        HarborTask.from_validated_directory(
+            name="sum-391",
+            files=task().files,
+            config={"agent": {"timeout_sec": "soon"}},
+            metadata={},
+            source_agent_record_ids=(),
+            directory=directory,
+        )
+
+
+def test_harbor_task_isolates_caller_owned_mutable_metadata() -> None:
+    tags = ["math"]
+    created = task(metadata={"tags": tags})
+    original_digest = created.digest
+    tags.append("changed")
+    assert created.metadata == {"tags": ["math"]}
+    assert created.digest == original_digest
+
+
+def test_a_change_to_the_document_of_a_task_does_not_change_the_task(tmp_path: Path) -> None:
+    created = task(config={"verifier": {"timeout_sec": 60}}, metadata={"tags": ["math"]})
+    document = created.document()
+    metadata, config = document["metadata"], document["config"]
+    assert isinstance(metadata, dict) and isinstance(config, dict)
+    metadata["tags"].append("changed")
+    config["verifier"]["timeout_sec"] = 1
+    assert created.metadata == {"tags": ["math"]} and created.config == {"verifier": {"timeout_sec": 60}}
+    write_harbor_task(created, tmp_path)
+    assert read_harbor_task(tmp_path / created.name).digest == created.digest

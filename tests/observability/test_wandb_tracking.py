@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import dataclasses
+import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -10,12 +12,8 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.core.artifact_selection import ArtifactSelection
-from reef.observability.base import (
-    ExperimentRun,
-    TrainFromExperimentEvent,
-    TrainingExperimentContext,
-    TrainingExperimentEvent,
-)
+from reef.core.work.training import ExperimentRun
+from reef.observability.base import TrainFromExperimentEvent, TrainingExperimentContext, TrainingExperimentEvent
 from reef.observability.operations import OperationMetrics
 from reef.observability.wandb import WandbExperimentTracker, WandbSettings
 
@@ -29,6 +27,8 @@ class _StubRun:
         self.summary: dict[str, object] = {}
         self.artifacts: list[object] = []
         self.finished = False
+        # The order of artifact logging and finishing, which a test of close reads.
+        self.calls: list[str] = []
         # An offline run has no page yet; an online run gives its page.
         self.url: str | None = None
 
@@ -41,9 +41,11 @@ class _StubRun:
         self.logged.append((dict(metrics), step))
 
     def log_artifact(self, artifact) -> None:
+        self.calls.append("log_artifact")
         self.artifacts.append(artifact)
 
     def finish(self) -> None:
+        self.calls.append("finish")
         self.finished = True
 
 
@@ -75,8 +77,13 @@ class _StubClient:
 
 
 class _StubConfig(dict):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.updates = 0
+
     def update(self, *args, allow_val_change=False, **kwargs) -> None:
         del allow_val_change
+        self.updates += 1
         super().update(*args, **kwargs)
 
 
@@ -95,7 +102,6 @@ def _context(
         run_segment=run_segment,
         run_step=run_step,
         backend="ExampleTrainingBackend",
-        backend_config={"runtime": "custom", "optimizer": "adamw"},
     )
 
 
@@ -155,10 +161,95 @@ def test_upload_checkpoints_reads_the_committed_snapshot_from_the_artifact_store
     assert quiet.runs[0].artifacts == []
 
     client = _StubClient()
-    _tracker(client, upload_checkpoints=True).record(event)
+    tracker = _tracker(client, upload_checkpoints=True)
+    tracker.record(event)
+    tracker.close()
     (uploaded,) = client.runs[0].artifacts
     assert uploaded.name.startswith("reef-checkpoint-")
     assert uploaded.files == {"weights.txt": "w1"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("count", "failing", "logged"),
+    [(2, None, ["w1", "w2"]), (3, "w2", ["w1", "w3"])],
+    ids=["later-read-first", "failed-middle-upload"],
+)
+def test_the_checkpoints_of_one_job_are_logged_in_the_order_of_their_commits(
+    tmp_path: Path, count: int, failing: str | None, logged: list[str]
+) -> None:
+    """Two upload threads read the files of the checkpoints at once, but the versions of one artifact name are logged
+    in the order of the commits: also when a later checkpoint is read first, and when an upload between them fails."""
+    checkpoints = []
+    for number in range(1, count + 1):
+        # One store for each checkpoint: a memory store keeps one snapshot.
+        backend = InMemoryRepositoryBackend("math", directory=tmp_path / f"store-{number}")
+        files = tmp_path / f"checkpoint-{number}"
+        files.mkdir()
+        (files / "weights.txt").write_text(f"w{number}")
+        checkpoints.append(Artifact(backend.register(Artifact.local(files), metadata={}), backend))
+    first_read = threading.Event()
+    last_read = threading.Event()
+
+    class GatedArtifact(_StubArtifact):
+        """Reads the files of the first checkpoint only once ``first_read`` is set, and fails for ``failing``."""
+
+        def add_dir(self, directory: str) -> None:
+            super().add_dir(directory)
+            text = self.files["weights.txt"]
+            if text == "w1":
+                assert first_read.wait(10)
+            if text == f"w{count}":
+                last_read.set()
+            if text == failing:
+                raise OSError("the checkpoint files could not be read")
+
+    client = _StubClient()
+    client.Artifact = GatedArtifact
+    tracker = _tracker(client, upload_checkpoints=True)
+    for number in range(count):
+        tracker.record(dataclasses.replace(_event(commit_number=7 + number), checkpoint=checkpoints[number]))
+    # The last checkpoint is read while the first waits; no version may be logged before the first one.
+    assert last_read.wait(10)
+    time.sleep(0.2)
+    assert client.runs[0].artifacts == []
+    first_read.set()
+    tracker.close()
+    assert [artifact.files["weights.txt"] for artifact in client.runs[0].artifacts] == logged
+    assert tracker.upload_queues == {} and tracker.logging_names == set()
+
+
+@pytest.mark.unit
+def test_a_long_run_of_checkpoints_behind_a_slow_one_is_all_logged(tmp_path: Path) -> None:
+    """Many checkpoints of one job read while the first is still read are all logged once it ends, in order, and the
+    tracker closes: the versions are logged in a loop, not in a chain of callbacks."""
+    checkpoints = []
+    for number in (1, 2):
+        backend = InMemoryRepositoryBackend("math", directory=tmp_path / f"store-{number}")
+        files = tmp_path / f"checkpoint-{number}"
+        files.mkdir()
+        (files / "weights.txt").write_text(f"w{number}")
+        checkpoints.append(Artifact(backend.register(Artifact.local(files), metadata={}), backend))
+    first_read = threading.Event()
+
+    class GatedArtifact(_StubArtifact):
+        def add_dir(self, directory: str) -> None:
+            super().add_dir(directory)
+            if self.files == {"weights.txt": "w1"}:
+                assert first_read.wait(10)
+
+    client = _StubClient()
+    client.Artifact = GatedArtifact
+    tracker = _tracker(client, upload_checkpoints=True)
+    tracker.record(dataclasses.replace(_event(commit_number=7), checkpoint=checkpoints[0]))
+    for number in range(3000):
+        tracker.record(dataclasses.replace(_event(commit_number=8 + number), checkpoint=checkpoints[1]))
+    first_read.set()
+    closing_thread = threading.Thread(target=tracker.close, daemon=True)
+    closing_thread.start()
+    closing_thread.join(60)
+    assert not closing_thread.is_alive(), "an upload never ended, so close waits for ever"
+    assert [artifact.files["weights.txt"] for artifact in client.runs[0].artifacts] == ["w1"] + ["w2"] * 3000
 
 
 @pytest.mark.unit
@@ -168,6 +259,7 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
     event = _event()
 
     correlation = tracker.correlation_metrics(event.context)
+    assert client.init_calls == []
     tracker.record(event)
 
     assert correlation == {
@@ -181,22 +273,21 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
     assert init["mode"] == "offline"
     assert init["resume"] == "allow"
     assert init["reinit"] == "create_new"
+    assert init["settings"] == {"console": "off"}
     assert init["group"] == "pg/math"
     assert init["name"] == "smoke-segment-0"
     assert init["config"] == {
         "reef": {
             "scenario": "math",
             "recipe": "openclawrl",
-            "backend": None,
+            "backend": "ExampleTrainingBackend",
             "model": "Qwen/test",
             "run_segment": 0,
             "source_artifact_ids": {"weights": "artifact:7"},
         },
-        "backend": {},
         "training": {"global_batch_size": 2, "lr": 1e-6},
     }
     assert client.runs[0].config["reef"]["backend"] == "ExampleTrainingBackend"
-    assert client.runs[0].config["backend"] == {"runtime": "custom", "optimizer": "adamw"}
     logged, step = client.runs[0].logged[0]
     assert step is None
     assert logged["train/step"] == 0
@@ -206,9 +297,7 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
     assert "selection/label" not in logged
     assert logged["reef/source_artifact_ids"] == {"weights": "artifact:7"}
     assert logged["reef/produced_artifact_ids"] == {"weights": "artifact:8"}
-    assert not {"reef/source_runtime_load_id", "reef/produced_runtime_load_id"} & logged.keys()
     assert logged["reef/training_job_id"] == "job-7"
-    assert "reef/checkpoint_path" not in logged
     assert client.runs[0].artifacts == []
 
     tracker.close()
@@ -343,6 +432,7 @@ def test_config_surface_is_generic_and_rejects_credentials() -> None:
         WandbSettings(enabled=True, mode="offline"),
         model=None,
         training_config={},
+        client=_StubClient(),
     ).correlation_metrics(_context())
     assert default_group["experiment/group"] == "math"
 
@@ -364,11 +454,15 @@ def test_config_surface_is_generic_and_rejects_credentials() -> None:
     assert config.tags == ("baseline", "cpu")
     assert config.active is True
 
-    with pytest.raises(ValueError, match=r"unknown observability\.wandb settings"):
+    with pytest.raises(ValueError, match=r"observability\.wandb does not take api_key;"):
         WandbSettings.from_mapping({"enabled": True, "api_key": "must-not-be-accepted"})
-    with pytest.raises(ValueError, match=r"unknown observability\.wandb settings: group, name"):
+    with pytest.raises(ValueError, match=r"observability\.wandb does not take group, name;"):
         WandbSettings.from_mapping({"group": "legacy", "name": "legacy"})
     assert WandbSettings.from_mapping({"enabled": True, "mode": " "}).mode == "online"
+    hyphens = WandbSettings.from_mapping({"group-prefix": "g", "name-prefix": "n", "upload-checkpoints": True})
+    assert (hyphens.group_prefix, hyphens.name_prefix, hyphens.upload_checkpoints) == ("g", "n", True)
+    with pytest.raises(ValueError, match=r"observability\.wandb names name-prefix twice, in both spellings"):
+        WandbSettings.from_mapping({"name-prefix": "a", "name_prefix": "a"})
     with pytest.raises(ValueError, match="tags must be a list of strings"):
         WandbSettings.from_mapping({"tags": "baseline"})
     # The constructor checks the same conditions as the section reader.
@@ -384,12 +478,18 @@ def test_wandb_logs_every_optimizer_step_of_a_job_before_the_job_row() -> None:
         _event(commit_number=1, run_step=0),
         metrics={
             "train/loss": 0.25,
-            "train_steps": [{"train/loss": 0.5, "train/step": 0}, {"train/loss": 0.4, "train/step": 1}],
+            # Slime's own "train/step" is not monotonic when rollouts have varying step counts, so no row takes it.
+            "train/step": 76,
+            "train_steps": [{"train/loss": 0.5, "train/step": 76}, {"train/loss": 0.4, "train/step": 1}],
         },
     )
     second = dataclasses.replace(
         _event(commit_number=2, run_step=1),
-        metrics={"train/loss": 0.2, "train_steps": [{"train/loss": 0.3}, {"train/loss": 0.25}, {"train/loss": 0.22}]},
+        metrics={
+            "train/loss": 0.2,
+            "train/step": 76,
+            "train_steps": [{"train/loss": 0.3}, {"train/loss": 0.25}, {"train/loss": 0.22}],
+        },
     )
 
     tracker.record(first)
@@ -403,6 +503,7 @@ def test_wandb_logs_every_optimizer_step_of_a_job_before_the_job_row() -> None:
     assert [row["step/step"] for row in step_rows] == [0, 1, 2, 3, 4]
     assert [row["step/loss"] for row in step_rows] == pytest.approx([0.5, 0.4, 0.3, 0.25, 0.22])
     assert [row["reef/commit_number"] for row in step_rows] == [1, 1, 2, 2, 2]
+    assert [row["train/step"] for row in job_rows] == [0, 1]
     assert rows.index(job_rows[0]) == 2 and rows.index(job_rows[1]) == 6
     assert "train_steps" not in job_rows[0] and "step/loss" not in job_rows[0]
     assert run.summary["reef/optimizer_steps"] == 5
@@ -423,28 +524,6 @@ def test_wandb_optimizer_step_counter_resumes_from_the_run_summary() -> None:
     step_rows = [m for m, _ in client.runs[0].logged if "step/step" in m]
     assert [row["step/step"] for row in step_rows] == [40]
     assert client.runs[0].summary["reef/optimizer_steps"] == 41
-
-
-@pytest.mark.unit
-def test_backend_train_step_in_metrics_never_overrides_the_run_step_axis() -> None:
-    # Slime drains its own "train/step" (rollout_id * num_steps_per_rollout +
-    # step_id) up with the job metrics; it is not monotonic when rollouts have
-    # varying step counts, so the job row must keep the context's run_step.
-    client = _StubClient()
-    tracker = _tracker(client)
-    event = dataclasses.replace(
-        _event(commit_number=3, run_step=2),
-        metrics={"train/loss": 0.2, "train/step": 76, "train_steps": [{"train/loss": 0.3, "train/step": 76}]},
-    )
-
-    tracker.record(event)
-
-    run = client.runs[0]
-    rows = [metrics for metrics, _ in run.logged]
-    job_row = next(row for row in rows if "train/loss" in row and "step/loss" not in row)
-    assert job_row["train/step"] == 2
-    step_row = next(row for row in rows if "step/loss" in row)
-    assert step_row["step/step"] == 0
 
 
 def test_operational_metrics_use_wall_time_without_advancing_the_training_axis() -> None:
@@ -519,10 +598,9 @@ def test_a_component_trainers_metrics_keep_their_own_names() -> None:
     assert (("harness/*",), {"step_metric": "train/step"}) in run.defined
     assert run.config["reef"]["backend"] is None
     assert run.config["reef"]["components"] == {"harness": {"backend": "ExampleTrainingBackend"}}
-    assert run.config["backend"] == {"harness": {"runtime": "custom", "optimizer": "adamw"}}
     weights = dataclasses.replace(
         event,
-        context=dataclasses.replace(event.context, component="weights", backend="WeightsBackend", backend_config={}),
+        context=dataclasses.replace(event.context, component="weights", backend="WeightsBackend"),
     )
     tracker.record(weights)
     tracker.record(weights)
@@ -532,7 +610,6 @@ def test_a_component_trainers_metrics_keep_their_own_names() -> None:
         "harness": {"backend": "ExampleTrainingBackend"},
         "weights": {"backend": "WeightsBackend"},
     }
-    assert run.config["backend"] == {"harness": {"runtime": "custom", "optimizer": "adamw"}, "weights": {}}
     # Optimizer step rows keep the component too, on the component's own counter.
     stepped = dataclasses.replace(weights, metrics={**weights.metrics, "train_steps": [{"train/loss": 0.9}]})
     tracker.record(stepped)
@@ -585,3 +662,473 @@ def test_the_run_of_a_context_is_named_with_its_page_while_the_run_is_open() -> 
     failed = _tracker(_StubClient(fail_init=True))
     failed.record(_event())
     assert failed.experiment_run(_context()) is None
+
+
+@pytest.mark.unit
+def test_initialize_run_releases_console_writes_and_disables_wandb_console(monkeypatch) -> None:
+    import io
+    import sys
+
+    wandb = pytest.importorskip("wandb")
+    console_capture = pytest.importorskip("wandb.sdk.lib.console_capture")
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    original_stdout_write = stdout.write
+    original_stderr_write = stderr.write
+    console_capture._patch(stdout, {})
+    console_capture._patch(stderr, {})
+    assert stdout.write.__code__.co_name == "write_with_callbacks"
+    assert stderr.write.__code__.co_name == "write_with_callbacks"
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    init_calls: list[dict[str, object]] = []
+    writes_during_init: list[tuple[object, object]] = []
+
+    def fake_init(**kwargs):
+        writes_during_init.append((sys.stdout.write, sys.stderr.write))
+        init_calls.append(kwargs)
+        return _StubRun(config=kwargs.get("config"))
+
+    monkeypatch.setattr(wandb, "init", fake_init)
+    tracker = WandbExperimentTracker(
+        WandbSettings(enabled=True, project="reef-tests", mode="offline"),
+        model="Qwen/test",
+        training_config={},
+    )
+    tracker.record(_event())
+
+    assert writes_during_init == [(original_stdout_write, original_stderr_write)]
+    assert stdout.write == original_stdout_write
+    assert stderr.write == original_stderr_write
+    assert init_calls[0]["settings"] == {"console": "off"}
+
+
+@pytest.mark.unit
+def test_load_client_releases_console_writes_after_importing_wandb(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    from reef.observability import wandb as wandb_module
+
+    events: list[str] = []
+    fake_wandb = types.ModuleType("wandb")
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+    monkeypatch.setattr(wandb_module, "release_console_writes", lambda: events.append("released"))
+    tracker = WandbExperimentTracker(WandbSettings(enabled=True, mode="offline"), model=None, training_config={})
+    assert tracker._load_client() is fake_wandb
+    assert events == ["released"]
+
+
+@pytest.mark.unit
+def test_blocking_init_on_one_scenario_does_not_block_another_and_skips_unchanged_config() -> None:
+    import threading
+
+    init_started = threading.Event()
+    release_init = threading.Event()
+
+    class BlockingClient(_StubClient):
+        def init(self, **kwargs):
+            if kwargs["group"] == "pg/slow":
+                init_started.set()
+                assert release_init.wait(timeout=5.0)
+            return super().init(**kwargs)
+
+    client = BlockingClient()
+    tracker = _tracker(client)
+    slow_thread = threading.Thread(target=tracker.record, args=(_event(scenario="slow"),))
+    slow_thread.start()
+    fast_event = _event(scenario="fast")
+
+    def record_fast() -> None:
+        tracker.record(fast_event)
+        tracker.record(_event(scenario="fast", commit_number=8, run_step=1))
+
+    fast_thread = threading.Thread(target=record_fast)
+    try:
+        assert init_started.wait(timeout=5.0)
+        # The fast scenario's records end while the slow scenario's initialization still waits.
+        fast_thread.start()
+        fast_thread.join(timeout=5.0)
+        assert not fast_thread.is_alive(), "the slow scenario's initialization blocked another scenario"
+        assert tracker.experiment_run(fast_event.context) is not None
+    finally:
+        release_init.set()
+        slow_thread.join(timeout=5.0)
+        fast_thread.join(timeout=5.0)
+    assert not slow_thread.is_alive()
+    groups = [call["group"] for call in client.init_calls]
+    assert sorted(groups) == ["pg/fast", "pg/slow"], "the slow scenario's run started too"
+    fast_run = next(
+        run for run, call in zip(client.runs, client.init_calls, strict=True) if call["group"] == "pg/fast"
+    )
+    assert fast_run.config.updates == 0
+
+
+def test_a_namespace_write_that_waits_beside_a_train_from_never_reopens_the_finished_run() -> None:
+    import threading
+
+    client = _StubClient()
+    tracker = _tracker(client)
+    context = _context()
+    scenario_logger = tracker.bind_scenario(
+        scenario=context.scenario,
+        recipe=context.recipe,
+        source_artifacts=context.source_artifacts,
+        run_segment=0,
+    )
+    picked = threading.Event()
+    release = threading.Event()
+    run_lock = tracker._run_lock
+
+    def pausing_run_lock(run_id: str):
+        # The namespace write has picked its run and waits before its run lock.
+        if threading.current_thread().name == "namespace" and not picked.is_set():
+            picked.set()
+            assert release.wait(timeout=5.0)
+        return run_lock(run_id)
+
+    tracker._run_lock = pausing_run_lock  # type: ignore[method-assign]
+    write = threading.Thread(
+        target=scenario_logger.log, args=({"records/unread_count": 1},), kwargs={"namespace": "operations"}
+    )
+    write.name = "namespace"
+    rotation = threading.Thread(
+        target=tracker.record_train_from,
+        args=(
+            TrainFromExperimentEvent(
+                scenario=context.scenario,
+                recipe=context.recipe,
+                commit_number=8,
+                run_segment=0,
+                start_artifacts=context.source_artifacts,
+            ),
+        ),
+    )
+    write.start()
+    try:
+        assert picked.wait(timeout=5.0)
+        rotation.start()
+        rotation.join(timeout=0.3)
+    finally:
+        release.set()
+        write.join(timeout=5.0)
+        rotation.join(timeout=5.0)
+    assert not write.is_alive() and not rotation.is_alive()
+    # The write went to the run it picked before that run finished; the next segment opened once and starts clean.
+    assert len(client.init_calls) == 2
+    first, second = client.runs
+    assert first.finished and [row["operations/records/unread_count"] for row, _ in first.logged] == [1]
+    assert not second.finished and second.logged == []
+
+
+@pytest.mark.unit
+def test_checkpoint_upload_runs_outside_run_lock_drains_on_close_and_prunes_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import threading
+
+    backend = InMemoryRepositoryBackend("math", directory=tmp_path / "store")
+    files = tmp_path / "checkpoint"
+    files.mkdir()
+    (files / "weights.txt").write_text("w1")
+    committed = backend.register(Artifact.local(files), metadata={})
+    artifact = Artifact(committed, backend)
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_materialize = artifact.materialize
+
+    def blocked_materialize():
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return real_materialize()
+
+    monkeypatch.setattr(artifact, "materialize", blocked_materialize)
+    client = _StubClient()
+    tracker = _tracker(client, upload_checkpoints=True)
+    event1 = dataclasses.replace(_event(commit_number=1), checkpoint=artifact)
+    event2 = dataclasses.replace(_event(commit_number=2), checkpoint=None)
+
+    tracker.record(event1)
+    assert entered.wait(timeout=5.0)
+    # Logging another step on the same run must not block while checkpoint materialization is paused.
+    tracker.record(event2)
+    assert len(client.runs[0].logged) == 2
+    assert client.runs[0].artifacts == []
+
+    closer = threading.Thread(target=tracker.close)
+    closer.start()
+    closer.join(timeout=0.1)
+    assert closer.is_alive()
+    assert not client.runs[0].finished
+    release.set()
+    closer.join(timeout=5.0)
+    assert not closer.is_alive()
+    assert client.runs[0].finished
+    assert len(client.runs[0].artifacts) == 1
+    # close drains the upload before it finishes the run, whenever the closer thread runs.
+    assert client.runs[0].calls == ["log_artifact", "finish"]
+
+    # Idle run and scenario locks are reclaimed once unreferenced.
+    lock_ref = tracker._run_lock("ephemeral-run")
+    del lock_ref
+    gc.collect()
+    assert "ephemeral-run" not in tracker._run_locks
+
+
+@pytest.mark.unit
+def test_failed_init_retries_after_backoff_and_logs_subsequent_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    from reef.observability import wandb as wandb_module
+
+    now = [1000.0]
+    monkeypatch.setattr(wandb_module.time, "monotonic", lambda: now[0])
+    released: list[str] = []
+    monkeypatch.setattr(wandb_module, "release_failed_run_id", released.append)
+
+    class FlakyClient(_StubClient):
+        def __init__(self, failures: int) -> None:
+            super().__init__()
+            self.remaining_failures = failures
+
+        def init(self, **kwargs):
+            self.init_calls.append(kwargs)
+            if self.remaining_failures > 0:
+                self.remaining_failures -= 1
+                raise RuntimeError("transient outage")
+            run = _StubRun(config=kwargs.get("config"))
+            self.runs.append(run)
+            return run
+
+    client = FlakyClient(failures=1)
+    tracker = _tracker(client, mode="online")
+    context = _context()
+    scenario_logger = tracker.bind_scenario(
+        scenario=context.scenario,
+        recipe=context.recipe,
+        source_artifacts=context.source_artifacts,
+        run_segment=0,
+    )
+    assert len(client.init_calls) == 1
+    assert released == [client.init_calls[0]["id"]]
+    assert tracker.experiment_run(context) is None
+
+    # Within the retry backoff window, neither training commits nor namespace metrics retry init.
+    now[0] += wandb_module.INIT_RETRY_BACKOFF_SECONDS - 1.0
+    tracker.record(_event(commit_number=1, run_step=0))
+    scenario_logger.log({"training/queue": 1}, namespace="operations")
+    assert len(client.init_calls) == 1
+    assert client.runs == []
+
+    # Once the backoff window elapses, the next call retries with the same run ID and resumes logging.
+    now[0] += 1.0
+    tracker.record(_event(commit_number=2, run_step=1))
+    scenario_logger.log({"training/queue": 2}, namespace="operations")
+    assert len(client.init_calls) == 2
+    assert client.init_calls[0]["id"] == client.init_calls[1]["id"]
+    assert len(client.runs) == 1
+    assert len(client.runs[0].logged) == 2
+    assert client.runs[0].logged[0][0]["train/step"] == 1
+    assert client.runs[0].logged[1][0]["operations/training/queue"] == 2
+    tracker.close()
+
+
+@pytest.mark.unit
+def test_failed_define_metric_finishes_partial_run_and_retries_after_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from reef.observability import wandb as wandb_module
+
+    now = [2000.0]
+    monkeypatch.setattr(wandb_module.time, "monotonic", lambda: now[0])
+
+    class FailingDefineRun(_StubRun):
+        def define_metric(self, *args, **kwargs) -> None:
+            raise RuntimeError("define_metric failed")
+
+    class PartialFailureClient(_StubClient):
+        def init(self, **kwargs):
+            self.init_calls.append(kwargs)
+            run = (
+                FailingDefineRun(config=kwargs.get("config"))
+                if len(self.init_calls) == 1
+                else _StubRun(config=kwargs.get("config"))
+            )
+            self.runs.append(run)
+            return run
+
+    client = PartialFailureClient()
+    tracker = _tracker(client, mode="online")
+    tracker.record(_event(commit_number=1, run_step=0))
+    assert len(client.runs) == 1
+    assert client.runs[0].finished is True
+
+    now[0] += wandb_module.INIT_RETRY_BACKOFF_SECONDS
+    tracker.record(_event(commit_number=2, run_step=1))
+    assert len(client.runs) == 2
+    assert client.runs[1].finished is False
+    assert client.runs[1].logged[0][0]["train/step"] == 1
+    tracker.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fail_stage", ["init", "define_metric"])
+def test_failed_component_init_defines_component_metrics_after_recovery(
+    monkeypatch: pytest.MonkeyPatch, fail_stage: str
+) -> None:
+    from reef.observability import wandb as wandb_module
+
+    now = [3000.0]
+    monkeypatch.setattr(wandb_module.time, "monotonic", lambda: now[0])
+
+    class FailingDefineRun(_StubRun):
+        def define_metric(self, *args, **kwargs) -> None:
+            raise RuntimeError("base define_metric failed")
+
+    class FlakyComponentClient(_StubClient):
+        def init(self, **kwargs):
+            self.init_calls.append(kwargs)
+            if len(self.init_calls) == 1:
+                if fail_stage == "init":
+                    raise RuntimeError("transient outage")
+                run: _StubRun = FailingDefineRun(config=kwargs.get("config"))
+            else:
+                run = _StubRun(config=kwargs.get("config"))
+            self.runs.append(run)
+            return run
+
+    client = FlakyComponentClient()
+    tracker = _tracker(client, mode="online")
+    first_event = dataclasses.replace(
+        _event(commit_number=1, run_step=0),
+        context=dataclasses.replace(_context(commit_number=1, run_step=0), component="harness"),
+    )
+    second_event = dataclasses.replace(
+        _event(commit_number=2, run_step=1),
+        context=dataclasses.replace(_context(commit_number=2, run_step=1), component="harness"),
+    )
+
+    tracker.record(first_event)
+    assert tracker.run_components == {}
+
+    now[0] += wandb_module.INIT_RETRY_BACKOFF_SECONDS
+    tracker.record(second_event)
+
+    recovered = client.runs[-1]
+    assert (("harness/*",), {"step_metric": "train/step"}) in recovered.defined
+    assert (("harness/step/step",), {}) in recovered.defined
+    assert recovered.logged[0][0]["harness/train/loss"] == pytest.approx(0.25)
+    tracker.close()
+
+
+@pytest.mark.unit
+def test_release_failed_run_id_uses_current_process_service_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import sys
+    import types
+
+    from reef.observability import wandb as wandb_module
+
+    finished: list[str] = []
+
+    class FakeConnection:
+        def inform_finish(self, run_id: str) -> None:
+            finished.append(run_id)
+
+    fake_setup = types.ModuleType("wandb.sdk.wandb_setup")
+    monkeypatch.setattr(
+        fake_setup, "_singleton", types.SimpleNamespace(_pid=os.getpid(), _connection=FakeConnection()), raising=False
+    )
+    monkeypatch.setitem(sys.modules, "wandb.sdk.wandb_setup", fake_setup)
+
+    wandb_module.release_failed_run_id("run-123")
+    assert finished == ["run-123"]
+
+    # Stale singleton from a parent process after fork must be ignored.
+    monkeypatch.setattr(
+        fake_setup,
+        "_singleton",
+        types.SimpleNamespace(_pid=os.getpid() + 1, _connection=FakeConnection()),
+        raising=False,
+    )
+    wandb_module.release_failed_run_id("run-456")
+    assert finished == ["run-123"]
+
+
+@pytest.mark.unit
+def test_failed_init_recovers_with_real_wandb_sdk_after_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    wandb = pytest.importorskip("wandb")
+
+    from reef.observability import wandb as wandb_module
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        refused_port = probe.getsockname()[1]
+
+    monkeypatch.setenv("WANDB_BASE_URL", f"http://127.0.0.1:{refused_port}")
+    monkeypatch.setenv("WANDB_API_KEY", "0" * 40)
+    monkeypatch.setenv("WANDB_SILENT", "true")
+    monkeypatch.setenv("WANDB_INIT_TIMEOUT", "3")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setenv("WANDB_DIR", str(tmp_path))
+
+    now = [time.monotonic()]
+    monkeypatch.setattr(wandb_module.time, "monotonic", lambda: now[0])
+
+    class OutageThenOfflineClient:
+        Artifact = wandb.Artifact
+
+        def __init__(self) -> None:
+            self.starts = 0
+            self.runs: list[Any] = []
+
+        def init(self, **options: Any) -> Any:
+            self.starts += 1
+            if self.starts == 1:
+                options["settings"] = wandb.Settings(
+                    console="off",
+                    init_timeout=2,
+                    x_graphql_timeout_seconds=1,
+                    x_graphql_retry_max=0,
+                )
+            else:
+                options["mode"] = "offline"
+            run = wandb.init(**options)
+            self.runs.append(run)
+            return run
+
+    client = OutageThenOfflineClient()
+    tracker = WandbExperimentTracker(
+        WandbSettings(enabled=True, project="reef-tests", mode="online", directory=str(tmp_path / "run")),
+        model="Qwen/test",
+        training_config={},
+        client=client,
+    )
+    try:
+        context = _context(scenario="retry-sdk")
+        scenario_logger = tracker.bind_scenario(
+            scenario=context.scenario,
+            recipe=context.recipe,
+            source_artifacts=context.source_artifacts,
+            run_segment=0,
+        )
+        assert client.starts == 1
+        assert client.runs == []
+
+        now[0] += wandb_module.INIT_RETRY_BACKOFF_SECONDS
+        tracker.record(_event(scenario="retry-sdk", commit_number=1, run_step=0))
+        scenario_logger.log({"training/queue": 1}, namespace="operations")
+
+        assert client.starts == 2
+        assert len(client.runs) == 1
+        assert client.runs[0].summary.get("train/step") == 0
+        assert client.runs[0].summary.get("reef/operations_events") == 1
+    finally:
+        tracker.close()

@@ -8,10 +8,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
@@ -30,16 +32,18 @@ from tests.routing.routing_fakes import (
     running_router,
 )
 
-from reef.api.assembly.services import build_service_app
-from reef.api.inference import routed as routed_replica
 from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError
+from reef.core.http.auth import ClientCredential, client_token_for
 from reef.deploy import orchestrator
 from reef.deploy.routing.cli import main as routing_cli
+from reef.deploy.server.services import LazyRegisteredScenarios, build_service_app
+from reef.inference.api import routed as routed_replica
 from reef.routing.managed.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV
 from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import RoutingSnapshot
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.queries import ItemFilter
 from reef.storage.sql.data.store import SQLiteDataStore
 
 ENVIRONMENT = {MANAGEMENT_TOKEN_ENV: "management-test-token", SELECTION_TOKEN_ENV: SELECTION_TOKEN}
@@ -64,7 +68,9 @@ def stored_records(tmp_path: Path, scenario: str = "coding") -> list[dict[str, o
     store that assembly opens in the record directory."""
     task_files = LocalTaskFileStore(tmp_path / "unused-task-files")
     with closing(task_files), closing(SQLiteDataStore(tmp_path / "records" / "data", task_files)) as data:
-        items = data.query(scenario, kind="record", scenario=scenario, origin=scenario, request_type="inference")
+        items = data.query(
+            scenario, ItemFilter(kind="record", scenario=scenario, origin=scenario, request_type="inference")
+        )
         return [dict(item.content["payload"]) for item in items]
 
 
@@ -132,6 +138,14 @@ def test_a_manifest_scenario_is_routed_and_recorded_and_others_keep_the_ordinary
 
             other = await client.post("/v1/chat/completions", headers=routing_headers("math"), json=CHAT)
             assert other.status == 404
+
+            # A routed Scenario keeps the token, reserved-header and model checks.
+            chat = "/v1/chat/completions"
+            assert (await client.post(chat, json=CHAT)).status == 401
+            forged = await client.post(chat, headers={**routing_headers(), "x-selected-model": "teacher"}, json=CHAT)
+            assert forged.status == 400
+            unknown = await client.post(chat, headers=routing_headers(), json={**CHAT, "model": "other"})
+            assert unknown.status == 400
             assert len(router.selections) == 2
 
     asyncio.run(run())
@@ -141,6 +155,43 @@ def test_a_manifest_scenario_is_routed_and_recorded_and_others_keep_the_ordinary
         ("teacher", "rule"),
     ]
     assert {entry["router_config_hash"] for entry in routing} == {ROUTER_HASH}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_client_token_calls_a_manifest_scenario_only_when_it_is_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    """A manifest can name a scenario that nobody registered or that was deleted. A client token's call to it reaches
+    neither the router nor a provider, and leaves no record."""
+    registered: set[str] = set()
+    monkeypatch.setattr(LazyRegisteredScenarios, "has", lambda self, scenario: scenario in registered)
+    token = client_token_for(SERVICE_TOKEN, ClientCredential("coding", int(time.time()) + 600))
+    headers = {"Authorization": f"Bearer {token}", "x-reef-scenario": "coding"}
+
+    async def run() -> None:
+        async with replica(tmp_path, monkeypatch) as (client, router):
+            await wait_for_ready_status(client, 200)
+            call = {**CHAT, "stream": stream}
+            refused = await client.post("/v1/chat/completions", headers=headers, json=call)
+            assert refused.status == 404, await refused.text()
+            assert router.selections == [] and stored_records(tmp_path) == []
+            registered.add("coding")
+            answer = await client.post("/v1/chat/completions", headers=headers, json=call)
+            assert answer.status == 200 and await answer.read()
+
+            # A deletion takes effect at the next call.
+            registered.clear()
+            assert (await client.post("/v1/chat/completions", headers=headers, json=call)).status == 404
+
+            def unreadable(self: LazyRegisteredScenarios, scenario: str) -> bool:
+                raise OSError("no store")
+
+            monkeypatch.setattr(LazyRegisteredScenarios, "has", unreadable)
+            assert (await client.post("/v1/chat/completions", headers=headers, json=call)).status == 503
+
+    asyncio.run(run())
+    assert len(stored_records(tmp_path)) == 1
 
 
 @pytest.mark.unit
@@ -173,24 +224,6 @@ def test_readiness_follows_the_router_and_needs_no_token(tmp_path: Path, monkeyp
 
 
 @pytest.mark.unit
-def test_a_manifest_scenario_keeps_the_routing_request_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def run() -> None:
-        async with replica(tmp_path, monkeypatch) as (client, _):
-            await wait_for_ready_status(client, 200)
-            assert (await client.post("/v1/chat/completions", json=CHAT)).status == 401
-            forged = await client.post(
-                "/v1/chat/completions", headers={**routing_headers(), "x-selected-model": "teacher"}, json=CHAT
-            )
-            assert forged.status == 400
-            unknown = await client.post(
-                "/v1/chat/completions", headers=routing_headers(), json={**CHAT, "model": "other"}
-            )
-            assert unknown.status == 400
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
 def test_stopping_the_replica_stores_the_record_of_an_open_stream(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -205,6 +238,50 @@ def test_stopping_the_replica_stores_the_record_of_an_open_stream(
     asyncio.run(run())
     routing = stored_records(tmp_path)[0]["metadata"]["routing"]  # type: ignore[index]
     assert routing["delivery_outcome"] == "incomplete"
+
+
+@pytest.mark.unit
+def test_verified_runtime_hash_calls_hashes_and_ready_concurrently(tmp_path: Path) -> None:
+    import threading
+
+    from reef.inference.api.routed import ReplicaRouter
+
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    class ConcurrentManagement:
+        def runtime_hashes(self):
+            barrier.wait()
+            return SimpleNamespace(
+                activation_status="active",
+                active_runtime_hash=RUNTIME_HASH,
+                generated_runtime_hash=RUNTIME_HASH,
+            )
+
+        def ready(self) -> bool:
+            barrier.wait()
+            return True
+
+    router = ReplicaRouter(None, None, None, ConcurrentManagement())  # type: ignore[arg-type]
+    assert asyncio.run(router.verified_runtime_hash()) == RUNTIME_HASH
+
+
+@pytest.mark.unit
+def test_a_replica_with_a_manifest_checks_the_named_models_and_serves_none(tmp_path: Path) -> None:
+    path = tmp_path / "manifest.yaml"
+    path.write_text(json.dumps(routing_manifest("http://127.0.0.1:1")), encoding="utf-8")
+    entry = {"url": "http://127.0.0.1:1", "model": "m"}
+    settings = replace(external_settings(tmp_path, path), inference_models={"judge": entry})
+    with pytest.raises(ValueError, match=r"inference\.models"):
+        build_service_app("inference", replace(settings, inference_models={"a.b": entry}), environ=ENVIRONMENT)
+    app = build_service_app("inference", settings, environ=ENVIRONMENT)
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            url = "/reef/scenarios/coding/models/judge/v1/chat/completions"
+            answer = await client.post(url, headers=routing_headers(), json=CHAT)
+            assert answer.status == 404 and "does not serve inference.models" in await answer.text()
+
+    asyncio.run(run())
 
 
 @pytest.mark.unit

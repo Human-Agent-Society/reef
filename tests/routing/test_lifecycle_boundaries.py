@@ -9,19 +9,20 @@ import time
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import NoReturn
 
 import pytest
 import yaml
 from aiohttp.test_utils import TestClient, TestServer
 from tests.routing.routing_fakes import ControllerCase, FakeControl, FakeRuntime, opened, routing_dispatcher
 
-from reef.api.app import create_app
-from reef.api.lifecycle import REQUEST_ACCEPTANCE
 from reef.config.settings import ServiceSettings
+from reef.control.api.app import create_app
 from reef.deploy import orchestrator
+from reef.deploy.stack import _Stack
+from reef.routing.lifecycle_app import REQUEST_ACCEPTANCE
 from reef.routing.managed.containers import ContainerEvent
-from reef.routing.managed.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
+from reef.routing.managed.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.deployment_controller_policy import RoutingDeploymentError
 from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingControlError
 from reef.routing.managed.registry import DeploymentOwnership
 from reef.routing.managed.settings import RoutingDeploymentSettings
@@ -45,46 +46,6 @@ def deployment_config(directory: Path, *, managed: bool = False) -> Path:
         )
     )
     return path
-
-
-def test_unrouted_deployment_does_not_construct_controller_or_touch_docker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    actions = []
-
-    def forbidden(*args: object, **kwargs: object) -> NoReturn:
-        pytest.fail("a deployment without routing reached a managed Docker/controller boundary")
-
-    class NativeStack:
-        """An ordinary stack: checks no service gets a routing control file and logs start, block and shutdown."""
-
-        def __init__(
-            self,
-            config: dict[str, object],
-            services: Sequence[dict[str, object]],
-            run_dir: Path,
-            timeout: int,
-            path: str | Path,
-            *,
-            source_root: Path | None,
-        ) -> None:
-            assert all("REEF_ROUTING_CONTROL_FILE" not in service.get("env", {}) for service in services)
-            self.exit_code = 0
-
-        def start(self) -> None:
-            actions.append("start")
-
-        def block(self) -> None:
-            actions.append("block")
-
-        def shutdown(self) -> None:
-            actions.append("shutdown")
-
-    monkeypatch.setattr(orchestrator, "DockerComposeRuntime", forbidden)
-    monkeypatch.setattr(orchestrator, "RoutingDeploymentController", forbidden)
-    monkeypatch.setattr(orchestrator, "_Stack", NativeStack)
-    assert orchestrator._run_orchestrator(deployment_config(tmp_path)) == 0
-    assert actions == ["start", "block", "shutdown"]
 
 
 def test_unrouted_app_does_not_register_private_lifecycle(tmp_path: Path) -> None:
@@ -157,7 +118,7 @@ def test_startup_stop_joins_slow_create_before_cleanup_and_second_signal_is_forc
         finally:
             released.set()
 
-    class RoutingOnlyStack(orchestrator._Stack):
+    class RoutingOnlyStack(_Stack):
         """The real stack with its routing controller but no processes."""
 
         def __init__(

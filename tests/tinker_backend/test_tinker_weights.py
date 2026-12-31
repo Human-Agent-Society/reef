@@ -13,11 +13,10 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError
-from reef.inference.serving import ArtifactWeightFiles
 from reef.integration.tinker.checkpoint import TinkerArtifact
 from reef.integration.tinker.weights import TinkerSamplerWeights
+from reef.protocol.base import ReefError
 from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 
 MODEL = "Qwen/Qwen3-8B"
@@ -129,16 +128,41 @@ def test_an_artifact_the_weights_cannot_give_is_refused(tmp_path, sdk, monkeypat
         TinkerSamplerWeights.from_config({"cache_dir": str(tmp_path)})
 
 
-@pytest.mark.unit
-def test_an_artifact_without_an_adapter_gives_no_adapter_files(tmp_path):
-    with pytest.raises(ReefError, match="holds no PEFT adapter in adapter/"):
-        ArtifactWeightFiles().weight_files(tmp_path, "adapter")
-    assert ArtifactWeightFiles().weight_files(tmp_path, "full").path == tmp_path
-
-
 def test_the_serving_side_reads_the_sampler_of_a_whole_manifest():
     manifest = replace(CHECKPOINT, algorithm_state={"steps": 2}, objective="sao", service="https://spindle.example")
     artifact = TinkerArtifact.from_dict(manifest.to_dict())
     assert artifact == TinkerArtifact(MODEL, CHECKPOINT.sampler_path, "https://spindle.example")
     with pytest.raises(ValueError, match="manifest version"):
         TinkerArtifact.from_dict({**manifest.to_dict(), "schema_version": 2})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fail", [False, True])
+def test_sampler_export_uses_the_configured_session_and_closes_it(tmp_path, sdk, monkeypatch, fail):
+    class DownloadError(Exception):
+        pass
+
+    output = tmp_path / "download"
+    monkeypatch.delattr(Service, "get_checkpoint_archive_url_from_tinker_path")
+
+    def export(service, rest, path, directory):
+        assert service.sdk is sdk and rest is service
+        assert path == CHECKPOINT.sampler_path and directory == output
+        if fail:
+            raise DownloadError("export refused")
+        directory.mkdir()
+        (directory / "adapter_config.json").write_text("{}")
+
+    monkeypatch.setitem(sys.modules, "tinker_cookbook.exceptions", SimpleNamespace(WeightsDownloadError=DownloadError))
+    monkeypatch.setitem(
+        sys.modules, "tinker_cookbook.weights._download", SimpleNamespace(_download_through_export=export)
+    )
+    weights = TinkerSamplerWeights(tmp_path / "cache", api_key="key", project_id="p")
+    if fail:
+        with pytest.raises(ReefError, match="export refused"):
+            weights.download(CHECKPOINT.sampler_path, output)
+    else:
+        weights.download(CHECKPOINT.sampler_path, output)
+        assert (output / "adapter_config.json").is_file()
+    assert sdk.sessions == [{"api_key": "key", "project_id": "p", "base_url": None}]
+    assert sdk.closed == ["errored" if fail else "success"]

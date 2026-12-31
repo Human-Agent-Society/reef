@@ -19,7 +19,7 @@ SUBCOMMANDS = ("serve", "turn", "mount", "status")
 
 
 def _parser() -> argparse.ArgumentParser:
-    from reef.harness.runners.native.serve import DEFAULT_POLL_INTERVAL_S, DEFAULT_TURN_TIMEOUT_S, FOLLOW_MODES
+    from reef.harness.runners.native.serve_types import DEFAULT_POLL_INTERVAL_S, DEFAULT_TURN_TIMEOUT_S, FOLLOW_MODES
 
     parser = argparse.ArgumentParser(prog="reef-native", description="Reef's native coding agent, the serve form.")
     commands = parser.add_subparsers(dest="command", required=True)

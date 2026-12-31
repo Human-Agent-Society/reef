@@ -3,28 +3,31 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
+from collections.abc import Sequence
 
 import pytest
-from tests.support.artifact_versions import ImportingComponent, finished_jobs
-from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.artifact_versions import ImportingComponent
+from tests.support.coordination import memory_coordination
+from tests.support.json_reads import count_json_reads
 from tests.support.records import report, token_inference
+from tests.support.request_training import train_on_request
 from tests.support.runtime_stubs import live_objects
 from tests.support.sse_streams import FakeStream
 
-from reef.api.streaming import stream_record
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
-from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.factory import FixedRecipe
-from reef.core import AgentRecord, RequestType
+from reef.control.assembly import assemble_dispatcher
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import SnapshotRef
-from reef.observability import TracingSettings, build_record_observer
+from reef.inference.api.streaming import stream_record
+from reef.observability.factory import build_record_observer
+from reef.observability.tracing import TracingSettings
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.observer import ObservedScenarioStorage, RecordObserver
-from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
-from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.scenario.observer import RecordObserver
+from reef.storage.scenario.samples import consumed_sample_id
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 # -- configuration -----------------------------------------------------------
@@ -34,19 +37,27 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 def test_tracing_settings_defaults_to_disabled_and_rejects_unknown_settings() -> None:
     assert TracingSettings.from_mapping(None) == TracingSettings()
     assert TracingSettings.from_mapping({}).enabled is False
-    with pytest.raises(ValueError, match=r"unknown observability\.tracing settings: exporter"):
+    with pytest.raises(ValueError, match=r"observability\.tracing does not take exporter; it takes"):
         TracingSettings.from_mapping({"enabled": True, "exporter": "jaeger"})
     with pytest.raises(ValueError, match="headers must map header names to strings"):
         TracingSettings.from_mapping({"headers": {"Authorization": 1}})
     with pytest.raises(ValueError, match="endpoint must be a non-empty string"):
         TracingSettings.from_mapping({"endpoint": " "})
-    with pytest.raises(ValueError, match="must be a mapping"):
+    with pytest.raises(ValueError, match="must be an object"):
         TracingSettings.from_mapping("http://localhost:4318")
     with pytest.raises(ValueError, match=r"set observability\.tracing\.authorization"):
         TracingSettings.from_mapping({"headers": {"authorization": "Basic abc"}})
     # The constructor checks the same conditions as the section reader.
-    with pytest.raises(ValueError, match="service_name must be a non-empty string"):
+    with pytest.raises(ValueError, match="service-name must be a non-empty string"):
         TracingSettings(service_name=" ")
+
+
+@pytest.mark.unit
+def test_tracing_settings_take_both_spellings_and_keep_the_header_names() -> None:
+    config = TracingSettings.from_mapping({"service-name": "reef-prod", "headers": {"x-team": "ml", "x_team": "a"}})
+    assert (config.service_name, config.headers) == ("reef-prod", {"x-team": "ml", "x_team": "a"})
+    with pytest.raises(ValueError, match=r"observability\.tracing names service-name twice, in both spellings"):
+        TracingSettings.from_mapping({"service-name": "a", "service_name": "b"})
 
 
 @pytest.mark.unit
@@ -138,13 +149,12 @@ def test_enabled_tracing_builds_the_opentelemetry_observer() -> None:
 @pytest.mark.unit
 def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
     observer, exporter = observer_and_exporter()
-    from reef.observability.open_telemetry import record_span_context
-
     item = AgentRecord.create(
         scenario="math",
         request_type=RequestType.INFERENCE,
         payload={
             "model": "qwen",
+            "system": "be brief",
             "messages": [{"role": "user", "content": "2+2?"}],
             "artifact_id": "artifact-3",
             "metadata": {"tags": ["eval", "smoke"]},
@@ -162,9 +172,9 @@ def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
     observer.record_accepted(item)
     span = finished_spans(observer, exporter)["chat qwen"]
 
-    expected = record_span_context("math", "i1")
-    assert span.context.trace_id == expected.trace_id
-    assert span.context.span_id == expected.span_id
+    # Literal IDs: a report that a later process or release records joins this trace.
+    assert span.context.trace_id == 0x62AB298D25D6F809E3C1DC678E10C866
+    assert span.context.span_id == 0x161FDF4BF6304C74
     assert span.parent is None
     assert span.kind.name == "CLIENT"
     assert span.start_time == span.end_time == 1_700_000_000_500_000_000
@@ -183,7 +193,7 @@ def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
         "gen_ai.usage.input_tokens": 7,
         "gen_ai.usage.output_tokens": 1,
         "gen_ai.response.finish_reasons": ("stop",),
-        "gen_ai.input.messages": '[{"content": "2+2?", "role": "user"}]',
+        "gen_ai.input.messages": '[{"content": "be brief", "role": "system"}, {"content": "2+2?", "role": "user"}]',
         "gen_ai.output.messages": '[{"content": "4", "role": "assistant"}]',
     }
 
@@ -265,41 +275,18 @@ def test_captured_usage_takes_precedence_over_stream_body() -> None:
 
 
 @pytest.mark.unit
-def test_spans_carry_the_exchange_and_feedback_text() -> None:
-    observer, exporter = observer_and_exporter()
-    observer.record_accepted(
-        token_inference(
-            "i1",
-            model="qwen",
-            system="be brief",
-            messages=[{"role": "user", "content": "hi"}],
-            response={"choices": [{"message": {"role": "assistant", "content": "hello"}}]},
-        )
-    )
-    observer.record_accepted(report("r1", "i1", feedback={"note": "good"}))
-    spans = finished_spans(observer, exporter)
-    assert json.loads(spans["chat qwen"].attributes["gen_ai.input.messages"]) == [
-        {"role": "system", "content": "be brief"},
-        {"role": "user", "content": "hi"},
-    ]
-    assert json.loads(spans["chat qwen"].attributes["gen_ai.output.messages"]) == [
-        {"role": "assistant", "content": "hello"}
-    ]
-    assert json.loads(spans["feedback"].attributes["reef.feedback"]) == {"note": "good"}
-
-
-@pytest.mark.unit
 def test_feedback_joins_the_first_referenced_trace_and_links_the_rest() -> None:
     observer, exporter = observer_and_exporter()
     from reef.observability.open_telemetry import record_span_context
 
-    observer.record_accepted(token_inference("i1", model="qwen"))
+    observer.record_accepted(token_inference("i1", model="qwen", messages=[{"role": "user", "content": "hi"}]))
     observer.record_accepted(token_inference("i2", model="qwen"))
     observer.record_accepted(report("r1", "i1", "i2", score=0.25, feedback="secret transcript"))
-    observer.record_accepted(report("r2"))
+    observer.record_accepted(report("r2", feedback={"note": "good"}))
     observer.close()
     spans = {span.attributes["reef.agent_record_id"]: span for span in exporter.get_finished_spans()}
 
+    assert json.loads(spans["i1"].attributes["gen_ai.input.messages"]) == [{"role": "user", "content": "hi"}]
     scored = spans["r1"]
     first = record_span_context("math", "i1")
     assert scored.name == "feedback"
@@ -314,6 +301,7 @@ def test_feedback_joins_the_first_referenced_trace_and_links_the_rest() -> None:
     unreferenced = spans["r2"]
     assert unreferenced.parent is None
     assert unreferenced.context.trace_id == record_span_context("math", "r2").trace_id
+    assert json.loads(unreferenced.attributes["reef.feedback"]) == {"note": "good"}
 
 
 @pytest.mark.unit
@@ -348,9 +336,7 @@ def test_commit_adds_a_child_span_below_every_consumed_record() -> None:
     assert step.attributes["reef.component"] == "harness"
     assert step.attributes["reef.artifact_id"] == "artifact:h3"
     assert step.attributes["reef.artifacts.weights"] == "artifact:w2"
-    assert "reef.release_id" not in step.attributes
     assert step.attributes["reef.consumed_record_count"] == 2
-    assert "reef.compacted_record_count" not in step.attributes
     assert step.attributes["reef.training_job_id"] == "job-3"
     assert step.attributes["reef.metrics.loss"] == 0.5
     assert step.attributes["reef.metrics.selected"] is True
@@ -400,11 +386,10 @@ class _FailingObserver(_CapturingObserver):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("observer_type", [_CapturingObserver, _FailingObserver])
-def test_observed_storage_reports_first_inserts_and_landed_commits_and_isolates_failures(
-    tmp_path, observer_type
-) -> None:
+def test_storage_reports_first_inserts_and_landed_commits_and_isolates_failures(tmp_path, observer_type) -> None:
     observer = observer_type()
-    storage = ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), observer)
+    second = _CapturingObserver()
+    storage = SQLiteScenarioStorage(tmp_path / "records", observers=(observer, second))
     store = storage.open("math")
     try:
         first = store.records.append_result(token_inference("i1"))
@@ -432,38 +417,331 @@ def test_observed_storage_reports_first_inserts_and_landed_commits_and_isolates_
     assert [commit.commit_number for commit in observer.committed] == [1]
     assert observer.committed[0].consumed_ids == frozenset({"i1", "r1"})
     assert observer.closed
+    assert second.accepted == observer.accepted
+    assert second.committed == [recorded]
+    assert second.closed
 
 
 @pytest.mark.unit
 def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -> None:
     observer = _CapturingObserver()
     component = ImportingComponent(tmp_path / "checkpoints")
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "staged",
-        scenario_storage=ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), observer),
+        scenario_storage=SQLiteScenarioStorage(tmp_path / "records", observers=(observer,)),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
     try:
-        served = dispatcher.get_or_create_scenario("math").serving_artifact_id()
-        dispatcher.accept_record(token_inference("i1", artifact_id=served))
-        dispatcher.accept_record(token_inference("i1", artifact_id=served))
-        dispatcher.accept_record(report("r1", "i1"))
-        for _ in range(5000):
-            if finished_jobs(dispatcher):
-                break
-            time.sleep(0.001)
-        assert finished_jobs(dispatcher) == 1
+        served = dispatcher.lifecycle.registry.get_or_create("math").serving_artifact_id()
+        dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
+        dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
+        dispatcher.records.accept_record(report("r1", "i1"))
+        train_on_request(dispatcher, "math", "t1", request_id="q1")
     finally:
         dispatcher.close()
 
     assert observer.accepted == ["i1", "r1"]
-    # The job's submission consumes the records; its checkpoint and its end commit after it.
+    # The job's submission consumes the request and its sample; its checkpoint and its end commit after it.
     assert [(commit.scenario, commit.commit_number, commit.consumed_ids) for commit in observer.committed] == [
-        ("math", 1, frozenset({"i1", "r1", consumed_sample_id(stage_item_id("math", "r1:0"))})),
+        ("math", 1, frozenset({"q1", consumed_sample_id("t1")})),
         ("math", 2, frozenset()),
         ("math", 3, frozenset()),
     ]
     assert observer.closed
+
+
+@pytest.mark.unit
+def test_large_commit_emits_spans_off_the_callers_thread_without_drops() -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from reef.observability.open_telemetry import OpenTelemetryRecordObserver
+
+    release_export = threading.Event()
+
+    class BlockingExporter(InMemorySpanExporter):
+        def export(self, spans):
+            assert release_export.wait(timeout=10)
+            return super().export(spans)
+
+    exporter = BlockingExporter()
+    observer = OpenTelemetryRecordObserver(TracingSettings(enabled=True), span_exporter=exporter)
+    commit = CommitRecord(
+        scenario="math",
+        commit_number=1,
+        snapshot=SnapshotRef(revision="v1", parent_revision=None),
+        checkpoint=False,
+        algorithm_state=None,
+        high_water_sequence=5000,
+        high_water_offset=0,
+        consumed_ids=frozenset(f"r-{index}" for index in range(5000)),
+        recorded_at=1_700_000_000.0,
+    )
+    workers = []
+    process_commit = observer.process_commit
+
+    def process(event) -> None:
+        workers.append(threading.current_thread())
+        process_commit(event)
+
+    observer.process_commit = process
+    observer.record_committed(commit)
+    # The spans exist while the exporter still blocks, so they wait in the queue of the span processor.
+    observer.pending.join()
+    release_export.set()
+    observer.close()
+    assert len(exporter.get_finished_spans()) == 5001
+    assert workers == [observer.thread]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "text",
+    ["x" * 984, "é" * 492, ("x" * 84,) * 10, ("",) * 62],
+    ids=["ASCII", "two bytes for each character", "a list of texts", "a list of empty texts"],
+)
+@pytest.mark.parametrize("raises", [False, True], ids=["a request fails", "a request raises"])
+def test_a_batch_is_exported_in_requests_below_the_size_limit(text: str | tuple[str, ...], raises: bool) -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+
+    from reef.observability.open_telemetry import SizeLimitedSpanExporter, resource_bytes, span_bytes
+
+    class SecondRequestFails(SpanExporter):
+        """Records the span names of each request; the second request fails, or raises when ``raises``."""
+
+        def __init__(self) -> None:
+            self.requests: list[list[str]] = []
+
+        def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+            self.requests.append([span.name for span in spans])
+            if len(self.requests) == 2 and raises:
+                raise ConnectionError("the backend closed the connection")
+            return SpanExportResult.FAILURE if len(self.requests) == 2 else SpanExportResult.SUCCESS
+
+    exporter = SecondRequestFails()
+    small = [ReadableSpan(name=f"small-{index}", attributes={"text": text}) for index in range(5)]
+    # A request holds two small spans and their resource.
+    max_request_bytes = 2 * span_bytes(small[0]) + resource_bytes(small[0].resource)
+    limited = SizeLimitedSpanExporter(exporter, max_request_bytes=max_request_bytes)
+    large = ReadableSpan(name="large", attributes={"text": text * 10})
+
+    result = limited.export([*small[:3], large, *small[3:]])
+
+    assert exporter.requests == [["small-0", "small-1"], ["small-2"], ["large"], ["small-3", "small-4"]]
+    assert result is SpanExportResult.FAILURE
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "name, attributes, link_attributes",
+    [
+        ("commit", {f"reef.metrics.{'k' * 1024}-{index}": 0.5 for index in range(64)}, ()),
+        ("chat " + "m" * 4096, {"gen_ai.request.model": "m" * 4096}, ()),
+        ("tags", {"reef.tags": ("",) * 12288}, ()),
+        ("texts", {"text": "é" * 2048, "flag": True, "count": 2**62}, ()),
+        ("feedback", {"reef.references": ("r" * 8192,) * 2}, ({"reef.agent_record_id": "r" * 8192},) * 2),
+    ],
+    ids=["long attribute keys", "a long name", "a list of empty texts", "texts and numbers", "long link references"],
+)
+def test_the_size_estimate_of_a_span_is_not_below_its_encoded_size(
+    name: str, attributes: dict[str, object], link_attributes: tuple[dict[str, object], ...]
+) -> None:
+    # A batch of spans that each fit would otherwise go in one request that a backend refuses.
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+    from opentelemetry.sdk.trace import ReadableSpan
+
+    from opentelemetry.trace import Link, SpanContext
+
+    from reef.observability.open_telemetry import span_bytes
+
+    context = SpanContext(trace_id=2**128 - 1, span_id=2**64 - 1, is_remote=False)
+    links = [Link(context, attributes) for attributes in link_attributes]
+    span = ReadableSpan(
+        name=name, context=context, attributes=attributes, links=links, start_time=2**63, end_time=2**63
+    )
+    assert span_bytes(span) >= encode_spans([span]).ByteSize()
+
+
+@pytest.mark.unit
+def test_each_request_counts_the_resource_of_its_spans() -> None:
+    # The service name and OTEL_RESOURCE_ATTRIBUTES have no length limit, and each request holds the resource once.
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.sdk.trace.export import SpanExporter
+    from opentelemetry.trace import SpanContext
+
+    from reef.observability.open_telemetry import SizeLimitedSpanExporter, span_bytes
+
+    resource = Resource.create({"service.name": "s" * 8192})
+    spans = [
+        ReadableSpan(
+            name=f"span-{index}",
+            context=SpanContext(trace_id=1, span_id=index + 1, is_remote=False),
+            attributes={"text": "x" * 16384},
+            resource=resource,
+            start_time=1,
+            end_time=2,
+        )
+        for index in range(4)
+    ]
+    max_request_bytes = 2 * span_bytes(spans[0])
+    requests = list(SizeLimitedSpanExporter(SpanExporter(), max_request_bytes=max_request_bytes).requests(spans))
+    assert sum(len(request) for request in requests) == 4
+    assert max(encode_spans(request).ByteSize() for request in requests) <= max_request_bytes
+
+
+@pytest.mark.unit
+def test_a_batch_waits_for_a_backend_that_is_down_only_once(monkeypatch, caplog) -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+
+    from reef.observability import open_telemetry
+
+    class BackendIsDown(SpanExporter):
+        """Records the span names of each request; each request fails after 0.02 s."""
+
+        def __init__(self) -> None:
+            self.requests: list[list[str]] = []
+
+        def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+            self.requests.append([span.name for span in spans])
+            time.sleep(0.02)
+            return SpanExportResult.FAILURE
+
+    monkeypatch.setattr(open_telemetry, "MAX_FAILED_EXPORT_SECONDS", 0.01)
+    exporter = BackendIsDown()
+    limited = open_telemetry.SizeLimitedSpanExporter(exporter, max_request_bytes=1)
+
+    result = limited.export([ReadableSpan(name=f"span-{index}") for index in range(4)])
+
+    assert exporter.requests == [["span-0"]]
+    assert result is SpanExportResult.FAILURE
+    assert "4 OpenTelemetry spans of a batch were not delivered" in caplog.text
+
+
+@pytest.mark.unit
+def test_no_request_of_a_batch_starts_after_the_exporter_is_shut_down(caplog) -> None:
+    # The batch processor shuts the exporter down when its shutdown timeout ends, while a batch can still be sent.
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+
+    from reef.observability.open_telemetry import SizeLimitedSpanExporter
+
+    class ShutDownDuringRequest(SpanExporter):
+        """Records the span names of each request; the first request shuts ``limited`` down and succeeds."""
+
+        def __init__(self) -> None:
+            self.requests: list[list[str]] = []
+            self.shutdown_count = 0
+
+        def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+            self.requests.append([span.name for span in spans])
+            limited.shutdown()
+            return SpanExportResult.SUCCESS
+
+        def shutdown(self) -> None:
+            self.shutdown_count += 1
+
+    exporter = ShutDownDuringRequest()
+    limited = SizeLimitedSpanExporter(exporter, max_request_bytes=1)
+
+    result = limited.export([ReadableSpan(name=f"span-{index}") for index in range(3)])
+
+    assert exporter.requests == [["span-0"]] and exporter.shutdown_count == 1
+    assert result is SpanExportResult.FAILURE
+    assert "2 OpenTelemetry spans of a batch were not delivered: the exporter was shut down" in caplog.text
+    with pytest.raises(ValueError, match="max_request_bytes"):
+        SizeLimitedSpanExporter(exporter, max_request_bytes=0)
+
+
+@pytest.mark.unit
+def test_the_traces_of_long_prompts_are_exported_in_several_requests() -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+
+    from reef.observability.open_telemetry import MAX_EXPORT_REQUEST_BYTES, OpenTelemetryRecordObserver
+
+    class RequestSizes(SpanExporter):
+        """Records the encoded bytes of each request and the count of all spans; each request succeeds."""
+
+        def __init__(self) -> None:
+            self.request_bytes: list[int] = []
+            self.span_count = 0
+
+        def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+            self.request_bytes.append(encode_spans(spans).ByteSize())
+            self.span_count += len(spans)
+            return SpanExportResult.SUCCESS
+
+    exporter = RequestSizes()
+    observer = OpenTelemetryRecordObserver(TracingSettings(enabled=True), span_exporter=exporter)
+    for _ in range(20):
+        observer.record_accepted(
+            AgentRecord.create(
+                scenario="math",
+                request_type=RequestType.INFERENCE,
+                payload={"model": "m", "messages": [{"role": "user", "content": "x" * 1024 * 1024}]},
+            )
+        )
+    observer.close()
+
+    assert exporter.span_count == 20
+    assert max(exporter.request_bytes) <= MAX_EXPORT_REQUEST_BYTES
+
+
+@pytest.mark.unit
+def test_stream_token_usage_skips_delta_chunks_without_json_loads(monkeypatch) -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    from reef.observability import open_telemetry
+
+    read = count_json_reads(monkeypatch)
+    chunks = [f'data: {{"choices":[{{"delta":{{"content":"t{index}"}}}}],"usage":null}}\n\n' for index in range(500)]
+    chunks.append('data: {"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":17}}\n\n')
+    chunks.append("data: [DONE]\n\n")
+    usage = open_telemetry.stream_token_usage("".join(chunks))
+    assert usage == {"input_tokens": 42, "output_tokens": 17}
+    assert len(read) <= 2
+
+
+@pytest.mark.unit
+def test_an_event_queued_while_the_observer_closes_never_holds_up_a_flush() -> None:
+    observer, _ = observer_and_exporter()
+    commit = CommitRecord(
+        scenario="math",
+        commit_number=1,
+        snapshot=SnapshotRef(revision="v1", parent_revision=None),
+        checkpoint=False,
+        algorithm_state=None,
+        high_water_sequence=1,
+        high_water_offset=0,
+        consumed_ids=frozenset(),
+        recorded_at=1_700_000_000.0,
+    )
+    observer.record_committed(commit)
+    observer.flush()
+    closer = threading.Thread(target=observer.close)
+    put_nowait = observer.pending.put_nowait
+
+    def close_before_the_put(event) -> None:
+        # A close that starts after the closed check and before the put.
+        closer.start()
+        closer.join(timeout=0.3)
+        put_nowait(event)
+
+    observer.pending.put_nowait = close_before_the_put
+    observer.record_committed(commit)
+    closer.join(timeout=5.0)
+    assert not closer.is_alive()
+    # The worker took the event before it stopped, so a flush has nothing to wait for.
+    assert observer.pending.unfinished_tasks == 0

@@ -23,9 +23,9 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from reef.core.errors import ReefError
 from reef.execution.sandbox.process import SandboxProgram
-from reef.harness.adapters.descriptor import AdapterDescriptor, InstallSpec
+from reef.harness.adapters.descriptor import AdapterDescriptor, InstallSpec, with_extras
+from reef.protocol.base import ReefError
 
 #: Where per-adapter install prefixes live; ``REEF_HARNESS_PREFIX`` moves the
 #: root, and an adapter's own prefix is that root plus the adapter name.
@@ -123,9 +123,9 @@ def version_probe_env(descriptor: AdapterDescriptor, root: Path) -> dict[str, st
 
 
 def pin_label(install: InstallSpec) -> str:
-    """The pin as an operator reads it: a package at a version, a repository at a ref."""
+    """The pin as an operator reads it: a package at a version, a repository at a ref with its extras."""
     if install.kind == "git":
-        return f"{install.repository}@{install.ref}"
+        return with_extras(f"{install.repository}@{install.ref}", install.extras)
     return f"{install.package}@{install.version}"
 
 
@@ -209,7 +209,17 @@ def install_git(install: InstallSpec, prefix: Path) -> None:
     )
     shutil.rmtree(source / ".git", ignore_errors=True)
     run_install_command([sys.executable, "-m", "venv", str(venv)])
-    run_install_command([str(venv / "bin" / "python"), "-m", "pip", "install", "--quiet", "-e", str(source)])
+    run_install_command(
+        [
+            str(venv / "bin" / "python"),
+            "-m",
+            "pip",
+            "install",
+            "--quiet",
+            "-e",
+            with_extras(str(source), install.extras),
+        ]
+    )
     prefix.joinpath(PIN_FILE).write_text(f"{pin_label(install)}\n", encoding="utf-8")
 
 

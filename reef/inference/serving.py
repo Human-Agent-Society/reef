@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,20 +29,11 @@ from typing import Any
 from reef.artifact.artifact import Artifact, ArtifactSourceError
 from reef.artifact.base_root import read_base_root
 from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapshot, model_directory, read_reference
-from reef.core.errors import ReefError
-from reef.core.evaluation import ArtifactKind
-from reef.core.served_models import ServedArtifact
+from reef.core.evaluation.policy import ArtifactKind
+from reef.core.serving import ServedArtifact
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactWeights, WeightFiles, WeightLayout
-from reef.inference.interfaces import (
-    AdapterEngine,
-    InferenceBackend,
-    InferenceHandler,
-    InferenceRuntime,
-    RuntimeContractError,
-    RuntimeLoadId,
-    full_weight_name,
-    new_runtime_load_id_incarnation,
-)
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.engine_contracts import AdapterEngine, InferenceBackend
 from reef.inference.residency import (
     AdapterCapacityExhaustedError,
     AdapterEvictionFailedError,
@@ -52,6 +43,15 @@ from reef.inference.residency import (
     adapter_name,
     parse_adapter_name,
 )
+from reef.inference.types import (
+    RuntimeContractError,
+    RuntimeLoadId,
+    converted_apis,
+    full_weight_name,
+    new_runtime_load_id_incarnation,
+    normalize_provider_apis,
+)
+from reef.protocol.base import ReefError
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +175,10 @@ class SavedWeightServingRuntime(InferenceRuntime):
     them. Before that, the runtime only sends requests, and an operation that changes the engines raises
     ``ReefError``. ``weights`` gives each snapshot's weight files; the default is ``ArtifactWeightFiles``.
 
+    The boolean engines_open starts false. It is true from the return of engines.open until
+    engines.close succeeds, even if version initialization or generation preparation fails.
+    The backend in ``_opened`` is available only after both steps succeed.
+
     Runtime load IDs belong to one fresh incarnation, so a restart never reuses an ID for other weights. The base
     model serves under the first one, ``base_version``, and each load under the next unused one;
     ``activate_checkpoint`` returns it. ``loaded_version`` is the load ID of the last successful activation, which
@@ -209,6 +213,7 @@ class SavedWeightServingRuntime(InferenceRuntime):
         inference_timeout_s: float = 300.0,
         health_interval_s: float = HEALTH_INTERVAL_S,
         weights: ArtifactWeights | None = None,
+        apis: Sequence[str] | None = None,
     ) -> None:
         if not engines.request_pinning:
             raise RuntimeContractError(
@@ -216,9 +221,11 @@ class SavedWeightServingRuntime(InferenceRuntime):
                 "each request on its weights (ServingEngines.request_pinning)"
             )
         super().__init__(base_url=engines.base_url, inference_timeout_s=inference_timeout_s)
+        self._apis = normalize_provider_apis(apis=apis, label="serving runtime api")
         self._weights = ArtifactWeightFiles() if weights is None else weights
         self.engines = engines
         self._opened: InferenceBackend | None = None
+        self.engines_open = False
         self._handler = handler
         self._model_path = model_path
         self.lock = threading.RLock()
@@ -231,6 +238,21 @@ class SavedWeightServingRuntime(InferenceRuntime):
         self.stopping = threading.Event()
         self._watcher: threading.Thread | None = None
 
+    @property
+    def api(self) -> str:
+        """The primary API dialect served by these engines."""
+        return self._apis[0]
+
+    @property
+    def apis(self) -> tuple[str, ...]:
+        """The API dialects served by these engines, in preference order."""
+        return self._apis
+
+    @property
+    def client_apis(self) -> tuple[str, ...]:
+        native = self._handler.native_apis
+        return self._apis if native is None else converted_apis(native)
+
     def set_owner_sequence(self, sequence: int) -> None:
         self.engines.set_owner_sequence(sequence)
 
@@ -242,13 +264,16 @@ class SavedWeightServingRuntime(InferenceRuntime):
             if self._opened is not None:
                 return
             opened = self.engines.open()
+            self.engines_open = True
             backend = opened.backend
             if not opened.attached:
                 backend.initialize_version(self.loaded_version)
             self.prepare_generation(opened)
             self._opened = backend
-            self._watcher = threading.Thread(target=self.watch_engines, name="reef-serving-health", daemon=True)
-            self._watcher.start()
+            watcher = threading.Thread(target=self.watch_engines, name="reef-serving-health", daemon=True)
+            watcher.start()
+            # Only a thread that runs: ``shutdown`` joins it.
+            self._watcher = watcher
 
     def prepare_generation(self, opened: OpenedEngines) -> None:
         """Resume the opened engines. Full-weight serving keeps them paused until its first verified activation."""
@@ -286,11 +311,17 @@ class SavedWeightServingRuntime(InferenceRuntime):
         """
         return False
 
+    @property
+    def replaces_unbound_engines(self) -> bool:
+        """Whether the watcher replaces failed engines while the runtime ``awaits_first_activation``. True, the
+        default."""
+        return True
+
     def watch_engines(self) -> None:
         """Recover failed engines or retry an unfinished restoration, until the runtime shuts down.
 
         A runtime that awaits its first activation has nothing to restore. The watcher then only replaces failed
-        engines, and the replacements stay paused for that activation.
+        engines (``replaces_unbound_engines``), and the replacements stay paused for that activation.
         """
         while not self.stopping.wait(self.health_interval_s):
             try:
@@ -306,7 +337,7 @@ class SavedWeightServingRuntime(InferenceRuntime):
                     if not self.awaits_first_activation:
                         if not healthy or self.recovery_pending:
                             self.recover_engines()
-                    elif not healthy:
+                    elif not healthy and self.replaces_unbound_engines:
                         # Nothing loads into the replacements, so they stay paused and no route serves.
                         self.recovery_pending = True
                         self.backend.pause()
@@ -326,8 +357,10 @@ class SavedWeightServingRuntime(InferenceRuntime):
         self.stopping.set()
         if self._watcher is not None:
             self._watcher.join()
-        if self._opened is not None:
-            self.engines.close()
+        with self.lock:
+            if self.engines_open:
+                self.engines.close()
+                self.engines_open = False
 
 
 class BackendAdapterEngine(AdapterEngine):
@@ -375,8 +408,8 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
     that restarts the engines, sets it to ``residency.current_adapters()`` of that moment: one adapter for each
     scenario that has one, in activation order, possibly none. ``restart_engines`` loads exactly these adapters into
     new engines and keeps the value after a partial restore, so a retry restores every scenario and not only those
-    that loaded. The value is None again when generation resumes (``resume_restored``). ``recovery_pending`` is true
-    whenever the value is set.
+    that loaded. The value is None again once every binding is known (``finish_restoration``). ``recovery_pending``
+    is true whenever the value is set.
     """
 
     def __init__(
@@ -389,6 +422,7 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
         inference_timeout_s: float = 300.0,
         health_interval_s: float = HEALTH_INTERVAL_S,
         weights: ArtifactWeights | None = None,
+        apis: Sequence[str] | None = None,
     ) -> None:
         self.residency = AdapterResidencyManager(adapter_capacity)
         #: The artifact ID of each resident adapter, indexed by its runtime load ID.
@@ -403,6 +437,7 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             inference_timeout_s=inference_timeout_s,
             health_interval_s=health_interval_s,
             weights=weights,
+            apis=apis,
         )
 
     @property
@@ -481,14 +516,18 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
         artifact. Any other artifact loads its adapter under a new version; a root snapshot of an older Reef, which
         holds an untrained adapter, loads in the same way. Raise ``ReefError`` without ``scenario``.
 
+        Generation goes on during the load when the engines allow it (``can_load_adapters_while_serving``) and one more
+        adapter fits beside every scenario's current one (``has_room``). Otherwise the load pauses generation, and the
+        scenario's own adapter can make room for its new one.
+
         A capacity refusal that changed no adapter resumes generation as before. Any other failure leaves generation
-        paused and ``recovery_pending`` true, so no scenario runs on an adapter that the runtime cannot name.
+        refused and ``recovery_pending`` true, so no scenario runs on an adapter that the runtime cannot name.
         ``recover_engines``, which the next activation calls first, then restores the adapters that were current
         before the failed activation.
 
-        When the recovery before a load replaced the engines, the replacements hold no adapter. The runtime then
-        loads each scenario's current adapter again (``restart_engines``). A scenario keeps its base root through a
-        failed load and a recovery, since no adapter load changes the base model.
+        When the recovery before a paused load replaced the engines, the replacements hold no adapter. The runtime
+        then loads each scenario's current adapter again (``restart_engines``). A scenario keeps its base root through
+        a failed load and a recovery, since no adapter load changes the base model.
         """
         if scenario is None:
             raise ReefError("per-scenario adapters are served for a named scenario")
@@ -499,25 +538,40 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             current = self.residency.current_adapter(scenario)
             if current is not None and self.loaded_artifact_ids.get(current.runtime_load_id) == artifact_id:
                 return current.runtime_load_id
-            path = artifact.materialize().local_path
-            if path is None:
-                raise ReefError("serving a snapshot requires a materialized artifact")
-            if holds_base_root(path):
+        # Download and inspect checkpoint files outside self.lock so reads and other scenarios do not stall.
+        path = artifact.materialize().local_path
+        if path is None:
+            raise ReefError("serving a snapshot requires a materialized artifact")
+        is_base = holds_base_root(path)
+        files = None if is_base else self._weights.weight_files(path, "adapter")
+        with self.lock:
+            if self.recovery_pending:
+                self.recover_engines()
+            current = self.residency.current_adapter(scenario)
+            if current is not None and self.loaded_artifact_ids.get(current.runtime_load_id) == artifact_id:
+                return current.runtime_load_id
+            if is_base:
                 self.residency.serve_base(scenario)
                 self.base_artifact_ids[scenario] = artifact_id
                 return self.base_version
-            files = self._weights.weight_files(path, "adapter")
+            if files is None:
+                raise ReefError("adapter weight files were not resolved")
             version = self.next_version()
             self.restore_adapters = self.residency.current_adapters()
             self.recovery_pending = True
-            self.backend.pause()
+            serving = self.residency.has_room() and self.backend.can_load_adapters_while_serving()
+            if not serving:
+                self.backend.pause()
             try:
-                if self.backend.recover():
+                if not serving and self.backend.recover():
                     self.restart_engines(engines_replaced=True)
-                # Generation is paused, so the scenario's own adapter may make room for its new one.
-                self.residency.activate(scenario, version, self.adapter_engine, files=files, supersede=True)
+                # Only while generation is paused may the scenario's own adapter make room for its new one.
+                self.residency.activate(scenario, version, self.adapter_engine, files=files, supersede=not serving)
                 self.loaded_artifact_ids[version] = artifact_id
-                self.resume_restored()
+                if serving:
+                    self.finish_restoration()
+                else:
+                    self.resume_restored()
                 # The base root stays bound until the adapter serves. After a failed resume, recovery restores no
                 # adapter for the scenario, which then serves its base root again.
                 self.base_artifact_ids.pop(scenario, None)
@@ -532,8 +586,12 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             return version
 
     def resume_restored(self) -> None:
-        """Resume generation once every binding is known, and forget the artifacts of adapters that are gone."""
+        """Resume generation once every binding is known (``finish_restoration``)."""
         self.backend.resume()
+        self.finish_restoration()
+
+    def finish_restoration(self) -> None:
+        """Record that every binding is known, and forget the artifacts of adapters that are gone."""
         self.recovery_pending = False
         self.restore_adapters = None
         resident = {adapter.runtime_load_id for adapter in self.residency.current_adapters()}
@@ -601,6 +659,9 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
     explicit activation can establish that target. Until then, the health watcher attempts no restoration.
     ``release_checkpoint`` returns the runtime to that first state: both values are None again, and the engines
     stay paused and allocated for a later activation.
+
+    ``release_count`` is the number of ``release_checkpoint`` calls that took ``lock``. It only grows. An activation
+    reads it when it is called, and a different value later means that a release ended that activation.
     """
 
     def __init__(
@@ -612,9 +673,13 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
         inference_timeout_s: float = 300.0,
         health_interval_s: float = HEALTH_INTERVAL_S,
         weights: ArtifactWeights | None = None,
+        apis: Sequence[str] | None = None,
     ) -> None:
         self.served_artifact_id: str | None = None
         self.served_files: WeightFiles | None = None
+        # One activation at a time, also while it sends files outside ``lock``; taken before ``lock``.
+        self.activation_lock = threading.Lock()
+        self.release_count = 0
         super().__init__(
             engines,
             handler,
@@ -622,6 +687,7 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
             inference_timeout_s=inference_timeout_s,
             health_interval_s=health_interval_s,
             weights=weights,
+            apis=apis,
         )
 
     def prepare_generation(self, opened: OpenedEngines) -> None:
@@ -639,6 +705,13 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
         """True until the first verified activation, and again after ``release_checkpoint``: no artifact is known,
         so recovery has nothing to restore."""
         return self.served_files is None
+
+    @property
+    def replaces_unbound_engines(self) -> bool:
+        """False after ``release_checkpoint``. An engine start can take an hour, and a shutdown waits for the
+        watcher, so the start would keep the GPUs from the group that needs them. The next activation
+        replaces lost engines itself (``backend.recover``) before it loads."""
+        return self.release_count == 0
 
     def served_model_name(self, scenario: str) -> str:
         """The route name of the current load (``full_weight_name``), which the receiver admits only while the
@@ -661,27 +734,50 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
 
     def activate_checkpoint(self, artifact: Artifact, *, scenario: str | None = None) -> str:
         artifact_id = artifact.artifact_id
-        with self.lock:
-            if self.served_artifact_id == artifact_id and not self.recovery_pending:
-                return self.loaded_version
+        # Read before any wait, so a release also ends the activations that still wait for their turn.
+        release_count = self.release_count
+        # Held from the first check to the end: activations commit in the order of their calls, and the artifact of the
+        # last call is the one that serves.
+        with self.activation_lock:
+            with self.lock:
+                self.check_not_released(release_count)
+                if self.served_artifact_id == artifact_id and not self.recovery_pending:
+                    return self.loaded_version
+            # Download and inspect checkpoint files outside self.lock so reads and shutdowns do not stall.
             path = artifact.materialize().local_path
             if path is None:
                 raise ReefError("serving a snapshot requires a materialized artifact")
             files = self.base_weight_files() if holds_base_root(path) else self._weights.weight_files(path, "full")
-            version = self.next_version()
-            backend = self.backend
-            self.recovery_pending = True
-            backend.pause()
-            # The load writes every engine, so an engine that recovery replaced serves the snapshot too.
-            backend.recover()
-            backend.load_weight_files(files, adapter_name=None, runtime_load_id=version)
-            check_engines_serve(backend, version)
-            backend.resume()
-            self.served_artifact_id = artifact_id
-            self.served_files = files
-            self.loaded_version = version
-            self.recovery_pending = False
-            return version
+            with self.lock:
+                self.check_not_released(release_count)
+                version = self.next_version()
+                backend = self.backend
+            # The engines serve the previous weights while the files travel; only the load itself needs the pause.
+            staged = backend.stage_weight_files(files, runtime_load_id=version)
+            try:
+                with self.lock:
+                    if self.stopping.is_set():
+                        raise ReefError("the serving runtime shut down while the weights were sent")
+                    self.check_not_released(release_count)
+                    self.recovery_pending = True
+                    backend.pause()
+                    # The load writes every engine, so an engine that recovery replaced serves the snapshot too.
+                    backend.recover()
+                    staged.load()
+                    check_engines_serve(backend, version)
+                    backend.resume()
+                    self.served_artifact_id = artifact_id
+                    self.served_files = files
+                    self.loaded_version = version
+                    self.recovery_pending = False
+                    return version
+            finally:
+                staged.discard()
+
+    def check_not_released(self, release_count: int) -> None:
+        """Raise ``ReefError`` when a release came after ``release_count`` was read. The caller holds ``lock``."""
+        if self.release_count != release_count:
+            raise ReefError("a release of the checkpoint ended this activation before its load")
 
     def base_weight_files(self) -> WeightFiles:
         """The base model's files, which a base root loads: the directory of ``model_path`` on this host, or the
@@ -708,8 +804,14 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
         pause that raises keeps the checkpoint as the recovery target, with ``recovery_pending`` true until a
         recovery or an activation loads it again. A runtime that binds no checkpoint only pauses its engines
         again, so engines that an unfinished first activation left stay paused.
+
+        The call does not wait for an activation that still prepares or sends its files. That activation, and each
+        one that waits for it, then raises ``ReefError`` before its load. A new activation starts when the ended one
+        finishes its current download or upload.
         """
         with self.lock:
+            # An activation that still prepares or sends its files must not resume generation after this release.
+            self.release_count += 1
             backend = self.backend
             # As in an activation, the binding is uncertain from here until the pause is confirmed.
             self.recovery_pending = True

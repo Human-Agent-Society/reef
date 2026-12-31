@@ -2,7 +2,7 @@
 
 A scenario's trainers read its training samples, and the record items of other scenarios that it uses, from the data
 store (``reef.storage.scenario.samples``), so a write needs no copy of them. Control still runs a sync of each scenario that a
-write touched: it wakes the scenario's trainers, whose record selections read the new and changed items. The data service writes the data store;
+write touched: it wakes the scenario's trainers. The data service writes the data store;
 after each write it asks control for the sync with a ``data_sync`` item in control's sync queue
 (``request_data_sync``).
 """
@@ -11,25 +11,26 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from reef.storage.coordination.work_queue import WorkItem, WorkQueue
-from reef.storage.data.queue import DATA_SYNC_KIND, DATA_SYNC_QUEUE, DataSyncRequest
+from reef.core.work.data import DATA_SYNC_KIND, DATA_SYNC_QUEUE, DataSyncRequest
+from reef.core.work.queue import WorkItem
+from reef.storage.coordination.work_queue import WorkQueue
 
 
 class ScenarioUses(ABC):
     """What a data write asks of the scenarios that its items name.
 
     ``scenario_owner(scenario)`` is the owner of ``scenario`` in the data store, or None when the scenario does not
-    exist. ``check_use(scenario, trajectories, train_tasks)`` raises ``ValueError`` unless ``scenario`` can train
-    on new trajectories when ``trajectories``, and on train tasks when ``train_tasks``.
+    exist. ``check_use(scenario, trajectories)`` raises ``ValueError`` unless ``scenario`` can train on new
+    trajectories when ``trajectories``.
 
-    Purpose: the dispatcher implements it; the data writes (``reef.control.operations.data``) call it before they store.
+    Purpose: DispatcherSettings implements it; the data writes (``reef.control.operations.data``) call it before they store.
     """
 
     @abstractmethod
     def scenario_owner(self, scenario: str) -> str | None: ...
 
     @abstractmethod
-    def check_use(self, scenario: str, trajectories: bool, train_tasks: bool) -> None: ...
+    def check_use(self, scenario: str, trajectories: bool) -> None: ...
 
 
 def request_data_sync(queue: WorkQueue, owner: str, scenario: str) -> WorkItem:

@@ -9,38 +9,49 @@ from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.engine import RowMapping
 
 from reef.core.records_types import RecordLoss
-from reef.storage.data.store import check_owner
+from reef.core.work.data import check_owner
+from reef.storage.data.record_retention import RecordRetentionStore
+from reef.storage.sql.data.compaction import SegmentCompaction
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.schema import node_of_scenario_call
 from reef.storage.sql.data.trajectory_nodes import EvictionSizes
 from reef.storage.sql.data.uses import scenarios_of
 
-#: The record items that one page of ``prune_records`` reads.
+#: The record items that one page of ``prune`` reads.
 PRUNE_PAGE_SIZE = 256
 
 
-class RecordRetention:
+class RecordRetention(RecordRetentionStore):
     """The retention of the record items of a data store.
 
     Values: ``database`` is the data store's database. ``data_record_loss`` has the ``RecordLoss`` of each origin
-    scenario of an owner whose record items ``prune_records`` deleted.
+    scenario of an owner whose record items ``prune`` deleted.
 
-    Purpose: ``SQLDataStore`` delegates ``prune_records`` and ``record_loss`` of ``DataStore`` to it.
+    Purpose: it is the ``RecordRetentionStore`` of ``SQLDataStore`` (``DataStore.record_retention``).
     """
 
     def __init__(self, database: SQLDataDatabase) -> None:
         self.database = database
+        self.archive = False
 
-    def prune_records(self, max_bytes: int) -> int:
+    def use_segment_archive(self) -> None:
+        self.archive = True
+
+    def prune(self, max_bytes: int) -> int:
+        if self.archive:
+            SegmentCompaction(self.database).archive_records(max_bytes)
+            return 0
         items, nodes = self.database.items_table, self.database.nodes_table
         # An evaluation call is not pruned, so neither its row nor its node counts. Its node is in a scope of its own
         # (``record_link_scope``), so no node of an inference record needs it. Both counts read the rows of a partial
         # index (``data_item_of_inference``, ``data_record_node_scenario_bytes``).
         with self.database.transaction(read_only=True) as connection:
             held = connection.execute(
-                select(func.coalesce(func.sum(func.length(items.c.content_json)), 0)).where(
-                    self.database.is_inference()
-                )
+                select(
+                    func.coalesce(
+                        func.sum(func.coalesce(func.length(items.c.content_json), items.c.segment_length)), 0
+                    )
+                ).where(self.database.is_inference())
             ).scalar_one()
             held += connection.execute(
                 select(func.coalesce(func.sum(nodes.c.body_bytes), 0)).where(node_of_scenario_call(nodes))
@@ -58,7 +69,9 @@ class RecordRetention:
                             items.c.item_id,
                             items.c.message_field,
                             items.c.metadata_json,
-                            func.coalesce(func.length(items.c.content_json), 0).label("body_bytes"),
+                            func.coalesce(func.length(items.c.content_json), items.c.segment_length, 0).label(
+                                "body_bytes"
+                            ),
                         )
                         .where(self.database.is_inference(), items.c.sequence > after)
                         .order_by(items.c.sequence)
@@ -138,7 +151,7 @@ class RecordRetention:
                     )
             return len(kept)
 
-    def record_loss(self, owner: str, scenario: str) -> RecordLoss:
+    def loss(self, owner: str, scenario: str) -> RecordLoss:
         check_owner(owner)
         losses = self.database.losses_table
         with self.database.transaction(read_only=True) as connection:

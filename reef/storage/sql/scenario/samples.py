@@ -11,7 +11,7 @@ import json
 from collections.abc import Sequence
 from threading import Lock
 
-from sqlalchemy import Column, ForeignKey, MetaData, String, Table, Text, select
+from sqlalchemy import BigInteger, Column, ForeignKey, Index, Integer, MetaData, String, Table, Text, select
 
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import CONSUMED_SAMPLE_PREFIX, TrainingState
@@ -28,13 +28,31 @@ def scoped_table(name: str, metadata: MetaData, columns: tuple[Column, ...], for
 
 
 def stage_record_table(metadata: MetaData, *, foreign_key: str | None = None) -> Table:
-    """Define the ``stage_record`` table in ``metadata``: the records that each trainer's stages consumed.
+    """Define the ``stage_record`` table in ``metadata``: the records that the trainers of an older Reef consumed.
 
-    A row ``(trainer, agent_record_id)`` says that the stages of ``trainer`` turned the record into samples, or ended
-    it with them.
+    A row ``(trainer, agent_record_id)`` says that ``trainer`` turned the record into samples, or ended it with them.
+    No trainer writes a row now.
     """
     columns = (Column("trainer", Text, primary_key=True), Column("agent_record_id", Text, primary_key=True))
     return scoped_table("stage_record", metadata, columns, foreign_key)
+
+
+def stage_record_log_table(metadata: MetaData, *, foreign_key: str | None = None) -> Table:
+    """Define the ``stage_record_log`` side table: the order in which an older Reef wrote the
+    rows of ``stage_record``. Nothing reads or writes it now."""
+    sequence_type = BigInteger().with_variant(Integer, "sqlite")
+    columns: list[Column | Index] = [Column("sequence", sequence_type, primary_key=True, autoincrement=True)]
+    if foreign_key is not None:
+        columns.append(Column("storage_id", String(32), ForeignKey(foreign_key), nullable=False))
+    columns.extend(
+        (
+            Column("trainer", Text, nullable=False),
+            Column("agent_record_id", Text, nullable=False),
+        )
+    )
+    index_columns = ("storage_id", "trainer", "sequence") if foreign_key is not None else ("trainer", "sequence")
+    columns.append(Index("ix_stage_record_log_trainer_sequence", *index_columns))
+    return Table("stage_record_log", metadata, *columns)
 
 
 class SQLTrainingState(TrainingState):
@@ -48,7 +66,12 @@ class SQLTrainingState(TrainingState):
     reads the commits after ``read_commit_number`` first, so the counts follow the commit history with no table of their own.
     """
 
-    def __init__(self, database: SQLScenarioDatabase, commits: ScopedTable, consumed: ScopedTable) -> None:
+    def __init__(
+        self,
+        database: SQLScenarioDatabase,
+        commits: ScopedTable,
+        consumed: ScopedTable,
+    ) -> None:
         self.database = database
         self.commits = commits
         self.consumed = consumed
@@ -68,10 +91,22 @@ class SQLTrainingState(TrainingState):
                     .order_by(table.c.commit_number)
                 ).all()
             for commit_number, commit_json in rows:
-                record = CommitRecord.from_dict(json.loads(commit_json))
-                trainer = record.component or ""
-                for consumed in record.consumed_ids:
-                    if consumed.startswith(CONSUMED_SAMPLE_PREFIX):
+                raw = json.loads(commit_json)
+                if (
+                    isinstance(raw, dict)
+                    and isinstance(raw.get("record_progress"), dict)
+                    and isinstance(raw["record_progress"].get("consumed_ids"), list)
+                    and all(isinstance(item, str) for item in raw["record_progress"]["consumed_ids"])
+                    and (raw.get("component") is None or isinstance(raw.get("component"), str))
+                ):
+                    trainer = raw.get("component") or ""
+                    consumed_ids = raw["record_progress"]["consumed_ids"]
+                else:
+                    record = CommitRecord.from_dict(raw)
+                    trainer = record.component or ""
+                    consumed_ids = record.consumed_ids
+                for consumed in consumed_ids:
+                    if isinstance(consumed, str) and consumed.startswith(CONSUMED_SAMPLE_PREFIX):
                         by_trainer = self.counts.setdefault(consumed.removeprefix(CONSUMED_SAMPLE_PREFIX), {})
                         by_trainer[trainer] = by_trainer.get(trainer, 0) + 1
                 self.read_commit_number = commit_number
@@ -86,14 +121,5 @@ class SQLTrainingState(TrainingState):
                 ).scalars()
             )
 
-    def consume_records(self, trainer: str, record_ids: Sequence[str]) -> None:
-        rows = [
-            {**self.consumed.scope, "trainer": trainer, "agent_record_id": record_id}
-            for record_id in dict.fromkeys(record_ids)
-        ]
-        if rows:
-            with self.database._transaction(write=True) as connection:
-                self.database._write_if_absent(connection, self.consumed.table, rows)
 
-
-__all__ = ["SQLTrainingState", "stage_record_table"]
+__all__ = ["SQLTrainingState", "stage_record_log_table", "stage_record_table"]

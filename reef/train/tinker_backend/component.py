@@ -30,23 +30,31 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, TextIO
 
-from reef.core.evaluation import RolloutScores
-from reef.core.job_data import JobData, TaskSample, trajectories
+from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.rendering import needs_rendering, rendered_job_data
-from reef.core.values import JsonValue
-from reef.core.weight_layout import ArtifactFormat
 from reef.integration.tinker.checkpoint import MANIFEST
-from reef.storage.data.job_data import JobDataKind
+from reef.protocol.base import JsonValue
+from reef.protocol.evaluation.scores import RolloutScores
+from reef.protocol.samples import TaskSample
+from reef.protocol.training.job_data import JobData, trajectories
+from reef.storage.data.job_data import job_task_samples
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
-from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.learning_rate import learning_rate_metrics, resolve_learning_rate_schedule_state
 from reef.train.local_jobs import LocalJobComponent
-from reef.train.task_rollouts import RolloutSettings, RolloutTokens, TaskJobRollouts, run_train_tasks, task_name
+from reef.train.task_rollouts import (
+    RolloutSettings,
+    RolloutTokens,
+    TaskJobRollouts,
+    run_train_tasks,
+    task_name,
+    task_rollout_settings,
+)
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerModelClients
 from reef.train.tinker_backend.facts import TinkerFacts, TinkerServiceFacts
 from reef.train.tinker_backend.objectives import resolve_objective
-from reef.train.tinker_backend.parameters import TinkerJobParameters, rollout_settings
+from reef.train.tinker_backend.parameters import TinkerJobParameters
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.rollouts import SamplerChat
 from reef.train.tinker_backend.settings import ScoreCentering, TinkerServiceSettings, TinkerSettings
@@ -108,10 +116,11 @@ class TinkerJobComponent(LocalJobComponent, ABC):
     job from such a start trains (``training_start``), which snapshots it imports, and what it looks up on the
     service for an import (``check_remote_artifact``).
 
-    ``facts`` are the backend's facts of the same model and settings (``TinkerServiceFacts``):
-    the name, the artifact format, the sharing of scenarios and jobs, the parameters schema and ``validated`` are
-    its answers. ``clients`` train and sample each job's model: the base model of the job's start.
+    ``facts`` check checkpoints against the backend's model and settings.
+    ``clients`` train and sample the base model of each job's start.
     """
+
+    facts: TinkerServiceFacts
 
     def __init__(
         self,
@@ -122,7 +131,6 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         facts: TinkerServiceFacts,
         score_centering: ScoreCentering | None = None,
     ) -> None:
-        self.facts = facts
         #: The deployment's model, or None when the deployment names none.
         self._model = base_model
         #: The score centering of this component's policy-gradient jobs, or None for none.
@@ -133,7 +141,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         self._root.mkdir(parents=True, exist_ok=True)
         #: The lock of ``state_dir``, which the process that runs the jobs holds (``start_jobs``); None until then.
         self._state_lock: TextIO | None = None
-        super().__init__(self._root / "jobs")
+        super().__init__(facts, self._root / "jobs")
         self._base = self._root / "base"
         #: Guards the writes of this process into ``base/``.
         self._base_lock = threading.Lock()
@@ -152,18 +160,14 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         self._state_lock = lock
         super().start_jobs()
 
-    def validated(self, checkpoint: TinkerCheckpoint) -> TinkerCheckpoint:
-        """``checkpoint`` when this component trains it (``facts.validated``); else ``ValueError``."""
-        return self.facts.validated(checkpoint)
-
     def start_at(self, directory: Path) -> TinkerCheckpoint | FreshStart:
-        """The start that ``directory`` holds: a checkpoint manifest that ``validated`` takes; else ``ValueError``.
+        """The start that ``directory`` holds: a checkpoint manifest that ``facts.validated`` takes; else ``ValueError``.
 
         A subclass also reads its default start, which gives ``FreshStart``. The method calls no service.
         """
         if not (directory / MANIFEST).is_file():
             raise ValueError(f"the start {directory} holds no Tinker checkpoint manifest")
-        return self.validated(TinkerCheckpoint.read(directory))
+        return self.facts.validated(TinkerCheckpoint.read(directory))
 
     def job_start(self, job: TrainingJob) -> TinkerCheckpoint | FreshStart:
         """The start that ``job.start`` holds (``start_at``). A job from ``base/`` reads the directory as this
@@ -188,11 +192,11 @@ class TinkerJobComponent(LocalJobComponent, ABC):
 
     def check_remote_artifact(self, names: Mapping[str, JsonValue]) -> None:
         """Raise ``ValueError`` unless the state path of ``names["manifest"]``, a manifest that the facts took
-        from an import (``check_artifact``), resolves on the service as a checkpoint that ``validated`` takes."""
+        from an import (``check_artifact``), resolves on the service as a checkpoint that ``facts.validated`` takes."""
         manifest = names.get("manifest")
         if not isinstance(manifest, Mapping):
             raise ValueError("the check of a Tinker artifact names its manifest")
-        checkpoint = self.validated(TinkerCheckpoint.from_dict(manifest))
+        checkpoint = self.facts.validated(TinkerCheckpoint.from_dict(manifest))
         self.clients.client(checkpoint.base_model).check_remote(checkpoint)
 
     def import_manifest(self, artifact_dir: Path) -> str:
@@ -206,24 +210,8 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         return str(imported)
 
     @property
-    def name(self) -> str:
-        return self.facts.name
-
-    @property
-    def artifact_format(self) -> ArtifactFormat | None:
-        return self.facts.artifact_format
-
-    @property
     def state_dir(self) -> Path:
         return self._root
-
-    @property
-    def shares_scenarios(self) -> bool:
-        return self.facts.shares_scenarios
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return self.facts.concurrent_jobs
 
     @property
     def base_start(self) -> str:
@@ -271,19 +259,13 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         resolve_objective(job_parameters.objective).validate_scheduling(job_parameters.scheduling)
         return job_parameters
 
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
-        return self.facts.parameters_schema(kind)
-
-    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
-        return self.facts.job_defaults(kind)
-
     def check_job(self, job: TrainingJob) -> None:
         parameters = self.job_parameters(job.parameters)
         self.job_start(job)
-        if job.kind == "task":
-            tasks = [item for item in job.read_data().samples if isinstance(item, TaskSample)]
+        if job.data.kind == "task":
             self.check_task_jobs(job.parameters)
-            names = [task_name(task) for task in tasks]
+            # The lines hold the names. ``job.data.read`` would copy every task directory from a remote store.
+            names = [task_name(task) for task in job_task_samples(job.data.path)]
             if len(set(names)) != len(names):
                 raise ValueError("the tasks of one job need distinct names: each name groups its task's samples")
         elif parameters.rollout is not None:
@@ -294,7 +276,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         if not self.clients.samples:
             raise ValueError("this Tinker component has no sampler, so it cannot roll tasks out")
         self.job_parameters(parameters)
-        rollout_settings(parameters)
+        task_rollout_settings(parameters, "rollout", RolloutSettings)
 
     def close_resources(self) -> None:
         try:
@@ -312,7 +294,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         if kept is not None:
             samples = JobData.from_dict(kept["samples"]).samples
             return TaskJobRollouts(
-                trajectories(JobData(job.data_id, samples)),
+                trajectories(JobData(job.data.data_id, samples)),
                 RolloutScores.from_json(kept["scores"]),
                 tuple(RolloutTokens(**item) for item in kept["tokens"]),
                 kept["left_out"],
@@ -321,7 +303,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         sampler = self.clients.sampler(model)
         if sampler is None:
             raise RuntimeError("this Tinker component has no sampler, so it cannot roll tasks out")
-        tasks = tuple(item for item in job.read_data().samples if isinstance(item, TaskSample))
+        tasks = tuple(item for item in job.data.read().samples if isinstance(item, TaskSample))
         self.warm_sampler(model, start.sampler_path)
         chat = SamplerChat(
             sampler,
@@ -344,7 +326,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         write_json(
             record,
             {
-                "samples": JobData(job.data_id, rollouts.samples).to_dict(),
+                "samples": JobData(job.data.data_id, rollouts.samples).to_dict(),
                 "scores": rollouts.scores.to_json(),
                 "tokens": [asdict(item) for item in rollouts.tokens],
                 "left_out": rollouts.left_out,
@@ -376,15 +358,16 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         parameters = self.job_parameters(job.parameters)
         start = self.training_start(self.job_start(job))
         client = self.clients.client(start.base_model)
-        data = job.read_data()
         rollout_metrics: dict[str, Any] = {}
-        if parameters.rollout is not None:
+        if parameters.rollout is None:
+            data = job.data.read()
+        else:
             rollouts = self.task_rollouts(job, directory, start, parameters.rollout)
             rollout_metrics = rollouts.metrics()
             if not rollouts.samples:
                 # No task has a group of two samples to compare, so the job trains nothing.
                 return rollout_metrics
-            data = JobData(data.data_id, rollouts.samples)
+            data = JobData(job.data.data_id, rollouts.samples)
         # A trajectory that serving recorded carries no tokens: the component renders it with the base model's chat
         # template, and the client computes its log probabilities with the weights of the job's start.
         left_out = 0
@@ -426,45 +409,52 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         # A resumed job continues after its last saved checkpoint, from that checkpoint.
         done = saved[-1].step if saved else 0
         current: TinkerCheckpoint | FreshStart = TinkerCheckpoint.read(Path(saved[-1].path)) if saved else start
-        for first in range(done, len(steps), interval):
-            if self.stopping(directory):
-                break
-            last = min(first + interval, len(steps))
-            checkpoint, metrics = client.train(
-                current,
-                steps[first:last],
-                prepared.loss,
-                learning_rates[first:last],
-                kl_coef=parameters.kl_coef,
-            )
-            schedule_state = None if schedule is None else schedule.advanced(last)
-            # Only the job's last checkpoint has trained all the data that the objective's next state is for.
-            final = last == len(steps)
-            current = replace(
-                self.validated(checkpoint),
-                learning_rate_schedule_state=schedule_state,
-                algorithm_state=dict(prepared.next_algorithm_state) if final else dict(start.algorithm_state),
-                objective=(
-                    (parameters.objective if prepared.next_algorithm_state else None) if final else start.objective
-                ),
-            )
-            target = directory / str(last)
-            current.write(target)
-            self.complete_artifact(current, target)
-            self.save_checkpoint(
-                directory,
-                SavedCheckpoint(
-                    last,
-                    str(target),
-                    str(target),
-                    {
-                        **prepared.metrics,
-                        **metrics,
-                        "checkpoint_optimizer_steps": last - first,
-                        **learning_rate_metrics(learning_rates[first:last], schedule_state),
-                    },
-                ),
-            )
+        ranges = [(first, min(first + interval, len(steps))) for first in range(done, len(steps), interval)]
+        slice_steps = [steps[first:last] for first, last in ranges]
+        slice_rates = [learning_rates[first:last] for first, last in ranges]
+        slice_results = client.train_slices(
+            current,
+            slice_steps,
+            prepared.loss,
+            slice_rates,
+            kl_coef=parameters.kl_coef,
+        )
+        try:
+            for first, last in ranges:
+                # Check before the next slice trains: a slice that trained keeps its checkpoint during a stop.
+                if self.stopping(directory):
+                    break
+                checkpoint, metrics = next(slice_results)
+                schedule_state = None if schedule is None else schedule.advanced(last)
+                # Only the job's last checkpoint has trained all the data that the objective's next state is for.
+                final = last == len(steps)
+                current = replace(
+                    self.facts.validated(checkpoint),
+                    learning_rate_schedule_state=schedule_state,
+                    algorithm_state=dict(prepared.next_algorithm_state) if final else dict(start.algorithm_state),
+                    objective=(
+                        (parameters.objective if prepared.next_algorithm_state else None) if final else start.objective
+                    ),
+                )
+                target = directory / str(last)
+                current.write(target)
+                self.complete_artifact(current, target)
+                self.save_checkpoint(
+                    directory,
+                    SavedCheckpoint(
+                        last,
+                        str(target),
+                        str(target),
+                        {
+                            **prepared.metrics,
+                            **metrics,
+                            "checkpoint_optimizer_steps": last - first,
+                            **learning_rate_metrics(learning_rates[first:last], schedule_state),
+                        },
+                    ),
+                )
+        finally:
+            slice_results.close()
         return {**prepared.metrics, **rollout_metrics}
 
 
@@ -505,7 +495,7 @@ class TinkerTrainingComponent(TinkerJobComponent):
 
     def start_at(self, directory: Path) -> TinkerCheckpoint | FreshStart:
         """A base root of this configuration, which starts a new LoRA of its model; else a manifest that
-        ``validated`` takes; else ``ValueError``."""
+        ``facts.validated`` takes; else ``ValueError``."""
         base = self.facts.base_root_in(directory)
         if base is not None:
             return FreshStart(base.model)
@@ -521,7 +511,7 @@ class TinkerTrainingComponent(TinkerJobComponent):
         with self._base_lock:
             if not (directory / MANIFEST).is_file():
                 self.clients.client(start.base_model).initialize().write(directory)
-            return self.validated(TinkerCheckpoint.read(directory))
+            return self.facts.validated(TinkerCheckpoint.read(directory))
 
     def import_start(self, artifact_dir: Path) -> str:
         """The base start of the model of a base root of this configuration (``model_base_start``), else the

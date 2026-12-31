@@ -9,6 +9,7 @@ through :class:`~reef.inference.remote.service.RemoteInferenceService`.
 The control plane uploads each published snapshot's weight files to the
 component. No tensor transport crosses the network boundary.
 
+The control routes and request formats live in ``reef.core.http.remote``.
 This package imports no engine library at module scope; the component loads the
 selected engine integration only when the control plane starts it.
 """

@@ -6,12 +6,20 @@ from itertools import islice
 from typing import Any
 
 from reef.control.scenario.scenario import Scenario
-from reef.core.records_types import RequestType
+from reef.core.trajectory.index import declared_parent
+from reef.protocol.records import RequestType
 from reef.storage.scenario.records import StoredRecord
 
 
 def record_metadata(stored: StoredRecord) -> dict[str, Any]:
+    """The summary of a stored record in the record listing and detail: its sequence, ID, type, time, references,
+    artifact and score, and, for a call, its ``tags`` and ``parent``: the ``metadata.tags`` and ``metadata.parent``
+    of its payload, which the ``x-reef-tag-*`` and ``x-reef-parent`` headers set and the trajectory index reads
+    (``declared_parent``). A report, and a call without them, has an empty object and null."""
     item = stored.item
+    call = item.request_type is RequestType.INFERENCE
+    metadata = item.payload.get("metadata") if call else None
+    tags = metadata.get("tags") if isinstance(metadata, dict) else None
     return {
         "sequence": stored.sequence,
         "agent_record_id": item.agent_record_id,
@@ -20,6 +28,8 @@ def record_metadata(stored: StoredRecord) -> dict[str, Any]:
         "references": list(item.references),
         "artifact_id": item.artifact_id,
         "score": item.payload.get("score"),
+        "tags": dict(tags) if isinstance(tags, dict) else {},
+        "parent": declared_parent(item.payload) if call else None,
     }
 
 

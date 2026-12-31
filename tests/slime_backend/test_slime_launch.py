@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import pytest
+
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 from tests.support.runtime_stubs import StubTrainingComponent
 from tests.support.slime_launch import MODEL, deployment_config, settings_of
 
-from reef.api.assembly.serving import serving_runtime_config
 from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat
+from reef.deploy.server.serving import serving_runtime_config
 from reef.train.slime_backend import component as slime_component
-from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, component_factory, slime_arguments
+from reef.train.slime_backend.arguments import slime_arguments
+from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, component_factory
+from reef.train.slime_backend.reef_adapters.train_groups import DEFAULT_TRAIN_TIMEOUT_S
 
 
 def test_native_training_options_become_slime_flags_unread():
@@ -106,13 +111,13 @@ def test_slime_trains_and_the_inference_section_serves_its_checkpoints_on_an_inf
         # Reef's serving shares no GPUs with training: colocation is Slime's own, for its rollout engines.
         ({}, {"colocate": True}, "unknown config fields: training.colocate"),
         ({"backend": "vllm", "num-gpus": 2, "tensor-parallel-size": 1}, {}, "vllm serves one engine"),
-        # Each scenario names its model in its recipe file.
+        # Each scenario names its model.
         ({}, {"options": {"hf-checkpoint": "/models/other"}}, "hf-checkpoint names a model"),
         # Each job's parameters carry the training hyperparameters (SLIME_JOB_OPTIONS).
         (
             {},
             {"options": {"lr": 1e-6, "global_batch_size": 4}},
-            "hyperparameters global-batch-size, lr: .*job-parameters",
+            r"hyperparameters global-batch-size, lr: .*parameters\.options",
         ),
         ({}, {"options": {"use-rollout-routing-replay": True}}, "routed experts"),
     ],
@@ -148,7 +153,7 @@ def test_the_factory_builds_only_the_training_component(tmp_path, created_compon
     assert "--seq-length=4096" in settings.arguments
     # Without a configured timeout the component keeps its default worker timeout.
     component_factory(runtime, MODEL, {})
-    assert created_components["settings"][1].train_timeout_s == slime_component.DEFAULT_TRAIN_TIMEOUT_S
+    assert created_components["settings"][1].train_timeout_s == DEFAULT_TRAIN_TIMEOUT_S
 
 
 def test_the_factory_hands_the_drivers_the_teacher_engines_options_by_name(tmp_path, created_components) -> None:

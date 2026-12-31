@@ -22,28 +22,30 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
 import yaml
 
-from reef.core.errors import InternalError
 from reef.routing.managed.containers import (
     ContainerCommandError,
     ContainerEventStream,
     ContainerInventory,
     ContainerRuntime,
 )
+from reef.routing.managed.deployment_controller_policy import (
+    ACTIVATION_ACTIVE,
+    DeploymentPolicy,
+    DeploymentPolicyHost,
+    RoutingDeploymentError,
+    RoutingReadinessTimeoutError,
+)
 from reef.routing.managed.policy import (
     CommittedPolicy,
-    PendingPolicy,
-    PolicyState,
     PolicyStateStore,
     RouterManagementClient,
     RouterPolicyError,
     RouterRuntime,
-    document_etag,
 )
 from reef.routing.managed.reef_lifecycle_client import (
     MAX_SOCKET_PATH_BYTES,
@@ -63,7 +65,7 @@ from reef.routing.managed.renderer import (
     write_private_document,
 )
 from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
-from reef.routing.manifest import MAX_READINESS_TIMEOUT_SECONDS, RoutingSnapshot, check_policy_change
+from reef.routing.manifest import MAX_READINESS_TIMEOUT_SECONDS, RoutingSnapshot
 from reef.routing.preview import RESPONSE_WRITE_ALLOWANCE_SECONDS
 
 logger = logging.getLogger(__name__)
@@ -73,26 +75,11 @@ READINESS_FAILURE_LIMIT = 3
 AIOHTTP_DEADLINE_ROUNDING_SECONDS = 1.0
 #: Time for the child's reply to an ``open`` after its last readiness check.
 OPEN_REPLY_ALLOWANCE_SECONDS = 5.0
-#: The router's activation states (``pkg/apiserver/config_activation.go`` at the pinned commit).
-ACTIVATION_ACTIVE = "active"
-ACTIVATION_FAILED = "failed"
 #: The private log of the latest router image build, in the deployment's registry directory.
 IMAGE_BUILD_LOG = "semantic-router-build.log"
 
 
-class RoutingDeploymentError(InternalError):
-    """A managed routing operation cannot complete safely. An unhandled error stops the stack."""
-
-
-class RoutingReadinessTimeoutError(RoutingDeploymentError):
-    """The router or the REEF child did not become ready before the readiness deadline.
-
-    Unlike other deployment errors, bounded recovery may follow it with another restart, as it does a failed
-    container command whose outcome is known. It does not show that the configuration is valid.
-    """
-
-
-class RoutingDeploymentController:
+class RoutingDeploymentController(DeploymentPolicyHost):
     """Serialize startup, observation, bounded recovery, policy updates and shutdown mutations.
 
     One owner process holds the registry lock and is the only caller of the mutating methods. Signal handlers
@@ -104,7 +91,10 @@ class RoutingDeploymentController:
 
     A new controller is not prepared: ``ownership``, ``control``, ``management``, ``event_stream`` and
     ``semantic_router_image`` are None, ``snapshot_version`` is empty and ``directory`` is a placeholder.
-    ``prepare`` fills all but ``event_stream`` for one new generation. ``semantic_router_image`` is the image
+    A stop during image resolution lets ``prepare`` return with those initial values. A preparation error can
+    leave a partial generation for shutdown. On success the controller owns the generation directory, its
+    control socket and both clients. ``snapshot_version`` names the rendered snapshot, then the last snapshot
+    the child confirmed active, even if the final journal write failed. ``semantic_router_image`` is the image
     the generation runs: the startup manifest's, or the one ``prepare`` resolved, under the registry lock and
     before any token or resource exists, when that manifest omits it. Every render of the generation uses it
     for a source that omits the image, so a policy update never resolves or builds one, and recovery reuses
@@ -122,6 +112,26 @@ class RoutingDeploymentController:
     true. ``closed`` means shutdown has begun and makes it run once. ``failed`` means some step failed.
     ``restart_count`` (≥ 0) never resets and is bounded by ``policy.max_restarts``. ``reload_requested`` is
     intent that ``tick`` consumes.
+
+    ``runtime`` operates on the containers owned by the deployment in ``registry``. The set
+    ``container_ids`` is empty or contains the string resource ID of the single router from the last
+    successful readiness inspection. Recovery clears it before restart. ``control_directory`` is None
+    until allocation, then the private socket directory until the owner releases it after child exit.
+    ``start_pool`` and ``start_future`` track the initial start until joined, otherwise both
+    are None. ``ready_deadline``, ``next_probe`` and ``next_inspect`` are monotonic times in
+    seconds, initially zero. ``probe_failures`` counts consecutive failed readiness probes.
+    ``policy_updates`` uses this controller and its registry's ``policy_store`` for changes.
+    ``policy_count`` counts staging attempts. ``cleanup_complete`` starts false and becomes
+    true only after container removal succeeds during shutdown.
+
+    Once prepared, ``drain`` closes admission and returns only after the child reports idle.
+    It cancels outstanding work on force or timeout and refuses recovery if finalization expires.
+    ``close_for_policy`` waits only for pending selections, without cancelling provider work.
+    It returns the unchanged control revision when all routes are bound, or None on a stop
+    or a selection timeout. A superseded revision or invalid child status fails the operation.
+    ``recover`` drains before each bounded restart. ``shutdown`` joins startup, attempts each
+    cleanup step once and releases the registry lock. The owner calls ``release_control_directory``
+    after the child exits.
     """
 
     def __init__(
@@ -162,6 +172,7 @@ class RoutingDeploymentController:
         self.policy_store = PolicyStateStore(self.registry.directory / "policy-state.json")
         self.management: RouterManagementClient | None = None
         self.policy_count = 0
+        self.policy_updates = DeploymentPolicy(self)
 
     def request_stop(self, *, force: bool = False) -> None:
         self.stop_requested = True
@@ -431,7 +442,7 @@ class RoutingDeploymentController:
                 if policy_close_revision is None and status.drain_pending_writes != 0:
                     raise RoutingControlError("request records are still finalizing")
                 # Every open, including startup, rollback and container recovery, checks the router runtime.
-                runtime_hash = self.check_router_policy(deadline)
+                runtime_hash = self.policy_updates.check_router_policy(deadline)
                 if status.router_config_hash != runtime_hash:
                     if opened or abort_policy:
                         raise RoutingDeploymentError("the child does not have the verified routing runtime")
@@ -570,7 +581,7 @@ class RoutingDeploymentController:
         if self.stop_requested or self.state != "ready":
             return
         if self.reload_requested:
-            self.update_policy()
+            self.policy_updates.update_policy()
             return
         ownership, control = self.require_clients()
         event = self.observe_events()
@@ -625,9 +636,23 @@ class RoutingDeploymentController:
             return None
 
     def drain(self, *, recovery: bool) -> None:
-        """Close REEF admission and wait for its work; cancel what remains after the drain deadline."""
-        _, control = self.require_clients()
-        control.request("close")
+        """Close admission and wait for idle. ``recovery`` labels the drain and finalization events.
+
+        On force or expiry of the drain timeout, cancel active requests and wait for finalization.
+        An invalid status or a child still busy at the final deadline raises ``RoutingDeploymentError``.
+        A failed lifecycle request propagates its control error. Neither failure permits removal
+        during recovery. Shutdown records the failure and continues cleanup.
+        """
+        ownership, control = self.require_clients()
+        closed = control.request("close")
+        # Close supersedes the activation revision. Its reply settles a lost activation reply.
+        if self.policy_updates.pending_activation is not None:
+            if closed.deployment_id != ownership.deployment_id or closed.generation != ownership.generation:
+                raise RoutingDeploymentError("REEF generation or routing snapshot mismatch")
+            if closed.snapshot_version == self.policy_updates.pending_activation:
+                self.snapshot_version = closed.snapshot_version
+            self.check_status(closed)
+            self.policy_updates.pending_activation = None
         self.event("draining", recovery=recovery)
         deadline = time.monotonic() + self.policy.drain_timeout_seconds
         while time.monotonic() < deadline and not self.force_stop_requested:
@@ -655,8 +680,9 @@ class RoutingDeploymentController:
     def close_for_policy(self) -> int | None:
         """Return the policy close revision once all admitted routes are bound. Never cancel provider work.
 
-        On a selection timeout no SR mutation has begun. Verify the unchanged pair and reopen it, then
-        return None. A stop also returns None and leaves admission closed for shutdown.
+        On a selection timeout, verify and reopen the unchanged policy before returning None.
+        A stop returns None and leaves admission closed for shutdown. A superseding close or
+        invalid status raises ``RoutingDeploymentError``. Control and readiness errors propagate.
         """
         _, control = self.require_clients()
         status = control.request("close_policy")
@@ -703,285 +729,14 @@ class RoutingDeploymentController:
             )
         return source
 
-    def check_router_policy(self, deadline: float | None = None) -> str:
-        """Confirm the router runs the committed policy, and return its verified runtime hash.
-
-        The source ETag alone is not enough: the runtime hash, the router's
-        ``active`` status and its readiness must match too. A generation's first
-        check records its own committed pair, which ends crash recovery. A pending
-        update whose candidate is not running is resolved as not applied. Each
-        management call ends before ``deadline``, the caller's phase end, if given.
-
-        Raises:
-            RoutingControlError: Retryable while activation or readiness is in
-                progress; not retryable when the router runs another document.
-        """
-        management = self.management
-        if management is None:
-            raise RoutingDeploymentError("router management is unavailable")
-        ownership, _ = self.require_clients()
-        try:
-            router_etag = management.config_etag(deadline=deadline)
-            runtime = management.runtime_hashes(deadline=deadline)
-            ready = management.ready(deadline=deadline)
-        except RouterPolicyError as exc:
-            raise RoutingControlError("router management API is not ready") from exc
-        active = runtime.active_runtime_hash
-        if (
-            runtime.activation_status != ACTIVATION_ACTIVE
-            or active is None
-            or active != runtime.generated_runtime_hash
-            or not ready
-        ):
-            raise RoutingControlError("router runtime is not active and ready")
-        state = self.policy_store.load()
-        committed = state.committed
-        if committed is None or committed.generation != ownership.generation:
-            manifest, document = self.directory / "manifest.yaml", self.directory / "router.yaml"
-            if router_etag != document_etag(document.read_bytes()):
-                raise RoutingControlError("router does not run this generation's configuration", retryable=False)
-            source = self.policy_store.keep_source(manifest, self.snapshot_version)
-            self.policy_store.write(
-                PolicyState(
-                    CommittedPolicy(
-                        ownership.generation,
-                        self.snapshot_version,
-                        str(source),
-                        str(manifest),
-                        str(document),
-                        router_etag,
-                        active,
-                    )
-                )
-            )
-            if state.pending is not None:
-                self.event("pending_policy_recovered", snapshot_version=self.snapshot_version)
-            return active
-        if router_etag != committed.router_etag or active != committed.runtime_hash:
-            raise RoutingControlError("router does not run the committed policy", retryable=False)
-        if state.pending is not None:
-            self.policy_store.write(PolicyState(committed))
-            self.event("policy_rolled_back")
-        return active
-
-    def render_policy(self) -> tuple[Path, RoutingSnapshot]:
-        """Render the configured source manifest beside this generation without changing anything running."""
-        ownership, _ = self.require_clients()
-        if self.service.routing_manifest is None:
-            raise ValueError("managed routing has no source manifest")
-        current_manifest = Path(self.committed_policy().manifest)
-        self.policy_count += 1
-        directory = self.directory / "policies" / f"{self.policy_count:04d}"
-        directory.parent.mkdir(mode=0o700, exist_ok=True)
-        candidate = self.render(Path(self.service.routing_manifest), directory, ownership)
-        check_policy_change(RoutingSnapshot.load(current_manifest), candidate)
-        deployment = yaml.safe_load((directory / "manifest.yaml").read_text())["deployment"]
-        if deployment != yaml.safe_load(current_manifest.read_text())["deployment"]:
-            raise ValueError("the router image or deployment settings changed; restart the deployment")
-        return directory, candidate
-
-    def update_policy(self) -> None:
-        """Apply the source manifest's targets, rules and defaults in place, or leave the serving policy unchanged.
-
-        Before anything closes or changes, the child checks the candidate's providers with its own credentials;
-        a refused or failed check, or one that times out, rejects the update and the old policy keeps serving.
-        """
-        self.reload_requested = False
-        _, control = self.require_clients()
-        management = self.management
-        if management is None:
-            self.event("policy_rejected", reason="router management is unavailable")
-            return
-        try:
-            directory, candidate = self.render_policy()
-            document = (directory / "router.yaml").read_text(encoding="utf-8")
-            current_etag, candidate_etag = management.plan(document)
-        except (ValueError, OSError, KeyError, RouterPolicyError) as exc:
-            # Nothing has closed or changed: the serving snapshot stays in place.
-            self.event("policy_rejected", reason=str(exc)[:300])
-            return
-        committed = self.committed_policy()
-        if candidate.version == self.snapshot_version:
-            self.event("policy_unchanged")
-            return
-        if current_etag != committed.router_etag:
-            raise RoutingDeploymentError("another writer changed the router configuration; update refused")
-        manifest, router_document = directory / "manifest.yaml", directory / "router.yaml"
-        # The check gets the time an open of the candidate could take, within the readiness deadline.
-        check_seconds = min(self.policy.ready_timeout_seconds, self.open_timeout_seconds(candidate))
-        try:
-            control.check_candidate(
-                str(manifest), candidate.version, self.snapshot_version, deadline=time.monotonic() + check_seconds
-            )
-        except RoutingControlError as exc:
-            self.event("policy_rejected", reason=str(exc)[:300])
-            return
-        if self.stop_requested:
-            # Stop came during the check: nothing has closed or changed, and shutdown drains as usual.
-            return
-        self.event("policy_updating", snapshot_version=candidate.version)
-        policy_close_revision = self.close_for_policy()
-        if policy_close_revision is None or self.stop_requested:
-            return
-        pending = PendingPolicy(
-            phase="replacing",
-            from_etag=current_etag,
-            to_etag=candidate_etag,
-            snapshot_version=candidate.version,
-            manifest=str(manifest),
-            router_document=str(router_document),
-        )
-        try:
-            # Journal before the router mutation, so a crash at any point finds the committed pair.
-            self.policy_store.write(PolicyState(committed, pending))
-            outcome = self.replace_router_document(management, document, current_etag, candidate_etag)
-            if self.stop_requested:
-                # Stop came during the last call. The pending journal stays, so the next start inspects the update.
-                raise InterruptedError("routing stop arrived during the policy update")
-            if outcome == "active":
-                runtime_hash = management.runtime_hashes().active_runtime_hash
-                if runtime_hash is None:
-                    raise RoutingDeploymentError("router runtime hash is unavailable after activation")
-                activated = CommittedPolicy(
-                    committed.generation,
-                    candidate.version,
-                    str(self.policy_store.keep_source(manifest, candidate.version)),
-                    str(manifest),
-                    str(router_document),
-                    candidate_etag,
-                    runtime_hash,
-                )
-                # The router runs the candidate: it is the committed pair before the child publishes it.
-                self.policy_store.write(PolicyState(activated, replace(pending, phase="publishing")))
-                if self.stop_requested:
-                    raise InterruptedError("routing stop arrived before policy publication")
-                control.request(
-                    "activate",
-                    publication={
-                        "manifest_path": str(manifest),
-                        "snapshot_version": candidate.version,
-                        "router_config_hash": runtime_hash,
-                        "expected_snapshot_version": self.snapshot_version,
-                    },
-                    policy_close_revision=policy_close_revision,
-                )
-                self.policy_store.write(PolicyState(activated))
-                self.snapshot_version = candidate.version
-                # Opening checks each enabled target, so the committed catalog sets how long an open may take.
-                # A rollback keeps the committed policy, and with it this allowance.
-                control.open_timeout_seconds = self.open_timeout_seconds(candidate)
-                self.event("policy_committed", snapshot_version=candidate.version)
-            else:
-                # The restored policy may run under a new runtime hash; wait_ready publishes it before opening.
-                self.restore_committed(management, committed, outcome, candidate_etag)
-        except InterruptedError:
-            # Stop intent wins; InterruptedError is also an OSError.
-            raise
-        except (OSError, RoutingControlError) as exc:
-            raise RoutingDeploymentError("routing policy publication or persistence failed; staying closed") from exc
-        if self.stop_requested:
-            return
-        self.ready_deadline = time.monotonic() + self.policy.ready_timeout_seconds
-        self.wait_ready(initial=False, policy_close_revision=policy_close_revision)
-
-    def replace_router_document(
-        self, management: RouterManagementClient, document: str, current_etag: str, candidate_etag: str
-    ) -> str:
-        """PUT the candidate once, then inspect: ``active``, ``rejected`` (unchanged), ``failed`` or ``timeout``.
-
-        The PUT and every inspection share one deadline, ``policy.ready_timeout_seconds`` from the PUT.
-        """
-        if self.stop_requested:
-            raise InterruptedError("routing stop arrived before the policy update")
-        deadline = time.monotonic() + self.policy.ready_timeout_seconds
-        status: int | None
-        try:
-            status, body = management.replace(document, current_etag, deadline=deadline)
-        except RouterPolicyError:
-            # The reply was lost or late; the router may or may not have applied it. Inspect, never replay.
-            status, body = None, {}
-        if status == 412:
-            raise RoutingDeploymentError("another writer changed the router configuration during the update")
-        expected = body.get("generated_runtime_hash")
-        expected_hash = expected if isinstance(expected, str) and expected else None
-        while time.monotonic() < deadline:
-            if self.stop_requested:
-                raise InterruptedError("routing stop arrived during the policy update")
-            try:
-                etag = management.config_etag(deadline=deadline)
-                runtime = management.runtime_hashes(deadline=deadline)
-            except RouterPolicyError:
-                time.sleep(0.1)
-                continue
-            if etag not in {current_etag, candidate_etag}:
-                raise RoutingDeploymentError("an unknown writer changed the router configuration")
-            if etag == current_etag and status is not None and 400 <= status < 500:
-                return "rejected"
-            if etag == candidate_etag:
-                generated, active = runtime.generated_runtime_hash, runtime.active_runtime_hash
-                activation_status = runtime.activation_status
-                if expected_hash is not None and generated != expected_hash:
-                    return "failed"
-                if activation_status == ACTIVATION_ACTIVE and active is not None and active == generated:
-                    try:
-                        ready = management.ready(deadline=deadline)
-                    except RouterPolicyError:
-                        # A lost readiness reply is read again on the next pass, after the writer check; the PUT
-                        # is never sent again.
-                        ready = False
-                    if ready:
-                        return "active"
-                # "pending" and "unknown" keep waiting until the deadline.
-                if status == 503 or activation_status == ACTIVATION_FAILED:
-                    return "failed"
-            time.sleep(0.1)
-        return "timeout"
-
-    def restore_committed(
-        self, management: RouterManagementClient, committed: CommittedPolicy, outcome: str, candidate_etag: str
-    ) -> None:
-        """Return the router to the committed document, which only this owner's candidate may replace.
-
-        The router re-encodes every document it stores, so the restored bytes,
-        their ETag and the runtime hash can differ from the startup document's.
-        The rollback is planned natively: the plan must start from our
-        candidate, and its ETag identifies the only acceptable result. Once that
-        exact document is active and ready, its identities are recorded for the
-        same committed Reef snapshot. The pending journal stays until
-        ``check_router_policy`` confirms it, immediately before reopening.
-
-        Raises:
-            RoutingDeploymentError: Another writer changed the document, or the
-                rollback could not be confirmed; the journal is kept for recovery.
-        """
-        self.event("policy_restoring", reason=outcome)
-        if outcome == "rejected":
-            return
-        etag = management.config_etag()
-        if etag == committed.router_etag:
-            # The candidate was never stored; the committed document is unchanged.
-            return
-        if etag != candidate_etag:
-            raise RoutingDeploymentError("an unknown writer changed the router configuration")
-        document = Path(committed.router_document).read_text(encoding="utf-8")
-        try:
-            planned_from, restore_etag = management.plan(document)
-        except RouterPolicyError as exc:
-            raise RoutingDeploymentError("routing policy rollback could not be planned; staying closed") from exc
-        if planned_from != candidate_etag:
-            raise RoutingDeploymentError("an unknown writer changed the router configuration")
-        pending = self.policy_store.load().pending or PendingPolicy()
-        # Journal the rollback target first: a lost reply or a crash is inspected against it.
-        self.policy_store.write(PolicyState(committed, replace(pending, phase="restoring", restore_etag=restore_etag)))
-        if self.replace_router_document(management, document, candidate_etag, restore_etag) != "active":
-            raise RoutingDeploymentError("routing policy rollback could not be confirmed; staying closed")
-        runtime_hash = management.runtime_hashes().active_runtime_hash
-        if runtime_hash is None:
-            raise RoutingDeploymentError("router runtime hash is unavailable after rollback")
-        restored = replace(committed, router_etag=restore_etag, runtime_hash=runtime_hash)
-        self.policy_store.write(PolicyState(restored, replace(pending, phase="restored")))
-
     def recover(self, reason: str) -> None:
+        """Mark the prepared deployment unready for ``reason``. Fail immediately under fail-stop policy.
+
+        Bounded recovery drains before each removal and charges one restart before removing
+        containers. Retry known start failures and readiness timeouts until ready or stopped.
+        Exhaustion, an unknown mutation outcome or loss of lifecycle control raises a deployment
+        error. A stop request ends recovery without opening another generation.
+        """
         ownership, control = self.require_clients()
         self.event("unready", reason=reason)
         if self.policy.restart_policy != "bounded":
@@ -1065,6 +820,12 @@ class RoutingDeploymentController:
         self.control_directory = None
 
     def shutdown(self) -> None:
+        """Stop once and release the registry lock even if cleanup fails.
+
+        Join startup first. With ownership, drain the child when present, close observation,
+        remove containers and request child stop. Record each failure and continue cleanup.
+        The owner releases the socket directory separately after the child exits.
+        """
         if self.closed:
             return
         self.closed = True

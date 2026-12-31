@@ -16,6 +16,13 @@ this way, and every credential stays on the Reef side of them. A request to the 
 headers that the provider requires at that address (:meth:`RemoteSession.tunnel_headers`), and never follows a
 redirect.
 
+A run of whole containers needs no jail, since the sandbox itself holds it: :meth:`RemoteSession.write_tree`,
+:meth:`RemoteSession.execute` and :meth:`RemoteSession.read_tree` copy a directory in, run one command as root, and copy
+an untrusted directory out. :meth:`RemoteSession.forward_to` gives such a run another :class:`RelayDestination` than a
+port, at another address than the loopback one, and :meth:`RemoteSession.limit_network` closes its internet. A
+provider needs :meth:`RemoteSession.limit_network`, :meth:`RemoteSession.execute` and
+:meth:`RemoteSession.read_stream` for it.
+
 A sandbox carries its deployment as ``owner``; a Reef that stopped mid run never closed its sandbox, so before a
 process starts its first sandbox it stops the ones its deployment left (:meth:`RemoteExecutor.reap_once`), and
 never another deployment's.
@@ -32,22 +39,39 @@ import asyncio
 import base64
 import hashlib
 import io
+import json
 import logging
+import os
 import re
 import secrets
 import shlex
 import shutil
 import socket
+import struct
 import tarfile
 import tempfile
 import threading
-from abc import abstractmethod
-from collections.abc import Mapping, Sequence
+from abc import ABC, abstractmethod
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Generator, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing, contextmanager, suppress
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, ClassVar, Self
+from typing import Any, BinaryIO, ClassVar, Self
+from urllib.parse import quote
 
-from aiohttp import ClientConnectionError, ClientPayloadError, ClientResponseError, ClientSession, ClientTimeout
+from aiohttp import (
+    ClientConnectionError,
+    ClientPayloadError,
+    ClientResponse,
+    ClientResponseError,
+    ClientSession,
+    ClientTimeout,
+    DummyCookieJar,
+)
+from yarl import URL
 
 from reef.execution.sandbox.bwrap import TOOL_ISOLATION
 from reef.execution.sandbox.process import (
@@ -55,9 +79,12 @@ from reef.execution.sandbox.process import (
     ProcessOutcome,
     ProgramExecutor,
     ProgramLaunchError,
+    ProgramTimeoutError,
     SandboxProgram,
     SandboxUnavailableError,
 )
+from reef.execution.sandbox.relay import ANSWER_SECONDS, REOFFER_SECONDS
+from reef.execution.sandbox.untrusted_archive import UntrustedArchiveError, unpack_untrusted
 
 logger = logging.getLogger(__name__)
 
@@ -94,13 +121,26 @@ POLLERS = 8
 SANDBOX_MARGIN_S = 600
 #: How long a new relay has to answer before the session gives up on it.
 RELAY_READY_S = 60.0
+#: The most provider calls at the same time when one operation covers several ports or sandboxes.
+PROVIDER_CALL_THREADS = 8
 #: The (provider, owner) pairs this process has reaped: each once, before its first sandbox.
 REAPED_OWNERS: set[tuple[str, str]] = set()
+#: The tag that names the process that started a sandbox, and its value for this process. A failed sweep lets this
+#: process open sandboxes before the next sweep, so the reaper never stops a sandbox that carries this value.
+PROCESS_LABEL = "reef_process"
+PROCESS_ID = secrets.token_hex(16)
 REAP_LOCK = threading.Lock()
 #: Headers that describe one connection and never cross the tunnel.
 HOP_BY_HOP = frozenset(
     {"connection", "content-length", "host", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade"}
 )
+#: The most bytes of each output stream that :meth:`RemoteSession.execute` returns: the last ones.
+MAX_OUTPUT_BYTES = 1024 * 1024
+#: The most seconds that a sandbox takes to pack or unpack a tree. The read or the write of a packed one has no limit of
+#: its own: the owner of the session ends it with :meth:`RemoteSession.close`.
+TREE_COPY_S = 1800.0
+#: The characters that a URL keeps as they are: visible ASCII.
+VISIBLE_ASCII = "".join(map(chr, range(0x21, 0x7F)))
 #: The header with the relay's secret; :mod:`reef.execution.sandbox.relay` reads it.
 RELAY_SECRET_HEADER = "x-relay-secret"
 #: An HTTP header name: an RFC 9110 token.
@@ -236,6 +276,19 @@ def check_options(provider: str, section: Mapping[str, object], provider_options
         )
 
 
+@dataclass
+class PreflightState:
+    """Mutable outcome of a remote executor's startup check.
+
+    Values: ``validated`` is a bool that starts False and becomes True once ``preflight`` confirms the remote image
+    can start the tool jail and run the binary.
+    Purpose: ``RemoteExecutor`` holds one instance so frozen executor dataclasses never mutate attributes with
+    ``object.__setattr__`` after initialization.
+    """
+
+    validated: bool = False
+
+
 @dataclass(frozen=True)
 class RemoteExecutor(ProgramExecutor):
     """Launch each process in a cloud sandbox of one provider; :meth:`open` keeps one sandbox for several.
@@ -258,6 +311,9 @@ class RemoteExecutor(ProgramExecutor):
     provider_options: ClassVar[frozenset[str]] = frozenset()
     #: The provider option that names an image holding the program, for an error message.
     image_option: ClassVar[str] = ""
+    #: Whether a session of this provider can limit its sandbox's network after the start
+    #: (:meth:`RemoteSession.limit_network`).
+    limits_network: ClassVar[bool] = False
 
     npm_package: str = ""
     timeout_s: float = 3600.0
@@ -265,7 +321,16 @@ class RemoteExecutor(ProgramExecutor):
     owner: str = ""
     binary: str = ""
     env: Mapping[str, str] = field(default_factory=dict, repr=False)
-    validated: bool = field(default=False, init=False, compare=False, repr=False)
+    preflight_state: PreflightState = field(default_factory=PreflightState, init=False, compare=False, repr=False)
+
+    @property
+    def validated(self) -> bool:
+        """Whether ``preflight`` already verified this executor's image and binary."""
+        return self.preflight_state.validated
+
+    def mark_validated(self) -> None:
+        """Record that ``preflight`` succeeded for this executor."""
+        self.preflight_state.validated = True
 
     @classmethod
     @abstractmethod
@@ -286,7 +351,8 @@ class RemoteExecutor(ProgramExecutor):
 
     @abstractmethod
     def reap(self) -> int:
-        """Stop this deployment's running sandboxes and answer how many; without an ``owner`` none is touched."""
+        """Stop this deployment's running sandboxes that another process started (``is_leftover``) and answer how
+        many; without an ``owner`` none is touched."""
 
     def for_program(self, program: SandboxProgram, *, binary: str | None = None) -> tuple[ProgramExecutor, str]:
         """Resolve the program in the sandbox's image, without installing it on the Reef host."""
@@ -316,8 +382,17 @@ class RemoteExecutor(ProgramExecutor):
         return replace(self, forward_ports=ports, timeout_s=max(self.timeout_s, timeout_s)).open()
 
     def labels(self) -> dict[str, str]:
-        """The tags every sandbox this executor starts carries."""
+        """The tags of this deployment's sandboxes, which a listing for ``reap`` asks for."""
         return {"reef": "sandbox", **({"reef_owner": self.owner} if self.owner else {})}
+
+    def started_labels(self) -> dict[str, str]:
+        """The tags of a sandbox that this executor starts: ``labels`` and the ID of this process."""
+        return {**self.labels(), PROCESS_LABEL: PROCESS_ID}
+
+    def is_leftover(self, tags: Mapping[str, str]) -> bool:
+        """Whether ``reap`` stops a sandbox with ``tags``: it has this executor's non-empty owner, and another
+        process, or a build without ``PROCESS_LABEL``, started it."""
+        return bool(self.owner) and tags.get("reef_owner") == self.owner and tags.get(PROCESS_LABEL) != PROCESS_ID
 
     def reap_once(self) -> None:
         """Stop this deployment's leftovers the first time this process opens a sandbox; a failed look is
@@ -371,7 +446,12 @@ class RemoteSession(ProgramExecutor):
     ``env`` is the deployment's explicit environment; every process gets it over the caller's. A subclass
     implements the provider's primitives (:meth:`write_file`, :meth:`read_file`, :meth:`run`, :meth:`start`,
     :meth:`public_url`, :meth:`stop`) and :meth:`launch`, and overrides :meth:`tunnel_headers` for a provider that
-    requires headers at a public address; this class forwards ports, copies roots and closes.
+    requires headers at a public address; this class forwards ports, copies roots and closes. A subclass whose
+    executor has ``limits_network`` also implements :meth:`limit_network`, :meth:`execute` and :meth:`read_stream`;
+    without them, these methods raise :class:`ProgramLaunchError`.
+
+    :meth:`forward_all` starts several ports at the same time, so the primitives and :meth:`forward` must accept calls
+    from several threads.
     """
 
     #: The provider's name, for messages.
@@ -379,8 +459,14 @@ class RemoteSession(ProgramExecutor):
 
     def __init__(self, *, env: Mapping[str, str] | None = None) -> None:
         self.env = dict(env or {})
+        #: Whether the sandbox is gone, and whether :meth:`close` was called; the lock guards both and the pumps.
         self.closed = False
+        self.closing = False
+        self.close_lock = threading.Lock()
         self.pumps: list[TunnelPump] = []
+        #: Whether the relay script is in the sandbox; the lock lets one of several ports write it.
+        self.relay_written = False
+        self.relay_lock = threading.Lock()
 
     @abstractmethod
     def write_file(self, path: str, data: bytes, *, as_root: bool = False) -> None:
@@ -422,23 +508,169 @@ class RemoteSession(ProgramExecutor):
         """The session itself: it is already open, and its owner closes it."""
         return self
 
+    def forward_all(self, ports: Sequence[int]) -> None:
+        """Forward each of the distinct ``ports``: the one at index ``i`` through the sandbox port
+        ``TUNNEL_PORT_BASE + i``, with one call of :meth:`forward`.
+
+        Several ports start at the same time, each in a copy of the caller's context. When one fails, wait for the
+        starts that already run, stop every pump of the session and raise the first error.
+        """
+        if len(ports) < 2:
+            for port in ports:
+                self.forward(port, TUNNEL_PORT_BASE)
+            return
+        with ThreadPoolExecutor(min(len(ports), PROVIDER_CALL_THREADS), thread_name_prefix="reef-forward") as pool:
+            starts = [
+                pool.submit(copy_context().run, self.forward, port, TUNNEL_PORT_BASE + i)
+                for i, port in enumerate(ports)
+            ]
+            try:
+                for start in as_completed(starts):
+                    start.result()
+            except BaseException:
+                pool.shutdown(cancel_futures=True)
+                self.stop_pumps()
+                raise
+
     def forward(self, port: int, tunnel_port: int) -> None:
         """Make the Reef host's ``127.0.0.1:port`` answer at the same address inside the sandbox."""
+        self.forward_to(LoopbackPort(port), port, tunnel_port)
+
+    def forward_to(
+        self, destination: RelayDestination, port: int, tunnel_port: int, *, address: str = "127.0.0.1"
+    ) -> None:
+        """Make ``destination`` answer at ``http://<address>:<port>`` inside the sandbox.
+
+        ``address`` is an IPv4 address that the sandbox has now, such as the one of a container bridge, or ``0.0.0.0``
+        for each of them. ``tunnel_port`` is the sandbox port that the provider exposes for the relay; no two forwards
+        of a session share it.
+        """
         secret = secrets.token_urlsafe(32)
-        secret_file = f"/root/reef-relay-{port}.secret"
+        secret_file = f"/root/reef-relay-{tunnel_port}.secret"
         try:
-            self.write_file("/root/reef-relay.py", RELAY_SCRIPT.read_bytes(), as_root=True)
+            with self.relay_lock:
+                if not self.relay_written:
+                    self.write_file("/root/reef-relay.py", RELAY_SCRIPT.read_bytes(), as_root=True)
+                    self.relay_written = True
             self.write_file(secret_file, secret.encode(), as_root=True)
             self.run(f"chmod 600 {secret_file}", as_root=True)
             self.start(
-                f"python3 /root/reef-relay.py --port {port} --tunnel-port {tunnel_port} --secret-file {secret_file}",
+                f"python3 /root/reef-relay.py --port {port} --tunnel-port {tunnel_port} --secret-file {secret_file}"
+                f" --address {shlex.quote(address)}",
                 as_root=True,
             )
-            pump = TunnelPump(self.public_url(tunnel_port), secret, port, tunnel_headers=self.tunnel_headers())
+            pump = TunnelPump(self.public_url(tunnel_port), secret, destination, tunnel_headers=self.tunnel_headers())
         except Exception as exc:
             raise ProgramLaunchError(f"the {self.provider} relay for port {port} did not start: {exc}") from exc
         pump.start()
-        self.pumps.append(pump)
+        with self.close_lock:
+            if not self.closing:
+                self.pumps.append(pump)
+                return
+        pump.stop()
+        raise ProgramLaunchError(f"the {self.provider} sandbox is closed")
+
+    def limit_network(self, hosts: Sequence[str]) -> None:
+        """From now on, let the sandbox reach only ``hosts``: names, IP addresses and CIDR ranges. With none, the
+        sandbox has no internet. The Reef host still reaches the sandbox, so the relays go on.
+
+        Raise :class:`ProgramLaunchError` when the limit is not in place, also for a provider without
+        ``RemoteExecutor.limits_network``.
+        """
+        raise ProgramLaunchError(f"a {self.provider} sandbox cannot limit its network after the start")
+
+    def execute(self, command: str, *, env: Mapping[str, str], timeout: float) -> ProcessOutcome:
+        """Run the shell ``command`` as root to its end, also for hours, outside the jail of :meth:`launch`.
+
+        ``env`` is added to the sandbox's own environment; the deployment's ``env`` is not. A nonzero exit is an
+        outcome, not an error. The outcome holds the end of each output stream, at most :data:`MAX_OUTPUT_BYTES`.
+
+        A command that is killed ends with the processes that it started, except those in a session of their own, such
+        as a container of a daemon. These end with the sandbox.
+
+        Raises:
+            ProgramTimeoutError: The command ran for ``timeout`` seconds, and was killed.
+            ProgramLaunchError: The sandbox was lost, such as by a :meth:`close` in another thread.
+        """
+        raise ProgramLaunchError(f"a {self.provider} sandbox runs no command outside the jail")
+
+    def read_stream(self, path: str) -> Generator[bytes, None, None]:
+        """The bytes of ``path`` in the sandbox, read as root, piece by piece. Closing it stops the read."""
+        raise ProgramLaunchError(f"a {self.provider} sandbox cannot give a file piece by piece")
+
+    def write_tree(self, directory: Path, remote: str) -> None:
+        """Copy the contents of ``directory`` to the absolute sandbox path ``remote``, owned by root. Files that are
+        there already stay, unless the copy holds the same name."""
+        target = shlex.quote(remote)
+        with self.copy_archive() as archive:
+            try:
+                self.write_file(archive, pack(directory), as_root=True)
+            except Exception as exc:
+                raise ProgramLaunchError(f"could not copy {remote} to the {self.provider} sandbox: {exc}") from exc
+            outcome = self.execute(
+                f"mkdir -p {target} && tar xzf {archive} --no-same-owner -C {target}", env={}, timeout=TREE_COPY_S
+            )
+        if outcome.exit_code != 0:
+            raise ProgramLaunchError(
+                f"could not copy {remote} to the {self.provider} sandbox: {outcome.stderr.strip()[-500:]}"
+            )
+
+    def read_tree(self, remote: str, directory: Path, *, max_bytes: int, max_files: int) -> None:
+        """Copy the sandbox directory ``remote`` into the new ``directory``.
+
+        The sandbox is not trusted. Raise :class:`ProgramLaunchError`, and leave no ``directory``, when the copy has
+        more than ``max_bytes``, compressed or unpacked, or more than ``max_files`` members; nothing is read further.
+        A member is a file, a directory or a link. Leave out each member that would land outside the copy, each link
+        that does not lead to something in it, and each device and pipe (:func:`unpack_untrusted`).
+
+        While it runs, the file system of ``directory`` needs room for the packed and the unpacked copy. A caller can
+        call it again after an error.
+        """
+        if os.path.lexists(directory):
+            raise FileExistsError(f"{directory} exists already")
+        source = shlex.quote(remote)
+        with self.copy_archive() as archive:
+            outcome = self.execute(
+                f"test -d {source} || exit 2; tar czf {archive} -C {source} .", env={}, timeout=TREE_COPY_S
+            )
+            # GNU tar answers 1 when a file changed while it read it, as a container that still runs does to its logs.
+            if outcome.exit_code not in (0, 1):
+                raise ProgramLaunchError(
+                    f"could not pack {remote} in the {self.provider} sandbox: {outcome.stderr.strip()[-500:]}"
+                )
+            directory.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with tempfile.TemporaryFile(prefix="reef-copy-", dir=directory.parent) as packed:
+                    self.download(archive, packed, max_bytes)
+                    packed.seek(0)
+                    unpack_untrusted(packed, directory, max_bytes=max_bytes, max_files=max_files)
+            except UntrustedArchiveError as exc:
+                raise ProgramLaunchError(f"Reef refused {remote} of the {self.provider} sandbox: {exc}") from exc
+
+    @contextmanager
+    def copy_archive(self) -> Iterator[str]:
+        """The sandbox path of a new archive for one copy of a tree. It is removed at the end, also after a failure."""
+        archive = f"/root/reef-copy-{secrets.token_hex(6)}.tgz"
+        try:
+            yield archive
+        finally:
+            with suppress(ProgramLaunchError, ProgramTimeoutError):
+                self.execute(f"rm -f {archive}", env={}, timeout=60.0)
+
+    def download(self, path: str, target: BinaryIO, max_bytes: int) -> None:
+        """Write the sandbox's file ``path`` to ``target``; stop with an error after ``max_bytes``."""
+        received = 0
+        try:
+            with closing(self.read_stream(path)) as chunks:
+                for chunk in chunks:
+                    received += len(chunk)
+                    if received > max_bytes:
+                        raise UntrustedArchiveError(f"it holds more than {max_bytes} bytes")
+                    target.write(chunk)
+        except UntrustedArchiveError:
+            raise
+        except Exception as exc:
+            raise ProgramLaunchError(f"could not read {path} of the {self.provider} sandbox: {exc}") from exc
 
     def push(self, root: Path) -> None:
         """Copy ``root`` into the sandbox at its sandbox path."""
@@ -462,19 +694,26 @@ class RemoteSession(ProgramExecutor):
             self.run(f"rm -f {archive}")
         unpack(data, root / relative if relative else root)
 
-    def close(self) -> None:
-        if self.closed:
-            return
+    def stop_pumps(self) -> None:
         for pump in self.pumps:
             pump.stop()
         self.pumps.clear()
-        try:
-            self.stop()
-        except Exception as exc:
-            raise ProgramLaunchError(
-                f"could not stop the {self.provider} sandbox; its provider timeout still applies"
-            ) from exc
-        self.closed = True
+
+    def close(self) -> None:
+        """Stop the tunnel and the sandbox. Any thread can call it, more than once, also while another thread waits in a
+        call of the session: that call then fails."""
+        with self.close_lock:
+            if self.closed:
+                return
+            self.closing = True
+            self.stop_pumps()
+            try:
+                self.stop()
+            except Exception as exc:
+                raise ProgramLaunchError(
+                    f"could not stop the {self.provider} sandbox; its provider timeout still applies"
+                ) from exc
+            self.closed = True
 
 
 def loopback_url(port: int, target: object) -> str:
@@ -491,27 +730,70 @@ def loopback_url(port: int, target: object) -> str:
     return f"http://127.0.0.1:{port}{target}"
 
 
+class RelayDestination(ABC):
+    """Where a :class:`TunnelPump` sends the requests that the processes of a sandbox made.
+
+    Purpose: the pump asks it for the URL of each request, so one relay can reach a whole port of the Reef host
+    (:class:`LoopbackPort`) or only some routes of a service. The sandbox chooses the method and the target, so an
+    implementation answers a URL only for a request that it accepts.
+
+    The pump requests exactly the URL that :meth:`url` answers. It resolves no ``..`` in the path, decodes no
+    percent-encoding, and gives the process each redirect without following it. The service behind the URL can resolve
+    them, so an implementation that accepts only some paths refuses a target with a ``.`` or ``..`` segment, also a
+    percent-encoded one.
+    """
+
+    @abstractmethod
+    def url(self, method: str, target: object) -> str:
+        """The absolute URL for the request target ``target`` that the sandbox chose; ``ValueError`` refuses it, and
+        the process gets HTTP 400 with the error's text."""
+
+
+@dataclass(frozen=True)
+class LoopbackPort(RelayDestination):
+    """Each path of one loopback port of the Reef host (:func:`loopback_url`).
+
+    Values: ``port`` is a TCP port on which a service of the Reef host listens.
+    Purpose: :meth:`RemoteSession.forward` makes the port answer at the same address inside the sandbox.
+    """
+
+    port: int
+
+    def url(self, method: str, target: object) -> str:
+        return loopback_url(self.port, target)
+
+
 class TunnelPump:
-    """Answer the relay's requests from the Reef host: poll ``/next``, send each to the local port, stream the
+    """Answer the relay's requests from the Reef host: poll ``/next``, send each to the destination, stream the
     answer back as ``/reply`` pieces. Runs its own event loop on a thread.
 
-    Values: ``url`` is the relay's public address and ``port`` the Reef host's loopback port. ``headers`` holds
+    Values: ``url`` is the relay's public address, and ``destination`` answers where each request goes. ``headers`` holds
     ``tunnel_headers`` and the relay's ``secret`` in :data:`RELAY_SECRET_HEADER`. In ``tunnel_headers``, each name
     is an HTTP token and each value visible ASCII text (:data:`HEADER_VALUE`). No two names are equal ignoring case,
     and no name is :data:`RELAY_SECRET_HEADER`. The constructor raises ``ValueError`` for other headers; its message
-    names a header and never its value. ``taken`` holds the IDs of the requests that the pump took: the relay gives
-    a request out again when no reply piece comes in time, and the pump answers each ID once.
-    Purpose: :meth:`RemoteSession.forward` makes one for each forwarded port. Each request to the relay (``/ready``,
+    names a header and never its value. ``active`` holds the IDs currently being answered, and ``completed`` maps
+    each finished ID to when it may be forgotten, so a reoffered request is answered once without leaking memory: an
+    ID whose reply the relay took is kept ``COMPLETED_RETENTION_S``, one whose reply was lost as long as the relay
+    can offer it again (``UNANSWERED_RETENTION_S``), and never more than ``MAX_COMPLETED_REQUESTS`` IDs. A reply
+    upload that the relay stops reading for ``UPLOAD_STALL_S`` fails, so it cannot hold a poller.
+    Purpose: :meth:`RemoteSession.forward_to` makes one for each destination. Each request to the relay (``/ready``,
     ``/next``, ``/reply``) carries ``headers`` and never follows a redirect: a redirect fails the request, so no
-    header reaches another address. A request to the local port carries only the headers that the sandbox's process
-    sent.
+    header reaches another address. A request to the destination carries only the headers that the sandbox's process
+    sent. The process gets a redirect or a cookie of the destination as it is: the pump neither follows nor keeps one.
     """
+
+    STREAM_CONTENT_TYPE = "application/x-reef-reply-stream"
+    COMPLETED_RETENTION_S = 120.0
+    #: The relay gives a request out again until its process gives up on the answer.
+    UNANSWERED_RETENTION_S = ANSWER_SECONDS + REOFFER_SECONDS
+    MAX_COMPLETED_REQUESTS = 4096
+    UPLOAD_STALL_S = 60.0
 
     def __init__(
         self,
         url: str,
         secret: str,
-        port: int,
+        destination: RelayDestination,
         *,
         pollers: int = POLLERS,
         tunnel_headers: Mapping[str, str] | None = None,
@@ -529,15 +811,23 @@ class TunnelPump:
                 raise ValueError(f"the tunnel header {name} occurs twice, ignoring case")
             folded_names.add(folded_name)
         self.url = url
-        self.port = port
+        self.destination = destination
         self.pollers = pollers
-        self.taken: set[str] = set()
+        self.active: set[str] = set()
+        self.completed: OrderedDict[str, float] = OrderedDict()
         self.headers = {**(tunnel_headers or {}), RELAY_SECRET_HEADER: secret}
         self.ready = threading.Event()
         self.failure: str | None = None
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_until_complete, args=(self.main(),), daemon=True)
         self.task: asyncio.Task[None] | None = None
+
+    def evict_completed(self) -> None:
+        now = self.loop.time()
+        while self.completed and (
+            len(self.completed) > self.MAX_COMPLETED_REQUESTS or next(iter(self.completed.values())) <= now
+        ):
+            self.completed.popitem(last=False)
 
     def start(self, timeout: float = RELAY_READY_S) -> None:
         self.thread.start()
@@ -557,7 +847,10 @@ class TunnelPump:
     async def main(self) -> None:
         self.task = asyncio.current_task()
         try:
-            async with ClientSession(trust_env=True) as tunnel, ClientSession(auto_decompress=False) as local:
+            async with (
+                ClientSession(trust_env=True) as tunnel,
+                ClientSession(auto_decompress=False, cookie_jar=DummyCookieJar()) as local,
+            ):
                 if not await self.wait_ready(tunnel):
                     return
                 self.ready.set()
@@ -599,93 +892,173 @@ class TunnelPump:
             except Exception:
                 await asyncio.sleep(1)
                 continue
-            if request["id"] in self.taken:
+            request_id = request["id"]
+            self.evict_completed()
+            if request_id in self.active or request_id in self.completed:
                 continue
-            self.taken.add(request["id"])
-            await self.serve(tunnel, local, request)
+            self.active.add(request_id)
+            answered = False
+            try:
+                answered = await self.serve(tunnel, local, request)
+            finally:
+                self.active.discard(request_id)
+                retention = self.COMPLETED_RETENTION_S if answered else self.UNANSWERED_RETENTION_S
+                self.completed[request_id] = self.loop.time() + retention
+                self.completed.move_to_end(request_id)
+                self.evict_completed()
 
-    async def serve(self, tunnel: ClientSession, local: ClientSession, request: Mapping[str, Any]) -> None:
+    async def serve(self, tunnel: ClientSession, local: ClientSession, request: Mapping[str, Any]) -> bool:
+        """Answer ``request`` on the relay: whether the relay took an answer for it, a reply or an abort."""
         reply = f"{self.url}/reply/{request['id']}"
-        sequence = 0
+        stream_headers = {**self.headers, "Content-Type": self.STREAM_CONTENT_TYPE}
 
-        async def send(piece: dict[str, Any]) -> None:
-            nonlocal sequence
+        def pack_frame(tag: bytes, payload: bytes) -> bytes:
+            return tag + struct.pack("!I", len(payload)) + payload
+
+        async def post_stream(body_stream: AsyncIterator[bytes]) -> None:
+            # aiohttp asks for the next frame only once it wrote the last one: a frame that stays unwritten for
+            # UPLOAD_STALL_S means that the relay stopped reading, which no read timeout notices.
+            written_since: list[float | None] = [None]
+
+            async def watched_body() -> AsyncIterator[bytes]:
+                async for frame in body_stream:
+                    written_since[0] = self.loop.time()
+                    yield frame
+                    written_since[0] = None
+
+            async def send() -> ClientResponse:
+                try:
+                    return await tunnel.post(
+                        reply,
+                        data=watched_body(),
+                        headers=stream_headers,
+                        allow_redirects=False,
+                        timeout=ClientTimeout(total=None, sock_connect=30, sock_read=3600),
+                    )
+                except AttributeError as exc:
+                    # When the relay closes the connection while the body still streams, aiohttp can drop the
+                    # connection's protocol before it reads the answer, and raise AttributeError: the reply failed.
+                    raise ClientConnectionError("the relay closed the reply connection") from exc
+
+            upload = asyncio.ensure_future(send())
+            try:
+                while not upload.done():
+                    await asyncio.wait({upload}, timeout=min(1.0, self.UPLOAD_STALL_S))
+                    since = written_since[0]
+                    if not upload.done() and since is not None and self.loop.time() - since >= self.UPLOAD_STALL_S:
+                        raise TimeoutError(f"the relay read none of the reply for {self.UPLOAD_STALL_S:g} seconds")
+            finally:
+                if not upload.done():
+                    upload.cancel()
+                    await asyncio.gather(upload, return_exceptions=True)
+            response = upload.result()
+            async with response:
+                if response.status == 410:
+                    return
+                if response.status >= 300:
+                    raise ClientResponseError(
+                        response.request_info,
+                        response.history,
+                        status=response.status,
+                        message=response.reason or "",
+                        headers=response.headers,
+                    )
+                await response.read()
+
+        async def static_reply(status: int, headers: Mapping[str, str], body: bytes) -> AsyncIterator[bytes]:
+            yield pack_frame(b"H", json.dumps({"status": status, "headers": dict(headers)}).encode("utf-8"))
+            if body:
+                yield pack_frame(b"D", body)
+            yield pack_frame(b"E", b"")
+
+        async def abort_reply() -> AsyncIterator[bytes]:
+            yield pack_frame(b"X", b"")
+
+        async def try_abort() -> bool:
+            # The abort follows a reply that failed, often on a connection that the relay closed: try it on a new
+            # connection again, as a lost abort would leave the process waiting for an answer that never comes.
             for attempt in range(3):
                 try:
-                    async with tunnel.post(
-                        reply,
-                        json={**piece, "sequence": sequence},
-                        headers=self.headers,
-                        allow_redirects=False,
-                        timeout=ClientTimeout(total=30),
-                    ) as response:
-                        # A final piece can reach the client before its acknowledgement is lost.
-                        if response.status == 410 and piece.get("end") and attempt:
-                            return
-                        # A redirect fails as an error status does: the relay did not take the piece.
-                        if response.status >= 300:
-                            raise ClientResponseError(
-                                response.request_info,
-                                response.history,
-                                status=response.status,
-                                message=response.reason or "",
-                                headers=response.headers,
-                            )
-                        await response.read()
-                    sequence += 1
-                    return
-                except ClientResponseError as exc:
-                    if (exc.status < 500 and exc.status != 429) or attempt == 2:
-                        raise
-                except (ClientConnectionError, ClientPayloadError, TimeoutError):
+                    await post_stream(abort_reply())
+                    return True
+                except ClientResponseError as failure:
+                    if (failure.status < 500 and failure.status != 429) or attempt == 2:
+                        logger.debug("the sandbox tunnel lost an abort reply: %s", failure)
+                        return False
+                except (ClientConnectionError, ClientPayloadError, TimeoutError) as failure:
                     if attempt == 2:
-                        raise
+                        logger.debug("the sandbox tunnel lost an abort reply: %s", failure)
+                        return False
                 await asyncio.sleep(0.25 * (attempt + 1))
+            return False
 
         headers = {
             name: value for name, value in (request.get("headers") or {}).items() if name.lower() not in HOP_BY_HOP
         }
         body = base64.b64decode(request.get("body") or "")
-        head: dict[str, Any] | None = None
+        method = str(request.get("method") or "GET")
         try:
             try:
-                url = loopback_url(self.port, request.get("path") or "/")
+                accepted = self.destination.url(method, request.get("path") or "/")
             except ValueError as refused:
-                error = base64.b64encode(str(refused).encode()).decode()
-                await send({"status": 400, "headers": {"Content-Type": "text/plain"}, "data": error, "end": True})
-                return
-            async with local.request(
-                str(request.get("method") or "GET"),
-                url,
-                headers=headers,
-                data=body or None,
-                timeout=ClientTimeout(total=None, sock_read=3600),
-            ) as response:
-                head = {
-                    "status": response.status,
-                    "headers": {n: v for n, v in response.headers.items() if n.lower() not in HOP_BY_HOP},
-                }
-                async for chunk in response.content.iter_any():
-                    # Whatever arrived while the last piece crossed goes as one piece.
-                    await send({**head, "data": base64.b64encode(chunk).decode()})
-                    head = {}
-            await send({**(head or {}), "data": "", "end": True})
+                await post_stream(static_reply(400, {"Content-Type": "text/plain"}, str(refused).encode("utf-8")))
+                return True
+            # The URL as the destination accepted it: yarl would resolve its dot segments. A character that a request
+            # line cannot hold is percent-encoded.
+            url = URL(quote(accepted, safe=VISIBLE_ASCII), encoded=True)
+            try:
+                async with local.request(
+                    method,
+                    url,
+                    headers=headers,
+                    data=body or None,
+                    allow_redirects=False,
+                    timeout=ClientTimeout(total=None, sock_read=3600),
+                ) as response:
+                    head = {
+                        "status": response.status,
+                        "headers": {n: v for n, v in response.headers.items() if n.lower() not in HOP_BY_HOP},
+                    }
+
+                    async def relay_body() -> AsyncIterator[bytes]:
+                        yield pack_frame(b"H", json.dumps(head).encode("utf-8"))
+                        try:
+                            async for chunk in response.content.iter_any():
+                                if chunk:
+                                    yield pack_frame(b"D", chunk)
+                        except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as exc:
+                            logger.warning("the sandbox tunnel response was interrupted: %s", exc)
+                            yield pack_frame(b"X", b"")
+                            return
+                        yield pack_frame(b"E", b"")
+
+                    try:
+                        await post_stream(relay_body())
+                    except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as exc:
+                        logger.warning("the sandbox tunnel reply failed: %s", exc)
+                        return await try_abort()
+                    return True
+            except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as exc:
+                logger.warning("the sandbox tunnel response was interrupted: %s", exc)
+                await post_stream(
+                    static_reply(
+                        502,
+                        {"Content-Type": "text/plain"},
+                        f"the Reef host did not answer: {exc}".encode(),
+                    )
+                )
+                return True
         except asyncio.CancelledError:
             raise
-        except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as exc:
-            logger.warning("the sandbox tunnel response was interrupted: %s", exc)
-            try:
-                if head is None:
-                    error = base64.b64encode(f"the Reef host did not answer: {exc}".encode()).decode()
-                    await send({"status": 502, "headers": {"Content-Type": "text/plain"}, "data": error, "end": True})
-                else:
-                    await send({"data": "", "end": True, "error": True})
-            except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as failure:
-                logger.debug("the sandbox tunnel lost a reply: %s", failure)
+        except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as failure:
+            logger.debug("the sandbox tunnel lost a reply: %s", failure)
+            return False
 
 
 __all__ = [
     "REMOTE_TASK_ENVIRONMENTS",
+    "LoopbackPort",
+    "RelayDestination",
     "RemoteExecutor",
     "RemoteSession",
     "TunnelPump",

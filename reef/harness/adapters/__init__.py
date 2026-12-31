@@ -12,13 +12,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from reef.harness.adapters.descriptor import (
-    ADAPTER_FILE,
-    AdapterDescriptor,
-    DescriptorError,
-    external_descriptors,
-    load_descriptor,
-)
+from reef.harness.adapters.descriptor import ADAPTER_FILE, AdapterDescriptor, DescriptorError
+from reef.harness.adapters.descriptor_parser import external_descriptors, load_descriptor
 
 BUILTIN_ADAPTERS = ("claude", "codex", "dsh", "hermes", "native", "opencode", "pi", "python")
 
@@ -44,6 +39,12 @@ def get_adapter(name: str) -> AdapterDescriptor:
         descriptor = externals[name]
     _cache[name] = descriptor
     return descriptor
+
+
+def adapter_stream_rewrites(name: str | None) -> tuple[str, ...]:
+    """The ``stream_rewrites`` of the adapter ``name``; none when ``name`` is None, for a deployment without a
+    harness."""
+    return () if name is None else get_adapter(name).stream_rewrites
 
 
 def available_adapters() -> tuple[str, ...]:

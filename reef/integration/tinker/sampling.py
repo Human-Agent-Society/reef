@@ -28,6 +28,7 @@ from typing import Any
 
 from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, UpstreamStatusError
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
+from reef.core.trajectory.rendering import merge_leading_system
 from reef.integration.tinker.service import close_service, served_context_windows, tinker_sdk
 
 #: The reply length of a request that names none, when the sampler does not know the model's context window.
@@ -436,7 +437,8 @@ def sample_chat(
             "send temperature 1, top_p 1 and top_k -1, or leave them unset",
             status=400,
         )
-    prompt = sampler.render(messages, template_kwargs=payload.get("chat_template_kwargs") or {})
+    # Training's normalizer applies the same fold, so the sampled prompt and the prompt its sample trains on agree.
+    prompt = sampler.render(merge_leading_system(messages), template_kwargs=payload.get("chat_template_kwargs") or {})
     if not prompt:
         raise ValueError("Tinker chat template produced an empty prompt")
     if "max_tokens" not in params:

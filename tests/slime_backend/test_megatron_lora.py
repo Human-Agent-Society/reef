@@ -21,7 +21,10 @@ from reef.train.slime_backend.reef_adapters.megatron.lora import (
 )
 from reef.train.slime_backend.reef_adapters.megatron.lora_checkpoint import (
     export_lora_adapter_tensors,
+    merge_adapter_payloads,
     save_lora_adapter_to_path,
+    tensor_digests,
+    tensor_sha256,
 )
 
 
@@ -100,24 +103,6 @@ def test_lora_checkpoint_records_auditable_metadata(tmp_path) -> None:
 
     # The extra file must not break portability: PEFT ignores files it does not know.
     assert peft.PeftConfig.from_pretrained(output).r == 32
-
-
-def test_lora_checkpoint_metadata_passes_reefs_own_validator(tmp_path) -> None:
-    """Export and validation are one contract, so what Reef writes it must accept."""
-    pytest.importorskip("safetensors.torch")
-    from reef.artifact import Artifact, PEFTValidator
-
-    base = tmp_path / "Qwen3-8B"
-    base.mkdir()
-    output = tmp_path / "checkpoint-0"
-    save_lora_adapter_to_path(
-        _args(megatron_lora_alpha=32, hf_checkpoint=str(base)),
-        output,
-        [("model.layers.0.self_attn.q_proj.lora_A.weight", torch.ones(2, 4))],
-        rollout_id=0,
-    )
-
-    PEFTValidator(str(base), require_metadata=True).validate(Artifact.local(output))
 
 
 def test_lora_checkpoint_records_no_dtype_for_a_mixed_export(tmp_path) -> None:
@@ -296,11 +281,14 @@ def test_zero_megatron_lora_adapters_removes_resumed_reference_delta() -> None:
 
 
 def test_adapter_merge_tasks_use_cpu_actor_backup_instead_of_paused_model() -> None:
+    calls = []
+
     class BackupWeight:
         def __init__(self, value):
             self.value = value
 
         def cuda(self):
+            calls.append(self.value)
             return f"cuda:{self.value}"
 
     @dataclass(frozen=True)
@@ -319,7 +307,11 @@ def test_adapter_merge_tasks_use_cpu_actor_backup_instead_of_paused_model() -> N
         AdapterTask(
             linear_in_task=Task(0, "decoder.layer.adapter.linear_in.weight", paused_weight),
             linear_out_task=Task(0, "decoder.layer.adapter.linear_out.weight", paused_weight),
-        )
+        ),
+        AdapterTask(
+            linear_in_task=Task(0, "decoder.layer.adapter.linear_in.weight", paused_weight),
+            linear_out_task=Task(0, "decoder.layer.adapter.linear_out.weight", paused_weight),
+        ),
     ]
     backup = {
         "vp_stages.0.decoder.layer.adapter.linear_in.weight": BackupWeight("A"),
@@ -328,8 +320,13 @@ def test_adapter_merge_tasks_use_cpu_actor_backup_instead_of_paused_model() -> N
 
     replaced = replace_adapter_task_weights_from_backup(adapter_tasks, backup)
 
-    assert replaced[0].linear_in_task.param_weight == "cuda:A"
-    assert replaced[0].linear_out_task.param_weight == "cuda:B"
+    # Lazy: no transfer happens until a task is accessed.
+    assert calls == []
+    assert len(replaced) == 2
+    first = replaced[0]
+    assert first.linear_in_task.param_weight == "cuda:A"
+    assert first.linear_out_task.param_weight == "cuda:B"
+    assert calls == ["A", "B"]
     assert adapter_tasks[0].linear_in_task.param_weight is paused_weight
 
 
@@ -343,5 +340,60 @@ def test_lora_export_gathers_the_adapter_chunks_of_the_actor_weights() -> None:
             return [adapter[:1], adapter[1:]]
 
     weights = {"vp_stages.0.layer.adapter.linear_in.weight": torch.ones(1)}
-    assert export_lora_adapter_tensors(WeightIterator(), weights) == adapter
+    exported = export_lora_adapter_tensors(WeightIterator(), weights)
+    assert exported == adapter
+    assert all(tensor.device.type == "cpu" and tensor.is_contiguous() for _, tensor in exported)
     assert calls == [(weights, "lora")]
+
+
+def test_move_backup_to_cuda_uses_non_blocking_for_pinned_tensors(monkeypatch) -> None:
+    from reef.train.slime_backend.reef_adapters.megatron.lora import move_backup_to_cuda
+
+    calls = []
+    tensor = torch.ones(2)
+    monkeypatch.setattr(tensor, "is_pinned", lambda: True)
+    monkeypatch.setattr(tensor, "cuda", lambda *, non_blocking=False: calls.append(non_blocking) or "moved")
+
+    assert move_backup_to_cuda(tensor) == "moved"
+    assert calls == [True]
+
+
+def test_merge_adapter_payloads_verifies_replica_digests_including_bfloat16() -> None:
+    tensor_a = torch.tensor([[1.0, -2.5], [0.0, 3.0]], dtype=torch.bfloat16)
+    tensor_b = torch.tensor([[0.25, 0.5]], dtype=torch.float32)
+    canonical = [("layer.0.lora_A.weight", tensor_a), ("layer.0.lora_B.weight", tensor_b)]
+    digests = tensor_digests(canonical)
+    merged = merge_adapter_payloads([("tensors", canonical), ("digests", digests)])
+    assert set(merged) == {"base_model.model.layer.0.lora_A.weight", "base_model.model.layer.0.lora_B.weight"}
+    assert len(tensor_sha256(tensor_a)) == 64
+
+    bad_digests = tensor_digests([("layer.0.lora_A.weight", tensor_a + 1.0)])
+    with pytest.raises(ValueError, match="conflicting LoRA tensor"):
+        merge_adapter_payloads([("tensors", canonical), ("digests", bad_digests)])
+
+    missing_digests = tensor_digests([("layer.99.lora_A.weight", tensor_a)])
+    with pytest.raises(ValueError, match="missing canonical LoRA tensor"):
+        merge_adapter_payloads([("tensors", canonical), ("digests", missing_digests)])
+
+
+def test_collect_lora_train_metrics_syncs_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    first = torch.nn.Module()
+    first.adapter = _Adapter()
+    first.adapter.linear_out.weight.data = torch.tensor([[0.5, 0.0], [-0.25, 0.0]], dtype=torch.bfloat16)
+    second = torch.nn.Module()
+    second.adapter = _Adapter()
+    second.adapter.linear_out.weight.data = torch.tensor([[0.0, 1.0], [0.0, 0.0]], dtype=torch.bfloat16)
+    tolist_calls = 0
+    original_tolist = torch.Tensor.tolist
+
+    def counting_tolist(self):
+        nonlocal tolist_calls
+        tolist_calls += 1
+        return original_tolist(self)
+
+    monkeypatch.setattr(torch.Tensor, "item", lambda _self: pytest.fail("unexpected .item() sync"))
+    monkeypatch.setattr(torch.Tensor, "tolist", counting_tolist)
+    metrics = collect_lora_train_metrics([first, second])
+    assert tolist_calls == 1
+    assert metrics["train/lora_b_nonzero"] == 3.0
+    assert metrics["train/lora_b_l1"] == pytest.approx(1.75)

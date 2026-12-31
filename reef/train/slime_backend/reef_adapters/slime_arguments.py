@@ -6,7 +6,7 @@ import argparse
 from collections.abc import Sequence
 
 from reef.train.slime_backend.objectives.loss_families import resolve_args_loss_family
-from reef.train.slime_backend.objectives.score_centering import ScoreCenteringSettings, configure_score_centering
+from reef.train.slime_backend.objectives.score_centering import ScoreCentering, configure_score_centering
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.megatron.lora import validate_megatron_lora_args
 
@@ -76,7 +76,7 @@ def add_reef_slime_arguments(parser: argparse.ArgumentParser) -> argparse.Argume
         default=False,
         help="Enable a critic when the selected Slime advantage estimator does not imply one.",
     )
-    defaults = ScoreCenteringSettings()
+    defaults = ScoreCentering()
     parser.add_argument(
         "--score-centering",
         action=argparse.BooleanOptionalAction,
@@ -111,7 +111,7 @@ def finalize_reef_slime_args(args: SlimeArguments, arguments: Sequence[str]) -> 
     if "--no-load-optim" in arguments:
         # Slime sets no_load_optim itself on a first start, so only the written flag tells the user's choice apart.
         raise ValueError(
-            "--no-load-optim restarts the optimizer at every job: each job's driver loads the latest checkpoint, "
+            "--no-load-optim restarts the optimizer whenever a job gets new workers: they load the latest checkpoint, "
             "and its optimizer state when the checkpoint holds one; remove --no-load-optim"
         )
     if explicitly_enabled_critic:
@@ -136,7 +136,7 @@ def finalize_reef_slime_args(args: SlimeArguments, arguments: Sequence[str]) -> 
         args.custom_megatron_init_path = REEF_MEGATRON_INIT_PATH
 
     # Every optimizer step passes Slime's before-step hook, which sets the rate
-    # of a learning-rate schedule a recipe selected (worker_hooks).
+    # of the learning-rate schedule that a job selected (worker_hooks).
     previous_before_step = args.custom_megatron_before_train_step_hook_path
     if previous_before_step != REEF_BEFORE_TRAIN_STEP_HOOK_PATH:
         args.reef_chained_before_train_step_hook_path = previous_before_step

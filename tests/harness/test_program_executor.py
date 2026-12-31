@@ -8,24 +8,25 @@ import shutil
 import socket
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER, StandInRemoteExecutor
 
 import reef
-from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.config import build_executor, host_sandbox
 from reef.execution.sandbox.process import (
     LocalExecutor,
-    ProgramLaunchError,
-    ProgramTimeoutError,
+    ProcessOutcome,
+    SandboxExecutor,
     SandboxLimits,
     SandboxUnavailableError,
 )
 from reef.execution.sandbox.seatbelt import SeatbeltExecutor
+from reef.protocol.base import ReefError
 
 
 def _script(tmp_path: Path, body: str, name: str = "prog") -> Path:
@@ -96,25 +97,6 @@ def test_local_executor_finds_a_runner_beside_the_interpreter_after_path(tmp_pat
     monkeypatch.setenv("PATH", os.pathsep.join([str(first), "/usr/bin", "/bin"]))
     outcome = LocalExecutor().launch(["reef-runner"], root=root, workspace=root / "workspace", env={}, timeout=10.0)
     assert outcome.stdout.strip() == "on PATH"
-
-
-def test_local_executor_maps_a_missing_binary(tmp_path: Path) -> None:
-    root = tmp_path / "root"
-    (root / "workspace").mkdir(parents=True)
-    with pytest.raises(ProgramLaunchError):
-        LocalExecutor().launch(
-            [str(tmp_path / "does-not-exist")], root=root, workspace=root / "workspace", env={}, timeout=10.0
-        )
-
-
-def test_local_executor_kills_the_tree_on_timeout(tmp_path: Path) -> None:
-    root = tmp_path / "root"
-    (root / "workspace").mkdir(parents=True)
-    prog = _script(tmp_path, "import time; time.sleep(30)")
-    with pytest.raises(ProgramTimeoutError):
-        LocalExecutor().launch(
-            [sys.executable, str(prog)], root=root, workspace=root / "workspace", env={}, timeout=0.5
-        )
 
 
 def test_build_executor_defaults_to_local() -> None:
@@ -192,6 +174,80 @@ def test_sandbox_preflight_proves_the_host_can_nest_a_jail(monkeypatch) -> None:
     monkeypatch.setattr("reef.execution.sandbox.bwrap.subprocess.run", refuse)
     with pytest.raises(SandboxUnavailableError, match="cannot nest a bubblewrap jail on this host: boom"):
         BwrapExecutor().preflight()
+
+
+class Host:
+    """A host whose sandbox starts only while ``isolates``. ``outcome`` is what a program that runs in it leaves."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.isolates = True
+        self.probes = 0
+        self.outcome = ProcessOutcome(0, "done", "")
+        monkeypatch.setattr("reef.execution.sandbox.process.PASSED_PROBES", set())
+        monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+        # pasta refuses root, which the tests of a container can run as.
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
+        monkeypatch.setattr(subprocess, "run", self.probe)
+        monkeypatch.setattr("reef.execution.sandbox.process.run_process", self.run)
+
+    def probe(self, argv, **kwargs) -> subprocess.CompletedProcess:
+        self.probes += 1
+        return subprocess.CompletedProcess(argv, *((0, "", "") if self.isolates else (1, "", "no namespace")))
+
+    def run(self, argv, **kwargs) -> ProcessOutcome:
+        return self.outcome if self.isolates else ProcessOutcome(1, "", "no namespace")
+
+
+@pytest.mark.parametrize("sandbox", [BwrapExecutor, SeatbeltExecutor])
+def test_launches_with_the_same_settings_probe_the_host_once(
+    monkeypatch, tmp_path: Path, sandbox: type[SandboxExecutor]
+) -> None:
+    host = Host(monkeypatch)
+    launch = {"root": tmp_path, "workspace": tmp_path, "env": {}, "timeout": 10.0}
+    executor = sandbox()
+    # A caller copies the executor for each run, with the run's ports.
+    for port in (9000, 9001):
+        assert replace(executor, forward_ports=(port,)).launch(["true"], **launch) == host.outcome
+    assert host.probes == 1
+    # Startup and admission ask whether the host works now, and other settings are another question.
+    executor.preflight()
+    assert host.probes == 2
+    for settings in (
+        {"base_paths": (*executor.base_paths, str(tmp_path))},
+        {"egress_hosts": ("model:8000",)},
+        {"network": "isolated"},
+        {"limits": SandboxLimits(processes=64)},
+    ):
+        probes = host.probes
+        replace(executor, **settings).launch(["true"], **launch)
+        assert host.probes > probes, settings
+
+
+@pytest.mark.parametrize("sandbox", [BwrapExecutor, SeatbeltExecutor])
+def test_a_launch_fails_when_the_host_stops_isolating_after_a_probe_passed(
+    monkeypatch, tmp_path: Path, sandbox: type[SandboxExecutor]
+) -> None:
+    host = Host(monkeypatch)
+    launch = {"root": tmp_path, "workspace": tmp_path, "env": {}, "timeout": 10.0}
+    host.isolates = False
+    with pytest.raises(SandboxUnavailableError, match="no namespace"):
+        sandbox().launch(["true"], **launch)
+    # A failed probe is not remembered, and a passed one does not hide a sandbox that no longer starts.
+    host.isolates = True
+    sandbox().launch(["true"], **launch)
+    assert host.probes == 2
+    host.isolates = False
+    for _ in range(2):
+        with pytest.raises(SandboxUnavailableError, match="no namespace"):
+            sandbox().launch(["true"], **launch)
+    # The program's own failure is its outcome.
+    host.isolates = True
+    for host.outcome in (ProcessOutcome(2, "", "usage"), ProcessOutcome(1, "partial", "")):
+        assert sandbox().launch(["true"], **launch) == host.outcome
+    # A sandbox program that is gone fails the launch, although the probe passed with it.
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    with pytest.raises(SandboxUnavailableError, match="on PATH"):
+        sandbox().launch(["true"], **launch)
 
 
 def test_sandbox_argv_isolates_the_filesystem_env_and_network(monkeypatch, tmp_path: Path) -> None:
@@ -312,15 +368,6 @@ def test_host_sandbox_follows_the_platform(monkeypatch, platform: str, sandbox: 
     assert host_sandbox() is sandbox
 
 
-def test_build_executor_selects_seatbelt_on_macos(monkeypatch) -> None:
-    monkeypatch.setattr("reef.execution.sandbox.config.host_sandbox", lambda: SeatbeltExecutor)
-    monkeypatch.setattr(SeatbeltExecutor, "preflight", lambda self: None)
-    executor = build_executor({"provider": "host", "egress_hosts": ["127.0.0.1:8000"], "limits": {"cpu_seconds": 30}})
-    assert isinstance(executor, SeatbeltExecutor)
-    assert executor.egress_hosts == ("127.0.0.1:8000",)
-    assert executor.limits == SandboxLimits(cpu_seconds=30)
-
-
 def test_seatbelt_preflight_fails_fast_without_sandbox_exec(monkeypatch) -> None:
     monkeypatch.setattr("reef.execution.sandbox.seatbelt.shutil.which", lambda name: None)
     with pytest.raises(SandboxUnavailableError, match="requires sandbox-exec"):
@@ -431,3 +478,31 @@ for port in ({allowed_port}, {blocked_port}):
     assert outcome.exit_code == 0, outcome.stderr
     expected = ["open", "closed"] if network == "isolated" else ["closed", "closed"]
     assert outcome.stdout.split() == expected
+
+
+@pytest.mark.unit
+def test_an_isolated_sandbox_runs_the_jail_under_pasta_with_every_forward_named(tmp_path) -> None:
+    executor = BwrapExecutor(network="isolated", forward_ports=(4123,))
+    argv = executor.bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path / "workspace", env={})
+    separator = argv.index("--")
+    assert argv[:separator] == [
+        "pasta",
+        "--config-net",
+        "--no-map-gw",
+        "--quiet",
+        "-t",
+        "none",
+        "-u",
+        "none",
+        "-T",
+        "4123",
+        "-U",
+        "none",
+    ]
+    assert argv[separator + 1] == "bwrap" and "--unshare-net" not in argv
+    assert "--unshare-net" in BwrapExecutor().bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path, env={})
+    # A run's session adds its ports to the isolated network's; the default network already reaches the host.
+    session = executor.open_session(forward_ports=(4124,), timeout_s=60)
+    assert isinstance(session, BwrapExecutor) and session.forward_ports == (4123, 4124)
+    assert executor.open_session(forward_ports=(4123,), timeout_s=60) is executor
+    assert BwrapExecutor().open_session(forward_ports=(4124,), timeout_s=60) == BwrapExecutor()

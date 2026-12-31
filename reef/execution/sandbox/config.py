@@ -4,21 +4,46 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import ClassVar
 
-from reef.core.errors import ReefError
-from reef.core.plugins import PluginConfigError, resolve_plugin_class
+from reef.core.plugins import PluginConfigError, import_plugin_class, resolve_plugin_class
 from reef.execution.sandbox.bwrap import BwrapExecutor
-from reef.execution.sandbox.e2b.executor import E2BExecutor
-from reef.execution.sandbox.modal.executor import ModalExecutor
 from reef.execution.sandbox.process import LocalExecutor, ProgramExecutor, SandboxExecutor, SandboxUnavailableError
 from reef.execution.sandbox.remote import RemoteExecutor, deployment_owner
 from reef.execution.sandbox.seatbelt import SeatbeltExecutor
+from reef.protocol.base import ReefError
+
+
+class RemoteExecutors(Mapping[str, type[RemoteExecutor]]):
+    """Built-in executor classes by provider name. Looking up a class imports only that provider."""
+
+    references: ClassVar[Mapping[str, str]] = {
+        "e2b": "reef.execution.sandbox.e2b.executor:E2BExecutor",
+        "modal": "reef.execution.sandbox.modal.executor:ModalExecutor",
+    }
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.references)
+
+    def __len__(self) -> int:
+        return len(self.references)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.references
+
+    def __getitem__(self, name: str) -> type[RemoteExecutor]:
+        return import_plugin_class(
+            self.references[name],
+            RemoteExecutor,
+            setting="cloud sandbox",  # type: ignore[type-abstract]
+        )
+
 
 #: The cloud sandbox providers, by the name a deployment selects.
-REMOTE_EXECUTORS: Mapping[str, type[RemoteExecutor]] = {"e2b": E2BExecutor, "modal": ModalExecutor}
+REMOTE_EXECUTORS: Mapping[str, type[RemoteExecutor]] = RemoteExecutors()
 
 
 def host_sandbox() -> type[SandboxExecutor]:
@@ -76,6 +101,58 @@ def remote_executor(
     if owner_anchor is not None:
         executor = replace(executor, owner=deployment_owner(owner_anchor))
     return executor
+
+
+def round_executor_class(sandbox: Mapping[str, object]) -> type[RemoteExecutor]:
+    """The provider class that ``sandbox``, the deployment's ``sandbox.recipe-rounds``, selects.
+
+    ``provider`` is a cloud sandbox: ``e2b``, or the ``package.module:ClassName`` reference of another
+    ``RemoteExecutor`` subclass. The class limits the network of a running sandbox
+    (``RemoteExecutor.limits_network``), and reads the other keys, its ``provider_options``. The option
+    ``image_option`` must be set: these sandboxes need an image with Docker and Harbor, and Reef builds none. Raise
+    ``PluginConfigError`` for every other value. The check reads no credential and starts no sandbox.
+    """
+    setting = "sandbox.recipe-rounds"
+    kind = sandbox.get("provider")
+    if kind is None:
+        raise PluginConfigError(f"{setting} needs a provider: e2b or 'package.module:ClassName'")
+    if kind in ("none", "host"):
+        raise PluginConfigError(
+            f"{setting}.provider {kind} does not start a sandbox for each round: use e2b or "
+            "'package.module:ClassName', or leave out the section to run the rounds in sandbox.tasks.provider"
+        )
+    if not selects_remote_executor(kind):
+        raise PluginConfigError(f"unknown {setting}.provider {kind!r}; use e2b or 'package.module:ClassName'")
+    executor_class = remote_executor_class(str(kind), setting=f"{setting}.provider")
+    if not executor_class.limits_network:
+        raise PluginConfigError(
+            f"{setting}.provider {kind} cannot limit the network of a running sandbox, which each round needs"
+        )
+    unknown = sorted(set(sandbox) - {"provider"} - executor_class.provider_options)
+    if unknown:
+        raise PluginConfigError(
+            f"{setting} takes provider and the options of {kind}, {sorted(executor_class.provider_options)}, "
+            f"not {unknown}"
+        )
+    if executor_class.image_option and not str(sandbox.get(executor_class.image_option) or "").strip():
+        raise PluginConfigError(
+            f"{setting} needs {executor_class.image_option}: an image with Docker and Harbor, built from "
+            "docker/Dockerfile.recipe-round"
+        )
+    return executor_class
+
+
+def round_executor(sandbox: Mapping[str, object], environ: Mapping[str, str], *, owner_anchor: Path) -> RemoteExecutor:
+    """Build the executor whose sandboxes run the recipe rounds, from the deployment's ``sandbox.recipe-rounds``.
+
+    ``round_executor_class`` states what ``sandbox`` holds. ``owner_anchor`` is a directory that only the round worker
+    of this deployment uses: it names the deployment on the sandboxes, so a restart stops the ones that a previous
+    process left. Raise ``PluginConfigError`` for a refused section.
+    """
+    executor_class = round_executor_class(sandbox)
+    options = {key: value for key, value in sandbox.items() if key != "provider"}
+    executor = executor_class.from_config(options, environ)
+    return replace(executor, owner=deployment_owner(owner_anchor))
 
 
 def build_executor(

@@ -7,7 +7,3 @@ process that runs a part.
 
 A job selects it with the ``objective`` parameter ``opd``.
 """
-
-from reef.train.slime_backend.objectives.opd.algorithm import OpdAlgorithm, OpdSettings
-
-__all__ = ["OpdAlgorithm", "OpdSettings"]

@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from reef.train.learning_rate import LearningRateScheduleState
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
-from reef.train.slime_backend.objectives.distill import DistillAlgorithm
+from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithm
 from reef.train.slime_backend.objectives.loss_families import (
     UnknownLossFamilyError,
     resolve_args_loss_family,
@@ -36,7 +35,7 @@ OPTIMIZER_UPDATES_METRIC = "_reef_optimizer_updates"
 class AppliedLearningRate:
     """The rate the before-step hook set for the current optimizer step.
 
-    ``value`` is ``None`` while no recipe-selected learning-rate schedule is
+    ``value`` is ``None`` while no job-selected learning-rate schedule is
     active. Slime logs its own scheduler's rate (``train/lr-pg_*``), which the
     schedule overrides. ``step_start_samples`` is Slime's scheduler sample count
     at the latest observation, or None before the first attempt.
@@ -95,23 +94,6 @@ def resolve_tensor_dtype(name: str):
         return dtypes[name]
     except KeyError:
         raise ValueError(f"unknown tensor dtype name {name!r}; expected one of {sorted(dtypes)}") from None
-
-
-def reef_rollout_env_vars(environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Environment that must cross Slime's explicit Ray runtime boundary."""
-    source = os.environ if environ is None else environ
-    values = {name: value for name, value in source.items() if name.startswith("SGLANG_")}
-    host_ip = source.get("SLIME_HOST_IP", "").strip()
-    if not host_ip:
-        return values
-
-    bypass: list[str] = []
-    for name in ("NO_PROXY", "no_proxy"):
-        bypass.extend(part.strip() for part in source.get(name, "").split(",") if part.strip())
-    bypass.extend(("127.0.0.1", "localhost", "::1", host_ip.strip("[]")))
-    no_proxy = ",".join(dict.fromkeys(bypass))
-    values.update(SLIME_HOST_IP=host_ip, NO_PROXY=no_proxy, no_proxy=no_proxy)
-    return values
 
 
 def reef_node_ip_and_free_port(start_port: int = 10000, consecutive: int = 1):
@@ -191,7 +173,7 @@ def _install_metric_capture() -> None:
         metrics = finalize_critic_metrics(metrics)
         learning_rate = APPLIED_LEARNING_RATE.value
         if learning_rate is not None and step_key == "train/step":
-            # The recipe's schedule set this step's rate, not Slime's scheduler.
+            # The job's schedule set this step's rate, not Slime's scheduler.
             metrics = {
                 key: learning_rate if key.startswith("train/lr-pg_") else value for key, value in metrics.items()
             }
@@ -412,7 +394,7 @@ def route_score_centered_loss(args) -> None:
 
 
 def apply_learning_rate_schedule(args, rollout_id, step_id, model, optimizer, opt_param_scheduler) -> None:
-    """Slime's before-train-step hook: set the step's rate from the schedule the recipe selected.
+    """Slime's before-train-step hook: set the step's rate from the schedule that the job selected.
 
     ``args.reef_learning_rate_schedule_state`` is the job's schedule state (the
     schedule and the steps it completed before the job), or ``None`` to leave

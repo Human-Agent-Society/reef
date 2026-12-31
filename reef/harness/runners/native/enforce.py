@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from reef.core.errors import InternalError
-from reef.execution.sandbox.bwrap import TOOL_ISOLATION as ISOLATION
+from reef.execution.sandbox.bwrap import TOOL_ISOLATION
 from reef.execution.sandbox.process import ProgramLaunchError, run_process
 
 ENFORCE_ENV = "REEF_NATIVE_ENFORCE"
@@ -100,7 +100,7 @@ def bwrap_argv(
 ) -> list[str]:
     """The bubblewrap command one call runs under, derived from its declaration; the adapter guide states the profile."""
     granted = set(capabilities)
-    cmd = ["bwrap", *ISOLATION]
+    cmd = ["bwrap", *TOOL_ISOLATION]
     if "network" not in granted:
         cmd.append("--unshare-net")
     candidates = [Path(base) for base in ((*EXEC_PATHS, *LIBRARY_PATHS) if "exec" in granted else LIBRARY_PATHS)]

@@ -8,19 +8,9 @@ import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from reef.execution.executor.placement import GpuBundles
-from reef.inference.engines.process import EngineGroup, EngineStartup
+from reef.inference.engines.process import EngineGroup
 from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.engines.vllm.engine import ReefVLLMEngine
-
-
-def engine_environment(config: VLLMSettings) -> dict[str, str]:
-    """Ray must leave device visibility alone: every engine names its own GPUs."""
-    return {
-        "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
-        "RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES": "1",
-        "RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES": "1",
-        **config.env_vars,
-    }
 
 
 class VLLMEngineGroup(EngineGroup):
@@ -48,18 +38,6 @@ class VLLMEngineGroup(EngineGroup):
             raise ValueError("inference placement is smaller than its vLLM engines")
         return tuple(int(device) for device in selected)
 
-    def start_engines(self, cursors: dict[str, int]) -> dict[int, Any]:
-        """Launch an actor for every empty slot; return each new slot's pending ``init`` call.
-
-        ``cursors`` tracks the next free port per host so engines of this
-        deployment never race for the same port; probing starts at the
-        configured ``engine_port_base``.
-        """
-        created = [index for index, engine in enumerate(self.all_engines) if engine is None]
-        for index in created:
-            self.all_engines[index] = self._launch_actor(index)
-        return self.init_engines(created, cursors)
-
     def init_engines(self, slots: list[int], cursors: dict[str, int]) -> dict[int, Any]:
         pending = {}
         for index in slots:
@@ -73,7 +51,7 @@ class VLLMEngineGroup(EngineGroup):
             pending[index] = actor.init.remote(host, port)
         return pending
 
-    def _launch_actor(self, index: int) -> Any:
+    def launch_actor(self, index: int) -> Any:
         strategy = PlacementGroupSchedulingStrategy(
             placement_group=self.placement.group,
             placement_group_bundle_index=self.placement.bundle_indices[index * self.config.gpus_per_engine],
@@ -84,14 +62,8 @@ class VLLMEngineGroup(EngineGroup):
             .options(
                 num_cpus=0.2,
                 num_gpus=0.2,
-                runtime_env={"env_vars": engine_environment(self.config)},
+                runtime_env={"env_vars": self.config.engine_environment()},
                 scheduling_strategy=strategy,
             )
             .remote(self.config, rank=index, gpu_ids=self.gpu_ids(index))
         )
-
-    def recover(self) -> None:
-        """Relaunch dead engines."""
-        startup = EngineStartup()
-        startup.start(self)
-        startup.wait()

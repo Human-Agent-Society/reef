@@ -8,10 +8,12 @@ Semantic Router, is the one implementation.
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
-from reef.routing.manifest import RoutingAdapter, RoutingDecision, RoutingScenario
+from reef.routing.adapter import RoutingAdapter, RoutingDecision, RoutingRequestError
+from reef.routing.manifest import RoutingScenario
 
 #: The message of a readiness selection. Any selection valid for the Scenario passes, whichever rule it names.
 READINESS_TEXT = "Reef routing readiness check."
@@ -34,7 +36,10 @@ class TargetSelector(ABC):
       are what the client gets. A cancelled ``select`` raises ``CancelledError`` and leaves no background
       work.
     - ``check_ready(routing)`` selects one fixed request (``READINESS_TEXT``) for each Scenario of
-      ``routing.snapshot`` and raises the first ``RoutingRequestError``.
+      ``routing.snapshot``, at most ``readiness_concurrency()`` at once, and raises a ``RoutingRequestError``
+      of a failed selection.
+    - ``readiness_concurrency()`` is an int of at least 1: how many readiness selections may run at once
+      without exceeding what the selector accepts. It is 1 unless a subclass knows a larger capacity.
 
     Purpose: ``RoutedInference`` asks a selector for the target of each automatic request. The Reef app
     and the replica router run ``check_ready`` before they serve under a routing snapshot. One service
@@ -61,6 +66,10 @@ class TargetSelector(ABC):
             RuntimeError: The selector is not started.
         """
 
+    def readiness_concurrency(self) -> int:
+        """How many readiness selections ``check_ready`` runs at once."""
+        return 1
+
     async def check_ready(self, routing: RoutingAdapter) -> None:
         """Select one fixed request for each Scenario; any decision valid for that Scenario passes.
 
@@ -71,8 +80,21 @@ class TargetSelector(ABC):
             "model": routing.snapshot.automatic_model,
             "messages": [{"role": "user", "content": READINESS_TEXT}],
         }
-        for scenario in routing.snapshot.scenarios.values():
-            await self.select(routing, scenario, payload)
+        semaphore = asyncio.Semaphore(self.readiness_concurrency())
+
+        async def check_one(scenario: RoutingScenario) -> None:
+            async with semaphore:
+                await self.select(routing, scenario, payload)
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                for scenario in routing.snapshot.scenarios.values():
+                    group.create_task(check_one(scenario))
+        except ExceptionGroup as exc_group:
+            for sub_exc in exc_group.exceptions:
+                if isinstance(sub_exc, RoutingRequestError):
+                    raise sub_exc from None
+            raise exc_group.exceptions[0] from None
 
 
 __all__ = ["READINESS_TEXT", "TargetSelector"]

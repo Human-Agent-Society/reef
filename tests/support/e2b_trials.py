@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from reef.execution.sandbox.prepared_images import PreparedImage
+from reef.core.work.images import PreparedImage
 from reef.execution.sandbox.task_environment import environment_config
 
 #: A task with time limits, resources and an environment variable of its own.

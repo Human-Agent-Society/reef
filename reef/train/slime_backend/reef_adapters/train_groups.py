@@ -14,12 +14,9 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from reef.execution.executor import Executor, ExecutorLaunch
+from reef.execution.executor.base import Executor, ExecutorLaunch
 from reef.execution.executor.failure import ExecutorFailureListener
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
-from reef.train.slime_backend.reef_adapters.executors.config import (
-    DEFAULT_EXECUTOR_BACKEND as DEFAULT_EXECUTOR_BACKEND,
-)
 from reef.train.slime_backend.reef_adapters.executors.config import slime_executor_class
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     MEGATRON_TRACKER,
@@ -150,7 +147,8 @@ class SlimeTrainGroup:
             self._executor.register_failure_listener(listener)
 
     def check_health(self) -> None:
-        self.executor.check_health()
+        """Raise unless every worker answers within ``train_timeout_s``."""
+        self.executor.check_health(timeout=self.train_timeout_s)
 
     def async_train(self, rollout_id, rollout_data_ref, external_data=None):
         # Validate before dispatch: one wrong-length critic result must not
@@ -184,15 +182,6 @@ class SlimeTrainGroup:
         """Load the actor's current weights into the rollout manager's engines, with Slime's own weight transfer."""
         self.executor.collective_rpc("update_weights", timeout=self.train_timeout_s)
 
-    def onload(self):
-        return self.executor.collective_rpc("wake_up", timeout=self.train_timeout_s)
-
-    def offload(self):
-        return self.executor.collective_rpc("sleep", timeout=self.train_timeout_s)
-
-    def clear_memory(self):
-        return self.executor.collective_rpc("clear_memory", timeout=self.train_timeout_s)
-
     def async_pop_metrics(self):
         """Drain every rank's metrics, in rank order.
 
@@ -202,12 +191,20 @@ class SlimeTrainGroup:
         return self.executor.collective_rpc("pop_metrics", non_block=True)
 
 
+def role_arguments(args: SlimeArguments, role: str) -> SlimeArguments:
+    """The arguments of the ``role`` workers, ``actor`` or ``critic``: ``args`` with the overrides that the file of
+    ``--megatron-config-path`` gives the role, or ``args`` itself without the file. Each call reads the file."""
+    if args.megatron_config_path is None:
+        return args
+    from slime.utils.arguments import parse_megatron_role_args
+
+    return SlimeArguments(**vars(parse_megatron_role_args(args, args.megatron_config_path, role=role)))
+
+
 def prepare_critic_args(args: SlimeArguments) -> SlimeArguments:
     """Derive a critic namespace and apply Reef's role-specific policy."""
     if args.megatron_config_path is not None:
-        from slime.utils.arguments import parse_megatron_role_args
-
-        critic_args = SlimeArguments(**vars(parse_megatron_role_args(args, args.megatron_config_path, role="critic")))
+        critic_args = role_arguments(args, "critic")
     else:
         critic_args = copy.deepcopy(args)
         critic_args.disable_param_buffers_cpu_backup = False
@@ -299,11 +296,7 @@ def create_train_groups(
     ``args.start_rollout_id`` when that is unset. A failure releases every
     started group.
     """
-    actor_args = args
-    if args.megatron_config_path is not None:
-        from slime.utils.arguments import parse_megatron_role_args
-
-        actor_args = SlimeArguments(**vars(parse_megatron_role_args(args, args.megatron_config_path, role="actor")))
+    actor_args = role_arguments(args, "actor")
     actor_group = SlimeTrainGroup(
         args=actor_args,
         num_nodes=args.actor_num_nodes,
@@ -347,4 +340,4 @@ def create_train_groups(
         raise
 
 
-__all__ = ["SlimeTrainGroup", "create_train_groups", "merge_rank_metrics", "prepare_critic_args"]
+__all__ = ["SlimeTrainGroup", "create_train_groups", "merge_rank_metrics", "prepare_critic_args", "role_arguments"]

@@ -11,13 +11,63 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from reef.core.errors import ReefError
-from reef.core.records_types import AgentRecord, RecordLoss, RequestType
+from reef.core.errors import ResourceConflictError
+from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink
+from reef.protocol.base import JsonValue
+from reef.protocol.records import AgentRecord, RequestType
 
 
-class RecordConflictError(ReefError):
-    """A record id already identifies different content."""
+class RecordConflictError(ResourceConflictError):
+    """A record id already identifies different content.
+
+    Its code is ``record_conflict``.
+    """
+
+    code = "record_conflict"
+
+
+class RecordAccess(ABC):
+    """Persistence and audit access for Control's accepted interaction records.
+
+    Implementations operate on existing scenarios, validate report references, and serialize conflicting writes.
+    Record IDs identify immutable content, excluding ``created_at`` from retry comparison. An identical retry
+    returns the original receipt; different content raises ``RecordConflictError``. Unknown or deleted scenarios
+    raise ``ScenarioNotFoundError``, except that ``read`` may return None. Scenario creation and consumer wakeup
+    belong to the caller. This interface does not expose training consumption or select a storage backend.
+    """
+
+    @abstractmethod
+    def append(self, item: AgentRecord) -> tuple[AgentRecord, bool]:
+        """Return the stored receipt and whether it was inserted after validating and persisting ``item``."""
+
+    @abstractmethod
+    def append_many(self, items: Sequence[AgentRecord]) -> tuple[tuple[AgentRecord, ...], bool]:
+        """Atomically persist 1 to 1000 records of one scenario, preserving input order.
+
+        Return their receipts and whether any record was inserted. Validation errors or conflicts write nothing.
+        A report can refer to an earlier inference in the same batch or an already stored inference.
+        """
+
+    @abstractmethod
+    def read(self, scenario: str, record_id: str) -> dict[str, JsonValue] | None:
+        """Return retained audit detail or None when absent, scoped to ``scenario``.
+
+        Detail contains sequence, agent_record_id, request_type, created_at, references, artifact_id, score and
+        payload. Sequence is the positive append sequence; the other fields are the stored record's values,
+        with score copied from its payload or null. Consumed records remain visible until retention removes them.
+        """
+
+    @abstractmethod
+    def read_many(
+        self, scenario: str, *, after_sequence: int = 0, limit: int = 50, request_type: RequestType | None = None
+    ) -> dict[str, JsonValue]:
+        """Return ``scenario``, ``records`` metadata and ``next_after_sequence`` for a retained audit page.
+
+        After a nonnegative sequence, return at most ``limit`` (1 to 100) records in append order, optionally
+        filtered by request type. Metadata has the fields of ``read`` except payload. The next sequence is the
+        last returned sequence when more matching records remain, otherwise null.
+        """
 
 
 @dataclass(frozen=True)
@@ -42,7 +92,7 @@ class RecordRetention:
 
     Retry metadata, indexes and database overhead are outside the body budget.
     Capacity alone triggers automatic eviction; records do not expire by age.
-    A sweep applies the budget (``DataStore.prune_records``), so the bodies can exceed it between two sweeps.
+    A sweep applies the budget (``RecordRetentionStore.prune``), so the bodies can exceed it between two sweeps.
     """
 
     max_bytes: int = 20 * 1024**3
@@ -53,7 +103,7 @@ class RecordRetention:
 
 
 class RecordStore(ABC):
-    """Persist records independently of the stages that read them.
+    """Persist records independently of their readers.
 
     Reads are scoped to the supplied scenario. Record ids are
     unique across the store: retries with identical content are idempotent,
@@ -64,6 +114,8 @@ class RecordStore(ABC):
     retention deletes a record. Reads include all retained bodies regardless of consumption.
     Implementations serialize conflicting writes so callers
     can append while training and eviction run in other threads.
+    The records outlive the scenario's storage session: reads stay valid after ``close``, so a
+    caller can take the store under the scenario's lock and read without the lock.
     """
 
     @abstractmethod
@@ -143,6 +195,18 @@ class RecordStore(ABC):
         """Read retained records with the same sequence bounds as ``replay_page``, optionally of one type. The
         entries are in append order. Give the last entry's ``sequence`` as the next ``after_sequence``."""
 
+    def trajectories(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, tuple[str, ...]]:
+        """Map each stored record ID in ``agent_record_ids`` to its oldest-first trajectory call IDs.
+
+        Missing record IDs are omitted. The default calls ``trajectory`` per unique ID.
+        """
+        resolved: dict[str, tuple[str, ...]] = {}
+        for record_id in dict.fromkeys(agent_record_ids):
+            calls = self.trajectory(scenario, record_id)
+            if calls:
+                resolved[record_id] = calls
+        return resolved
+
     def trajectory(self, scenario: str, agent_record_id: str) -> tuple[str, ...]:
         """The record IDs of the trajectory that the record ends, oldest first (RFC #1054); ``()`` when the record is
         not stored. A store that keeps no trajectories treats each record as a trajectory of one call.
@@ -169,13 +233,4 @@ class RecordStore(ABC):
         """Release resources; repeated closes are harmless."""
 
 
-__all__ = [
-    "AgentRecord",
-    "AppendResult",
-    "RecordConflictError",
-    "RecordLoss",
-    "RecordRetention",
-    "RecordStore",
-    "RequestType",
-    "StoredRecord",
-]
+__all__ = ["AppendResult", "RecordAccess", "RecordConflictError", "RecordRetention", "RecordStore", "StoredRecord"]

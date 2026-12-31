@@ -18,7 +18,7 @@ from tests.support.native_harness import PROBE, ConstantToolRun, require_nested_
 
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import SandboxUnavailableError
-from reef.harness.runners.native import LoadError, ToolModule, _invoke, _ModuleRun, load_tools
+from reef.harness.runners.native import _invoke
 from reef.harness.runners.native.enforce import (
     CHILD,
     ENFORCE_ENV,
@@ -28,6 +28,7 @@ from reef.harness.runners.native.enforce import (
     denied,
     select_enforcer,
 )
+from reef.harness.runners.native.loader import LoadError, ToolModule, _ModuleRun, load_tools
 
 
 def _fake_python(tmp_path: Path) -> dict[str, Path]:
@@ -234,8 +235,10 @@ def test_the_static_read_follows_compound_statements_at_module_scope(tmp_path: P
     # A run bound inside a compound statement at module scope loads and runs: the binding the import makes.
     for source, answer in (
         (
-            "try:\n    import reef_no_such_module\n\n    def run(args, workdir):\n        return 'fast'\n"
-            "except ImportError:\n\n    def run(args, workdir):\n        return 'fallback'\n",
+            (
+                "try:\n    import reef_no_such_module\n\n    def run(args, workdir):\n        return 'fast'\n"
+                "except ImportError:\n\n    def run(args, workdir):\n        return 'fallback'\n"
+            ),
             "fallback",
         ),
         ("if 1 > 2:\n    run = None\nelse:\n\n    def run(args, workdir):\n        return 'else'\n", "else"),

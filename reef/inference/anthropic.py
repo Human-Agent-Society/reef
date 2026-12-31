@@ -6,16 +6,35 @@ and usage. They do not render prompts or manage inference and stream state.
 
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef_client.provider_protocol import usage_of
+
+from reef.inference.types import EngineAnswerError
 
 #: Provider fields forwarded unchanged to native engines.
 NATIVE_REQUEST_KEYS = ("lora_path", "rid", "sglang_sampling_params", "vllm_sampling_params")
 #: Reef's extension of Anthropic Messages: the request fields that ask for the sampled tokens' log probabilities and
 #: token IDs, as Chat Completions names them. A buffered response then carries them at its top level.
 TOKEN_REQUEST_KEYS = ("logprobs", "return_token_ids")
+#: Claude Code starts its system prompt with a block of this prefix. Its value changes with each request, so it would
+#: end the shared prefix of a conversation's turns, and with it the engine's prefix cache.
+BILLING_HEADER = "x-anthropic-billing-header:"
+
+
+def strip_billing_header_blocks[BlockT](blocks: Sequence[BlockT]) -> list[BlockT]:
+    """Return ``blocks`` without mapping entries whose ``text`` starts with ``BILLING_HEADER``.
+
+    Input: ``blocks`` is any sequence of block values; it is not mutated. Output: a new list containing the kept
+    elements in their original order. Matching checks ``str(block.get("text")).startswith(BILLING_HEADER)`` with exact
+    case and no whitespace trimming.
+    """
+    return [
+        block
+        for block in blocks
+        if not (isinstance(block, Mapping) and str(block.get("text")).startswith(BILLING_HEADER))
+    ]
 
 
 def anthropic_request(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -34,7 +53,12 @@ def anthropic_request(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("Anthropic messages max_tokens must be a positive integer")
 
     messages: list[dict[str, Any]] = []
-    system = anthropic_text_content(payload.get("system"), "system", allow_missing=True)
+    system = anthropic_text_content(
+        payload.get("system"),
+        "system",
+        allow_missing=True,
+        strip_billing_header=True,
+    )
     if system:
         messages.append({"role": "system", "content": system})
 
@@ -79,12 +103,34 @@ def anthropic_request(payload: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("Anthropic stop_sequences must be a list of non-empty strings")
         request["stop"] = list(stop_sequences)
 
+    output_config = payload.get("output_config")
+    if output_config is not None:
+        if not isinstance(output_config, Mapping):
+            raise ValueError("Anthropic output_config must be an object")
+        shape = output_config.get("format")
+        if shape is not None:
+            if (
+                not isinstance(shape, Mapping)
+                or shape.get("type") != "json_schema"
+                or not isinstance(shape.get("schema"), Mapping)
+            ):
+                raise ValueError("output_config.format must be a json_schema with an object schema")
+            request["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "output", "schema": shape["schema"], "strict": True},
+            }
+
     tools = anthropic_tools(payload.get("tools"))
     if tools is not None:
         request["tools"] = tools
         request["tool_choice"] = anthropic_tool_choice(payload.get("tool_choice"))
     elif payload.get("tool_choice") is not None:
         raise ValueError("Anthropic tool_choice requires tools")
+    thinking = payload.get("thinking")
+    if isinstance(thinking, Mapping) and thinking.get("type") in ("disabled", "between_tools"):
+        # An engine that takes the Messages call itself never converts through a provider, so name the
+        # Chat Completions form of thinking off, which its prompt renderer turns into a template argument.
+        request["reasoning_effort"] = "none"
     return request
 
 
@@ -193,19 +239,24 @@ def anthropic_assistant_message(content: Any, message_index: int) -> dict[str, A
     return message
 
 
-def anthropic_text_content(content: Any, label: str, *, allow_missing: bool = False) -> str:
+def anthropic_text_content(
+    content: Any,
+    label: str,
+    *,
+    allow_missing: bool = False,
+    strip_billing_header: bool = False,
+) -> str:
     if content is None and allow_missing:
         return ""
     if isinstance(content, str):
         return content
     if not isinstance(content, list):
         raise ValueError(f"Anthropic {label} content must be text or text blocks")
-    texts: list[str] = []
     for block in content:
         if not isinstance(block, Mapping) or block.get("type") != "text" or not isinstance(block.get("text"), str):
             raise ValueError(f"Anthropic {label} supports only text blocks")
-        texts.append(block["text"])
-    return "\n".join(texts)
+    blocks = strip_billing_header_blocks(content) if strip_billing_header else content
+    return "\n".join(block["text"] for block in blocks)
 
 
 def anthropic_tools(value: Any) -> list[dict[str, Any]] | None:
@@ -272,16 +323,16 @@ def anthropic_response(original_request: Mapping[str, Any], response: Mapping[st
         content.append({"type": "text", "text": text})
     for call in message.get("tool_calls") or []:
         if not isinstance(call, Mapping) or not isinstance(call.get("function"), Mapping):
-            raise ValueError("internal assistant tool call is malformed")
+            raise EngineAnswerError("internal assistant tool call is malformed")
         function = call["function"]
         arguments = function.get("arguments", "{}")
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(arguments)
             except json.JSONDecodeError as exc:
-                raise ValueError("sampled tool-call arguments are not valid JSON") from exc
+                raise EngineAnswerError("sampled tool-call arguments are not valid JSON") from exc
         if not isinstance(arguments, Mapping):
-            raise ValueError("sampled tool-call arguments must decode to an object")
+            raise EngineAnswerError("sampled tool-call arguments must decode to an object")
         content.append(
             {
                 "type": "tool_use",
@@ -305,23 +356,53 @@ def anthropic_response(original_request: Mapping[str, Any], response: Mapping[st
         )
         if value is not None
     }
+    stop_sequence = matched_stop_sequence(original_request, choice)
     return {
         "id": f"msg_{uuid.uuid4().hex}",
         "type": "message",
         "role": "assistant",
         "model": str(original_request.get("model", response.get("model", ""))),
         "content": content,
-        "stop_reason": anthropic_stop_reason(choice.get("finish_reason")),
-        "stop_sequence": None,
+        "stop_reason": anthropic_stop_reason(choice.get("finish_reason"), stop_sequence=stop_sequence),
+        "stop_sequence": stop_sequence,
         "usage": usage_of(response) or {"input_tokens": 0, "output_tokens": 0},
         **aborted,
         **tokens,
     }
 
 
-def anthropic_stop_reason(value: Any) -> str:
+def matched_stop_sequence(original_request: Mapping[str, Any], choice: Mapping[str, Any]) -> str | None:
+    """Return the requested stop sequence that ended ``choice``, or None.
+
+    Reads SGLang's ``meta_info.finish_reason.matched`` and vLLM's ``meta_info.stop_reason`` only when ``choice``
+    stopped normally (``finish_reason == "stop"``), and keeps the match only when it is one of
+    ``original_request["stop_sequences"]``.
+    """
+    if choice.get("finish_reason") != "stop":
+        return None
+    stop_sequences = original_request.get("stop_sequences")
+    if not isinstance(stop_sequences, Sequence) or isinstance(stop_sequences, (str, bytes)):
+        return None
+    meta = choice.get("meta_info")
+    if not isinstance(meta, Mapping):
+        return None
+    engine_finish = meta.get("finish_reason")
+    if isinstance(engine_finish, Mapping):
+        matched: object = engine_finish.get("matched") if engine_finish.get("type") == "stop" else None
+    elif engine_finish in (None, "stop"):
+        matched = meta.get("stop_reason")
+    else:
+        return None
+    if isinstance(matched, str) and matched and matched in stop_sequences:
+        return matched
+    return None
+
+
+def anthropic_stop_reason(value: object, *, stop_sequence: str | None = None) -> str:
     if value == "tool_calls":
         return "tool_use"
     if value == "length":
         return "max_tokens"
+    if value == "stop" and stop_sequence is not None:
+        return "stop_sequence"
     return "end_turn"

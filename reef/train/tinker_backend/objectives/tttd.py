@@ -17,11 +17,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from reef.protocol.training.job_data import JobData
 from reef.train.entropic_advantages import comparison_set_advantages
+from reef.train.objectives import TrainingSignal, next_steps
 from reef.train.tinker_backend.objectives.base import MatrixInput, TinkerAlgorithm, TokenRow
-from reef.train.tinker_backend.schedule import next_steps
-from reef.train.tinker_backend.signals import TrainingSignal
-from reef.train.types import JobData
 
 
 class TttdTinkerAlgorithm(TinkerAlgorithm):
@@ -30,13 +29,13 @@ class TttdTinkerAlgorithm(TinkerAlgorithm):
 
     Values: the attributes of ``TinkerAlgorithm``; ``name`` is ``tttd``. A job's ``objective`` parameter selects
     the class by its built-in name. ``loss_fn`` is Tinker's ``importance_sampling``. A job trains its data once.
-    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``tttd``, the name that ``TTTDRecipe.algorithm`` and
-    ``CoralRecipe.algorithm`` give. The training service calls ``prepare_job`` once for each job and ``inputs``
-    for each optimizer step. With a ``kl_coef`` above 0, the service also gives the log-probabilities of each
-    row's response tokens under the frozen base model.
+    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``tttd``, the name that a job of ``recipes/tttd`` gives. The training
+    service calls ``prepare_job`` once for each job and ``inputs`` for each optimizer step. With a ``kl_coef`` above
+    0, the service also gives the log-probabilities of each row's response tokens under the frozen base model.
     """
 
     name = "tttd"
+    loss_fn = "importance_sampling"
     # The KL penalty reads the frozen base model's log-probability of each response token.
     needs_base_logprobs = True
     # The ratio of the loss is not clipped, so a second pass over the data, which is off-policy, is refused.
@@ -45,7 +44,7 @@ class TttdTinkerAlgorithm(TinkerAlgorithm):
     def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         """Every job trains. Each rollout's advantage comes from the rewards of its whole comparison set.
 
-        The metrics hold the advantages, the beta of each comparison set, and ``constant_groups_retained``.
+        The metrics are those of ``comparison_set_advantages``. ``ValueError``: no comparison set has three rollouts.
         The state counts the jobs (``steps``).
         """
         advantages, metrics = comparison_set_advantages(data)
