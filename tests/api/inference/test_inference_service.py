@@ -1781,6 +1781,15 @@ def test_answered_calls_are_recorded_for_every_malformed_or_unencodable_body(tmp
                         assert response.status == 200, (name, raw_response)
                         if stream:
                             assert b"data: [DONE]" in raw_response and b"agent_record_id" in raw_response, name
+                            events = [
+                                json.loads(line.removeprefix("data: "))
+                                for line in raw_response.decode("utf-8").splitlines()
+                                if line.startswith("data: ") and line != "data: [DONE]"
+                            ]
+                            deltas = [event["choices"][0]["delta"] for event in events if event.get("choices")]
+                            assert deltas == [message], name
+                        else:
+                            assert json.loads(raw_response)["choices"][0]["message"] == message, name
                         after_records = tuple(
                             item
                             for item in stores[scenario].records.replay(scenario)
@@ -1829,6 +1838,29 @@ def test_answered_calls_are_recorded_for_every_malformed_or_unencodable_body(tmp
                         )
                         raw_response = await response.read()
                         assert response.status == 200, (name, raw_response)
+                        if stream:
+                            events = [
+                                json.loads(line.removeprefix("data: "))
+                                for line in raw_response.decode("utf-8").splitlines()
+                                if line.startswith("data: ")
+                            ]
+                            assert any(event.get("type") == "message_stop" for event in events), name
+                            if content[0]["type"] == "tool_use":
+                                starts = [
+                                    event["content_block"]
+                                    for event in events
+                                    if event.get("type") == "content_block_start"
+                                ]
+                                assert starts == content, name
+                            else:
+                                deltas = [
+                                    event["delta"]["text"]
+                                    for event in events
+                                    if event.get("type") == "content_block_delta"
+                                ]
+                                assert deltas == [content[0]["text"]], name
+                        else:
+                            assert json.loads(raw_response)["content"] == content, name
                         after_records = tuple(
                             item
                             for item in stores["plain"].records.replay("plain")

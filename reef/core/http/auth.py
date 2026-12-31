@@ -495,7 +495,11 @@ def page_key_opens(request: web.Request, accepted: tuple[bytes, ...]) -> bool:
         return False
     # The page renders the header's scenario when present; refuse if any x-reef-scenario header names another
     # scenario, so repeated headers cannot bypass the page key's scenario check.
-    if any(value.strip() != scenario for key, value in request.headers.items() if key.lower() == "x-reef-scenario"):
+    if any(
+        decode_header_value(value).strip() != scenario
+        for key, value in request.headers.items()
+        if key.lower() == "x-reef-scenario"
+    ):
         return False
     expected_keys = (page_key_for_digest(digest, scenario).encode("utf-8") for digest in accepted)
     return constant_time_match(key.encode("utf-8"), expected_keys)
