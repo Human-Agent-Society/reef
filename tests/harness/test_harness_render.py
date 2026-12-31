@@ -12,12 +12,14 @@ from pathlib import Path
 
 import pytest
 import yaml
+from hypothesis import example, given
+from hypothesis import strategies as st
 from tests.support.harness_render import descriptor_data, write_descriptor
 
 from reef.core.model_metadata import ModelMetadata
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
-from reef.harness.adapters.codex.render import bundled_model_catalog
+from reef.harness.adapters.codex.render import bundled_model_catalog, get_model_catalog
 from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
 from reef.harness.adapters.descriptor import AdapterDescriptor, AdapterRenderer, DescriptorError, RenderError
 from reef.harness.adapters.descriptor_parser import load_descriptor
@@ -280,6 +282,47 @@ def test_codex_rejects_model_metadata_from_a_tree() -> None:
         render(config({"models": {"m": metadata}}, "models"), CODEX)
 
 
+def expected_codex_catalog() -> dict[str, dict[str, object]]:
+    """The pinned CLI omits one complete line in both forms of the GPT-5.5 prompt on the wire."""
+    catalog = bundled_model_catalog()
+    model = catalog["gpt-5.5"]
+    base = model["base_instructions"]
+    messages = model["model_messages"]
+    assert isinstance(base, str) and isinstance(messages, dict)
+    assert base == messages["instructions_template"]
+    lines = base.splitlines(keepends=True)
+    (extra,) = [line for line in lines if line.startswith("- If you create a checklist or task list,")]
+    lines.remove(extra)
+    model["base_instructions"] = messages["instructions_template"] = "".join(lines)
+    return catalog
+
+
+@given(st.from_regex(r"[A-Za-z0-9_-]{1,12}", fullmatch=True), st.integers(1, 1_000_000), st.booleans())
+@example("openai", 32_000, False)
+@example("gpt-6-sol", 32_000, True)
+def test_codex_metadata_preserves_native_instructions_for_every_catalog_entry(
+    provider: str, window: int, reasoning: bool
+) -> None:
+    # Binding any model replaces the entire catalog. Both later switches and prefixed aliases inherit the
+    # instructions and tools that Codex sends when it manages its own catalog.
+    expected = expected_codex_catalog()
+    # A direct prefix match wins even when it falls inside the provider name.
+    direct = max((slug for slug in expected if provider.startswith(slug)), key=len, default="")
+    aliases = {f"{provider}/{slug}-2026-03-05": direct or slug for slug in expected}
+    metadata = {"context_window": window, "reasoning": reasoning}
+    actual = get_model_catalog(dict.fromkeys(aliases, metadata))
+    assert set(actual) == expected.keys() | aliases.keys()
+    for slug, original in expected.items():
+        assert actual[slug] == original
+    for name, slug in aliases.items():
+        entry = actual[name]
+        assert entry["slug"] == name
+        assert entry["context_window"] == entry["max_context_window"] == window
+        assert entry["supports_reasoning_summary_parameter"] is reasoning
+        for key in ("base_instructions", "model_messages", "experimental_supported_tools"):
+            assert entry[key] == expected[slug][key]
+
+
 @pytest.mark.parametrize(
     ("model", "native_model"),
     [
@@ -298,7 +341,7 @@ def test_codex_overrides_native_capabilities_and_keeps_instructions(
     binding = ModelBinding("http://up", model, api="responses", metadata=ModelMetadata(640_000, reasoning))
     files = render({}, CODEX, binding)
     assert tomllib.loads(files["codex/config.toml"])["model_catalog_json"] == "models.json"
-    bundled = bundled_model_catalog()
+    bundled = expected_codex_catalog()
     catalog = {entry["slug"]: entry for entry in json.loads(files["codex/models.json"])["models"]}
     native = bundled[native_model]
     expected = {
