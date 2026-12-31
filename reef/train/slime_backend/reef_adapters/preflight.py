@@ -190,6 +190,7 @@ def prepare_checkpoint_storage(
     *,
     check_capacity: bool = True,
     jobs_root: str | Path | None = None,
+    reconcile: bool = False,
 ) -> CheckpointStorage:
     """Build the checkpoint store, refuse a storage that cannot hold the next checkpoint, and pin paths.
 
@@ -203,10 +204,13 @@ def prepare_checkpoint_storage(
     names no model has no checkpoint to estimate, and the driver of each job,
     whose arguments name the scenario's model, checks the storage.
 
-    Callers that hold the driver lock after confirming prior worker release may
-    pass ``jobs_root`` so reconciliation can discard an abandoned Case-2 or
+    By default ``reconcile`` is false so preflight inspects capacity without
+    publishing or deleting pending saves, staging directories, receipts, or
+    tombstones while prior workers may still write. Callers that hold the
+    driver lock after confirming prior worker release pass ``reconcile=True``
+    (and ``jobs_root`` so reconciliation can discard an abandoned Case-2 or
     Case-3 save intent belonging to a terminal job instead of wedging later
-    jobs.
+    jobs).
     """
     critic_root = (args.critic_save or f"{args.save}-critic") if args.use_critic else None
     storage = CheckpointStorage(
@@ -222,7 +226,7 @@ def prepare_checkpoint_storage(
         jobs_root=jobs_root,
     )
     if check_capacity:
-        storage_plan = storage.validate_capacity(active_rollouts=set())
+        storage_plan = storage.validate_capacity(active_rollouts=set(), reconcile=reconcile)
         if storage_plan["blocked"]:
             reasons = "; ".join(storage_plan["reasons"])
             raise RuntimeError(f"checkpoint storage preflight blocked Slime's start: {reasons}")

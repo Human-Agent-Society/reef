@@ -372,10 +372,25 @@ class CheckpointStorage:
         )
         self._disk_usage = disk_usage
 
-    def validate_capacity(self, *, active_rollouts: set[int] | None = None) -> dict[str, Any]:
+    def validate_capacity(self, *, active_rollouts: set[int] | None = None, reconcile: bool = True) -> dict[str, Any]:
+        """Validate that the store can reserve the next checkpoint pair.
+
+        Pass ``reconcile=False`` when prior worker release has not been confirmed
+        so inspection neither publishes nor deletes in-progress checkpoints,
+        staging directories, receipts, tombstones, or ``saving.json``.
+        """
         with self._locked():
-            inventory = self._reconcile()
-            plan = self._plan(active_rollouts or set(), inventory)
+            if reconcile:
+                inventory = self._reconcile()
+                deferred_paths: set[Path] = set()
+            else:
+                inventory, deferred_paths = self.inspect_without_reconcile()
+            plan = self._plan(
+                active_rollouts or set(),
+                inventory,
+                deferred_paths=deferred_paths,
+                defer_pending=not reconcile,
+            )
             if int(plan["reservation_bytes"]) <= 0:
                 raise ValueError("cannot estimate one paired checkpoint from source or completed checkpoints")
             return plan
@@ -728,7 +743,14 @@ class CheckpointStorage:
             },
         )
 
-    def _plan(self, active_rollouts: set[int], inventory: Inventory) -> dict[str, Any]:
+    def _plan(
+        self,
+        active_rollouts: set[int],
+        inventory: Inventory,
+        *,
+        deferred_paths: set[Path] | None = None,
+        defer_pending: bool = False,
+    ) -> dict[str, Any]:
         usage = self._disk_usage(self.root)
         free_floor = self.config.free_floor_bytes(usage.total)
         capacity = self.config.capacity_bytes(usage.total)
@@ -747,13 +769,20 @@ class CheckpointStorage:
             if source_paths.intersection(path.resolve() for path in self.asset_paths(rollout_id))
         )
         known_paths = {path for rollout_id in pairs for path in self.asset_paths(rollout_id)}
-        pending = self.read_pending_intent()
         pending_committed_bytes = 0
-        if pending is not None:
-            protected.add(pending["rollout_id"])
-            pending_paths = self.pending_intent_known_paths(pending)
-            known_paths.update(pending_paths)
-            pending_committed_bytes = sum(self._measure(path) for path in pending_paths)
+        unowned_deferred_bytes = 0
+        if defer_pending:
+            deferred = deferred_paths or set()
+            unowned_deferred = deferred - known_paths
+            known_paths.update(deferred)
+            unowned_deferred_bytes = sum(self.measure_existing(path) for path in unowned_deferred)
+        else:
+            pending = self.read_pending_intent()
+            if pending is not None:
+                protected.add(pending["rollout_id"])
+                pending_paths = self.pending_intent_known_paths(pending)
+                known_paths.update(pending_paths)
+                pending_committed_bytes = sum(self._measure(path) for path in pending_paths)
         unknown = self._unknown_assets(known_paths)
         live_sizes = {rollout_id: int(record["bytes"]) for rollout_id, record in pairs.items()}
         keep_ids = protected & live_sizes.keys()
@@ -761,9 +790,10 @@ class CheckpointStorage:
         live_bytes = sum(live_sizes.values())
         cap_reservation = max(reservation, pending_committed_bytes)
         remaining_reserve = max(0, reservation - pending_committed_bytes)
+        available_free = usage.free + unowned_deferred_bytes
         budget = min(
             capacity - cap_reservation,
-            usage.free + live_bytes - remaining_reserve - free_floor,
+            available_free + live_bytes - remaining_reserve - free_floor,
         )
         for rollout_id in sorted(
             (rollout_id for rollout_id in pairs if rollout_id not in protected),
@@ -775,7 +805,7 @@ class CheckpointStorage:
         blocked_reasons = errors + ([f"unowned checkpoint assets: {', '.join(unknown)}"] if unknown else [])
         if kept_bytes + cap_reservation > capacity:
             blocked_reasons.append("protected checkpoints plus reservation exceed the managed storage cap")
-        if usage.free + (live_bytes - kept_bytes) - remaining_reserve < free_floor:
+        if available_free + (live_bytes - kept_bytes) - remaining_reserve < free_floor:
             blocked_reasons.append("checkpoint reservation would violate the filesystem free-space floor")
         return {
             "blocked": bool(blocked_reasons),
@@ -802,6 +832,57 @@ class CheckpointStorage:
         record = {**record, "status": "DELETING"}
         write_json(self._record_path(rollout_id), record)
         self._finish_delete(record)
+
+    def measure_existing(self, path: Path) -> int:
+        """Measure ``path`` in bytes, returning 0 if a live writer removes it mid-scan."""
+        try:
+            return self._measure(path)
+        except FileNotFoundError:
+            return 0
+
+    def inspect_without_reconcile(self) -> tuple[Inventory, set[Path]]:
+        """Read catalog records and pending recovery paths without mutating or deleting anything."""
+        if self.receipt_path.is_symlink():
+            raise CheckpointStorageError("unsafe checkpoint save receipt")
+        deferred_paths: set[Path] = set()
+        if (receipt := read_json(self.receipt_path)) is not None:
+            self.validate_identity(receipt.get("job_id"), receipt.get("rollout_id"))
+            deferred_paths.update(path for path in self.receipt_assets(receipt) if not path.is_symlink())
+        if (intent := self.read_pending_intent()) is not None:
+            deferred_paths.update(self.pending_reconcile_paths(intent))
+        records, errors = self._records(allow_deleting=True)
+        if errors:
+            return (records, errors), deferred_paths
+        complete: list[dict[str, Any]] = []
+        for record in records:
+            if record["status"] == "DELETING":
+                rollout_id, job_id = int(record["rollout_id"]), str(record["job_id"])
+                for path in self.asset_paths(rollout_id):
+                    tombstone = self._tombstone_path(path, rollout_id, job_id)
+                    if not path.is_symlink():
+                        deferred_paths.add(path)
+                    if not tombstone.is_symlink():
+                        deferred_paths.add(tombstone)
+            else:
+                complete.append(record)
+        return (complete, []), deferred_paths
+
+    def pending_reconcile_paths(self, intent: Mapping[str, Any]) -> set[Path]:
+        """Return non-symlink paths owned by a pending save intent, including partial assets, staging, and tombstones."""
+        rollout_id, job_id = intent["rollout_id"], intent["job_id"]
+        hf_path, actor_path, *critic_paths = self.intent_assets(intent)
+        paths: set[Path] = set()
+        for path in (hf_path, actor_path, *critic_paths):
+            tombstone = self._tombstone_path(path, rollout_id, job_id)
+            if not path.is_symlink():
+                paths.add(path)
+            if not tombstone.is_symlink():
+                paths.add(tombstone)
+        staging, tombstones = self.hf_staging_entries(hf_path, rollout_id, job_id)
+        for entry in (*staging, *tombstones):
+            if not entry.is_symlink():
+                paths.add(entry)
+        return paths
 
     def _reconcile(self) -> Inventory:
         if self.receipt_path.is_symlink():
@@ -871,6 +952,8 @@ class CheckpointStorage:
             return False
         records, errors = self._records(allow_deleting=True)
         if errors:
+            return False
+        if any(int(record["rollout_id"]) == tracker for record in records):
             return False
         complete = [record for record in records if record["status"] == "COMPLETE"]
         return self.prior_complete_rollout(self.megatron_root, tracker, complete) is None
@@ -1082,25 +1165,41 @@ class CheckpointStorage:
             fsync_dir(self.meta_root)
         return tuple(committed)
 
-    def remove_hf_staging(self, hf_path: Path, rollout_id: int, job_id: str) -> None:
-        """Remove HF staging directories and their tombstones left by an interrupted export of ``rollout_id``."""
+    def hf_staging_entries(self, hf_path: Path, rollout_id: int, job_id: str) -> tuple[list[Path], list[Path]]:
+        """Return ``(staging_entries, tombstones)`` under ``self.hf_root`` for an export of ``rollout_id``."""
         if not self.hf_root.exists():
-            return
+            return [], []
         tmp_pattern = re.compile(rf"\.{re.escape(hf_path.name)}\.[0-9a-f]{{32}}\.tmp")
         staging_name = f".reef-staging-{rollout_id}"
         tombstone_prefix = f".reef-delete-staging-{rollout_id}-{job_id[:12]}-"
+        staging: list[Path] = []
+        tombstones: list[Path] = []
         for entry in list(self.hf_root.iterdir()):
             if entry.name.startswith(tombstone_prefix):
-                if entry.is_symlink():
-                    raise CheckpointStorageError(f"checkpoint and tombstone state is unsafe: {entry}")
-                if entry.is_dir():
-                    shutil.rmtree(entry)
-                else:
-                    entry.unlink()
-                fsync_dir(entry.parent)
+                tombstones.append(entry)
             elif entry.name == staging_name or tmp_pattern.fullmatch(entry.name):
-                tombstone = entry.with_name(f"{tombstone_prefix}{entry.name.lstrip('.')}")
-                self.remove_asset_durable(entry, tombstone)
+                staging.append(entry)
+        return staging, tombstones
+
+    def remove_hf_staging(self, hf_path: Path, rollout_id: int, job_id: str) -> None:
+        """Remove HF staging directories and their tombstones left by an interrupted export of ``rollout_id``."""
+        staging, tombstones = self.hf_staging_entries(hf_path, rollout_id, job_id)
+        tombstone_prefix = f".reef-delete-staging-{rollout_id}-{job_id[:12]}-"
+        tombstone_names = {entry.name for entry in tombstones}
+        for entry in staging:
+            if f"{tombstone_prefix}{entry.name.lstrip('.')}" in tombstone_names:
+                raise CheckpointStorageError(f"checkpoint and tombstone state is unsafe: {entry}")
+        for entry in tombstones:
+            if entry.is_symlink():
+                raise CheckpointStorageError(f"checkpoint and tombstone state is unsafe: {entry}")
+            if entry.is_dir():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+            fsync_dir(entry.parent)
+        for entry in staging:
+            tombstone = entry.with_name(f"{tombstone_prefix}{entry.name.lstrip('.')}")
+            self.remove_asset_durable(entry, tombstone)
 
     @staticmethod
     def remove_asset_durable(original: Path, tombstone: Path) -> None:

@@ -336,6 +336,7 @@ class SlimeTrainingComponent(SlimeJobs):
             execution=settings.execution,
         )
         # Without a deployment model, the driver of each job checks the storage with the model of its scenario.
+        # Prior worker release is not confirmed at construction, so keep preflight non-destructive.
         prepare_checkpoint_storage(args, retention, check_capacity=args.hf_checkpoint is not None)
         #: The arguments of each loss family, options and algorithm options that a checked job named, by the family's
         #: name or reference (``loss_family_reference``) and the two options as canonical JSON.
@@ -1332,7 +1333,7 @@ class SlimeTrainingComponent(SlimeJobs):
             parameters = SlimeJobParameters.from_parameters(job.parameters, is_submitted=True)
             settings = replace(files.settings, arguments=(*files.settings.arguments, NO_ROLLOUT_ENGINES))
             args, _, retention = job_slime_arguments(settings, objective_loss_family(parameters.objective), parameters)
-            prepare_checkpoint_storage(args, retention, jobs_root=self.jobs_root)
+            prepare_checkpoint_storage(args, retention, jobs_root=self.jobs_root, reconcile=True)
             self.check_start(job, parameters, defer_terminal_intent=False)
         except (OSError, RuntimeError, ValueError) as exc:
             saved = self.saved(self.job_directory(job.job_id))

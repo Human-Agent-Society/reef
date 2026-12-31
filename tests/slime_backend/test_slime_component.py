@@ -1608,7 +1608,7 @@ def build_calls(tmp_path, monkeypatch):
         calls["groups"] = (FakeTrainGroup(args.save_hf), FakeTrainGroup(None))
         return calls["groups"]
 
-    def storage(received, retention, check_capacity=True, jobs_root=None):
+    def storage(received, retention, check_capacity=True, jobs_root=None, reconcile=False):
         calls["retention"] = retention
         return checkpoint_storage(tmp_path, critic_root=tmp_path / "megatron-critic")
 

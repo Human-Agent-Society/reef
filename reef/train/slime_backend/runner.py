@@ -947,7 +947,7 @@ class SlimeWorkers:
         parameters = SlimeJobParameters.from_parameters(job.parameters, is_submitted=True)
         family = objective_loss_family(parameters.objective)
         args, loss_family_config, retention = job_slime_arguments(settings, family, parameters)
-        storage = prepare_checkpoint_storage(args, retention, jobs_root=directory.parent)
+        storage = prepare_checkpoint_storage(args, retention, jobs_root=directory.parent, reconcile=True)
         selected = continued_rollout_id(job, directory, storage.megatron_root)
         pending = storage.read_pending_intent()
         if pending is not None and (pending["job_id"], pending["rollout_id"]) != (job.job_id, selected):

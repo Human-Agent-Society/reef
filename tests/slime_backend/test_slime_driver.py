@@ -1238,7 +1238,7 @@ def test_a_job_that_its_driver_would_refuse_keeps_the_idle_driver(reusing, monke
     assert ended(reusing, sft_job(reusing)).state == "finished"
     megatron = scenario_save_root(reusing.root, "other") / "megatron"
 
-    def refuse_storage(args, retention, jobs_root=None):
+    def refuse_storage(args, retention, jobs_root=None, reconcile=False):
         raise RuntimeError("no space for the next checkpoint")
 
     def save_rollout() -> None:
@@ -4971,7 +4971,7 @@ def test_submit_defers_stale_tracker_only_for_terminal_pending_intent_and_cleans
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("reason", ["no_intent", "prior_complete"])
+@pytest.mark.parametrize("reason", ["no_intent", "prior_complete", "published_tracked"])
 def test_submit_does_not_defer_stale_tracker_when_intent_will_not_clear_tracker(
     tmp_path: Path, parsed, reason: str
 ) -> None:
@@ -5004,6 +5004,17 @@ def test_submit_does_not_defer_stale_tracker_when_intent_will_not_clear_tracker(
     if reason == "no_intent":
         storage.megatron_root.mkdir(parents=True, exist_ok=True)
         (storage.megatron_root / MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+    elif reason == "published_tracked":
+        with storage.admit(rollout_id=0):
+            storage.begin_save(job0.job_id, 0, reward=0.1, schedule_state=None)
+            hf0, actor0 = storage.pair_paths(0)
+            hf0.mkdir(parents=True)
+            (hf0 / "model.safetensors").write_bytes(b"h" * 16)
+            write_hf_export_marker(hf0, 0)
+            actor0.mkdir(parents=True)
+            (actor0 / "weights").write_bytes(b"w" * 16)
+            (actor0.parent / MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+            storage.complete(job0.job_id, 0, reward=0.1)
     else:
         with storage.admit(rollout_id=0):
             hf0, actor0 = storage.pair_paths(0)
@@ -5024,3 +5035,128 @@ def test_submit_does_not_defer_stale_tracker_when_intent_will_not_clear_tracker(
     with pytest.raises(ValueError, match="startup weights only before the first saved rollout"):
         component.submit(job1)
     assert not (component.job_directory(job1.job_id) / JOB_FILE).exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", ["case1", "case3_terminal"])
+def test_restarted_component_preflight_preserves_pending_save_until_worker_release_confirmed(
+    tmp_path: Path, parsed, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    import copy
+
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+    from reef.train.slime_backend.reef_adapters.training_job.storage import (
+        MEGATRON_TRACKER,
+        CheckpointStorage,
+        RetentionSettings,
+        latest_megatron_iteration,
+        pending_scheduler_path,
+    )
+
+    real_prepare_storage = slime_runner.prepare_checkpoint_storage
+    source_hf = tmp_path / "source-hf"
+    source_hf.mkdir(parents=True, exist_ok=True)
+    (source_hf / "model.safetensors").write_bytes(b"0" * 4096)
+    save_hf = str(tmp_path / "hf" / "{rollout_id}")
+    save_megatron = str(tmp_path / "megatron")
+    retention = RetentionSettings(max_storage_bytes=1 << 30, min_free_space_bytes=0)
+
+    def make_args():
+        args = worker_args(
+            tmp_path,
+            megatron_lora_rank=0,
+            hf_checkpoint=str(source_hf),
+            save_hf=save_hf,
+            save=save_megatron,
+        )
+        args.no_save_optim = False
+        return args
+
+    monkeypatch.setattr(slime_component, "prepare_slime_arguments", lambda *_a, **_kw: (make_args(), retention))
+    monkeypatch.setattr(slime_component, "prepare_checkpoint_storage", real_prepare_storage)
+
+    settings = SlimeSettings(
+        ("--hf-checkpoint", str(source_hf), "--save", save_megatron, "--save-hf", save_hf),
+        SETTINGS.execution,
+        SETTINGS.ray_address,
+        SETTINGS.namespace,
+    )
+    storage = CheckpointStorage(
+        retention,
+        hf_template=save_hf,
+        megatron_root=save_megatron,
+        source_hf=source_hf,
+        saves_optimizer=True,
+    )
+    owner_dir = tmp_path / "reef-jobs" / "job-0"
+    owner_dir.mkdir(parents=True, exist_ok=True)
+    if case == "case3_terminal":
+        write_json(owner_dir / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"})
+
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=0.5, schedule_state=None)
+        hf0, actor0 = storage.pair_paths(0)
+        hf0.mkdir(parents=True)
+        (hf0 / "partial.safetensors").write_bytes(b"p" * 16)
+        staging0 = storage.hf_root / ".reef-staging-0"
+        staging0.mkdir(parents=True)
+        (staging0 / "staged").write_bytes(b"s" * 8)
+        actor0.mkdir(parents=True)
+        shard = actor0 / "shard.bin"
+        save_scheduler_progress(actor0.parent, 0, 2)
+        if case == "case3_terminal":
+            (actor0.parent / MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+
+    pending_file = pending_scheduler_path(actor0.parent, 0)
+    write_json(tmp_path / UNRELEASED_DRIVER_FILE, {"job": "job-0"})
+
+    with shard.open("ab") as writer:
+        writer.write(b"first")
+        writer.flush()
+        # Restarted component has a deployment model so constructor runs storage preflight before driver checks.
+        restarted = Component(settings)
+        assert storage.intent_path.exists()
+        assert hf0.is_dir()
+        assert (hf0 / "partial.safetensors").is_file()
+        assert staging0.is_dir()
+        assert actor0.is_dir()
+        assert pending_file.is_file()
+        assert latest_megatron_iteration(actor0.parent) == (0 if case == "case3_terminal" else None)
+
+        # The unreleased writer can still write through its open handle and update the tracker.
+        writer.write(b"-second")
+        writer.flush()
+        assert shard.read_bytes() == b"first-second"
+        if case == "case1":
+            (actor0.parent / MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="driver of job job-0 did not confirm the release of its workers"):
+        restarted.check_driver_record()
+    assert storage.intent_path.exists()
+    assert actor0.is_dir()
+
+    # Restore Case-1 tracker state, confirm worker release, and run worker-safe launch recovery.
+    if case == "case1":
+        (actor0.parent / MEGATRON_TRACKER).unlink()
+    (tmp_path / UNRELEASED_DRIVER_FILE).unlink()
+    restarted.release_failure = None
+
+    job1 = sft_job(restarted, "job-1")
+    launch_args = copy.copy(make_args())
+    monkeypatch.setattr(slime_component, "job_slime_arguments", lambda *_a, **_kw: (launch_args, None, retention))
+    files = slime_component.DriverFiles(None, settings, None)
+    driver_lock = slime_component.locked_file(restarted.root / DRIVER_LOCK_FILE)
+    assert driver_lock is not None
+    try:
+        restarted.driver_lock = driver_lock
+        restarted.check_driver_record()
+        restarted.check_launch(job1, files)
+    finally:
+        restarted.drop_driver_lock()
+
+    assert not storage.intent_path.exists()
+    assert not hf0.exists()
+    assert not staging0.exists()
+    assert not actor0.exists()
+    assert not pending_file.exists()
+    assert latest_megatron_iteration(actor0.parent) is None
