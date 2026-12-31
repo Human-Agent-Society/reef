@@ -9,10 +9,12 @@ base model. A scenario of another model fails its startup with an error that nam
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import threading
 import time
 import urllib.request
+import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -22,6 +24,7 @@ from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.sources import model_directory
 from reef.core.config import config_option
 from reef.inference.contracts import InferenceRuntime
+from reef.inference.engines.process import ENGINE_PROCESS_TOKEN_ENV, stop_process_tree
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.registry import RuntimeFactory, config_string
 from reef.inference.startup import StartupFailedError, redeploying
@@ -71,6 +74,7 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         #: The model that the engine serves, as the first scenario named it; None before the start.
         self.serving_model: str | None = None
         self.process: subprocess.Popen[bytes] | None = None
+        self.process_token: str | None = None
         self.start_lock = threading.Lock()
 
     def endpoint_model_name(self, scenario: str, model: str | None = None) -> str | None:
@@ -93,11 +97,10 @@ class LocalEngineRuntime(InferenceProxyRuntime):
                 )
             redeploy = redeploying()
             dead = self.process is None or self.process.poll() is not None
-            if dead:
+            if self.process is not None and (dead or redeploy):
+                stop_process(self.process, token=self.process_token)
                 self.process = None
-            elif redeploy and self.process is not None:
-                stop_process(self.process)
-                self.process = None
+                self.process_token = None
             if dead or redeploy or self.serving_model is None:
                 self.start(model)
         return model
@@ -111,11 +114,13 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         bindings = {"{model_path}": str(directory), "{served_model_name}": model}
         command = [bindings.get(token, token) for token in self.command]
         logger.info("starting the local engine for model %s: %s", model, " ".join(command))
+        token = uuid.uuid4().hex
         # The engine stays in this process's group, so the deployment stops it with the Reef server.
-        process = subprocess.Popen(command)
+        process = subprocess.Popen(command, env={**os.environ, ENGINE_PROCESS_TOKEN_ENV: token})
         deadline = time.monotonic() + self.ready_timeout_seconds
         while time.monotonic() < deadline:
             if process.poll() is not None:
+                stop_process(process, token=token)
                 raise StartupFailedError(f"the local engine for model {model!r} exited with code {process.returncode}")
             # URLError, a refused connection and a timeout are all OSError: the engine is not ready yet.
             with (
@@ -123,10 +128,10 @@ class LocalEngineRuntime(InferenceProxyRuntime):
                 urllib.request.urlopen(self.health_url, timeout=HEALTH_INTERVAL_SECONDS) as response,
             ):
                 if response.status == 200:
-                    self.process, self.serving_model = process, model
+                    self.process, self.process_token, self.serving_model = process, token, model
                     return
             time.sleep(HEALTH_INTERVAL_SECONDS)
-        stop_process(process)
+        stop_process(process, token=token)
         raise StartupFailedError(
             f"the local engine for model {model!r} was not ready in {self.ready_timeout_seconds:g} seconds; "
             "read the engine's log in the Reef server's output"
@@ -135,20 +140,14 @@ class LocalEngineRuntime(InferenceProxyRuntime):
     def shutdown(self) -> None:
         """Stop the engine, if it started."""
         if self.process is not None:
-            stop_process(self.process)
+            stop_process(self.process, token=self.process_token)
             self.process = None
+            self.process_token = None
 
 
-def stop_process(process: subprocess.Popen[bytes]) -> None:
-    """Send SIGTERM to ``process``, and SIGKILL when it runs ``STOP_TIMEOUT_SECONDS`` later."""
-    if process.poll() is not None:
-        return
-    process.terminate()
-    try:
-        process.wait(STOP_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(STOP_TIMEOUT_SECONDS)
+def stop_process(process: subprocess.Popen[bytes], *, token: str | None = None) -> None:
+    """Stop ``process`` and any descendants tagged with ``token``, killing survivors after ``STOP_TIMEOUT_SECONDS``."""
+    stop_process_tree(process, token=token, timeout=STOP_TIMEOUT_SECONDS)
 
 
 @dataclass(frozen=True)

@@ -7,6 +7,7 @@ import logging
 import os
 import random
 import socket
+import subprocess
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
@@ -27,6 +28,11 @@ PORT_CONFLICT_SPREAD = 16
 PORT_RELEASE_SECONDS = 30.0
 #: How often a held port is checked again during ``PORT_RELEASE_SECONDS``.
 PORT_RECHECK_SECONDS = 1.0
+#: Unique per-launch token inherited by an engine's child and worker processes so shutdown can still find and
+#: stop reparented orphans after the launcher exits, without detaching the engine from its owner's process group.
+ENGINE_PROCESS_TOKEN_ENV = "REEF_ENGINE_PROCESS_TOKEN"
+#: Poll interval when waiting for stopping engine processes to exit.
+STOP_POLL_SECONDS = 0.05
 
 
 class PortConflictError(InternalError, RuntimeError):
@@ -126,6 +132,115 @@ def local_gpu_id(physical_gpu: int) -> int:
     if 0 <= physical_gpu < len(devices):
         return physical_gpu
     raise ValueError(f"GPU {physical_gpu} is outside CUDA_VISIBLE_DEVICES")
+
+
+def tagged_processes(token: str, *, token_env: str = ENGINE_PROCESS_TOKEN_ENV) -> list[Any]:
+    """Return live non-zombie processes (excluding this process) with ``token_env == token``."""
+    import psutil
+
+    self_pid = os.getpid()
+    matches: list[Any] = []
+    for proc in psutil.process_iter():
+        if proc.pid == self_pid:
+            continue
+        with suppress(psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            if proc.status() == psutil.STATUS_ZOMBIE:
+                continue
+            if proc.environ().get(token_env) == token:
+                matches.append(proc)
+    return matches
+
+
+def has_live_processes(
+    process: subprocess.Popen[bytes],
+    *,
+    token: str | None = None,
+    token_env: str = ENGINE_PROCESS_TOKEN_ENV,
+) -> bool:
+    """Return True if ``process`` is alive or any live non-zombie process carries ``token_env == token``."""
+    return process.poll() is None or (token is not None and bool(tagged_processes(token, token_env=token_env)))
+
+
+def stop_process_tree(
+    process: subprocess.Popen[bytes],
+    *,
+    token: str | None = None,
+    token_env: str = ENGINE_PROCESS_TOKEN_ENV,
+    timeout: float = 10.0,
+) -> None:
+    """Stop ``process``, its descendants, and any processes carrying ``token_env == token``.
+
+    Sends SIGTERM first, waits up to ``timeout`` seconds for exit (treating zombies as exited), then sends
+    SIGKILL to any surviving targets and waits up to ``timeout`` seconds more.
+    """
+    if token is None and process.poll() is not None:
+        return
+    import psutil
+
+    self_pid = os.getpid()
+    process_errors = (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError)
+
+    def _is_live(proc: psutil.Process) -> bool:
+        with suppress(*process_errors):
+            return bool(proc.is_running()) and proc.status() != psutil.STATUS_ZOMBIE
+        return False
+
+    def _collect(tracked: dict[int, psutil.Process] | None = None) -> dict[int, psutil.Process]:
+        targets = {pid: proc for pid, proc in tracked.items() if pid != self_pid and _is_live(proc)} if tracked else {}
+        if process.poll() is None:
+            with suppress(*process_errors):
+                for child in psutil.Process(process.pid).children(recursive=True):
+                    if child.pid != self_pid and _is_live(child):
+                        targets[child.pid] = child
+        if token is not None:
+            for proc in tagged_processes(token, token_env=token_env):
+                targets[proc.pid] = proc
+        return targets
+
+    def _wait(targets: dict[int, psutil.Process]) -> None:
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            if process.poll() is None:
+                remaining = max(0.0, deadline - time.monotonic())
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=min(remaining, STOP_POLL_SECONDS))
+            remaining_targets = _collect(targets)
+            targets.update(remaining_targets)
+            if process.poll() is not None and not remaining_targets:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(STOP_POLL_SECONDS, remaining))
+
+    targets = _collect()
+    if process.poll() is None:
+        with suppress(ProcessLookupError, OSError):
+            process.terminate()
+    for pid, proc in targets.items():
+        if pid == process.pid:
+            continue
+        with suppress(*process_errors):
+            proc.terminate()
+    _wait(targets)
+
+    survivors = _collect(targets)
+    if process.poll() is None:
+        with suppress(*process_errors):
+            launcher = psutil.Process(process.pid)
+            if launcher.pid != self_pid and _is_live(launcher):
+                survivors[launcher.pid] = launcher
+    if not survivors and process.poll() is not None:
+        return
+    if process.poll() is None:
+        with suppress(ProcessLookupError, OSError):
+            process.kill()
+    for pid, proc in survivors.items():
+        if pid == process.pid:
+            continue
+        with suppress(*process_errors):
+            proc.kill()
+    _wait(survivors)
 
 
 def wait_ready(url: str, process: Any, timeout: float, *, path: str = "/health_generate") -> None:
@@ -307,14 +422,17 @@ class RayHealthProbe:
 
 
 __all__ = [
+    "ENGINE_PROCESS_TOKEN_ENV",
     "EngineGroup",
     "EngineStartup",
     "PortConflictError",
     "RayHealthProbe",
     "check_server_owner",
+    "has_live_processes",
     "local_gpu_id",
     "node_address_and_port",
     "ports_in_use",
     "retire_engines",
+    "stop_process_tree",
     "wait_ready",
 ]

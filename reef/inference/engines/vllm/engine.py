@@ -106,7 +106,7 @@ class ReefVLLMEngine(InferenceEngine):
             if self.process is None:
                 return
             self.process.shutdown()
-            if self.process.is_alive():
+            if self.process.has_live_processes():
                 raise RuntimeError("vLLM process did not retire")
             self.process = None
         finally:

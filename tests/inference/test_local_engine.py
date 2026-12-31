@@ -6,9 +6,12 @@ import json
 import socket
 import sys
 import threading
+import time
 import urllib.request
+from contextlib import suppress
 from pathlib import Path
 
+import psutil
 import pytest
 
 from reef.inference.local_engine import LocalEngineRuntime, LocalEngineSettings
@@ -148,6 +151,95 @@ def test_a_failed_redeploy_of_a_dead_local_engine_clears_process_and_raises(tmp_
         assert runtime.process is None
     finally:
         runtime.shutdown()
+
+
+@pytest.mark.unit
+def test_restart_stops_orphaned_child_before_starting_replacement(tmp_path: Path) -> None:
+    model = tmp_path / "model-a"
+    model.mkdir()
+    child_pid_file = tmp_path / "child.pid"
+    observed_file = tmp_path / "observed.txt"
+    script = f"""
+import http.server, pathlib, subprocess, sys, time
+import psutil
+pid_file = pathlib.Path({str(child_pid_file)!r})
+observed_file = pathlib.Path({str(observed_file)!r})
+if pid_file.exists():
+    prev_pid = int(pid_file.read_text())
+    try:
+        prev = psutil.Process(prev_pid)
+        state = "zombie" if prev.status() == psutil.STATUS_ZOMBIE else "alive"
+    except psutil.NoSuchProcess:
+        state = "gone"
+    observed_file.write_text(state)
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+pid_file.write_text(str(child.pid))
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+    def log_message(self, *arguments):
+        pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
+"""
+    runtime, _ = engine_runtime(tmp_path, script)
+    children: list[psutil.Process] = []
+    try:
+        assert runtime.endpoint_model_name("math", str(model)) == str(model)
+        first = runtime.process
+        assert first is not None and health_ok(runtime)
+        first_child = psutil.Process(int(child_pid_file.read_text()))
+        children.append(first_child)
+
+        first.kill()
+        first.wait(timeout=10)
+        assert first_child.is_running() and first_child.status() != psutil.STATUS_ZOMBIE
+
+        assert runtime.endpoint_model_name("math", str(model)) == str(model)
+        assert observed_file.read_text() in {"gone", "zombie"}
+        second_child = psutil.Process(int(child_pid_file.read_text()))
+        children.append(second_child)
+        assert second_child.pid != first_child.pid
+
+        runtime.shutdown()
+        assert runtime.process is None and runtime.process_token is None
+        with suppress(psutil.NoSuchProcess):
+            assert second_child.status() == psutil.STATUS_ZOMBIE
+    finally:
+        runtime.shutdown()
+        for child in children:
+            with suppress(psutil.NoSuchProcess):
+                child.kill()
+
+
+@pytest.mark.unit
+def test_failed_startup_stops_orphaned_child_before_raising(tmp_path: Path) -> None:
+    model = tmp_path / "model-a"
+    model.mkdir()
+    child_pid_file = tmp_path / "child.pid"
+    script = f"""
+import pathlib, subprocess, sys
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid))
+raise SystemExit(5)
+"""
+    runtime, _ = engine_runtime(tmp_path, script)
+    child: psutil.Process | None = None
+    try:
+        with pytest.raises(StartupFailedError, match="exited with code 5"):
+            runtime.endpoint_model_name("first", str(model))
+        assert runtime.process is None and runtime.process_token is None
+        deadline = time.monotonic() + 5
+        while not child_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        with suppress(psutil.NoSuchProcess):
+            child = psutil.Process(int(child_pid_file.read_text()))
+            assert child.status() == psutil.STATUS_ZOMBIE
+    finally:
+        runtime.shutdown()
+        if child is not None:
+            with suppress(psutil.NoSuchProcess):
+                child.kill()
 
 
 @pytest.mark.unit
