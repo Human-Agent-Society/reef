@@ -3,21 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import importlib.util
+import io
 import logging
 import os
 import shutil
 import subprocess
 import sys
 import threading
+import urllib.error
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from recipes.tttd.examples.tttd.harness.run_controller import ScenarioTrainingStatus
+from recipes.tttd.examples.tttd.harness.run_controller import (
+    ScenarioTrainingStatus,
+    TTTDRunIdentity,
+    TTTDRunStateStore,
+)
+from recipes.tttd.examples.tttd.harness.search import PUCTArchive
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO_ROOT / "recipes" / "tttd" / "examples" / "tttd"
@@ -63,6 +71,7 @@ def test_run_sh_downloads_the_model_with_hf(tmp_path: Path) -> None:
 
 @pytest.mark.unit
 def test_run_py_retries_after_a_failed_harbor_trial(tmp_path: Path) -> None:
+    pytest.importorskip("reef_eval")
     example_dir = tmp_path / "tttd"
     shutil.copytree(EXAMPLE, example_dir)
     script = """
@@ -269,3 +278,233 @@ def test_resumed_harbor_agent_skips_resubmitting_best_scored_in_current_trial(mo
     reward, submissions = run_trial()
     assert reward == pytest.approx(26 / 12)
     assert submissions == 6
+
+
+def prepare_completed_resumed_agent(monkeypatch, tmp_path: Path, caplog):
+    pytest.importorskip("harbor")
+    monkeypatch.setenv("REEF_TOKEN", "t")
+    monkeypatch.setenv("TTTD_TASK", "circle_packing_26")
+    monkeypatch.setenv("TTTD_STACK", "serve.yaml")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "judge"))
+    agent_module = importlib.import_module("recipes.tttd.examples.tttd.harness.harbor_agent")
+
+    best_solution = f"```python{PACKING_PROGRAM.format(radius=1 / 12)}```"
+    state_path = tmp_path / "state.json"
+
+    class StubClient:
+        def __init__(self) -> None:
+            self.reports = 0
+
+        def inference_with_record(self, _scenario, _path, _payload):
+            content = f"```python{PACKING_PROGRAM.format(radius=1 / 24)}```"
+            return {"choices": [{"message": {"content": content}}]}, f"record-{self.reports}"
+
+        def report(self, _scenario, _report):
+            self.reports += 1
+
+    client = StubClient()
+
+    class StubStatus:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def scenario_status(self, _scenario):
+            jobs = 1 + client.reports // 6
+            return ScenarioTrainingStatus(jobs, None, f"artifact-{jobs}", False)
+
+    class StubEnvironment:
+        async def exec(self, command: str):
+            done = subprocess.run(
+                ["bash", "-c", command.replace("/workspace", str(tmp_path))],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return SimpleNamespace(return_code=done.returncode, stderr=done.stderr)
+
+    monkeypatch.setattr(agent_module, "SEARCH_STATE_PATH", state_path)
+    monkeypatch.setattr(agent_module, "GROUPS_PER_STEP", 2)
+    monkeypatch.setattr(agent_module, "ROLLOUTS_PER_GROUP", 3)
+    monkeypatch.setattr(
+        agent_module,
+        "RUN_CONFIG",
+        SimpleNamespace(steps=2, enable_thinking=False, max_new_tokens=100),
+    )
+    monkeypatch.setattr(agent_module, "ReefTrainingStatusClient", StubStatus)
+
+    instruction = "task"
+    identity = TTTDRunIdentity(
+        scenario=agent_module.SCENARIO,
+        model="Qwen/Qwen3-8B",
+        recipe=agent_module.RECIPE,
+        inference_path="/v1/chat/completions",
+        instruction_sha256=hashlib.sha256(instruction.encode("utf-8")).hexdigest(),
+        groups_per_step=2,
+        rollouts_per_group=3,
+        max_new_tokens=100,
+        temperature=1.0,
+        top_p=1.0,
+        top_k=-1,
+        enable_thinking=False,
+        exploration=1.0,
+        invalid_reward=0.0,
+    )
+    archive = PUCTArchive(exploration=1.0)
+    seed_0 = archive.add_seed("", 0.0, 0.0)
+    archive.add_seed("", 0.0, 0.0)
+    archive.record_expansion(seed_0.candidate_id, [(best_solution, 26 / 12, 26 / 12, "ok")])
+    TTTDRunStateStore(state_path, identity).save_committed(
+        next_step=1,
+        served_artifact_id="artifact-1",
+        archive=archive.state_dict(),
+    )
+    caplog.set_level(logging.WARNING, logger="t")
+    return agent_module, client, StubEnvironment(), best_solution
+
+
+def test_resumed_harbor_agent_retries_transient_final_resubmission_failure(
+    monkeypatch, tmp_path: Path, caplog
+) -> None:
+    agent_module, client, environment, best_solution = prepare_completed_resumed_agent(monkeypatch, tmp_path, caplog)
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(agent_module.asyncio, "sleep", fake_sleep)
+    outcomes = iter(
+        [
+            urllib.error.HTTPError("http://judge/submit", 503, "unavailable", {}, io.BytesIO(b"{}")),
+            urllib.error.HTTPError(
+                "http://judge/submit", 429, "too soon", {}, io.BytesIO(b'{"retry_after_sec": 0.5}')
+            ),
+            SimpleNamespace(solution=best_solution, reward=26 / 12, value=26 / 12, metrics={}, output="ok"),
+        ]
+    )
+    resubmissions: list[str] = []
+
+    class FlakyScorer:
+        def __init__(self, _judge_url: str) -> None:
+            pass
+
+        def __call__(self, solution: str):
+            if solution == best_solution:
+                resubmissions.append(solution)
+                item = next(outcomes)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+            return SimpleNamespace(solution=solution, reward=26 / 24, value=26 / 24, metrics={}, output="ok")
+
+    monkeypatch.setattr(agent_module, "JudgeScorer", FlakyScorer)
+    agent = agent_module.HarborAgent(logs_dir=tmp_path, model_name="Qwen/Qwen3-8B", logger=logging.getLogger("t"))
+    agent._client = client
+    context = SimpleNamespace(metadata=None)
+
+    asyncio.run(agent.run("task", environment, context))
+
+    assert len(resubmissions) == 3
+    assert sleeps == [1.0, 0.5]
+    assert context.metadata["reef"]["start_step"] == 1
+    assert context.metadata["reef"]["next_step"] == 2
+    assert len(context.metadata["reef"]["agent_record_ids"]) == 6
+
+
+def test_resumed_harbor_agent_preserves_judge_result_when_final_resubmission_is_rejected(
+    monkeypatch, tmp_path: Path, caplog
+) -> None:
+    agent_module, client, environment, best_solution = prepare_completed_resumed_agent(monkeypatch, tmp_path, caplog)
+    resubmissions: list[str] = []
+
+    class RejectingBestScorer:
+        def __init__(self, _judge_url: str) -> None:
+            pass
+
+        def __call__(self, solution: str):
+            if solution == best_solution:
+                resubmissions.append(solution)
+                raise ValueError("scoring failed: TimeoutExpired")
+            return SimpleNamespace(solution=solution, reward=26 / 24, value=26 / 24, metrics={}, output="ok")
+
+    monkeypatch.setattr(agent_module, "JudgeScorer", RejectingBestScorer)
+    agent = agent_module.HarborAgent(logs_dir=tmp_path, model_name="Qwen/Qwen3-8B", logger=logging.getLogger("t"))
+    agent._client = client
+    context = SimpleNamespace(metadata=None)
+
+    asyncio.run(agent.run("task", environment, context))
+
+    assert len(resubmissions) == 1
+    assert "scoring failed: TimeoutExpired" in caplog.text
+    assert context.metadata["reef"]["start_step"] == 1
+    assert context.metadata["reef"]["next_step"] == 2
+    assert len(context.metadata["reef"]["agent_record_ids"]) == 6
+
+
+def test_resumed_harbor_agent_bounds_retryable_final_resubmission_failures(
+    monkeypatch, tmp_path: Path, caplog
+) -> None:
+    agent_module, client, environment, best_solution = prepare_completed_resumed_agent(monkeypatch, tmp_path, caplog)
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(agent_module.asyncio, "sleep", fake_sleep)
+    resubmissions: list[str] = []
+
+    class UnavailableScorer:
+        def __init__(self, _judge_url: str) -> None:
+            pass
+
+        def __call__(self, solution: str):
+            if solution == best_solution:
+                resubmissions.append(solution)
+                raise urllib.error.URLError("connection refused")
+            return SimpleNamespace(solution=solution, reward=26 / 24, value=26 / 24, metrics={}, output="ok")
+
+    monkeypatch.setattr(agent_module, "JudgeScorer", UnavailableScorer)
+    agent = agent_module.HarborAgent(logs_dir=tmp_path, model_name="Qwen/Qwen3-8B", logger=logging.getLogger("t"))
+    agent._client = client
+    context = SimpleNamespace(metadata=None)
+
+    with pytest.raises(urllib.error.URLError, match="connection refused"):
+        asyncio.run(agent.run("task", environment, context))
+
+    assert len(resubmissions) == agent_module.FINAL_RESUBMIT_ATTEMPTS
+    assert sleeps == [1.0, 2.0]
+
+
+def test_resumed_harbor_agent_does_not_retry_non_retryable_final_http_error(
+    monkeypatch, tmp_path: Path, caplog
+) -> None:
+    agent_module, client, environment, best_solution = prepare_completed_resumed_agent(monkeypatch, tmp_path, caplog)
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(agent_module.asyncio, "sleep", fake_sleep)
+    resubmissions: list[str] = []
+
+    class LimitReachedScorer:
+        def __init__(self, _judge_url: str) -> None:
+            pass
+
+        def __call__(self, solution: str):
+            if solution == best_solution:
+                resubmissions.append(solution)
+                raise urllib.error.HTTPError(
+                    "http://judge/submit", 429, "limit", {}, io.BytesIO(b'{"error": "submission limit reached"}')
+                )
+            return SimpleNamespace(solution=solution, reward=26 / 24, value=26 / 24, metrics={}, output="ok")
+
+    monkeypatch.setattr(agent_module, "JudgeScorer", LimitReachedScorer)
+    agent = agent_module.HarborAgent(logs_dir=tmp_path, model_name="Qwen/Qwen3-8B", logger=logging.getLogger("t"))
+    agent._client = client
+    context = SimpleNamespace(metadata=None)
+
+    with pytest.raises(urllib.error.HTTPError):
+        asyncio.run(agent.run("task", environment, context))
+
+    assert len(resubmissions) == 1
+    assert sleeps == []
