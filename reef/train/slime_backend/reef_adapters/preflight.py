@@ -47,6 +47,12 @@ def validate_slime_args(args: SlimeArguments, spec: SlimeAlgorithm | None) -> No
         )
     if args.release_train:
         raise ValueError("the training workers keep running through a job; remove --release-train")
+    if args.update_weight_transport != "nccl":
+        raise ValueError(
+            f"Reef supports only update_weight_transport='nccl' (got {args.update_weight_transport!r}); "
+            "disk weight sync does not reload Slime's rollout engines; "
+            "remove --update-weight-transport or set it to nccl"
+        )
 
 
 def enables_expandable_segments(allocator_settings: str) -> bool:

@@ -161,6 +161,9 @@ def component_args(**overrides):
         {"colocate": True, "offload_train": True, "offload_rollout": True, "rollout_num_gpus": 2},
         # Weight-only checkpoints: each job then starts Adam again, and its driver logs that.
         {"no_save_optim": True},
+        # NCCL is the supported weight-sync transport, with or without rollout engines.
+        {"update_weight_transport": "nccl"},
+        {"update_weight_transport": "nccl", "rollout_num_gpus": 2},
     ],
 )
 def test_slime_args_accept_a_run_the_training_component_can_run(overrides) -> None:
@@ -181,6 +184,12 @@ def test_slime_args_accept_a_run_the_training_component_can_run(overrides) -> No
         ({"save_hf": "/tmp/hf/checkpoint"}, "{rollout_id}"),
         # The workers keep running through a job, so nothing releases and recreates them.
         ({"release_train": True}, "remove --release-train"),
+        # Reef does not reload Slime's rollout engines after a disk sync, and refuses other non-nccl transports
+        # even when rollout_num_gpus is 0 (as during deployment startup validation).
+        ({"update_weight_transport": "disk"}, "update_weight_transport='nccl'"),
+        ({"update_weight_transport": "disk", "rollout_num_gpus": 2}, "update_weight_transport='nccl'"),
+        ({"update_weight_transport": "gloo"}, "update_weight_transport='nccl'"),
+        ({"update_weight_transport": "gloo", "rollout_num_gpus": 2}, "update_weight_transport='nccl'"),
         # The loss family of these arguments computes no advantages.
         ({"compute_advantages_and_returns": True}, "set disable-compute-advantages-and-returns"),
     ],
@@ -191,6 +200,37 @@ def test_slime_args_refuse_what_the_training_component_cannot_run(overrides, ref
 
     with pytest.raises(ValueError, match=re.escape(refusal)):
         validate_slime_args(component_args(**overrides), resolve_loss_family("sft"))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rollout_num_gpus", [0, 2])
+def test_prepare_slime_arguments_refuses_disk_weight_transport_before_worker_start(
+    monkeypatch: pytest.MonkeyPatch, rollout_num_gpus: int
+) -> None:
+    from reef.train.slime_backend.reef_adapters import startup
+
+    def fake_parse(arguments):
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--update-weight-transport", default="nccl")
+        parser.add_argument("--rollout-num-gpus", type=int, default=0)
+        parsed = parser.parse_args(list(arguments))
+        return component_args(
+            update_weight_transport=parsed.update_weight_transport,
+            rollout_num_gpus=parsed.rollout_num_gpus,
+            use_wandb=False,
+            wandb_key=None,
+            megatron_to_hf_mode="raw",
+            load=None,
+            reef_executor_backend="ray",
+        )
+
+    assert SlimeArguments().update_weight_transport == "nccl"
+    monkeypatch.setattr(startup, "parse_slime_args", fake_parse)
+    with pytest.raises(ValueError, match=r"update_weight_transport='nccl' \(got 'disk'\)"):
+        startup.prepare_slime_arguments(
+            ["--update-weight-transport=disk", f"--rollout-num-gpus={rollout_num_gpus}"],
+            execution={"training": "ray"},
+        )
 
 
 @pytest.mark.unit

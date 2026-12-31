@@ -14,6 +14,12 @@ class SlimeArguments(Namespace):
     use_dynamic_batch_size is a bool. A partial namespace defaults it to
     True. Fixed batching requires micro_batch_size to be a positive int.
     Dynamic batching does not use micro_batch_size for step admission.
+
+    update_weight_transport is a str naming Slime's --update-weight-transport
+    carrier ("nccl" or "disk" in Slime's parser). A partial namespace defaults
+    it to "nccl". Reef's validate_slime_args accepts only "nccl" because
+    SlimeTrainGroup.update_weights does not run RayTrainGroup's engine reload
+    after UpdateWeightFromDisk writes checkpoints.
     """
 
     num_rollout: int
@@ -58,6 +64,8 @@ class SlimeArguments(Namespace):
     no_save_optim: bool = False
     # Refused by validate_slime_args: the workers keep running through a job.
     release_train: bool
+    # Refused by validate_slime_args unless "nccl": Reef does not reload rollout engines from disk checkpoints.
+    update_weight_transport: str = "nccl"
     custom_model_provider_path: str | None
     custom_rollout_data_keys: tuple[str, ...] | list[str] | None = ()
     rollout_data_transport: str
