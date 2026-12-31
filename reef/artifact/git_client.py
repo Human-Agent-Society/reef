@@ -12,13 +12,23 @@ from pathlib import Path
 from reef.artifact.artifact import ArtifactPublicationError, ArtifactSourceError
 
 
+#: Git configuration entries applied by default so global or system line-ending settings cannot alter bytes.
+DEFAULT_GIT_CONFIG: Mapping[str, str] = {
+    "core.autocrlf": "false",
+    "core.eol": "lf",
+    "core.safecrlf": "false",
+}
+
+
 class GitClient:
     """Execute git commands and translate process failures to artifact errors.
 
     ``config`` maps Git config keys to values that every command reads, through Git's environment
     (``GIT_CONFIG_COUNT``), so a secret value, such as an authorization header, appears in no command line,
     config file or error message. ``config`` gives Git configuration only; it cannot set another variable
-    of a command's environment.
+    of a command's environment. ``DEFAULT_GIT_CONFIG`` is applied first so global or system line-ending
+    settings do not rewrite file bytes; caller ``config`` entries override those defaults, and existing
+    ``GIT_CONFIG_*`` entries in the process environment are preserved rather than overwritten.
 
     Each command runs with ``GIT_TERMINAL_PROMPT`` set to ``"0"`` by default, so git does not ask a terminal
     for a credential: a service has no person to answer, and the command would wait without end. A missing
@@ -42,11 +52,23 @@ class GitClient:
 
     def __init__(self, clone_dir: Path, config: Mapping[str, str] | None = None) -> None:
         self.clone_dir = Path(clone_dir)
-        pairs = tuple((config or {}).items())
-        self.config_environment = {"GIT_CONFIG_COUNT": str(len(pairs))} if pairs else {}
-        for index, (key, value) in enumerate(pairs):
-            self.config_environment[f"GIT_CONFIG_KEY_{index}"] = key
-            self.config_environment[f"GIT_CONFIG_VALUE_{index}"] = value
+        self.config_pairs = tuple({**DEFAULT_GIT_CONFIG, **(config or {})}.items())
+
+    def merged_config_environment(self, base_environment: Mapping[str, str]) -> dict[str, str]:
+        """Append ``self.config_pairs`` after any existing ``GIT_CONFIG_*`` entries in ``base_environment``."""
+        if not self.config_pairs:
+            return {}
+        existing_count = 0
+        raw_count = base_environment.get("GIT_CONFIG_COUNT")
+        if raw_count is not None:
+            with suppress(ValueError):
+                existing_count = max(0, int(raw_count))
+        merged = {"GIT_CONFIG_COUNT": str(existing_count + len(self.config_pairs))}
+        for offset, (key, value) in enumerate(self.config_pairs):
+            index = existing_count + offset
+            merged[f"GIT_CONFIG_KEY_{index}"] = key
+            merged[f"GIT_CONFIG_VALUE_{index}"] = value
+        return merged
 
     def git(self, *args: str) -> str:
         return self.run(("git", *args), cwd=self.clone_dir)
@@ -66,7 +88,7 @@ class GitClient:
             "GIT_TERMINAL_PROMPT": "0",
             **os.environ,
             "GIT_CEILING_DIRECTORIES": os.pathsep.join(ceilings),
-            **self.config_environment,
+            **self.merged_config_environment(os.environ),
             **(environment or {}),
         }
         error = ArtifactSourceError if source_error else ArtifactPublicationError

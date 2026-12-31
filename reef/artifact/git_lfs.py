@@ -51,15 +51,21 @@ from reef.artifact.git_lfs_workspace import (
     RefLayout,
     RefUpdate,
     encoded_scenario,
+    file_state,
+    fsync_local_refs,
+    fsync_tree,
+    git_fsync_config,
     local_directory,
     removal,
     remove_workspace,
+    same_file,
     text_change,
     tree_change,
 )
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SnapshotRef
+from reef.storage import durable_files
 
 #: The most seconds of one check of a scenario's registration in the Git repository. Requests wait for it, so a remote
 #: that does not answer gives an error and not an endless wait.
@@ -590,12 +596,19 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             with tempfile.TemporaryDirectory(prefix=f".{revision}-", dir=self._workspace.cache_dir) as temporary:
                 tree = Path(temporary) / "artifact"
                 tree.mkdir()
+                linked_unreadable: list[Path] = []
                 for path in paths:
-                    (tree / path).parent.mkdir(parents=True, exist_ok=True)
-                    link_or_copy(str(source / path), str(tree / path))
+                    source_path = source / path
+                    target = tree / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    link_or_copy(str(source_path), str(target))
+                    if same_file(source_path, target) and not os.access(target, os.R_OK):
+                        linked_unreadable.append(target)
                 for path, text in files.items():
                     (tree / path).write_text(text, encoding="utf-8")
+                fsync_tree(tree, skip_files=linked_unreadable)
                 tree.rename(destination)
+                durable_files.fsync_dir(destination.parent)
         except OSError:
             # Publication already succeeded. Materialization can fetch the snapshot later.
             return
@@ -734,17 +747,24 @@ class GitLFSArtifactBackend(ArtifactBackend):
         archived: list[str] = []
         ref_name = self._refs.scenario(encoded)
         if self._repository.exists():
-            client = GitClient(self._work_dir / ".registration-check")
+            client = GitClient(self._work_dir / ".registration-check", dict(git_fsync_config()))
             git_dir = ("git", "--git-dir", str(self._repository))
             sha = client.run((*git_dir, "rev-parse", "--verify", "--quiet", ref_name), source_error=True)
             if sha:
                 stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
                 archived_ref = self._refs.archived(encoded, stamp)
+                before_packed_refs = file_state(self._repository / "packed-refs")
                 # One transaction makes both changes, so the commits always have a ref.
                 client.run(
                     (*git_dir, "update-ref", "--stdin"),
                     source_error=True,
                     input_text=f"update {archived_ref} {sha}\ndelete {ref_name} {sha}\n",
+                )
+                after_packed_refs = file_state(self._repository / "packed-refs")
+                fsync_local_refs(
+                    self._repository,
+                    (archived_ref, ref_name),
+                    fsync_packed_refs=after_packed_refs != before_packed_refs,
                 )
                 archived.append(archived_ref)
         work_dir = self._work_dir / encoded
