@@ -261,6 +261,15 @@ class EngineSlots(InferenceEngineGroup):
             self.worker.relaunch_dead_engines()
         return dead - sum(engine is None for engine in self.worker.all_engines)
 
+    def require_live_slots(self) -> None:
+        """Raise ``RuntimeError`` when any slot in ``worker.all_engines`` is ``None``."""
+        all_engines = self.worker.all_engines
+        missing = sum(engine is None for engine in all_engines)
+        if missing:
+            raise RuntimeError(
+                f"{missing} of {len(all_engines)} {self.worker.engine_name} engine slots are empty after recovery"
+            )
+
     def terminate(self) -> int:
         all_engines = self.worker.all_engines
         slots = [index for index, engine in enumerate(all_engines) if engine is not None]
