@@ -4,6 +4,8 @@ import json
 import math
 import re
 from collections.abc import Mapping
+from numbers import Real
+from typing import SupportsFloat
 
 #: JSON-compatible values: what ``json.loads`` gives, with the keys of every object strings.
 JsonValue = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
@@ -71,6 +73,37 @@ def require_integer(value: object, name: str, *, minimum: int = 0) -> None:
     """Raise ``ValueError`` naming ``name`` unless ``value`` is an integer from ``minimum``."""
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise ValueError(f"{name} is an integer from {minimum}")
+
+
+def finite_float(value: object) -> float | None:
+    """Convert a JSON number to a finite float, returning None for other values and overflow."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return finite_float_value(value)
+
+
+def is_finite_number(value: object) -> bool:
+    """Accept real training and evaluation parameters, including fractions, only if they fit in a float."""
+    return isinstance(value, Real) and not isinstance(value, bool) and finite_float_value(value) is not None
+
+
+def finite_float_value(value: SupportsFloat) -> float | None:
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def json_equal(left: object, right: object) -> bool:
+    """Whether two JSON values are equal with their types: a boolean equals only a boolean."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(json_equal(left[key], right[key]) for key in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(json_equal(a, b) for a, b in zip(left, right, strict=True))
+    return left == right
 
 
 def json_copy(value: object) -> JsonValue:

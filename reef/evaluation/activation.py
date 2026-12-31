@@ -32,6 +32,7 @@ from typing import Any, Literal, Self
 from reef.core.activation import ActivationRule, MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.plugins import PluginConfigError, PluginReference, class_reference
+from reef.protocol.base import finite_float
 from reef.protocol.evaluation.scores import RolloutScores, mean_score_values
 from reef.protocol.evaluation.selection import VersionScores
 
@@ -78,11 +79,8 @@ class EvaluatedActivation(ActivationRule):
     sides = ("candidate",)
 
     def __init__(self, min_mean_score: float, min_scored_share: float = 0.0) -> None:
-        if (
-            isinstance(min_mean_score, bool)
-            or not isinstance(min_mean_score, (int, float))
-            or not math.isfinite(min_mean_score)
-        ):
+        threshold = finite_float(min_mean_score)
+        if threshold is None:
             raise ValueError("min_mean_score is a finite number")
         if (
             isinstance(min_scored_share, bool)
@@ -90,7 +88,7 @@ class EvaluatedActivation(ActivationRule):
             or not 0 <= min_scored_share <= 1
         ):
             raise ValueError("min_scored_share is a number from 0 to 1")
-        self.min_mean_score = float(min_mean_score)
+        self.min_mean_score = threshold
         self.min_scored_share = float(min_scored_share)
 
     @classmethod
@@ -145,15 +143,7 @@ class EvaluatedActivation(ActivationRule):
             raise ValueError(f"ended_scores length {len(ended_scores)} exceeds total {total}")
         if score_bounds is not None:
             low, high = score_bounds
-            if (
-                isinstance(low, bool)
-                or isinstance(high, bool)
-                or not isinstance(low, int | float)
-                or not isinstance(high, int | float)
-                or not math.isfinite(low)
-                or not math.isfinite(high)
-                or low > high
-            ):
+            if finite_float(low) is None or finite_float(high) is None or low > high:
                 raise ValueError(f"score_bounds must be finite (low, high) with low <= high, got {score_bounds!r}")
 
         scored: list[float] = []
@@ -163,9 +153,9 @@ class EvaluatedActivation(ActivationRule):
             if value is None:
                 n_failed += 1
                 continue
-            if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+            score = finite_float(value)
+            if score is None:
                 raise ValueError(f"observed score must be a finite number or None, got {value!r}")
-            score = float(value)
             scored.append(score)
             if score_bounds is not None and (score < score_bounds[0] or score > score_bounds[1]):
                 out_of_bounds = True
@@ -191,12 +181,17 @@ class EvaluatedActivation(ActivationRule):
             if min(observed, worst_remaining) >= self.min_mean_score:
                 return "pass"
 
-        # Find the smallest number k of remaining rollouts that must succeed to meet min_scored_share.
-        k = max(0, int(self.min_scored_share * total) - n_scored - 1)
-        while k <= remaining and (n_scored + k == 0 or (n_scored + k) / total < self.min_scored_share):
-            k += 1
-        if k > remaining:
-            return "fail"
+        # Find the first nonempty count meeting the same rounded share used for a final decision.
+        # The check above guarantees the upper endpoint works. Multiplying share by total instead
+        # loses count precision and can overflow even though every share is between zero and one.
+        k = 0 if n_scored else 1
+        upper = remaining
+        while k < upper:
+            middle = (k + upper) // 2
+            if (n_scored + middle) / total < self.min_scored_share:
+                k = middle + 1
+            else:
+                upper = middle
         best_k = (
             observed
             if k == 0 and observed is not None
