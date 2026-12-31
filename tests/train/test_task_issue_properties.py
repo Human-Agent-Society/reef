@@ -60,7 +60,7 @@ def test_tinker_evaluations_sample_each_candidate_without_replacing_the_active_m
 
     from reef.artifact.artifact import Artifact
     from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint
-    from reef.inference.tinker import TinkerInferenceRuntime
+    from reef.inference.tinker import TinkerInferenceRuntime, tinker_route_name
 
     client = RemoteClient()
     runtime = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL)
@@ -74,13 +74,13 @@ def test_tinker_evaluations_sample_each_candidate_without_replacing_the_active_m
                 replace(UNTRAINED, sampler_path=sampler).write(path)
                 candidate = Artifact.local(path)
                 route = runtime.serve_artifact(candidate, scenario="s", serving_config={})
-                assert route is not None and route.model_name == sampler
+                assert route is not None and route.model_name == tinker_route_name(MODEL, sampler)
                 endpoint = ArtifactEndpoint(runtime, candidate, route)
                 body = {"model": MODEL, "messages": [{"role": "user", "content": "test"}], "max_tokens": 4}
                 status, result = asyncio.run(endpoint.answer("/v1/chat/completions", body))
                 assert status == 200, result
                 expected.append(sampler)
             assert [path for path, _, _ in client.sampled] == expected
-            assert runtime.served_model_name("s") == MODEL
+            assert runtime.served_model_name("s") == tinker_route_name(MODEL, None)
     finally:
         runtime.shutdown()
