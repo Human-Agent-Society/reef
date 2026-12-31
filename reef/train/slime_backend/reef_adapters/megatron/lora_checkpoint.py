@@ -214,7 +214,10 @@ def _write_adapter_checkpoint(
         marker_path = temporary / HF_COMPLETE_MARKER
         marker_path.write_text(
             json.dumps(
-                {"version": 1, "rollout_id": rollout_id}, allow_nan=False, separators=(",", ":"), sort_keys=True
+                {"version": 1, "rollout_id": rollout_id, "directory": str(path.resolve())},
+                allow_nan=False,
+                separators=(",", ":"),
+                sort_keys=True,
             ),
             encoding="utf-8",
         )

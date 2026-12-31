@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import stat
+import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -40,6 +41,16 @@ INTENT_FILE = Path(".reef-retention", "saving.json")
 HF_COMPLETE_MARKER = ".reef-complete"
 
 logger = logging.getLogger(__name__)
+
+
+class LockState(threading.local):
+    """Per-thread set of checkpoint storage lock paths currently held by this thread."""
+
+    def __init__(self) -> None:
+        self.held: set[Path] = set()
+
+
+LOCK_STATE = LockState()
 
 
 @dataclass(frozen=True)
@@ -182,11 +193,14 @@ def write_hf_export_marker(output_dir: Path, rollout_id: int) -> None:
     """Write the durable completion marker inside a finished Hugging Face export directory."""
     if output_dir.is_symlink() or not output_dir.is_dir():
         raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {output_dir}")
-    write_json(output_dir / HF_COMPLETE_MARKER, {"version": 1, "rollout_id": rollout_id})
+    write_json(
+        output_dir / HF_COMPLETE_MARKER,
+        {"version": 1, "rollout_id": rollout_id, "directory": str(output_dir.resolve())},
+    )
 
 
 def hf_export_complete(output_dir: Path, rollout_id: int) -> bool:
-    """Return whether ``output_dir`` holds the completion marker for ``rollout_id``."""
+    """Return whether ``output_dir`` holds the completion marker bound to ``rollout_id`` and this directory."""
     marker = output_dir / HF_COMPLETE_MARKER
     if output_dir.is_symlink() or marker.is_symlink():
         raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {output_dir}")
@@ -196,7 +210,12 @@ def hf_export_complete(output_dir: Path, rollout_id: int) -> bool:
         payload = read_json(marker)
     except (OSError, ValueError):
         return False
-    return payload is not None and payload.get("version") == 1 and payload.get("rollout_id") == rollout_id
+    return (
+        payload is not None
+        and payload.get("version") == 1
+        and payload.get("rollout_id") == rollout_id
+        and payload.get("directory") == str(output_dir.resolve())
+    )
 
 
 def checkpoint_has_optimizer_state(megatron_root: Path, rollout_id: int) -> bool | None:
@@ -683,17 +702,21 @@ class CheckpointStorage:
         )
         known_paths = {path for rollout_id in pairs for path in self.asset_paths(rollout_id)}
         pending = self.read_pending_intent()
+        pending_committed_bytes = 0
         if pending is not None:
             protected.add(pending["rollout_id"])
-            known_paths.update(self.pending_intent_known_paths(pending))
+            pending_paths = self.pending_intent_known_paths(pending)
+            known_paths.update(pending_paths)
+            pending_committed_bytes = sum(self._measure(path) for path in pending_paths)
         unknown = self._unknown_assets(known_paths)
         live_sizes = {rollout_id: int(record["bytes"]) for rollout_id, record in pairs.items()}
         keep_ids = protected & live_sizes.keys()
         kept_bytes = sum(live_sizes[rollout_id] for rollout_id in keep_ids)
         live_bytes = sum(live_sizes.values())
+        remaining_reserve = max(0, reservation - pending_committed_bytes)
         budget = min(
             capacity - reservation,
-            usage.free + live_bytes - reservation - free_floor,
+            usage.free + live_bytes - remaining_reserve - free_floor,
         )
         for rollout_id in sorted(
             (rollout_id for rollout_id in pairs if rollout_id not in protected),
@@ -705,7 +728,7 @@ class CheckpointStorage:
         blocked_reasons = errors + ([f"unowned checkpoint assets: {', '.join(unknown)}"] if unknown else [])
         if kept_bytes + reservation > capacity:
             blocked_reasons.append("protected checkpoints plus reservation exceed the managed storage cap")
-        if usage.free + (live_bytes - kept_bytes) - reservation < free_floor:
+        if usage.free + (live_bytes - kept_bytes) - remaining_reserve < free_floor:
             blocked_reasons.append("checkpoint reservation would violate the filesystem free-space floor")
         return {
             "blocked": bool(blocked_reasons),
@@ -1122,7 +1145,16 @@ class CheckpointStorage:
         return original.with_name(f".reef-delete-{rollout_id}-{job_id[:12]}")
 
     @contextmanager
-    def _locked(self) -> Iterator[None]:
+    def hold_lock(self) -> Iterator[None]:
+        """Acquire the checkpoint storage lock across multiple operations.
+
+        Re-entrant within the current thread so callers can hold the lock across
+        completion checks, Hugging Face re-export, and ``finish_pending_save``.
+        """
+        key = self.lock_path
+        if key in LOCK_STATE.held:
+            yield
+            return
         mkdir_durable(self.meta_root)
         roots: tuple[Path, ...] = (self.root, self.hf_root, self.megatron_root, self.meta_root)
         if self.critic_root is not None:
@@ -1136,9 +1168,18 @@ class CheckpointStorage:
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise CheckpointStorageError("checkpoint storage lock is not a regular file")
             fcntl.flock(descriptor, fcntl.LOCK_EX)
-            yield
+            LOCK_STATE.held.add(key)
+            try:
+                yield
+            finally:
+                LOCK_STATE.held.discard(key)
         finally:
             os.close(descriptor)
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        with self.hold_lock():
+            yield
 
 
 def _optional_path(value: str | Path | None) -> Path | None:

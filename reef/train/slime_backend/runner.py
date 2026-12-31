@@ -592,25 +592,27 @@ class SlimeJobRunner(SlimeJobs):
     ) -> None:
         """Finish saving a rollout that an earlier driver committed in Megatron before stopping.
 
-        When a Case-3 pre-save intent remains, re-export the missing Hugging Face checkpoint from the
-        already-loaded actor weights before publishing the storage record.
+        When a Case-3 pre-save intent remains, hold the storage lock while checking the export,
+        re-exporting the missing Hugging Face checkpoint from the already-loaded actor weights, and
+        publishing the storage record so concurrent reconciliation cannot delete the in-progress export.
         """
-        pending = self.storage.read_pending_intent()
-        if pending is not None:
-            if (pending["job_id"], pending["rollout_id"]) != (job_id, rollout_id):
-                raise RuntimeError(
-                    f"rollout {pending['rollout_id']} of job {pending['job_id']} has an incomplete save; "
-                    f"cannot finish rollout {rollout_id} of job {job_id}"
+        with self.storage.hold_lock():
+            pending = self.storage.read_pending_intent()
+            if pending is not None:
+                if (pending["job_id"], pending["rollout_id"]) != (job_id, rollout_id):
+                    raise RuntimeError(
+                        f"rollout {pending['rollout_id']} of job {pending['job_id']} has an incomplete save; "
+                        f"cannot finish rollout {rollout_id} of job {job_id}"
+                    )
+                if not self.storage.is_hf_export_complete(rollout_id):
+                    self.group.export_hf(rollout_id)
+                self.storage.finish_pending_save(
+                    job_id,
+                    rollout_id,
+                    reward=reward,
+                    schedule_state=schedule_state,
                 )
-            if not self.storage.is_hf_export_complete(rollout_id):
-                self.group.export_hf(rollout_id)
-            self.storage.finish_pending_save(
-                job_id,
-                rollout_id,
-                reward=reward,
-                schedule_state=schedule_state,
-            )
-            return
+                return
         record = self.storage.completed_record(job_id, rollout_id)
         if record is not None:
             if "scheduler_samples" in record and (

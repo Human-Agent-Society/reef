@@ -3109,3 +3109,93 @@ def test_resume_slime_loop_reexports_hf_for_case3_intent(tmp_path: Path) -> None
         assert not storage.intent_path.exists()
     finally:
         stack.component.close()
+
+
+@pytest.mark.unit
+def test_case3_recovery_holds_storage_lock_against_concurrent_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
+
+    retention = RetentionSettings(max_storage_bytes=1 << 30, min_free_space_bytes=0)
+    (tmp_path / "model").mkdir(parents=True)
+    (tmp_path / "model" / "model.safetensors").write_bytes(b"0" * 4096)
+    args = worker_args(tmp_path, no_save_optim=False, megatron_lora_rank=0)
+    other_args = worker_args(tmp_path, no_save_optim=False, megatron_lora_rank=0)
+    storage = CheckpointStorage(
+        retention,
+        hf_template=args.save_hf,
+        megatron_root=args.save,
+        source_hf=args.hf_checkpoint,
+        measure=_allocated_bytes,
+        disk_usage=lambda path: SimpleNamespace(total=1 << 40, free=1 << 40),
+        saves_optimizer=True,
+    )
+    stack = Stack(tmp_path, storage=storage, start_rollout_id=1, megatron_lora_rank=0)
+    export_started = threading.Event()
+    allow_export_finish = threading.Event()
+    preflight_done = threading.Event()
+    errors: list[BaseException] = []
+    hf_dir, actor_dir = storage.pair_paths(0)
+    staging_dir = storage.hf_root / ".reef-staging-0"
+
+    try:
+        with storage.admit(rollout_id=0):
+            storage.begin_save("job-0", 0, reward=0.4, schedule_state=None)
+            actor_dir.mkdir(parents=True)
+            (actor_dir / "state").write_text("megatron", encoding="utf-8")
+            (storage.megatron_root / "latest_checkpointed_iteration.txt").write_text("0", encoding="utf-8")
+
+        original_export_hf = stack.group.export_hf
+
+        def slow_export_hf(rollout_id: int) -> None:
+            hf_dir.mkdir(parents=True, exist_ok=True)
+            (hf_dir / "partial.safetensors").write_bytes(b"partial")
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            (staging_dir / "staged").write_bytes(b"staged")
+            export_started.set()
+            assert allow_export_finish.wait(timeout=5.0)
+            original_export_hf(rollout_id)
+
+        monkeypatch.setattr(stack.group, "export_hf", slow_export_hf)
+
+        def run_recovery() -> None:
+            try:
+                stack.component.complete_recovered_rollout("job-0", 0, reward=0.4, schedule_state=None)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def run_preflight() -> None:
+            try:
+                prepare_checkpoint_storage(other_args, retention)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                preflight_done.set()
+
+        recovery_thread = threading.Thread(target=run_recovery)
+        preflight_thread = threading.Thread(target=run_preflight)
+        recovery_thread.start()
+        assert export_started.wait(timeout=5.0)
+
+        preflight_thread.start()
+        # Concurrent preflight must block on the storage lock rather than reconciling away in-progress dirs.
+        assert not preflight_done.wait(timeout=0.25)
+        assert (hf_dir / "partial.safetensors").is_file()
+        assert (staging_dir / "staged").is_file()
+
+        allow_export_finish.set()
+        recovery_thread.join(timeout=5.0)
+        preflight_thread.join(timeout=5.0)
+        assert not recovery_thread.is_alive()
+        assert not preflight_thread.is_alive()
+        assert preflight_done.is_set()
+        assert errors == []
+        assert storage.is_hf_export_complete(0)
+        assert storage.check_rollout_owner("job-0", 0)
+        assert not storage.intent_path.exists()
+    finally:
+        allow_export_finish.set()
+        stack.component.close()

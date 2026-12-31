@@ -781,7 +781,9 @@ def test_full_weight_save_writes_completion_marker_only_on_actor_rank_zero(
     output = tmp_path / "hf" / "7"
     output.mkdir(parents=True)
     stale_marker = output / HF_COMPLETE_MARKER
-    stale_marker.write_text('{"version": 1, "rollout_id": 6}', encoding="utf-8")
+    stale_marker.write_text(
+        json.dumps({"version": 1, "rollout_id": 6, "directory": str(output.resolve())}), encoding="utf-8"
+    )
 
     def base_save_model(self, rollout_id, force_sync=False):
         assert not stale_marker.exists() or not writes_marker

@@ -1072,3 +1072,126 @@ def test_symlinked_save_intent_and_hf_marker_fail_closed(tmp_path: Path) -> None
         (hf / checkpoint_storage.HF_COMPLETE_MARKER).symlink_to(tmp_path / "victim")
     with pytest.raises(CheckpointStorageError, match="missing or unsafe"):
         storage.validate_capacity()
+
+
+@pytest.mark.unit
+def test_hf_export_complete_rejects_marker_copied_from_another_directory(tmp_path: Path) -> None:
+    storage = _storage(tmp_path)
+    # Keep the marker in a separate directory so _source_estimate stays unchanged.
+    origin_hf = tmp_path / "origin-hf"
+    _write_bytes(origin_hf, 10)
+    checkpoint_storage.write_hf_export_marker(origin_hf, 0)
+    assert checkpoint_storage.hf_export_complete(origin_hf, 0)
+
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=0.5, schedule_state=None)
+        hf, actor = storage.pair_paths(0)
+        _write_bytes(actor, 10)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        _write_bytes(hf, 10)
+        (hf / checkpoint_storage.HF_COMPLETE_MARKER).write_text(
+            (origin_hf / checkpoint_storage.HF_COMPLETE_MARKER).read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+
+    assert not checkpoint_storage.hf_export_complete(hf, 0)
+    restarted = _storage(tmp_path)
+    assert not restarted.validate_capacity()["blocked"]
+    assert restarted.intent_path.exists()
+    assert not hf.exists()
+    assert actor.is_dir()
+
+    # A legacy marker with no directory field is also rejected rather than trusting a partial export.
+    _write_bytes(hf, 10)
+    durable_io.write_json(hf / checkpoint_storage.HF_COMPLETE_MARKER, {"version": 1, "rollout_id": 0})
+    assert not checkpoint_storage.hf_export_complete(hf, 0)
+
+
+@pytest.mark.unit
+def test_intent_case3_credits_committed_pending_assets_in_free_space(tmp_path: Path) -> None:
+    root = tmp_path / "checkpoints"
+    source_hf = tmp_path / "source-hf"
+    # Non-LoRA with optimizer state reserves 8 * source_hf = 1,000 bytes.
+    _write_bytes(source_hf, 125)
+
+    def make_storage(*, cap: int, free: int) -> CheckpointStorage:
+        return CheckpointStorage(
+            RetentionSettings(max_storage_bytes=cap, min_free_space_bytes=0),
+            hf_template=str(root / "hf" / "{rollout_id}"),
+            megatron_root=root / "megatron",
+            source_hf=source_hf,
+            measure=_logical_bytes,
+            disk_usage=lambda path: Usage(2000, 2000 - free, free),
+            saves_optimizer=True,
+        )
+
+    storage = make_storage(cap=1000, free=1000)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=0.5, schedule_state=None)
+        hf, actor = storage.pair_paths(0)
+        _write_bytes(actor, 800)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+
+    # Free-space floor still blocks when free space is below the remaining 200B reservation.
+    tight_short = make_storage(cap=1000, free=199).validate_capacity()
+    assert tight_short["blocked"]
+    assert "checkpoint reservation would violate the filesystem free-space floor" in tight_short["reasons"]
+
+    # Managed cap still enforces the full 1,000B reservation even with 800B already committed.
+    cap_short = make_storage(cap=999, free=200).validate_capacity()
+    assert cap_short["blocked"]
+    assert "protected checkpoints plus reservation exceed the managed storage cap" in cap_short["reasons"]
+
+    # 800B actor is already committed on disk, leaving 200B free to match the remaining 200B reservation.
+    restarted = make_storage(cap=1000, free=200)
+    plan = restarted.validate_capacity()
+    assert not plan["blocked"], plan
+    assert plan["reservation_bytes"] == 1000
+
+    # Writing the remaining 100B HF export and publishing succeeds.
+    _write_bytes(hf, 100)
+    checkpoint_storage.write_hf_export_marker(hf, 0)
+    restarted.finish_pending_save("job-0", 0, reward=0.5, schedule_state=None)
+    assert not restarted.intent_path.exists()
+    assert restarted.check_rollout_owner("job-0", 0)
+
+    # Verify the eviction budget credits committed pending assets without weakening the managed cap.
+    root2 = tmp_path / "checkpoints-bounds"
+    source_hf2 = tmp_path / "source-hf-2"
+    _write_bytes(source_hf2, 125)
+
+    def make_storage2(*, cap: int, free: int) -> CheckpointStorage:
+        return CheckpointStorage(
+            RetentionSettings(max_storage_bytes=cap, min_free_space_bytes=0),
+            hf_template=str(root2 / "hf" / "{rollout_id}"),
+            megatron_root=root2 / "megatron",
+            source_hf=source_hf2,
+            measure=_logical_bytes,
+            disk_usage=lambda path: Usage(4000, 4000 - free, free),
+            saves_optimizer=True,
+        )
+
+    storage2 = make_storage2(cap=3000, free=3000)
+    for rollout_id, reward in ((0, 0.1), (1, 0.2)):
+        with storage2.admit(rollout_id=rollout_id):
+            hf_i, actor_i = storage2.pair_paths(rollout_id)
+            _write_bytes(hf_i, 100)
+            checkpoint_storage.write_hf_export_marker(hf_i, rollout_id)
+            _write_bytes(actor_i, 400)
+            (actor_i.parent / checkpoint_storage.MEGATRON_TRACKER).write_text(str(rollout_id), encoding="utf-8")
+            storage2.complete("job-0", rollout_id, reward=reward)
+    kept_size = int(durable_io.read_json(storage2._record_path(1))["bytes"])
+    with storage2.admit(rollout_id=2):
+        storage2.begin_save("job-0", 2, reward=0.3, schedule_state=None)
+        _hf2, actor2 = storage2.pair_paths(2)
+        _write_bytes(actor2, 800)
+        (actor2.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("2", encoding="utf-8")
+
+    cap_short2 = make_storage2(cap=kept_size + 1000 - 1, free=200).validate_capacity()
+    assert cap_short2["blocked"]
+    assert "protected checkpoints plus reservation exceed the managed storage cap" in cap_short2["reasons"]
+
+    # budget = min(3000 - 1000, 200 + live_bytes - 200 - 0) = live_bytes, so unprotected rollout 0 is kept.
+    budget_ok = make_storage2(cap=3000, free=200).validate_capacity()
+    assert not budget_ok["blocked"], budget_ok
+    assert budget_ok["delete"] == []
