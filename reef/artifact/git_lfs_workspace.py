@@ -9,6 +9,7 @@ the file helpers of the work tree.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import logging
 import os
@@ -298,13 +299,23 @@ class GitWorkspace:
         write_fresh(self.clone_dir / ".gitattributes", LFS_ATTRIBUTES)
 
     def _prepare_index(self, name: str) -> tuple[Path, dict[str, str]]:
-        """Clear a temporary Git index and any stale ``.lock`` left by an interrupted publisher."""
+        """Clear a temporary Git index and any stale ``.lock`` when no other publisher holds the work-tree lock."""
         index = self.work_dir / name
         index.unlink(missing_ok=True)
         lock = index.with_name(f"{index.name}.lock")
         if lock.exists() or lock.is_symlink():
-            logger.warning("removing stale git index lock %s", lock)
-            lock.unlink(missing_ok=True)
+            guard_path = self.work_dir / ".reef-index.lock"
+            guard_fd = os.open(guard_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                try:
+                    fcntl.flock(guard_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    logger.warning("skipping git index lock %s because another publisher holds %s", lock, guard_path)
+                else:
+                    logger.warning("removing stale git index lock %s", lock)
+                    lock.unlink(missing_ok=True)
+            finally:
+                os.close(guard_fd)
         return index, {"GIT_INDEX_FILE": str(index)}
 
     def source_files(self, source: Path) -> tuple[str, ...]:

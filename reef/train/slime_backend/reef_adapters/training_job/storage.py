@@ -387,14 +387,33 @@ class CheckpointStorage:
         self._reclaim_interrupted_partials(complete)
         return complete, []
 
+    def _move_aside(self, path: Path, *, kind: str, rollout_id: int) -> Path:
+        """Move ``path`` into ``.reef-retention/interrupted/`` instead of permanently deleting it."""
+        quarantine = self.meta_root / "interrupted"
+        mkdir_durable(quarantine)
+        target = quarantine / f"{kind}-{rollout_id}"
+        attempt = 1
+        while target.exists() or target.is_symlink():
+            target = quarantine / f"{kind}-{rollout_id}-{attempt}"
+            attempt += 1
+        os.replace(path, target)
+        fsync_dir(path.parent)
+        fsync_dir(quarantine)
+        return target
+
     def _reclaim_interrupted_partials(self, complete: list[dict[str, Any]]) -> None:
-        """Remove unowned ``iter_XXXXXXX`` directories past Megatron's tracker left by an interrupted save."""
+        """Move aside unowned ``iter_XXXXXXX`` directories past Megatron's tracker left by an interrupted save.
+
+        When the tracker file is missing, nothing is moved aside so a damaged tracker never triggers bulk cleanup.
+        """
         known = {path for record in complete for path in self.asset_paths(int(record["rollout_id"]))}
         roots = [self.megatron_root] + ([self.critic_root] if self.critic_root is not None else [])
         for root in roots:
             if not root.exists():
                 continue
             tracker = latest_megatron_iteration(root)
+            if tracker is None:
+                continue
             for entry in sorted(root.iterdir()):
                 if entry.is_symlink() or not entry.is_dir():
                     continue
@@ -402,23 +421,24 @@ class CheckpointStorage:
                 if match is None or entry in known:
                     continue
                 iteration = int(match.group(1))
-                if tracker is not None and iteration <= tracker:
+                if iteration <= tracker:
                     continue
+                moved = self._move_aside(entry, kind=root.name, rollout_id=iteration)
                 logger.warning(
-                    "removing interrupted Megatron checkpoint %s (no COMPLETE record; tracker=%s)",
+                    "moved aside interrupted Megatron checkpoint %s to %s (no COMPLETE record; tracker=%s)",
                     entry,
+                    moved,
                     tracker,
                 )
-                shutil.rmtree(entry)
-                fsync_dir(root)
                 hf_path = Path(self.hf_template.format(rollout_id=iteration))
                 if not hf_path.is_symlink() and hf_path.is_dir() and hf_path not in known:
-                    logger.warning("removing interrupted HF checkpoint %s (no COMPLETE record)", hf_path)
-                    shutil.rmtree(hf_path)
-                    fsync_dir(hf_path.parent)
+                    moved_hf = self._move_aside(hf_path, kind=self.hf_root.name, rollout_id=iteration)
+                    logger.warning(
+                        "moved aside interrupted HF checkpoint %s to %s (no COMPLETE record)", hf_path, moved_hf
+                    )
 
     def _reclaim_unended_pairs(self, inventory: Inventory, active_rollouts: set[int]) -> Inventory:
-        """Reclaim checkpoint pairs newer than ``active_rollouts`` from a job killed before its end commit."""
+        """Move aside checkpoint pairs newer than ``active_rollouts`` from a job killed before its end commit."""
         if not active_rollouts:
             return inventory
         records, errors = inventory
@@ -430,12 +450,16 @@ class CheckpointStorage:
             return inventory
         kept = [record for record in records if int(record["rollout_id"]) <= loaded]
         for record in unended:
-            logger.warning(
-                "removing checkpoint pair for rollout %s from an unended job (loaded rollout %s)",
-                record["rollout_id"],
-                loaded,
-            )
-            self._delete(record)
+            rollout_id = int(record["rollout_id"])
+            for asset in self.asset_paths(rollout_id):
+                if asset.is_dir() and not asset.is_symlink():
+                    moved = self._move_aside(asset, kind=asset.parent.name, rollout_id=rollout_id)
+                    logger.warning(
+                        "moved aside unended job checkpoint %s to %s (loaded rollout %s)", asset, moved, loaded
+                    )
+            record_path = self._record_path(rollout_id)
+            if record_path.exists() and not record_path.is_symlink():
+                self._move_aside(record_path, kind="record", rollout_id=rollout_id)
         self._reset_trackers(loaded)
         return kept, errors
 

@@ -570,7 +570,7 @@ def test_preflight_refuses_a_storage_that_cannot_hold_the_next_checkpoint(tmp_pa
 
 
 @pytest.mark.unit
-def test_interrupted_megatron_iteration_past_tracker_is_removed_on_start(
+def test_interrupted_megatron_iteration_past_tracker_is_moved_aside_on_start(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     storage = _storage(tmp_path, cap=500)
@@ -586,11 +586,29 @@ def test_interrupted_megatron_iteration_past_tracker_is_removed_on_start(
     assert not plan["blocked"], plan
     assert not partial_megatron.exists()
     assert not partial_hf.exists()
-    assert "removing interrupted Megatron checkpoint" in caplog.text
+    quarantine = storage.meta_root / "interrupted"
+    assert (quarantine / "megatron-1").is_dir()
+    assert (quarantine / "hf-1").is_dir()
+    assert "moved aside interrupted Megatron checkpoint" in caplog.text
 
 
 @pytest.mark.unit
-def test_unended_job_pair_is_reclaimed_and_tracker_reset_when_loading_older_rollout(
+def test_missing_tracker_never_moves_aside_megatron_iterations(tmp_path: Path) -> None:
+    storage = _storage(tmp_path, cap=500)
+    _complete(storage, 0)
+    (storage.megatron_root / "latest_checkpointed_iteration.txt").unlink()
+    partial_megatron = storage.megatron_root / "iter_0000001"
+    _write_bytes(partial_megatron, 50)
+
+    plan = _storage(tmp_path, cap=500).validate_capacity(active_rollouts=set())
+
+    assert plan["blocked"]
+    assert partial_megatron.is_dir()
+    assert not (storage.meta_root / "interrupted").exists()
+
+
+@pytest.mark.unit
+def test_unended_job_pair_is_moved_aside_and_tracker_reset_when_loading_older_rollout(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     storage = _storage(tmp_path, cap=500)
@@ -607,5 +625,9 @@ def test_unended_job_pair_is_reclaimed_and_tracker_reset_when_loading_older_roll
         assert (constrained.megatron_root / "latest_checkpointed_iteration.txt").read_text(
             encoding="utf-8"
         ).strip() == "0"
-    assert "unended job" in caplog.text
+    quarantine = constrained.meta_root / "interrupted"
+    assert (quarantine / "megatron-1").is_dir()
+    assert (quarantine / "hf-1").is_dir()
+    assert (quarantine / "record-1").is_file()
+    assert "moved aside unended job checkpoint" in caplog.text
     assert "resetting" in caplog.text
