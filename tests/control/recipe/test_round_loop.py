@@ -932,10 +932,17 @@ def test_runs_stay_alive_when_their_rounds_wait_past_the_queued_expiry(
             loop.run_round()
 
         control_steps()
-        while len(ran) < 9:
+        for _ in range(100):
+            if len(ran) >= 9:
+                break
             if not worker.run_once():
                 control_steps()
+            for name in names:
+                with registry.lock_for(name):
+                    current = scenario_recipe_runs(registry.require(name)).read(runs[name].run_id)
+                assert current.state == "running", f"scenario {name} entered state {current.state}: {current.reason}"
 
+        assert len(ran) == 9, f"expected 9 completed rounds, got {len(ran)}"
         assert observed_short_queued_expiry, "the test did not wait past the queued token expiry"
         assert all(attempt == 1 for _, _, attempt in ran)
         assert {name: sum(1 for scenario, _, _ in ran if scenario == name) for name in names} == {
