@@ -14,6 +14,7 @@ import logging
 import math
 import tarfile
 import tempfile
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from io import BytesIO
@@ -291,6 +292,8 @@ class EvaluationWorkerPool:
         self.worker = worker
         self.executor: Executor | None = None
         self.lock = Lock()
+        #: Guards ``closed`` and ``executor`` without blocking on an active batch holding ``lock``.
+        self.state_lock = Lock()
         self.closed = False
 
     def run(self, task_runs: Sequence[TaskRun], models: ModelBindings) -> list[ScoredRun]:
@@ -309,24 +312,35 @@ class EvaluationWorkerPool:
         raised: a closed pool, an executor that does not start, and a submission that fails.
         """
         with self.lock:
-            if self.closed:
-                if self.executor is not None and self.executor.failure is not None:
-                    self.executor.check_health()
+            with self.state_lock:
+                closed = self.closed
+                executor = self.executor
+            if closed:
+                if executor is not None and executor.failure is not None:
+                    executor.check_health()
                 raise RuntimeError("evolution worker pool is closed")
             if not task_runs:
                 return BatchRuns(0, {}, None)
-            if self.executor is None:
+            if executor is None:
                 config = evaluation_executor_config(self.selection, self.requirements, self.worker)
                 try:
-                    self.executor = Executor.create(config)
+                    executor = Executor.create(config)
                 except BaseException:
-                    self.closed = True
+                    with self.state_lock:
+                        self.closed = True
                     raise
+                with self.state_lock:
+                    aborted = self.closed
+                    if not aborted:
+                        self.executor = executor
+                if aborted:
+                    executor.shutdown()
+                    raise RuntimeError("evolution worker pool is closed")
             pending = []
             try:
                 for index, task_run in enumerate(task_runs):
                     pending.append(
-                        self.executor.rpc(
+                        executor.rpc(
                             index % self.requirements.workers,
                             "run",
                             args=(task_run, models),
@@ -335,8 +349,9 @@ class EvaluationWorkerPool:
                     )
             except BaseException:
                 # A partial submission cannot be run again safely, so the pool retires.
-                self.closed = True
-                self.executor.shutdown()
+                with self.state_lock:
+                    self.closed = True
+                executor.shutdown()
                 raise
             finished: dict[int, ScoredRun] = {}
             first_error: Exception | None = None
@@ -349,9 +364,14 @@ class EvaluationWorkerPool:
                             first_error = exc
             except BaseException:
                 # An error that is no ``Exception``, such as an interrupt, retires the pool.
-                self.closed = True
-                self.executor.shutdown()
+                with self.state_lock:
+                    self.closed = True
+                executor.shutdown()
                 raise
+            with self.state_lock:
+                closed = self.closed
+            if closed:
+                raise RuntimeError("evolution worker pool is closed")
             return BatchRuns(len(pending), finished, first_error)
 
     def can_run(self) -> bool:
@@ -360,19 +380,36 @@ class EvaluationWorkerPool:
         The pool never restarts a failed worker, so its owner replaces it: ``HarnessTrainingComponent.backend_for``
         builds a new backend, with a new pool, for the next job.
         """
-        with self.lock:
+        with self.state_lock:
             if self.closed:
                 return False
             executor = self.executor
             return executor is None or executor.failure is None
 
-    def close(self) -> None:
-        with self.lock:
+    def cancel(self) -> None:
+        """Retire the pool without waiting for an active batch holding ``self.lock``.
+
+        Shuts down the executor on a daemon thread so cancellation never blocks on ``self.lock`` or on an
+        in-process worker thread that is still finishing a cancelled task.
+        """
+        with self.state_lock:
             if self.closed:
                 return
             self.closed = True
-            if self.executor is not None:
-                self.executor.shutdown()
+            executor = self.executor
+        if executor is not None:
+            threading.Thread(
+                target=executor.shutdown,
+                name="reef-eval-pool-cancel",
+                daemon=True,
+            ).start()
+
+    def close(self) -> None:
+        with self.state_lock:
+            self.closed = True
+            executor = self.executor
+        if executor is not None:
+            executor.shutdown()
 
 
 def evaluation_selection(

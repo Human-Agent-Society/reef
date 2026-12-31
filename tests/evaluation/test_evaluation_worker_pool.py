@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -121,6 +122,48 @@ def test_unused_pool_close_does_not_launch_workers():
     assert pool.executor is None
     with pytest.raises(RuntimeError, match="closed"):
         pool.run([("never", 0)], None)
+
+
+class BlockingWorker:
+    """Blocks in ``run`` until ``release`` is set so cancellation runs while ``run_batch`` holds the pool lock."""
+
+    def __init__(self, entered: threading.Event, release: threading.Event) -> None:
+        self.entered = entered
+        self.release = release
+
+    def run(self, task_run: object, models: object) -> str:
+        self.entered.set()
+        self.release.wait(15.0)
+        return "done"
+
+
+def test_pool_cancel_aborts_active_batch_without_deadlocking():
+    entered = threading.Event()
+    release = threading.Event()
+    selection, requirements = evaluation_selection(Scorer(), ExecutorSettings("uni", workers=1))
+    pool = EvaluationWorkerPool(selection, requirements, WorkerSpec(BlockingWorker, args=(entered, release)))
+    errors: list[BaseException] = []
+
+    def run_active() -> None:
+        try:
+            pool.run_batch(["one"], None)
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run_active, daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(5.0)
+        started = time.monotonic()
+        pool.cancel()
+        assert time.monotonic() - started < 2.0
+        assert not pool.can_run()
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], RuntimeError) and "closed" in str(errors[0])
+    finally:
+        release.set()
+        pool.close()
 
 
 class IsolationScorer(TaskScorer):
