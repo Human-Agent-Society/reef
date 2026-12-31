@@ -56,6 +56,15 @@ class ServedModels(ABC):
     def changed_sequence(self) -> int:
         """The number of changes so far; it increases at each write, removal and stop change."""
 
+    @abstractmethod
+    def begin_request(self, scenario: str, served: ServedArtifact, *, require_artifact: bool = True) -> str | None:
+        """Register before withdrawal, or return None for a stale binding. Harness-only snapshots can
+        change while the same URL and model serve the evaluation (``require_artifact=False``)."""
+
+    @abstractmethod
+    def end_request(self, request_id: str) -> None:
+        """Release a call after its upstream response closes. Registration never changes the route sequence."""
+
 
 class ServedModelsWriter(ServedModels):
     """Writes of routes and scheduled stops, with the lease of the operation's owner.
@@ -87,6 +96,10 @@ class ServedModelsWriter(ServedModels):
     @abstractmethod
     def due_stops(self, now: float) -> tuple[ScheduledStop, ...]:
         """The scheduled stops with ``stop_after <= now``, oldest first."""
+
+    @abstractmethod
+    def has_requests(self, served: ServedArtifact) -> bool:
+        """Whether any inference replica holds this URL and model, across scenarios and artifact aliases."""
 
     def is_referenced(self, served: ServedArtifact) -> bool:
         """Whether any published route uses ``served``'s engine URL and model name."""

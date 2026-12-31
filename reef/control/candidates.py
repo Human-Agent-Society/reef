@@ -7,7 +7,8 @@ verifier trajectory of a rollout as an item of the scenario owner's data store.
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from threading import Lock
 
@@ -49,7 +50,8 @@ class ScenarioCandidates(CandidateArtifacts):
         with self.lock:
             self.evaluation_data_known.pop(scenario, None)
 
-    def serving_runtime(self, scenario: str, served: ServedArtifact) -> InferenceRuntime:
+    @contextmanager
+    def serving_runtime(self, scenario: str, served: ServedArtifact) -> Iterator[InferenceRuntime]:
         """The runtime of ``scenario``, which serves the model of ``served`` now (``CandidateArtifacts``).
 
         ``served`` is a route of ``scenario`` still when one of its routes, active or beside, has the same URL and
@@ -59,11 +61,23 @@ class ScenarioCandidates(CandidateArtifacts):
             runtime, has_weights = current.runtime, current.components.loaded_component is not None
         if runtime is None:
             raise ReefError(f"scenario {scenario!r} has no runtime")
+        handler = runtime.handler_for(served.url)
+        if handler is not None and handler.tracks_requests:
+            # One rollout can make several calls through its loopback endpoint.
+            request_id = self.served_models.begin_request(scenario, served, require_artifact=has_weights)
+            if request_id is None:
+                raise ReefError(f"scenario {scenario!r} no longer serves the model that this evaluation started with")
+            try:
+                yield runtime
+            finally:
+                self.served_models.end_request(request_id)
+            return
         for route in self.served_models.read_scenario(scenario).values():
             if (route.url, route.model_name) == (served.url, served.model_name) and (
                 not has_weights or route.artifact_id == served.artifact_id
             ):
-                return runtime
+                yield runtime
+                return
         raise ReefError(f"scenario {scenario!r} no longer serves the model that this evaluation started with")
 
     def candidate(self, scenario: str, artifact_id: str, component: str | None) -> tuple[InferenceRuntime, Artifact]:

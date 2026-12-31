@@ -158,7 +158,8 @@ class CandidateArtifacts(ABC):
         return nullcontext()
 
     @abstractmethod
-    def serving_runtime(self, scenario: str, served: ServedArtifact) -> InferenceRuntime: ...
+    def serving_runtime(self, scenario: str, served: ServedArtifact) -> AbstractContextManager[InferenceRuntime]:
+        """Hold the scenario's published runtime for the lifetime of the rollout endpoint."""
 
     @abstractmethod
     def candidate(
@@ -251,28 +252,30 @@ class LocalCandidateEndpoints(CandidateEndpoints):
         artifact = None
         if rollout.served is not None:
             # The calls go to the model that the scenario serves, also those of a harness artifact.
-            runtime = self.artifacts.serving_runtime(rollout.scenario, rollout.served)
+            held = self.artifacts.serving_runtime(rollout.scenario, rollout.served)
         elif rollout.artifact_id is not None:
             runtime, artifact = self.artifacts.candidate(rollout.scenario, rollout.artifact_id, rollout.component)
+            held = nullcontext(runtime)
         else:
             raise ValueError("a rollout without a model has no candidate to open")
         # Each rollout is its own conversation, also when the tasks of an evaluation start with the same messages.
         session_key = f"evaluation:{rollout.evaluation_id}:{rollout.task_index}:{rollout.repeat}"
-        endpoint = ArtifactEndpoint(
-            runtime,
-            artifact,
-            served,
-            log_probs=rollout.log_probs,
-            cooldowns=self.cooldowns,
-            session_key=session_key,
-            serving_config=rollout.serving_config,
-        )
-        host = self.ensure_shared_host()
-        endpoint_id, url = host.register(endpoint)
-        try:
-            yield CandidateEndpoint(url, None)
-        finally:
-            host.unregister(endpoint_id)
+        with held as runtime:
+            endpoint = ArtifactEndpoint(
+                runtime,
+                artifact,
+                served,
+                log_probs=rollout.log_probs,
+                cooldowns=self.cooldowns,
+                session_key=session_key,
+                serving_config=rollout.serving_config,
+            )
+            host = self.ensure_shared_host()
+            endpoint_id, url = host.register(endpoint)
+            try:
+                yield CandidateEndpoint(url, None)
+            finally:
+                host.unregister(endpoint_id)
 
     def add_call(self, rollout: EvaluationRollout, call: EvaluationCall) -> None:
         self.artifacts.add_evaluation_call(rollout.scenario, rollout.evaluation_id, rollout.artifact_id, call)

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import uuid
 from collections.abc import Collection, Mapping, Sequence
 from typing import cast
 
@@ -31,7 +32,7 @@ from reef.core.work.inference import (
     serving_serial_key,
 )
 from reef.core.work.queue import WorkItem
-from reef.protocol.base import JsonValue, canonical_json, require_text
+from reef.protocol.base import JsonValue, ReefError, canonical_json, require_text
 from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModelsWriter, ServingRequests
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import SERVED_SEQUENCE, SequenceCounter
@@ -62,6 +63,54 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
         self.lease = lease
         self.database = work.database
         self.tables = self.database.tables
+
+    def begin_request(self, scenario: str, served: ServedArtifact, *, require_artifact: bool = True) -> str | None:
+        table = self.tables.served_model
+        binding = (
+            select(table.c.name)
+            .where(
+                table.c.scenario == scenario,
+                table.c.url == served.url,
+                table.c.model_name == served.model_name,
+            )
+            .limit(1)
+        )
+        if require_artifact:
+            binding = binding.where(table.c.artifact_id == served.artifact_id)
+        # PostgreSQL's shared row lock orders admission against withdrawal (DELETE). SQLite
+        # serializes writes. Neither holds a connection during inference.
+        with self.database.connection(write=True) as connection:
+            locked = binding.with_for_update(read=True)
+            row = connection.execute(locked).first()
+            if row is None and self.database.locks_rows:
+                # PostgreSQL can wait for a DELETE and miss the replacement row inserted by the same
+                # publication. Lock the replacement on a fresh snapshot before refusing the call.
+                row = connection.execute(locked).first()
+            if row is None:
+                return None
+            request_id = uuid.uuid4().hex
+            connection.execute(
+                insert(self.tables.serving_request).values(id=request_id, url=served.url, model_name=served.model_name)
+            )
+            return request_id
+
+    def end_request(self, request_id: str) -> None:
+        table = self.tables.serving_request
+        try:
+            with self.database.connection(write=True) as connection:
+                connection.execute(delete(table).where(table.c.id == request_id))
+        except (SQLAlchemyError, ReefError, OSError):
+            # A failed cleanup must not turn a completed request or evaluation into a retry.
+            logger.warning("Could not release an inference call. The stop deadline still applies.")
+
+    def has_requests(self, served: ServedArtifact) -> bool:
+        table = self.tables.serving_request
+        with self.database.read() as connection:
+            return bool(
+                connection.scalar(
+                    select(exists().where(table.c.url == served.url, table.c.model_name == served.model_name))
+                )
+            )
 
     def request_in(self, connection: Connection, scenario: str) -> WorkItem | None:
         table = self.tables.work_item
@@ -330,6 +379,19 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
                 ).rowcount
                 if deleted:
                     served_counter.next()
+                    # A crashed replica can leave a call behind until the normal stop deadline.
+                    # Never clear calls on an endpoint that has since been published again.
+                    routes = self.tables.served_model
+                    calls = self.tables.serving_request
+                    stops = self.tables.scheduled_stop
+                    connection.execute(
+                        delete(calls).where(
+                            calls.c.url == stop.served.url,
+                            calls.c.model_name == stop.served.model_name,
+                            ~exists().where(routes.c.url == calls.c.url, routes.c.model_name == calls.c.model_name),
+                            ~exists().where(stops.c.url == calls.c.url, stops.c.model_name == calls.c.model_name),
+                        )
+                    )
                 return self.work.finish_item(connection, counter, held, moment, EmptyMessage().to_json())
 
     def checked_owner(self, connection: Connection, owner: WorkItem, worker_id: str, now: float) -> None:

@@ -64,7 +64,7 @@ from reef.inference.lifecycle import RuntimeLifecycle
 from reef.inference.null import NullInferenceRuntime
 from reef.inference.serving import FullWeightServingRuntime, OpenedEngines
 from reef.inference.startup import StartupFailedError, StartupStoppedError, redeploying, report_startup, stopping
-from reef.inference.types import InferenceOwnerLostError, RuntimeContractError
+from reef.inference.types import InferenceOwnerLostError, InferenceStream, RuntimeContractError
 from reef.protocol.base import MessageError
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.store import open_coordination
@@ -1556,6 +1556,147 @@ def stop_all_serving(control, worker, runtime):
     [served] = set(control.coordination.served_models.read_scenario("math").values())
     assert control.serving.set_served("math", {}) == {"served": {}}
     return artifact_id, served
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("tracked,enabled", [(True, True), (False, False), (True, False), (False, True)])
+def test_only_an_idle_tracked_endpoint_stops_before_its_deadline(startup, monkeypatch, tracked, enabled):
+    control, worker, runtime, _ = startup
+    runtime.handler.tracks_requests = tracked
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: enabled)
+    _, served = stop_all_serving(control, worker, runtime)
+    routes = control.coordination.served_models
+    [pending] = routes.due_stops(float("inf"))
+    assert pending.stop_after > worker.queue.current_time()
+    early = tracked and enabled
+    assert worker.run_once() is early
+    assert runtime.stops == ([served] if early else [])
+    assert routes.due_stops(float("inf")) == (() if early else (pending,))
+
+
+@pytest.mark.unit
+def test_a_queued_early_stop_rechecks_the_owners_policy(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    runtime.handler.tracks_requests = True
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
+    _, served = stop_all_serving(control, worker, runtime)
+    routes = control.coordination.served_models
+    now = worker.queue.current_time()
+    stop = ScheduledStop(served, now + 2)
+    routes.schedule_stop(stop, control_lease_number=control.lifecycle.publisher.lease_number)
+    monkeypatch.setattr(worker.queue.database, "current_time", lambda: now)
+    with monkeypatch.context() as no_take:
+        no_take.setattr(worker.queue, "take", lambda *args, **kwargs: None)
+        assert not worker.run_once()
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: False)
+    assert worker.run_once() and not runtime.stops
+    assert routes.due_stops(float("inf")) == (stop,)
+    assert not worker.run_once()
+    monkeypatch.setattr(worker.queue.database, "current_time", lambda: stop.stop_after)
+    assert worker.run_once() and runtime.stops == [served]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fails", [True, False])
+def test_tracking_covers_a_call_until_its_answer_or_failure(startup, monkeypatch, fails):
+    control, worker, runtime, app = startup
+    runtime.handler.tracks_requests = True
+    monkeypatch.setattr(Answer, "tracks_requests", True)
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
+    routes = control.coordination.served_models
+    control.lifecycle.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    served = routes.read(ScenarioModel("math"))
+    original = Answer.inference
+
+    async def answer(self, artifact, path, payload):
+        assert routes.has_requests(served)
+        control.serving.set_served("math", {})
+        assert not worker.run_once() and not runtime.stops
+        if fails:
+            raise TimeoutError
+        return await original(self, artifact, path, payload)
+
+    monkeypatch.setattr(Answer, "inference", answer)
+
+    async def run():
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/v1/chat/completions", headers={"x-reef-scenario": "math"}, json=CHAT)
+            assert response.status == (504 if fails else 200)
+
+    asyncio.run(run())
+    assert not routes.has_requests(served)
+    assert worker.run_once() and runtime.stops == [served]
+
+
+@pytest.mark.unit
+def test_withdrawal_waits_for_the_last_stream_across_replicas(startup, monkeypatch):
+    control, worker, runtime, app = startup
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
+    runtime.handler.tracks_requests = True
+    monkeypatch.setattr(Answer, "tracks_requests", True)
+    routes = control.coordination.served_models
+    control.lifecycle.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    served = routes.read(ScenarioModel("math"))
+
+    async def run():
+        closing, finish = asyncio.Event(), asyncio.Event()
+
+        async def stream(self, artifact, path, payload):
+            async def chunks():
+                yield b'data: {"choices":[{"index":0,"delta":{"content":"yes"},"finish_reason":"stop"}]}\n\n'
+                yield b"data: [DONE]\n\n"
+
+            async def close():
+                closing.set()
+                await finish.wait()
+
+            return InferenceStream(
+                status=200, headers={"Content-Type": "text/event-stream"}, chunks=chunks(), close=close
+            )
+
+        monkeypatch.setattr(Answer, "inference_stream", stream)
+        async with TestClient(TestServer(app)) as client, asyncio.timeout(15):
+            other = routes.begin_request("math", served)
+            request = asyncio.ensure_future(
+                client.post("/v1/chat/completions", headers={"x-reef-scenario": "math"}, json={**CHAT, "stream": True})
+            )
+            await closing.wait()
+            control.serving.set_served("math", {})
+            assert routes.begin_request("math", served) is None
+            routes.end_request(other)
+            assert routes.has_requests(served)
+            assert not worker.run_once() and not runtime.stops
+            finish.set()
+            response = await request
+            assert response.status == 200
+            await response.read()
+        assert not routes.has_requests(served)
+
+    asyncio.run(run())
+    assert worker.run_once() and runtime.stops == [served]
+
+
+@pytest.mark.unit
+def test_lost_replica_registration_expires_at_the_existing_stop_deadline(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
+    runtime.handler.tracks_requests = True
+    control.lifecycle.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    routes = control.coordination.served_models
+    served = routes.read(ScenarioModel("math"))
+    assert routes.begin_request("math", served)
+    control.serving.set_served("math", {})
+    assert not worker.run_once()
+    [stop] = routes.due_stops(float("inf"))
+    monkeypatch.setattr(worker.queue, "current_time", lambda: stop.stop_after)
+    assert worker.run_once() and runtime.stops == [served]
+    assert not routes.has_requests(served)
 
 
 @pytest.mark.unit

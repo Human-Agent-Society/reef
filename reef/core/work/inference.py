@@ -42,8 +42,8 @@ from reef.protocol.base import JsonValue, MessageError, ReefError, require_text
 
 #: The name of a scenario's active artifact in ``ScenarioModel``.
 ACTIVE = "active"
-#: The seconds an inference replica caches ``served_models`` at most. Control keeps a replaced value serving at
-#: least this long, so that a replica that read it before the change still reaches it.
+#: Seconds of route cache allowance before a stop. Handlers that register calls instead recheck the
+#: binding against the shared store before sending, even on a cache hit.
 CACHE_SECONDS = 5.0
 
 

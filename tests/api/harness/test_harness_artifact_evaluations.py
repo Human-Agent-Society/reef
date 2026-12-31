@@ -297,6 +297,7 @@ def test_a_rollout_starts_only_while_the_scenario_serves_the_model_of_its_evalua
     dispatcher_stack, tmp_path: Path, evaluated: str, change: str
 ) -> None:
     runtime = ProviderRuntime()
+    runtime.handler.tracks_requests = True
     live = LiveObjects(runtime=runtime, harness=HarnessFacts(get_adapter("pi")))
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=live))
     is_harness = evaluated == "harness_artifact"
@@ -325,6 +326,8 @@ def test_a_rollout_starts_only_while_the_scenario_serves_the_model_of_its_evalua
             assert await asyncio.to_thread(lab.called.wait, 30)
 
             # The route changes while the first rollout runs. The provider still answers each call.
+            held = served_models.read_scenario("s")["active"]
+            assert served_models.has_requests(held)
             if change == "withdrawn":
                 updated = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"served": {}})
                 assert updated.status == 200, await updated.text()
@@ -335,8 +338,10 @@ def test_a_rollout_starts_only_while_the_scenario_serves_the_model_of_its_evalua
                     wait_until,
                     lambda: {row.artifact_id for row in served_models.read_scenario("s").values()} == {candidate},
                 )
+            assert served_models.has_requests(held)
             lab.resume.set()
             answer = await finished(client, (await response.json())["evaluation_id"])
+            assert not served_models.has_requests(held)
             items = dispatcher.coordination.work_queue.items(
                 EVALUATIONS_QUEUE, scenario="s", kind=EVALUATION_ROLLOUT_KIND
             )
@@ -377,10 +382,11 @@ def test_a_route_with_weights_is_the_one_of_its_artifact() -> None:
         routes.update(rows)
         current.components.loaded_component = loaded
         if serves:
-            assert candidates.serving_runtime("s", served) is runtime
+            with candidates.serving_runtime("s", served) as held:
+                assert held is runtime
         else:
-            with pytest.raises(ReefError, match="no longer serves the model"):
-                candidates.serving_runtime("s", served)
+            with pytest.raises(ReefError, match="no longer serves the model"), candidates.serving_runtime("s", served):
+                pytest.fail("a withdrawn endpoint was admitted")
 
 
 @pytest.mark.integration
