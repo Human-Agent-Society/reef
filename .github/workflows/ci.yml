@@ -153,7 +153,7 @@ jobs:
     name: ${{ matrix.suite }} tests (${{ matrix.python-version }})
     # Nested bubblewrap jails require the verified Ubuntu 24.04 runner configuration.
     runs-on: ${{ matrix.suite == 'sandbox' && 'ubuntu-24.04' || 'blacksmith-8vcpu-ubuntu-2404' }}
-    # Allow the generated source cases time to run.
+    # The source matrix includes generated cases, full history and the serial retired suite.
     timeout-minutes: ${{ matrix.suite == 'source' && 20 || 10 }}
     services:
       postgres:
@@ -187,7 +187,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The source job also runs contracts against pinned, retired implementations.
+          fetch-depth: 0
           persist-credentials: false
+      - name: Set up Node.js for the retired harness tests
+        if: matrix.suite == 'source'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
       - run: git submodule update --init third_party/reef-client
       # bubblewrap so the sandbox executor's live tests run here rather than
       # skip: the nested tool jail is only ever proven on a host that has it.
@@ -322,13 +329,43 @@ jobs:
             selection=(-m sandbox -n 0)
           else
             test_paths=(tests)
-            selection=(-m "not sandbox" -n 8 --dist worksteal)
+            selection=(-m "not sandbox" -n 8 --dist worksteal --junitxml=source.xml)
           fi
           python -m pytest "${test_paths[@]}" "${selection[@]}" --cov --cov-report= --cov-fail-under=0
         env:
           SUITE: ${{ matrix.suite }}
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_SYSTEM: /dev/null
+      - name: Verify the regression inventory and replay retired contracts
+        if: matrix.suite == 'source'
+        run: |
+          python -m pytest verification/retired --junitxml=retired.xml
+          python verification/history.py --full --junit source.xml --junit retired.xml
+        env:
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_SYSTEM: /dev/null
+      - name: Run offline SDK contracts and reject missing or skipped cases
+        if: matrix.suite == 'source'
+        env:
+          HF_HUB_OFFLINE: "1"
+          WANDB_MODE: offline
+          TOKENIZERS_PARALLELISM: "false"
+        run: |
+          # Reuse the CPU Torch installation. Keep these extras out of the base and wheel checks.
+          uv pip install --system --python python -r pyproject.toml --extra e2b --extra modal --extra wandb \
+            --extra tinker "transformers==5.12.1" "peft==0.20.0"
+          modules=(
+            tests/observability/test_wandb_tracking.py
+            tests/sandbox/test_task_environment.py
+            tests/spindle_backend/test_spindle_full.py
+            tests/tinker_backend/test_tinker_client.py
+            tests/core/test_prompt_encoding.py
+            tests/slime_backend/test_slime_dataset_jobs.py
+            tests/slime_backend/test_megatron_lora.py
+            tests/inference/engines/vllm/test_vllm_chat_capture.py
+          )
+          python -m pytest -n 0 "${modules[@]}" --junitxml=optional.xml
+          python verification/history.py --required-report optional.xml --modules "${modules[@]}"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.suite == 'source' && github.event_name == 'push' && steps.rewrite-cache.outputs.cache-hit != 'true'
         with:

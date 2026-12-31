@@ -1,0 +1,100 @@
+# Regression properties and invariant checks
+
+Run commands from the repository root in the development environment described in
+[Development](../docs/contributing/development.rst). Use a full clone for the history index.
+Install the updated dev extra for Hypothesis and Z3. The CPU test job in
+[CI](../.github/workflows/ci.yml) gives the commands for the pinned client, training runtime,
+CPU Torch, E2B, OpenTelemetry and other optional dependencies. Check the skip count when
+comparing results across machines.
+
+Run `verification/quickstart "$(mktemp -d)/reef"` for the CLI journey and saved HTTP output.
+
+## Regression suite
+
+Set `REEF_TEST_POSTGRES_URL` to a disposable PostgreSQL database. From a full checkout
+with the CPU dependencies and Node 22 installed, run the linked tests and finite checks.
+
+```bash
+source .venv/bin/activate
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null CI=1
+python verification/history.py --nodes > /tmp/reef-nodes
+python -m pytest $(grep '^tests/' /tmp/reef-nodes) tests/core/test_transition_proofs.py \
+  tests/core/test_state_invariants.py tests/harness/test_harness_invariants.py \
+  tests/train/test_training_invariants.py -n 4 --junitxml=/tmp/reef-source.xml
+python -m pytest verification/retired --junitxml=/tmp/reef-retired.xml
+python verification/history.py --full --junit /tmp/reef-source.xml --junit /tmp/reef-retired.xml
+(cd docs/site && npm ci && npm run check:docs && npm run build && npm run test:site)
+```
+
+For the site, set `CHROME_BIN` to a local Chrome or Chromium executable or install the
+Playwright browser with `./node_modules/.bin/playwright-core install --only-shell chromium`.
+The build requires GitHub statistics or a complete local cache.
+
+Preserve a minimized example with `@example`. Place `# Fixes: 123456789` above the first
+decorator or use `// Fixes: 123456789` above a Node test. Separate multiple prefixes with
+a comma and a space. The hook checks adjacency and test shape. The full check requires
+all fix titles through the audited revision, rejects unknown or ambiguous links and checks
+the reported Python and Node results for skips, failures and missing tests. The Python check also
+requires all top-level tests in `test_*_invariants.py` and `test_*_proofs.py`. CI reruns the offline
+SDK modules after installing the optional dependencies and requires each module to run without skips. Retired tests execute
+selected source from fixed Git revisions, sometimes with substituted dependencies.
+They preserve old behavior separately from tests of the live package.
+
+## Proof boundaries
+
+[Transition proofs](../tests/core/test_transition_proofs.py) check satisfiable preconditions
+and ask Z3 for a violation of the joint postcondition. A model, an unknown result or a timeout
+fails the check. Each model is an atomic transition with mathematical integers. The tests in
+the right column compare Reef behavior with concrete expectations.
+
+| Model | Claim and assumptions | Concrete checks under tests/ |
+| --- | --- | --- |
+| Rollout packing | Positive limits and non-negative input counts preserve capacity. Only a newly opened singleton can be oversized. | train/test_step_scheduling.py |
+| Remainder policy | Given a whole-step prefix and a Euclidean remainder, dropping the tail preserves at least one full step and precisely the prefix before shuffling. | train/test_training_invariants.py |
+| Scenario append | An accepted append advances one slot. Replays and conflicts leave the prior prefix intact. Payload identity follows the store's equivalence relation. | control/test_commit_properties.py |
+| Retry admission | Every ready or blocked item is accounted for. A cap decrease cannot increase existing excess. | control/test_evaluation_properties.py |
+| Worker return | Returning a claim leaves the failed-attempt count unchanged. Capacity deferrals are a subset of returns. | storage/test_work_queue_properties.py |
+| Log rebasing | A fitting prefix and at most one terminal marker stay within the limit after removing a previous marker. | execution/test_attempt_properties.py |
+| Flush retries | Each forced transient failure on one batch strictly decreases its remaining budget. | execution/test_attempt_properties.py |
+| Activation | Two successful auto-activations of known commit numbers on one component choose the same maximum in either order. Manual restore is outside the model. | control/test_evaluation_properties.py |
+| Worker exit | Under the worker lock, a retiring worker leaves a successor alone and can restart only for a registered scenario. | control/test_worker_lifetime_properties.py |
+| Minimum scored count | With a reachable, monotone scored-share threshold, each search step retains the first qualifying count and shrinks the interval. | evaluation/test_numeric_properties.py |
+| Tool announcements | For path-independent matches, the earliest path for each prefix stays optimal under skip and take transitions. | inference/test_chat_stream.py |
+
+[Validator checks](../tests/core/test_state_invariants.py) enumerate 320 work-state tuples and
+256 operation tuples through the real constructors with all remaining fields fixed. Changes
+to the state or operation alphabets require updating these tables. No proof here establishes
+a refinement from all Python executions to a model, distributed liveness or database isolation.
+
+## Review and replay
+
+```bash
+python verification/history.py --ref HEAD /tmp/reef-history.tsv
+python verification/contracts.py /tmp/reef-contracts.tsv
+REEF_COMMIT=73321efe8 python verification/replay.py /tmp/reef-history.tsv 13871
+REEF_SAMPLE=1 python verification/replay.py /tmp/reef-history.tsv 13871 -n 4
+```
+
+The history index uses the selected revision for the Git log and the current checkout for
+test names and explicit property links. A unique surviving test name from a patch or hunk
+header is a replay lead. Check the original diff before attributing coverage. Tests may have
+moved, changed purpose or disappeared. The replay plugin sets the hash seed, shuffles the
+selected items, omits smoke files and filters out sandbox-marked cases. The sample option
+chooses one name per eligible commit before deduplication and parametrization. Omit both
+environment variables to run every surviving lead from the three candidate categories.
+This can take as long as a large portion of the original suite.
+
+The contracts inventory scans tracked Python under `reef/` and `recipes/`. It lists explicit
+assertions, immediate rejection branches and selected docstring sentences. Read each entry in
+context. Several entries may correspond to one rule, while a cross-module assumption may have
+no matching sentence or guard.
+
+## Additional finite checks
+
+The harness suite enumerates directory edits and head notification transitions. The
+training suite enumerates turn ownership and batching configurations. The OpenAI relay
+suite compares 16,000 stream and completion pairs with an independent subsequence
+search. On a normal finish with valid final objects, complete announcements must survive
+in order. Reusable fragments keep their IDs when they can extend that ordered prefix.
+New calls follow all announced indices. Request text parts use the same line breaks
+in serving and training. Generated reply fragments retain their sampled text.
