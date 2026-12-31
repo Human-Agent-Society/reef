@@ -615,11 +615,12 @@ def test_retry_reclaims_abandoned_staging_file_before_publication(tmp_path: Path
     out_dir.mkdir()
     export_id = "data_export:killed-before-link"
     archive = tmp_path / "export.tar.gz"
-    write_sample_archive(archive, export_id=export_id)
+    write_sample_archive(archive, export_id=export_id, payload=os.urandom(8192))
     target = out_dir / "export.tar.gz"
     stale = export_staging_path(out_dir, export_id)
     assert len(stale.name.encode("utf-8")) == 49
-    stale.write_bytes(b"partial bytes from killed worker")
+    # Simulate a kill after the global PAX header reached disk but before publication completed.
+    stale.write_bytes(archive.read_bytes()[:-1])
 
     assert writer.write_export(target.as_uri(), archive) is None
     assert target.read_bytes() == archive.read_bytes()
@@ -661,10 +662,10 @@ def test_retry_does_not_touch_active_locked_staging_file_and_cleans_unlocked_on_
     out_dir.mkdir()
     export_id = "data_export:concurrent"
     archive = tmp_path / "export.tar.gz"
-    write_sample_archive(archive, export_id=export_id)
+    write_sample_archive(archive, export_id=export_id, payload=os.urandom(8192))
     target = out_dir / "export.tar.gz"
     active = export_staging_path(out_dir, export_id)
-    active_bytes = b"in-flight bytes owned by active worker"
+    active_bytes = archive.read_bytes()[:-1]
     active.write_bytes(active_bytes)
 
     fd = os.open(active, os.O_RDWR)
@@ -687,8 +688,141 @@ def test_retry_does_not_touch_active_locked_staging_file_and_cleans_unlocked_on_
     finally:
         os.close(fd)
 
-    # Once the lock is released, a retry reclaims the abandoned staging file.
+    # Once the lock is released, a retry reclaims the abandoned owned staging file.
     retained = writer.write_export(target.as_uri(), archive)
     assert retained is not None
     assert not active.exists()
     assert leftover_temp_files(out_dir) == []
+
+
+def test_flock_enolck_falls_back_in_open_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fcntl
+
+    writer = FileWriter()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    export_id = "data_export:nfs-enolck"
+    archive = tmp_path / "export.tar.gz"
+    write_sample_archive(archive, export_id=export_id)
+    target = out_dir / "export.tar.gz"
+    stale = export_staging_path(out_dir, export_id)
+    stale_bytes = archive.read_bytes()
+    stale.write_bytes(stale_bytes)
+
+    flock_calls = 0
+
+    def raise_enolck(fd: int, operation: int) -> None:
+        nonlocal flock_calls
+        flock_calls += 1
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", raise_enolck)
+
+    assert writer.write_export(target.as_uri(), archive) is None
+    assert flock_calls >= 2
+    assert target.read_bytes() == archive.read_bytes()
+    assert stale.read_bytes() == stale_bytes
+
+    # Retained-export retry also invokes cleanup_deterministic_staging and tolerates ENOLCK.
+    before_retry = flock_calls
+    retained = writer.write_export(target.as_uri(), archive)
+    assert retained is not None
+    assert flock_calls >= before_retry + 2
+    assert target.read_bytes() == archive.read_bytes()
+    assert stale.read_bytes() == stale_bytes
+    assert leftover_temp_files(out_dir) == [stale]
+
+
+def test_locked_staging_file_is_read_via_fd_without_reopening_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import reef.control.operations.data_transfer as data_transfer
+
+    writer = FileWriter()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    export_id = "data_export:cifs-mandatory-lock"
+    archive = tmp_path / "export.tar.gz"
+    write_sample_archive(archive, export_id=export_id, payload=b'{"id":"t1"}\n{"id":"t2"}\n')
+    staging = export_staging_path(out_dir, export_id)
+
+    real_open_regular_file = data_transfer.open_regular_file
+    real_path_open = Path.open
+
+    def deny_staging_open_regular(path: Path) -> Any:
+        if path == staging:
+            raise PermissionError(errno.EACCES, "Permission denied by mandatory lock")
+        return real_open_regular_file(path)
+
+    def deny_staging_path_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if self == staging:
+            raise PermissionError(errno.EACCES, "Permission denied by mandatory lock")
+        return real_path_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(data_transfer, "open_regular_file", deny_staging_open_regular)
+    monkeypatch.setattr(Path, "open", deny_staging_path_open)
+
+    # Idempotent retry reads expected staging metadata through staging_fd rather than reopening staging.
+    retained_target = out_dir / "retained.tar.gz"
+    write_sample_archive(retained_target, export_id=export_id, payload=b'{"id":"t1"}\n')
+    retained_bytes = retained_target.read_bytes()
+    retained = writer.write_export(retained_target.as_uri(), archive)
+    assert retained is not None
+    assert retained.items == 1
+    assert retained.size_bytes == len(retained_bytes)
+    assert retained_target.read_bytes() == retained_bytes
+    assert leftover_temp_files(out_dir) == []
+
+    # Copy fallback without hard links copies staging bytes through staging_fd rather than reopening staging.
+    def no_hard_links(src: object, dst: object) -> None:
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    monkeypatch.setattr(os, "link", no_hard_links)
+    fallback_target = out_dir / "fallback.tar.gz"
+    assert writer.write_export(fallback_target.as_uri(), archive) is None
+    assert fallback_target.read_bytes() == archive.read_bytes()
+    assert leftover_temp_files(out_dir) == []
+
+
+@pytest.mark.parametrize("foreign_case", ["export_b", "empty", "raw_bytes", "hard_linked_export_b"])
+def test_foreign_files_at_staging_path_are_preserved(tmp_path: Path, foreign_case: str) -> None:
+    import reef.control.operations.data_transfer as data_transfer
+
+    writer = FileWriter()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    export_a = "data_export:owner-a"
+    export_b = "data_export:owner-b"
+    archive_a = tmp_path / "a.tar.gz"
+    archive_b = tmp_path / "b.tar.gz"
+    write_sample_archive(archive_a, export_id=export_a, payload=b'{"id":"a"}\n')
+    write_sample_archive(archive_b, export_id=export_b, payload=b'{"id":"b"}\n')
+
+    staging_a = export_staging_path(out_dir, export_a)
+    other_link = out_dir / "b-link.tar.gz"
+    if foreign_case == "export_b":
+        assert writer.write_export(staging_a.as_uri(), archive_b) is None
+    elif foreign_case == "empty":
+        staging_a.write_bytes(b"")
+    elif foreign_case == "raw_bytes":
+        staging_a.write_bytes(b"unrelated destination bytes")
+    elif foreign_case == "hard_linked_export_b":
+        assert writer.write_export(other_link.as_uri(), archive_b) is None
+        os.link(other_link, staging_a)
+
+    foreign_inode = staging_a.stat().st_ino
+    foreign_bytes = staging_a.read_bytes()
+
+    target_a = out_dir / "a.tar.gz"
+    assert writer.write_export(target_a.as_uri(), archive_a) is None
+    assert target_a.read_bytes() == archive_a.read_bytes()
+    assert staging_a.exists()
+    assert staging_a.stat().st_ino == foreign_inode
+    assert staging_a.read_bytes() == foreign_bytes
+
+    # Direct cleanup_deterministic_staging must also leave unowned files intact.
+    data_transfer.cleanup_deterministic_staging(out_dir, export_a)
+    assert staging_a.exists()
+    assert staging_a.stat().st_ino == foreign_inode
+    assert staging_a.read_bytes() == foreign_bytes
+    assert leftover_temp_files(out_dir) == [staging_a]

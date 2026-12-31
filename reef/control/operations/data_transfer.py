@@ -92,7 +92,7 @@ HARD_LINK_UNSUPPORTED = frozenset(
     }
 )
 #: ``fcntl.flock`` error codes indicating advisory file locks are unavailable on this filesystem.
-FLOCK_UNSUPPORTED = frozenset({errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EINVAL})
+FLOCK_UNSUPPORTED = frozenset({errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EINVAL, errno.ENOLCK})
 
 
 def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
@@ -378,6 +378,50 @@ def count_non_empty_lines(stream: IO[bytes]) -> int:
     return count
 
 
+def export_archive_info_from_stream(handle: IO[bytes]) -> tuple[str, int, int] | None:
+    """Return ``(export_id, item_count, byte_size)`` for an open complete tar.gz regular-file stream, or None."""
+    try:
+        byte_size = os.fstat(handle.fileno()).st_size
+        with gzip.GzipFile(fileobj=handle, mode="rb") as raw, tarfile.open(fileobj=raw, mode="r:") as tar:
+            export_id = tar.pax_headers.get(EXPORT_HEADER)
+            if not export_id:
+                return None
+            item_count: int | None = None
+            # Stream through every member and drain the gzip trailer so truncated files never match.
+            for member in tar:
+                if member.name == "manifest.jsonl":
+                    if not member.isfile() or item_count is not None:
+                        return None
+                    extracted = tar.extractfile(member)
+                    if extracted is None:
+                        return None
+                    with extracted:
+                        item_count = count_non_empty_lines(extracted)
+                elif member.isfile():
+                    extracted = tar.extractfile(member)
+                    if extracted is not None:
+                        with extracted:
+                            while extracted.read(1024 * 1024):
+                                pass
+            while raw.read(1024 * 1024):
+                pass
+    except (OSError, EOFError, zlib.error, tarfile.TarError):
+        return None
+    if item_count is None:
+        return None
+    return export_id, item_count, byte_size
+
+
+def export_archive_info_from_fd(fd: int) -> tuple[str, int, int] | None:
+    """Return ``(export_id, item_count, byte_size)`` by rewinding and reading ``fd`` without closing it."""
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            return export_archive_info_from_stream(handle)
+    except OSError:
+        return None
+
+
 def export_archive_info(path: Path) -> tuple[str, int, int] | None:
     """Return ``(export_id, item_count, byte_size)`` for the complete tar.gz regular file at ``path``, or None.
 
@@ -386,51 +430,44 @@ def export_archive_info(path: Path) -> tuple[str, int, int] | None:
     """
     try:
         handle = open_regular_file(path)
-        if handle is None:
-            return None
-        with handle:
-            byte_size = os.fstat(handle.fileno()).st_size
-            with gzip.GzipFile(fileobj=handle, mode="rb") as raw, tarfile.open(fileobj=raw, mode="r:") as tar:
-                export_id = tar.pax_headers.get(EXPORT_HEADER)
-                if not export_id:
-                    return None
-                item_count: int | None = None
-                # Stream through every member and drain the gzip trailer so truncated files never match.
-                for member in tar:
-                    if member.name == "manifest.jsonl":
-                        if not member.isfile() or item_count is not None:
-                            return None
-                        extracted = tar.extractfile(member)
-                        if extracted is None:
-                            return None
-                        with extracted:
-                            item_count = count_non_empty_lines(extracted)
-                    elif member.isfile():
-                        extracted = tar.extractfile(member)
-                        if extracted is not None:
-                            with extracted:
-                                while extracted.read(1024 * 1024):
-                                    pass
-                while raw.read(1024 * 1024):
-                    pass
+    except OSError:
+        return None
+    if handle is None:
+        return None
+    with handle:
+        return export_archive_info_from_stream(handle)
+
+
+def export_archive_header_id_from_stream(handle: IO[bytes]) -> str | None:
+    """Return the non-empty ``REEF.export`` global PAX header from an open stream without draining its body."""
+    try:
+        with gzip.GzipFile(fileobj=handle, mode="rb") as raw, tarfile.open(fileobj=raw, mode="r:") as tar:
+            export_id = tar.pax_headers.get(EXPORT_HEADER)
+            return export_id or None
     except (OSError, EOFError, zlib.error, tarfile.TarError):
         return None
-    if item_count is None:
+
+
+def export_archive_header_id_from_fd(fd: int) -> str | None:
+    """Return the non-empty ``REEF.export`` global PAX header by rewinding and reading ``fd`` without closing it."""
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            return export_archive_header_id_from_stream(handle)
+    except OSError:
         return None
-    return export_id, item_count, byte_size
 
 
 def export_archive_header_id(path: Path) -> str | None:
     """Return the non-empty ``REEF.export`` global PAX header of ``path`` without draining its body, or None."""
     try:
         handle = open_regular_file(path)
-        if handle is None:
-            return None
-        with handle, gzip.GzipFile(fileobj=handle, mode="rb") as raw, tarfile.open(fileobj=raw, mode="r:") as tar:
-            export_id = tar.pax_headers.get(EXPORT_HEADER)
-            return export_id or None
-    except (OSError, EOFError, zlib.error, tarfile.TarError):
+    except OSError:
         return None
+    if handle is None:
+        return None
+    with handle:
+        return export_archive_header_id_from_stream(handle)
 
 
 def export_staging_path(directory: Path, export_id: str) -> Path:
@@ -451,7 +488,7 @@ def unlink_if_same_file(path: Path, fd_stat: os.stat_result) -> None:
 
 def create_staging_file(directory: Path) -> tuple[Path, int]:
     """Create a uniquely named staging file in ``directory`` respecting process umask and directory default ACLs."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
     if sys.platform == "win32":
         flags |= os.O_BINARY
     else:
@@ -466,12 +503,14 @@ def create_staging_file(directory: Path) -> tuple[Path, int]:
 
 
 def open_staging_file(directory: Path, export_id: str | None) -> tuple[Path, int, bool]:
-    """Open a staging file in ``directory``, reclaiming an abandoned deterministic file for ``export_id`` if safe.
+    """Open a staging file in ``directory``, reclaiming an abandoned deterministic file for ``export_id`` if owned.
 
-    Returns ``(path, fd, locked_deterministic)``. On POSIX, when ``export_id`` is non-empty, locks the deterministic
-    staging path with a non-blocking exclusive ``fcntl.flock`` and unlinks (never truncates) an inode with
-    ``st_nlink != 1`` so a stale hard link to a published target cannot wipe the target. Falls back to a unique
-    UUID staging file when ``export_id`` is absent, on Windows, or when locking is contended or unsupported.
+    Returns ``(path, fd, locked_deterministic)``. On POSIX, when ``export_id`` is non-empty, creates the deterministic
+    staging path exclusively or opens an existing regular file at that path, locks it with a non-blocking exclusive
+    ``fcntl.flock``, and establishes ownership via its ``REEF.export`` PAX header before truncating or unlinking
+    (never truncating an inode with ``st_nlink != 1``). Existing files whose ownership by ``export_id`` is not
+    established are left untouched. Falls back to a unique UUID staging file when ``export_id`` is absent, on
+    Windows, when ownership cannot be established, or when locking is contended or unsupported.
     """
     if not export_id or sys.platform == "win32":
         path, fd = create_staging_file(directory)
@@ -479,20 +518,35 @@ def open_staging_file(directory: Path, export_id: str | None) -> tuple[Path, int
     import fcntl
 
     staging = export_staging_path(directory, export_id)
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    create_flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    open_flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     for _ in range(16):
+        created = False
         try:
-            fd = os.open(staging, flags, 0o666)
+            fd = os.open(staging, create_flags, 0o666)
+            created = True
+        except FileExistsError:
+            try:
+                fd = os.open(staging, open_flags)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR, errno.ENXIO, errno.EACCES, errno.EPERM):
+                    path, fallback_fd = create_staging_file(directory)
+                    return path, fallback_fd, False
+                raise
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR, errno.ENXIO):
                 path, fallback_fd = create_staging_file(directory)
                 return path, fallback_fd, False
             raise
         keep_open = False
+        remove_created = created
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                remove_created = False
                 path, fallback_fd = create_staging_file(directory)
                 return path, fallback_fd, False
             except OSError as exc:
@@ -507,15 +561,29 @@ def open_staging_file(directory: Path, export_id: str | None) -> tuple[Path, int
             try:
                 path_stat = os.lstat(staging)
             except FileNotFoundError:
+                remove_created = False
                 continue
             if not stat.S_ISREG(path_stat.st_mode) or (path_stat.st_dev, path_stat.st_ino) != (
                 fd_stat.st_dev,
                 fd_stat.st_ino,
             ):
+                remove_created = False
                 continue
+            if created:
+                if fd_stat.st_nlink != 1:
+                    remove_created = False
+                    path, fallback_fd = create_staging_file(directory)
+                    return path, fallback_fd, False
+                os.lseek(fd, 0, os.SEEK_SET)
+                keep_open = True
+                remove_created = False
+                return staging, fd, True
+            if export_archive_header_id_from_fd(fd) != export_id:
+                path, fallback_fd = create_staging_file(directory)
+                return path, fallback_fd, False
             if fd_stat.st_nlink != 1:
-                # Stale staging path is still hard-linked (for example to a published target); never truncate it.
-                staging.unlink(missing_ok=True)
+                # Owned stale staging path is still hard-linked (for example to a published target); never truncate it.
+                unlink_if_same_file(staging, fd_stat)
                 continue
             os.ftruncate(fd, 0)
             os.lseek(fd, 0, os.SEEK_SET)
@@ -523,13 +591,17 @@ def open_staging_file(directory: Path, export_id: str | None) -> tuple[Path, int
             return staging, fd, True
         finally:
             if not keep_open:
-                os.close(fd)
+                try:
+                    if remove_created:
+                        unlink_if_same_file(staging, os.fstat(fd))
+                finally:
+                    os.close(fd)
     path, fallback_fd = create_staging_file(directory)
     return path, fallback_fd, False
 
 
 def cleanup_deterministic_staging(directory: Path, export_id: str) -> None:
-    """Remove an abandoned unlocked deterministic staging file for ``export_id`` if still a regular file."""
+    """Remove an abandoned unlocked deterministic staging file only if its ``REEF.export`` matches ``export_id``."""
     if sys.platform == "win32":
         return
     import fcntl
@@ -538,7 +610,16 @@ def cleanup_deterministic_staging(directory: Path, export_id: str) -> None:
     try:
         fd = os.open(staging, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError as exc:
-        if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.ENXIO, errno.EOPNOTSUPP):
+        if exc.errno in (
+            errno.ENOENT,
+            errno.ELOOP,
+            errno.ENOTDIR,
+            errno.EISDIR,
+            errno.ENXIO,
+            errno.EOPNOTSUPP,
+            errno.EACCES,
+            errno.EPERM,
+        ):
             return
         raise
     try:
@@ -553,6 +634,8 @@ def cleanup_deterministic_staging(directory: Path, export_id: str) -> None:
         fd_stat = os.fstat(fd)
         if not stat.S_ISREG(fd_stat.st_mode):
             return
+        if export_archive_header_id_from_fd(fd) != export_id:
+            return
         unlink_if_same_file(staging, fd_stat)
     finally:
         os.close(fd)
@@ -565,8 +648,8 @@ def copy_and_sync(source: IO[bytes], destination: IO[bytes]) -> None:
     os.fsync(destination.fileno())
 
 
-def retained_export(temporary: Path, target: Path) -> ExportResult | None:
-    expected = export_archive_info(temporary)
+def retained_export(staging_fd: int, target: Path) -> ExportResult | None:
+    expected = export_archive_info_from_fd(staging_fd)
     if expected is None:
         return None
     existing = export_archive_info(target)
@@ -597,20 +680,22 @@ def sync_regular_file(path: Path) -> None:
         os.close(descriptor)
 
 
-def publish_exclusive_copy(temporary: Path, target: Path) -> ExportResult | None:
-    """Publish ``temporary`` to ``target`` via exclusive create + copy + fsync when hard links are unsupported."""
+def publish_exclusive_copy(staging_fd: int, target: Path) -> ExportResult | None:
+    """Publish ``staging_fd`` to ``target`` via exclusive create + copy + fsync when hard links are unsupported."""
     try:
         written = target.open("xb")
     except FileExistsError:
-        retained = retained_export(temporary, target)
+        retained = retained_export(staging_fd, target)
         if retained is not None:
             sync_regular_file(target)
             fsync_dir(target.parent)
             return retained
         raise
     try:
-        with written, temporary.open("rb") as source:
-            copy_and_sync(source, written)
+        with written:
+            os.lseek(staging_fd, 0, os.SEEK_SET)
+            with os.fdopen(staging_fd, "rb", closefd=False) as source:
+                copy_and_sync(source, written)
     except BaseException:
         target.unlink(missing_ok=True)
         raise
@@ -625,9 +710,11 @@ class FileWriter(ArchiveWriter):
     the process umask and directory default ACLs), fsyncs it, and publishes it with ``os.link`` so a failed write
     leaves no partial target behind. When ``archive`` carries a non-empty ``REEF.export`` PAX header on POSIX, it
     uses a deterministic name guarded by a non-blocking exclusive ``fcntl.flock`` so retries reclaim staging files
-    left by killed attempts without touching an active attempt's file (and unlink rather than truncate an inode
-    with ``st_nlink != 1`` so a stale hard link cannot wipe a published target). Otherwise, or when locking is
-    contended or unsupported, it uses a unique UUID staging name.
+    left by killed attempts only after establishing matching ``REEF.export`` ownership (unlinking rather than
+    truncating an inode with ``st_nlink != 1`` so a stale hard link cannot wipe a published target, and leaving
+    unowned or locked files untouched). Reads of the staged bytes go through the locked descriptor itself rather
+    than reopening the path, so mandatory ``flock`` locks (such as CIFS SMB locks) do not block retries or the
+    copy fallback. Otherwise, or when locking is contended or unsupported, it uses a unique UUID staging name.
 
     If ``os.link`` reports that hard links are unsupported (``EOPNOTSUPP``, ``ENOTSUP``, ``EPERM``, ``EXDEV``,
     ``EMLINK``, ``ENOSYS``, or ``EINVAL``), it falls back to exclusive creation (``open("xb")``), copying, fsyncing
@@ -669,7 +756,7 @@ class FileWriter(ArchiveWriter):
             try:
                 os.link(temporary, target)
             except FileExistsError:
-                retained = retained_export(temporary, target)
+                retained = retained_export(staging_fd, target)
                 if retained is not None:
                     sync_regular_file(target)
                     fsync_dir(target.parent)
@@ -679,7 +766,7 @@ class FileWriter(ArchiveWriter):
             except OSError as exc:
                 if exc.errno not in HARD_LINK_UNSUPPORTED:
                     raise
-                result = publish_exclusive_copy(temporary, target)
+                result = publish_exclusive_copy(staging_fd, target)
             else:
                 fsync_dir(target.parent)
             if export_id and not locked_deterministic:
