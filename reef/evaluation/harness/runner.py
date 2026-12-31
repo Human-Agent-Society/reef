@@ -337,6 +337,14 @@ class EvaluationWorkerPool:
                     batch_scope.request_stop()
                     raise RuntimeError("evolution worker pool is closed")
                 self.active_scope = batch_scope
+
+            def stop_batch(active_executor: Executor) -> None:
+                batch_scope.request_stop()
+                try:
+                    active_executor.shutdown()
+                finally:
+                    batch_scope.wait_closed()
+
             scope_token = CURRENT_PROCESS_SCOPE.set(batch_scope)
             try:
                 if executor is None:
@@ -346,14 +354,15 @@ class EvaluationWorkerPool:
                     except BaseException:
                         with self.state_lock:
                             self.closed = True
+                        batch_scope.request_stop()
+                        batch_scope.wait_closed()
                         raise
                     with self.state_lock:
                         aborted = self.closed
                         if not aborted:
                             self.executor = executor
                     if aborted:
-                        batch_scope.request_stop()
-                        executor.shutdown()
+                        stop_batch(executor)
                         raise RuntimeError("evolution worker pool is closed")
                 pending = []
                 try:
@@ -370,8 +379,7 @@ class EvaluationWorkerPool:
                     # A partial submission cannot be run again safely, so the pool retires.
                     with self.state_lock:
                         self.closed = True
-                    batch_scope.request_stop()
-                    executor.shutdown()
+                    stop_batch(executor)
                     raise
                 finished: dict[int, ScoredRun] = {}
                 first_error: Exception | None = None
@@ -386,8 +394,7 @@ class EvaluationWorkerPool:
                     # An error that is no ``Exception``, such as an interrupt, retires the pool.
                     with self.state_lock:
                         self.closed = True
-                    batch_scope.request_stop()
-                    executor.shutdown()
+                    stop_batch(executor)
                     raise
                 with self.state_lock:
                     closed = self.closed
