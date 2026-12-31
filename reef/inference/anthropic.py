@@ -375,10 +375,12 @@ def matched_stop_sequence(original_request: Mapping[str, Any], choice: Mapping[s
     """Return the requested stop sequence that ended ``choice``, or None.
 
     Reads SGLang's ``meta_info.finish_reason.matched`` and vLLM's ``meta_info.stop_reason`` only when ``choice``
-    stopped normally (``finish_reason == "stop"``), and keeps the match only when it is one of
-    ``original_request["stop_sequences"]``.
+    stopped normally (``finish_reason`` is ``"stop"``, or ``"tool_calls"`` for a reply whose tool call was parsed),
+    and keeps the match only when it is one of ``original_request["stop_sequences"]``. A tool-call reply keeps
+    ``stop_reason: "tool_use"`` and still names the matched sequence, so its record shows that the model never
+    sampled the end-of-turn token.
     """
-    if choice.get("finish_reason") != "stop":
+    if choice.get("finish_reason") not in ("stop", "tool_calls"):
         return None
     stop_sequences = original_request.get("stop_sequences")
     if not isinstance(stop_sequences, Sequence) or isinstance(stop_sequences, (str, bytes)):

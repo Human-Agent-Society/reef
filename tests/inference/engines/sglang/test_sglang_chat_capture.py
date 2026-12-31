@@ -2527,7 +2527,7 @@ def test_sglang_anthropic_reports_matched_stop_sequence_buffered_and_streamed(
 
 
 @pytest.mark.unit
-def test_sglang_anthropic_tool_use_takes_precedence_over_matched_stop_sequence() -> None:
+def test_sglang_anthropic_tool_use_keeps_the_matched_stop_sequence() -> None:
     class FakeToolParser:
         def has_tool_call(self, text: str) -> bool:
             return True
@@ -2575,16 +2575,16 @@ def test_sglang_anthropic_tool_use_takes_precedence_over_matched_stop_sequence()
             }
             buffered = await backend.inference(live_artifact(), "/v1/messages", dict(payload))
             assert buffered["stop_reason"] == "tool_use"
-            assert buffered["stop_sequence"] is None
+            assert buffered["stop_sequence"] == "END"
 
             stream = await backend.inference_stream(live_artifact(), "/v1/messages", {**payload, "stream": True})
             frames = [frame async for frame in stream.chunks]
             (delta,) = [event["delta"] for event in stream_events(frames) if event.get("type") == "message_delta"]
             assert delta["stop_reason"] == "tool_use"
-            assert delta["stop_sequence"] is None
+            assert delta["stop_sequence"] == "END"
             assert stream.record_response is not None
             assert stream.record_response["stop_reason"] == "tool_use"
-            assert stream.record_response["stop_sequence"] is None
+            assert stream.record_response["stop_sequence"] == "END"
 
     asyncio.run(run())
 

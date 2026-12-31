@@ -555,6 +555,32 @@ class EndOfTurnTemplate(CharTemplate):
                     }
                 ]
             },
+            "stop_sequence",
+            "END",
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "tool_calls",
+                        "stop_reason": "\nObservation:",
+                    }
+                ]
+            },
+            "stop_sequence",
+            "\nObservation:",
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "tool_calls",
+                        "meta_info": {"finish_reason": {"type": "stop", "matched": 151645}},
+                    }
+                ]
+            },
             "tool_calls",
             None,
         ),
@@ -581,7 +607,9 @@ class EndOfTurnTemplate(CharTemplate):
         "vllm-meta-stop-string",
         "vllm-direct-stop-string",
         "empty-stop-string",
-        "tool-calls-precedence",
+        "sglang-tool-calls-stop-string",
+        "vllm-direct-tool-calls-stop-string",
+        "tool-calls-eos-id",
         "meta-abort-blocks-stop-reason",
     ],
 )
@@ -657,6 +685,28 @@ def test_matched_stop_string_and_response_finish_reason(
             },
             False,
         ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "a"},
+                        "finish_reason": "tool_calls",
+                        "meta_info": {"finish_reason": {"type": "stop", "matched": "\nObservation:"}},
+                    }
+                ]
+            },
+            False,
+        ),
+        (
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "a"}],
+                "stop_reason": "tool_use",
+                "stop_sequence": "\nObservation:",
+            },
+            False,
+        ),
     ],
     ids=[
         "eos-stop-trains",
@@ -665,6 +715,8 @@ def test_matched_stop_string_and_response_finish_reason(
         "vllm-meta-stop-string-excluded",
         "vllm-direct-stop-string-excluded",
         "anthropic-stop-sequence-excluded",
+        "tool-calls-stop-string-excluded",
+        "anthropic-tool-use-stop-sequence-excluded",
     ],
 )
 def test_stop_string_reply_does_not_train_unsampled_eot(response: dict[str, Any], trains: bool) -> None:

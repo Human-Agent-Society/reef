@@ -93,6 +93,11 @@ CASES = {
     "chat tool calls": (chat("tool_calls"), True),
     "chat tool calls with matched stop": (
         chat("tool_calls", meta_info={"finish_reason": {"type": "stop", "matched": "END"}}),
+        False,
+    ),
+    "chat tool calls with direct stop string": (chat("tool_calls", stop_reason="\nObservation:"), False),
+    "chat tool calls with eos token id": (
+        chat("tool_calls", meta_info={"finish_reason": {"type": "stop", "matched": 151645}}),
         True,
     ),
     "chat without a reason": (chat(None), True),
@@ -105,6 +110,8 @@ CASES = {
     ),
     "message end": (message("end_turn"), True),
     "message stop sequence": (message("stop_sequence"), False),
+    "message tool use with stop sequence": ({**message("tool_use"), "stop_sequence": "\nObservation:"}, False),
+    "message tool use": ({**message("tool_use"), "stop_sequence": None}, True),
     "message limit": (message("max_tokens"), False),
     "message window": (message("model_context_window_exceeded"), False),
     "message refusal": (message("refusal"), False),
