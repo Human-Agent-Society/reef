@@ -3,11 +3,13 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { linesOf, repositoryPath } from "./check-input.mjs";
+
 const docsRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const repoRoot = resolve(docsRoot, "..");
 
 function read(path) {
-  return readFileSync(resolve(repoRoot, path), "utf8").replace(/\r\n/g, "\n");
+  return linesOf(readFileSync(resolve(repoRoot, path), "utf8"));
 }
 
 const configSource = read("recipes/basic/examples/arithmetic/serve-sglang.yaml");
@@ -199,7 +201,7 @@ const repositoryFiles = new Set(
     encoding: "utf8",
   }).split("\0").filter(Boolean),
 );
-const terminologyCheckPath = relative(repoRoot, fileURLToPath(import.meta.url)).replaceAll("\\", "/");
+const terminologyCheckPath = repositoryPath(relative(repoRoot, fileURLToPath(import.meta.url)));
 for (const path of repositoryFiles) {
   // This file defines the rejected spellings. Dependency lockfiles describe
   // external packages whose names are outside Reef's control.
@@ -208,16 +210,22 @@ for (const path of repositoryFiles) {
   if (!existsSync(absolutePath) || !statSync(absolutePath).isFile()) continue;
   const contents = readFileSync(absolutePath);
   if (contents.includes(0)) continue;
-  const lines = terminologySource(path, contents.toString("utf8").replace(/\r\n/g, "\n")).split("\n");
+  failures.push(...wordingFailures(path, contents.toString("utf8")));
+}
+
+export function wordingFailures(path, source) {
+  const problems = [];
+  const lines = terminologySource(path, linesOf(source)).split("\n");
   for (const [name, pattern] of simplifiedTerminology) {
     if (pattern.test(path)) {
-      failures.push(`${path} uses unclear terminology ${name} in its filename`);
+      problems.push(`${path} uses unclear terminology ${name} in its filename`);
     }
     const line = lines.findIndex((text) => pattern.test(text));
     if (line !== -1) {
-      failures.push(`${path}:${line + 1} uses unclear terminology ${name}`);
+      problems.push(`${path}:${line + 1} uses unclear terminology ${name}`);
     }
   }
+  return problems;
 }
 
 const glossarySource = read("docs/reference/glossary.rst");

@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = REPO_ROOT / "docker/Dockerfile.reef"
@@ -87,3 +89,87 @@ def test_build_verifies_ray_dashboard_agent_and_startup() -> None:
     assert stop_pos != -1, f"ray stop must run after ray start in: {step}"
     cleanup_pos = step.find("&& rm -rf /tmp/ray", stop_pos)
     assert cleanup_pos != -1, f"rm -rf /tmp/ray must run after ray stop in: {step}"
+
+
+# Fixes: 09284c0ea
+@pytest.mark.unit
+@settings(max_examples=16, deadline=None)
+@given(
+    st.sets(
+        st.sampled_from(
+            [
+                "opentelemetry-api",
+                "opentelemetry-sdk",
+                "opentelemetry-exporter-otlp",
+                "opentelemetry-semantic-conventions",
+                "other-opentelemetry-sdk",
+                "ray",
+            ]
+        )
+    ),
+    st.integers(0, 4),
+)
+@example({"opentelemetry-api", "opentelemetry-sdk", "ray"}, 0)
+@example({"other-opentelemetry-sdk"}, 2)
+def test_telemetry_upgrade_and_ray_probe_follow_the_installed_packages_and_exit_status(packages, failure):
+    """Run the build steps with pip, Python, Ray and cleanup recorded instead of changing the host."""
+    import shutil
+    import subprocess
+    from tempfile import TemporaryDirectory
+
+    steps = run_instructions(DOCKERFILE.read_text())
+    [install] = [s for s in steps if "pip install" in s and " -e ." in s]
+    [verify] = [s for s in steps if "ray.dashboard.agent" in s]
+    # Only awk needs a real executable. The other commands are shell functions, and PATH is empty.
+    harness = r"""
+    pip() {
+        if [ "$1" = list ]; then printf '%s' "$FREEZE"
+        elif [ "$1" = install ]; then printf '%s|%s\n' "$PIP_CONSTRAINT" "$*"
+        fi
+    }
+    awk() { "$AWK" "$@"; }
+    trace() {
+        n=$((n+1))
+        printf '%s\n' "$*"
+        [ "$n" -ne "$FAIL" ]
+    }
+    python() { trace python "$@"; }
+    ray() { trace ray "$@"; }
+    rm() { trace cleanup "$@"; }
+    n=0
+    """
+    with TemporaryDirectory() as directory:
+        run = subprocess.run(
+            ["/bin/sh", "-c", harness + install + " && " + verify],
+            cwd=directory,
+            env={
+                "PATH": directory,
+                "AWK": shutil.which("awk"),
+                "PIP_CONSTRAINT": "constraints.txt",
+                "FREEZE": "".join(f"{name}==1.2.3\n" for name in sorted(packages)),
+                "FAIL": str(failure),
+            },
+            text=True,
+            capture_output=True,
+        )
+    runtime, editable, *observed = run.stdout.splitlines()
+    assert runtime.startswith("|install ")
+    constraints, command = editable.split("|")
+    assert constraints == "constraints.txt"
+    telemetry = sorted(name for name in packages if name.startswith("opentelemetry-"))
+    assert command.split() == [
+        "install",
+        "--no-cache-dir",
+        *(["--upgrade"] if telemetry else []),
+        "-e",
+        ".",
+        *telemetry,
+    ]
+    expected = [
+        "python -c import ray.dashboard.agent, opentelemetry.sdk.metrics._internal.instrument",
+        "ray start --head --num-cpus=1 --num-gpus=0 --disable-usage-stats",
+        "ray stop",
+        "cleanup -rf /tmp/ray",
+    ]
+    assert observed == expected[: failure or len(expected)]
+    assert (run.returncode == 0) == (failure == 0), run.stderr

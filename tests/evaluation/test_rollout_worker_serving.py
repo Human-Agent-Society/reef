@@ -11,10 +11,13 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import cast
 from unittest.mock import Mock
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 from tests.support.polling import wait_until
 from tests.support.rollout_worker import (
@@ -419,54 +422,71 @@ def test_a_stopping_worker_requeues_or_finishes_the_rollouts_that_it_runs(
     assert worker.cancel_timer is None and (timer is None or not timer.is_alive())
 
 
+# Fixes: 3c740c1e7
 @pytest.mark.unit
+@settings(max_examples=3, deadline=None)
+@given(st.integers(3, 6), st.integers(2, 5))
+@example(3, 2)
 def test_a_stopping_worker_keeps_the_rollout_that_finishes_in_time_and_gives_back_the_one_that_runs_at_the_cutoff(
-    tmp_path, monkeypatch
-):
-    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
-    # Each rollout has one attempt: a stop that counted as an attempt would leave it none.
-    queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 1})
-    in_time, at_cutoff, fresh = held_rollout(0, "in-time"), held_rollout(1, "at-cutoff"), held_rollout(2, "fresh")
-    add_rollout(queue, in_time)
-    add_rollout(queue, at_cutoff)
-    lab = HeldLab("in-time", "at-cutoff", "fresh")
-    endpoints = AnsweringEndpoints(tmp_path / "tasks")
-    # Three slots: the worker has a free slot while it stops, and still takes no new rollout.
-    worker = GatedCutoffWorker(
-        queue, endpoints, worker_id="w", lab=lab, poll_seconds=0.01, slots=3, on_stop="finish", finish_timeout_s=0.05
-    )
-    workers = ServiceWorkers()
-    workers.add(worker)
-    workers.start()
-    assert lab.started["in-time"].wait(10) and lab.started["at-cutoff"].wait(10)
+    slots, stops
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(directory)
+        monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
+        # Each rollout has one attempt: a stop that counted as an attempt would leave it none.
+        queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 1})
+        in_time, at_cutoff, fresh = held_rollout(0, "in-time"), held_rollout(1, "at-cutoff"), held_rollout(2, "fresh")
+        add_rollout(queue, in_time)
+        add_rollout(queue, at_cutoff)
+        lab = HeldLab("in-time", "at-cutoff", "fresh")
+        endpoints = AnsweringEndpoints(tmp_path / "tasks")
+        # The worker has free slots while it stops and still takes no new rollout.
+        worker = GatedCutoffWorker(
+            queue,
+            endpoints,
+            worker_id="w",
+            lab=lab,
+            poll_seconds=0.01,
+            slots=slots,
+            on_stop="finish",
+            finish_timeout_s=0.05,
+        )
+        workers = ServiceWorkers()
+        workers.add(worker)
+        workers.start()
+        assert lab.started["in-time"].wait(10) and lab.started["at-cutoff"].wait(10)
 
-    workers.begin_stop()
-    timer = worker.cancel_timer
-    # Another stop request keeps the cutoff of the first.
-    workers.begin_stop()
-    assert timer is not None and worker.cancel_timer is timer
-    add_rollout(queue, fresh)
-    assert worker.cutoff_reached.wait(10)
-    lab.released["in-time"].set()
-    wait_until(lambda: queue.read(EVALUATIONS_QUEUE, in_time.item_id()).state == "finished")
-    worker.cutoff_allowed.set()
-    workers.stop()
+        workers.begin_stop()
+        timer = worker.cancel_timer
+        # Every later stop request keeps the cutoff of the first.
+        for _ in range(stops - 1):
+            workers.begin_stop()
+            assert timer is not None and worker.cancel_timer is timer
+        add_rollout(queue, fresh)
+        assert worker.cutoff_reached.wait(10)
+        lab.released["in-time"].set()
+        wait_until(lambda: queue.read(EVALUATIONS_QUEUE, in_time.item_id()).state == "finished")
+        worker.cutoff_allowed.set()
+        workers.stop()
 
-    finished = queue.read(EVALUATIONS_QUEUE, in_time.item_id())
-    assert (finished.state, finished.attempt_count, finished.stopped_attempt_count) == ("finished", 1, 0)
-    assert finished.result == RolloutResult(RolloutScore(1.0), {"reward": 1.0}, truncated_calls=0).to_json()
-    given_back = queue.read(EVALUATIONS_QUEUE, at_cutoff.item_id())
-    assert (given_back.state, given_back.error) == ("queued", "the worker stopped")
-    assert (given_back.attempt_count, given_back.stopped_attempt_count) == (1, 1)
-    assert queue.has_attempts_left(given_back)
-    assert lab.cleaned_up["at-cutoff"].is_set() and not lab.cleaned_up["in-time"].is_set()
-    assert queue.read(EVALUATIONS_QUEUE, fresh.item_id()).attempt_count == 0
-    assert worker.cutoff_count == 1 and worker.cancel_timer is None and not timer.is_alive()
-    # Another worker starts the rollout that was given back from its start, and finishes it.
-    lab.released["at-cutoff"].set()
-    assert ServedWorker(queue, endpoints, worker_id="w2", lab=lab).run_once() is True
-    restarted = queue.read(EVALUATIONS_QUEUE, at_cutoff.item_id())
-    assert (restarted.state, restarted.attempt_count, restarted.stopped_attempt_count) == ("finished", 2, 1)
+        finished = queue.read(EVALUATIONS_QUEUE, in_time.item_id())
+        assert (finished.state, finished.attempt_count, finished.stopped_attempt_count) == ("finished", 1, 0)
+        assert finished.result == RolloutResult(RolloutScore(1.0), {"reward": 1.0}, truncated_calls=0).to_json()
+        given_back = queue.read(EVALUATIONS_QUEUE, at_cutoff.item_id())
+        assert (given_back.state, given_back.error) == ("queued", "the worker stopped")
+        assert (given_back.attempt_count, given_back.stopped_attempt_count) == (1, 1)
+        assert queue.has_attempts_left(given_back)
+        assert lab.cleaned_up["at-cutoff"].is_set() and not lab.cleaned_up["in-time"].is_set()
+        assert queue.read(EVALUATIONS_QUEUE, fresh.item_id()).attempt_count == 0
+        assert worker.cutoff_count == 1 and worker.cancel_timer is None and not timer.is_alive()
+        # Another worker starts the rollout that was given back from its start, and finishes it.
+        lab.released["at-cutoff"].set()
+        assert ServedWorker(queue, endpoints, worker_id="w2", lab=lab).run_once() is True
+        restarted = queue.read(EVALUATIONS_QUEUE, at_cutoff.item_id())
+        assert (restarted.state, restarted.attempt_count, restarted.stopped_attempt_count) == ("finished", 2, 1)
+        assert restarted.result == finished.result
+        assert queue.read(EVALUATIONS_QUEUE, in_time.item_id()) == finished
+        assert queue.read(EVALUATIONS_QUEUE, fresh.item_id()).attempt_count == 0
 
 
 @pytest.mark.unit

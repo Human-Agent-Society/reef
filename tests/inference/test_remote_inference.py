@@ -20,6 +20,8 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from aiohttp import ClientSession, web
+from hypothesis import given
+from hypothesis import strategies as st
 from tests.support.inference_qualification import InferenceQualification, OutputOracle, qualify_inference
 from tests.support.polling import wait_until
 
@@ -3498,3 +3500,16 @@ def test_stream_queue_reader_slices_large_chunks_without_copying_remainders(tmp_
         assert (tmp_path / "gz" / "adapter_model.safetensors").read_bytes() == payload
     finally:
         loop.close()
+
+
+# Fixes: 83f77f4a8
+@given(st.booleans(), st.integers(0, 100000), st.integers(0, 100000), st.integers(1, 64))
+def test_vllm_usage_trailer_preserves_completion_across_transport_boundaries(finished, prompt, generated, width):
+    usage = {"prompt_tokens": prompt, "completion_tokens": generated, "total_tokens": prompt + generated}
+    frame = final_frame_bytes("vllm", finish_reason="stop" if finished else None)
+    trailer = json.dumps({"choices": [], "usage": usage}).encode()
+    body = b"data: " + frame + b"\n\ndata: " + trailer + b"\n\ndata: [DONE]\n\n"
+    verifier = StreamCompletionVerifier("vllm")
+    for offset in range(0, len(body), width):
+        verifier.feed(body[offset : offset + width])
+    assert verifier.finish() is finished

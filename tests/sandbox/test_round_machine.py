@@ -12,12 +12,15 @@ import urllib.parse
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import aiohttp
 import pytest
 import yarl
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.polling import wait_until
 from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER
 from tests.support.round_machines import MACHINE_PROVIDER, Machine, MachineExecutor
@@ -525,3 +528,18 @@ def test_the_executor_of_a_round_keeps_a_longer_timeout_of_its_provider(tmp_path
         task, manifest, TOKENS, tmp_path / "jobs", reef=REEF, secrets={}, timeout_seconds=TIMEOUT
     )
     assert machine.timeout_s == 5000.0
+
+
+# Fixes: 18cd4804d
+@pytest.mark.unit
+@settings(max_examples=10, deadline=None)
+@given(st.integers(1, 125), st.sampled_from(("docker", "harbor", "python3", "dockerd")), st.booleans())
+def test_each_round_checks_its_own_image_before_uploading(code, missing, tests):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        task, manifest = plain_round(root, tests=tests)
+        step = "command -v dockerd"
+        machine = Machine(answers={step: ProcessOutcome(code, "", f"{missing} unavailable")})
+        with pytest.raises(RoundTrialError, match=f"exit code {code}: {missing} unavailable"):
+            run(root, machine, task, manifest)
+        assert machine.steps == ["open", step, "close"]

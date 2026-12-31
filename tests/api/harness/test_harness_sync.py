@@ -176,7 +176,7 @@ def test_a_client_install_routes_special_scenario_names_to_their_own_scenario(tm
 def served(dispatcher) -> Iterator[str]:
     """The service over ``dispatcher`` on a free local port, in its own thread, as a client reaches it."""
     loop = asyncio.new_event_loop()
-    runner = web.AppRunner(create_app(dispatcher, inference_handler=EchoInference()))
+    runner = web.AppRunner(create_app(dispatcher, inference_handler=EchoInference(), close_dispatcher=True))
     loop.run_until_complete(runner.setup())
     site = web.TCPSite(runner, "127.0.0.1", 0)
     loop.run_until_complete(site.start())
@@ -292,6 +292,8 @@ def test_a_person_connects_and_each_run_syncs_with_reef_client(tmp_path, monkeyp
         assert "pi runs on its own again" in install.disconnect() and not install_dir.exists()
         assert json.loads((home / ".pi" / "agent" / "settings.json").read_text())["packages"] == []
         assert not commands_root().exists() and "reef-client" not in (home / ".zshrc").read_text()
+    publisher = dispatcher.lifecycle.publisher
+    assert publisher is not None and publisher.thread is None and not publisher.held
 
 
 @pytest.mark.parametrize("converted", [True, False])

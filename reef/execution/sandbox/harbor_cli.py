@@ -91,7 +91,9 @@ def failure_output(stdout: str, stderr: str) -> str:
     separator. Harbor 0.30 writes its own errors, such as an environment option that the class does not declare, to
     stdout and exits 1 with an empty stderr, so a caller captures both streams.
     """
-    parts = [stderr.strip()[-FAILURE_OUTPUT_CHARS:]] if stderr.strip() else []
-    if stdout.strip():
-        parts.append("stdout: " + stdout.strip()[-FAILURE_OUTPUT_CHARS:])
+    error = stderr.rstrip()[-FAILURE_OUTPUT_CHARS:].lstrip()
+    output = stdout.rstrip()[-FAILURE_OUTPUT_CHARS:].lstrip()
+    parts = [error] if error else []
+    if output:
+        parts.append("stdout: " + output)
     return " | ".join(parts)

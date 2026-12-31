@@ -22,7 +22,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
@@ -800,5 +800,59 @@ def test_translate_errors_aborts_started_stream_without_second_response(
                 assert answer.status == 200
                 with pytest.raises(aiohttp.ClientError):
                     await answer.read()
+
+    asyncio.run(run())
+
+
+# Fixes: c09af02c5
+@pytest.mark.unit
+@settings(max_examples=12, deadline=None)
+@given(
+    st.booleans(),
+    st.integers(0, 6),
+    st.sampled_from([web.HTTPBadRequest, web.HTTPTooManyRequests, web.HTTPBadGateway]),
+)
+@example(False, 0, web.HTTPTooManyRequests)
+@example(True, 3, web.HTTPBadGateway)
+def test_only_an_unstarted_stream_can_be_replaced_by_an_http_error(model_route, written, failure):
+    async def run():
+        app = service_application("test")
+
+        async def stream(request):
+            if written:
+                response = web.StreamResponse()
+                await response.prepare(request)
+                for index in range(written):
+                    await response.write(f"frame-{index}\n".encode())
+            raise failure(text="interrupted")
+
+        route = app.router.add_get("/stream", stream)
+        if model_route:
+            app[MODEL_ROUTES] = {route}
+        async with TestClient(TestServer(app)) as client:
+            reader, writer = await asyncio.open_connection("127.0.0.1", client.port)
+            raw = bytearray()
+            try:
+                writer.write(
+                    b"GET /stream HTTP/1.1\r\nHost: reef\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n"
+                )
+                await writer.drain()
+                async with asyncio.timeout(5):
+                    try:
+                        while chunk := await reader.read(1024):
+                            raw.extend(chunk)
+                    except ConnectionResetError:
+                        assert written
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            expected = 200 if written else failure.status_code
+            assert re.findall(rb"HTTP/1\.[01] (\d{3})", raw) == [str(expected).encode()]
+            if written:
+                assert b"interrupted" not in raw
+                assert not raw.endswith(b"0\r\n\r\n")
+                assert re.findall(rb"frame-(\d+)\n", raw) == [str(i).encode() for i in range(written)]
+            else:
+                assert b"interrupted" in raw
 
     asyncio.run(run())
