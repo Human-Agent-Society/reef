@@ -282,7 +282,7 @@ def test_create_train_groups_releases_actor_when_critic_setup_fails(
     ],
 )
 def test_create_train_groups_validates_actor_weight_sync_override_before_launching_workers(
-    make_group, tmp_path, overrides, refusal
+    make_group, tmp_path, monkeypatch: pytest.MonkeyPatch, overrides, refusal
 ) -> None:
     import yaml
     from tests.support.slime_component import install_slime_parser_stubs
@@ -304,12 +304,21 @@ def test_create_train_groups_validates_actor_weight_sync_override_before_launchi
         use_critic=False,
         start_rollout_id=None,
     ).args
+    # parse_megatron_role_args deep-copies args, so track launches outside the namespace.
+    recorded_launches: list[CpuSlimeExecutor] = []
+    init_executor = CpuSlimeExecutor._init_executor
+
+    def record_launch(executor: CpuSlimeExecutor) -> None:
+        recorded_launches.append(executor)
+        init_executor(executor)
+
+    monkeypatch.setattr(CpuSlimeExecutor, "_init_executor", record_launch)
 
     if refusal is None:
         actor_group, critic_group = train_groups.create_train_groups(args, {"actor": "actor-pg"}, actor_cls=_Worker)
         try:
             assert critic_group is None
-            # parse_megatron_role_args deep-copies args, so the launch is recorded on actor_group.args.
+            assert len(recorded_launches) == 1
             assert len(actor_group.args.launches) == 1
             assert (actor_group.args.update_weight_mode, actor_group.args.update_weight_transport) == (
                 "delta",
@@ -320,7 +329,7 @@ def test_create_train_groups_validates_actor_weight_sync_override_before_launchi
     else:
         with pytest.raises(ValueError, match=refusal):
             train_groups.create_train_groups(args, {"actor": "actor-pg"}, actor_cls=_Worker)
-        assert args.launches == []
+        assert recorded_launches == []
 
 
 @pytest.mark.parametrize("invalid", [None, {"dp_size": 99}])
