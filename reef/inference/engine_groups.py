@@ -670,6 +670,22 @@ class AdapterGroupsRuntime(LaunchedGroupsRuntime[AdapterServingRuntime]):
         with self.lock:
             return {model: group.adapter_residency_status() for model, (_, group) in self.groups.items()}
 
+    def dropped_scenarios(self) -> Mapping[str, int]:
+        """Snapshot the dropped scenarios of every running adapter group, mapped to each group's drop generation."""
+        with self.lock:
+            dropped: dict[str, int] = {}
+            for _, group in self.groups.values():
+                dropped.update(group.dropped_scenarios())
+            return dropped
+
+    def acknowledge_dropped_scenarios(self, acknowledged: Mapping[str, int]) -> None:
+        """Forward dropped-scenario acknowledgements to each scenario's adapter group."""
+        with self.lock:
+            for scenario, generation in acknowledged.items():
+                group = self.group_of(scenario)
+                if group is not None:
+                    group.acknowledge_dropped_scenarios({scenario: generation})
+
     def apply_serving_config(self, scenario: str, override: Mapping[str, JsonValue]) -> None:
         with self.lock:
             group = self.group_of(scenario)

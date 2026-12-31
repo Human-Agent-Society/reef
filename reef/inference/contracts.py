@@ -182,7 +182,8 @@ class InferenceRuntime(ABC):
     - Serving fields: ``serving_config``, ``evaluation_serving_config``, ``apply_serving_config``.
     - Engine life: ``set_owner_sequence``, ``open``, ``adopt``, ``stop_serving``,
       ``release_unreferenced_artifacts``, ``shutdown``.
-    - Status: ``serving_adapter_runtime_load_id``, ``adapter_residency_status``.
+    - Status: ``serving_adapter_runtime_load_id``, ``adapter_residency_status``, ``dropped_scenarios``,
+      ``acknowledge_dropped_scenarios``.
 
     The host coordinates engine startup and shutdown across serving leases.
 
@@ -573,3 +574,19 @@ class InferenceRuntime(ABC):
         """What the runtime reports about the adapters that its engines hold now, for the status route; None, the
         default, when it reports nothing."""
         return None
+
+    def dropped_scenarios(self) -> Mapping[str, int]:
+        """Snapshot each scenario whose resident weights recovery permanently dropped, mapped to its drop generation.
+
+        Each drop of a scenario records a monotonic generation so acknowledgements only clear the drop they observed.
+        Empty by default, for runtimes that do not drop resident scenario weights during recovery.
+        """
+        return {}
+
+    def acknowledge_dropped_scenarios(self, acknowledged: Mapping[str, int]) -> None:
+        """Clear acknowledged scenarios whose recorded drop generation still matches ``acknowledged``.
+
+        A scenario whose current generation differs stays recorded so a newer drop is preserved. The default does
+        nothing.
+        """
+        return

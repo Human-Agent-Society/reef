@@ -324,6 +324,13 @@ class ServingWorker(QueueWorker):
                 len(kept),
                 len(previous),
             )
+        if (
+            self.owner is not None
+            and not self.owner.lease_lost.is_set()
+            and self.owner.lifecycle.running(self.owner.item.changed_sequence)
+            and not self.has_running_work()
+        ):
+            self.withdraw_dropped_scenarios(self.owner.lifecycle.runtime)
         due_stops = self.routes.due_stops(self.queue.current_time())
         if due_stops:
             candidates = [
@@ -359,6 +366,39 @@ class ServingWorker(QueueWorker):
         with self._item_threads_lock:
             self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
             return bool(self.item_threads)
+
+    def withdraw_dropped_scenarios(self, runtime: InferenceRuntime) -> None:
+        """Withdraw published routes and clear cached activations for scenarios whose weights recovery dropped.
+
+        Only routes that the runtime no longer serves are withdrawn, so a scenario that already reactivated keeps its
+        live route. Drops are acknowledged only after ``recover_completed`` succeeds, so a failed coordination write
+        retries on the next round.
+        """
+        owner = self.owner
+        if owner is None or owner.lease_lost.is_set():
+            return
+        dropped = dict(runtime.dropped_scenarios())
+        if not dropped:
+            return
+        dropped_routes: set[ServedArtifact] = set()
+        for scenario in dropped:
+            for route in self.routes.read_scenario(scenario).values():
+                if runtime.served_artifact(route.artifact_id, scenario) is None:
+                    dropped_routes.add(route)
+        for scenario in dropped:
+            if runtime.serving_adapter_runtime_load_id(scenario) is None:
+                self.activated.pop(scenario, None)
+        if dropped_routes:
+            kept = tuple(served for served in self.routes.all_served() if served not in dropped_routes)
+            self.requests.recover_completed(
+                owner.item, self.worker_id, stop_delay_seconds=self.stop_delay_seconds, kept=kept
+            )
+            logger.info(
+                "withdrew %d route(s) for dropped scenario(s) %s",
+                len(dropped_routes),
+                sorted(dropped),
+            )
+        runtime.acknowledge_dropped_scenarios(dropped)
 
     def release_unreferenced(self, runtime: InferenceRuntime) -> None:
         """Make the owner's runtime release what a serving work loaded and did not publish, because the work failed

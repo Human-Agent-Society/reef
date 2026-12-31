@@ -416,8 +416,10 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
     that loaded, except that unrecoverable adapters (missing files directory, or a second failure on healthy
     engines) are logged and dropped so healthy scenarios resume. ``failed_restore_names`` records adapter names
     that failed once on healthy engines while their files directory still existed, and is cleared when restoration
-    finishes. The value is None again once every binding is known (``finish_restoration``). ``recovery_pending`` is
-    true whenever the value is set.
+    finishes. ``dropped_restore_generations`` maps each scenario whose resident adapter recovery permanently dropped
+    to its monotonic drop generation from ``dropped_restore_sequence`` (guarded by ``lock``), until the serving worker
+    acknowledges that generation or the scenario activates again. The value is None again once every binding is known
+    (``finish_restoration``). ``recovery_pending`` is true whenever the value is set.
     """
 
     def __init__(
@@ -440,6 +442,9 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
         self.restore_adapters: tuple[ResidentAdapter, ...] | None = None
         #: Adapter names that failed once on healthy engines while their files directory existed.
         self.failed_restore_names: set[str] = set()
+        #: The monotonic drop generation of each scenario whose resident adapter recovery permanently dropped.
+        self.dropped_restore_generations: dict[str, int] = {}
+        self.dropped_restore_sequence = 0
         super().__init__(
             engines,
             handler,
@@ -505,6 +510,18 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
 
     def adapter_residency_status(self) -> Mapping[str, Any]:
         return self.residency.status()
+
+    def dropped_scenarios(self) -> Mapping[str, int]:
+        """Snapshot each scenario whose resident adapter recovery permanently dropped, mapped to its drop generation."""
+        with self.lock:
+            return dict(self.dropped_restore_generations)
+
+    def acknowledge_dropped_scenarios(self, acknowledged: Mapping[str, int]) -> None:
+        """Clear each acknowledged scenario whose recorded drop generation still matches ``acknowledged``."""
+        with self.lock:
+            for scenario, generation in acknowledged.items():
+                if self.dropped_restore_generations.get(scenario) == generation:
+                    self.dropped_restore_generations.pop(scenario, None)
 
     def stop_serving(self, served: ServedArtifact) -> None:
         """Unload the adapter that ``served`` names, freeing its slot even when it was a scenario's current revision.
@@ -574,6 +591,7 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             if is_base:
                 self.residency.serve_base(scenario)
                 self.base_artifact_ids[scenario] = artifact_id
+                self.dropped_restore_generations.pop(scenario, None)
                 return self.base_version
             if files is None:
                 raise ReefError("adapter weight files were not resolved")
@@ -604,6 +622,7 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
                 self.resume_restored()
                 raise
             self.loaded_version = version
+            self.dropped_restore_generations.pop(scenario, None)
             return version
 
     def resume_restored(self) -> None:
@@ -735,6 +754,8 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
                     adapter.name,
                 )
                 self.failed_restore_names.discard(adapter.name)
+                self.dropped_restore_sequence += 1
+                self.dropped_restore_generations[adapter.scenario] = self.dropped_restore_sequence
             self.restore_adapters = tuple(adapter for adapter in self.restore_adapters if adapter.name not in dropped)
         if retryable:
             self.failed_restore_names.update(adapter.name for adapter in retryable)

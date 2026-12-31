@@ -2002,3 +2002,109 @@ def test_recover_engines_keeps_restore_targets_when_quarantined_engines_are_unhe
     assert serving.restore_adapters is None
     assert serving.serving_adapter_runtime_load_id("bad") == bad_ver
     assert serving.serving_adapter_runtime_load_id("good") == good_ver
+
+
+def test_dropped_scenarios_track_generations_and_clear_on_ack_or_reactivation(tmp_path):
+    class CheckingFilesEngines(Engines):
+        def load_weight_files(self, files, *, adapter_name, runtime_load_id):
+            if not files.path.is_dir():
+                raise RuntimeError(f"weight files directory does not exist: {files.path}")
+            super().load_weight_files(files, adapter_name=adapter_name, runtime_load_id=runtime_load_id)
+
+    engines = CheckingFilesEngines()
+    serving = opened(
+        AdapterServingRuntime(RunningEngines(engines), Handler(), adapter_capacity=3, model_path="Qwen/Qwen3-8B")
+    )
+    bad_dir_1 = saved_adapter(tmp_path / "bad-1")
+    serving.activate_checkpoint(published_snapshot(bad_dir_1, "bad-1"), scenario="bad")
+    serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "good"), "good"), scenario="good")
+
+    # First permanent drop records generation 1 and leaves healthy peers absent.
+    shutil.rmtree(bad_dir_1)
+    engines.dead = 1
+    serving.recover_engines()
+    assert serving.dropped_scenarios() == {"bad": 1}
+
+    # Acknowledging a stale generation preserves the current drop; matching generation clears it.
+    serving.acknowledge_dropped_scenarios({"bad": 0})
+    assert serving.dropped_scenarios() == {"bad": 1}
+    serving.acknowledge_dropped_scenarios({"bad": 1})
+    assert serving.dropped_scenarios() == {}
+
+    # A second permanent drop advances the generation monotonically, and adapter reactivation clears it.
+    bad_dir_2 = saved_adapter(tmp_path / "bad-2")
+    serving.activate_checkpoint(published_snapshot(bad_dir_2, "bad-2"), scenario="bad")
+    shutil.rmtree(bad_dir_2)
+    engines.dead = 1
+    serving.recover_engines()
+    assert serving.dropped_scenarios() == {"bad": 2}
+    serving.acknowledge_dropped_scenarios({"bad": 1})
+    assert serving.dropped_scenarios() == {"bad": 2}
+    serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "bad-3"), "bad-3"), scenario="bad")
+    assert serving.dropped_scenarios() == {}
+
+    # Base-root reactivation also clears a pending drop for that scenario.
+    bad_dir_4 = saved_adapter(tmp_path / "bad-4")
+    serving.activate_checkpoint(published_snapshot(bad_dir_4, "bad-4"), scenario="bad")
+    shutil.rmtree(bad_dir_4)
+    engines.dead = 1
+    serving.recover_engines()
+    assert serving.dropped_scenarios() == {"bad": 3}
+    serving.activate_checkpoint(published_snapshot(saved_base_root(tmp_path / "base"), "base"), scenario="bad")
+    assert serving.dropped_scenarios() == {}
+
+
+def test_adapter_groups_runtime_forwards_dropped_scenarios(tmp_path):
+    class MultiModelAdapterGroupLauncher(EngineGroupLauncher):
+        capacity = 2
+        model_path = "model-a"
+        inference_timeout_s = 30.0
+        base_url = GROUPS_URL
+        inference_handler = Handler()
+
+        def __init__(self) -> None:
+            self.engines_by_model: dict[str, Engines] = {}
+
+        def handler_for(self, url):
+            return self.inference_handler
+
+        def set_owner_sequence(self, sequence):
+            return
+
+        def stop_all(self):
+            return
+
+        def start_group(self, name, model):
+            group_engines = Engines()
+            self.engines_by_model[model] = group_engines
+            return opened(
+                AdapterServingRuntime(RunningEngines(group_engines), self.inference_handler, adapter_capacity=2)
+            )
+
+        def stop_group(self, name, group):
+            group.shutdown()
+
+    launcher = MultiModelAdapterGroupLauncher()
+    runtime = AdapterGroupsRuntime(launcher)
+    runtime.open()
+    try:
+        runtime.set_scenario_model("alpha", "model-a")
+        runtime.set_scenario_model("beta", "model-b")
+        alpha_dir = saved_adapter(tmp_path / "alpha")
+        beta_dir = saved_adapter(tmp_path / "beta")
+        runtime.activate_checkpoint(published_snapshot(alpha_dir, "alpha-1"), scenario="alpha")
+        runtime.activate_checkpoint(published_snapshot(beta_dir, "beta-1"), scenario="beta")
+        shutil.rmtree(alpha_dir)
+        shutil.rmtree(beta_dir)
+        launcher.engines_by_model["model-a"].dead = 1
+        launcher.engines_by_model["model-b"].dead = 1
+        runtime.group_of("alpha").recover_engines()
+        runtime.group_of("beta").recover_engines()
+        assert runtime.dropped_scenarios() == {"alpha": 1, "beta": 1}
+
+        runtime.acknowledge_dropped_scenarios({"alpha": 0, "beta": 1})
+        assert runtime.dropped_scenarios() == {"alpha": 1}
+        runtime.acknowledge_dropped_scenarios({"alpha": 1})
+        assert runtime.dropped_scenarios() == {}
+    finally:
+        runtime.shutdown()
