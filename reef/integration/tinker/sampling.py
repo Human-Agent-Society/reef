@@ -163,7 +163,9 @@ class TinkerSDKSampler(TinkerSampler):
                 client = self.base_client
                 if client is None:
                     try:
-                        client = self._service.create_sampling_client(base_model=self._model).result()
+                        client = self._service.create_sampling_client(base_model=self._model).result(
+                            timeout=self._timeout_s
+                        )
                     except (self._sdk.TinkerError, *retryable_tinker_errors()) as exc:
                         raise upstream_error_from_tinker(exc) from exc
                     self.base_client = client

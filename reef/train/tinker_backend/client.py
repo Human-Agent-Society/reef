@@ -489,7 +489,9 @@ class TinkerSDKClient(TinkerClient):
             with self.base_client_lock:
                 client = self.base_client
                 if client is None:
-                    client = self._service.create_sampling_client(base_model=self._model).result()
+                    client = self._service.create_sampling_client(base_model=self._model).result(
+                        timeout=self._config.train_timeout_s
+                    )
                     self.base_client = client
         return client
 

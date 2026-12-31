@@ -1653,3 +1653,84 @@ def test_kl_client_chat_template_survives_concurrent_poison_clear(client):
     assert results["base_logprobs"] == [[-0.5, -0.7]]
     assert client.base_client is replacement
     assert [event for event in client._sdk.events if event[0] == "base_sampler"] == [("base_sampler", client._model)]
+
+
+@pytest.mark.unit
+def test_sampler_base_client_creation_passes_timeout_and_retries_after_timeout(client, sampler, monkeypatch):
+    timeouts: list[float | None] = []
+    attempts = 0
+
+    class TimeoutFuture(Future):
+        def __init__(self, value, *, fail: bool) -> None:
+            super().__init__(value)
+            self.fail = fail
+
+        def result(self, timeout=None):
+            timeouts.append(timeout)
+            if self.fail:
+                raise TimeoutError("base client creation timed out")
+            return self.value
+
+    def create_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        attempts += 1
+        return TimeoutFuture(self.sampler, fail=attempts == 1)
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
+    sampler.base_client = None
+    with pytest.raises(TimeoutError, match="base client creation timed out"):
+        sampler.base_sampler()
+    assert sampler.base_client is None
+
+    assert sampler.base_sampler() is client._service.sampler
+    assert sampler.base_client is client._service.sampler
+    assert timeouts == [sampler._timeout_s, sampler._timeout_s]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("operation", ["chat_template", "base_logprobs"])
+def test_kl_client_base_client_creation_passes_timeout_and_retries_after_timeout(client, monkeypatch, operation):
+    class TokenizerSampler(Sampler):
+        def get_tokenizer(self):
+            return TemplateTokenizer({})
+
+    timeouts: list[float | None] = []
+    attempts = 0
+    replacement = TokenizerSampler(client._sdk.events)
+    client._service.sampler = replacement
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+
+    class TimeoutFuture(Future):
+        def __init__(self, value, *, fail: bool) -> None:
+            super().__init__(value)
+            self.fail = fail
+
+        def result(self, timeout=None):
+            timeouts.append(timeout)
+            if self.fail:
+                raise TimeoutError("base client creation timed out")
+            return self.value
+
+    def create_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        attempts += 1
+        return TimeoutFuture(self.sampler, fail=attempts == 1)
+
+    def invoke():
+        if operation == "chat_template":
+            return client.chat_template({})
+        return client._base_logprobs([row])
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
+    client.base_client = None
+    with pytest.raises(TimeoutError, match="base client creation timed out"):
+        invoke()
+    assert client.base_client is None
+
+    result = invoke()
+    assert client.base_client is replacement
+    if operation == "base_logprobs":
+        assert result == [[-0.5, -0.7]]
+    else:
+        assert result.tokenizer is not None
+    assert timeouts == [client._config.train_timeout_s, client._config.train_timeout_s]
