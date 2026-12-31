@@ -55,7 +55,7 @@ from reef.core.work.recipe_rounds import (
     round_item_id,
 )
 from reef.execution.workers import IntervalWorker
-from reef.protocol.base import ReefError
+from reef.protocol.base import ReefError, failure_text
 from reef.protocol.records import RequestType
 from reef.storage.coordination.work_queue import WorkQueue
 
@@ -309,8 +309,11 @@ class RoundLoop(IntervalWorker):
         if record is None or record.stage == "decided":
             (runs or scenario_recipe_runs(current)).mark_closed(run.run_id)
             return
-        reason = run.reason or f"the run {run.state}"
-        item = self.queue.cancel(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, record.round, record.attempt), reason)
+        reason = failure_text(run.reason or "", default=f"the run {run.state}")
+        item_id = round_item_id(run.run_id, record.round, record.attempt)
+        item = self.queue.read(RECIPE_ROUNDS_QUEUE, item_id)
+        if item is not None and not item.final:
+            item = self.queue.cancel(RECIPE_ROUNDS_QUEUE, item_id, reason)
         result = None if item is None else round_result_of(item)
         if result is not None and result.output is not None:
             rounds.write_output(record, result.output)

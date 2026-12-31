@@ -397,10 +397,10 @@ class WorkQueue(ABC):
         available_at: float | None = None,
         requeue_at_back: bool = False,
     ) -> WorkItem:
-        """End the held attempt with ``error``: the item becomes ``queued`` when ``retryable`` and it has attempts
-        left, else ``failed``, ended at ``now``. When requeued, ``available_at`` (a finite time) delays the next take
-        and ``requeue_at_back=True`` moves the item to the back of the queue order without changing
-        ``created_sequence``. ``metadata``
+        """End the held attempt with ``error`` (cleaned with ``failure_text``): the item becomes ``queued`` when
+        ``retryable`` and it has attempts left, else ``failed``, ended at ``now``. When requeued, ``available_at`` (a
+        finite time) delays the next take and ``requeue_at_back=True`` moves the item to the back of the queue order
+        without changing ``created_sequence``. ``metadata``
         sets those keys in the same change, in either state, so no other end of the attempt sets them. The queue
         reserves ``TAKE_RESERVED_METADATA`` for take: a ``metadata`` with one raises ValueError. Raise
         ``WorkLeaseLostError`` unless ``worker_id`` holds the item and, if specified, ``attempt`` equals its attempt
@@ -422,7 +422,8 @@ class WorkQueue(ABC):
         final: bool = False,
         metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem:
-        """End the held attempt without a result: the item becomes ``queued`` with ``error``, a non-empty text, and one
+        """End the held attempt without a result: the item becomes ``queued`` with ``error`` (cleaned with
+        ``failure_text``), and one
         more ``stopped_attempt_count``. A worker takes it again from ``available_at``, a finite time, or at once when
         it is None. The attempt does not count toward the attempts that the queue allows. A worker that stops gives
         an item back with the defaults. With ``deferred``, the work found no capacity, and the same change also adds
@@ -437,7 +438,8 @@ class WorkQueue(ABC):
 
     @abstractmethod
     def cancel(self, queue: str, item_id: str, error: str) -> WorkItem | None:
-        """Make an item that is not final ``failed`` with ``error``, ended now, for the producer that added it. A
+        """Make an item that is not final ``failed`` with ``error`` (cleaned with ``failure_text``), ended now, for
+        the producer that added it. A
         worker that held it gets ``WorkLeaseLostError`` at its next call and stops. Return the item, or None when it
         does not exist; a final item does not change."""
 
@@ -453,7 +455,8 @@ class WorkQueue(ABC):
     def relabel_failed(
         self, queue: str, item_id: str, error: str, metadata: Mapping[str, JsonValue]
     ) -> WorkItem | None:
-        """Give a ``failed`` item ``error``, a non-empty text, and set the keys of ``metadata`` in its metadata, in one
+        """Give a ``failed`` item ``error`` (cleaned with ``failure_text``), and set the keys of ``metadata`` in its
+        metadata, in one
         change, for the producer that added it: the producer learns later what ended the item. The state, payload,
         progress, result, attempt counts and times do not change. Return the item, or None when it does not exist;
         an item that is not ``failed`` does not change. The queue reserves ``TAKE_RESERVED_METADATA`` for take: a
