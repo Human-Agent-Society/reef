@@ -56,7 +56,9 @@ def test_artifact_copy_and_sweep_do_not_load_unloaded_scenarios_at_limit(tmp_pat
         with access.locked("unloaded") as current:
             loaded_rows = current.artifact_catalog.artifact_rows()
             expected_id = loaded_rows[0]["artifact_id"]
-        assert registry.unload("unloaded") is not None
+        unloaded = registry.unload("unloaded")
+        assert unloaded is not None
+        unloaded.close()
         # Fill the single load slot with another scenario.
         dispatcher.lifecycle.create_scenario("resident", owner="acme")
         assert registry.get_optional("unloaded") is None
@@ -244,7 +246,9 @@ def test_readonly_artifacts_handles_commit_ahead_of_backend_head(tmp_path: Path)
                     components={component_name: new_id},
                 ),
             )
-        assert registry.unload("s") is not None
+        unloaded = registry.unload("s")
+        assert unloaded is not None
+        unloaded.close()
 
         with access.artifacts("s") as artifacts:
             rows = artifacts.rows()
