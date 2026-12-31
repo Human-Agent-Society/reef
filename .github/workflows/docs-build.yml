@@ -91,7 +91,7 @@ jobs:
         run: npm ci
 
       - name: Check documentation links
-        run: npm run check:docs
+        run: node scripts/check-doc-links.mjs
 
       - name: Set up Python for the data service API check
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -111,6 +111,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: npm run build
+      - name: Check the exported site in Chrome
+        run: |
+          if [ -x /usr/bin/google-chrome ]; then
+            export CHROME_BIN=/usr/bin/google-chrome
+          else
+            ./node_modules/.bin/playwright-core install --with-deps --only-shell chromium
+          fi
+          node --test --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination="$RUNNER_TEMP/site.xml" scripts/*.test.mjs
 
   gate:
     name: docs-gate
