@@ -286,6 +286,15 @@ class RepositoryBackend(ArtifactRepository):
         repeat a move that was interrupted. Raise ``ArtifactConflictError`` when the head is another snapshot.
         """
 
+    def ensure_durable(self, ref: SnapshotRef) -> None:
+        """Ensure previously written state for ``ref`` is flushed to durable storage.
+
+        The default is a no-op for backends whose writes are durable once acknowledged. A backend whose push can
+        move a ref before a local durability flush finishes implements this to retry pending flushes and raise
+        ``OSError`` until they succeed.
+        """
+        return
+
 
 @dataclass(frozen=True)
 class DefaultStart:

@@ -11,12 +11,14 @@ import importlib
 import importlib.util
 import json
 import logging
+import os
 import pkgutil
 import shutil
 import sys
 import types
 from argparse import Namespace
 from contextlib import contextmanager, nullcontext
+from enum import Enum
 from functools import wraps
 from pathlib import Path
 
@@ -935,3 +937,150 @@ def test_finish_full_hf_export_syncs_node_writer_ranks_before_barrier(
     assert events == expected
     assert (output / ".reef-complete").exists() is (rank == 0)
     assert not hf_export_complete(output, 5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("is_rank_zero", [True, False])
+def test_prepare_full_hf_export_creates_missing_hf_root_durably_on_rank_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_rank_zero: bool
+) -> None:
+    module = _load_train_actor(monkeypatch)
+    created: list[Path] = []
+    real_mkdir_durable = module.mkdir_durable
+
+    def spy_mkdir_durable(path: Path) -> None:
+        created.append(path)
+        real_mkdir_durable(path)
+
+    monkeypatch.setattr(module, "mkdir_durable", spy_mkdir_durable)
+    output = tmp_path / "missing" / "hf" / "0"
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+
+    actor.prepare_full_hf_export(output, is_rank_zero=is_rank_zero)
+
+    if is_rank_zero:
+        assert created == [output.parent]
+        assert output.parent.is_dir()
+        assert not output.exists()
+    else:
+        assert created == []
+        assert not output.parent.exists()
+
+
+class StubAttnBackend(Enum):
+    """Stand-in matching Megatron's ``megatron.core.transformer.enums.AttnBackend``."""
+
+    flash = 1
+    fused = 2
+    unfused = 3
+    local = 4
+    auto = 5
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("backend", "expected", "raises"),
+    [
+        ("auto", "unfused", False),
+        ("flash", "flash", True),
+        (StubAttnBackend.auto, StubAttnBackend.unfused, False),
+        (StubAttnBackend.flash, StubAttnBackend.flash, True),
+    ],
+)
+def test_actor_init_resolves_attention_backend_before_super_init(monkeypatch, backend, expected, raises) -> None:
+    module = _load_train_actor(monkeypatch)
+    worker = object.__new__(module.ReefMegatronTrainRayActor)
+    seen_backends: list[str | StubAttnBackend] = []
+    queried_devices: list[int | None] = []
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    monkeypatch.setattr(
+        base,
+        "init",
+        lambda self, args, role, **_kwargs: seen_backends.append(args.attention_backend),
+        raising=False,
+    )
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    monkeypatch.delenv("NVTE_FLASH_ATTN_V4", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda device=None: queried_devices.append(device) or (8, 6),
+    )
+    monkeypatch.setattr(module, "installed_flash_attn_version", lambda: "4.0.0b19")
+    monkeypatch.setattr(module, "installed_flash_attn_4_version", lambda: "4.0.0b19")
+    args = SlimeArguments(offload_train=False, train_env_vars={}, attention_backend=backend)
+
+    if raises:
+        with pytest.raises(RuntimeError, match=r"8\.6"):
+            worker.init(args, "actor")
+        assert seen_backends == []
+        assert args.attention_backend == expected
+    else:
+        worker.init(args, "actor")
+        assert seen_backends == [expected]
+        assert args.attention_backend == expected
+    assert type(args.attention_backend) is type(expected)
+    assert queried_devices == [0]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("local_rank", "expected_device"),
+    [
+        ("1", 1),
+        (None, 2),
+        ("invalid", 2),
+        ("-1", 2),
+    ],
+)
+def test_actor_init_queries_capability_for_local_rank_device(monkeypatch, local_rank, expected_device) -> None:
+    module = _load_train_actor(monkeypatch)
+    worker = object.__new__(module.ReefMegatronTrainRayActor)
+    queried_devices: list[int | None] = []
+    capabilities = {0: (9, 0), 1: (8, 6), 2: (8, 0)}
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    monkeypatch.setattr(base, "init", lambda self, args, role, **_kwargs: None, raising=False)
+    if local_rank is None:
+        monkeypatch.delenv("LOCAL_RANK", raising=False)
+    else:
+        monkeypatch.setenv("LOCAL_RANK", local_rank)
+    monkeypatch.delenv("NVTE_FLASH_ATTN_V4", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+
+    def capability_for(device=None):
+        queried_devices.append(device)
+        return capabilities[device]
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability_for)
+    monkeypatch.setattr(module, "installed_flash_attn_version", lambda: "4.0.0b19")
+    monkeypatch.setattr(module, "installed_flash_attn_4_version", lambda: "4.0.0b19")
+    args = SlimeArguments(offload_train=False, train_env_vars={}, attention_backend=StubAttnBackend.auto)
+
+    worker.init(args, "actor")
+
+    assert queried_devices == [expected_device]
+    assert args.attention_backend is StubAttnBackend.unfused
+
+
+@pytest.mark.unit
+def test_actor_init_disables_fa4_when_fa2_is_also_installed_on_sm8x(monkeypatch) -> None:
+    module = _load_train_actor(monkeypatch)
+    worker = object.__new__(module.ReefMegatronTrainRayActor)
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    monkeypatch.setattr(base, "init", lambda self, args, role, **_kwargs: None, raising=False)
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    monkeypatch.delenv("NVTE_FLASH_ATTN_V4", raising=False)
+    monkeypatch.delenv("NVTE_FLASH_ATTN_V2", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 6) if device == 1 else (9, 0))
+    monkeypatch.setattr(module, "installed_flash_attn_version", lambda: "2.7.4")
+    monkeypatch.setattr(module, "installed_flash_attn_4_version", lambda: "4.0.0b19")
+    args = SlimeArguments(offload_train=False, train_env_vars={}, attention_backend=StubAttnBackend.auto)
+
+    worker.init(args, "actor")
+
+    assert args.attention_backend is StubAttnBackend.auto
+    assert os.environ.get("NVTE_FLASH_ATTN_V4") == "0"

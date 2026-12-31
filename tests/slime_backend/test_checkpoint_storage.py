@@ -46,6 +46,7 @@ def _storage(
     critic: bool = False,
     critic_save_interval: int = 1,
     saves_optimizer: bool = True,
+    jobs_root: Path | None = None,
 ) -> CheckpointStorage:
     root = tmp_path / "checkpoints"
     source_hf, source_megatron = tmp_path / "source-hf", tmp_path / "source-megatron"
@@ -64,6 +65,7 @@ def _storage(
         critic_root=root / "megatron-critic" if critic else None,
         critic_save_interval=critic_save_interval,
         saves_optimizer=saves_optimizer,
+        jobs_root=jobs_root,
     )
 
 
@@ -901,7 +903,15 @@ def test_intent_case2_promotes_complete_save_before_saved_receipt(
             (path.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
 
     # Restart with opposite optimizer and critic settings; the pre-save intent stays authoritative.
-    restarted = _storage(tmp_path, saves_optimizer=not saves_optimizer, critic=False)
+    # Without jobs_root (constructor preflight), Case-2 stays pending rather than publishing prematurely.
+    preflight_storage = _storage(tmp_path, saves_optimizer=not saves_optimizer, critic=False)
+    preflight_plan = preflight_storage.validate_capacity()
+    assert not preflight_plan["blocked"], preflight_plan
+    assert preflight_storage.intent_path.exists()
+    assert not preflight_storage.check_rollout_owner("job-0", 0)
+
+    # With jobs_root and a resumable owner (no result.json), reconciliation publishes Case-2.
+    restarted = _storage(tmp_path, saves_optimizer=not saves_optimizer, critic=False, jobs_root=tmp_path / "jobs")
     plan = restarted.validate_capacity()
     assert not plan["blocked"], plan
     assert not restarted.intent_path.exists()
@@ -981,7 +991,7 @@ def test_intent_case2_omits_uncommitted_critic_without_blocking(tmp_path: Path) 
         _write_bytes(critic, 10)
         save_scheduler_progress(critic.parent, 0, 10)
 
-    restarted = _storage(tmp_path, critic=True)
+    restarted = _storage(tmp_path, critic=True, jobs_root=tmp_path / "jobs")
     assert not restarted.validate_capacity()["blocked"]
     assert not restarted.intent_path.exists()
     assert restarted.check_rollout_owner("job-0", 0)
@@ -1248,6 +1258,7 @@ def test_write_hf_export_marker_fsyncs_files_and_dirs_before_marker(
         shard,
         index,
         output,
+        output.parent,
     ]
 
 
@@ -1395,3 +1406,57 @@ def test_intent_case3_terminal_owner_discards_assets_and_restores_trackers(
 
     with reconciled.admit(rollout_id=abandoned) as admit_plan:
         assert not admit_plan["blocked"], admit_plan
+
+
+@pytest.mark.unit
+def test_intent_case2_terminal_owner_discards_assets_and_allows_base_start(tmp_path: Path) -> None:
+    from reef.train.local_jobs import RESULT_FILE
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+    from reef.train.slime_backend.reef_adapters.startup import check_start_in_save_root
+
+    jobs_root = tmp_path / "jobs"
+    storage = _storage(tmp_path, critic=True, saves_optimizer=True, jobs_root=jobs_root)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-owner", 0, reward=0.8, schedule_state=None)
+        hf, actor, critic = storage.required_assets(0)
+        _write_bytes(hf, 10)
+        checkpoint_storage.write_hf_export_marker(hf, 0)
+        _write_bytes(actor, 10)
+        save_scheduler_progress(actor.parent, 0, 8)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        _write_bytes(critic, 10)
+        save_scheduler_progress(critic.parent, 0, 8)
+        (critic.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+
+    durable_io.write_json(
+        jobs_root / "job-owner" / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"}
+    )
+
+    # Without jobs_root, ownership cannot be checked, so Case-2 stays pending and nothing is published or deleted.
+    preflight_storage = _storage(tmp_path, critic=True, saves_optimizer=True)
+    preflight_plan = preflight_storage.validate_capacity()
+    assert not preflight_plan["blocked"], preflight_plan
+    assert preflight_storage.intent_path.exists()
+    assert not preflight_storage.check_rollout_owner("job-owner", 0)
+    assert hf.is_dir()
+    assert actor.is_dir()
+    assert critic.is_dir()
+    assert checkpoint_storage.latest_megatron_iteration(actor.parent) == 0
+
+    # With jobs_root set and terminal owner, reconciliation discards the HF export, native checkpoints, and tracker.
+    reconciled = _storage(tmp_path, critic=True, saves_optimizer=True, jobs_root=jobs_root)
+    assert reconciled.terminal_intent_clears_tracker()
+    plan = reconciled.validate_capacity()
+    assert not plan["blocked"], plan
+    assert not reconciled.intent_path.exists()
+    assert not reconciled.check_rollout_owner("job-owner", 0)
+    assert not hf.exists()
+    assert not actor.exists()
+    assert not critic.exists()
+    assert not checkpoint_storage.pending_scheduler_path(actor.parent, 0).exists()
+    assert not checkpoint_storage.pending_scheduler_path(critic.parent, 0).exists()
+    assert checkpoint_storage.latest_megatron_iteration(actor.parent) is None
+    assert checkpoint_storage.latest_megatron_iteration(critic.parent) is None
+    assert not (actor.parent / checkpoint_storage.MEGATRON_TRACKER).exists()
+    assert not (critic.parent / checkpoint_storage.MEGATRON_TRACKER).exists()
+    assert check_start_in_save_root(actor.parent, None, None) is False

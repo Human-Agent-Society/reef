@@ -66,8 +66,9 @@ In each trajectory, the agent's steps train. These steps stay as context, and do
 
 - a step with ``is_copied_context: true``;
 - a step whose call did not end normally: its ``metrics.extra.finish_reason`` is ``length``, ``max_tokens``,
-  ``max_output_tokens``, ``model_context_window_exceeded``, ``abort``, ``content_filter``, ``refusal``, ``error``,
-  ``failed`` or ``cancelled``.
+  ``max_output_tokens``, ``model_context_window_exceeded``, ``stop_sequence`` (a stop string ended the reply, so the
+  step stays as context and does not train an unsampled end-of-turn token), ``abort``, ``content_filter``,
+  ``refusal``, ``error``, ``failed`` or ``cancelled``.
 
 A step without a finish reason trains.
 

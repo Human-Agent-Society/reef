@@ -199,8 +199,9 @@ turns are context. These turns of the agent do not train:
 
 - A turn with ``is_copied_context: true``.
 - A turn whose model call ended abnormally. ``metrics.extra.finish_reason`` is then a truncation (``length``,
-  ``max_tokens``, ``max_output_tokens`` or ``model_context_window_exceeded``), ``abort``, ``content_filter``,
-  ``refusal``, ``error``, ``failed`` or ``cancelled``. A turn without a finish reason trains.
+  ``max_tokens``, ``max_output_tokens`` or ``model_context_window_exceeded``), a stop-string match
+  (``stop_sequence``, so the turn stays as context and does not train an unsampled end-of-turn token), ``abort``,
+  ``content_filter``, ``refusal``, ``error``, ``failed`` or ``cancelled``. A turn without a finish reason trains.
 
 A trajectory that cannot train is skipped with a warning. A turn can hold an image when the training backend trains on
 images (`Upload trajectories <http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__). Serve and

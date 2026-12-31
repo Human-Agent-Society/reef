@@ -4878,3 +4878,149 @@ def test_a_refusal_during_a_failed_preparation_is_the_result_of_the_job(stepped,
     status = ran(stepped, sft_job(stepped))
     assert (status.state, status.error) == ("failed", "TooManyRolloutsFailedError: 3 of 4")
     assert status.metrics == refusal["metrics"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("hf_complete", [False, True])
+def test_submit_defers_stale_tracker_only_for_terminal_pending_intent_and_cleans_on_launch(
+    tmp_path: Path, parsed, monkeypatch: pytest.MonkeyPatch, hf_complete: bool
+) -> None:
+    from reef.train.slime_backend.reef_adapters.training_job.storage import (
+        MEGATRON_TRACKER,
+        CheckpointStorage,
+        RetentionSettings,
+        latest_megatron_iteration,
+        write_hf_export_marker,
+    )
+
+    real_prepare_storage = slime_runner.prepare_checkpoint_storage
+    component = Component(SETTINGS)
+    job0 = sft_job(component, "job-0")
+    job1 = sft_job(component, "job-1")
+    save_root = component.save_root_of(job1)
+    root_args = component.save_root_args(save_root)
+    source_hf = tmp_path / "source-hf"
+    source_hf.mkdir(parents=True, exist_ok=True)
+    (source_hf / "model.safetensors").write_bytes(b"0" * 4096)
+    retention = RetentionSettings(max_storage_bytes=1 << 30, min_free_space_bytes=0)
+    storage = CheckpointStorage(
+        retention,
+        hf_template=root_args.save_hf,
+        megatron_root=root_args.save,
+        source_hf=source_hf,
+        disk_usage=lambda _path: Namespace(total=1 << 40, used=0, free=1 << 40),
+        jobs_root=component.jobs_root,
+    )
+    owner_dir = component.job_directory(job0.job_id)
+    owner_dir.mkdir(parents=True, exist_ok=True)
+    with storage.admit(rollout_id=0):
+        storage.begin_save(job0.job_id, 0, reward=0.5, schedule_state=None)
+        hf0, actor0 = storage.pair_paths(0)
+        actor0.mkdir(parents=True)
+        (actor0 / "weights").write_bytes(b"w" * 16)
+        (actor0.parent / MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        if hf_complete:
+            hf0.mkdir(parents=True)
+            (hf0 / "model.safetensors").write_bytes(b"h" * 16)
+            write_hf_export_marker(hf0, 0)
+
+    # A resumable owner (no result.json) must still reject a new base-start submission.
+    with pytest.raises(ValueError, match="startup weights only before the first saved rollout"):
+        component.submit(job1)
+    assert storage.intent_path.exists()
+    assert latest_megatron_iteration(storage.megatron_root) == 0
+
+    # Once the owner is terminal, submission accepts job-1 without reconciling storage.
+    write_json(owner_dir / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"})
+    with pytest.raises(ValueError, match="startup weights hold no optimizer state"):
+        component.submit(replace(job1, parameters={**parameters("sft"), "load_optimizer_state": True}))
+
+    component.submit(job1)
+    assert storage.intent_path.exists()
+    assert actor0.is_dir()
+    assert latest_megatron_iteration(storage.megatron_root) == 0
+    if hf_complete:
+        assert hf0.is_dir()
+
+    # The strict launch check still rejects while the tracker exists.
+    strict_params = SlimeJobParameters.from_parameters(job1.parameters, is_submitted=True)
+    with pytest.raises(ValueError, match="startup weights only before the first saved rollout"):
+        component.check_start(job1, strict_params, defer_terminal_intent=False)
+
+    # Once worker release is confirmed and driver_lock is held, check_launch reconciles and passes.
+    import copy
+
+    launch_args = copy.copy(root_args)
+    launch_args.hf_checkpoint = str(source_hf)
+    monkeypatch.setattr(slime_component, "prepare_checkpoint_storage", real_prepare_storage)
+    monkeypatch.setattr(slime_component, "job_slime_arguments", lambda *_a, **_kw: (launch_args, None, retention))
+    files = slime_component.DriverFiles(None, component.save_root_settings(save_root, source_hf), None)
+    driver_lock = slime_component.locked_file(component.root / DRIVER_LOCK_FILE)
+    assert driver_lock is not None
+    try:
+        component.driver_lock = driver_lock
+        component.check_driver_record()
+        component.check_launch(job1, files)
+    finally:
+        component.drop_driver_lock()
+
+    assert not storage.intent_path.exists()
+    assert not hf0.exists()
+    assert not actor0.exists()
+    assert latest_megatron_iteration(storage.megatron_root) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reason", ["no_intent", "prior_complete"])
+def test_submit_does_not_defer_stale_tracker_when_intent_will_not_clear_tracker(
+    tmp_path: Path, parsed, reason: str
+) -> None:
+    from reef.train.slime_backend.reef_adapters.training_job.storage import (
+        MEGATRON_TRACKER,
+        CheckpointStorage,
+        RetentionSettings,
+        write_hf_export_marker,
+    )
+
+    component = Component(SETTINGS)
+    job0 = sft_job(component, "job-0")
+    job1 = sft_job(component, "job-1")
+    root_args = component.save_root_args(component.save_root_of(job1))
+    source_hf = tmp_path / "source-hf"
+    source_hf.mkdir(parents=True, exist_ok=True)
+    (source_hf / "model.safetensors").write_bytes(b"0" * 4096)
+    storage = CheckpointStorage(
+        RetentionSettings(max_storage_bytes=1 << 30, min_free_space_bytes=0),
+        hf_template=root_args.save_hf,
+        megatron_root=root_args.save,
+        source_hf=source_hf,
+        disk_usage=lambda _path: Namespace(total=1 << 40, used=0, free=1 << 40),
+        jobs_root=component.jobs_root,
+    )
+    owner_dir = component.job_directory(job0.job_id)
+    owner_dir.mkdir(parents=True, exist_ok=True)
+    write_json(owner_dir / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"})
+
+    if reason == "no_intent":
+        storage.megatron_root.mkdir(parents=True, exist_ok=True)
+        (storage.megatron_root / MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+    else:
+        with storage.admit(rollout_id=0):
+            hf0, actor0 = storage.pair_paths(0)
+            hf0.mkdir(parents=True)
+            (hf0 / "model.safetensors").write_bytes(b"h" * 16)
+            write_hf_export_marker(hf0, 0)
+            actor0.mkdir(parents=True)
+            (actor0 / "weights").write_bytes(b"w" * 16)
+            (actor0.parent / MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+            storage.complete(job0.job_id, 0, reward=0.1)
+        with storage.admit(rollout_id=1):
+            storage.begin_save(job0.job_id, 1, reward=0.2, schedule_state=None)
+            _hf1, actor1 = storage.pair_paths(1)
+            actor1.mkdir(parents=True)
+            (actor1 / "weights").write_bytes(b"w" * 16)
+            (actor1.parent / MEGATRON_TRACKER).write_text("1", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="startup weights only before the first saved rollout"):
+        component.submit(job1)
+    assert not (component.job_directory(job1.job_id) / JOB_FILE).exists()

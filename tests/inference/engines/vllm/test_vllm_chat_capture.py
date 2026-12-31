@@ -378,6 +378,37 @@ def test_vllm_sampling_params_and_adapter_selection_use_vllm_names() -> None:
         client.sampling_params({"max_tokens": 0}, {})
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("request_body", "defaults", "expected"),
+    [
+        ({}, {}, None),
+        ({"max_tokens": None}, {}, None),
+        ({"max_completion_tokens": None, "max_tokens": 5}, {}, 5),
+        ({"max_tokens": None}, {"max_tokens": 2048}, 2048),
+        ({}, {"max_tokens": 2048}, 2048),
+        ({}, {"max_tokens": None}, None),
+        ({"max_completion_tokens": 7}, {"max_tokens": 2048}, 7),
+        ({"max_tokens": 9}, {"max_tokens": 2048}, 9),
+        ({"max_new_tokens": 11}, {"max_tokens": 2048}, 11),
+        ({"vllm_sampling_params": {"max_tokens": 13}}, {}, 13),
+    ],
+)
+def test_vllm_sampling_params_preserve_explicit_limits_and_omit_when_unset(request_body, defaults, expected) -> None:
+    sampling = VLLMGenerateClient().sampling_params(request_body, defaults)
+    if expected is None:
+        assert "max_tokens" not in sampling
+    else:
+        assert sampling["max_tokens"] == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad_limit", [0, -1, True, "5"])
+def test_vllm_sampling_params_reject_invalid_token_limits(bad_limit) -> None:
+    with pytest.raises(ValueError, match="max_completion_tokens must be a positive integer"):
+        VLLMGenerateClient().sampling_params({"max_completion_tokens": bad_limit, "max_tokens": 10}, {})
+
+
 @pytest.mark.parametrize(
     "request_body, defaults",
     [
@@ -1646,7 +1677,7 @@ def test_vllm_anthropic_reports_matched_stop_sequence_buffered_and_streamed(
 
 
 @pytest.mark.unit
-def test_vllm_anthropic_tool_use_takes_precedence_over_matched_stop_sequence() -> None:
+def test_vllm_anthropic_tool_use_keeps_the_matched_stop_sequence() -> None:
     class FakeVLLMParser:
         def extract_tool_calls(self, text, request):
             return SimpleNamespace(
@@ -1672,16 +1703,16 @@ def test_vllm_anthropic_tool_use_takes_precedence_over_matched_stop_sequence() -
         }
         buffered = await backend.inference(live_artifact(), "/v1/messages", dict(payload))
         assert buffered["stop_reason"] == "tool_use"
-        assert buffered["stop_sequence"] is None
+        assert buffered["stop_sequence"] == "END"
 
         stream = await backend.inference_stream(live_artifact(), "/v1/messages", {**payload, "stream": True})
         frames = [frame async for frame in stream.chunks]
         (delta,) = [event["delta"] for event in stream_events(frames) if event.get("type") == "message_delta"]
         assert delta["stop_reason"] == "tool_use"
-        assert delta["stop_sequence"] is None
+        assert delta["stop_sequence"] == "END"
         assert stream.record_response is not None
         assert stream.record_response["stop_reason"] == "tool_use"
-        assert stream.record_response["stop_sequence"] is None
+        assert stream.record_response["stop_sequence"] == "END"
 
     asyncio.run(serve(generate_response(finish_reason="stop", stop_reason="END"), run))
 

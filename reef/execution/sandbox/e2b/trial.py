@@ -90,6 +90,31 @@ def task_template_alias(name: str) -> str:
     return f"{TEMPLATE_ALIAS_OTHER_CHARACTER.sub('-', name)}-{digest}"
 
 
+def template_spec_hash(
+    environment_id: str,
+    docker_image: str | None,
+    cpus: int | float | None,
+    memory_mb: int | None,
+) -> str:
+    """Truncated SHA-256 digest of the inputs that determine an E2B template build.
+
+    Harbor's ``environment_id`` hashes only the files in ``environment_dir`` (or ``docker_image`` when that directory
+    is empty). Hashing ``environment_id``, ``docker_image``, normalized ``cpus``, and ``memory_mb`` together ensures
+    that changing any input passed to ``AsyncTemplate.build`` yields a distinct template alias.
+    """
+    spec = json.dumps(
+        {
+            "environment_id": environment_id,
+            "docker_image": docker_image or None,
+            "cpus": None if cpus is None else int(cpus),
+            "memory_mb": memory_mb,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(spec.encode()).hexdigest()[:SNAPSHOT_HASH_LEN]
+
+
 def dockerfile_with_copy_modes(dockerfile: str, context_dir: Path) -> str:
     """``dockerfile`` with each ``--chmod`` of a COPY or ADD done by a ``chmod`` after it.
 
@@ -192,10 +217,10 @@ class E2BTrialEnvironment(E2BEnvironment):
 
     Values: those of ``E2BEnvironment``. Harbor makes one from a trial's environment config, so the sandbox's lifetime
     (``sandbox_timeout_secs``), its startup environment and its network options are the parent's, and
-    ``type()`` is ``e2b``. The template alias uses the task name and environment hash in the grammar of
-    ``task_template_alias``, and then ``template_alias_suffix``: for a task that builds its image from a Dockerfile
-    with ``--chmod``, the template is built from ``dockerfile_with_copy_modes`` of it, and its alias ends with
-    ``COPY_MODES_TEMPLATE_SUFFIX``.
+    ``type()`` is ``e2b``. The template alias uses the task name and ``template_spec_hash`` (the environment hash,
+    image, CPUs, and memory) in the grammar of ``task_template_alias``, and then ``template_alias_suffix``: for a task
+    that builds its image from a Dockerfile with ``--chmod``, the template is built from ``dockerfile_with_copy_modes``
+    of it, and its alias ends with ``COPY_MODES_TEMPLATE_SUFFIX``.
 
     ``builds_templates`` is the bool of the environment config's ``kwargs.builds_templates``, True when the config
     has none. When it is false, the environment builds no template: ``_create_template`` raises
@@ -248,8 +273,16 @@ class E2BTrialEnvironment(E2BEnvironment):
             kwargs["sandbox_timeout_sec"] = kwargs.pop("sandbox_timeout_secs")
         kwargs.setdefault("sandbox_timeout_sec", SANDBOX_LIFETIME_MAX_S)
         super().__init__(*args, renew_interval_sec=0, **kwargs)
-        # Keep existing prepared aliases. Harbor's new tagged templates have a separate lifecycle.
-        alias = f"{self.environment_name}__{self.environment_id[:SNAPSHOT_HASH_LEN]}"
+        # Include every build input in the untagged alias; Harbor's environment_id omits task.toml resources and
+        # ignores docker_image when environment_dir is non-empty, and Harbor's tagged templates have a separate
+        # lifecycle.
+        spec_hash = template_spec_hash(
+            self.environment_id,
+            self.task_env_config.docker_image,
+            self._effective_cpus,
+            self._effective_memory_mb,
+        )
+        alias = f"{self.environment_name}__{spec_hash}"
         self._template_name = task_template_alias(alias.replace("/", "__").replace(".", "-"))
         self.builds_templates = builds_templates
         #: The ``time.monotonic()`` value when ``start`` began, or None before it.
@@ -690,5 +723,6 @@ __all__ = [
     "reap_trial_sandboxes",
     "task_environments",
     "task_template_alias",
+    "template_spec_hash",
     "trial_sandbox_metadata",
 ]

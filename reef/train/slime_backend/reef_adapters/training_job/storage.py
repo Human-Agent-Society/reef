@@ -214,7 +214,7 @@ def sync_hf_export_dir(output_dir: Path) -> None:
 
 
 def write_hf_export_marker(output_dir: Path, rollout_id: int) -> None:
-    """Sync ``output_dir``'s contents and write the durable completion marker inside it.
+    """Sync ``output_dir``'s contents and parent directory, then write the durable completion marker inside it.
 
     Syncing here makes single-node full-weight exports durable before ``.reef-complete``
     appears. For multi-node exports on a shared filesystem, callers must also sync each
@@ -222,6 +222,7 @@ def write_hf_export_marker(output_dir: Path, rollout_id: int) -> None:
     ``ReefMegatronTrainRayActor.finish_full_hf_export``).
     """
     sync_hf_export_dir(output_dir)
+    fsync_dir(output_dir.parent)
     write_json(
         output_dir / HF_COMPLETE_MARKER,
         {"version": 1, "rollout_id": rollout_id, "directory": str(output_dir.resolve())},
@@ -839,14 +840,51 @@ class CheckpointStorage:
                 known.add(critic_path)
         return known
 
+    def terminal_intent_clears_tracker(self) -> bool:
+        """Return whether a terminal owner's pending intent explains the actor tracker and clearing it removes it.
+
+        Read-only: takes no lock, creates no directories, and modifies nothing on disk. Callers use this during
+        submission to defer the base-start stale-tracker refusal until worker-safe reconciliation runs under
+        ``driver_lock``.
+        """
+        if (
+            self.jobs_root is None
+            or self.meta_root.is_symlink()
+            or self.records_root.is_symlink()
+            or self.receipt_path.is_symlink()
+            or self.receipt_path.exists()
+        ):
+            return False
+        if (self.megatron_root / MEGATRON_TRACKER).is_symlink():
+            return False
+        tracker = latest_megatron_iteration(self.megatron_root)
+        if tracker is None:
+            return False
+        try:
+            intent = self.read_pending_intent()
+        except (CheckpointStorageError, OSError, ValueError):
+            return False
+        if intent is None or intent["rollout_id"] != tracker or not self.is_owner_terminal(intent["job_id"]):
+            return False
+        actor_path = self.intent_assets(intent)[1]
+        if actor_path.is_symlink() or not actor_path.is_dir():
+            return False
+        records, errors = self._records(allow_deleting=True)
+        if errors:
+            return False
+        complete = [record for record in records if record["status"] == "COMPLETE"]
+        return self.prior_complete_rollout(self.megatron_root, tracker, complete) is None
+
     def reconcile_intent(self, intent: Mapping[str, Any]) -> None:
         """Reconcile an interrupted save recorded in ``saving.json`` across the three crash states.
 
         Case 1 (actor tracker did not advance): remove partial HF, staging, actor, critic, and staged scheduler files
         and unlink the intent so the next driver retrains ``rollout_id``.
         Case 2 (actor tracker advanced and HF export is complete): remove any uncommitted critic directory (without
-        fabricating stale critic weights) and staging leftovers, publish ``COMPLETE`` with the intent's metadata, and
-        unlink the intent.
+        fabricating stale critic weights) and staging leftovers. When ``jobs_root`` is unset, leave the intent pending
+        so preflight neither discards nor prematurely publishes an abandoned save. When the owning job has a terminal
+        result file, durably discard the HF and native assets and restore affected critic and actor trackers; for a
+        resumable owner, publish ``COMPLETE`` with the intent's metadata and unlink the intent.
         Case 3 (actor tracker advanced and HF export is missing or incomplete): remove incomplete HF, staging, and
         uncommitted critic directories. When the caller supplied ``jobs_root`` (after confirming prior worker
         release) and the owning job has a terminal result file, durably discard the abandoned assets and restore
@@ -906,7 +944,19 @@ class CheckpointStorage:
         self.remove_hf_staging(hf_path, rollout_id, job_id)
         committed_critics = self.clean_uncommitted_critics(job_id, rollout_id, critic_paths)
         if hf_export_complete(hf_path, rollout_id):
-            # Case 2: actor and HF export are complete; publish with the intent's metadata.
+            # Case 2: actor and HF export are complete. Check ownership before publishing: leave pending when
+            # ``jobs_root`` is unset so preflight cannot publish or lose an abandoned save, discard for terminal
+            # owners, and publish for resumable owners.
+            if self.jobs_root is None:
+                return
+            if self.is_owner_terminal(job_id):
+                logger.warning(
+                    "discarding abandoned Case-2 save for rollout %d of terminal job %s",
+                    rollout_id,
+                    job_id,
+                )
+                self.discard_terminal_intent(job_id, rollout_id, hf_path, actor_path, committed_critics)
+                return
             if len(committed_critics) < len(critic_paths):
                 missing = [str(path) for path in critic_paths if path not in committed_critics]
                 logger.warning(
@@ -938,7 +988,7 @@ class CheckpointStorage:
                 rollout_id,
                 job_id,
             )
-            self.discard_terminal_intent(job_id, rollout_id, actor_path, committed_critics)
+            self.discard_terminal_intent(job_id, rollout_id, hf_path, actor_path, committed_critics)
 
     def is_owner_terminal(self, job_id: str) -> bool:
         """Return whether ``jobs_root`` is configured and holds a terminal result file for ``job_id``."""
@@ -948,18 +998,20 @@ class CheckpointStorage:
         self,
         job_id: str,
         rollout_id: int,
+        hf_path: Path,
         actor_path: Path,
         committed_critics: Sequence[Path],
     ) -> None:
-        """Discard an abandoned Case-3 save whose owning job is terminal and restore affected trackers.
+        """Discard an abandoned Case-2 or Case-3 save whose owning job is terminal and restore affected trackers.
 
-        Restore critic trackers before the actor tracker so a crash mid-cleanup re-enters Case 3
-        (before the actor tracker moves) or Case 1 (after the actor tracker moves).
+        Remove ``hf_path`` and restore critic trackers before the actor tracker so a crash mid-cleanup re-enters
+        Case 3 (before the actor tracker moves) or Case 1 (after the actor tracker moves).
         """
         records, errors = self._records(allow_deleting=True)
         if errors:
             raise CheckpointStorageError(f"cannot restore checkpoint trackers: {'; '.join(errors)}")
         complete = [record for record in records if record["status"] == "COMPLETE"]
+        self.remove_asset_durable(hf_path, self._tombstone_path(hf_path, rollout_id, job_id))
         for critic_path in committed_critics:
             self.restore_tracker(critic_path.parent, rollout_id, complete)
         self.restore_tracker(actor_path.parent, rollout_id, complete)
@@ -972,8 +1024,10 @@ class CheckpointStorage:
         fsync_dir(self.meta_root)
 
     @staticmethod
-    def restore_tracker(root: Path, abandoned_rollout_id: int, complete_records: Sequence[Mapping[str, Any]]) -> None:
-        """Restore ``root``'s Megatron tracker to the newest complete checkpoint before ``abandoned_rollout_id``."""
+    def prior_complete_rollout(
+        root: Path, abandoned_rollout_id: int, complete_records: Sequence[Mapping[str, Any]]
+    ) -> int | None:
+        """Return the newest complete rollout in ``root`` before ``abandoned_rollout_id`` whose directory exists."""
         candidates = [
             rollout_id
             for record in complete_records
@@ -981,9 +1035,17 @@ class CheckpointStorage:
             and (iteration := megatron_iteration_path(root, rollout_id)).is_dir()
             and not iteration.is_symlink()
         ]
+        return max(candidates) if candidates else None
+
+    @classmethod
+    def restore_tracker(
+        cls, root: Path, abandoned_rollout_id: int, complete_records: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Restore ``root``'s Megatron tracker to the newest complete checkpoint before ``abandoned_rollout_id``."""
+        previous = cls.prior_complete_rollout(root, abandoned_rollout_id, complete_records)
         tracker = root / MEGATRON_TRACKER
-        if candidates:
-            write_text(tracker, str(max(candidates)))
+        if previous is not None:
+            write_text(tracker, str(previous))
         else:
             tracker.unlink(missing_ok=True)
             fsync_dir(root)

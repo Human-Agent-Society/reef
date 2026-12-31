@@ -204,8 +204,9 @@ def prepare_checkpoint_storage(
     whose arguments name the scenario's model, checks the storage.
 
     Callers that hold the driver lock after confirming prior worker release may
-    pass ``jobs_root`` so reconciliation can discard an abandoned Case-3 save
-    intent belonging to a terminal job instead of wedging later jobs.
+    pass ``jobs_root`` so reconciliation can discard an abandoned Case-2 or
+    Case-3 save intent belonging to a terminal job instead of wedging later
+    jobs.
     """
     critic_root = (args.critic_save or f"{args.save}-critic") if args.use_critic else None
     storage = CheckpointStorage(
