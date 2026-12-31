@@ -1467,6 +1467,45 @@ def test_turn_decision_ignores_skipped_tool_calls(monkeypatch, tmp_path) -> None
 
 
 @pytest.mark.unit
+def test_turn_decision_returns_none_when_any_call_has_invalid_json_arguments(monkeypatch) -> None:
+    modules = load_modules(monkeypatch)
+    report = modules.report
+    next_week = {"command": "./novamind-operation next-week 'grow' 990000 980000 970000"}
+
+    def captured(*calls: tuple[str, str]) -> dict:
+        return {
+            "response": {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"id": f"c{index}", "type": "function", "function": {"name": name, "arguments": args}}
+                                for index, (name, args) in enumerate(calls, start=1)
+                            ],
+                        }
+                    }
+                ]
+            }
+        }
+
+    scripts: dict[str, str] = {}
+    assert report.turn_decision(captured(("bash", json.dumps(next_week)), ("bash", "{bad")), scripts) is None
+    assert scripts == {}
+
+    write_args = json.dumps({"path": "unwritten.py", "content": "nm.pricing.set_prices(A=10)"})
+    assert report.turn_decision(captured(("write_file", write_args), ("read_file", "{bad")), scripts) is None
+    assert scripts == {}
+
+    # Valid JSON arguments that happen to contain a "raw" key must not be mistaken for tool_calls()'s fallback.
+    with_raw_key = json.dumps({**next_week, "raw": "literal"})
+    assert report.turn_decision(captured(("bash", with_raw_key)), scripts) == "next_week"
+    # Empty argument strings pass the agent's `if call.function.arguments:` check.
+    assert report.turn_decision(captured(("bash", json.dumps(next_week)), ("read_file", "")), scripts) == "next_week"
+
+
+@pytest.mark.unit
 def test_tool_script_rejects_non_object_arguments(monkeypatch, tmp_path) -> None:
     modules = load_modules(monkeypatch)
     assert run_tool(modules, tmp_path, "bash", ["ls"]) == {"result": "Error: Tool arguments must be a JSON object"}
