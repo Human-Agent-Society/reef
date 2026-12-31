@@ -138,10 +138,15 @@ class EngineWorker(ABC):
         return [engine for engine in self.all_engines if engine is not None]
 
     def live_engines(self, operation: str) -> list[Any]:
-        """The live engine actors; ``RuntimeError`` when there is none to run ``operation``."""
+        """Every engine actor when all slots are live; ``RuntimeError`` when any slot is empty for ``operation``."""
         engines = self.engines
         if not engines:
             raise RuntimeError(f"no {self.engine_name} engines can {operation}")
+        if len(engines) < len(self.all_engines):
+            raise RuntimeError(
+                f"{len(self.all_engines) - len(engines)} of {len(self.all_engines)} {self.engine_name} "
+                f"engines are down and cannot {operation}"
+            )
         return engines
 
     def get_runtime_load_ids(self) -> list[str]:
@@ -226,19 +231,31 @@ class EngineSlots(InferenceEngineGroup):
     def __init__(self, worker: EngineWorker) -> None:
         self.worker = worker
 
-    def pause(self) -> Any:
-        return gathered(engine.pause_generation.remote(self.worker.pause_mode) for engine in self.worker.engines)
-
-    def resume(self) -> Any:
-        return gathered(engine.continue_generation.remote() for engine in self.worker.engines)
-
-    def recover(self) -> int:
+    def retire_failed_slots(self) -> int:
+        """Retire every non-None slot that fails ``check_health``, leaving it None; return how many were retired."""
         all_engines = self.worker.all_engines
         failed = failed_engine_slots(all_engines)
         if failed:
             retire_engines([all_engines[index] for index in failed])
             for index in failed:
                 all_engines[index] = None
+        return len(failed)
+
+    def pause(self) -> Any:
+        """Retire failed engine slots, then pause every remaining live engine in the worker's pause mode."""
+        self.retire_failed_slots()
+        engines = self.worker.engines
+        return (
+            []
+            if not engines
+            else gathered(engine.pause_generation.remote(self.worker.pause_mode) for engine in engines)
+        )
+
+    def resume(self) -> Any:
+        return gathered(engine.continue_generation.remote() for engine in self.worker.engines)
+
+    def recover(self) -> int:
+        self.retire_failed_slots()
         dead = sum(engine is None for engine in self.worker.all_engines)
         if dead:
             self.worker.relaunch_dead_engines()

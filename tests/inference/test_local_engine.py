@@ -262,6 +262,7 @@ raise SystemExit(5)
     reason="macOS KERN_PROCARGS2 hides environ after setproctitle even with SPT_NOENV=1",
 )
 def test_restart_stops_orphaned_child_after_setproctitle(tmp_path: Path) -> None:
+    pytest.importorskip("setproctitle")
     model = tmp_path / "model-a"
     model.mkdir()
     child_info_file = tmp_path / "child.json"

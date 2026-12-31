@@ -196,7 +196,9 @@ def test_recovered_engine_is_paused_before_an_in_place_update_continues(killed) 
 
     class DeadServerGroup(_ServerGroup):
         def recover(self):
-            self.all_engines[:] = [types.SimpleNamespace(pause_generation=RecordingRemote("pause"))]
+            self.all_engines[:] = [
+                types.SimpleNamespace(check_health=_RemoteMethod(object()), pause_generation=RecordingRemote("pause"))
+            ]
 
     manager = _worker(DeadServerGroup([None]))
     manager.control.paused = True
@@ -220,7 +222,10 @@ def test_a_pause_before_a_publication_reaches_each_live_engine_in_the_configured
             calls.append(":".join((self.event, *map(str, args))))
             return self.event
 
-    engines = [types.SimpleNamespace(pause_generation=RecordingRemote("pause")) for _ in range(2)]
+    engines = [
+        types.SimpleNamespace(check_health=_RemoteMethod(object()), pause_generation=RecordingRemote("pause"))
+        for _ in range(2)
+    ]
     # The dead slot recovers later; the pause fences the engines that survive.
     group = _ServerGroup([*engines, None])
     manager = _worker(group, SGLangSettings("model", 1, 1, 1, pause_mode=pause_mode))

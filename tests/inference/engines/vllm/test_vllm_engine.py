@@ -242,6 +242,7 @@ def test_shutdown_stops_orphaned_child_after_server_is_killed(monkeypatch):
     reason="macOS KERN_PROCARGS2 hides environ after setproctitle even with SPT_NOENV=1",
 )
 def test_shutdown_stops_orphaned_child_after_setproctitle_and_server_kill(monkeypatch):
+    pytest.importorskip("setproctitle")
     real_popen = subprocess.Popen
     child_script = (
         "import json, os, time\n"
