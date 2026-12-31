@@ -15,10 +15,24 @@ from tests.support.chat_backend import BODIES, PATCH, RESPONSES_BODY, USAGE, Cha
 
 from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.inference import dialects
-from reef.inference.anthropic import BILLING_HEADER, anthropic_request, strip_billing_header_blocks
+from reef.inference.anthropic import (
+    BILLING_HEADER,
+    LOCAL_THINKING_SIGNATURE,
+    anthropic_request,
+    strip_billing_header_blocks,
+)
 from reef.inference.chat import response_json_schema
 from reef.inference.contracts import InferenceHandler
-from reef.inference.dialects import BATCH_SECONDS, MESSAGES_PATH, RESPONSES_PATH, DeltaBatch, NativeCall, model_call
+from reef.inference.dialects import (
+    BATCH_SECONDS,
+    MESSAGES_PATH,
+    RESPONSES_PATH,
+    DeltaBatch,
+    MessagesCall,
+    NativeCall,
+    event_bytes,
+    model_call,
+)
 from reef.inference.engines.sglang.chat import SGLangGenerateClient, SGLangInferenceHandler
 from reef.inference.engines.vllm.chat import VLLMGenerateClient, VLLMInferenceHandler
 from reef.inference.http import InferenceProxyRuntime
@@ -96,7 +110,7 @@ def test_a_call_that_the_backend_serves_itself_is_not_converted():
 def test_a_buffered_message_keeps_reasoning_tools_and_cached_tokens():
     reply = send(ChatBackend(), MESSAGES_PATH)
     assert reply["content"] == [
-        {"type": "thinking", "thinking": "let me think", "signature": ""},
+        {"type": "thinking", "thinking": "let me think", "signature": LOCAL_THINKING_SIGNATURE},
         {"type": "text", "text": "Hello"},
         {"type": "tool_use", "id": "call_a", "name": "shell", "input": {"cmd": "ls"}},
         {"type": "tool_use", "id": "call_b", "name": "apply_patch", "input": {"content": PATCH}},
@@ -111,6 +125,13 @@ def test_a_streamed_message_builds_the_same_reply():
     assert events[0]["type"] == "message_start" and events[-1]["type"] == "message_stop"
     blocks = [event["content_block"]["type"] for event in events if event["type"] == "content_block_start"]
     assert blocks == ["thinking", "text", "tool_use", "tool_use"]
+    thinking_events = [event for event in events if event.get("index") == 0]
+    thinking_types = [
+        event["delta"]["type"] if event["type"] == "content_block_delta" else event["type"]
+        for event in thinking_events
+    ]
+    assert thinking_types[-2:] == ["signature_delta", "content_block_stop"]
+    assert thinking_events[-2]["delta"]["signature"] == LOCAL_THINKING_SIGNATURE
     arguments: dict[int, str] = {}
     for event in events:
         if event["type"] == "content_block_delta" and event["delta"]["type"] == "input_json_delta":
@@ -919,3 +940,84 @@ def test_native_engine_clients_forward_json_schema_in_sampling_params() -> None:
     assert json.loads(sglang_params["json_schema"]) == schema
     vllm_params = VLLMGenerateClient().sampling_params(request, {})
     assert vllm_params["structured_outputs"] == {"json": schema}
+
+
+def test_thinking_signatures_are_filled_when_blank_and_preserved_when_present() -> None:
+    call = MessagesCall(ChatBackend(), BODIES[MESSAGES_PATH], model_name="engine-name")
+    buffered = call.reply(
+        {
+            "content": [
+                {"type": "thinking", "thinking": "a"},
+                {"type": "thinking", "thinking": "b", "signature": ""},
+                {"type": "thinking", "thinking": "c", "signature": "   "},
+                {"type": "thinking", "thinking": "d", "signature": "upstream-sig"},
+                {"type": "text", "text": "ok"},
+            ]
+        },
+        {},
+    )
+    assert [block.get("signature") for block in buffered["content"]] == [
+        LOCAL_THINKING_SIGNATURE,
+        LOCAL_THINKING_SIGNATURE,
+        LOCAL_THINKING_SIGNATURE,
+        "upstream-sig",
+        None,
+    ]
+
+    def run_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        stream_call = MessagesCall(ChatBackend(), BODIES[MESSAGES_PATH], model_name="engine-name")
+        frames = [frame for event in events for frame in stream_call.event_frames(event_bytes(event), {})]
+        return [json.loads(frame_data(frame)) for frame in frames]
+
+    stop = {"type": "content_block_stop", "index": 0}
+    empty_start = {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+    }
+    signed_start = {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {"type": "thinking", "thinking": "", "signature": "upstream-sig"},
+    }
+    thinking_delta = {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "hm"}}
+
+    def sig_delta(signature: str) -> dict[str, Any]:
+        return {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "signature_delta", "signature": signature},
+        }
+
+    # Blank signature_delta is rewritten in place without adding a duplicate.
+    rewritten = run_events([empty_start, thinking_delta, sig_delta("   "), stop])
+    assert [
+        event["delta"]["signature"] for event in rewritten if event.get("delta", {}).get("type") == "signature_delta"
+    ] == [LOCAL_THINKING_SIGNATURE]
+    # Missing signature_delta is inserted right before content_block_stop.
+    inserted = run_events([empty_start, thinking_delta, stop])
+    assert [
+        event["delta"]["type"] if event["type"] == "content_block_delta" else event["type"] for event in inserted
+    ] == [
+        "content_block_start",
+        "thinking_delta",
+        "signature_delta",
+        "content_block_stop",
+    ]
+    assert inserted[2]["delta"]["signature"] == LOCAL_THINKING_SIGNATURE
+    # Upstream non-blank signatures are preserved in both signature_delta and content_block_start.
+    preserved_delta = run_events([empty_start, thinking_delta, sig_delta("upstream-sig"), stop])
+    assert [
+        event["delta"]["signature"]
+        for event in preserved_delta
+        if event.get("delta", {}).get("type") == "signature_delta"
+    ] == ["upstream-sig"]
+    preserved_start = run_events([signed_start, thinking_delta, stop])
+    assert [event["type"] for event in preserved_start] == [
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+    ]
+    assert preserved_start[0]["content_block"]["signature"] == "upstream-sig"
+    dropped_blank = run_events([signed_start, sig_delta(""), stop])
+    assert [event["type"] for event in dropped_blank] == ["content_block_start", "content_block_stop"]

@@ -21,6 +21,7 @@ from reef.core.trajectory.atif import exchange_messages
 from reef.core.trajectory.rendering import normalize_messages_for_template
 from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.harness.capture import call_answered
+from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE
 from reef.inference.api.streaming import stream_record
 from reef.inference.chat_streaming import (
     ChatStreamRelay,
@@ -769,7 +770,7 @@ def test_anthropic_facade_normalizes_messages_and_returns_no_training_block(tmp_
         assert response["stop_reason"] == "end_turn"
         assert response["usage"] == {"input_tokens": 2, "output_tokens": 2}
         assert response["content"] == [
-            {"type": "thinking", "thinking": "working", "signature": ""},
+            {"type": "thinking", "thinking": "working", "signature": LOCAL_THINKING_SIGNATURE},
             {"type": "text", "text": "Finished."},
         ]
         assert "training" not in response
@@ -1588,8 +1589,14 @@ def test_streaming_anthropic_reassembles_incremental_sglang_thinking_chunks(pre_
         recorded = stream_record(stream, body, complete=True)
         if pre_opened:
             assert (thinking, answer) == ("work", "answer")
+            sig_events = [
+                event
+                for event in events
+                if event["type"] == "content_block_delta" and event["delta"]["type"] == "signature_delta"
+            ]
+            assert [event["delta"]["signature"] for event in sig_events] == [LOCAL_THINKING_SIGNATURE]
             assert recorded["content"] == [
-                {"type": "thinking", "thinking": "work", "signature": ""},
+                {"type": "thinking", "thinking": "work", "signature": LOCAL_THINKING_SIGNATURE},
                 {"type": "text", "text": "answer"},
             ]
         else:
