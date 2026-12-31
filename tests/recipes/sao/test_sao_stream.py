@@ -54,12 +54,14 @@ def stream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ModuleType:
     for name in [name for name in sys.modules if name.split(".")[0] in ("harness", "training_state")]:
         monkeypatch.delitem(sys.modules, name)
     monkeypatch.syspath_prepend(str(EXAMPLE))
-    spec = importlib.util.spec_from_file_location("sao_stream", EXAMPLE / "stream.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    yield module
-    for name in [name for name in sys.modules if name.split(".")[0] in ("harness", "training_state")]:
-        del sys.modules[name]
+    try:
+        spec = importlib.util.spec_from_file_location("sao_stream", EXAMPLE / "stream.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        yield module
+    finally:
+        for name in [name for name in sys.modules if name.split(".")[0] in ("harness", "training_state")]:
+            del sys.modules[name]
 
 
 def run_driver(stream: ModuleType, monkeypatch: pytest.MonkeyPatch, progress: Progress, reasons: list[str]) -> list:
@@ -209,3 +211,18 @@ def test_a_rollout_goes_on_when_the_read_of_the_serving_version_fails(stream, mo
     assert stream.serving_artifact() is None
     # Nothing listens on Reef's port: the rollout failed, and the driver tries it again.
     assert issubclass(ConnectionRefusedError, stream.ROLLOUT_FAILURES)
+
+
+def test_failed_stream_import_restores_example_modules(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    original = ModuleType("harness")
+    monkeypatch.setitem(sys.modules, "harness", original)
+    monkeypatch.delitem(sys.modules, "training_state", raising=False)
+    (tmp_path / "harness.py").write_text("")
+    (tmp_path / "training_state.py").write_text("")
+    (tmp_path / "stream.py").write_text("import harness, training_state\nraise RuntimeError('bad settings')\n")
+    with monkeypatch.context() as patch:
+        patch.setattr(sys.modules[__name__], "EXAMPLE", tmp_path)
+        with pytest.raises(RuntimeError, match="bad settings"):
+            next(stream.__wrapped__(patch, tmp_path))
+    assert sys.modules["harness"] is original
+    assert "training_state" not in sys.modules
