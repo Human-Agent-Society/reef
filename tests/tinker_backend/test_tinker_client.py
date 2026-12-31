@@ -607,16 +607,15 @@ def test_installed_sdk_call_signatures_and_datum_without_network():
     ]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="tinker 0.38 removed the archive download that TinkerSamplerWeights.download calls, so Reef's engines "
-    "cannot load a Tinker adapter with the pinned SDK",
-)
-def test_the_installed_sdk_gives_the_archive_that_the_engines_weights_download():
-    pytest.importorskip("tinker")
-    from tinker.lib.public_interfaces.rest_client import RestClient
+def test_the_installed_sdk_supports_the_cookbook_sampler_export():
+    tinker = pytest.importorskip("tinker")
+    pytest.importorskip("tinker_cookbook")
+    from tinker_cookbook.weights._download import _download_through_export
 
-    assert hasattr(RestClient, "get_checkpoint_archive_url_from_tinker_path")
+    assert callable(_download_through_export)
+    assert callable(tinker.ServiceClient.create_training_client_from_state)
+    assert callable(tinker.TrainingClient.save_weights_external)
+    assert callable(tinker.RestClient.get_external_weights_urls)
 
 
 def test_an_imported_manifest_is_checked_by_its_state_path_alone(client):
