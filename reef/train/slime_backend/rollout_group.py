@@ -13,14 +13,22 @@ run under a process lease of their own (``SERVING_FILE``), so a driver's process
 
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import ray
 
+from reef.core.closing import CloseErrors
 from reef.execution.executor.placement import GpuBundles
 from reef.execution.executor.process_guard import DEPLOYMENT_ENV
+from reef.storage.durable_files import read_json, write_json
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
+from reef.train.slime_backend.objectives.native import DATASET_SOURCE_PATH, SLIME_DEFAULT_SOURCE_PATH
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup
 
@@ -29,9 +37,92 @@ from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup
 SGLANG_PLUGIN_ENV = "SGLANG_REEF_PLUGIN"
 
 
-#: The component's Slime serving session, in its save root: ``session``, the name of Slime's serving actors, and
-#: ``lease``, the process lease (``reef.execution.executor.process_guard``) that they and their engines run under.
+#: The component's Slime serving session, in its save root: ``session``, the name of Slime's serving actors,
+#: ``lease``, the process lease (``reef.execution.executor.process_guard``) that they and their engines run under,
+#: ``config_digest``, the digest of Slime's retained rollout configuration for the session's canonical arguments,
+#: and optionally ``needs_dispose`` when an interrupted colocated driver left the engines needing disposal.
 SERVING_FILE = "reef-serving.json"
+
+#: Maximum seconds to wait for ``ServingCluster.detach_training`` when closing after an interrupted rollout call.
+#: Bounded so cleanup finishes well inside ``DRIVER_STOP_TIMEOUT_S`` (60 s).
+INTERRUPTED_DETACH_TIMEOUT_S = 15.0
+
+#: Training-only argument names removed before handing arguments to Slime's serving owner and rollout manager.
+#: None of these fields are read by ``ServingCluster``, ``RolloutManager``, ``BatchBuilder``, ``ReefDatasetSource``,
+#: SGLang deployment/rollout, or Reef's task rollout generator.
+TRAINING_ONLY_SERVING_ARGS = frozenset(
+    {
+        # Optimizer, schedule, and regularization.
+        "num_steps_per_rollout",
+        "optimizer",
+        "lr",
+        "min_lr",
+        "lr_decay_style",
+        "lr_decay_iters",
+        "lr_warmup_iters",
+        "lr_warmup_fraction",
+        "lr_warmup_init",
+        "override_opt_param_scheduler",
+        "adam_beta1",
+        "adam_beta2",
+        "adam_eps",
+        "weight_decay",
+        "clip_grad",
+        "attention_dropout",
+        "hidden_dropout",
+        "decoupled_lr",
+        # Loss, objective, and critic trainer controls.
+        "loss_type",
+        "loss_family",
+        "loss_family_ref",
+        "pg_loss_type",
+        "eps_clip",
+        "eps_clip_high",
+        "eps_clip_c",
+        "kl_coef",
+        "use_kl_loss",
+        "kl_loss_coef",
+        "kl_loss_type",
+        "entropy_coef",
+        "gamma",
+        "lambd",
+        "use_tis",
+        "tis_clip",
+        "tis_clip_low",
+        "compute_advantages_and_returns",
+        "calculate_per_token_loss",
+        "score_centering",
+        "score_centering_min_tail_mass",
+        "critic_lr",
+        "critic_steps_per_actor",
+        "num_critic_only_steps",
+        "critic_save",
+        "critic_init",
+        "critic_save_interval",
+        # Worker-side hooks and wire metadata.
+        "custom_loss_function_path",
+        "custom_pg_loss_function_path",
+        "custom_advantage_function_path",
+        "custom_megatron_before_log_prob_hook_path",
+        "custom_megatron_init_path",
+        "custom_critic_args_hook_path",
+        "custom_model_provider_path",
+        "custom_rollout_data_keys",
+        # Worker-side LoRA, backup, checkpoint, and reference model settings.
+        "megatron_lora_rank",
+        "megatron_lora_alpha",
+        "megatron_lora_dropout",
+        "megatron_lora_target_modules",
+        "disable_grad_buffers_cpu_backup",
+        "disable_param_buffers_cpu_backup",
+        "no_save_optim",
+        "no_save_rng",
+        "keep_old_actor",
+        "ref_update_interval",
+        "ref_load",
+        "moe_router_enable_expert_bias",
+    }
+)
 
 
 @contextmanager
@@ -49,6 +140,41 @@ def serving_lease(lease: str) -> Iterator[None]:
         yield
     finally:
         utils.RAY_DEFAULT_ENV_VARS.pop(DEPLOYMENT_ENV)
+
+
+def serving_session_args(
+    args: SlimeArguments, *, is_rollout: bool, family: SlimeAlgorithm | None = None
+) -> SlimeArguments:
+    """Return a copy of ``args`` stripped of training-only fields for Slime's serving session.
+
+    Removes fields in ``TRAINING_ONLY_SERVING_ARGS``, attributes starting with ``reef_``, and ``family``'s own
+    settings attributes so training-only changes reuse the running ``ServingCluster`` without failing Slime's
+    ``validate_attachment`` check. Rollout, engine, router, and batch-building fields stay intact so genuine
+    rollout changes recycle the session via ``serving_config_digest``.
+
+    For non-rollout jobs (``is_rollout=False``) attaching only to share GPU placements, Slime's unset or default
+    ``data_source_path`` is normalized to ``DATASET_SOURCE_PATH`` so a trajectory job can reuse a session started
+    by a dataset or task job.
+    """
+    serving_args = copy.deepcopy(args)
+    values = vars(serving_args)
+    removed = set(TRAINING_ONLY_SERVING_ARGS)
+    if family is not None:
+        removed.update(family.settings_attributes().values())
+    for name in list(values):
+        if name in removed or name.startswith("reef_"):
+            values.pop(name, None)
+    if not is_rollout and values.get("data_source_path") in (None, SLIME_DEFAULT_SOURCE_PATH):
+        serving_args.data_source_path = DATASET_SOURCE_PATH
+    return serving_args
+
+
+def serving_config_digest(args: SlimeArguments) -> str:
+    """Return a SHA-256 hex digest of Slime's ``retained_rollout_configuration`` for ``args``."""
+    from slime.ray.training_recovery import retained_rollout_configuration
+
+    encoded = json.dumps(retained_rollout_configuration(args), sort_keys=True, default=str)
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def serving_session(args: SlimeArguments) -> str:
@@ -70,19 +196,30 @@ def serving_exists(session: str) -> bool:
 
 
 def dispose_serving(session: str, timeout_s: float) -> None:
-    """Stop the rollout manager and the serving owner of ``session``: its engines, routers and GPUs."""
+    """Stop the rollout manager and the serving owner of ``session``: its engines, routers and GPUs.
+
+    If stopping the rollout manager fails, it is still killed and the serving owner is still stopped and killed
+    before the first error is raised.
+    """
     from slime.ray.training_recovery import RECOVERY_NAMESPACE
 
+    errors = CloseErrors()
     # The manager first: it borrows the engines that the serving owner holds.
     for name in (session, f"{session}:serving"):
         try:
             actor = ray.get_actor(name, namespace=RECOVERY_NAMESPACE)
         except ValueError:
             continue
+
+        def stop_actor(target=actor) -> object:
+            return ray.get(target.dispose.remote(timeout_s), timeout=timeout_s)
+
         try:
-            ray.get(actor.dispose.remote(timeout_s), timeout=timeout_s)
+            if not errors.attempt(stop_actor) and not isinstance(errors.errors[-1], Exception):
+                errors.raise_first()
         finally:
-            ray.kill(actor, no_restart=True)
+            errors.attempt(ray.kill, actor, no_restart=True)
+    errors.raise_first()
 
 
 class SlimeRolloutGroup:
@@ -97,26 +234,44 @@ class SlimeRolloutGroup:
     driver, leaving the engines to the next job.
     """
 
-    def __init__(self, startup: Any, *, colocated: bool, router_url: str) -> None:
+    def __init__(
+        self,
+        startup: Any,
+        *,
+        colocated: bool,
+        router_url: str,
+        serving_file: Path | None = None,
+        lease: str | None = None,
+    ) -> None:
         if not router_url:
             raise ValueError("SlimeRolloutGroup.router_url must be non-empty")
         self.startup = startup
         self.manager = startup.manager
         self.colocated = colocated
         self.router_url = router_url
+        self.serving_file = serving_file
+        self.lease = lease
+        self.generation_interrupted = False
 
     @classmethod
-    def start(cls, args: SlimeArguments, lease: str) -> SlimeRolloutGroup:
+    def start(cls, args: SlimeArguments, lease: str, *, serving_file: Path | None = None) -> SlimeRolloutGroup:
         """Create or attach to the serving session of ``args``, whose actors run under ``lease``.
 
         A new session places the GPUs and starts the engines; colocated engines start offloaded.
+        ``serving_file``, when given, lets an interrupted colocated close mark the session for disposal.
         """
         from slime.ray.placement_group import create_rollout_manager
 
         with serving_lease(lease):
             startup = create_rollout_manager(args)
         router = f"http://{startup.args.sglang_router_ip}:{startup.args.sglang_router_port}"
-        return cls(startup, colocated=bool(args.colocate), router_url=router)
+        return cls(
+            startup,
+            colocated=bool(args.colocate),
+            router_url=router,
+            serving_file=serving_file,
+            lease=lease,
+        )
 
     @property
     def placements(self) -> dict[str, GpuBundles | None]:
@@ -155,6 +310,45 @@ class SlimeRolloutGroup:
         """Generate and reward rollout ``rollout_id`` with Slime's rollout function: its training data per DP rank."""
         return ray.get(self.manager.generate.remote(rollout_id))
 
+    def mark_generation_interrupted(self) -> None:
+        """Record that a signal interrupted a rollout call while the manager actor may still be running it."""
+        self.generation_interrupted = True
+
     def close(self) -> None:
-        """Detach this driver from the session: the engines, their router and the GPUs stay for the next job."""
-        self.startup.close(failed=True)
+        """Detach this driver from the session: the engines, their router and the GPUs stay for the next job.
+
+        When a signal interrupted ``sync`` or ``generate``, skip waiting for the busy manager, terminate it
+        immediately, and detach from the serving owner with a timeout bounded by ``INTERRUPTED_DETACH_TIMEOUT_S``.
+        For colocated engines, mark ``serving_file`` with ``needs_dispose`` so the next job disposes the session
+        before reusing its GPUs.
+        """
+        if not self.generation_interrupted:
+            self.startup.close(failed=True)
+            return
+        errors = CloseErrors()
+        serving_file = self.serving_file
+        if self.colocated and serving_file is not None:
+
+            def mark_needs_dispose(path: Path = serving_file) -> None:
+                record = read_json(path)
+                if record is not None and (self.lease is None or record.get("lease") == self.lease):
+                    write_json(path, {**record, "needs_dispose": True})
+
+            errors.attempt(mark_needs_dispose)
+        if self.manager is not None:
+            kill_errors = CloseErrors()
+            if not kill_errors.attempt(ray.kill, self.manager, no_restart=True):
+                if not isinstance(kill_errors.errors[0], Exception):
+                    kill_errors.raise_first()
+                kill_errors.log()
+        self.manager = None
+        self.startup.manager = None
+        startup_args = getattr(self.startup, "args", None)
+        if startup_args is not None:
+            configured = getattr(startup_args, "rollout_cleanup_timeout", INTERRUPTED_DETACH_TIMEOUT_S)
+            if isinstance(configured, int | float) and not isinstance(configured, bool):
+                startup_args.rollout_cleanup_timeout = min(float(configured), INTERRUPTED_DETACH_TIMEOUT_S)
+            else:
+                startup_args.rollout_cleanup_timeout = INTERRUPTED_DETACH_TIMEOUT_S
+        errors.attempt(self.startup.close, failed=True)
+        errors.raise_first()

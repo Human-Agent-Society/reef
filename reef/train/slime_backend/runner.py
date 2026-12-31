@@ -70,8 +70,10 @@ from reef.train.slime_backend.rollout_group import (
     SGLANG_PLUGIN_ENV,
     SlimeRolloutGroup,
     dispose_serving,
+    serving_config_digest,
     serving_exists,
     serving_session,
+    serving_session_args,
 )
 from reef.train.slime_backend.rollout_state import (
     TaskJobSource,
@@ -720,8 +722,11 @@ class SlimeJobRunner(SlimeJobs):
         counts from the last saved checkpoint (``done``): the steps that a stopped driver trained after that checkpoint
         ended with it.
 
-        If sync or generation raises, attempt engine release before re-raising that failure. Log any release
-        failure in this case. After successful generation, a release failure stops the rollout before training.
+        If sync or generation raises an ``Exception``, attempt engine release before re-raising that failure and
+        log any release failure. If a non-``Exception`` ``BaseException`` (such as ``SystemExit`` or
+        ``KeyboardInterrupt``) interrupts sync or generation, mark the rollout group as interrupted and skip the
+        blocking release so closing terminates the busy manager immediately. After successful generation, a release
+        failure stops the rollout before training.
         """
         if self.rollout_group is None:
             raise RuntimeError("Slime's own loop rolls out on the serving session, which this runner lacks")
@@ -759,11 +764,14 @@ class SlimeJobRunner(SlimeJobs):
                     # run a job again whose driver failed after it.
                     write_json(directory / ROLLOUT_FILE, {"rollout_id": rollout_id, "step": step})
                     data = self.rollout_group.generate(rollout_id)
-                except BaseException:
+                except Exception:
                     try:
                         self.rollout_group.release()
                     except BaseException:
                         logging.getLogger(__name__).exception("could not release Slime rollout engines")
+                    raise
+                except BaseException:
+                    self.rollout_group.mark_generation_interrupted()
                     raise
                 self.rollout_group.release()
                 if tasks is not None:
@@ -911,7 +919,11 @@ class SlimeWorkers:
 
         if with_engines:
             # The component's save root records its one serving session: the job's directory is in its jobs.
-            self.rollout_group = SlimeRolloutGroup.start(args, serving_record(args, directory.parent.parent))
+            root = directory.parent.parent
+            is_rollout = parameters.dataset is not None or parameters.harbor is not None
+            serving_args = serving_session_args(args, is_rollout=is_rollout, family=family)
+            lease = serving_record(serving_args, root)
+            self.rollout_group = SlimeRolloutGroup.start(serving_args, lease, serving_file=root / SERVING_FILE)
             resources.adopt(self.rollout_group.placements)
         actor_group, critic_group = create_train_groups(
             args,
@@ -978,8 +990,10 @@ def serving_record(args: SlimeArguments, root: Path) -> str:
 
     ``root`` is the component's save root, whose ``SERVING_FILE`` records its one session. Each scenario's save root
     has a session of its own, which holds the rollout engines' GPUs. So the recorded session is disposed and its
-    processes are retired before a new lease replaces its record, also when its owner already ended: a disposal that
-    did not end can have left processes. If this fails, the call raises, and the record stays for the next one.
+    processes are retired before a new lease replaces its record when the session name changes, when its rollout
+    configuration digest changes, when an interrupted colocated driver marked ``needs_dispose``, or when its owner
+    already ended: a disposal that did not end can have left processes. A legacy record without ``config_digest``
+    is disposed and replaced once. If this fails, the call raises, and the record stays for the next one.
     A new lease is recorded before the session starts, so the component disposes a session whose driver failed while
     starting it. A save root serves one deployment: a second one would attach to the running session under the same
     lease.
@@ -989,14 +1003,20 @@ def serving_record(args: SlimeArguments, root: Path) -> str:
     (``start_single_job``) takes no lock, and must be the only one that uses its save root.
     """
     session = serving_session(args)
+    digest = serving_config_digest(args)
     record = read_json(root / SERVING_FILE)
     if record is not None:
-        if record["session"] == session and serving_exists(session):
+        if (
+            record["session"] == session
+            and not record.get("needs_dispose")
+            and record.get("config_digest") == digest
+            and serving_exists(session)
+        ):
             return record["lease"]
         dispose_serving(record["session"], SERVING_DISPOSE_TIMEOUT_S)
         retire_lease(record["lease"], [])
     lease = uuid.uuid4().hex
-    write_json(root / SERVING_FILE, {"session": session, "lease": lease})
+    write_json(root / SERVING_FILE, {"session": session, "lease": lease, "config_digest": digest})
     return lease
 
 
