@@ -699,14 +699,61 @@ runpy.run_path("run.py", run_name="__main__")
 
 
 @pytest.mark.parametrize(
-    ("dotenv_contents", "expected_url"),
+    ("dotenv_contents", "initial_env", "expected_url"),
     [
-        ("GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n", None),
-        ("export GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n", None),
-        ("# GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n", "http://host.docker.internal:8082"),
+        ("GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n", None, "http://from-dotenv:9999"),
+        ("export GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n", None, "http://from-dotenv:9999"),
+        (
+            'export GUIDANCE_JUDGE_CONTAINER_URL="http://from-dotenv:9999/v1#frag" # comment\n',
+            None,
+            "http://from-dotenv:9999/v1#frag",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL='http://from-dotenv:9999' # comment\n",
+            None,
+            "http://from-dotenv:9999",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999 # comment\n",
+            None,
+            "http://from-dotenv:9999",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999#frag\n",
+            None,
+            "http://from-dotenv:9999#frag",
+        ),
+        (
+            'GUIDANCE_JUDGE_CONTAINER_URL="http://from-dotenv:9999/\\"q\\""\n',
+            None,
+            'http://from-dotenv:9999/"q"',
+        ),
+        (
+            "export GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n",
+            "",
+            "http://from-dotenv:9999",
+        ),
+        ('GUIDANCE_JUDGE_CONTAINER_URL="" # empty\n', None, "http://host.docker.internal:8082"),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://old:1\nGUIDANCE_JUDGE_CONTAINER_URL=\n",
+            None,
+            "http://host.docker.internal:8082",
+        ),
+        (
+            "# GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n",
+            None,
+            "http://host.docker.internal:8082",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://from-dotenv:9999\n",
+            "http://from-shell:7777",
+            "http://from-shell:7777",
+        ),
     ],
 )
-def test_run_py_preserves_judge_container_url_from_dotenv(tmp_path, dotenv_contents: str, expected_url: str | None):
+def test_run_py_preserves_judge_container_url_from_dotenv(
+    tmp_path, dotenv_contents: str, initial_env: str | None, expected_url: str
+):
     import os
 
     example_root = tmp_path / "example"
@@ -740,6 +787,8 @@ runpy.run_path("run.py", run_name="__main__")
         for key, value in os.environ.items()
         if key not in {"GUIDANCE_JUDGE_CONTAINER_URL", "FRONTIERCS_JUDGE_URL", "FRONTIERCS_PROBLEM_ID"}
     }
+    if initial_env is not None:
+        env["GUIDANCE_JUDGE_CONTAINER_URL"] = initial_env
     env.update(
         GUIDANCE_TASK="lasso_path",
         GUIDANCE_STATE_DIR=str(tmp_path / "state"),
@@ -749,6 +798,71 @@ runpy.run_path("run.py", run_name="__main__")
     done = subprocess.run([sys.executable, "-c", stub], cwd=EXAMPLE_DIR, env=env, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout.splitlines()[0]) == {"url": expected_url}
+
+
+@pytest.mark.parametrize("initial_env", [None, ""])
+def test_run_py_export_dotenv_passes_real_unset_compose_vars(tmp_path, initial_env: str | None):
+    import os
+
+    pytest.importorskip("reef_eval")
+    example_root = tmp_path / "example"
+    env_dir = example_root / "harbor" / "lasso_path" / "environment"
+    env_dir.mkdir(parents=True)
+    compose = (EXAMPLE_DIR / "harbor" / "lasso_path" / "environment" / "docker-compose.yaml").read_text(
+        encoding="utf-8"
+    )
+    (env_dir / "docker-compose.yaml").write_text(compose, encoding="utf-8")
+    (env_dir / ".env").write_text(
+        'export GUIDANCE_JUDGE_CONTAINER_URL="http://from-dotenv:9999" # custom\n', encoding="utf-8"
+    )
+
+    stub = """
+import json, os, runpy
+from pathlib import Path
+from types import SimpleNamespace
+import reef_eval
+from reef_eval.executors import _unset_compose_vars
+import harness.config as config_module
+
+fake_task_dir = Path(os.environ["FAKE_TASK_DIR"])
+config_module.RunConfig.task_dir = property(lambda self: fake_task_dir)
+
+class _StubLab:
+    def __init__(self, path):
+        self.store = SimpleNamespace(delete_prefix=lambda _key: None)
+    async def run(self, task_dir, agent):
+        unset = _unset_compose_vars(Path(task_dir))
+        print(json.dumps({"url": os.environ.get("GUIDANCE_JUDGE_CONTAINER_URL"), "unset": unset}))
+        return SimpleNamespace(key="k", tags={}, rewards={"reward": 1.0}, uri="u")
+
+before = _unset_compose_vars(fake_task_dir)
+reef_eval.Lab = _StubLab
+runpy.run_path("run.py", run_name="__main__")
+print(json.dumps({"before": before}))
+"""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"GUIDANCE_JUDGE_CONTAINER_URL", "FRONTIERCS_JUDGE_URL", "FRONTIERCS_PROBLEM_ID"}
+    }
+    if initial_env is not None:
+        env["GUIDANCE_JUDGE_CONTAINER_URL"] = initial_env
+    env.update(
+        GUIDANCE_TASK="lasso_path",
+        GUIDANCE_STATE_DIR=str(tmp_path / "state"),
+        FAKE_TASK_DIR=str(example_root / "harbor" / "lasso_path"),
+        PYTHONPATH=str(EXAMPLE_DIR),
+    )
+    done = subprocess.run([sys.executable, "-c", stub], cwd=EXAMPLE_DIR, env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.splitlines()
+    reported = json.loads(lines[0])
+    assert reported == {"url": "http://from-dotenv:9999", "unset": []}
+    before = json.loads(lines[-1])["before"]
+    if initial_env is None:
+        assert before == ["GUIDANCE_JUDGE_CONTAINER_URL"]
+    else:
+        assert before == []
 
 
 def test_run_py_retries_failed_or_rewardless_trial_and_keeps_success(tmp_path):
