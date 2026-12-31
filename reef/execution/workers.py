@@ -684,7 +684,9 @@ class QueueWorker(ServiceWorker):
             logger.warning("worker %s lost %s", self.worker_id, item.id)
 
     def give_back_handed_back(self, item: WorkItem, reason: str, metadata: Mapping[str, JsonValue]) -> None:
-        """Give ``item`` back to the queue with ``reason`` and ``metadata`` while this worker keeps running."""
+        """Give ``item`` back to the queue with ``reason`` and ``metadata`` while this worker keeps running.
+        ``failure_text`` cleans ``reason`` first so log and queue match."""
+        reason = failure_text(reason, default="the worker handed the attempt back")
         logger.info("worker %s hands %s back: %s", self.worker_id, item.id, reason)
         try:
             self.queue.give_back(self.queue_name, item.id, self.worker_id, error=reason, claim=item, metadata=metadata)
