@@ -18,7 +18,7 @@ from typing import Any
 from reef.control.data_access import DataAccess
 from reef.control.operations.data import Use, check_uses, sync_touched
 from reef.core.work.data import check_owner
-from reef.storage.data.sets import ScenarioHold, check_expected_instance_id, check_hold
+from reef.storage.data.sets import ScenarioHold, check_expected_generation, check_expected_instance_id, check_hold
 from reef.storage.data.task_collections import (
     CollectionNotFoundError,
     TaskCollection,
@@ -122,9 +122,9 @@ def checked_hold(data: DataAccess, owner: str, scenario: str, kind: str, split: 
 
 def hold_set(
     data: DataAccess, owner: str, scenario: str, kind: str, name: str, body: Mapping[str, Any]
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str | None]:
     """Make ``scenario`` of ``owner`` hold the set or collection ``name`` of ``kind``, then sync the scenario;
-    return ``{owner, scenario, kind, name, split, item_count, synced}``.
+    return ``({owner, scenario, kind, name, split, item_count, via, generation, synced}, etag)``.
 
     The body of a benchmark is ``{"split", "set_instance_id"?}``, and of a collection ``{"split"}``. The body of a
     trajectory set is ``{}`` or ``{"split": "train"}``, each with an optional ``set_instance_id``: a trajectory
@@ -160,25 +160,39 @@ def hold_set(
         hold = holds.hold(owner, scenario, kind, name, split, expected_instance_id=instance_id)
     else:
         hold = holds.hold(owner, scenario, kind, name, split)
-    return {"owner": owner, **hold.to_json(), "synced": sync_touched(data, owner, [scenario])}
+    return {"owner": owner, **hold.to_json(), "synced": sync_touched(data, owner, [scenario])}, hold.etag
 
 
 def release_set(
-    data: DataAccess, owner: str, scenario: str, kind: str, name: str, split: str | None
+    data: DataAccess,
+    owner: str,
+    scenario: str,
+    kind: str,
+    name: str,
+    split: str | None,
+    *,
+    expected_generation: str | None = None,
 ) -> dict[str, Any]:
     """End the hold of the set or collection ``name`` of ``kind`` in ``split`` by ``scenario`` of ``owner``, then
     sync the scenario; return ``{owner, scenario, kind, name, split, released, synced}``. ``released`` is False when
-    the scenario did not hold the set in that split. The scenario keeps the uses of a benchmark that another of its
-    holds gives.
+    the scenario did not hold the set in that split on an unconditional release. The scenario keeps the uses of a
+    benchmark that another of its holds gives.
 
-    ``split`` is ``train`` or ``eval`` for a benchmark or a collection. For a trajectory set it is None or ``train``. Raise
-    ``ValueError`` for another value.
+    ``split`` is ``train`` or ``eval`` for a benchmark or a collection. For a trajectory set it is None or ``train``.
+    ``expected_generation`` is optional (RFC #3475): when given, the store releases the hold only if its current
+    ``generation`` matches, else raises ``HoldPreconditionError`` (HTTP 412). Raise ``ValueError`` for another value.
     """
     if kind == "trajectory_set" and split is None:
         split = "train"
     if split not in SPLIT_NAMES:
         raise ValueError(f"split is one of {', '.join(SPLIT_NAMES)}")
-    released = data.require_store().holds.release(owner, scenario, kind, name, split)
+    holds = data.require_store().holds
+    # A store plugin whose release lacks the keyword still serves an unconditional release.
+    if expected_generation is not None:
+        check_expected_generation(expected_generation)
+        released = holds.release(owner, scenario, kind, name, split, expected_generation=expected_generation)
+    else:
+        released = holds.release(owner, scenario, kind, name, split)
     synced = sync_touched(data, owner, [scenario]) if released else True
     return {
         "owner": owner,

@@ -24,7 +24,14 @@ from reef.storage.sql.tables import batches
 
 def stored_item(row: RowMapping) -> StoredItem:
     """The ``StoredItem`` of a row of ``data_item`` or ``data_deleted_item``, without content."""
-    return StoredItem(row["sequence"], row["owner"], row["item_id"], json.loads(row["metadata_json"]), row["digest"])
+    return StoredItem(
+        row["sequence"],
+        row["owner"],
+        row["item_id"],
+        json.loads(row["metadata_json"]),
+        row["digest"],
+        metadata_revision=int(row["metadata_revision"]),
+    )
 
 
 def deleted_item(row: RowMapping) -> DeletedItem:
@@ -97,7 +104,10 @@ class ItemDeletes(DeletedItems):
                 connection.execute(
                     update(deleted)
                     .where(deleted.c.owner == owner, deleted.c.item_id == bindparam("row_item_id"))
-                    .values(metadata_json=bindparam("metadata_json")),
+                    .values(
+                        metadata_json=bindparam("metadata_json"),
+                        metadata_revision=deleted.c.metadata_revision + 1,
+                    ),
                     rewritten,
                 )
             if not rows:
@@ -110,7 +120,10 @@ class ItemDeletes(DeletedItems):
             connection.execute(
                 update(items)
                 .where(items.c.owner == bindparam("row_owner"), items.c.item_id == bindparam("row_item_id"))
-                .values(metadata_json=bindparam("metadata_json")),
+                .values(
+                    metadata_json=bindparam("metadata_json"),
+                    metadata_revision=items.c.metadata_revision + 1,
+                ),
                 values,
             )
             return len(rows)
@@ -232,6 +245,7 @@ class ItemDeletes(DeletedItems):
             deleted.c.owner,
             deleted.c.item_id,
             deleted.c.metadata_json,
+            deleted.c.metadata_revision,
             deleted.c.digest,
             deleted.c.deleted_at,
         ).where(deleted.c.owner == owner)

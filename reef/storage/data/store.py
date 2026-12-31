@@ -259,15 +259,38 @@ class DataStore(ABC):
     def last_sequence(self, owner: str, item_filter: ItemFilter) -> int: ...
 
     @abstractmethod
-    def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]: ...
+    def update(
+        self,
+        owner: str,
+        item_ids: Sequence[str],
+        patch: Mapping[str, Any],
+        *,
+        expected_revisions: Mapping[str, int] | None = None,
+    ) -> tuple[StoredItem, ...]:
+        """Apply ``patch`` to the metadata of ``item_ids`` in one transaction, incrementing each item's
+        ``metadata_revision`` by 1.
+
+        ``expected_revisions`` is None, or a mapping from item IDs in ``item_ids`` to their expected positive integer
+        ``metadata_revision`` (RFC #3475), validated by ``check_expected_revisions``. With it, the store checks each
+        named item under its row lock: an absent item or a mismatched revision raises ``ItemRevisionConflictError``
+        and writes nothing. Control passes the keyword only when the caller sent ``expected_revisions``, so a store
+        whose ``update`` lacks it serves unconditional calls."""
 
     def update_lists(
-        self, owner: str, item_ids: Sequence[str], changes: Mapping[str, ListChange]
+        self,
+        owner: str,
+        item_ids: Sequence[str],
+        changes: Mapping[str, ListChange],
+        *,
+        expected_revisions: Mapping[str, int] | None = None,
     ) -> tuple[StoredItem, ...]:
-        """Apply ``changes`` to the lists of the metadata of the items ``item_ids`` of ``owner``, in one transaction.
+        """Apply ``changes`` to the lists of the metadata of the items ``item_ids`` of ``owner``, in one transaction,
+        incrementing each item's ``metadata_revision`` by 1.
 
         An update with a patch replaces a whole list, so a caller that adds one value to it would lose a value that
         another caller adds meanwhile. This call reads each list and writes it in the transaction.
+        ``expected_revisions`` behaves as in ``update``: any absent checked item or mismatched revision raises
+        ``ItemRevisionConflictError`` and writes nothing.
 
         SQLite and PostgreSQL support this operation. Other storage plugins can implement it alongside ``update``.
         """

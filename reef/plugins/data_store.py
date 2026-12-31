@@ -7,8 +7,10 @@ keep outside their rows, and the ``DirectoryStore`` of a segment store the data 
 implement them for another object store.
 
 A store whose ``DataStore.create`` or ``ScenarioHolds.hold`` takes an expected set instance (RFC #2953) checks the
-argument with ``check_expected_instances`` or ``check_expected_instance_id``. Reef passes the argument only when a
-client sends one, so a store without the keyword serves the other writes.
+argument with ``check_expected_instances`` or ``check_expected_instance_id``. A store whose ``ScenarioHolds.release``
+takes ``expected_generation`` or whose ``DataStore.update`` / ``DataStore.update_lists`` takes ``expected_revisions``
+(RFC #3475) checks the argument with ``check_expected_generation`` or ``check_expected_revisions``. Reef passes each
+optional precondition keyword only when a client sends one, so a store without the keyword serves unconditional writes.
 
 The base classes of this kind: ``SegmentStore``, ``DirectoryStore``, ``TaskFileStore``.
 """
@@ -31,10 +33,12 @@ from reef.storage.data.items import (
     ItemConflictError,
     ItemGroup,
     ItemNotFoundError,
+    ItemRevisionConflictError,
     ItemUse,
     NewItem,
     ScenarioArchivedError,
     StoredItem,
+    check_expected_revisions,
 )
 from reef.storage.data.job_data import JobDataReader, JobDataRef, LocalJobData, SampleBatches
 from reef.storage.data.job_directories import JobDirectories, JobDirectoryUses
@@ -61,6 +65,7 @@ from reef.storage.data.segments import (
     segment_lines,
 )
 from reef.storage.data.sets import (
+    HoldPreconditionError,
     ListedSet,
     ScenarioHold,
     ScenarioHolds,
@@ -69,6 +74,7 @@ from reef.storage.data.sets import (
     SetRevisionConflictError,
     StoredSet,
     StoredSets,
+    check_expected_generation,
     check_expected_instance_id,
     check_expected_instances,
     held_sets,
@@ -110,11 +116,13 @@ __all__ = [
     "EvaluationCallTotalStore",
     "EvaluationCallTotals",
     "FilesDigest",
+    "HoldPreconditionError",
     "ItemConflictError",
     "ItemFilter",
     "ItemGroup",
     "ItemLifecycle",
     "ItemNotFoundError",
+    "ItemRevisionConflictError",
     "ItemUse",
     "ItemUses",
     "JobDataReader",
@@ -164,8 +172,10 @@ __all__ = [
     "TaskLimitError",
     "TaskStoreError",
     "TrainingJob",
+    "check_expected_generation",
     "check_expected_instance_id",
     "check_expected_instances",
+    "check_expected_revisions",
     "check_owner",
     "copied_record",
     "created_metadata",

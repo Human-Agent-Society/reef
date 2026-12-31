@@ -67,7 +67,13 @@ def stored_items(rows: Sequence[RowMapping], texts: Mapping[int, ItemText] | Non
                 content["payload"] = provider_payload(text.node.atif_call())
         items.append(
             StoredItem(
-                row["sequence"], row["owner"], row["item_id"], json.loads(row["metadata_json"]), row["digest"], content
+                row["sequence"],
+                row["owner"],
+                row["item_id"],
+                json.loads(row["metadata_json"]),
+                row["digest"],
+                content,
+                metadata_revision=int(row["metadata_revision"]),
             )
         )
     return tuple(items)
@@ -238,7 +244,14 @@ class SQLDataDatabase(ABC):
         columns = (
             (items,)
             if content
-            else (items.c.sequence, items.c.owner, items.c.item_id, items.c.metadata_json, items.c.digest)
+            else (
+                items.c.sequence,
+                items.c.owner,
+                items.c.item_id,
+                items.c.metadata_json,
+                items.c.metadata_revision,
+                items.c.digest,
+            )
         )
         if lock and connection.dialect.name != "sqlite":
             statement = (

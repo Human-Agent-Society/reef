@@ -88,7 +88,14 @@ class ItemReads:
         columns = (
             (items,)
             if content
-            else (items.c.sequence, items.c.owner, items.c.item_id, items.c.metadata_json, items.c.digest)
+            else (
+                items.c.sequence,
+                items.c.owner,
+                items.c.item_id,
+                items.c.metadata_json,
+                items.c.metadata_revision,
+                items.c.digest,
+            )
         )
         source, sequence, conditions = self.filtered(owner, item_filter, after)
         statement = select(*columns).select_from(source).where(*conditions)
