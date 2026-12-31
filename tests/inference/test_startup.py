@@ -54,6 +54,7 @@ from reef.core.work.inference import (
     ScheduledStop,
 )
 from reef.core.work.queue import NewWork
+from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.startup_status import RegisteredScenarios
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_clients import DeploymentEngineClients
@@ -2061,3 +2062,46 @@ def test_standby_serving_worker_throttles_requeue_expired_and_skips_existing_due
         assert requeues == 1
     finally:
         standby.stop()
+
+
+@pytest.mark.unit
+def test_cancel_during_registration_releases_the_late_request(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    routes = control.coordination.served_models
+    control.lifecycle.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    served = routes.read(ScenarioModel("math"))
+    register = routes.begin_request
+    resume = threading.Event()
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def delayed_registration(scenario, artifact):
+            loop.call_soon_threadsafe(started.set)
+            assert resume.wait(10)
+            request_id = register(scenario, artifact)
+            assert request_id is not None
+            return request_id
+
+        monkeypatch.setattr(routes, "begin_request", delayed_registration)
+
+        async def request():
+            async with ServedModelsCache(routes).hold("math", served, tracked=True):
+                pytest.fail("A cancelled request reached the engine")
+
+        async with asyncio.timeout(15):
+            task = asyncio.create_task(request())
+            try:
+                await started.wait()
+                task.cancel()
+                await asyncio.sleep(0)
+            finally:
+                resume.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run())
+    assert not routes.has_requests(served)
