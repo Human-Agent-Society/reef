@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import re
 import socket
 from collections.abc import Mapping
@@ -22,6 +21,7 @@ from reef.execution.executor.config import (
 )
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
+from reef.protocol.base import finite_float
 
 
 def process_resources(settings: ExecutorSettings, process: Mapping[str, Any]) -> dict[str, Any]:
@@ -58,6 +58,16 @@ def process_executor_selection(config: Mapping[str, Any], process: Mapping[str, 
         local_cuda=local_cuda,
         in_ray_placement_group=settings.backend == "auto" and not local_cuda and in_ray_placement_group(),
     )
+
+
+def process_ready_timeout(value: object) -> float:
+    """Resolve a numeric YAML value or an interpolated string before constructing a launch."""
+    seconds = finite_float(float(value) if isinstance(value, str) else value)
+    if seconds is None:
+        raise ValueError("ready_timeout must be finite")
+    if seconds <= 0:
+        raise ValueError("ready_timeout must be positive")
+    return seconds
 
 
 def process_executor_config(
@@ -98,7 +108,7 @@ def process_executor_config(
     return ExecutorLaunch(
         backend=backend,
         options=settings.options,
-        launch_timeout_s=float(process.get("ready_timeout", timeout)),
+        launch_timeout_s=process_ready_timeout(process.get("ready_timeout", timeout)),
         workers=(
             WorkerSpec(
                 worker_class,
@@ -170,12 +180,7 @@ def validate_processes(config: Mapping[str, Any], config_path: str | Path) -> li
         if not isinstance(process.get("env", {}), Mapping):
             raise DeployConfigError(f"process {process['name']!r}: env must be an object")
         try:
-            ready_timeout = float(process.get("ready_timeout", config.get("ready_timeout", 3600)))
-            if not math.isfinite(ready_timeout):
-                raise ValueError("ready_timeout must be finite")
-            if ready_timeout <= 0:
-                raise ValueError("ready_timeout must be positive")
-            process_executor_config(config, process, Path("."), 3600, Path(config_path))
+            process_executor_config(config, process, Path("."), config.get("ready_timeout", 3600), Path(config_path))
         except (ValueError, TypeError, ImportError, AttributeError) as exc:
             raise DeployConfigError(f"process {process['name']!r}: {exc}") from exc
 
