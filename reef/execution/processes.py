@@ -11,8 +11,10 @@ from __future__ import annotations
 import contextlib
 import math
 import os
+import selectors
 import signal
 import subprocess
+import sys
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -21,10 +23,95 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Condition, RLock
 from types import MappingProxyType
-from typing import Literal
+from typing import IO, Literal
 
 from reef.core.errors import InternalError
 from reef.execution.lifecycle import Execution, validate_wait_timeout
+
+POLL_INTERVAL_SECONDS = 0.05
+STDIN_CHUNK_BYTES = 32_768
+READ_CHUNK_BYTES = 65_536
+EXIT_DRAIN_SECONDS = 0.05
+EXIT_DRAIN_MAX_BYTES = 1_048_576
+
+
+def close_pipe(selector: selectors.BaseSelector, pipe: IO[bytes] | None) -> None:
+    if pipe is None:
+        return
+    with contextlib.suppress(KeyError, ValueError):
+        selector.unregister(pipe)
+    with contextlib.suppress(OSError):
+        pipe.close()
+
+
+def read_pipe(selector: selectors.BaseSelector, pipe: IO[bytes], chunks: list[bytes]) -> tuple[bool, int]:
+    """Read available bytes from a non-blocking pipe; return ``(closed, byte_count)``."""
+    try:
+        data = os.read(pipe.fileno(), READ_CHUNK_BYTES)
+    except BlockingIOError:
+        return False, 0
+    except OSError:
+        close_pipe(selector, pipe)
+        return True, 0
+    if not data:
+        close_pipe(selector, pipe)
+        return True, 0
+    chunks.append(data)
+    return False, len(data)
+
+
+def drain_pipes(
+    selector: selectors.BaseSelector,
+    stdout_pipe: IO[bytes] | None,
+    stderr_pipe: IO[bytes] | None,
+    stdout_chunks: list[bytes],
+    stderr_chunks: list[bytes],
+    *,
+    timeout: float,
+    byte_budget: int,
+) -> tuple[IO[bytes] | None, IO[bytes] | None, int]:
+    """Drain readable output until EOF, ``timeout`` elapses, or ``byte_budget`` is consumed."""
+    read_total = 0
+    deadline = time.monotonic() + timeout
+    while (stdout_pipe is not None or stderr_pipe is not None) and read_total < byte_budget:
+        remaining = 0.0 if timeout == 0 else deadline - time.monotonic()
+        if timeout > 0 and remaining <= 0:
+            break
+        events = selector.select(timeout=remaining)
+        if not events:
+            break
+        for key, _ in events:
+            if key.data == "stdout" and stdout_pipe is not None:
+                closed, count = read_pipe(selector, stdout_pipe, stdout_chunks)
+                read_total += count
+                if closed:
+                    stdout_pipe = None
+            elif key.data == "stderr" and stderr_pipe is not None:
+                closed, count = read_pipe(selector, stderr_pipe, stderr_chunks)
+                read_total += count
+                if closed:
+                    stderr_pipe = None
+    return stdout_pipe, stderr_pipe, read_total
+
+
+def decode_output(chunks: list[bytes]) -> str:
+    if not chunks:
+        return ""
+    return b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def child_exited(process: subprocess.Popen[bytes]) -> tuple[bool, bool]:
+    """Return ``(exited, still_zombie)`` without blocking or prematurely freeing the PID."""
+    if process.returncode is not None:
+        return True, False
+    if sys.platform == "linux":
+        try:
+            if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                return True, True
+            return False, False
+        except ChildProcessError:
+            return process.poll() is not None, False
+    return process.poll() is not None, False
 
 
 class ProcessSetup(ABC):
@@ -46,7 +133,7 @@ class ProcessRequest:
     cwd is an absolute Path. env is a copied, read-only string mapping whose
     nonempty keys contain neither '=' nor NUL, and whose values contain no NUL.
     timeout_seconds is None (no deadline) or finite and positive; grace_seconds
-    is finite and nonnegative. stdin_text is text or None for closed stdin.
+    is finite and nonnegative. stdin_text is UTF-8-encoded text or None for closed stdin.
     capture_stdout selects capture versus discard; stderr is always captured.
     new_session selects process-group versus direct-child signals. pass_fds is
     a tuple of distinct nonnegative integer file descriptors borrowed until spawn.
@@ -118,9 +205,11 @@ class ProcessResult:
     """A reaped child's exit status, captured output and first accepted termination cause.
 
     reason is exited, timed_out, or stopped. exit_code is an integer (negative
-    for a POSIX signal); stdout and stderr are text, empty when discarded.
-    A stop or timeout remains the reason even if the child subsequently exits 0.
-    ProcessScope.run makes these values; command adapters interpret them.
+    for a POSIX signal); stdout and stderr are UTF-8 decoded text with invalid
+    byte sequences replaced by U+FFFD and newlines normalized to LF, empty when
+    discarded. A stop or timeout remains the reason even if the child
+    subsequently exits 0. ProcessScope.run makes these values; command adapters
+    interpret them.
     """
 
     reason: Literal["exited", "timed_out", "stopped"]
@@ -149,7 +238,7 @@ class RunningProcess:
     sent, so a reaped group is never signalled twice. Only ProcessScope creates and reads this state.
     """
 
-    def __init__(self, process: subprocess.Popen[str], request: ProcessRequest) -> None:
+    def __init__(self, process: subprocess.Popen[bytes], request: ProcessRequest) -> None:
         if not isinstance(process, subprocess.Popen) or not isinstance(request, ProcessRequest):
             raise ValueError("a running process needs a child and its request")
         self.process = process
@@ -262,20 +351,27 @@ class ProcessScope(Execution):
     def run(self, request: ProcessRequest) -> ProcessResult:
         """Launch and reap one request. OS launch errors propagate; stopped scopes reject before spawning.
 
-        Timeout and stop return distinct results after reaping. An exception in
-        the calling thread forces child cleanup before it propagates.
+        Standard streams use non-blocking binary pipes so stdin larger than a pipe
+        buffer is delivered in full across poll intervals, child exit does not
+        block on descendants holding inherited output pipes open, and captured
+        output is decoded as UTF-8 with ``errors="replace"`` and newlines
+        normalized to LF. Timeout and stop return distinct results after reaping.
+        An exception in the calling thread forces child cleanup before it
+        propagates.
         """
         with self.condition:
             if self.closed:
                 raise ProcessScopeClosedError("the process scope is stopping; no new process")
+            stdin_bytes = None if request.stdin_text is None else request.stdin_text.encode("utf-8")
             process = subprocess.Popen(
                 request.argv,
                 cwd=request.cwd,
                 env=dict(request.env),
-                stdin=subprocess.DEVNULL if request.stdin_text is None else subprocess.PIPE,
+                stdin=subprocess.DEVNULL if stdin_bytes is None else subprocess.PIPE,
                 stdout=subprocess.PIPE if request.capture_stdout else subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                text=True,
+                text=False,
+                bufsize=0,
                 start_new_session=request.new_session,
                 pass_fds=request.pass_fds,
                 preexec_fn=None if request.setup is None else request.setup.apply,  # noqa: PLW1509
@@ -283,8 +379,30 @@ class ProcessScope(Execution):
             child = RunningProcess(process, request)
             self.live[process.pid] = child
         deadline = None if request.timeout_seconds is None else time.monotonic() + request.timeout_seconds
-        stdin_text = request.stdin_text
+        selector: selectors.BaseSelector | None = None
+        stdin_pipe: IO[bytes] | None = process.stdin
+        stdout_pipe: IO[bytes] | None = process.stdout
+        stderr_pipe: IO[bytes] | None = process.stderr
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+        stdin_view = memoryview(b"")
+        stdin_offset = 0
         try:
+            selector = selectors.DefaultSelector()
+            if stdin_bytes is not None and stdin_pipe is not None:
+                if not stdin_bytes:
+                    close_pipe(selector, stdin_pipe)
+                    stdin_pipe = None
+                else:
+                    os.set_blocking(stdin_pipe.fileno(), False)
+                    selector.register(stdin_pipe, selectors.EVENT_WRITE, "stdin")
+                    stdin_view = memoryview(stdin_bytes)
+            if stdout_pipe is not None:
+                os.set_blocking(stdout_pipe.fileno(), False)
+                selector.register(stdout_pipe, selectors.EVENT_READ, "stdout")
+            if stderr_pipe is not None:
+                os.set_blocking(stderr_pipe.fileno(), False)
+                selector.register(stderr_pipe, selectors.EVENT_READ, "stderr")
             while True:
                 with self.condition:
                     now = time.monotonic()
@@ -293,20 +411,95 @@ class ProcessScope(Execution):
                     if child.kill_at is not None and now >= child.kill_at:
                         child.signal(signal.SIGKILL)
                     next_deadline = child.kill_at if child.kill_at is not None else deadline
-                    interval = 0.05 if next_deadline is None else max(0.001, min(0.05, next_deadline - now))
-                try:
-                    stdout, stderr = process.communicate(input=stdin_text, timeout=interval)
+                    interval = (
+                        POLL_INTERVAL_SECONDS
+                        if next_deadline is None
+                        else max(0.001, min(POLL_INTERVAL_SECONDS, next_deadline - now))
+                    )
+                exited, still_zombie = child_exited(process)
+                if exited:
                     break
-                except subprocess.TimeoutExpired:
-                    stdin_text = None
+                if not selector.get_map():
+                    time.sleep(interval)
+                    continue
+                for key, _ in selector.select(timeout=interval):
+                    if key.data == "stdin" and stdin_pipe is not None and stdin_bytes is not None:
+                        chunk = stdin_view[stdin_offset : stdin_offset + STDIN_CHUNK_BYTES]
+                        try:
+                            written = os.write(stdin_pipe.fileno(), chunk)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            close_pipe(selector, stdin_pipe)
+                            stdin_pipe = None
+                            continue
+                        if written == 0:
+                            close_pipe(selector, stdin_pipe)
+                            stdin_pipe = None
+                            continue
+                        stdin_offset += written
+                        if stdin_offset >= len(stdin_bytes):
+                            close_pipe(selector, stdin_pipe)
+                            stdin_pipe = None
+                    elif key.data == "stdout" and stdout_pipe is not None:
+                        closed, _ = read_pipe(selector, stdout_pipe, stdout_chunks)
+                        if closed:
+                            stdout_pipe = None
+                    elif key.data == "stderr" and stderr_pipe is not None:
+                        closed, _ = read_pipe(selector, stderr_pipe, stderr_chunks)
+                        if closed:
+                            stderr_pipe = None
+            close_pipe(selector, stdin_pipe)
+            stdin_pipe = None
+            if still_zombie:
+                if request.new_session:
+                    with self.condition:
+                        child.signal(signal.SIGKILL)
+                exit_code = process.wait()
+                drain_bytes = 0
+            else:
+                exit_code = process.wait()
+                drain_bytes = 0
+                if request.new_session and (stdout_pipe is not None or stderr_pipe is not None):
+                    # Without os.waitid (e.g. macOS), process.poll() already reaped the direct child.
+                    # Drain immediately readable output first and signal only if a pipe stays open.
+                    stdout_pipe, stderr_pipe, drain_bytes = drain_pipes(
+                        selector,
+                        stdout_pipe,
+                        stderr_pipe,
+                        stdout_chunks,
+                        stderr_chunks,
+                        timeout=0.0,
+                        byte_budget=EXIT_DRAIN_MAX_BYTES,
+                    )
+                    if stdout_pipe is not None or stderr_pipe is not None:
+                        with self.condition:
+                            child.signal(signal.SIGKILL)
+            stdout_pipe, stderr_pipe, _ = drain_pipes(
+                selector,
+                stdout_pipe,
+                stderr_pipe,
+                stdout_chunks,
+                stderr_chunks,
+                timeout=EXIT_DRAIN_SECONDS,
+                byte_budget=EXIT_DRAIN_MAX_BYTES - drain_bytes,
+            )
             with self.condition:
-                return ProcessResult(child.reason, process.returncode, stdout or "", stderr or "")
+                return ProcessResult(
+                    child.reason, exit_code, decode_output(stdout_chunks), decode_output(stderr_chunks)
+                )
         except BaseException:
-            child.signal(signal.SIGKILL)
+            with self.condition:
+                child.signal(signal.SIGKILL)
             process.wait()
             raise
         finally:
-            # Popen's context manager closes the pipes after communicate or an exception.
+            if selector is not None:
+                close_pipe(selector, stdin_pipe)
+                close_pipe(selector, stdout_pipe)
+                close_pipe(selector, stderr_pipe)
+                selector.close()
+            # Popen's context manager closes any remaining pipes after exit or an exception.
             with process:
                 pass
             with self.condition:

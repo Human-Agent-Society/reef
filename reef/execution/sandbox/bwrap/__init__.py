@@ -98,6 +98,8 @@ class BwrapExecutor(SandboxExecutor):
                 env={"PATH": os.environ.get("PATH", "")},
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=30,
             )
@@ -135,6 +137,8 @@ class BwrapExecutor(SandboxExecutor):
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=30,
             )
