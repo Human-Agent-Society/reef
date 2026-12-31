@@ -580,8 +580,16 @@ def test_sequence_parallel_head_gathers_without_double_reduction_and_restores_fl
             {},
             False,
             "TELMHeadColumnParallelLinear",
+            {"sequence_parallel": False},
+            "te_head",
+        ),
+        (
+            {},
+            {},
+            False,
+            "TELMHeadColumnParallelLinear",
             {"sequence_parallel": True},
-            "te_sequence_parallel_head",
+            "te_head",
         ),
         (
             {},

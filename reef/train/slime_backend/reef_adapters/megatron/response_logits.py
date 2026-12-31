@@ -14,8 +14,8 @@ the rows that predict response tokens:
   through ``ACTIVE_COMPACT_CP``.
 
 It disables itself for MTP, all-gather context parallelism, deferred embedding weight gradients, combined 1F1B
-schedule plans, critic value heads, and sequence-parallel heads that skip input-gradient reduction or use a
-Transformer Engine LM head class.
+schedule plans, critic value heads, Transformer Engine LM head classes, and sequence-parallel heads that skip
+input-gradient reduction.
 """
 
 from __future__ import annotations
@@ -99,13 +99,13 @@ def response_only_logits_disabled_reason(args: object, *, head_owner: object = N
     layer_class_name = type(output_layer).__name__
     if layer_class_name == "LinearForLastLayer":
         return "value_head"
-    if bool(getattr(output_layer, "sequence_parallel", False)):
-        if layer_class_name.startswith("TE"):
-            return "te_sequence_parallel_head"
-        if bool(getattr(output_layer, "explicit_expert_comm", False)) or bool(
-            getattr(output_layer, "disable_grad_reduce", False)
-        ):
-            return "sequence_parallel_no_grad_reduce"
+    if layer_class_name.startswith("TE"):
+        return "te_head"
+    if bool(getattr(output_layer, "sequence_parallel", False)) and (
+        bool(getattr(output_layer, "explicit_expert_comm", False))
+        or bool(getattr(output_layer, "disable_grad_reduce", False))
+    ):
+        return "sequence_parallel_no_grad_reduce"
     return None
 
 
