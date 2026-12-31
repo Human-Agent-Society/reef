@@ -424,6 +424,15 @@ def test_an_endpoint_stops_its_loop_when_a_call_or_the_connections_do_not_end(ki
     assert endpoint.server.loop is None and thread is not None and not thread.is_alive()
     assert loop is not None and loop.is_closed()
 
+    # A timed-out task can never run its done callback on the now closed loop.
+    async def restarted(path: str, payload: dict):
+        return 200, {"ok": True}
+
+    endpoint.answer = restarted  # type: ignore[method-assign]
+    with endpoint:
+        assert post_json(endpoint.url, {}) == (200, b'{"ok": true}')
+        assert all(task.get_loop() is endpoint.server.loop for task in endpoint.server.registration.inflight_tasks)
+
 
 def test_artifact_endpoint_closes_fast_without_five_second_stall() -> None:
     import time
