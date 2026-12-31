@@ -15,6 +15,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.schema import CreateIndex
 
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
+from reef.core.records_types import RecordLoss
 from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.items import NewItem
@@ -251,3 +252,46 @@ def test_retention_and_archive_charge_the_same_utf8_bytes_as_the_writer(message,
         else:
             assert store.read("owner", item.item_id) is None
             assert retention.loss("owner", "math").body_bytes == size
+
+
+@settings(max_examples=14, deadline=None)
+@given(st.lists(st.booleans(), min_size=1, max_size=6), st.sampled_from(["a", "海", "🦀"]))
+@example([True], "a")
+@example([False, True, False], "海")
+def test_pruning_charges_only_the_scanned_records_and_preserves_reused_ids(replace, character):
+    def report(index, note):
+        return record_item(AgentRecord(str(index), "math", RequestType.REPORT, {"note": note}, 1.0))
+
+    def size(item):
+        return len(canonical_json(item.content).encode("utf-8"))
+
+    replacements = [report(i, character) for i, changed in enumerate(replace) if changed]
+    cap = sum(map(size, replacements))
+    # Each original exceeds the whole cap so the scan chooses all of them in one page.
+    originals = [report(i, character * (cap + 1)) for i in range(len(replace))]
+    with closing(LocalTaskFileStore()) as files, closing(SQLiteDataStore(None, files)) as store:
+        inserted = store.create("owner", originals)
+        retention = store.record_retention
+        evict = retention.evict_records
+
+        def interleave(owner, rows):
+            for replacement in replacements:
+                assert store.delete(owner, replacement.item_id)
+                store.create(owner, [replacement])
+            return evict(owner, rows)
+
+        removed = [i for i, changed in enumerate(replace) if not changed]
+        with patch.object(retention, "evict_records", interleave):
+            assert retention.prune(cap) == len(removed)
+        for item in replacements:
+            assert store.read("owner", item.item_id).content == item.content
+        for i in removed:
+            assert store.read("owner", originals[i].item_id) is None
+        assert retention.prune(cap) == 0
+        sequences = [inserted[i].sequence for i in removed]
+        assert retention.loss("owner", "math") == RecordLoss(
+            len(removed),
+            sum(size(originals[i]) for i in removed),
+            min(sequences, default=0),
+            max(sequences, default=0),
+        )
