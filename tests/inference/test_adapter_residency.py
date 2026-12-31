@@ -287,3 +287,47 @@ def test_recent_actions_are_bounded(engine: FakeEngine) -> None:
         manager.activate("a", f"v{index}", engine, files=FILES)
     actions = manager.status()["recent_actions"]
     assert len(actions) == 32 and all(entry["action"] == "evicted" for entry in actions)
+
+
+def test_release_unloads_current_adapter_and_frees_slot(engine: FakeEngine) -> None:
+    manager = AdapterResidencyManager(capacity=1)
+    first = manager.activate("old", "v1", engine, files=FILES)
+    assert manager.release(adapter_name("missing", "v0"), engine) is None
+    assert manager.release(first, engine) is None
+    assert engine.unloaded == [first]
+    assert current(manager, "old") is None
+    assert manager.status()["resident"] == 0
+    second = manager.activate("new", "v1", engine, files=FILES)
+    assert current(manager, "new") == "v1"
+    assert engine.resident == {second}
+
+
+def test_release_failure_marks_leaked_and_drops_current_protection(engine: FakeEngine) -> None:
+    manager = AdapterResidencyManager(capacity=1)
+    first = manager.activate("old", "v1", engine, files=FILES)
+    engine.fail_unload.add(first)
+    error = manager.release(first, engine)
+    assert isinstance(error, RuntimeError)
+    status = manager.status()
+    assert status["leaked"] == 1 and status["resident"] == 1 and status["protected"] == 0
+    assert current(manager, "old") is None
+    engine.fail_unload.clear()
+    second = manager.activate("new", "v1", engine, files=FILES)
+    assert engine.unloaded == [first]
+    assert current(manager, "new") == "v1" and engine.resident == {second}
+    assert manager.status()["leaked"] == 0
+
+
+def test_release_propagates_owner_lost_error(engine: FakeEngine, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = AdapterResidencyManager(capacity=1)
+    first = manager.activate("old", "v1", engine, files=FILES)
+    fence = InferenceOwnerLostError("superseded")
+
+    def fenced(name: str) -> None:
+        raise fence
+
+    monkeypatch.setattr(engine, "unload_adapter", fenced)
+    with pytest.raises(InferenceOwnerLostError) as caught:
+        manager.release(first, engine)
+    assert caught.value is fence
+    assert manager.status()["leaked"] == 0

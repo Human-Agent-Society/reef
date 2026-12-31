@@ -44,6 +44,7 @@ from reef.inference.residency import (
     parse_adapter_name,
 )
 from reef.inference.types import (
+    InferenceOwnerLostError,
     RuntimeContractError,
     RuntimeLoadId,
     converted_apis,
@@ -408,8 +409,11 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
     that restarts the engines, sets it to ``residency.current_adapters()`` of that moment: one adapter for each
     scenario that has one, in activation order, possibly none. ``restart_engines`` loads exactly these adapters into
     new engines and keeps the value after a partial restore, so a retry restores every scenario and not only those
-    that loaded. The value is None again once every binding is known (``finish_restoration``). ``recovery_pending``
-    is true whenever the value is set.
+    that loaded, except that unrecoverable adapters (missing files directory, or a second failure on healthy
+    engines) are logged and dropped so healthy scenarios resume. ``failed_restore_names`` records adapter names
+    that failed once on healthy engines while their files directory still existed, and is cleared when restoration
+    finishes. The value is None again once every binding is known (``finish_restoration``). ``recovery_pending`` is
+    true whenever the value is set.
     """
 
     def __init__(
@@ -430,6 +434,8 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
         #: The artifact ID of the base root that each scenario serves, for the scenarios that serve no adapter.
         self.base_artifact_ids: dict[str, str] = {}
         self.restore_adapters: tuple[ResidentAdapter, ...] | None = None
+        #: Adapter names that failed once on healthy engines while their files directory existed.
+        self.failed_restore_names: set[str] = set()
         super().__init__(
             engines,
             handler,
@@ -497,13 +503,24 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
         return self.residency.status()
 
     def stop_serving(self, served: ServedArtifact) -> None:
-        """Unload the adapter that ``served`` names, unless a scenario serves it again."""
+        """Unload the adapter that ``served`` names, freeing its slot even when it was a scenario's current revision.
+
+        A non-adapter model name changes nothing. On unload failure, the slot stays recorded as leaked without
+        current protection and the adapter is dropped from ``restore_adapters`` so later activations recover or
+        reclaim the slot instead of keeping the stopped scenario protected.
+        """
         try:
-            parse_adapter_name(served.model_name)
+            _, version = parse_adapter_name(served.model_name)
         except ValueError:
             return
         with self.lock:
-            self.residency.retire(served.model_name, self.adapter_engine)
+            self.residency.release(served.model_name, self.adapter_engine)
+            self.loaded_artifact_ids.pop(version, None)
+            self.failed_restore_names.discard(served.model_name)
+            if self.restore_adapters is not None:
+                self.restore_adapters = tuple(
+                    adapter for adapter in self.restore_adapters if adapter.name != served.model_name
+                )
 
     def activate_checkpoint(self, artifact: Artifact, *, scenario: str | None = None) -> str:
         """Serve the snapshot ``artifact`` of ``scenario``; return the version that serves it.
@@ -594,12 +611,25 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
         """Record that every binding is known, and forget the artifacts of adapters that are gone."""
         self.recovery_pending = False
         self.restore_adapters = None
+        self.failed_restore_names.clear()
         resident = {adapter.runtime_load_id for adapter in self.residency.current_adapters()}
         self.loaded_artifact_ids = {key: value for key, value in self.loaded_artifact_ids.items() if key in resident}
 
+    def engines_healthy_after_restore(self) -> bool:
+        """Return whether the engines pass health and load-ID checks after a partial adapter restore."""
+        try:
+            self.engines.check_health()
+            reported = self.backend.runtime_load_ids()
+        except InferenceOwnerLostError:
+            raise
+        except (ReefError, RuntimeError, OSError, ValueError):
+            logger.warning("serving engines failed health check after partial adapter restore", exc_info=True)
+            return False
+        return bool(reported)
+
     def recover_engines(self) -> None:
-        """Restore the whole residency after lost engines or a partial restore; resume only when every adapter is
-        known."""
+        """Restore the whole residency after lost engines or a partial restore; resume once every remaining adapter
+        is known, dropping unrecoverable adapters on healthy engines."""
         with self.lock:
             retry_reload = self.recovery_pending
             self.recovery_pending = True
@@ -614,8 +644,13 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
 
         The adapters are those of ``restore_adapters`` when an earlier restore is unfinished.
         A scenario whose adapter fails to load serves no adapter afterwards; the other scenarios still load.
-        Raise ``AdapterResidencyError`` after the loop when one failed. ``engines_replaced`` means that recovery
-        already replaced every engine, so no second restart is needed.
+        ``InferenceOwnerLostError`` propagates immediately. When any adapter fails, engine health and load IDs
+        are checked after the loop: if the engines are unhealthy, ``restore_adapters`` stays intact and
+        ``AdapterResidencyError`` is raised so recovery retries. On healthy engines, an adapter whose files
+        directory is missing or that already failed once on healthy engines is logged and dropped from
+        ``restore_adapters``; a first failure whose files directory exists stays in ``restore_adapters`` and
+        raises ``AdapterResidencyError`` so a transient load error gets one retry. ``engines_replaced`` means
+        that recovery already replaced every engine, so no second restart is needed.
         """
         if self.restore_adapters is None:
             self.restore_adapters = self.residency.current_adapters()
@@ -623,19 +658,51 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             self.backend.abort()
             self.backend.recover()
         self.residency = AdapterResidencyManager(self.residency.capacity)
-        failed: list[str] = []
+        failed: list[ResidentAdapter] = []
         for adapter in self.restore_adapters:
             try:
                 self.residency.activate(
                     adapter.scenario, adapter.runtime_load_id, self.adapter_engine, files=adapter.files
                 )
+            except InferenceOwnerLostError:
+                raise
             except AdapterResidencyError:
                 logger.exception(
                     "scenario %r lost its adapter %r in an engine restart", adapter.scenario, adapter.name
                 )
-                failed.append(adapter.scenario)
-        if failed:
-            raise AdapterResidencyError(f"the engine restart could not load the adapters of scenarios {failed}")
+                failed.append(adapter)
+        if not failed:
+            self.failed_restore_names.clear()
+            return
+        if not self.engines_healthy_after_restore():
+            raise AdapterResidencyError(
+                f"the engine restart could not load the adapters of scenarios "
+                f"{[adapter.scenario for adapter in failed]} and the engines are unhealthy"
+            )
+        permanent: list[ResidentAdapter] = []
+        retryable: list[ResidentAdapter] = []
+        for adapter in failed:
+            if not adapter.files.path.is_dir() or adapter.name in self.failed_restore_names:
+                permanent.append(adapter)
+            else:
+                retryable.append(adapter)
+        if permanent:
+            dropped = {adapter.name for adapter in permanent}
+            for adapter in permanent:
+                logger.error(
+                    "dropping scenario %r adapter %r from restore after unrecoverable load failure",
+                    adapter.scenario,
+                    adapter.name,
+                )
+                self.failed_restore_names.discard(adapter.name)
+            self.restore_adapters = tuple(adapter for adapter in self.restore_adapters if adapter.name not in dropped)
+        if retryable:
+            self.failed_restore_names.update(adapter.name for adapter in retryable)
+            raise AdapterResidencyError(
+                f"the engine restart could not load the adapters of scenarios "
+                f"{[adapter.scenario for adapter in retryable]}"
+            )
+        self.failed_restore_names.clear()
 
 
 class FullWeightServingRuntime(SavedWeightServingRuntime):

@@ -215,6 +215,22 @@ class AdapterResidencyManager:
                 return
             self.unload(adapter, engine)
 
+    def release(self, name: str, engine: AdapterEngine) -> Exception | None:
+        """Unload the adapter ``name`` when it is resident, even if it is a scenario's current revision.
+
+        On unload failure, the adapter stays in ``adapters`` as ``leaked`` so the occupied slot remains visible,
+        and ``current`` no longer points to it so eviction reclaims it first. Returns the unload error, or
+        ``None`` when the adapter was unloaded or was not resident.
+        """
+        with self.lock:
+            adapter = self.adapters.get(name)
+            if adapter is None:
+                return None
+            error = self.unload(adapter, engine)
+            if error is not None and self.is_current(adapter):
+                self.current.pop(adapter.scenario, None)
+            return error
+
     def current_adapter(self, scenario: str) -> ResidentAdapter | None:
         """The resident adapter ``scenario`` serves, or None when it serves none."""
         with self.lock:
