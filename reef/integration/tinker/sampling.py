@@ -121,9 +121,13 @@ class TinkerSDKSampler(TinkerSampler):
     _service: Any
     #: The base model's sampling client and its tokenizer, made at the first use.
     base_client: Any | None
+    #: Guards lazy initialization and poisoned-client eviction of ``base_client``.
+    base_client_lock: threading.Lock
     tokenizer: Any | None
     #: The sampling client of each sampler path, made at its first request.
     clients: dict[str, Any]
+    #: Guards reads, writes, and poisoned-client eviction of ``clients``.
+    clients_lock: threading.Lock
     #: The context window of each model that the service serves, read at the first need.
     context_windows: dict[str, int]
 
@@ -145,18 +149,25 @@ class TinkerSDKSampler(TinkerSampler):
         # On a service such as Spindle, a sampling client starts a sampler pool, which a component that only
         # trains never needs; and a rollout samples one checkpoint many times, so each client is kept.
         self.base_client = None
+        self.base_client_lock = threading.Lock()
         self.tokenizer = None
         self.clients = {}
+        self.clients_lock = threading.Lock()
         self.context_windows = {}
 
     def base_sampler(self) -> Any:
         """The base model's sampling client, made at the first call."""
-        if self.base_client is None:
-            try:
-                self.base_client = self._service.create_sampling_client(base_model=self._model).result()
-            except (self._sdk.TinkerError, *retryable_tinker_errors()) as exc:
-                raise upstream_error_from_tinker(exc) from exc
-        return self.base_client
+        client = self.base_client
+        if client is None:
+            with self.base_client_lock:
+                client = self.base_client
+                if client is None:
+                    try:
+                        client = self._service.create_sampling_client(base_model=self._model).result()
+                    except (self._sdk.TinkerError, *retryable_tinker_errors()) as exc:
+                        raise upstream_error_from_tinker(exc) from exc
+                    self.base_client = client
+        return client
 
     def base_tokenizer(self) -> Any:
         """The base model's tokenizer, from its sampling client at the first call."""
@@ -192,23 +203,31 @@ class TinkerSDKSampler(TinkerSampler):
         """The sampling client of ``sampler_path``, or of the base model for None, made at its first use."""
         if sampler_path is None:
             return self.base_sampler()
-        if sampler_path not in self.clients:
+        with self.clients_lock:
+            client = self.clients.get(sampler_path)
+        if client is None:
             try:
-                sampler = self._service.create_sampling_client(model_path=sampler_path)
-                base_model = sampler.get_base_model()
+                client = self._service.create_sampling_client(model_path=sampler_path)
+                base_model = client.get_base_model()
             except (self._sdk.TinkerError, *retryable_tinker_errors()) as exc:
                 raise upstream_error_from_tinker(exc) from exc
             if base_model != self._model:
                 raise ValueError("remote Tinker sampler checkpoint does not match the configured model")
-            self.clients[sampler_path] = sampler
-        return self.clients[sampler_path]
+            with self.clients_lock:
+                self.clients[sampler_path] = client
+        return client
 
-    def forget_client(self, sampler_path: str | None) -> None:
-        """Drop the kept sampling client of ``sampler_path``, so that the next use makes a new one."""
+    def forget_client(self, sampler_path: str | None, *, client: object | None = None) -> None:
+        """Drop the kept sampling client of ``sampler_path`` (only if it is still ``client``, when given), so that
+        the next use makes a new one."""
         if sampler_path is None:
-            self.base_client = None
+            with self.base_client_lock:
+                if client is None or self.base_client is client:
+                    self.base_client = None
         else:
-            self.clients.pop(sampler_path, None)
+            with self.clients_lock:
+                if client is None or self.clients.get(sampler_path) is client:
+                    self.clients.pop(sampler_path, None)
 
     def sample(
         self, sampler_path: str | None, prompt: list[int], params: Mapping[str, Any], *, topk_logprobs: int
@@ -226,7 +245,7 @@ class TinkerSDKSampler(TinkerSampler):
             except self._sdk.BadRequestError as exc:
                 if POISONED_CLIENT in str(exc) and attempt == 0:
                     # Tinker refuses every later call on a client that it poisoned, such as one left idle too long.
-                    self.forget_client(sampler_path)
+                    self.forget_client(sampler_path, client=sampler)
                     continue
                 raise upstream_error_from_tinker(exc) from exc
             except (self._sdk.TinkerError, *retryable_tinker_errors()) as exc:

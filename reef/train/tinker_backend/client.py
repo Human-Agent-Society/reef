@@ -226,6 +226,8 @@ class TinkerSDKClient(TinkerClient):
     _service: Any
     #: The frozen base model's sampling client, made at the first KL term.
     base_client: Any | None
+    #: Guards lazy initialization and poisoned-client eviction of ``base_client``.
+    base_client_lock: threading.Lock
     #: The context window of each model that the service serves, read at the first need.
     context_windows: dict[str, int]
 
@@ -248,6 +250,7 @@ class TinkerSDKClient(TinkerClient):
         # On a service such as Spindle, a sampling client starts a sampler pool, so the frozen base's client is
         # made at the first KL term. Sampling for requests is the inference runtime's.
         self.base_client = None
+        self.base_client_lock = threading.Lock()
         self.context_windows = {}
 
     def _new_service(self) -> Any:
@@ -479,18 +482,31 @@ class TinkerSDKClient(TinkerClient):
             self.context_windows = served_context_windows(self._service)
         return self.context_windows.get(self._model)
 
+    def get_base_client(self):
+        """The frozen base model's sampling client, created once under ``base_client_lock``."""
+        client = self.base_client
+        if client is None:
+            with self.base_client_lock:
+                client = self.base_client
+                if client is None:
+                    client = self._service.create_sampling_client(base_model=self._model).result()
+                    self.base_client = client
+        return client
+
+    def forget_base_client(self, client: object) -> None:
+        """Clear ``base_client`` when it is still ``client`` so a concurrent replacement is kept."""
+        with self.base_client_lock:
+            if self.base_client is client:
+                self.base_client = None
+
     def chat_template(self, template_kwargs: Mapping[str, Any]) -> ChatTemplate:
-        if self.base_client is None:
-            self.base_client = self._service.create_sampling_client(base_model=self._model).result()
-        return TokenizerChatTemplate(self.base_client.get_tokenizer(), template_kwargs)
+        return TokenizerChatTemplate(self.get_base_client().get_tokenizer(), template_kwargs)
 
     def _base_logprobs(self, rows: Sequence[TokenRow]) -> list[list[float]]:
         timeout = self._config.train_timeout_s
         for attempt in range(2):
+            base_client = self.get_base_client()
             try:
-                if self.base_client is None:
-                    self.base_client = self._service.create_sampling_client(base_model=self._model).result()
-                base_client = self.base_client
                 futures = [
                     base_client.compute_logprobs(self._sdk.ModelInput.from_ints(list(row.tokens))) for row in rows
                 ]
@@ -499,7 +515,7 @@ class TinkerSDKClient(TinkerClient):
             except self._sdk.BadRequestError as exc:
                 if POISONED_CLIENT in str(exc) and attempt == 0:
                     # Tinker refuses every later call on a client that it poisoned, such as one left idle too long.
-                    self.base_client = None
+                    self.forget_base_client(base_client)
                     continue
                 raise
         result = []
