@@ -365,3 +365,229 @@ def test_serve_settings_enable_browser_access_on_real_scenario_routes(dispatcher
             assert [row["scenario"] for row in (await response.json())["scenarios"]] == ["existing-local"]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "localhost",
+        "LOCALHOST:8900",
+        "localhost.",
+        "sub.localhost",
+        "a.b.localhost.:8900",
+        "127.0.0.1",
+        "127.0.0.1:8900",
+        "10.0.0.5:8080",
+        "[::1]",
+        "[::1]:8900",
+        "[0:0:0:0:0:0:0:1]:8900",
+    ],
+)
+def test_host_header_allows_loopback_and_ip_literals(host):
+    from reef.core.http.origins import host_header_allowed
+
+    assert host_header_allowed(host, frozenset())
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "",
+        " ",
+        "evil.example",
+        "evil.example:8900",
+        "evil.example.",
+        "localhost.evil.example",
+        "evil-localhost",
+        ".localhost",
+        "a..localhost",
+        "localhost..",
+        "127.0.0.1.evil.example",
+        "127.0.0.1.",
+        "::1",
+        "[127.0.0.1]",
+        "[::1",
+        "[::1]extra",
+        "[::1]:0",
+        "[::1]:99999",
+        "localhost:",
+        "localhost:0",
+        "localhost:99999",
+        "localhost:abc",
+        "localhost:80:80",
+        "evil@localhost",
+        "localhost/path",
+        "localhost?q",
+        "*.localhost",
+        "fe80::1%eth0",
+        "[fe80::1%eth0]",
+    ],
+)
+def test_host_header_rejects_foreign_and_malformed_hosts(host):
+    from reef.core.http.origins import host_header_allowed
+
+    assert not host_header_allowed(host, frozenset())
+
+
+@pytest.mark.parametrize(
+    "hosts",
+    [
+        "reef.example",
+        [12],
+        [""],
+        ["*"],
+        ["*.example.com"],
+        ["https://reef.example"],
+        ["reef.example/path"],
+        ["reef.example:8900"],
+        ["bad host"],
+        ["127.0.0.1."],
+        ["[127.0.0.1]"],
+    ],
+)
+def test_config_rejects_invalid_allowed_hosts(hosts):
+    with pytest.raises(ValueError):
+        service_config_from_mapping({"reef": {"allowed_hosts": hosts}})
+
+
+def test_config_defaults_and_normalizes_allowed_hosts():
+    assert service_config_from_mapping({"reef": {}}).allowed_hosts == ()
+    assert service_config_from_mapping(
+        {"reef": {"allowed_hosts": ["Reef.Internal.", "reef.internal", "10.0.0.5", "[::1]", "0:0:0:0:0:0:0:1"]}}
+    ).allowed_hosts == ("reef.internal", "10.0.0.5", "::1")
+
+
+def test_unauthenticated_services_enforce_host_header_protection(tmp_path):
+    from dataclasses import replace
+
+    from reef.config.settings import ServiceSettings
+    from reef.control.api.app import create_harness_app
+    from reef.core.http.auth import Caller, RequestAuthorizer
+    from reef.deploy.orchestrator import resolve_deployment_config
+    from reef.deploy.server.services import build_service_app
+
+    class AllowAllAuthorizer(RequestAuthorizer):
+        async def authorize(self, request, route, target):
+            return Caller(principal="external", admin=False)
+
+    base = ServiceSettings(
+        agent_record_dir=str(tmp_path / "records"),
+        artifact_work_dir=str(tmp_path / "work"),
+        artifact_cache_dir=str(tmp_path / "cache"),
+        artifact_backend={
+            "module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend",
+            "config": {"label": "memory"},
+        },
+        tokens=(),
+        host="0.0.0.0",
+    )
+    raw_training = {
+        "inference": {},
+        "training": {"backend": "tests.support.training_deployment:LocalDeployment"},
+    }
+    training_cfg, _ = resolve_deployment_config(raw_training, None, tmp_path / "serve.yaml")
+    training_settings = replace(
+        service_config_from_mapping(training_cfg),
+        agent_record_dir=base.agent_record_dir,
+        artifact_work_dir=base.artifact_work_dir,
+        artifact_cache_dir=base.artifact_cache_dir,
+        artifact_backend=base.artifact_backend,
+        tokens=(),
+        host="0.0.0.0",
+    )
+
+    async def run():
+        for service_name, cfg in (
+            ("control", base),
+            ("data", base),
+            ("inference", base),
+            ("training", training_settings),
+            ("evaluation", base),
+        ):
+            app = build_service_app(service_name, cfg, environ={})
+            async with TestClient(TestServer(app)) as client:
+                denied = await client.get("/healthz", headers={"Host": "evil.example"})
+                assert denied.status == 403, service_name
+                body = await denied.json()
+                assert body["error"]["code"] == "forbidden", service_name
+                for allowed_host in ("localhost:8900", "sub.localhost", "127.0.0.1:8900", "[::1]:8900"):
+                    ok = await client.get("/healthz", headers={"Host": allowed_host})
+                    assert ok.status == 200, (service_name, allowed_host)
+
+        # Harness service app directly (without requiring a full harness recipe config).
+        harness_dispatcher = assemble_dispatcher(
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+            components=frozenset({"harness"}),
+        ).start()
+        harness_app = create_harness_app(harness_dispatcher, tokens=(), bind_host="::")
+        async with TestClient(TestServer(harness_app)) as client:
+            denied = await client.get("/healthz", headers={"Host": "evil.example"})
+            assert denied.status == 403
+            assert (await denied.json())["error"]["code"] == "forbidden"
+            ok = await client.get("/healthz", headers={"Host": "localhost"})
+            assert ok.status == 200
+
+        # Model route refuses foreign Host with plain text 403.
+        inference_app = build_service_app("inference", base, environ={})
+        async with TestClient(TestServer(inference_app)) as client:
+            model_denied = await client.post("/v1/chat/completions", headers={"Host": "evil.example"}, json={})
+            assert model_denied.status == 403
+            assert model_denied.content_type == "text/plain"
+            assert await model_denied.text() == "host header is not allowed"
+
+        # Configured console_origins, allowed_hosts, and non-wildcard bind_host are accepted.
+        configured = replace(
+            base,
+            console_origins=("https://console.example",),
+            allowed_hosts=("internal.example",),
+            host="bound.example",
+        )
+        configured_app = build_service_app("evaluation", configured, environ={})
+        async with TestClient(TestServer(configured_app)) as client:
+            for host in ("console.example:8900", "internal.example:8900", "bound.example:8900", "internal.example."):
+                ok = await client.get("/healthz", headers={"Host": host})
+                assert ok.status == 200, host
+            denied = await client.get("/healthz", headers={"Host": "evil.example"})
+            assert denied.status == 403
+
+        # Authenticated deployments (tokens or custom authorizer) do not block DNS Host headers.
+        token_app = build_service_app("evaluation", replace(base, tokens=("local-secret",)), environ={})
+        async with TestClient(TestServer(token_app)) as client:
+            ok = await client.get("/healthz", headers={"Host": "evil.example"})
+            assert ok.status == 200
+        custom_auth_app = build_service_app("control", base, environ={}, authorizer=AllowAllAuthorizer())
+        async with TestClient(TestServer(custom_auth_app)) as client:
+            ok = await client.get("/healthz", headers={"Host": "evil.example"})
+            assert ok.status == 200
+            scenarios = await client.get("/reef/scenarios", headers={"Host": "evil.example"})
+            assert scenarios.status == 200
+
+    asyncio.run(run())
+
+
+def test_duplicate_host_header_is_rejected_when_unauthenticated():
+    from aiohttp.test_utils import make_mocked_request
+    from multidict import CIMultiDict
+
+    from reef.core.http.web import service_application
+
+    async def run():
+        app = service_application()
+
+        async def ok_handler(request):
+            return web.json_response({"ok": True})
+
+        configure_browser_access(app, ())
+        middleware = app.middlewares[0]
+        request = make_mocked_request(
+            "GET",
+            "/healthz",
+            headers=CIMultiDict([("Host", "localhost"), ("Host", "evil.example")]),
+            app=app,
+        )
+        with pytest.raises(web.HTTPError) as exc_info:
+            await middleware(request, ok_handler)
+        assert exc_info.value.status == 403
+
+    asyncio.run(run())

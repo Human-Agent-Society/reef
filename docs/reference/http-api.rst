@@ -233,9 +233,10 @@ These statuses mean the same on every route. The code is the one of the table wh
      - A missing or wrong credential, or one that does not open the route.
      - Check the token.
    * - 403 ``forbidden``
-     - An origin that ``reef.console-origins`` does not list, a round route without a round token, or a round token
-       whose round is over or that does not allow the call. Also a client token on another route or scenario.
-     - Use an allowed origin. For a client token, see `Client tokens`_. For a round route, see `Round errors <http-api-recipe-runs.rst#round-errors>`__.
+     - An origin that ``reef.console-origins`` does not list, a ``Host`` header refused on an unauthenticated
+       deployment, a round route without a round token, or a round token whose round is over or that does not allow the
+       call. Also a client token on another route or scenario.
+     - Use an allowed origin or host. For a client token, see `Client tokens`_. For a round route, see `Round errors <http-api-recipe-runs.rst#round-errors>`__.
    * - 404 ``not_found``
      - An unknown scenario, artifact, item, evaluation or route.
      - Check the ID.
@@ -285,6 +286,12 @@ Browser consoles
 ``DELETE`` and the headers ``Authorization``, ``Content-Type``, ``If-Match`` and ``x-reef-scenario``. They can read
 ``ETag``, ``x-reef-agent-record-id`` and ``x-reef-artifact-id``. Without the setting, Reef sends no CORS headers; other origins
 get 403.
+
+When authentication is disabled (no ``reef.tokens`` and no custom authorizer), Reef also checks the HTTP ``Host``
+header on every service to limit DNS rebinding. It accepts ``localhost``, ``*.localhost``, IP literals, hostnames in
+``reef.console-origins``, a non-wildcard ``reef.host``, and entries in ``reef.allowed-hosts``. Other, duplicate, or
+malformed ``Host`` headers get 403. Deployments with ``reef.tokens`` or a custom authorizer do not enforce this ``Host``
+check.
 
 Routes
 ------
