@@ -11,6 +11,7 @@ import selectors
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -29,6 +30,7 @@ from reef.execution.processes import (
     RunningProcess,
     drain_pipes,
     open_exit_watcher,
+    queued_pipe_bytes,
 )
 
 pytestmark = pytest.mark.unit
@@ -292,6 +294,101 @@ def test_drain_pipes_caps_reads_across_both_pipes_at_byte_budget() -> None:
         selector.close()
 
 
+def test_queued_pipe_bytes_sums_open_pipes_and_ignores_unavailable() -> None:
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    stdout_pipe = os.fdopen(out_r, "rb", buffering=0)
+    stderr_pipe = os.fdopen(err_r, "rb", buffering=0)
+    try:
+        os.write(out_w, b"o" * 7)
+        os.write(err_w, b"e" * 5)
+        assert queued_pipe_bytes(stdout_pipe, stderr_pipe) == 12
+        assert queued_pipe_bytes(stdout_pipe, None) == 7
+    finally:
+        os.close(out_w)
+        os.close(err_w)
+        stdout_pipe.close()
+        stderr_pipe.close()
+    assert queued_pipe_bytes(stdout_pipe, stderr_pipe, None) == 0
+
+
+def test_post_exit_drain_preserves_queued_output_above_default_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_open_exit_watcher = processes.open_exit_watcher
+
+    def wait_for_exit_then_watch(process: subprocess.Popen[bytes]) -> ExitWatcher:
+        # Let the child write to both pipes and exit before reading starts.
+        wait_until(lambda: pid_gone(process.pid), message="child did not exit before watcher opened")
+        return real_open_exit_watcher(process)
+
+    monkeypatch.setattr(processes, "EXIT_DRAIN_MAX_BYTES", 8)
+    monkeypatch.setattr(processes, "EXIT_DRAIN_SNAPSHOT_MAX_BYTES", 128)
+    monkeypatch.setattr(processes, "open_exit_watcher", wait_for_exit_then_watch)
+    source = (
+        "import sys; "
+        "sys.stdout.buffer.write(b'o' * 10); sys.stdout.buffer.flush(); "
+        "sys.stderr.buffer.write(b'e' * 10); sys.stderr.buffer.flush()"
+    )
+    result = ProcessScope().run(request(tmp_path, source, timeout_seconds=10.0))
+    assert (result.reason, result.exit_code) == ("exited", 0)
+    assert result.stdout == "o" * 10
+    assert result.stderr == "e" * 10
+
+    monkeypatch.setattr(processes, "EXIT_DRAIN_SNAPSHOT_MAX_BYTES", 16)
+    capped = ProcessScope().run(request(tmp_path, source, timeout_seconds=10.0))
+    assert (capped.reason, capped.exit_code) == ("exited", 0)
+    assert len(capped.stdout) + len(capped.stderr) == 16
+
+
+def test_exit_watcher_check_and_close_are_serialized_with_scope_condition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scope = ProcessScope()
+    real_open_exit_watcher = processes.open_exit_watcher
+    check_held_lock: list[bool] = []
+    close_held_lock: list[bool] = []
+
+    def lock_held_by_caller() -> bool:
+        held = False
+
+        def probe() -> None:
+            nonlocal held
+            acquired = scope.condition.acquire(blocking=False)
+            if acquired:
+                scope.condition.release()
+            else:
+                held = True
+
+        thread = threading.Thread(target=probe)
+        thread.start()
+        thread.join()
+        return held
+
+    class RecordingExitWatcher(ExitWatcher):
+        """ExitWatcher that checks whether ProcessScope.condition is held."""
+
+        def __init__(self, inner: ExitWatcher) -> None:
+            self.inner = inner
+
+        def check(self) -> tuple[bool, bool]:
+            if not check_held_lock:
+                check_held_lock.append(lock_held_by_caller())
+            return self.inner.check()
+
+        def close(self) -> None:
+            close_held_lock.append(lock_held_by_caller())
+            self.inner.close()
+
+    monkeypatch.setattr(
+        processes, "open_exit_watcher", lambda proc: RecordingExitWatcher(real_open_exit_watcher(proc))
+    )
+    result = scope.run(request(tmp_path, "print('ok')"))
+    assert (result.reason, result.exit_code, result.stdout) == ("exited", 0, "ok\n")
+    assert check_held_lock == [True]
+    assert close_held_lock == [True]
+
+
 def test_post_exit_drain_does_not_exceed_byte_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     real_drain_pipes = processes.drain_pipes
     drain_calls: list[tuple[int, int]] = []
@@ -408,6 +505,9 @@ def test_process_scope_run_raises_promptly_on_darwin_eperm_for_live_child(
         assert elapsed < 2.0
         assert killpg_calls == [signal.SIGKILL]
         assert scope.pids() == ()
+        scope.request_stop()
+        with pytest.raises(PermissionError):
+            scope.wait_closed(0)
     finally:
         if pid_file.exists():
             with contextlib.suppress(ValueError, ProcessLookupError, PermissionError):

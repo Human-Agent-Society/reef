@@ -35,6 +35,7 @@ STDIN_CHUNK_BYTES = 32_768
 READ_CHUNK_BYTES = 65_536
 EXIT_DRAIN_SECONDS = 0.05
 EXIT_DRAIN_MAX_BYTES = 1_048_576
+EXIT_DRAIN_SNAPSHOT_MAX_BYTES = 16 * EXIT_DRAIN_MAX_BYTES
 
 
 def close_pipe(selector: selectors.BaseSelector, pipe: IO[bytes] | None) -> None:
@@ -68,6 +69,28 @@ def read_pipe(
         return True, 0
     chunks.append(data)
     return False, len(data)
+
+
+def queued_pipe_bytes(*pipes: IO[bytes] | None) -> int:
+    """Return bytes currently queued across open output pipes, or 0 if unavailable."""
+    try:
+        import array
+        import fcntl
+        import termios
+
+        fionread = termios.FIONREAD
+    except (ImportError, AttributeError):
+        return 0
+    total = 0
+    for pipe in pipes:
+        if pipe is None:
+            continue
+        buf = array.array("i", [0])
+        with contextlib.suppress(OSError, ValueError):
+            fcntl.ioctl(pipe.fileno(), fionread, buf, True)
+            if buf[0] > 0:
+                total += buf[0]
+    return total
 
 
 def drain_pipes(
@@ -414,19 +437,23 @@ class ProcessScope(Execution):
 
     live maps each unique child PID to its RunningProcess until run has reaped
     it and finished handling its output. closed means new launches are refused,
-    not that existing children have finished. run and request_stop serialize
-    spawn/registration against closure. wait_closed returns True only after a
-    stop request and an empty live set. Repeated stop requests are idempotent.
-    children contains scopes attached for this job's local executions; attachment
-    transfers shutdown responsibility to this scope. Only unattached scopes may
-    be attached, and a scope cannot attach itself or an ancestor. It never owns
-    a remote resource. Attached scopes remain owned until this scope is discarded.
+    not that existing children have finished. cleanup_error records the first
+    PermissionError from a failed live-child signal when run skips reaping, so
+    wait_closed raises it instead of returning True. run and request_stop
+    serialize spawn/registration against closure. wait_closed returns True only
+    after a stop request, an empty live set, and no cleanup_error. Repeated
+    stop requests are idempotent. children contains scopes attached for this
+    job's local executions; attachment transfers shutdown responsibility to
+    this scope. Only unattached scopes may be attached, and a scope cannot
+    attach itself or an ancestor. It never owns a remote resource. Attached
+    scopes remain owned until this scope is discarded.
     """
 
     def __init__(self) -> None:
         self.condition = Condition()
         self.live: dict[int, RunningProcess] = {}
         self.closed = False
+        self.cleanup_error: PermissionError | None = None
         self.children: set[ProcessScope] = set()
         self.parent: ProcessScope | None = None
 
@@ -474,12 +501,14 @@ class ProcessScope(Execution):
             self.condition.notify_all()
 
     def wait_closed(self, timeout_seconds: float | None = None) -> bool:
-        """Wait for closure and reaping; None waits without a deadline, otherwise return False on timeout."""
+        """Wait for closure and reaping; raise cleanup_error if set, else return False on timeout."""
         validate_wait_timeout(timeout_seconds)
         with self.condition:
             deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
             if not self.condition.wait_for(lambda: self.closed and not self.live, timeout=timeout_seconds):
                 return False
+            if self.cleanup_error is not None:
+                raise self.cleanup_error
             children = tuple(self.children)
         for child in children:
             remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
@@ -548,10 +577,10 @@ class ProcessScope(Execution):
                 os.set_blocking(stderr_pipe.fileno(), False)
                 selector.register(stderr_pipe, selectors.EVENT_READ, "stderr")
             while True:
-                exited, still_zombie = exit_watcher.check()
-                if exited:
-                    break
                 with self.condition:
+                    exited, still_zombie = exit_watcher.check()
+                    if exited:
+                        break
                     if child.signal_error is not None:
                         raise child.signal_error
                     now = time.monotonic()
@@ -597,6 +626,10 @@ class ProcessScope(Execution):
                             stderr_pipe = None
             close_pipe(selector, stdin_pipe)
             stdin_pipe = None
+            queued_bytes = queued_pipe_bytes(stdout_pipe, stderr_pipe)
+            # Preserve output already queued at direct-child exit (e.g. enlarged Linux pipes)
+            # under a finite snapshot cap, while bounding additional descendant output.
+            drain_budget = max(EXIT_DRAIN_MAX_BYTES, min(queued_bytes, EXIT_DRAIN_SNAPSHOT_MAX_BYTES))
             if still_zombie:
                 if request.new_session:
                     with self.condition:
@@ -616,7 +649,7 @@ class ProcessScope(Execution):
                         stdout_chunks,
                         stderr_chunks,
                         timeout=0.0,
-                        byte_budget=EXIT_DRAIN_MAX_BYTES,
+                        byte_budget=drain_budget,
                     )
                     if stdout_pipe is not None or stderr_pipe is not None:
                         with self.condition:
@@ -628,7 +661,7 @@ class ProcessScope(Execution):
                 stdout_chunks,
                 stderr_chunks,
                 timeout=EXIT_DRAIN_SECONDS,
-                byte_budget=EXIT_DRAIN_MAX_BYTES - drain_bytes,
+                byte_budget=drain_budget - drain_bytes,
             )
             with self.condition:
                 return ProcessResult(
@@ -638,11 +671,15 @@ class ProcessScope(Execution):
             with self.condition:
                 if child.signal_error is not None:
                     wait_on_exit = False
+                    if self.cleanup_error is None:
+                        self.cleanup_error = child.signal_error
                 else:
                     try:
                         child.signal(signal.SIGKILL)
-                    except PermissionError:
+                    except PermissionError as exc:
                         wait_on_exit = False
+                        if self.cleanup_error is None:
+                            self.cleanup_error = exc
                         raise
             if wait_on_exit:
                 process.wait()
@@ -651,7 +688,7 @@ class ProcessScope(Execution):
             if exit_watcher is not None:
                 with self.condition:
                     child.exit_watcher = None
-                exit_watcher.close()
+                    exit_watcher.close()
             if selector is not None:
                 close_pipe(selector, stdin_pipe)
                 close_pipe(selector, stdout_pipe)
