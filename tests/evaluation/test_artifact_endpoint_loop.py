@@ -428,7 +428,7 @@ def test_an_endpoint_stops_its_loop_when_a_call_or_the_connections_do_not_end(ki
     async def restarted(path: str, payload: dict):
         return 200, {"ok": True}
 
-    endpoint.answer = restarted  # type: ignore[method-assign]
+    monkeypatch.setattr(endpoint, "answer", restarted)
     with endpoint:
         assert post_json(endpoint.url, {}) == (200, b'{"ok": true}')
         assert all(task.get_loop() is endpoint.server.loop for task in endpoint.server.registration.inflight_tasks)
