@@ -51,14 +51,32 @@ def validate_slime_args(args: SlimeArguments, spec: SlimeAlgorithm | None) -> No
 
 
 def validate_update_weight_transport(args: SlimeArguments, *, source: str | None = None) -> None:
-    """Refuse any ``update_weight_transport`` other than ``"nccl"``.
+    """Validate ``update_weight_transport`` against ``update_weight_mode``.
+
+    In ``"delta"`` mode, Slime uses ``UpdateWeightFromDiskDelta`` (which reloads
+    rollout engines itself) and requires ``update_weight_transport="disk"``.
+    Otherwise (including ``"full"`` mode, the default), only ``"nccl"`` is
+    accepted because Reef does not run ``RayTrainGroup``'s engine reload after
+    ``UpdateWeightFromDisk``.
 
     When ``source`` names where the value came from (such as the actor overrides
     in ``--megatron-config-path``), the error directs the operator to remove
     that override instead of the CLI flag.
     """
+    where = "" if source is None else f" in {source}"
+    if args.update_weight_mode == "delta":
+        if args.update_weight_transport == "disk":
+            return
+        fix_disk = (
+            "set --update-weight-transport to disk or remove --update-weight-mode=delta"
+            if source is None
+            else "set update_weight_transport to disk or remove the override"
+        )
+        raise ValueError(
+            f"Slime delta weight sync (update_weight_mode='delta') requires update_weight_transport='disk' "
+            f"(got {args.update_weight_transport!r}){where}; {fix_disk}"
+        )
     if args.update_weight_transport != "nccl":
-        where = "" if source is None else f" in {source}"
         fix = (
             "remove --update-weight-transport or set it to nccl"
             if source is None

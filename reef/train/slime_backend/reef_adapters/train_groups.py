@@ -195,7 +195,8 @@ class SlimeTrainGroup:
 def role_arguments(args: SlimeArguments, role: str) -> SlimeArguments:
     """The arguments of the ``role`` workers, ``actor`` or ``critic``: ``args`` with the overrides that the file of
     ``--megatron-config-path`` gives the role, or ``args`` itself without the file. Each call reads the file and
-    refuses an actor override of ``update_weight_transport`` other than ``"nccl"``."""
+    checks actor weight-sync overrides: ``delta`` with ``disk`` is allowed, while ``full`` with ``disk`` and
+    unsupported transports are refused."""
     if args.megatron_config_path is None:
         return args
     from slime.utils.arguments import parse_megatron_role_args

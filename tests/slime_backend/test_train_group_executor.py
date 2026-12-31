@@ -266,7 +266,24 @@ def test_create_train_groups_releases_actor_when_critic_setup_fails(
             launched.shutdown()
 
 
-def test_create_train_groups_refuses_disk_actor_override_before_launching_workers(make_group, tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("overrides", "refusal"),
+    [
+        ({"update_weight_mode": "delta", "update_weight_transport": "disk"}, None),
+        ({"update_weight_transport": "disk"}, r"update_weight_transport='nccl' \(got 'disk'\)"),
+        (
+            {"update_weight_mode": "full", "update_weight_transport": "disk"},
+            r"update_weight_transport='nccl' \(got 'disk'\)",
+        ),
+        (
+            {"update_weight_mode": "delta", "update_weight_transport": "gloo"},
+            r"update_weight_mode='delta'\) requires update_weight_transport='disk' \(got 'gloo'\)",
+        ),
+    ],
+)
+def test_create_train_groups_validates_actor_weight_sync_override_before_launching_workers(
+    make_group, tmp_path, overrides, refusal
+) -> None:
     import yaml
     from tests.support.slime_component import install_slime_parser_stubs
 
@@ -274,9 +291,7 @@ def test_create_train_groups_refuses_disk_actor_override_before_launching_worker
     pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
     config_path = tmp_path / "megatron.yaml"
     config_path.write_text(
-        yaml.safe_dump(
-            {"megatron": [{"name": "actor", "role": "actor", "overrides": {"update_weight_transport": "disk"}}]}
-        ),
+        yaml.safe_dump({"megatron": [{"name": "actor", "role": "actor", "overrides": overrides}]}),
         encoding="utf-8",
     )
     args = make_group(
@@ -290,9 +305,22 @@ def test_create_train_groups_refuses_disk_actor_override_before_launching_worker
         start_rollout_id=None,
     ).args
 
-    with pytest.raises(ValueError, match=r"update_weight_transport='nccl' \(got 'disk'\)"):
-        train_groups.create_train_groups(args, {"actor": "actor-pg"}, actor_cls=_Worker)
-    assert args.launches == []
+    if refusal is None:
+        actor_group, critic_group = train_groups.create_train_groups(args, {"actor": "actor-pg"}, actor_cls=_Worker)
+        try:
+            assert critic_group is None
+            # parse_megatron_role_args deep-copies args, so the launch is recorded on actor_group.args.
+            assert len(actor_group.args.launches) == 1
+            assert (actor_group.args.update_weight_mode, actor_group.args.update_weight_transport) == (
+                "delta",
+                "disk",
+            )
+        finally:
+            actor_group.release()
+    else:
+        with pytest.raises(ValueError, match=refusal):
+            train_groups.create_train_groups(args, {"actor": "actor-pg"}, actor_cls=_Worker)
+        assert args.launches == []
 
 
 @pytest.mark.parametrize("invalid", [None, {"dp_size": 99}])

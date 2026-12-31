@@ -161,9 +161,12 @@ def component_args(**overrides):
         {"colocate": True, "offload_train": True, "offload_rollout": True, "rollout_num_gpus": 2},
         # Weight-only checkpoints: each job then starts Adam again, and its driver logs that.
         {"no_save_optim": True},
-        # NCCL is the supported weight-sync transport, with or without rollout engines.
+        # NCCL is the supported full-mode transport; delta mode uses UpdateWeightFromDiskDelta and requires disk.
         {"update_weight_transport": "nccl"},
         {"update_weight_transport": "nccl", "rollout_num_gpus": 2},
+        {"update_weight_mode": "full", "update_weight_transport": "nccl"},
+        {"update_weight_mode": "delta", "update_weight_transport": "disk"},
+        {"update_weight_mode": "delta", "update_weight_transport": "disk", "rollout_num_gpus": 2},
     ],
 )
 def test_slime_args_accept_a_run_the_training_component_can_run(overrides) -> None:
@@ -184,12 +187,22 @@ def test_slime_args_accept_a_run_the_training_component_can_run(overrides) -> No
         ({"save_hf": "/tmp/hf/checkpoint"}, "{rollout_id}"),
         # The workers keep running through a job, so nothing releases and recreates them.
         ({"release_train": True}, "remove --release-train"),
-        # Reef does not reload Slime's rollout engines after a disk sync, and refuses other non-nccl transports
-        # even when rollout_num_gpus is 0 (as during deployment startup validation).
+        # Reef does not reload Slime's rollout engines after a full disk sync, and refuses other non-nccl transports
+        # even when rollout_num_gpus is 0 (as during deployment startup validation). Delta mode requires disk.
         ({"update_weight_transport": "disk"}, "update_weight_transport='nccl'"),
         ({"update_weight_transport": "disk", "rollout_num_gpus": 2}, "update_weight_transport='nccl'"),
+        ({"update_weight_mode": "full", "update_weight_transport": "disk"}, "update_weight_transport='nccl'"),
         ({"update_weight_transport": "gloo"}, "update_weight_transport='nccl'"),
         ({"update_weight_transport": "gloo", "rollout_num_gpus": 2}, "update_weight_transport='nccl'"),
+        ({"update_weight_mode": "full", "update_weight_transport": "gloo"}, "update_weight_transport='nccl'"),
+        (
+            {"update_weight_mode": "delta", "update_weight_transport": "nccl"},
+            "update_weight_mode='delta') requires update_weight_transport='disk' (got 'nccl')",
+        ),
+        (
+            {"update_weight_mode": "delta", "update_weight_transport": "gloo"},
+            "update_weight_mode='delta') requires update_weight_transport='disk' (got 'gloo')",
+        ),
         # The loss family of these arguments computes no advantages.
         ({"compute_advantages_and_returns": True}, "set disable-compute-advantages-and-returns"),
     ],
@@ -203,18 +216,31 @@ def test_slime_args_refuse_what_the_training_component_cannot_run(overrides, ref
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("mode", "transport", "refusal"),
+    [
+        ("full", "nccl", None),
+        ("delta", "disk", None),
+        ("full", "disk", "update_weight_transport='nccl' (got 'disk')"),
+        ("full", "gloo", "update_weight_transport='nccl' (got 'gloo')"),
+        ("delta", "nccl", "update_weight_mode='delta') requires update_weight_transport='disk' (got 'nccl')"),
+        ("delta", "gloo", "update_weight_mode='delta') requires update_weight_transport='disk' (got 'gloo')"),
+    ],
+)
 @pytest.mark.parametrize("rollout_num_gpus", [0, 2])
-def test_prepare_slime_arguments_refuses_disk_weight_transport_before_worker_start(
-    monkeypatch: pytest.MonkeyPatch, rollout_num_gpus: int
+def test_prepare_slime_arguments_validates_weight_sync_mode_and_transport(
+    monkeypatch: pytest.MonkeyPatch, mode: str, transport: str, refusal: str | None, rollout_num_gpus: int
 ) -> None:
     from reef.train.slime_backend.reef_adapters import startup
 
     def fake_parse(arguments):
         parser = argparse.ArgumentParser()
+        parser.add_argument("--update-weight-mode", default="full")
         parser.add_argument("--update-weight-transport", default="nccl")
         parser.add_argument("--rollout-num-gpus", type=int, default=0)
         parsed = parser.parse_args(list(arguments))
         return component_args(
+            update_weight_mode=parsed.update_weight_mode,
             update_weight_transport=parsed.update_weight_transport,
             rollout_num_gpus=parsed.rollout_num_gpus,
             use_wandb=False,
@@ -224,18 +250,32 @@ def test_prepare_slime_arguments_refuses_disk_weight_transport_before_worker_sta
             reef_executor_backend="ray",
         )
 
-    assert SlimeArguments().update_weight_transport == "nccl"
+    defaults = SlimeArguments()
+    assert (defaults.update_weight_mode, defaults.update_weight_transport) == ("full", "nccl")
     monkeypatch.setattr(startup, "parse_slime_args", fake_parse)
-    with pytest.raises(ValueError, match=r"update_weight_transport='nccl' \(got 'disk'\)"):
-        startup.prepare_slime_arguments(
-            ["--update-weight-transport=disk", f"--rollout-num-gpus={rollout_num_gpus}"],
-            execution={"training": "ray"},
-        )
+    argv = [
+        f"--update-weight-mode={mode}",
+        f"--update-weight-transport={transport}",
+        f"--rollout-num-gpus={rollout_num_gpus}",
+    ]
+    if refusal is None:
+        args, _ = startup.prepare_slime_arguments(argv, execution={"training": "ray"})
+        assert (args.update_weight_mode, args.update_weight_transport) == (mode, transport)
+    else:
+        with pytest.raises(ValueError, match=re.escape(refusal)):
+            startup.prepare_slime_arguments(argv, execution={"training": "ray"})
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("overrides", [{}, {"update_weight_transport": "nccl"}])
-def test_role_arguments_accept_nccl_or_omitted_actor_weight_transport(tmp_path, overrides) -> None:
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, ("full", "nccl")),
+        ({"update_weight_transport": "nccl"}, ("full", "nccl")),
+        ({"update_weight_mode": "delta", "update_weight_transport": "disk"}, ("delta", "disk")),
+    ],
+)
+def test_role_arguments_accept_supported_actor_weight_sync_overrides(tmp_path, overrides, expected) -> None:
     import yaml
     from tests.support.slime_component import install_slime_parser_stubs
 
@@ -249,12 +289,43 @@ def test_role_arguments_accept_nccl_or_omitted_actor_weight_transport(tmp_path, 
         encoding="utf-8",
     )
     args = component_args(megatron_config_path=str(config_path))
-    assert role_arguments(args, "actor").update_weight_transport == "nccl"
+    actor_args = role_arguments(args, "actor")
+    assert (actor_args.update_weight_mode, actor_args.update_weight_transport) == expected
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("transport", ["disk", "gloo"])
-def test_role_arguments_refuse_non_nccl_actor_weight_transport_override(tmp_path, transport: str) -> None:
+@pytest.mark.parametrize(
+    ("overrides", "refusal"),
+    [
+        (
+            {"update_weight_transport": "disk"},
+            "update_weight_transport='nccl' (got 'disk') in the actor overrides of --megatron-config-path",
+        ),
+        (
+            {"update_weight_mode": "full", "update_weight_transport": "disk"},
+            "update_weight_transport='nccl' (got 'disk') in the actor overrides of --megatron-config-path",
+        ),
+        (
+            {"update_weight_transport": "gloo"},
+            "update_weight_transport='nccl' (got 'gloo') in the actor overrides of --megatron-config-path",
+        ),
+        (
+            {"update_weight_mode": "delta", "update_weight_transport": "gloo"},
+            (
+                "update_weight_mode='delta') requires update_weight_transport='disk' (got 'gloo') "
+                "in the actor overrides of --megatron-config-path"
+            ),
+        ),
+        (
+            {"update_weight_mode": "delta", "update_weight_transport": "nccl"},
+            (
+                "update_weight_mode='delta') requires update_weight_transport='disk' (got 'nccl') "
+                "in the actor overrides of --megatron-config-path"
+            ),
+        ),
+    ],
+)
+def test_role_arguments_refuse_unsupported_actor_weight_sync_overrides(tmp_path, overrides, refusal: str) -> None:
     import yaml
     from tests.support.slime_component import install_slime_parser_stubs
 
@@ -264,18 +335,11 @@ def test_role_arguments_refuse_non_nccl_actor_weight_transport_override(tmp_path
     pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
     config_path = tmp_path / "megatron.yaml"
     config_path.write_text(
-        yaml.safe_dump(
-            {"megatron": [{"name": "actor", "role": "actor", "overrides": {"update_weight_transport": transport}}]}
-        ),
+        yaml.safe_dump({"megatron": [{"name": "actor", "role": "actor", "overrides": overrides}]}),
         encoding="utf-8",
     )
     args = component_args(megatron_config_path=str(config_path))
-    with pytest.raises(
-        ValueError,
-        match=re.escape(
-            f"update_weight_transport='nccl' (got {transport!r}) in the actor overrides of --megatron-config-path"
-        ),
-    ):
+    with pytest.raises(ValueError, match=re.escape(refusal)):
         role_arguments(args, "actor")
 
 
