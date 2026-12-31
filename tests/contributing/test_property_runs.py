@@ -14,7 +14,7 @@ from hypothesis import strategies as st
 from verification.history import check_generated
 
 
-def test_generation_evidence_survives_parallel_pytest_and_excludes_expected_failures(tmp_path):
+def test_parallel_pytest_reports_generation_counts_and_excludes_expected_failures(tmp_path):
     (tmp_path / "test_cases.py").write_text(
         """import pytest
 from hypothesis import Phase, assume, example, given, settings, strategies as st
@@ -99,7 +99,7 @@ def test_forged(record_property):
     st.lists(st.sampled_from(["0", "1", "2", "50", "-2", "invalid"]), max_size=3),
     st.sampled_from(["pass", "error", "failure", "skipped"]),
 )
-def test_only_one_valid_count_on_a_passing_case_is_evidence(counts, outcome):
+def test_each_passing_case_requires_exactly_one_valid_count(counts, outcome):
     with TemporaryDirectory() as directory:
         report = Path(directory) / "result.xml"
         case = ElementTree.Element("testcase", classname="tests.test_probe", name="test_value")
