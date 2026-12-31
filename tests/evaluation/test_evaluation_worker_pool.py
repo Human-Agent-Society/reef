@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import multiprocessing
 import os
 import threading
@@ -163,6 +164,80 @@ def test_pool_cancel_aborts_active_batch_without_deadlocking():
         assert len(errors) == 1 and isinstance(errors[0], RuntimeError) and "closed" in str(errors[0])
     finally:
         release.set()
+        pool.close()
+
+
+class SubprocessWorker:
+    """Runs a sleeping subprocess via ``execute(LocalExecutor(), ...)`` until stopped by its scope."""
+
+    def run(self, pid_file: Path, models: object) -> str:
+        import sys
+
+        from reef.execution.sandbox.environment import execute
+        from reef.execution.sandbox.process import LocalExecutor
+
+        root = pid_file.parent / "run"
+        workspace = root / "workspace"
+        workspace.mkdir(parents=True, exist_ok=True)
+        script = (
+            f"import os, pathlib, time; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(15)"
+        )
+        execute(
+            LocalExecutor(),
+            (sys.executable, "-c", script),
+            root=root,
+            workspace=workspace,
+            env={},
+            timeout=30.0,
+        )
+        return "done"
+
+
+def test_pool_cancel_stops_active_in_process_subprocess_before_returning(tmp_path: Path):
+    import signal
+
+    from tests.support.polling import wait_for_value
+
+    from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+
+    pid_file = tmp_path / "eval.pid"
+    selection, requirements = evaluation_selection(Scorer(), ExecutorSettings("uni", workers=1))
+    pool = EvaluationWorkerPool(selection, requirements, WorkerSpec(SubprocessWorker))
+    parent_scope = ProcessScope()
+    errors: list[BaseException] = []
+
+    def run_active() -> None:
+        token = CURRENT_PROCESS_SCOPE.set(parent_scope)
+        try:
+            pool.run_batch([pid_file], None)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            CURRENT_PROCESS_SCOPE.reset(token)
+
+    thread = threading.Thread(target=run_active, daemon=True)
+    thread.start()
+    pid: int | None = None
+    try:
+        pid = wait_for_value(
+            lambda: int(pid_file.read_text()) if pid_file.is_file() else None,
+            timeout_seconds=5.0,
+            interval_seconds=0.02,
+            message="evaluation subprocess never started",
+        )
+        started = time.monotonic()
+        pool.cancel()
+        assert time.monotonic() - started < 2.0
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], RuntimeError) and "closed" in str(errors[0])
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+        assert not parent_scope.closed
+    finally:
+        if pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
         pool.close()
 
 

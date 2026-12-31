@@ -7,6 +7,7 @@ binary scores rules that hold the marker higher.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import signal
 import threading
@@ -641,7 +642,126 @@ def test_cancelling_a_harness_job_blocked_in_evaluation_unblocks_the_next_job(tm
 
 
 @pytest.mark.unit
-def test_reefine_agent_trial_on_another_thread_stops_with_its_process_scope(tmp_path: Path) -> None:
+def test_cancelling_a_harness_job_running_an_evaluation_agent_stops_it_before_next_job(tmp_path: Path) -> None:
+    agent_dir = tmp_path / "eval-agent"
+    agent_dir.mkdir()
+    binary = agent_dir / "pi"
+    fast = agent_dir / "fast"
+    binary.write_text(
+        """#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+folder = pathlib.Path(__file__).parent
+if (folder / "fast").exists():
+    old_alive = []
+    for path in sorted(folder.glob("run-*")):
+        old_pid = int(path.name.split("-")[-1])
+        try:
+            os.kill(old_pid, 0)
+        except ProcessLookupError:
+            continue
+        old_alive.append(old_pid)
+    (folder / f"fast-run-{os.getpid()}").write_text(json.dumps({"at": time.time(), "old_alive": old_alive}))
+    prompt = sys.argv[-1]
+    package = pathlib.Path(sys.argv[sys.argv.index("-e") + 1])
+    session_dir = pathlib.Path(os.environ["PI_CODING_AGENT_SESSION_DIR"])
+    session_dir.mkdir(parents=True, exist_ok=True)
+    rules_path = package / "rules.md"
+    event = {"type": "agent_end", "prompt": prompt, "rules": rules_path.read_text() if rules_path.exists() else ""}
+    (session_dir / "session.jsonl").write_text(json.dumps(event) + "\\n")
+    raise SystemExit(0)
+record = folder / f"run-{time.time():.6f}-{os.getpid()}"
+for _ in range(300):
+    record.write_text(str(time.time()))
+    time.sleep(0.05)
+""",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    _, live = harness_jobs(
+        tmp_path,
+        lambda workspace, services: MARKER,
+        worker_executor=ExecutorSettings("uni", workers=1),
+        binary=str(binary),
+    )
+    component = live.harness_component
+    assert isinstance(component, HarnessTrainingComponent)
+    component.start_jobs()
+    try:
+        start = seed_start(component, tmp_path)
+        component.submit(job(component, "one", start=start))
+        runs = wait_for_value(
+            lambda: recorded_runs(agent_dir) or None,
+            timeout_seconds=10.0,
+            interval_seconds=0.02,
+            message="evaluated agent process of job one never started",
+        )
+        first_pid = runs[0][1]
+        cancelled_at = time.monotonic()
+        component.cancel("one")
+        assert time.monotonic() - cancelled_at < 2.0
+        fast.write_text("go\n", encoding="utf-8")
+        component.submit(job(component, "two", start=start, previous="one"))
+        first = ended(component, "one", seconds=5.0)
+        second = ended(component, "two", seconds=10.0)
+        assert first.state == "failed" and first.error == "cancelled"
+        assert not process_alive(first_pid)
+        assert not (component.job_directory("one") / OUTCOME_FILE).exists()
+        assert component.state_after("one") == (0, HarnessState())
+        assert second.state == "finished", second.error
+        assert len(second.checkpoints) == 1
+        fast_runs = sorted(agent_dir.glob("fast-run-*"))
+        assert fast_runs
+        assert json.loads(fast_runs[0].read_text(encoding="utf-8"))["old_alive"] == []
+    finally:
+        kill_pids([pid for _, pid in recorded_runs(agent_dir)])
+        component.close()
+
+
+@pytest.mark.unit
+def test_cancel_retires_backend_while_holding_jobs_lock(tmp_path: Path) -> None:
+    component = component_of(tmp_path, lambda workspace, services: MARKER)
+    events: list[tuple[str, bool]] = []
+
+    def lock_busy_from_other_thread() -> bool:
+        acquired: list[bool] = []
+
+        def probe() -> None:
+            got = component.jobs_lock.acquire(blocking=False)
+            acquired.append(got)
+            if got:
+                component.jobs_lock.release()
+
+        thread = threading.Thread(target=probe)
+        thread.start()
+        thread.join(timeout=2.0)
+        assert not thread.is_alive()
+        return not acquired[0]
+
+    class FakeBackend:
+        def cancel_evaluation(self) -> None:
+            events.append(("backend", lock_busy_from_other_thread()))
+
+    class FakeScope:
+        def request_stop(self) -> None:
+            events.append(("scope", lock_busy_from_other_thread()))
+
+    backend: Any = FakeBackend()
+    scope: Any = FakeScope()
+    component.running_backends["one"] = backend
+    component.running_scopes["one"] = scope
+    try:
+        component.cancel("one")
+        assert events == [("backend", True), ("scope", False)]
+    finally:
+        component.running_backends.pop("one", None)
+        component.running_scopes.pop("one", None)
+        component.close()
+
+
+@pytest.mark.unit
+def test_reefine_agent_trial_on_another_thread_stops_with_its_process_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from reef.evaluation.harness.history import History
     from reef.harness.adapters import get_adapter
     from reef.harness.runs.model_binding import ModelBinding, ModelBindings
@@ -704,6 +824,20 @@ def test_reefine_agent_trial_on_another_thread_stops_with_its_process_scope(tmp_
         assert not process_alive(trial_pid)
         assert results and results[0]["ran"] is False
         assert "stopped" in results[0]["error"]
+        import tempfile
+
+        mkdtemp_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+        def record_mkdtemp(*args: Any, **kwargs: Any) -> str:
+            mkdtemp_calls.append((args, kwargs))
+            raise AssertionError("mkdtemp must not run for a stopped scope")
+
+        monkeypatch.setattr(tempfile, "mkdtemp", record_mkdtemp)
+        after_stop = run.trial("after stop")
+        assert mkdtemp_calls == []
+        assert after_stop["ran"] is False
+        assert after_stop["candidate"] == PI_SEED.checksum()
+        assert after_stop["error"] == "the execution environment was stopped"
     finally:
         kill_pids([pid for _, pid in recorded_runs(binary.parent)])
         gateway.stop()

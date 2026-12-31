@@ -627,10 +627,10 @@ class HarnessTrainingComponent(LocalJobComponent):
         with self.jobs_lock:
             scope = self.running_scopes.get(job_id)
             backend = self.running_backends.get(job_id)
+            if backend is not None:
+                backend.cancel_evaluation()
         if scope is not None:
             scope.request_stop()
-        if backend is not None:
-            backend.cancel_evaluation()
 
     def stop_running(self) -> None:
         """Stop every running job's process scope and evaluator pool before joining the job thread."""

@@ -260,6 +260,23 @@ def test_uni_rejects_multiple_attached_workers():
         UniProcExecutor.from_workers([Worker(), Worker()])
 
 
+def test_uni_propagates_context_into_rpc_thread():
+    from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+
+    class ContextWorker:
+        def current_scope(self):
+            return CURRENT_PROCESS_SCOPE.get()
+
+    scope = ProcessScope()
+    executor = UniProcExecutor.from_workers([ContextWorker()])
+    token = CURRENT_PROCESS_SCOPE.set(scope)
+    try:
+        assert executor.rpc(0, "current_scope") is scope
+    finally:
+        CURRENT_PROCESS_SCOPE.reset(token)
+        executor.shutdown()
+
+
 def test_local_timeout_does_not_retry_or_cancel_worker():
     event = threading.Event()
     worker = WaitingWorker(event)

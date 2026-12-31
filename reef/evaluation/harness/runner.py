@@ -32,6 +32,7 @@ from reef.execution.executor.config import (
 )
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.requirements import ExecutionRequirements
+from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope, ProcessScopeClosedError
 from reef.execution.sandbox.process import RUN_OWNER_LEASE, ProgramExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.model_binding import ModelBindings
@@ -292,8 +293,9 @@ class EvaluationWorkerPool:
         self.worker = worker
         self.executor: Executor | None = None
         self.lock = Lock()
-        #: Guards ``closed`` and ``executor`` without blocking on an active batch holding ``lock``.
+        #: Guards ``closed``, ``executor`` and ``active_scope`` without blocking on an active batch holding ``lock``.
         self.state_lock = Lock()
+        self.active_scope: ProcessScope | None = None
         self.closed = False
 
     def run(self, task_runs: Sequence[TaskRun], models: ModelBindings) -> list[ScoredRun]:
@@ -321,58 +323,84 @@ class EvaluationWorkerPool:
                 raise RuntimeError("evolution worker pool is closed")
             if not task_runs:
                 return BatchRuns(0, {}, None)
-            if executor is None:
-                config = evaluation_executor_config(self.selection, self.requirements, self.worker)
+            batch_scope = ProcessScope()
+            parent_scope = CURRENT_PROCESS_SCOPE.get()
+            if parent_scope is not None:
                 try:
-                    executor = Executor.create(config)
-                except BaseException:
+                    parent_scope.attach(batch_scope)
+                except ProcessScopeClosedError as exc:
                     with self.state_lock:
                         self.closed = True
+                    raise RuntimeError("evolution worker pool is closed") from exc
+            with self.state_lock:
+                if self.closed:
+                    batch_scope.request_stop()
+                    raise RuntimeError("evolution worker pool is closed")
+                self.active_scope = batch_scope
+            scope_token = CURRENT_PROCESS_SCOPE.set(batch_scope)
+            try:
+                if executor is None:
+                    config = evaluation_executor_config(self.selection, self.requirements, self.worker)
+                    try:
+                        executor = Executor.create(config)
+                    except BaseException:
+                        with self.state_lock:
+                            self.closed = True
+                        raise
+                    with self.state_lock:
+                        aborted = self.closed
+                        if not aborted:
+                            self.executor = executor
+                    if aborted:
+                        batch_scope.request_stop()
+                        executor.shutdown()
+                        raise RuntimeError("evolution worker pool is closed")
+                pending = []
+                try:
+                    for index, task_run in enumerate(task_runs):
+                        pending.append(
+                            executor.rpc(
+                                index % self.requirements.workers,
+                                "run",
+                                args=(task_run, models),
+                                non_block=True,
+                            )
+                        )
+                except BaseException:
+                    # A partial submission cannot be run again safely, so the pool retires.
+                    with self.state_lock:
+                        self.closed = True
+                    batch_scope.request_stop()
+                    executor.shutdown()
+                    raise
+                finished: dict[int, ScoredRun] = {}
+                first_error: Exception | None = None
+                try:
+                    for position, future in enumerate(pending):
+                        try:
+                            finished[position] = future.result()
+                        except Exception as exc:
+                            if first_error is None:
+                                first_error = exc
+                except BaseException:
+                    # An error that is no ``Exception``, such as an interrupt, retires the pool.
+                    with self.state_lock:
+                        self.closed = True
+                    batch_scope.request_stop()
+                    executor.shutdown()
                     raise
                 with self.state_lock:
-                    aborted = self.closed
-                    if not aborted:
-                        self.executor = executor
-                if aborted:
-                    executor.shutdown()
+                    closed = self.closed
+                if closed:
+                    batch_scope.request_stop()
+                    batch_scope.wait_closed()
                     raise RuntimeError("evolution worker pool is closed")
-            pending = []
-            try:
-                for index, task_run in enumerate(task_runs):
-                    pending.append(
-                        executor.rpc(
-                            index % self.requirements.workers,
-                            "run",
-                            args=(task_run, models),
-                            non_block=True,
-                        )
-                    )
-            except BaseException:
-                # A partial submission cannot be run again safely, so the pool retires.
+                return BatchRuns(len(pending), finished, first_error)
+            finally:
+                CURRENT_PROCESS_SCOPE.reset(scope_token)
                 with self.state_lock:
-                    self.closed = True
-                executor.shutdown()
-                raise
-            finished: dict[int, ScoredRun] = {}
-            first_error: Exception | None = None
-            try:
-                for position, future in enumerate(pending):
-                    try:
-                        finished[position] = future.result()
-                    except Exception as exc:
-                        if first_error is None:
-                            first_error = exc
-            except BaseException:
-                # An error that is no ``Exception``, such as an interrupt, retires the pool.
-                with self.state_lock:
-                    self.closed = True
-                executor.shutdown()
-                raise
-            with self.state_lock:
-                closed = self.closed
-            if closed:
-                raise RuntimeError("evolution worker pool is closed")
-            return BatchRuns(len(pending), finished, first_error)
+                    if self.active_scope is batch_scope:
+                        self.active_scope = None
 
     def can_run(self) -> bool:
         """Whether the pool can still run work: it is not closed, and its executor has no failure.
@@ -389,14 +417,17 @@ class EvaluationWorkerPool:
     def cancel(self) -> None:
         """Retire the pool without waiting for an active batch holding ``self.lock``.
 
-        Shuts down the executor on a daemon thread so cancellation never blocks on ``self.lock`` or on an
-        in-process worker thread that is still finishing a cancelled task.
+        Stops the active batch scope first so an in-process worker's local or remote
+        execution is cancelled before shutting down the executor on a daemon thread.
         """
         with self.state_lock:
             if self.closed:
                 return
             self.closed = True
             executor = self.executor
+            scope = self.active_scope
+        if scope is not None:
+            scope.request_stop()
         if executor is not None:
             threading.Thread(
                 target=executor.shutdown,

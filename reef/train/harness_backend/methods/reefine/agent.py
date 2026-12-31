@@ -480,15 +480,15 @@ class AgentRun:
         binding = ModelBinding(base_url=self.gateway.base_url, model=self.served.model, api=self.served.api)
         files = rendered_files(candidate, binding, self.descriptor)
         before = self.gateway.provider_call_count()
-        # A trial runs where a session of the person's would: outside the job's directory.
-        root = Path(tempfile.mkdtemp(prefix="reef-agent-trial-"))
-        started = time.monotonic()
         checksum = candidate.checksum()
         scope = self.process_scope
         if scope is not None and scope.closed:
             return self.record_check(
                 "trial", {"ran": False, "candidate": checksum, "error": "the execution environment was stopped"}
             )
+        # A trial runs where a session of the person's would: outside the job's directory.
+        root = Path(tempfile.mkdtemp(prefix="reef-agent-trial-"))
+        started = time.monotonic()
         token = None if scope is None else CURRENT_PROCESS_SCOPE.set(scope)
         try:
             outcome, trajectory = launch_pi(
