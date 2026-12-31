@@ -1612,14 +1612,15 @@ def test_a_purge_ends_a_deleted_item_and_maintain_purges_the_old_ones(store, mon
     assert store.deleted_items.page("acme") == ()
 
 
-def test_the_archive_of_a_scenario_removes_it_from_deleted_items(store):
-    store.create("acme", [trajectory("t1", scenarios={"coding": "train", "review": "train"})])
+@pytest.mark.parametrize("scenario", ["coding", "数学"])
+def test_the_archive_of_a_scenario_removes_it_from_deleted_items(store, scenario):
+    store.create("acme", [trajectory("t1", scenarios={scenario: "train", "review": "train"})])
     store.delete("acme", "t1")
-    assert store.delete_scenario("acme", "coding") == 0
+    assert store.delete_scenario("acme", scenario) == 0
     (deleted,) = store.deleted_items.page("acme")
     assert deleted.item.scenarios == {"review": "train"}
     store.deleted_items.restore("acme", ["t1"])
-    assert uses_of(store, "coding", kind="trajectory") == []
+    assert uses_of(store, scenario, kind="trajectory") == []
     assert uses_of(store, "review", kind="trajectory") == [("t1", "train", None)]
 
 
@@ -4145,6 +4146,134 @@ def test_purge_locks_deleted_rows_after_scenarios_and_counts_locked_rows(store, 
         sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_delete)
 
 
+def test_purge_before_keeps_row_restored_and_redeleted_before_locked_reread(store, monkeypatch):
+    (first,) = calls(1)
+    store.create("acme", [first])
+    assert store.delete("acme", first.item_id)
+    cutoff = time.time() - 10.0
+    deleted = store.deleted_table
+    with store.transaction() as connection:
+        connection.execute(
+            sqlalchemy.update(deleted)
+            .where(deleted.c.owner == "acme", deleted.c.item_id == first.item_id)
+            .values(deleted_at=cutoff - 60.0)
+        )
+    original_row = store.deleted_items.read("acme", [first.item_id])[0]
+    original_deleted_rows = store.deleted_items.deleted_rows
+    original_release = TrajectoryNodes.release
+    released_sequences: list[list[int]] = []
+    next_deleted_at: list[float] = []
+
+    def redelete_before_lock(connection, owner, item_ids, *, lock=False):
+        if lock and next_deleted_at:
+            connection.execute(
+                sqlalchemy.update(deleted)
+                .where(deleted.c.owner == owner, deleted.c.item_id == first.item_id)
+                .values(deleted_at=next_deleted_at.pop())
+            )
+        return original_deleted_rows(connection, owner, item_ids, lock=lock)
+
+    def record_release(self, connection, node_sequences):
+        released_sequences.append(list(node_sequences))
+        return original_release(self, connection, node_sequences)
+
+    monkeypatch.setattr(store.deleted_items, "deleted_rows", redelete_before_lock)
+    monkeypatch.setattr(TrajectoryNodes, "release", record_release)
+
+    # Same sequence re-deleted after the cutoff: retention keeps it and releases nothing.
+    newer_after_cutoff = cutoff + 60.0
+    next_deleted_at.append(newer_after_cutoff)
+    assert store.deleted_items.purge_before(cutoff) == 0
+    (kept,) = store.deleted_items.read("acme", [first.item_id])
+    assert kept.item.sequence == original_row.item.sequence
+    assert kept.deleted_at == newer_after_cutoff
+    assert released_sequences == []
+
+    # Same sequence re-deleted with a newer timestamp still below the cutoff: deleted_at mismatch skips it.
+    with store.transaction() as connection:
+        connection.execute(
+            sqlalchemy.update(deleted)
+            .where(deleted.c.owner == "acme", deleted.c.item_id == first.item_id)
+            .values(deleted_at=cutoff - 60.0)
+        )
+    newer_before_cutoff = cutoff - 10.0
+    next_deleted_at.append(newer_before_cutoff)
+    assert store.deleted_items.purge_before(cutoff) == 0
+    (kept,) = store.deleted_items.read("acme", [first.item_id])
+    assert kept.item.sequence == original_row.item.sequence
+    assert kept.deleted_at == newer_before_cutoff
+    assert released_sequences == []
+
+
+def test_purge_skips_replacement_row_from_another_scenario_without_releasing_node(store, monkeypatch):
+    first = record_item(conversation("call-1", 1, scenario="coding"))
+    other = record_item(conversation("call-1", 1, scenario="review"))
+    store.create("acme", [first, other])
+    assert store.delete("acme", first.item_id)
+    assert store.delete("acme", other.item_id)
+    deleted = store.deleted_table
+    with store.transaction() as connection:
+        first_row = store.deleted_items.deleted_rows(connection, "acme", [first.item_id])[first.item_id]
+        other_row = store.deleted_items.deleted_rows(connection, "acme", [other.item_id])[other.item_id]
+        connection.execute(
+            sqlalchemy.delete(deleted).where(deleted.c.owner == "acme", deleted.c.item_id == other.item_id)
+        )
+    original_lock_scenarios = store.deleted_items.database.lock_scenarios
+    original_deleted_rows = store.deleted_items.deleted_rows
+    original_release = TrajectoryNodes.release
+    locked_scenarios: list[list[str]] = []
+    released_sequences: list[list[int]] = []
+    replacement: dict | None = None
+
+    def record_lock_scenarios(connection, owner, scenarios, *, shared=()):
+        locked_scenarios.append(sorted(scenarios))
+        return original_lock_scenarios(connection, owner, scenarios, shared=shared)
+
+    def replace_before_lock(connection, owner, item_ids, *, lock=False):
+        nonlocal replacement
+        if lock and replacement is not None:
+            row = replacement
+            replacement = None
+            connection.execute(
+                sqlalchemy.update(deleted)
+                .where(deleted.c.owner == owner, deleted.c.item_id == first.item_id)
+                .values(
+                    sequence=int(row["sequence"]),
+                    metadata_json=row["metadata_json"],
+                    message_field=row["message_field"],
+                    deleted_at=float(row["deleted_at"]),
+                )
+            )
+        return original_deleted_rows(connection, owner, item_ids, lock=lock)
+
+    def record_release(self, connection, node_sequences):
+        released_sequences.append(list(node_sequences))
+        return original_release(self, connection, node_sequences)
+
+    monkeypatch.setattr(store.deleted_items.database, "lock_scenarios", record_lock_scenarios)
+    monkeypatch.setattr(store.deleted_items, "deleted_rows", replace_before_lock)
+    monkeypatch.setattr(TrajectoryNodes, "release", record_release)
+
+    # purge locks only "coding", sees the replacement from "review", skips it, and does not release its node.
+    replacement = dict(other_row)
+    assert store.deleted_items.purge("acme", first.item_id) is False
+    assert locked_scenarios == [["coding"]]
+    assert released_sequences == []
+    (kept,) = store.deleted_items.read("acme", [first.item_id])
+    assert kept.item.sequence == int(other_row["sequence"])
+    assert kept.item.metadata == json.loads(other_row["metadata_json"])
+
+    # purge_before locks only "review", sees the replacement from "coding", skips it, and does not release its node.
+    locked_scenarios.clear()
+    replacement = dict(first_row)
+    assert store.deleted_items.purge_before(time.time() + 60) == 0
+    assert locked_scenarios == [["review"]]
+    assert released_sequences == []
+    (kept,) = store.deleted_items.read("acme", [first.item_id])
+    assert kept.item.sequence == int(first_row["sequence"])
+    assert kept.item.metadata == json.loads(first_row["metadata_json"])
+
+
 def test_replace_task_returns_metadata_and_revision_from_locked_reread(store, tmp_path, monkeypatch):
     first, second = tmp_path / "first" / "fix-bug", tmp_path / "second" / "fix-bug"
     for directory, text in ((first, "Fix the bug.\n"), (second, "Fix the bug in parse.\n")):
@@ -4610,3 +4739,808 @@ def test_live_session_matching_in_memory_and_in_storage(store, batch):
         assert links[item.item_id].parent == (f"math/{parent}" if parent else None), item.item_id
         assert index.calls[record.agent_record_id].parent == parent, item.item_id
         assert store.read("acme", item.item_id).content == item.content
+
+
+def inference_record(record_id: str, body: str, *, scenario: str = "coding") -> NewItem:
+    return record_item(
+        AgentRecord.create(
+            scenario=scenario,
+            request_type=RequestType.INFERENCE,
+            payload={
+                "model": "m",
+                "messages": [{"role": "user", "content": f"{record_id}:{body}"}],
+                "response": {"choices": [{"message": {"role": "assistant", "content": "ok"}}]},
+            },
+            agent_record_id=record_id,
+            created_at=1.0,
+        )
+    )
+
+
+def held_record_bytes(store: DataStore) -> int:
+    return store.record_retention.held_bytes()
+
+
+def test_pruning_purges_soft_deleted_records_before_evicting_live_records(store):
+    body = "x" * 2000
+    old = [inference_record(f"old-{index}", body) for index in range(5)]
+    store.create("acme", old)
+    cap = held_record_bytes(store)
+    store.delete_many("acme", [item.item_id for item in old])
+    assert node_counts(store)[0] == 5
+
+    # Within budget, soft-deleted records stay intact for restore.
+    assert store.record_retention.prune(cap) == 0
+    assert len(store.deleted_items.page("acme")) == 5
+
+    # Adding new live records pushes usage over the cap: purge oldest deleted records first, keeping new live ones.
+    new_items = [inference_record(f"new-{index}", body) for index in range(3)]
+    store.create("acme", new_items)
+    assert store.record_retention.prune(cap) == 0
+    assert store.record_retention.loss("acme", "coding") == RecordLoss()
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [
+        item.item_id for item in new_items
+    ]
+    assert [store.read("acme", item.item_id).content for item in new_items] == [item.content for item in new_items]
+    assert held_record_bytes(store) <= cap
+    remaining_deleted = {deleted.item.item_id for deleted in store.deleted_items.page("acme")}
+    assert "coding/old-0" not in remaining_deleted
+    assert len(remaining_deleted) < 5
+
+    # When deleted records alone cannot clear the excess, purge all deleted records before evicting oldest live ones.
+    live_cap = held_record_bytes(store)
+    extra = [inference_record(f"extra-{index}", body) for index in range(4)]
+    store.create("acme", extra)
+    evicted = store.record_retention.prune(live_cap)
+    assert evicted > 0
+    assert store.deleted_items.page("acme") == ()
+    assert store.record_retention.loss("acme", "coding").record_count == evicted
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))][-len(extra) :] == [
+        item.item_id for item in extra
+    ]
+    assert held_record_bytes(store) <= live_cap
+
+
+def test_pruning_purges_deleted_parent_without_breaking_live_child(store):
+    parent, child = calls(1, 2)
+    other = inference_record("other", "y" * 2000)
+    store.create("acme", [parent, child, other])
+    cap = held_record_bytes(store)
+    store.delete("acme", parent.item_id)
+    store.delete("acme", other.item_id)
+
+    # Purging the deleted parent frees 0 node bytes because call-2 still needs it; other clears the excess.
+    extra = inference_record("extra", "z" * 1000)
+    store.create("acme", [extra])
+    assert store.record_retention.prune(cap) == 0
+    assert store.deleted_items.page("acme") == ()
+    assert store.read("acme", child.item_id).content == child.content
+    assert store.read("acme", extra.item_id).content == extra.content
+    assert store.record_retention.loss("acme", "coding") == RecordLoss()
+
+    assert store.record_retention.prune(0) == 2
+    assert node_counts(store) == (0, 0)
+
+
+def test_pruning_with_external_lifecycle_keeps_inactive_and_live_records(store):
+    from reef.storage.data.deleted_items import ItemLifecycle
+
+    class Policy(ItemLifecycle):
+        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
+
+        def archive(self, owner, item_ids):
+            return store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    store.deleted_items.lifecycle = Policy()
+    body = "x" * 2000
+    inactive = [inference_record(f"inactive-{index}", body) for index in range(4)]
+    store.create("acme", inactive)
+    cap = held_record_bytes(store)
+    store.deleted_items.lifecycle.archive("acme", [item.item_id for item in inactive])
+
+    fresh = [inference_record(f"fresh-{index}", body) for index in range(2)]
+    store.create("acme", fresh)
+    assert store.record_retention.prune(cap) == 0
+    assert store.record_retention.loss("acme", "coding") == RecordLoss()
+    assert [store.read_reference("acme", item.item_id).content for item in inactive] == [
+        item.content for item in inactive
+    ]
+    assert [store.read("acme", item.item_id).content for item in fresh] == [item.content for item in fresh]
+
+    # A shared ancestor kept inactive does not cause over-eviction of unrelated live records.
+    store.delete_many("acme", [item.item_id for item in fresh])
+    parent = record_item(conversation("shared-parent", 1, scenario="coding", filler="p" * 2000))
+    child = record_item(conversation("shared-child", 2, scenario="coding", filler="p" * 2000))
+    unrelated = inference_record("unrelated", "u" * 100)
+    store.create("acme", [parent, child, unrelated])
+    store.deleted_items.lifecycle.archive("acme", [parent.item_id])
+    assert store.record_retention.prune(len(canonical_json(unrelated.content)) + 1000) == 1
+    assert store.read("acme", child.item_id) is None
+    assert store.read("acme", unrelated.item_id).content == unrelated.content
+    assert store.read_reference("acme", parent.item_id).content == parent.content
+
+
+def shared_parent_and_children(count: int, filler: str) -> tuple[NewItem, list[NewItem]]:
+    parent_record = conversation("shared-parent", 1, scenario="coding", filler=filler)
+    prefix = [*parent_record.payload["messages"], parent_record.payload["response"]["choices"][0]["message"]]
+    children = [
+        record_item(
+            AgentRecord.create(
+                scenario="coding",
+                request_type=RequestType.INFERENCE,
+                payload={
+                    "model": "m",
+                    "messages": [*prefix, {"role": "user", "content": f"q-{index}"}],
+                    "tools": parent_record.payload["tools"],
+                    "temperature": 0.5,
+                    "response": {"choices": [{"message": {"role": "assistant", "content": f"a-{index}"}}]},
+                },
+                agent_record_id=f"child-{index}",
+                created_at=123.0,
+            )
+        )
+        for index in range(count)
+    ]
+    return record_item(parent_record), children
+
+
+def test_pruning_resets_sizes_across_pages_with_shared_parent(store):
+    from reef.storage.data.deleted_items import ItemLifecycle
+    from reef.storage.sql.data.retention import PRUNE_PAGE_SIZE
+
+    parent, children = shared_parent_and_children(PRUNE_PAGE_SIZE + 1, "p" * 2000)
+    store.create("acme", [parent, *children])
+    assert node_counts(store) == (1 + len(children), 1 + 2 * len(children))
+    with store.transaction(read_only=True) as connection:
+        nodes = store.nodes_table
+        items = store.items_table
+        parent_node_bytes = int(
+            connection.execute(select(nodes.c.body_bytes).where(nodes.c.parent_sequence.is_(None))).scalar_one()
+        )
+        child_node_bytes = int(
+            connection.execute(
+                select(nodes.c.body_bytes)
+                .join(items, items.c.sequence == nodes.c.node_sequence)
+                .where(items.c.item_id == children[-1].item_id)
+            ).scalar_one()
+        )
+        child_row_bytes = int(
+            connection.execute(
+                select(func.length(items.c.content_json)).where(items.c.item_id == children[-1].item_id)
+            ).scalar_one()
+        )
+    assert parent_node_bytes > child_node_bytes > 0
+
+    store.delete("acme", parent.item_id)
+    store.delete_many("acme", [item.item_id for item in children])
+    before_live = held_record_bytes(store)
+    live = inference_record("live", "u" * 100)
+    store.create("acme", [live])
+    live_bytes = held_record_bytes(store) - before_live
+
+    # Cap lands so double-crediting the parent on the first row of page 2 stops purge early and evicts ``live``.
+    assert store.record_retention.prune(live_bytes + child_node_bytes) == 0
+    assert store.deleted_items.page("acme") == ()
+    assert store.record_retention.loss("acme", "coding") == RecordLoss()
+    assert store.read("acme", live.item_id).content == live.content
+    assert held_record_bytes(store) == live_bytes
+
+    # Same multi-page shared-parent pattern for live eviction (without lifecycle).
+    store.delete("acme", live.item_id)
+    store.deleted_items.purge("acme", live.item_id)
+    store.create("acme", [parent, *children, live])
+    held_before_eviction = held_record_bytes(store)
+    assert store.record_retention.prune(live_bytes + child_row_bytes + child_node_bytes) == 1 + len(children)
+    assert store.record_retention.loss("acme", "coding").record_count == 1 + len(children)
+    assert store.record_retention.loss("acme", "coding").body_bytes == held_before_eviction - live_bytes
+    assert store.read("acme", live.item_id).content == live.content
+    assert held_record_bytes(store) == live_bytes
+
+    # Same multi-page shared-parent pattern for live eviction with an external lifecycle retaining the parent.
+    store.delete("acme", live.item_id)
+    store.deleted_items.purge("acme", live.item_id)
+
+    class Policy(ItemLifecycle):
+        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
+
+        def archive(self, owner, item_ids):
+            return store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    store.deleted_items.lifecycle = Policy()
+    parent_lc, children_lc = shared_parent_and_children(PRUNE_PAGE_SIZE + 2, "p" * 2000)
+    store.create("acme", [parent_lc, *children_lc, live])
+    store.deleted_items.lifecycle.archive("acme", [parent_lc.item_id])
+    # Evicting all 258 live children leaves the parent retained by its inactive row; live must survive.
+    assert store.record_retention.prune(live_bytes + child_row_bytes + child_node_bytes) == len(children_lc)
+    assert store.read("acme", live.item_id).content == live.content
+    assert store.read_reference("acme", parent_lc.item_id).content == parent_lc.content
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [live.item_id]
+
+
+def test_pruning_with_lifecycle_scans_deleted_items_once_across_live_pages(store, monkeypatch):
+    from reef.storage.data.deleted_items import ItemLifecycle
+    from reef.storage.sql.data import retention as retention_module
+
+    monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 2)
+
+    class Policy(ItemLifecycle):
+        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
+
+        def archive(self, owner, item_ids):
+            return store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    def make_record(agent_record_id: str, messages: list[dict], tools: list, reply: str) -> NewItem:
+        return record_item(
+            AgentRecord.create(
+                scenario="coding",
+                request_type=RequestType.INFERENCE,
+                payload={
+                    "model": "m",
+                    "messages": messages,
+                    "tools": tools,
+                    "temperature": 0.5,
+                    "response": {"choices": [{"message": {"role": "assistant", "content": reply}}]},
+                },
+                agent_record_id=agent_record_id,
+                created_at=123.0,
+            )
+        )
+
+    parent_record = conversation("shared-parent", 1, scenario="coding", filler="p" * 4000)
+    tools = parent_record.payload["tools"]
+    parent_prefix = [*parent_record.payload["messages"], parent_record.payload["response"]["choices"][0]["message"]]
+    parent = record_item(parent_record)
+
+    child_1_messages = [*parent_prefix, {"role": "user", "content": "q-1"}]
+    child_1_reply = {"role": "assistant", "content": "c" * 3000}
+    child_1 = make_record("child-1", child_1_messages, tools, child_1_reply["content"])
+    child_1_prefix = [*child_1_messages, child_1_reply]
+
+    child_2 = make_record("child-2", [*parent_prefix, {"role": "user", "content": "q-2"}], tools, "a-2")
+    grandchild_1 = make_record("grandchild-1", [*child_1_prefix, {"role": "user", "content": "g-1"}], tools, "ga-1")
+    grandchild_2 = make_record("grandchild-2", [*child_1_prefix, {"role": "user", "content": "g-2"}], tools, "ga-2")
+    child_3 = make_record("child-3", [*parent_prefix, {"role": "user", "content": "q-3"}], tools, "a-3")
+    child_4 = make_record("child-4", [*parent_prefix, {"role": "user", "content": "q-4"}], tools, "a-4")
+    live = inference_record("live", "u" * 100)
+
+    # Order spans 3 live pages of size 2: [child_1, child_2], [grandchild_1, grandchild_2], [child_3, child_4],
+    # followed by surviving ``live``. Both ``parent`` and ``child_1`` are seen on an earlier page and still referenced
+    # when later pages load their descendants.
+    store.create("acme", [parent, child_1, child_2, grandchild_1, grandchild_2, child_3, child_4, live])
+    assert node_counts(store) == (8, 14)
+    with store.transaction(read_only=True) as connection:
+        items = store.items_table
+        nodes = store.nodes_table
+        item_sequences = {
+            row["item_id"]: int(row["sequence"])
+            for row in connection.execute(select(items.c.item_id, items.c.sequence)).mappings()
+        }
+        parent_of = {
+            int(row["node_sequence"]): None if row["parent_sequence"] is None else int(row["parent_sequence"])
+            for row in connection.execute(select(nodes.c.node_sequence, nodes.c.parent_sequence)).mappings()
+        }
+        child_4_row_bytes = int(
+            connection.execute(
+                select(func.length(items.c.content_json)).where(items.c.item_id == child_4.item_id)
+            ).scalar_one()
+        )
+        child_4_node_bytes = int(
+            connection.execute(
+                select(nodes.c.body_bytes).where(nodes.c.node_sequence == item_sequences[child_4.item_id])
+            ).scalar_one()
+        )
+    assert parent_of[item_sequences[child_1.item_id]] == item_sequences[parent.item_id]
+    assert parent_of[item_sequences[child_2.item_id]] == item_sequences[parent.item_id]
+    assert parent_of[item_sequences[grandchild_1.item_id]] == item_sequences[child_1.item_id]
+    assert parent_of[item_sequences[grandchild_2.item_id]] == item_sequences[child_1.item_id]
+    assert parent_of[item_sequences[child_3.item_id]] == item_sequences[parent.item_id]
+    assert parent_of[item_sequences[child_4.item_id]] == item_sequences[parent.item_id]
+
+    store.deleted_items.lifecycle = Policy()
+    store.deleted_items.lifecycle.archive("acme", [parent.item_id])
+    held_before = held_record_bytes(store)
+    with store.transaction(read_only=True) as connection:
+        live_row_bytes = int(
+            connection.execute(
+                select(func.length(store.items_table.c.content_json)).where(
+                    store.items_table.c.item_id == live.item_id
+                )
+            ).scalar_one()
+        )
+        live_node_bytes = int(
+            connection.execute(
+                select(store.nodes_table.c.body_bytes).where(
+                    store.nodes_table.c.node_sequence == item_sequences[live.item_id]
+                )
+            ).scalar_one()
+        )
+    live_bytes = live_row_bytes + live_node_bytes
+
+    deleted_table_name = store.deleted_table.name.lower()
+    deleted_selects: list[str] = []
+
+    def record_select(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT") and deleted_table_name in statement.lower():
+            deleted_selects.append(statement)
+
+    sqlalchemy.event.listen(store.engine, "before_cursor_execute", record_select)
+    try:
+        evicted = store.record_retention.prune(live_bytes + child_4_row_bytes + child_4_node_bytes)
+    finally:
+        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_select)
+
+    assert evicted == 6
+    assert len(deleted_selects) <= 2
+    loss = store.record_retention.loss("acme", "coding")
+    assert loss.record_count == 6
+    assert loss.body_bytes == held_before - live_bytes
+    assert store.read("acme", live.item_id).content == live.content
+    assert store.read_reference("acme", parent.item_id).content == parent.content
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [live.item_id]
+
+
+def test_pruning_with_lifecycle_handles_concurrent_delete_of_sibling(store, monkeypatch):
+    from reef.storage.data.deleted_items import ItemLifecycle
+    from reef.storage.sql.data import retention as retention_module
+
+    monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
+
+    class Policy(ItemLifecycle):
+        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
+
+        def archive(self, owner, item_ids):
+            return store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    parent, (first, second, third) = shared_parent_and_children(3, "p" * 4000)
+    unrelated = inference_record("unrelated", "u" * 100)
+    store.create("acme", [parent, first, second, third, unrelated])
+    store.deleted_items.lifecycle = Policy()
+    store.deleted_items.lifecycle.archive("acme", [parent.item_id])
+
+    with store.transaction(read_only=True) as connection:
+        items, deleted, nodes = store.items_table, store.deleted_table, store.nodes_table
+        parent_node_bytes = int(
+            connection.execute(
+                select(nodes.c.body_bytes)
+                .join(deleted, deleted.c.sequence == nodes.c.node_sequence)
+                .where(deleted.c.item_id == parent.item_id)
+            ).scalar_one()
+        )
+        sizes_by_id = {
+            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
+            for row in connection.execute(
+                select(
+                    items.c.item_id,
+                    func.length(items.c.content_json).label("row_bytes"),
+                    nodes.c.body_bytes.label("node_bytes"),
+                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
+            ).mappings()
+        }
+    assert parent_node_bytes > sizes_by_id[third.item_id] > 0
+
+    original_evict = store.record_retention.evict_records
+    deleted_sibling = False
+    deleting_sibling = False
+
+    def evict_then_delete_sibling(owner, rows):
+        nonlocal deleted_sibling, deleting_sibling
+        result = original_evict(owner, rows)
+        if not deleted_sibling:
+            deleted_sibling = True
+            deleting_sibling = True
+            try:
+                assert store.delete("acme", second.item_id) is True
+            finally:
+                deleting_sibling = False
+        return result
+
+    monkeypatch.setattr(store.record_retention, "evict_records", evict_then_delete_sibling)
+    deleted_table_name = store.deleted_table.name.lower()
+    deleted_selects: list[str] = []
+
+    def record_select(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if (
+            not deleting_sibling
+            and statement.lstrip().upper().startswith("SELECT")
+            and deleted_table_name in statement.lower()
+        ):
+            deleted_selects.append(statement)
+
+    sqlalchemy.event.listen(store.engine, "before_cursor_execute", record_select)
+    try:
+        # After ``first`` is evicted and ``second`` is permanently deleted, ``third`` releases ``parent`` down to its
+        # inactive row; a stale cached count on ``parent`` leaves ``excess`` above zero and evicts ``unrelated``.
+        evicted = store.record_retention.prune(sizes_by_id[unrelated.item_id] + sizes_by_id[third.item_id])
+    finally:
+        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_select)
+
+    assert deleted_sibling is True
+    assert evicted == 2
+    assert len(deleted_selects) <= 2
+    loss = store.record_retention.loss("acme", "coding")
+    assert loss.record_count == 2
+    assert loss.body_bytes == sizes_by_id[first.item_id] + sizes_by_id[third.item_id] + parent_node_bytes
+    assert store.read("acme", unrelated.item_id).content == unrelated.content
+    assert store.read_reference("acme", parent.item_id).content == parent.content
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [unrelated.item_id]
+
+
+def test_pruning_with_lifecycle_credits_parent_orphaned_by_concurrent_delete(store, monkeypatch):
+    from reef.storage.data.deleted_items import ItemLifecycle
+    from reef.storage.sql.data import retention as retention_module
+
+    monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
+
+    class Policy(ItemLifecycle):
+        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
+
+        def archive(self, owner, item_ids):
+            return store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    parent, (first, second) = shared_parent_and_children(2, "p" * 4000)
+    unrelated = inference_record("unrelated", "u" * 100)
+    store.create("acme", [parent, first, second, unrelated])
+    store.deleted_items.lifecycle = Policy()
+    store.deleted_items.lifecycle.archive("acme", [parent.item_id])
+
+    with store.transaction(read_only=True) as connection:
+        items, deleted, nodes = store.items_table, store.deleted_table, store.nodes_table
+        parent_node_bytes = int(
+            connection.execute(
+                select(nodes.c.body_bytes)
+                .join(deleted, deleted.c.sequence == nodes.c.node_sequence)
+                .where(deleted.c.item_id == parent.item_id)
+            ).scalar_one()
+        )
+        sizes_by_id = {
+            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
+            for row in connection.execute(
+                select(
+                    items.c.item_id,
+                    func.length(items.c.content_json).label("row_bytes"),
+                    nodes.c.body_bytes.label("node_bytes"),
+                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
+            ).mappings()
+        }
+    assert parent_node_bytes > 0
+
+    original_evict = store.record_retention.evict_records
+    deleted_sibling = False
+    deleting_sibling = False
+
+    def evict_then_delete_sibling(owner, rows):
+        nonlocal deleted_sibling, deleting_sibling
+        result = original_evict(owner, rows)
+        if not deleted_sibling:
+            deleted_sibling = True
+            deleting_sibling = True
+            try:
+                assert store.delete("acme", second.item_id) is True
+            finally:
+                deleting_sibling = False
+        return result
+
+    monkeypatch.setattr(store.record_retention, "evict_records", evict_then_delete_sibling)
+    deleted_table_name = store.deleted_table.name.lower()
+    deleted_selects: list[str] = []
+
+    def record_select(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if (
+            not deleting_sibling
+            and statement.lstrip().upper().startswith("SELECT")
+            and deleted_table_name in statement.lower()
+        ):
+            deleted_selects.append(statement)
+
+    sqlalchemy.event.listen(store.engine, "before_cursor_execute", record_select)
+    try:
+        # After ``first`` is evicted and ``second`` is permanently deleted, ``parent`` is held only by its inactive
+        # row and is not on ``unrelated``'s path; ``refresh_inactive_shared`` must credit it so ``unrelated`` survives.
+        evicted = store.record_retention.prune(sizes_by_id[unrelated.item_id])
+    finally:
+        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_select)
+
+    assert deleted_sibling is True
+    assert evicted == 1
+    assert len(deleted_selects) <= 2
+    loss = store.record_retention.loss("acme", "coding")
+    assert loss.record_count == 1
+    assert loss.body_bytes == sizes_by_id[first.item_id]
+    assert store.read("acme", unrelated.item_id).content == unrelated.content
+    assert store.read_reference("acme", parent.item_id).content == parent.content
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [unrelated.item_id]
+
+
+def test_purge_rows_matches_sequence_and_cutoff_and_releases_once(store):
+    first, second, third = calls(1, 2, 3)
+    store.create("acme", [first, second, third])
+    assert node_counts(store) == (3, 5)
+    store.delete("acme", first.item_id)
+    with store.transaction() as connection:
+        row = store.deleted_items.deleted_rows(connection, "acme", [first.item_id])[first.item_id]
+        # Duplicate entries in one call and a replayed call release call-1's node only once.
+        assert store.deleted_items.purge_rows(connection, "acme", [row, row]) == 1
+        assert store.deleted_items.purge_rows(connection, "acme", [row]) == 0
+    assert node_counts(store) == (3, 4)
+    assert store.read("acme", second.item_id).content == second.content
+    assert store.read("acme", third.item_id).content == third.content
+
+    # A stale sequence does not delete a newer deleted item with the same ID.
+    store.create("acme", [first])
+    store.delete("acme", first.item_id)
+    with store.transaction() as connection:
+        assert store.deleted_items.purge_rows(connection, "acme", [row]) == 0
+        newer = store.deleted_items.deleted_rows(connection, "acme", [first.item_id])[first.item_id]
+        # A row deleted at or after the cutoff is left in place when ``before`` is given.
+        assert store.deleted_items.purge_rows(connection, "acme", [newer], before=float(newer["deleted_at"])) == 0
+    assert len(store.deleted_items.read("acme", [first.item_id])) == 1
+    with store.transaction() as connection:
+        assert (
+            store.deleted_items.purge_rows(connection, "acme", [newer], before=float(newer["deleted_at"]) + 1.0) == 1
+        )
+    assert store.deleted_items.read("acme", [first.item_id]) == ()
+    assert store.read("acme", second.item_id).content == second.content
+
+
+def test_purge_rows_batches_more_than_half_in_list_size(store):
+    count = IN_LIST_SIZE // 2 + 5
+    items = [trajectory(f"b-{index}") for index in range(count)]
+    store.create("acme", items)
+    store.delete_many("acme", [item.item_id for item in items])
+    with store.transaction() as connection:
+        rows = list(store.deleted_items.deleted_rows(connection, "acme", [item.item_id for item in items]).values())
+        assert store.deleted_items.purge_rows(connection, "acme", rows) == count
+    assert store.deleted_items.page("acme") == ()
+
+
+def test_purge_rows_compiles_for_postgresql():
+    from sqlalchemy import MetaData, delete, tuple_
+    from sqlalchemy.dialects import postgresql
+
+    from reef.storage.sql.data.schema import data_tables
+
+    deleted = data_tables(MetaData(), sqlite=False)[10]
+    statement = (
+        delete(deleted)
+        .where(deleted.c.owner == "acme", tuple_(deleted.c.item_id, deleted.c.sequence).in_([("a", 1), ("b", 2)]))
+        .returning(deleted.c.sequence, deleted.c.message_field)
+    )
+    compiled = str(statement.compile(dialect=postgresql.dialect()))
+    assert "(data_deleted_item.item_id, data_deleted_item.sequence) IN" in compiled
+    assert "RETURNING data_deleted_item.sequence, data_deleted_item.message_field" in compiled
+
+
+def test_overlapping_purge_restore_and_delete_keep_live_nodes_readable(open_durable_store, monkeypatch):
+    first, second, third = calls(1, 2, 3)
+    with closing(open_durable_store()) as store:
+        if isinstance(store, SQLiteDataStore):
+            pytest.skip("SQLite serializes write transactions")
+        check_overlapping_purge_restore_and_delete(store, monkeypatch, first, second, third)
+
+
+def check_overlapping_purge_restore_and_delete(store, monkeypatch, first, second, third):
+
+    def reset():
+        for item_id in (first.item_id, second.item_id, third.item_id):
+            if store.read("acme", item_id) is not None:
+                store.delete("acme", item_id)
+            store.deleted_items.purge("acme", item_id)
+        store.create("acme", [first, second, third])
+        store.delete("acme", first.item_id)
+
+    # Restore wins before purge acquires the scenario lock: purge returns False and leaves every call readable.
+    reset()
+    original_lock = store.lock_scenarios
+
+    def restore_then_lock(connection, owner, scenarios, **modes):
+        monkeypatch.undo()
+        store.deleted_items.restore("acme", [first.item_id])
+        return original_lock(connection, owner, scenarios, **modes)
+
+    monkeypatch.setattr(store, "lock_scenarios", restore_then_lock)
+    assert store.deleted_items.purge("acme", first.item_id) is False
+    assert node_counts(store) == (3, 5)
+    assert [store.read("acme", item.item_id).content for item in (first, second, third)] == [
+        item.content for item in (first, second, third)
+    ]
+    # Deleting and purging call-1 afterwards must still keep call-2 and call-3 readable.
+    store.delete("acme", first.item_id)
+    assert store.deleted_items.purge("acme", first.item_id) is True
+    assert [store.read("acme", item.item_id).content for item in (second, third)] == [second.content, third.content]
+
+    # Purge wins before restore acquires its locks: restore raises ItemNotFoundError.
+    reset()
+    original_lock_uses = store.uses.lock_uses
+
+    def purge_then_lock_uses(connection, owner, metadata):
+        monkeypatch.undo()
+        assert store.deleted_items.purge("acme", first.item_id) is True
+        return original_lock_uses(connection, owner, metadata)
+
+    monkeypatch.setattr(store.uses, "lock_uses", purge_then_lock_uses)
+    with pytest.raises(ItemNotFoundError):
+        store.deleted_items.restore("acme", [first.item_id])
+    assert node_counts(store) == (3, 4)
+    assert store.read("acme", second.item_id).content == second.content
+
+    # Purge + recreate + re-delete with identical metadata before restore finishes: restore raises ItemConflictError.
+    reset()
+    original_lock_uses = store.uses.lock_uses
+
+    def replace_then_lock_uses(connection, owner, metadata):
+        monkeypatch.undo()
+        assert store.deleted_items.purge("acme", first.item_id) is True
+        store.create("acme", [first])
+        store.delete("acme", first.item_id)
+        return original_lock_uses(connection, owner, metadata)
+
+    monkeypatch.setattr(store.uses, "lock_uses", replace_then_lock_uses)
+    with pytest.raises(ItemConflictError, match="changed while it was being restored"):
+        store.deleted_items.restore("acme", [first.item_id])
+    assert store.read("acme", first.item_id) is None
+
+    # Restore + re-delete with newer timestamp before purge_before acquires lock: purge_before leaves it intact.
+    reset()
+    cutoff = time.time() - 10.0
+    with store.transaction() as connection:
+        deleted = store.deleted_table
+        connection.execute(
+            sqlalchemy.update(deleted)
+            .where(deleted.c.owner == "acme", deleted.c.item_id == first.item_id)
+            .values(deleted_at=cutoff - 60.0)
+        )
+    original_lock = store.lock_scenarios
+
+    def redelete_then_lock(connection, owner, scenarios, **modes):
+        monkeypatch.undo()
+        store.deleted_items.restore("acme", [first.item_id])
+        store.delete("acme", first.item_id)
+        return original_lock(connection, owner, scenarios, **modes)
+
+    monkeypatch.setattr(store, "lock_scenarios", redelete_then_lock)
+    assert store.deleted_items.purge_before(cutoff) == 0
+    assert len(store.deleted_items.read("acme", [first.item_id])) == 1
+    assert node_counts(store) == (3, 5)
+
+
+def test_overlapping_purges_and_restore_on_postgres(postgres_config, tmp_path):
+    from sqlalchemy import text
+
+    from reef.storage.sql.setup import advisory_lock_key
+
+    url, schema = postgres_config
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with (
+        closing(task_files),
+        closing(PostgresDataStore(url, task_files, schema=schema)) as first_store,
+        closing(PostgresDataStore(url, task_files, schema=schema)) as second_store,
+    ):
+        key = advisory_lock_key("reef-data-use", "acme", "coding", namespace=first_store.advisory_lock_namespace)
+        high, low = (key >> 32) & 0xFFFFFFFF, key & 0xFFFFFFFF
+
+        def wait_until_blocked(expected: int) -> None:
+            deadline = time.monotonic() + 30
+            with first_store.engine.connect() as observer:
+                while True:
+                    count = observer.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+                            "AND classid::bigint = :high AND objid::bigint = :low"
+                        ),
+                        {"high": high, "low": low},
+                    )
+                    if int(count or 0) >= expected:
+                        return
+                    assert time.monotonic() < deadline
+                    time.sleep(0.02)
+
+        def run_overlap(target: str, actions: tuple):
+            items = calls(1, 2, 3)
+            for item in items:
+                if first_store.read("acme", item.item_id) is not None:
+                    first_store.delete("acme", item.item_id)
+                first_store.deleted_items.purge("acme", item.item_id)
+            first_store.create("acme", items)
+            first_store.delete("acme", target)
+            with first_store.transaction() as connection:
+                deleted = first_store.deleted_table
+                connection.execute(
+                    sqlalchemy.update(deleted)
+                    .where(deleted.c.owner == "acme", deleted.c.item_id == target)
+                    .values(deleted_at=time.time() - 31 * 86400)
+                )
+            with ThreadPoolExecutor(2) as pool, first_store.transaction() as holder:
+                first_store.lock_scenarios(holder, "acme", ["coding"])
+                futures = []
+                for count, (replica, action) in enumerate(zip((first_store, second_store), actions, strict=True), 1):
+                    futures.append(pool.submit(action, replica, target))
+                    wait_until_blocked(count)
+            results = []
+            for future in futures:
+                try:
+                    results.append(future.result(timeout=60))
+                except ItemNotFoundError:
+                    results.append("not-found")
+            for item in items:
+                if first_store.read_many("acme", [item.item_id], content=False):
+                    assert first_store.read_many("acme", [item.item_id])[0].content == item.content
+            first_store.query("acme", ItemFilter(scenario="coding"))
+            return results
+
+        # Two overlapping purges of ancestor call-1.
+        results = run_overlap(
+            "coding/call-1",
+            (lambda s, i: s.deleted_items.purge("acme", i), lambda s, i: s.deleted_items.purge("acme", i)),
+        )
+        assert sorted(results) == [False, True]
+        first_store.create("acme", calls(4))
+        assert first_store.read_many("acme", ["coding/call-4"])[0].content == calls(4)[0].content
+        first_store.delete("acme", "coding/call-4")
+        first_store.deleted_items.purge("acme", "coding/call-4")
+
+        # Two overlapping purge_before calls on ancestor call-1.
+        cutoff = time.time() - 30 * 86400
+        results = run_overlap(
+            "coding/call-1",
+            (lambda s, _: s.deleted_items.purge_before(cutoff), lambda s, _: s.deleted_items.purge_before(cutoff)),
+        )
+        assert sorted(results) == [0, 1]
+
+        # Overlapping restore and purge on leaf call-3.
+        results = run_overlap(
+            "coding/call-3",
+            (
+                lambda s, i: [item.item_id for item in s.deleted_items.restore("acme", [i])],
+                lambda s, i: s.deleted_items.purge("acme", i),
+            ),
+        )
+        assert results in ([["coding/call-3"], False], ["not-found", True])
+
+
+def test_restore_refuses_removed_or_replaced_deleted_row(store, monkeypatch):
+    (first,) = calls(1)
+    store.create("acme", [first])
+    store.delete("acme", first.item_id)
+    original_deleted_rows = store.deleted_items.deleted_rows
+
+    def vanished_on_recheck(connection, owner, item_ids, *, lock=False):
+        nonlocal seen
+        seen += 1
+        if seen == 2:
+            return {}
+        return original_deleted_rows(connection, owner, item_ids, lock=lock)
+
+    seen = 0
+    monkeypatch.setattr(store.deleted_items, "deleted_rows", vanished_on_recheck)
+    with pytest.raises(ItemNotFoundError, match="no deleted item"):
+        store.deleted_items.restore("acme", [first.item_id])
+    assert store.read("acme", first.item_id) is None
+
+    def replaced_sequence_on_recheck(connection, owner, item_ids, *, lock=False):
+        nonlocal seen
+        seen += 1
+        rows = original_deleted_rows(connection, owner, item_ids, lock=lock)
+        if seen == 2:
+            return {key: {**value, "sequence": int(value["sequence"]) + 1} for key, value in rows.items()}
+        return rows
+
+    seen = 0
+    monkeypatch.setattr(store.deleted_items, "deleted_rows", replaced_sequence_on_recheck)
+    with pytest.raises(ItemConflictError, match="changed while it was being restored"):
+        store.deleted_items.restore("acme", [first.item_id])
+    assert store.read("acme", first.item_id) is None

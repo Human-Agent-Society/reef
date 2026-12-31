@@ -85,6 +85,8 @@ def mkdir_durable(path: Path) -> None:
 
 def fsync_dir(path: Path) -> None:
     """Flush the directory ``path`` itself, so the entries created or renamed in it survive a crash."""
+    if os.name == "nt":
+        return
     descriptor = os.open(path, os.O_DIRECTORY)
     try:
         os.fsync(descriptor)

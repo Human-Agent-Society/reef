@@ -82,7 +82,7 @@ the section.
        selects Reef's engines.
    * - ``inference.prefix-sharing``
      - boolean
-     - ``false``
+     - ``true``
      - Shares the prefix cache among requests on the same snapshot. ``false`` turns the prefix cache off.
    * - ``inference.handler-config``
      - object

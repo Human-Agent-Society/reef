@@ -24,6 +24,7 @@ from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from threading import Lock, RLock
 from urllib.parse import urlsplit
@@ -31,12 +32,19 @@ from urllib.parse import urlsplit
 from reef.artifact.artifact import ArtifactMaterializationError, ArtifactPublicationError, ArtifactSourceError
 from reef.artifact.composite import link_or_copy
 from reef.artifact.git_client import GitClient
+from reef.storage import durable_files
 
 #: How many object IDs or refs one Git command names, so that they stay far below the limit of a command line.
 COMMAND_BATCH_SIZE = 1000
 #: The file name patterns that Git LFS stores, and the ``.gitattributes`` text that names them.
 LFS_PATTERNS = ("*.safetensors", "*.bin", "*.pt", "*.pth", "*.ckpt")
 LFS_ATTRIBUTES = "".join(f"{pattern} filter=lfs diff=lfs merge=lfs -text\n" for pattern in LFS_PATTERNS)
+#: Disables text, EOL, ident, encoding, and custom filter conversions during checkouts even when a tree carries
+#: its own ``.gitattributes`` (for example ``* text=auto`` or a custom filter). Placed before ``LFS_ATTRIBUTES`` in
+#: the clone's ``info/attributes``; ``file_changes`` classifies ``filter=lfs`` without it so tree rules still apply.
+RAW_ATTRIBUTES = "* -text -eol -ident -working-tree-encoding -filter\n"
+#: Two-character hexadecimal directory names used for loose Git objects under ``objects/``.
+OBJECT_SHARD = re.compile(r"[0-9a-f]{2}")
 #: The text of an LFS pointer, as the LFS clean filter writes it for a file that is not empty.
 LFS_POINTER = "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n"
 LFS_POINTER_PATTERN = re.compile(
@@ -70,6 +78,8 @@ UNFINISHED_OBJECTS_DIRECTORY = ".tmp"
 OBJECTS_WRITES_FILE = "reef-objects.writes"
 #: The lock file of a local repository that its checkouts hold while they link LFS objects (``ObjectLinking``).
 LINKS_LOCK_FILE = "reef-links.lock"
+#: The lock file of a local repository that serializes upgrades to its local Git config.
+CONFIG_LOCK_FILE = "reef-config.lock"
 # Backend instances in one process can share a working directory.
 WORKSPACE_LOCKS: dict[Path, RLock] = {}
 FETCH_LOCKS: dict[Path, Lock] = {}
@@ -238,6 +248,24 @@ class LocalLFSObjects:
         return tuple(sorted(stored.name for stored in unreferenced))
 
 
+@contextmanager
+def exclusive_file_lock(lock_file: Path) -> Iterator[None]:
+    """Hold an exclusive ``fcntl.flock`` on ``lock_file`` until the block ends (no-op on Windows)."""
+    if os.name == "nt":
+        yield
+        return
+    # Reef imports on platforms without fcntl; a local repository needs it.
+    import fcntl
+
+    # On NFS, an exclusive flock needs a descriptor open for writing.
+    descriptor = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o666)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 @dataclass(frozen=True)
 class ObjectLinking:
     """The lock that a checkout holds while it changes the mode of an LFS object and links it (``link_lfs_object``).
@@ -262,17 +290,8 @@ class ObjectLinking:
             if self.lock_file is None:
                 yield
                 return
-            # Reef imports on platforms without fcntl; a local repository needs it.
-            import fcntl
-
-            # On NFS, an exclusive flock needs a descriptor open for writing. A checkout from a local repository
-            # writes to it anyway: it changes the mode of the objects that it links.
-            descriptor = os.open(self.lock_file, os.O_RDWR | os.O_CREAT, 0o666)
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX)
+            with exclusive_file_lock(self.lock_file):
                 yield
-            finally:
-                os.close(descriptor)
 
 
 @dataclass(frozen=True)
@@ -328,16 +347,209 @@ def encoded_scenario(scenario: str) -> str:
     return base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
 
 
+@lru_cache(maxsize=1)
+def git_fsync_config() -> tuple[tuple[str, str], ...]:
+    """Return durable fsync configuration entries supported by the installed Git version."""
+    try:
+        output = subprocess.run(("git", "--version"), check=True, capture_output=True, text=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ()
+    match = re.search(r"\b(\d+)\.(\d+)", output)
+    if match and (int(match[1]), int(match[2])) >= (2, 36):
+        return (("core.fsync", "all"), ("core.fsyncMethod", "fsync"))
+    return (("core.fsyncObjectFiles", "true"),)
+
+
+def fsync_file(path: Path) -> None:
+    """Flush the file ``path`` to stable storage so its data and metadata survive a crash."""
+    if os.name == "nt":
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def fsync_tree(root: Path, *, skip_files: Collection[Path] = ()) -> None:
+    """Flush every regular file and directory under ``root``, bottom-up, before renaming it into place."""
+    if os.name == "nt":
+        return
+    skipped = set(skip_files)
+    for directory, _, files in os.walk(root, topdown=False):
+        directory_path = Path(directory)
+        for name in files:
+            file_path = directory_path / name
+            if file_path not in skipped and not file_path.is_symlink():
+                fsync_file(file_path)
+        durable_files.fsync_dir(directory_path)
+
+
+def file_state(path: Path) -> tuple[int, int, int, int] | None:
+    """Snapshot inode, timestamps, and byte size for ``path``, or None when it does not exist."""
+    try:
+        status = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return (status.st_ino, status.st_mtime_ns, status.st_ctime_ns, status.st_size)
+
+
+def read_local_git_config(git: GitClient, git_dir: Sequence[str], key: str) -> str:
+    """Return the local value of ``key`` in ``git_dir``, or an empty string when unset."""
+    try:
+        return git.run((*git_dir, "config", "--local", "--get", key))
+    except ArtifactPublicationError as exc:
+        if isinstance(exc.__cause__, subprocess.CalledProcessError) and exc.__cause__.returncode == 1:
+            return ""
+        raise
+
+
+def configure_local_repository_fsync(repository: Path, git: GitClient) -> None:
+    """Persist durable ``core.fsync`` settings in ``repository``'s local config when missing or different.
+
+    A repository-wide thread and cross-process file lock serializes upgrades across concurrent scenario opens
+    so multiple callers do not race on Git's config lock file.
+    """
+    config_settings = git_fsync_config()
+    if not config_settings:
+        return
+    resolved = repository.resolve()
+    git_dir = ("git", "--git-dir", str(resolved))
+    if all(read_local_git_config(git, git_dir, key) == value for key, value in config_settings):
+        return
+    lock_file = resolved / CONFIG_LOCK_FILE
+    with checkout_lock(lock_file), exclusive_file_lock(lock_file):
+        changed = False
+        for key, value in config_settings:
+            if read_local_git_config(git, git_dir, key) != value:
+                git.run((*git_dir, "config", "--local", key, value))
+                changed = True
+        if changed:
+            fsync_file(resolved / "config")
+            durable_files.fsync_dir(resolved)
+
+
+def fsync_local_refs(
+    repository: Path,
+    ref_names: Sequence[str],
+    *,
+    fsync_packed_refs: bool = True,
+) -> None:
+    """Flush surviving ref files, changed ``packed-refs``, and ancestor directories up to ``repository``."""
+    if os.name == "nt":
+        return
+    directories: set[Path] = set()
+    root = repository.resolve()
+    for name in ref_names:
+        ref_path = root / name
+        if not ref_path.is_symlink() and ref_path.is_file():
+            with suppress(FileNotFoundError):
+                fsync_file(ref_path)
+        current = ref_path.parent
+        while current != root.parent:
+            directories.add(current)
+            if current == root:
+                break
+            current = current.parent
+    if fsync_packed_refs:
+        packed_refs = root / "packed-refs"
+        if not packed_refs.is_symlink() and packed_refs.is_file():
+            with suppress(FileNotFoundError):
+                fsync_file(packed_refs)
+            directories.add(root)
+    for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+        if os.path.isdir(directory):
+            durable_files.fsync_dir(directory)
+
+
+def hash_object_batches(
+    root: Path,
+    entries: Sequence[tuple[str, str]],
+    fixed_args: Sequence[str],
+    extra_env_bytes: int,
+) -> Iterator[list[tuple[str, str]]]:
+    """Yield batches of ``entries`` bounded by ``COMMAND_BATCH_SIZE`` and the OS argument-byte budget."""
+    if os.name == "nt":
+        budget = 16 * 1024
+    else:
+        try:
+            arg_max = os.sysconf("SC_ARG_MAX")
+        except (AttributeError, OSError, ValueError):
+            arg_max = 128 * 1024
+        env_bytes = sum(len(os.fsencode(key)) + len(os.fsencode(value)) + 10 for key, value in os.environ.items())
+        headroom = max(16 * 1024, arg_max // 8)
+        budget = max(1, min(128 * 1024, arg_max - env_bytes - extra_env_bytes - headroom))
+    fixed_bytes = sum(len(os.fsencode(arg)) + 9 for arg in fixed_args)
+    batch: list[tuple[str, str]] = []
+    batch_bytes = fixed_bytes
+    for entry in entries:
+        arg_bytes = len(os.fsencode(str(root / entry[0]))) + 9
+        if batch and (len(batch) >= COMMAND_BATCH_SIZE or batch_bytes + arg_bytes > budget):
+            yield batch
+            batch = []
+            batch_bytes = fixed_bytes
+        batch.append(entry)
+        batch_bytes += arg_bytes
+    if batch:
+        yield batch
+
+
+def object_directory_states(repository: Path) -> dict[str, tuple[int, int, int]]:
+    """Snapshot inode and timestamp metadata for loose-object fanout directories under ``repository/objects``."""
+    objects = repository / "objects"
+    if not os.path.isdir(objects):
+        return {}
+    states: dict[str, tuple[int, int, int]] = {}
+    with os.scandir(objects) as entries:
+        for entry in entries:
+            if OBJECT_SHARD.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
+                status = entry.stat(follow_symlinks=False)
+                states[entry.name] = (status.st_ino, status.st_mtime_ns, status.st_ctime_ns)
+    return states
+
+
+def fsync_local_push(
+    repository: Path,
+    updates: Sequence[RefUpdate],
+    before_objects: Mapping[str, tuple[int, int, int]],
+    *,
+    before_packed_refs: tuple[int, int, int, int] | None = None,
+) -> None:
+    """Flush ref files, ref directories, pack directory, and touched loose-object fanout directories."""
+    if os.name == "nt":
+        return
+    packed_refs_changed = before_packed_refs is None or file_state(repository / "packed-refs") != before_packed_refs
+    fsync_local_refs(repository, [update.name for update in updates], fsync_packed_refs=packed_refs_changed)
+    objects = repository / "objects"
+    if not os.path.isdir(objects):
+        return
+    after_objects = object_directory_states(repository)
+    touched = {update.commit[:2] for update in updates if update.commit is not None}
+    touched.update(name for name, state in after_objects.items() if before_objects.get(name) != state)
+    for shard in sorted(touched):
+        shard_dir = objects / shard
+        if os.path.isdir(shard_dir):
+            durable_files.fsync_dir(shard_dir)
+    pack_dir = objects / "pack"
+    if os.path.isdir(pack_dir):
+        durable_files.fsync_dir(pack_dir)
+    durable_files.fsync_dir(objects)
+
+
 def initialize_local_repository(repository: Path, git: GitClient) -> None:
-    repository.parent.mkdir(parents=True, exist_ok=True)
+    durable_files.mkdir_durable(repository.parent.resolve())
     temporary = Path(tempfile.mkdtemp(prefix=f".{repository.name}-", dir=repository.parent))
     try:
         git.run(("git", "init", "--bare", str(temporary)), source_error=True)
+        configure_local_repository_fsync(temporary, git)
+        fsync_tree(temporary)
         try:
             temporary.rename(repository)
         except OSError:
             if not repository.is_dir():
                 raise
+        else:
+            durable_files.fsync_dir(repository.parent)
     finally:
         shutil.rmtree(temporary, ignore_errors=True)
 
@@ -546,10 +758,14 @@ class GitWorkspace:
         self.lfs_clean_configured = bool(clean_filter)
         # A publish indexes a staged tree that has no .gitattributes of Reef's own, so the LFS
         # patterns also live in the repository's attributes, which take precedence over the tree's.
+        # RAW_ATTRIBUTES comes first so tree .gitattributes entries cannot rewrite bytes or run arbitrary
+        # filters during checkout; file_changes uses a separate attributes dir without -filter for classification.
+        if self.local_repository is not None:
+            configure_local_repository_fsync(self.local_repository, self.client)
+            configure_local_repository_fsync(self.clone_dir / ".git", self.client)
         repository_attributes = self.clone_dir / ".git" / "info" / "attributes"
-        repository_attributes.parent.mkdir(exist_ok=True)
-        repository_attributes.unlink(missing_ok=True)
-        repository_attributes.write_text(LFS_ATTRIBUTES, encoding="utf-8")
+        durable_files.mkdir_durable(repository_attributes.parent.resolve())
+        durable_files.write_text(repository_attributes, RAW_ATTRIBUTES + LFS_ATTRIBUTES)
 
     def has_clone(self) -> bool:
         """Whether Git reads ``clone_dir`` as a repository with a remote ``origin``.
@@ -665,28 +881,83 @@ class GitWorkspace:
         read = [path for path in paths if path not in carried]
         filtered: set[str] = set()
         if read and self.lfs_clean_configured:
-            answer = self.client.run(
-                ("git", f"--work-tree={root}", "check-attr", "-z", "--stdin", "filter"),
-                cwd=self.clone_dir,
-                input_text="\0".join(read),
-            ).split("\0")
+            # Classify against LFS_ATTRIBUTES alone without RAW_ATTRIBUTES's ``-filter`` so custom
+            # ``filter=lfs`` rules in the source tree's ``.gitattributes`` (for example ``*.gguf filter=lfs``)
+            # are preserved while built-in LFS patterns still win.
+            with tempfile.TemporaryDirectory(prefix=UNFINISHED_PREFIX, dir=self.work_dir) as attr_tmp:
+                attr_git_dir = Path(attr_tmp)
+                (attr_git_dir / "info").mkdir()
+                (attr_git_dir / "objects").mkdir()
+                (attr_git_dir / "refs").mkdir()
+                (attr_git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+                (attr_git_dir / "info" / "attributes").write_text(LFS_ATTRIBUTES, encoding="utf-8")
+                answer = self.client.run(
+                    (
+                        "git",
+                        f"--git-dir={attr_git_dir}",
+                        f"--work-tree={root}",
+                        "check-attr",
+                        "-z",
+                        "--stdin",
+                        "filter",
+                    ),
+                    cwd=self.clone_dir,
+                    input_text="\0".join(read),
+                ).split("\0")
             # The answer repeats path, attribute and value for each path.
             filtered = {path for path, value in zip(answer[0::3], answer[2::3], strict=False) if value == "lfs"}
         try:
-            lfs_paths = [path for path in read if path in filtered or read_lfs_pointer(root / path) is not None]
+            lfs_paths = [
+                path
+                for path in read
+                if not (root / path).is_symlink() and (path in filtered or read_lfs_pointer(root / path) is not None)
+            ]
         except OSError as exc:
             raise ArtifactPublicationError(f"failed to read the files of {root}: {exc}") from exc
         plain_paths = sorted(set(read).difference(lfs_paths))
         changes: list[str] = []
         if plain_paths:
+            # Hash plain files with --no-filters so a .gitattributes inside the artifact (for example
+            # `* text=auto`) cannot rewrite bytes before they enter the object database.
+            try:
+                regular_plain: list[tuple[str, str]] = []
+                index_entries: list[str] = []
+                for path in plain_paths:
+                    full_path = root / path
+                    mode = full_path.lstat().st_mode
+                    if stat.S_ISLNK(mode):
+                        oid = self.client.run(
+                            ("git", "hash-object", "--no-filters", "-w", "--stdin"),
+                            cwd=self.clone_dir,
+                            input_text=os.readlink(full_path),
+                        )
+                        index_entries.append(f"120000 {oid}\t{path}\0")
+                    else:
+                        git_mode = "100755" if mode & stat.S_IXUSR else "100644"
+                        regular_plain.append((path, git_mode))
+            except OSError as exc:
+                raise ArtifactPublicationError(f"failed to read the files of {root}: {exc}") from exc
+            fixed_args = ("git", "hash-object", "--no-filters", "-w", "--")
+            env_config = self.client.merged_config_environment(os.environ)
+            extra_env_bytes = sum(
+                len(os.fsencode(key)) + len(os.fsencode(value)) + 10 for key, value in env_config.items()
+            )
+            extra_env_bytes += len(os.fsencode(str(self.clone_dir.parent))) + 128
+            for batch in hash_object_batches(root, regular_plain, fixed_args, extra_env_bytes):
+                oids = self.client.run(
+                    (*fixed_args, *(str(root / path) for path, _ in batch)),
+                    cwd=self.clone_dir,
+                ).splitlines()
+                for (path, git_mode), oid in zip(batch, oids, strict=True):
+                    index_entries.append(f"{git_mode} {oid}\t{path}\0")
             index = self.work_dir / f"{UNFINISHED_PREFIX}{uuid.uuid4().hex}"
             environment = {"GIT_INDEX_FILE": str(index)}
             try:
                 self.client.run(
-                    ("git", f"--work-tree={root}", "update-index", "-z", "--add", "--stdin"),
+                    ("git", "update-index", "-z", "--index-info"),
                     cwd=self.clone_dir,
                     environment=environment,
-                    input_text="\0".join(plain_paths),
+                    input_text="".join(index_entries),
                 )
                 tree = self.client.run(("git", "write-tree"), cwd=self.clone_dir, environment=environment)
             finally:
@@ -735,15 +1006,26 @@ class GitWorkspace:
                     object_id = digest.hexdigest()
                 stored = lfs_object_path(self.lfs_objects, object_id)
                 if not stored.exists() or stored.stat().st_size != status.st_size:
-                    stored.parent.mkdir(parents=True, exist_ok=True)
+                    if self.local_repository is not None:
+                        durable_files.mkdir_durable(stored.parent.resolve())
+                    else:
+                        stored.parent.mkdir(parents=True, exist_ok=True)
                     written.chmod(0o555 if status.st_mode & stat.S_IXUSR else 0o444)
+                    if self.local_repository is not None:
+                        fsync_file(written)
                     os.replace(written, stored)
+                if self.local_repository is not None:
+                    fsync_file(stored)
+                    durable_files.fsync_dir(stored.parent)
             finally:
                 written.unlink(missing_ok=True)
             return object_id, status.st_size, status.st_mode
 
         try:
-            temp_dir.mkdir(parents=True, exist_ok=True)
+            if self.local_repository is not None:
+                durable_files.mkdir_durable(temp_dir.resolve())
+            else:
+                temp_dir.mkdir(parents=True, exist_ok=True)
             device = temp_dir.stat().st_dev
             with ThreadPoolExecutor(min(HASH_THREAD_COUNT, len(paths))) as pool:
                 return list(pool.map(ingest, paths))
@@ -809,7 +1091,8 @@ class GitWorkspace:
 
         With ``atomic``, the remote makes all the updates or none. A remote that has no atomic push gets them one by
         one, in order, so a failure can leave the first ones made. Raise ``ArtifactPublicationError`` when an update
-        is not made, also when the ref is not at its ``RefUpdate.expected``."""
+        is not made, also when the ref is not at its ``RefUpdate.expected``. Raise ``OSError`` when flushing a local
+        repository fails (with the original ``ArtifactPublicationError`` as ``__cause__`` if the push also failed)."""
         options = ["--no-verify"]
         if atomic and len(updates) > 1:
             if self.refuses_atomic_push:
@@ -820,6 +1103,10 @@ class GitWorkspace:
         options += [
             f"--force-with-lease={update.name}:{update.expected}" for update in updates if update.expected is not None
         ]
+        before_objects = object_directory_states(self.local_repository) if self.local_repository is not None else {}
+        before_packed_refs = (
+            file_state(self.local_repository / "packed-refs") if self.local_repository is not None else None
+        )
         try:
             self.client.git("push", *options, "origin", *(update.refspec for update in updates))
         except ArtifactPublicationError as exc:
@@ -830,9 +1117,27 @@ class GitWorkspace:
                 or not isinstance(cause, subprocess.CalledProcessError)
                 or "--atomic" not in cause.stderr
             ):
+                if self.local_repository is not None:
+                    try:
+                        fsync_local_push(
+                            self.local_repository,
+                            updates,
+                            before_objects,
+                            before_packed_refs=before_packed_refs,
+                        )
+                    except OSError as flush_error:
+                        raise OSError(f"failed to flush local repository after failed push: {flush_error}") from exc
                 raise
             self.refuses_atomic_push = True
             self.push(*updates)
+        else:
+            if self.local_repository is not None:
+                fsync_local_push(
+                    self.local_repository,
+                    updates,
+                    before_objects,
+                    before_packed_refs=before_packed_refs,
+                )
 
     def ls_remote(self, *names: str) -> dict[str, str]:
         """The object ID of each remote ref that one of the full names or patterns ``names`` names, by ref name; a
@@ -875,11 +1180,14 @@ class GitWorkspace:
                 # Git omits empty directories and selections with no matching files.
                 if selection is not None:
                     tree.mkdir(parents=True, exist_ok=True)
+                fsync_tree(tree)
                 try:
                     tree.rename(destination)
                 except OSError:
                     if not destination.is_dir():
                         raise
+                else:
+                    durable_files.fsync_dir(destination.parent)
             except (ArtifactPublicationError, OSError) as exc:
                 if paths is not None:
                     source = f"files {list(paths)} of {revision}"
@@ -910,8 +1218,16 @@ class GitWorkspace:
         git_directory = destination.with_name("git")
         (git_directory / "info").mkdir(parents=True)
         (git_directory / "HEAD").write_text(f"{commit}\n", encoding="utf-8")
-        # Without its filter, an LFS file is written as its pointer.
-        settings = ["filter.lfs.process=", "filter.lfs.smudge=", "filter.lfs.required=false"]
+        # Without its filter, an LFS file is written as its pointer. Disable line-ending conversions as well;
+        # ``info/attributes`` overrides any ``.gitattributes`` inside the checked-out tree.
+        settings = [
+            "core.autocrlf=false",
+            "core.eol=lf",
+            "core.safecrlf=false",
+            "filter.lfs.process=",
+            "filter.lfs.smudge=",
+            "filter.lfs.required=false",
+        ]
         if paths is not None:
             # A line is a pattern. After a backslash, a special character names itself.
             patterns = "".join("/" + re.sub(r"([\\*?\[ ])", r"\\\1", path) + "\n" for path in paths)

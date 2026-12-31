@@ -2,7 +2,7 @@
 
 The services of a deployment hand work to each other through these tables:
 
-- ``served_model`` and ``scheduled_stop`` hold ``served_models`` (``reef.storage.coordination.served_models``);
+- ``served_model``, ``serving_request`` and ``scheduled_stop`` track routes, in-flight calls and retirement;
 - ``control_lease`` holds the control lease (``reef.storage.coordination.control_lease``);
 - ``work_item`` holds the work queues (``reef.storage.coordination.work_queue``). In PostgreSQL the view
   ``reef_queue_backlog_v1`` counts their open items (``backlog_view_query``);
@@ -42,13 +42,14 @@ from sqlalchemy import (
 class CoordinationTables:
     """The tables of one coordination database.
 
-    Values: ten ``Table`` objects of one ``MetaData``, defined by ``coordination_tables``.
+    Values: tables of one ``MetaData``, defined by ``coordination_tables``.
 
     Purpose: a ``CoordinationDatabase`` makes it; the coordination stores query it.
     """
 
     sequence: Table
     served_model: Table
+    serving_request: Table
     serving_config: Table
     traffic_weights: Table
     scheduled_stop: Table
@@ -143,6 +144,13 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         Column("url", Text, nullable=False),
         Column("model_name", Text, nullable=False),
         PrimaryKeyConstraint("scenario", "name"),
+    )
+    serving_request = Table(
+        "serving_request",
+        metadata,
+        Column("id", String(32), primary_key=True),
+        Column("url", Text, nullable=False),
+        Column("model_name", Text, nullable=False),
     )
     # The override of the served component that each scenario's routes serve with (RFC #1097); no row is no field.
     serving_config = Table(
@@ -266,6 +274,7 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
     return CoordinationTables(
         sequence,
         served_model,
+        serving_request,
         serving_config,
         traffic_weights,
         scheduled_stop,

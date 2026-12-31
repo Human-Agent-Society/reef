@@ -31,6 +31,13 @@ def test_the_page_is_the_generator_output(reference: ModuleType) -> None:
 
 
 @pytest.mark.unit
+def test_inference_table_lists_prefix_sharing_as_enabled_by_default() -> None:
+    page = Path(__file__).resolve().parents[2] / "docs/reference/configuration-inference.rst"
+    table = " ".join(page.read_text(encoding="utf-8").split())
+    assert "* - ``inference.prefix-sharing`` - boolean - ``true``" in table
+
+
+@pytest.mark.unit
 def test_every_settings_class_is_listed_or_excluded(reference: ModuleType) -> None:
     reference.check_coverage()
     assert set(reference.EXCLUDED) <= reference.declared_settings_classes(), "EXCLUDED names a class without settings"

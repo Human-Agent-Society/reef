@@ -34,6 +34,10 @@ from reef.protocol.base import JsonValue, ReefError
 class InferenceHandler(Plugin, ABC):
     """Execute inference for a selected artifact without implicitly materializing it."""
 
+    # Set only for URLs whose callers all register in the shared route store. The owner can then
+    # retire a withdrawn endpoint as soon as the last call (including any stream) closes.
+    tracks_requests: bool = False
+
     @classmethod
     def from_config(
         cls,
@@ -182,7 +186,8 @@ class InferenceRuntime(ABC):
     - Serving fields: ``serving_config``, ``evaluation_serving_config``, ``apply_serving_config``.
     - Engine life: ``set_owner_sequence``, ``open``, ``adopt``, ``stop_serving``,
       ``release_unreferenced_artifacts``, ``shutdown``.
-    - Status: ``serving_adapter_runtime_load_id``, ``adapter_residency_status``.
+    - Status: ``serving_adapter_runtime_load_id``, ``adapter_residency_status``, ``dropped_scenarios``,
+      ``acknowledge_dropped_scenarios``.
 
     The host coordinates engine startup and shutdown across serving leases.
 
@@ -229,6 +234,14 @@ class InferenceRuntime(ABC):
     @abstractmethod
     def inference_handler(self) -> InferenceHandler:
         """The inference request handler owned by this runtime."""
+
+    def retire_when_idle(self, url: str) -> bool:
+        """Whether the owner may stop a withdrawn URL after its last registered call.
+
+        Enable only after all readers track requests and earlier readers have drained. Disable before
+        rolling back readers. The existing deadline remains the fallback if a reader disappears.
+        """
+        return False
 
     def handler_for(self, url: str) -> InferenceHandler | None:
         """The handler of the engine at ``url`` that this runtime serves, for a process that did not open the
@@ -573,3 +586,19 @@ class InferenceRuntime(ABC):
         """What the runtime reports about the adapters that its engines hold now, for the status route; None, the
         default, when it reports nothing."""
         return None
+
+    def dropped_scenarios(self) -> Mapping[str, int]:
+        """Snapshot each scenario whose resident weights recovery permanently dropped, mapped to its drop generation.
+
+        Each drop of a scenario records a monotonic generation so acknowledgements only clear the drop they observed.
+        Empty by default, for runtimes that do not drop resident scenario weights during recovery.
+        """
+        return {}
+
+    def acknowledge_dropped_scenarios(self, acknowledged: Mapping[str, int]) -> None:
+        """Clear acknowledged scenarios whose recorded drop generation still matches ``acknowledged``.
+
+        A scenario whose current generation differs stays recorded so a newer drop is preserved. The default does
+        nothing.
+        """
+        return

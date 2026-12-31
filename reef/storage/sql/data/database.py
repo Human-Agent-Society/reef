@@ -83,7 +83,7 @@ class SQLDataDatabase(ABC):
     """The database of a SQL data store: its tables, its task files, segments and job directories, its transactions,
     and the reads and writes of rows that the operations of the store share.
 
-    Values: the tables are those of ``data_tables``, in its order, each as ``<name>_table``. ``segments`` is None, or
+    Values: ``sqlite`` is ``True`` for SQLite and ``False`` for PostgreSQL. The tables are those of ``data_tables``, in its order, each as ``<name>_table``. ``segments`` is None, or
     the segment store that keeps the content of trajectory items and nodes in the partition of each owner.
     ``job_directory_store`` keeps the job data directories: ``job_directories`` when given, else the
     ``directories`` of ``segments``, else a local directory store in a new temporary directory,
@@ -93,6 +93,9 @@ class SQLDataDatabase(ABC):
     Purpose: ``SQLDataStore`` is one, and gives itself to the objects of its operations (``ItemReads``,
     ``ItemWrites`` and the others), which run their SQL in its transactions.
     """
+
+    #: Whether the database is SQLite; else it is PostgreSQL. Each subclass sets it.
+    sqlite: bool
 
     def __init__(
         self,

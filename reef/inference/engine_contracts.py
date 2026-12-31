@@ -106,6 +106,13 @@ class InferenceBackend(ABC):
         """
         return False
 
+    def binding_uncertain(self) -> bool:
+        """Whether the receiver quarantined its bindings and refuses further loads until the engines are replaced.
+
+        The default is False for backends that do not quarantine on an adapter-load refusal.
+        """
+        return False
+
     @abstractmethod
     def initialize_version(self, runtime_load_id: str) -> None:
         """Make every engine report ``runtime_load_id`` for the weights it serves now; generation stays paused."""

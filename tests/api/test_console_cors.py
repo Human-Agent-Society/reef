@@ -177,13 +177,138 @@ def test_streaming_responses_and_errors_have_cors_headers():
 
 def test_browser_access_is_disabled_by_default():
     async def run():
-        client, _ = make_client(())
+        client, calls = make_client(())
         async with client:
-            response = await client.options(
+            preflight = await client.options(
                 "/reef/train", headers={"Origin": ORIGIN, "Access-Control-Request-Method": "POST"}
             )
-            assert response.status == 401
-            assert "Access-Control-Allow-Origin" not in response.headers
+            assert preflight.status == 403
+            assert "Access-Control-Allow-Origin" not in preflight.headers
+            assert (await preflight.json())["error"]["code"] == "forbidden"
+            simple = await client.post(
+                "/reef/train",
+                headers={
+                    "Origin": ORIGIN,
+                    "Authorization": "Bearer local-secret",
+                    "Content-Type": "text/plain",
+                },
+                data="{}",
+            )
+            assert simple.status == 403
+            assert "Access-Control-Allow-Origin" not in simple.headers
+            assert (await simple.json())["error"]["code"] == "forbidden"
+            assert calls == []
+            non_browser = await client.post("/reef/train", headers={"Authorization": "Bearer local-secret"})
+            assert non_browser.status == 200
+            assert "Access-Control-Allow-Origin" not in non_browser.headers
+
+    asyncio.run(run())
+
+
+def test_unauthenticated_app_with_empty_console_origins_refuses_foreign_origin(dispatcher_stack, monkeypatch):
+    dispatcher = dispatcher_stack.enter_context(
+        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
+    )
+    monkeypatch.setattr(assembly, "build_dispatcher", lambda *args, **kwargs: dispatcher)
+    settings = service_config_from_mapping({"reef": {}})
+
+    async def run():
+        async with TestClient(TestServer(assembly.build_app(settings))) as client:
+            denied = await client.post(
+                "/reef/scenarios",
+                headers={"Origin": "https://other.example", "Content-Type": "text/plain"},
+                data='{"name": "from-another-origin", "serves": false}',
+            )
+            assert denied.status == 403
+            assert "Access-Control-Allow-Origin" not in denied.headers
+            assert (await denied.json())["error"]["code"] == "forbidden"
+            listed = await client.get("/reef/scenarios")
+            assert listed.status == 200
+            assert [row["scenario"] for row in (await listed.json())["scenarios"]] == []
+
+            allowed = await client.post(
+                "/reef/scenarios",
+                headers={"Content-Type": "text/plain"},
+                data='{"name": "from-local-client", "serves": false}',
+            )
+            assert allowed.status == 201
+            listed_after = await client.get("/reef/scenarios")
+            assert [row["scenario"] for row in (await listed_after.json())["scenarios"]] == ["from-local-client"]
+
+    asyncio.run(run())
+
+
+def test_standalone_services_enforce_console_origins(tmp_path):
+    from dataclasses import replace
+
+    from reef.config.settings import ServiceSettings
+    from reef.deploy.orchestrator import resolve_deployment_config
+    from reef.deploy.server.services import build_service_app
+
+    base = ServiceSettings(
+        agent_record_dir=str(tmp_path / "records"),
+        artifact_work_dir=str(tmp_path / "work"),
+        artifact_cache_dir=str(tmp_path / "cache"),
+        artifact_backend={
+            "module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend",
+            "config": {"label": "memory"},
+        },
+        tokens=("local-secret",),
+    )
+    raw_training = {
+        "inference": {},
+        "training": {"backend": "tests.support.training_deployment:LocalDeployment"},
+    }
+    training_cfg, _ = resolve_deployment_config(raw_training, None, tmp_path / "serve.yaml")
+    training_settings = replace(
+        service_config_from_mapping(training_cfg),
+        agent_record_dir=base.agent_record_dir,
+        artifact_work_dir=base.artifact_work_dir,
+        artifact_cache_dir=base.artifact_cache_dir,
+        artifact_backend=base.artifact_backend,
+        tokens=base.tokens,
+    )
+
+    async def run():
+        for service_name, cfg in (
+            ("inference", base),
+            ("evaluation", base),
+            ("training", training_settings),
+        ):
+            app = build_service_app(service_name, cfg, environ={})
+            async with TestClient(TestServer(app)) as client:
+                denied = await client.get("/healthz", headers={"Origin": "https://other.example"})
+                assert denied.status == 403
+                assert "Access-Control-Allow-Origin" not in denied.headers
+                assert (await denied.json())["error"]["code"] == "forbidden"
+                ok = await client.get("/healthz")
+                assert ok.status == 200
+
+        inference_empty = build_service_app("inference", base, environ={})
+        async with TestClient(TestServer(inference_empty)) as client:
+            model_denied = await client.post(
+                "/v1/chat/completions",
+                headers={"Origin": "https://other.example", "Authorization": "Bearer local-secret"},
+                json={},
+            )
+            assert model_denied.status == 403
+            assert model_denied.content_type == "text/plain"
+            assert await model_denied.text() == "console origin is not allowed"
+
+        inference_allowed = build_service_app("inference", replace(base, console_origins=(ORIGIN,)), environ={})
+        async with TestClient(TestServer(inference_allowed)) as client:
+            preflight = await client.options(
+                "/v1/chat/completions",
+                headers={"Origin": ORIGIN, "Access-Control-Request-Method": "POST"},
+            )
+            assert preflight.status == 204
+            assert preflight.headers["Access-Control-Allow-Origin"] == ORIGIN
+            unlisted = await client.post(
+                "/v1/chat/completions",
+                headers={"Origin": "https://other.example", "Authorization": "Bearer local-secret"},
+                json={},
+            )
+            assert unlisted.status == 403
 
     asyncio.run(run())
 

@@ -171,13 +171,19 @@ def weight_fields(query: Mapping[str, str]) -> tuple[WeightLayout, str | None, s
     return cast(WeightLayout, layout), adapter_name, query.get("runtime_load_id"), query.get("path")
 
 
-def health_report(instance: str, *, engines: bool, pinned: bool, uncertain: bool) -> dict[str, object]:
-    """Return the process and engine state. Only pinned engines expose binding health."""
+def health_report(
+    instance: str, *, engines: bool, pinned: bool, uncertain: bool, engines_healthy: bool = True
+) -> dict[str, object]:
+    """Return the process and engine state. Only pinned engines expose binding and engine health."""
     return {
         "ok": True,
         "instance": instance,
         "engines": engines,
-        **({"request_pinning": True, "binding_uncertain": uncertain} if pinned else {}),
+        **(
+            {"request_pinning": True, "binding_uncertain": uncertain, "engines_healthy": engines_healthy}
+            if pinned
+            else {}
+        ),
     }
 
 

@@ -7,7 +7,7 @@ import time
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 
-from sqlalchemy import Float, Text, any_, bindparam, delete, exists, insert, literal, select, update
+from sqlalchemy import Float, Text, any_, bindparam, delete, exists, insert, literal, select, tuple_, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import Connection, RowMapping
 
@@ -20,7 +20,7 @@ from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.database import SQLDataDatabase, stored_items
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
 from reef.storage.sql.data.uses import SQLItemUses, scenarios_of
-from reef.storage.sql.tables import batches
+from reef.storage.sql.tables import IN_LIST_SIZE, batches
 
 
 def stored_item(row: RowMapping) -> StoredItem:
@@ -90,10 +90,11 @@ class ItemDeletes(DeletedItems):
             ).all()
             connection.execute(delete(uses).where(uses.c.owner == owner, uses.c.scenario == scenario))
             deleted = self.database.deleted_table
-            # A scenario name is in the text of each metadata that names it, so the condition reads fewer rows.
+            # Match the name as stored in metadata_json, including unescaped Unicode.
             named = connection.execute(
                 select(deleted.c.item_id, deleted.c.metadata_json).where(
-                    deleted.c.owner == owner, deleted.c.metadata_json.contains(json.dumps(scenario), autoescape=True)
+                    deleted.c.owner == owner,
+                    deleted.c.metadata_json.contains(canonical_json(scenario), autoescape=True),
                 )
             ).all()
             rewritten = []
@@ -182,10 +183,13 @@ class ItemDeletes(DeletedItems):
         locked = self.database.rows(connection, owner, list(rows), lock=True, content=False)
         kept = {item_id: row for item_id, row in locked.items() if row["sequence"] == rows[item_id]["sequence"]}
         metadata = {item_id: json.loads(row["metadata_json"]) for item_id, row in kept.items()}
-        if not permanent and self.lifecycle is not None and any(row["item_id"] in kept for row in earlier):
-            raise ItemConflictError("an inactive item already has this ID")
         if not permanent:
-            self.purge_rows(connection, owner, [row for row in earlier if row["item_id"] in kept])
+            kept_earlier = [row for row in earlier if row["item_id"] in kept]
+            if self.lifecycle is not None:
+                if kept_earlier and self.deleted_rows(connection, owner, [row["item_id"] for row in kept_earlier]):
+                    raise ItemConflictError("an inactive item already has this ID")
+            else:
+                self.purge_rows(connection, owner, kept_earlier)
         names = [column.name for column in items.columns]
         released: list[int] = []
         deleted_at = time.time()
@@ -241,24 +245,44 @@ class ItemDeletes(DeletedItems):
             found.update({row["item_id"]: row for row in connection.execute(statement).mappings()})
         return found
 
-    def purge_rows(self, connection: Connection, owner: str, rows: Sequence[RowMapping]) -> int:
-        """Delete the rows ``rows`` of ``data_deleted_item`` of ``owner`` and release their trajectory nodes.
+    def purge_rows(
+        self, connection: Connection, owner: str, rows: Sequence[RowMapping], *, before: float | None = None
+    ) -> int:
+        """Delete the rows ``rows`` of ``data_deleted_item`` of ``owner`` whose ``(sequence, deleted_at)`` still match
+        (and whose ``deleted_at < before`` when ``before`` is given), and release their trajectory nodes.
 
         The caller holds the locks of the scenarios of their metadata (``scenarios_of``). This method then locks the
-        still-present deleted rows in item ID order (matching ``restore``), deletes those locked rows in item ID
-        order, releases only their trajectory nodes, and returns the number of deleted rows."""
+        still-present deleted rows in item ID order (matching ``restore``), keeps only rows matching the supplied
+        ``(sequence, deleted_at)`` (and ``before`` when given), deletes them atomically with ``RETURNING`` in item ID
+        order, releases only the trajectory nodes of the rows removed by this ``DELETE``, and returns their count."""
         if not rows:
             return 0
-        locked = self.deleted_rows(connection, owner, [row["item_id"] for row in rows], lock=True)
-        if not locked:
+        expected = {str(row["item_id"]): (int(row["sequence"]), float(row["deleted_at"])) for row in rows}
+        locked = self.deleted_rows(connection, owner, list(expected), lock=True)
+        keys = sorted(
+            (item_id, int(row["sequence"]))
+            for item_id, row in locked.items()
+            if (int(row["sequence"]), float(row["deleted_at"])) == expected[item_id]
+            and (before is None or float(row["deleted_at"]) < before)
+        )
+        if not keys:
             return 0
         deleted = self.database.deleted_table
-        for batch in batches(sorted(locked)):
-            connection.execute(delete(deleted).where(deleted.c.owner == owner, deleted.c.item_id.in_(batch)))
-        self.database.trajectory_nodes(owner).release(
-            connection, [int(row["sequence"]) for row in locked.values() if row["message_field"] is not None]
-        )
-        return len(locked)
+        purged = 0
+        released: list[int] = []
+        # Two values per tuple, so half the list size keeps each statement below SQLite's bind-variable limit.
+        for batch in batches(keys, IN_LIST_SIZE // 2):
+            conditions = [deleted.c.owner == owner, tuple_(deleted.c.item_id, deleted.c.sequence).in_(batch)]
+            if before is not None:
+                conditions.append(deleted.c.deleted_at < before)
+            removed = connection.execute(
+                delete(deleted).where(*conditions).returning(deleted.c.sequence, deleted.c.message_field)
+            ).all()
+            purged += len(removed)
+            released.extend(int(sequence) for sequence, field in removed if field is not None)
+        if released:
+            self.database.trajectory_nodes(owner).release(connection, released)
+        return purged
 
     def page(
         self, owner: str, *, kind: ItemKind | None = None, before: int | None = None, limit: int = MAX_QUERY_LIMIT
@@ -301,12 +325,16 @@ class ItemDeletes(DeletedItems):
                 raise ItemNotFoundError(f"{owner!r} has no deleted item {missing[0]!r}")
             metadata = {item_id: json.loads(rows[item_id]["metadata_json"]) for item_id in wanted}
             holds = self.item_uses.lock_uses(connection, owner, metadata.values())
-            # The archive of a scenario rewrites the metadata of deleted items under the scenario's lock.
+            # The archive of a scenario rewrites the metadata of deleted items under the scenario's lock; a purge
+            # and recreate can also replace the row with another sequence.
             locked_rows = self.deleted_rows(connection, owner, wanted, lock=True)
-            if (
-                set(locked_rows) != set(wanted)
-                or {item_id: json.loads(row["metadata_json"]) for item_id, row in locked_rows.items()} != metadata
-            ):
+            gone = [item_id for item_id in wanted if item_id not in locked_rows]
+            if gone:
+                raise ItemNotFoundError(f"{owner!r} has no deleted item {gone[0]!r}")
+            if {
+                item_id: (int(row["sequence"]), json.loads(row["metadata_json"]))
+                for item_id, row in locked_rows.items()
+            } != {item_id: (int(rows[item_id]["sequence"]), metadata[item_id]) for item_id in wanted}:
                 raise ItemConflictError("a deleted item changed while it was being restored; try again")
             taken = [
                 item_id
@@ -316,12 +344,15 @@ class ItemDeletes(DeletedItems):
             if taken:
                 raise ItemConflictError(f"{owner!r} stores an item {taken[0]!r}, so its deleted item cannot come back")
             names = [column.name for column in items.columns]
-            for batch in batches(wanted):
-                chosen = (deleted.c.owner == owner, deleted.c.item_id.in_(batch))
+            keys = sorted((item_id, int(locked_rows[item_id]["sequence"])) for item_id in wanted)
+            for batch in batches(keys, IN_LIST_SIZE // 2):
+                chosen = (deleted.c.owner == owner, tuple_(deleted.c.item_id, deleted.c.sequence).in_(batch))
                 connection.execute(
                     insert(items).from_select(names, select(*(deleted.c[name] for name in names)).where(*chosen))
                 )
-                connection.execute(delete(deleted).where(*chosen))
+                removed = connection.execute(delete(deleted).where(*chosen).returning(deleted.c.item_id)).all()
+                if len(removed) != len(batch):
+                    raise ItemConflictError("a deleted item changed while it was being restored; try again")
             restored = {item_id: (int(locked_rows[item_id]["sequence"]), metadata[item_id]) for item_id in wanted}
             self.item_uses.write_uses(connection, owner, restored, holds)
             self.item_sets.insert_sets(connection, owner, restored)
@@ -356,8 +387,10 @@ class ItemDeletes(DeletedItems):
                     rows = [
                         row for row in self.deleted_rows(connection, owner, batch).values() if row["deleted_at"] < time
                     ]
+                    if not rows:
+                        continue
                     self.database.lock_scenarios(
                         connection, owner, scenarios_of(json.loads(row["metadata_json"]) for row in rows)
                     )
-                    purged += self.purge_rows(connection, owner, rows)
+                    purged += self.purge_rows(connection, owner, rows, before=time)
         return purged

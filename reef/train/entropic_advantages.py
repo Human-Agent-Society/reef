@@ -26,8 +26,8 @@ import math
 import sys
 from typing import Any
 
-from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.training.job_data import JobData, trajectory_groups
+from reef.train.objectives import attempt_reward, group_attempts
 
 #: The fewest rollouts that a comparison set compares. With two different rewards, the KL reaches log(2) at no finite
 #: beta. One rollout has nothing to compare with.
@@ -125,16 +125,19 @@ def adaptive_entropic_advantages(rewards: list[float]) -> tuple[tuple[float, ...
 
 
 def comparison_set_advantages(data: JobData) -> tuple[tuple[float, ...], dict[str, Any]]:
-    """The adaptive-entropic advantages of each comparison set of ``data``, one per trajectory, and their metrics.
+    """The adaptive-entropic advantages of each comparison set of ``data``, one per sample, and their metrics.
 
-    The advantages are in the order of the job's trajectories. Each rollout of a set with fewer than
-    ``MIN_COMPARED_ROLLOUTS`` rollouts gets 0. The metrics hold the advantages (``advantages``), the beta of each
+    The advantages are in the order of the job's samples. Consecutive segments of one multi-segment attempt
+    (``training["segment"]``) count once as one rollout in the set's size, beta search, and leave-one-out
+    normalizer, and each segment receives its attempt's advantage. Each sample of a set with fewer than
+    ``MIN_COMPARED_ROLLOUTS`` attempts gets 0. The metrics hold the advantages (``advantages``), the beta of each
     set (``adaptive_betas``, 0 for such a small set), the number of the small sets (``small_groups``), and
     ``constant_groups_retained``: 1 when every set has one reward, else 0.
     ``ValueError``: a trajectory has no ``group_id`` or no finite reward, the trajectories of a set are not
-    contiguous, or every set is too small, so the job has nothing to learn from.
+    contiguous, a set has malformed segments or segments of one attempt with different rewards, or every set is
+    too small, so the job has nothing to learn from.
     """
-    comparison_sets = trajectory_groups(data)
+    comparison_sets = [group_attempts(group) for group in trajectory_groups(data)]
     small_groups = sum(len(comparison_set) < MIN_COMPARED_ROLLOUTS for comparison_set in comparison_sets)
     if small_groups == len(comparison_sets):
         raise ValueError(
@@ -144,17 +147,20 @@ def comparison_set_advantages(data: JobData) -> tuple[tuple[float, ...], dict[st
         )
     advantages: list[float] = []
     betas: list[float] = []
+    constant_groups = True
     for comparison_set in comparison_sets:
-        rewards = [trajectory_reward(sample) for sample in comparison_set]
+        rewards = [attempt_reward(attempt) for attempt in comparison_set]
+        if len(set(rewards)) != 1:
+            constant_groups = False
         if len(rewards) < MIN_COMPARED_ROLLOUTS:
             group_advantages, beta = (0.0,) * len(rewards), 0.0
         else:
             group_advantages, beta = adaptive_entropic_advantages(rewards)
-        advantages.extend(group_advantages)
+        for attempt, advantage in zip(comparison_set, group_advantages, strict=True):
+            advantages.extend(advantage for _ in attempt)
         betas.append(beta)
     normalized = tuple(advantages)
     # Flag the data whose groups all have a constant reward: its advantages carry no signal.
-    constant_groups = all(len({trajectory_reward(sample) for sample in group}) == 1 for group in comparison_sets)
     return normalized, {
         "advantages": normalized,
         "adaptive_betas": tuple(betas),
