@@ -429,6 +429,11 @@ class SQLiteDataStore(SQLDataStore):
                 finally:
                     self.finish_delete_mark(self.connection, committed=committed)
 
+    @property
+    def in_memory(self) -> bool:
+        """Whether this SQLite store uses an in-memory database with no other connections."""
+        return self.wal_file is None
+
     def data_version(self) -> int | None:
         """SQLite's ``PRAGMA data_version`` on the write connection of a file-backed store, or ``None`` in memory.
 

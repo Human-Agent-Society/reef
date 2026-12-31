@@ -5332,11 +5332,18 @@ def test_pruning_with_lifecycle_skips_held_bytes_while_shared_parent_unchanged(s
         sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_sum)
 
     assert evicted == 5
-    # Intervening pages for ``second``, ``third``, and ``fourth`` keep ``parent`` shared and must not recompute
-    # ``held_bytes()``; only the initial read and the page that promotes ``parent`` run it.
-    assert calls_at_eviction == [1, 1, 1, 1, 2]
-    assert held_bytes_calls == 2
-    assert len(sum_queries) == 4
+    if store.data_version() is None and not store.in_memory:
+        # Backends without an external-commit counter (PostgreSQL) recheck ``held_bytes`` while ``touched_shared``
+        # is non-empty, once per intervening page plus the initial read and the promoting page.
+        assert calls_at_eviction == [1, 2, 3, 4, 5]
+        assert held_bytes_calls == 5
+        assert len(sum_queries) == 10
+    else:
+        # Intervening pages for ``second``, ``third``, and ``fourth`` keep ``parent`` shared and must not recompute
+        # ``held_bytes()``; only the initial read and the page that promotes ``parent`` run it.
+        assert calls_at_eviction == [1, 1, 1, 1, 2]
+        assert held_bytes_calls == 2
+        assert len(sum_queries) == 4
     assert store.read("acme", unrelated.item_id).content == unrelated.content
     assert store.read_reference("acme", parent.item_id).content == parent.content
     assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [unrelated.item_id]
@@ -5425,8 +5432,14 @@ def test_pruning_with_lifecycle_drops_credit_of_concurrently_purged_inactive_nod
 
     assert purged_inactive is True
     assert evicted == 4
-    assert calls_at_eviction == [1, 2, 2, 3]
-    assert held_bytes_calls == 3
+    if store.data_version() is None and not store.in_memory:
+        # On PostgreSQL, the page for ``third`` also rechecks ``held_bytes()`` because ``parent`` is in
+        # ``touched_shared`` and the backend exposes no external-commit counter.
+        assert calls_at_eviction == [1, 2, 3, 4]
+        assert held_bytes_calls == 4
+    else:
+        assert calls_at_eviction == [1, 2, 2, 3]
+        assert held_bytes_calls == 3
     assert store.record_retention.held_bytes() - parent_node_bytes == max_bytes
     loss = store.record_retention.loss("acme", "coding")
     assert loss.record_count == 4
@@ -5547,8 +5560,14 @@ def test_pruning_with_lifecycle_drops_credit_of_purged_promoted_node(store, monk
 
     assert purged_parent_one is True
     assert evicted == 5
-    assert calls_at_eviction == [1, 1, 2, 3, 4]
-    assert held_bytes_calls == 4
+    if store.data_version() is None and not store.in_memory:
+        # On PostgreSQL, the page for ``one_b`` also rechecks ``held_bytes()`` because ``parent_one`` is in
+        # ``touched_shared`` and the backend exposes no external-commit counter.
+        assert calls_at_eviction == [1, 2, 3, 4, 5]
+        assert held_bytes_calls == 5
+    else:
+        assert calls_at_eviction == [1, 1, 2, 3, 4]
+        assert held_bytes_calls == 4
     assert store.record_retention.held_bytes() - parent_two_node_bytes == max_bytes
     assert store.read("acme", survivor.item_id).content == survivor.content
     assert store.read_reference("acme", parent_two.item_id).content == parent_two.content
@@ -5721,6 +5740,112 @@ def test_pruning_with_lifecycle_stops_after_external_sqlite_delete(tmp_path, mon
             third.item_id,
             fourth.item_id,
         ]
+
+
+def check_external_delete_stops_lifecycle_prune(store, other, monkeypatch):
+    from reef.storage.data.deleted_items import ItemLifecycle
+    from reef.storage.sql.data import retention as retention_module
+
+    monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
+
+    class Policy(ItemLifecycle):
+        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
+
+        def archive(self, owner, item_ids):
+            return store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    parent, (first, second, third, fourth) = shared_parent_and_children(4, "p" * 4000)
+    unrelated = inference_record("unrelated", "u" * 2000)
+    store.create("acme", [parent, first, second, third, fourth, unrelated])
+    store.deleted_items.lifecycle = Policy()
+    store.deleted_items.lifecycle.archive("acme", [parent.item_id])
+
+    with store.transaction(read_only=True) as connection:
+        items, deleted, nodes = store.items_table, store.deleted_table, store.nodes_table
+        parent_node_bytes = int(
+            connection.execute(
+                select(nodes.c.body_bytes)
+                .join(deleted, deleted.c.sequence == nodes.c.node_sequence)
+                .where(deleted.c.item_id == parent.item_id)
+            ).scalar_one()
+        )
+        sizes_by_id = {
+            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
+            for row in connection.execute(
+                select(
+                    items.c.item_id,
+                    func.length(items.c.content_json).label("row_bytes"),
+                    nodes.c.body_bytes.label("node_bytes"),
+                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
+            ).mappings()
+        }
+
+    max_bytes = parent_node_bytes + sum(sizes_by_id[item.item_id] for item in (second, third, fourth))
+    original_held_bytes = store.record_retention.held_bytes
+    held_bytes_calls = 0
+
+    def spy_held_bytes(*args, **kwargs):
+        nonlocal held_bytes_calls
+        held_bytes_calls += 1
+        return original_held_bytes(*args, **kwargs)
+
+    original_evict = store.record_retention.evict_records
+    deleted_externally = False
+
+    def evict_then_delete_externally(owner, rows):
+        nonlocal deleted_externally
+        result = original_evict(owner, rows)
+        if not deleted_externally:
+            deleted_externally = True
+            assert other.deleted_items.delete("acme", unrelated.item_id, permanent=True) is True
+        return result
+
+    monkeypatch.setattr(store.record_retention, "held_bytes", spy_held_bytes)
+    monkeypatch.setattr(store.record_retention, "evict_records", evict_then_delete_externally)
+
+    evicted = store.record_retention.prune(max_bytes)
+
+    assert deleted_externally is True
+    assert evicted == 1
+    assert held_bytes_calls == 2
+    assert store.record_retention.held_bytes() == max_bytes
+    assert store.read("acme", unrelated.item_id) is None
+    assert store.read_reference("acme", parent.item_id).content == parent.content
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [
+        second.item_id,
+        third.item_id,
+        fourth.item_id,
+    ]
+
+
+def test_pruning_with_lifecycle_stops_after_external_delete_without_data_version(tmp_path, monkeypatch):
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    data_dir = tmp_path / "data"
+    with (
+        closing(task_files),
+        closing(SQLiteDataStore(data_dir, task_files)) as store,
+        closing(SQLiteDataStore(data_dir, task_files)) as other,
+    ):
+        assert store.in_memory is False
+        monkeypatch.setattr(store, "data_version", lambda: None)
+        assert store.data_version() is None
+        check_external_delete_stops_lifecycle_prune(store, other, monkeypatch)
+
+
+def test_pruning_with_lifecycle_stops_after_external_postgres_delete(postgres_config, tmp_path, monkeypatch):
+    url, schema = postgres_config
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with (
+        closing(task_files),
+        closing(PostgresDataStore(url, task_files, schema=schema)) as store,
+        closing(PostgresDataStore(url, task_files, schema=schema)) as other,
+    ):
+        assert store.in_memory is False
+        assert store.data_version() is None
+        check_external_delete_stops_lifecycle_prune(store, other, monkeypatch)
 
 
 def test_pruning_with_lifecycle_stops_after_concurrent_delete_without_shared_parent(store, monkeypatch):

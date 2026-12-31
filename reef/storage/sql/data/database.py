@@ -95,8 +95,9 @@ class SQLDataDatabase(ABC):
     ``private_job_directory``, that the store removes when it closes. ``delete_generation`` advances once a
     transaction marked with ``mark_delete`` commits (``finish_delete_mark``), letting ``RecordRetention.prune``
     detect in-process deletes and purges in O(1) time. ``data_version`` optionally exposes a backend
-    external-commit counter. A subclass gives ``transaction``, ``write_new_items``, the column expressions of its
-    dialect and, where transactions run at once, ``lock_scenarios`` and ``pack_lock``.
+    external-commit counter; ``in_memory`` reports whether the database has no external writers. A subclass gives
+    ``transaction``, ``write_new_items``, the column expressions of its dialect and, where transactions run at once,
+    ``lock_scenarios`` and ``pack_lock``.
 
     Purpose: ``SQLDataStore`` is one, and gives itself to the objects of its operations (``ItemReads``,
     ``ItemWrites`` and the others), which run their SQL in its transactions.
@@ -159,6 +160,11 @@ class SQLDataDatabase(ABC):
         if connection.info.pop(DELETED_ROWS_INFO_KEY, False) and committed:
             with self.delete_generation_lock:
                 self.delete_generation += 1
+
+    @property
+    def in_memory(self) -> bool:
+        """Whether this database lives only in this store instance's memory with no external writers."""
+        return False
 
     def data_version(self) -> int | None:
         """The backend's external-commit version counter, or ``None`` when the backend does not expose one."""

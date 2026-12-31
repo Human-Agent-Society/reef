@@ -315,11 +315,14 @@ class RecordRetention(RecordRetentionStore):
                 current_delete_generation = self.database.delete_generation
                 current_data_version = self.database.data_version()
                 # ``delete_generation`` catches in-process deletes/purges after commit, and ``data_version`` catches
-                # writes by other SQLite connections to the same file. Cross-process PostgreSQL deletes outside
-                # ``touched_shared`` reconcile on the next ``prune()`` (matching ``lifecycle is None``), as
-                # PostgreSQL has no schema-free O(1) row-delete counter.
+                # writes by other SQLite connections to the same file. Backends without an external-commit counter
+                # (PostgreSQL) still recheck ``held_bytes`` whenever ``touched_shared`` is non-empty, matching the
+                # pre-counter sweep; in-memory SQLite has no other connections, so ``delete_generation`` suffices.
                 external_change = current_delete_generation != seen_delete_generation or (
                     seen_data_version is not None and current_data_version != seen_data_version
+                )
+                missing_external_version = not self.database.in_memory and (
+                    seen_data_version is None or current_data_version is None
                 )
                 if touched_shared or external_change:
                     with self.database.transaction(read_only=True) as connection:
@@ -329,7 +332,7 @@ class RecordRetention(RecordRetentionStore):
                             credited, removed, _ = self.refresh_inactive_shared(
                                 connection, inactive_counted, touched_shared, list(touched_shared), inactive_only_bytes
                             )
-                        if credited or removed or external_change:
+                        if credited or removed or external_change or missing_external_version:
                             seen_delete_generation = current_delete_generation
                             seen_data_version = current_data_version
                             inactive_credited_bytes += credited
