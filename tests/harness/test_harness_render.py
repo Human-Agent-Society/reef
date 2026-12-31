@@ -1285,3 +1285,26 @@ def test_no_bundled_adapter_keeps_host_environment_or_has_a_bind_mounted_root() 
     for name in BUILTIN_ADAPTERS:
         descriptor = get_adapter(name)
         assert descriptor.host_env == {} and not descriptor.is_root_bind_mounted, name
+
+
+def test_descriptor_layer_validates_converted_args(tmp_path: Path) -> None:
+    base = descriptor_data("codex")
+    base["run"]["layer"]["converted_args"] = [["-c", "window={context_window}"]]
+    loaded = load_descriptor(write_descriptor(tmp_path, base))
+    assert loaded.layer is not None and loaded.layer.converted_args == (("-c", "window={context_window}"),)
+
+    for bad, message in (
+        ([["-c", "k={token}"]], r"layer converted_args must not hold \{token\}"),
+        ([[]], "layer converted_args must be non-empty groups of strings"),
+        ([[123]], "layer converted_args must be non-empty groups of strings"),
+        ("-c x", "run layer 'converted_args' must be a list of argument groups"),
+    ):
+        invalid = descriptor_data("codex")
+        invalid["run"]["layer"]["converted_args"] = bad
+        with pytest.raises(DescriptorError, match=message):
+            load_descriptor(write_descriptor(tmp_path, invalid))
+
+    unknown_key = descriptor_data("codex")
+    unknown_key["run"]["layer"]["extra"] = []
+    with pytest.raises(DescriptorError, match="args, converted_args, env, register and unregister"):
+        load_descriptor(write_descriptor(tmp_path, unknown_key))

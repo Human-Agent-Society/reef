@@ -320,15 +320,19 @@ class AdapterLayer:
     """How a person's machine runs the agent with a snapshot over the person's own configuration.
 
     The client writes the snapshot's layer files (``reef.harness.sync.layer_install``) under a directory of its
-    own, the install, and runs the binary with ``args`` added and ``env`` set. The agent still loads the person's
-    own configuration, which the client never writes. An agent that loads a part from no path a flag can name
-    loads it once the agent's own commands in ``register`` record the install, as ``codex plugin add`` does.
+    own, the install, and runs the binary with ``args`` added (plus ``converted_args`` when Reef converts the
+    binding's API dialect) and ``env`` set. The agent still loads the person's own configuration, which the
+    client never writes. An agent that loads a part from no path a flag can name loads it once the agent's own
+    commands in ``register`` record the install, as ``codex plugin add`` does.
 
-    Values: ``args`` are non-empty groups of arguments, such as a flag and its value; ``env`` maps variables to
-    values. ``register`` are the agent's commands, each its arguments, that the client runs after it installs a
-    snapshot's files; each must succeed when it runs again. ``unregister`` are the commands that undo them, which
-    ``disconnect`` runs. Templates hold ``{root}`` (the install), ``{model}`` and ``{base_url}`` (the binding's),
-    and ``{token}`` (only in ``env``: a command line is visible to other processes).
+    Values: ``args`` are non-empty groups of arguments, such as a flag and its value; ``converted_args`` are
+    additional non-empty groups of arguments appended after ``args`` only when the model binding has
+    ``converted=True`` (for example turning off a provider-run tool that a converted dialect cannot run);
+    ``env`` maps variables to values. ``register`` are the agent's commands, each its arguments, that the client
+    runs after it installs a snapshot's files; each must succeed when it runs again. ``unregister`` are the
+    commands that undo them, which ``disconnect`` runs. Templates hold ``{root}`` (the install), ``{model}``,
+    ``{base_url}`` and ``{context_window}`` (the binding's), and ``{token}`` (only in ``env``: a command line is
+    visible to other processes).
     Purpose: ``load_descriptor`` parses ``run.layer``; ``reef.harness.sync.layer_install`` fills it in.
     """
 
@@ -336,9 +340,15 @@ class AdapterLayer:
     env: Mapping[str, str] = field(default_factory=dict)
     register: tuple[tuple[str, ...], ...] = ()
     unregister: tuple[tuple[str, ...], ...] = ()
+    converted_args: tuple[tuple[str, ...], ...] = ()
 
     def __post_init__(self) -> None:
-        for name, groups in (("args", self.args), ("register", self.register), ("unregister", self.unregister)):
+        for name, groups in (
+            ("args", self.args),
+            ("converted_args", self.converted_args),
+            ("register", self.register),
+            ("unregister", self.unregister),
+        ):
             if any(not group or not all(isinstance(arg, str) for arg in group) for group in groups):
                 raise DescriptorError(f"layer {name} must be non-empty groups of strings")
             if any("{token}" in arg for group in groups for arg in group):
