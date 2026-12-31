@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import and_, delete, func, insert, literal, or_, select, update
 from sqlalchemy.engine import RowMapping
 
 from reef.core.records_types import RecordLoss
@@ -13,7 +13,8 @@ from reef.core.work.data import check_owner
 from reef.storage.data.record_retention import RecordRetentionStore
 from reef.storage.sql.data.compaction import SegmentCompaction
 from reef.storage.sql.data.database import SQLDataDatabase
-from reef.storage.sql.data.schema import node_of_scenario_call
+from reef.storage.sql.data.deletes import ItemDeletes
+from reef.storage.sql.data.schema import item_is_inference, node_of_scenario_call
 from reef.storage.sql.data.trajectory_nodes import EvictionSizes
 from reef.storage.sql.data.uses import scenarios_of
 
@@ -24,27 +25,31 @@ PRUNE_PAGE_SIZE = 256
 class RecordRetention(RecordRetentionStore):
     """The retention of the record items of a data store.
 
-    Values: ``database`` is the data store's database. ``data_record_loss`` has the ``RecordLoss`` of each origin
-    scenario of an owner whose record items ``prune`` deleted.
+    Values: ``database`` is the data store's database; ``item_deletes`` purges soft-deleted inference records before
+    live eviction when no ``ItemLifecycle`` owns them, and exposes ``lifecycle`` when one does; ``archive`` is ``True``
+    after ``use_segment_archive`` selects non-destructive archiving to segments instead of deletion, else ``False``.
+    ``data_record_loss`` has the ``RecordLoss`` of each origin scenario of an owner whose live record items ``prune``
+    deleted.
 
     Purpose: it is the ``RecordRetentionStore`` of ``SQLDataStore`` (``DataStore.record_retention``).
     """
 
-    def __init__(self, database: SQLDataDatabase) -> None:
+    def __init__(self, database: SQLDataDatabase, item_deletes: ItemDeletes) -> None:
         self.database = database
+        self.item_deletes = item_deletes
         self.archive = False
 
     def use_segment_archive(self) -> None:
         self.archive = True
 
-    def prune(self, max_bytes: int) -> int:
-        if self.archive:
-            SegmentCompaction(self.database).archive_records(max_bytes)
-            return 0
+    def held_bytes(self) -> int:
+        """The inference row bytes in ``data_item`` plus all scenario-call node bytes in ``data_record_node``.
+
+        An evaluation call is not pruned, so neither its row nor its node counts. Its node is in a scope of its own
+        (``record_link_scope``), so no node of an inference record needs it. Both counts read the rows of a partial
+        index (``data_item_of_inference``, ``data_record_node_scenario_bytes``).
+        """
         items, nodes = self.database.items_table, self.database.nodes_table
-        # An evaluation call is not pruned, so neither its row nor its node counts. Its node is in a scope of its own
-        # (``record_link_scope``), so no node of an inference record needs it. Both counts read the rows of a partial
-        # index (``data_item_of_inference``, ``data_record_node_scenario_bytes``).
         with self.database.transaction(read_only=True) as connection:
             held = connection.execute(
                 select(
@@ -56,8 +61,130 @@ class RecordRetention(RecordRetentionStore):
             held += connection.execute(
                 select(func.coalesce(func.sum(nodes.c.body_bytes), 0)).where(node_of_scenario_call(nodes))
             ).scalar_one()
-        excess = int(held) - max_bytes
+        return int(held)
+
+    def purge_deleted_records(self, excess: int, max_bytes: int) -> None:
+        """Purge the oldest soft-deleted inference records until ``excess`` is cleared or none remain."""
+        deleted, nodes = self.database.deleted_table, self.database.nodes_table
+        eligible = (
+            item_is_inference(deleted, sqlite=self.database.sqlite),
+            deleted.c.message_field.is_not(None),
+        )
         sizes = EvictionSizes(nodes, ("owner",))
+        after: tuple[float, int] | None = None
+        while excess > 0:
+            conditions = list(eligible)
+            if after is not None:
+                after_time, after_sequence = after
+                conditions.append(
+                    or_(
+                        deleted.c.deleted_at > after_time,
+                        and_(deleted.c.deleted_at == after_time, deleted.c.sequence > after_sequence),
+                    )
+                )
+            with self.database.transaction(read_only=True) as connection:
+                page = (
+                    connection.execute(
+                        select(
+                            deleted.c.sequence,
+                            deleted.c.owner,
+                            deleted.c.item_id,
+                            deleted.c.message_field,
+                            deleted.c.metadata_json,
+                            deleted.c.deleted_at,
+                            literal(0).label("body_bytes"),
+                        )
+                        .where(*conditions)
+                        .order_by(deleted.c.deleted_at, deleted.c.sequence)
+                        .limit(PRUNE_PAGE_SIZE)
+                    )
+                    .mappings()
+                    .all()
+                )
+                sizes.read(connection, page)
+            if not page:
+                break
+            chosen: list[RowMapping] = []
+            for row in page:
+                chosen.append(row)
+                excess -= sizes.count(row)
+                if excess <= 0:
+                    break
+            last = chosen[-1]
+            after = (float(last["deleted_at"]), int(last["sequence"]))
+            by_owner: dict[str, list[RowMapping]] = {}
+            for row in chosen:
+                by_owner.setdefault(row["owner"], []).append(row)
+            purged = 0
+            for owner, rows in by_owner.items():
+                with self.database.transaction() as connection:
+                    self.database.lock_scenarios(
+                        connection, owner, scenarios_of(json.loads(row["metadata_json"]) for row in rows)
+                    )
+                    purged += self.item_deletes.purge_rows(connection, owner, rows)
+            if excess <= 0:
+                if purged < len(chosen):
+                    # A concurrent restore or purge took a row before ours; recheck actual bytes before stopping.
+                    excess = self.held_bytes() - max_bytes
+                else:
+                    break
+
+    def deleted_node_bytes(self, sizes: EvictionSizes) -> int:
+        """Return scenario-call node bytes held only by inactive inference records, keeping their counts in ``sizes``
+        so live eviction does not over-evict around shared ancestors."""
+        deleted = self.database.deleted_table
+        freed = 0
+        after = 0
+        with self.database.transaction(read_only=True) as connection:
+            while True:
+                page = (
+                    connection.execute(
+                        select(
+                            deleted.c.sequence,
+                            deleted.c.owner,
+                            deleted.c.message_field,
+                            literal(0).label("body_bytes"),
+                        )
+                        .where(
+                            item_is_inference(deleted, sqlite=self.database.sqlite),
+                            deleted.c.message_field.is_not(None),
+                            deleted.c.sequence > after,
+                        )
+                        .order_by(deleted.c.sequence)
+                        .limit(PRUNE_PAGE_SIZE)
+                    )
+                    .mappings()
+                    .all()
+                )
+                if not page:
+                    break
+                sizes.read(connection, page)
+                for row in page:
+                    freed += sizes.count(row)
+                after = int(page[-1]["sequence"])
+        return freed
+
+    def prune(self, max_bytes: int) -> int:
+        if self.archive:
+            SegmentCompaction(self.database).archive_records(max_bytes)
+            return 0
+        items, nodes = self.database.items_table, self.database.nodes_table
+        excess = self.held_bytes() - max_bytes
+        if excess <= 0:
+            return 0
+        if self.item_deletes.lifecycle is None:
+            self.purge_deleted_records(excess, max_bytes)
+            excess = self.held_bytes() - max_bytes
+            if excess <= 0:
+                return 0
+            sizes = EvictionSizes(nodes, ("owner",))
+        else:
+            # The deployment owns inactive rows in ``data_deleted_item``: never purge them, and exclude nodes only
+            # they retain from live eviction.
+            sizes = EvictionSizes(nodes, ("owner",))
+            excess -= self.deleted_node_bytes(sizes)
+            if excess <= 0:
+                return 0
         evicted, after = 0, 0
         while excess > 0:
             with self.database.transaction(read_only=True) as connection:
