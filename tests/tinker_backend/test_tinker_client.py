@@ -1319,11 +1319,12 @@ def test_kl_client_does_not_cache_a_failed_base_client_future(client, monkeypatc
 @pytest.mark.parametrize("fail_first", [False, True])
 def test_sampler_serializes_concurrent_base_client_initialization(client, sampler, monkeypatch, fail_first):
     entered = threading.Event()
-    second_started = threading.Event()
+    both_entered = threading.Event()
     release = threading.Event()
     error = APIStatusError("billing issue", status_code=402)
     count_lock = threading.Lock()
     attempts = 0
+    waiters = 0
     results: dict[str, object] = {}
     errors: dict[str, BaseException] = {}
 
@@ -1333,7 +1334,12 @@ def test_sampler_serializes_concurrent_base_client_initialization(client, sample
             self.fail = fail
 
         def result(self, timeout=None):
-            entered.set()
+            nonlocal waiters
+            with count_lock:
+                waiters += 1
+                entered.set()
+                if waiters == 2:
+                    both_entered.set()
             assert release.wait(timeout=5)
             if self.fail:
                 raise error
@@ -1350,8 +1356,6 @@ def test_sampler_serializes_concurrent_base_client_initialization(client, sample
         return self.sampler
 
     def run(name: str) -> None:
-        if name == "second":
-            second_started.set()
         try:
             results[name] = sampler.base_sampler()
         except BaseException as exc:
@@ -1365,8 +1369,7 @@ def test_sampler_serializes_concurrent_base_client_initialization(client, sample
     try:
         assert entered.wait(timeout=5)
         second.start()
-        assert second_started.wait(timeout=5)
-        threading.Event().wait(0.05)
+        assert both_entered.wait(timeout=5)
         assert attempts == 1
         assert sampler.pending_base_client is not None
     finally:
@@ -1859,6 +1862,43 @@ def test_warm_sampler_retries_base_client_creation_timeout_without_duplicate_ses
     assert sampler.pending_base_client is None
     assert sampler.base_client is replacement
     assert [event for event in client._sdk.events if event[0] == "sample"] != []
+
+
+@pytest.mark.unit
+def test_sampler_unwraps_tinker_error_cause_from_sample_value_error(client, sampler, monkeypatch):
+    cause = APIStatusError("unauthorized", status_code=401)
+    wrapped = ValueError("poll failed")
+    wrapped.__cause__ = cause
+
+    def fail_wrapped(*, prompt, num_samples, sampling_params, topk_sample_logprobs):
+        return FailingCloseFuture(wrapped)
+
+    monkeypatch.setattr(sampler.base_client, "sample", fail_wrapped)
+    with pytest.raises(UpstreamStatusError, match="unauthorized") as exc_info:
+        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert exc_info.value.status == 401
+    assert exc_info.value.__cause__ is wrapped
+
+    plain = ValueError("other")
+
+    def fail_plain(*, prompt, num_samples, sampling_params, topk_sample_logprobs):
+        return FailingCloseFuture(plain)
+
+    monkeypatch.setattr(sampler.base_client, "sample", fail_plain)
+    with pytest.raises(ValueError, match=r"^other$") as plain_exc:
+        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert plain_exc.value is plain
+
+    other_wrapped = ValueError("other cause")
+    other_wrapped.__cause__ = RuntimeError("not tinker")
+
+    def fail_other_wrapped(*, prompt, num_samples, sampling_params, topk_sample_logprobs):
+        return FailingCloseFuture(other_wrapped)
+
+    monkeypatch.setattr(sampler.base_client, "sample", fail_other_wrapped)
+    with pytest.raises(ValueError, match=r"^other cause$") as other_exc:
+        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert other_exc.value is other_wrapped
 
 
 @pytest.mark.unit

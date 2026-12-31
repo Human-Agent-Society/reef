@@ -308,6 +308,11 @@ class TinkerSDKSampler(TinkerSampler):
                 raise upstream_error_from_tinker(exc) from exc
             except (self._sdk.TinkerError, *retryable_tinker_errors()) as exc:
                 raise upstream_error_from_tinker(exc) from exc
+            except ValueError as exc:
+                # The SDK wraps a status error from polling the result in a ValueError.
+                if isinstance(exc.__cause__, self._sdk.TinkerError):
+                    raise upstream_error_from_tinker(exc.__cause__) from exc
+                raise
         if len(result.sequences) != 1:
             raise ValueError("Tinker returned an unexpected number of sequences")
         sequence = result.sequences[0]
