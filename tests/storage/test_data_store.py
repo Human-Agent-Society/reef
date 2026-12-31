@@ -5848,6 +5848,101 @@ def test_pruning_with_lifecycle_stops_after_external_postgres_delete(postgres_co
         check_external_delete_stops_lifecycle_prune(store, other, monkeypatch)
 
 
+def test_pruning_with_lifecycle_observes_delete_committed_during_data_version(tmp_path, monkeypatch):
+    from reef.storage.data.deleted_items import ItemLifecycle
+    from reef.storage.sql.data import retention as retention_module
+
+    monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
+
+        class Policy(ItemLifecycle):
+            """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
+
+            def archive(self, owner, item_ids):
+                return store.deactivate_many(owner, item_ids)
+
+            def purge_at(self, item):
+                return None
+
+        parent, (first, second, third, fourth) = shared_parent_and_children(4, "p" * 4000)
+        unrelated = inference_record("unrelated", "u" * 2000)
+        store.create("acme", [parent, first, second, third, fourth, unrelated])
+        store.deleted_items.lifecycle = Policy()
+        store.deleted_items.lifecycle.archive("acme", [parent.item_id])
+
+        with store.transaction(read_only=True) as connection:
+            items, deleted, nodes = store.items_table, store.deleted_table, store.nodes_table
+            parent_node_bytes = int(
+                connection.execute(
+                    select(nodes.c.body_bytes)
+                    .join(deleted, deleted.c.sequence == nodes.c.node_sequence)
+                    .where(deleted.c.item_id == parent.item_id)
+                ).scalar_one()
+            )
+            sizes_by_id = {
+                row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
+                for row in connection.execute(
+                    select(
+                        items.c.item_id,
+                        func.length(items.c.content_json).label("row_bytes"),
+                        nodes.c.body_bytes.label("node_bytes"),
+                    ).join(nodes, nodes.c.node_sequence == items.c.sequence)
+                ).mappings()
+            }
+
+        max_bytes = parent_node_bytes + sum(sizes_by_id[item.item_id] for item in (second, third, fourth))
+        original_held_bytes = store.record_retention.held_bytes
+        held_bytes_calls = 0
+
+        def spy_held_bytes(*args, **kwargs):
+            nonlocal held_bytes_calls
+            held_bytes_calls += 1
+            return original_held_bytes(*args, **kwargs)
+
+        original_data_version = store.data_version
+        data_version_calls = 0
+        deleted_during_wait = False
+        generation_before = store.delete_generation
+        version_before: int | None = None
+        version_after: int | None = None
+
+        def delete_inside_data_version():
+            nonlocal data_version_calls, deleted_during_wait, version_before, version_after
+            data_version_calls += 1
+            if data_version_calls == 2:
+                # Commit a same-process delete while pruning is in ``data_version()`` on page 2 (after ``first`` was
+                # evicted and ``parent`` entered ``touched_shared``). The same connection's commit leaves SQLite's
+                # ``PRAGMA data_version`` unchanged, so only reading ``delete_generation`` after ``data_version()``
+                # catches it before selecting ``second``.
+                version_before = original_data_version()
+                assert store.delete("acme", unrelated.item_id) is True
+                deleted_during_wait = True
+                version_after = original_data_version()
+                return version_after
+            return original_data_version()
+
+        monkeypatch.setattr(store.record_retention, "held_bytes", spy_held_bytes)
+        monkeypatch.setattr(store, "data_version", delete_inside_data_version)
+
+        evicted = store.record_retention.prune(max_bytes)
+
+        assert data_version_calls == 2
+        assert deleted_during_wait is True
+        assert version_after == version_before
+        assert store.delete_generation == generation_before + 1
+        assert evicted == 1
+        assert held_bytes_calls == 2
+        assert store.record_retention.held_bytes() == max_bytes
+        assert store.read("acme", unrelated.item_id) is None
+        assert store.read_reference("acme", parent.item_id).content == parent.content
+        assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [
+            second.item_id,
+            third.item_id,
+            fourth.item_id,
+        ]
+
+
 def test_pruning_with_lifecycle_stops_after_concurrent_delete_without_shared_parent(store, monkeypatch):
     from reef.storage.data.deleted_items import ItemLifecycle
     from reef.storage.sql.data import retention as retention_module

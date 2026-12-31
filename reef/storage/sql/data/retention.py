@@ -288,6 +288,8 @@ class RecordRetention(RecordRetentionStore):
             SegmentCompaction(self.database).archive_records(max_bytes)
             return 0
         items, nodes = self.database.items_table, self.database.nodes_table
+        # Capture ``delete_generation`` before ``data_version()`` initially: a same-process delete completing during
+        # ``data_version()`` only triggers one conservative extra recheck before the second page.
         seen_delete_generation = self.database.delete_generation
         seen_data_version = self.database.data_version()
         excess = self.held_bytes() - max_bytes
@@ -312,8 +314,11 @@ class RecordRetention(RecordRetentionStore):
         evicted, after, page_index = 0, 0, 0
         while excess > 0:
             if self.item_deletes.lifecycle is not None and page_index > 0:
-                current_delete_generation = self.database.delete_generation
+                # Read ``data_version()`` before ``delete_generation`` so a same-process delete that commits while
+                # ``data_version()`` waits on ``self.lock`` (without changing ``PRAGMA data_version``) is observed
+                # before this page selects rows.
                 current_data_version = self.database.data_version()
+                current_delete_generation = self.database.delete_generation
                 # ``delete_generation`` catches in-process deletes/purges after commit, and ``data_version`` catches
                 # writes by other SQLite connections to the same file. Backends without an external-commit counter
                 # (PostgreSQL) still recheck ``held_bytes`` whenever ``touched_shared`` is non-empty, matching the
