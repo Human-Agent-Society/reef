@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
+import stat
 import tarfile
 import tempfile
 import uuid
@@ -60,6 +62,7 @@ from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue
 from reef.storage.data.items import ItemNotFoundError, StoredItem
 from reef.storage.data.queries import ItemFilter
+from reef.storage.durable_files import fsync_dir
 
 #: The files of trajectories that an import reads at the root of its URI: JSON Lines, and gzip JSON Lines.
 TRAJECTORY_FILE_SUFFIXES = (".jsonl", ".jsonl.gz")
@@ -69,6 +72,8 @@ MAX_IMPORT_BATCH_CHARACTERS = 32 * 1024 * 1024
 #: The items of an export by ID that ``run_export`` reads at a time. It holds them, and the item that it wrote last.
 #: Each item holds its whole content, so the items of a full request can be larger than the memory of the worker.
 EXPORT_READ_ITEMS = 16
+#: Global PAX header storing the export work item ID so retries recognize their own completed archive.
+EXPORT_HEADER = "REEF.export"
 
 
 def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
@@ -211,8 +216,14 @@ def trajectory_file_lines(path: Path) -> Iterator[str]:
         raise ValueError(f"{path.name} is not UTF-8 text or not complete gzip: {exc}") from exc
 
 
-def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportRequest) -> ExportResult:
-    """Write the items that ``request`` selects to a tar.gz at ``request.uri``; return what it wrote."""
+def run_export(
+    data: DataAccess, writers: ArchiveWriters, request: DataExportRequest, *, export_id: str | None = None
+) -> ExportResult:
+    """Write the items that ``request`` selects to a tar.gz at ``request.uri``; return what it wrote.
+
+    When ``export_id`` is non-empty, store it in the archive's ``REEF.export`` PAX header so a retry can recognize
+    its own completed archive without clobbering another export or an unrelated file.
+    """
     store = data.require_store()
     owner = request.owner
 
@@ -242,7 +253,11 @@ def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportReq
     with tempfile.TemporaryDirectory(prefix="reef-data-export-") as work:
         archive = Path(work) / "export.tar.gz"
         lines: list[str] = []
-        with tarfile.open(archive, "w:gz") as tar:
+        with (
+            tarfile.open(archive, "w:gz", format=tarfile.PAX_FORMAT, pax_headers={EXPORT_HEADER: export_id})
+            if export_id
+            else tarfile.open(archive, "w:gz")
+        ) as tar:
             for index, item in enumerate(selected_items()):
                 if item.kind == "task":
                     path = f"items/{index}"
@@ -311,8 +326,38 @@ class ArchiveWriter(ABC):
         """Write the file ``archive`` at ``uri``; ``ValueError`` for a URI that it cannot write."""
 
 
+def export_archive_id(path: Path) -> str | None:
+    """Return the non-empty ``REEF.export`` PAX header of the complete tar.gz regular file at ``path``, or None."""
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        with gzip.open(path, "rb") as raw, tarfile.open(fileobj=raw, mode="r:") as tar:
+            export_id = tar.pax_headers.get(EXPORT_HEADER)
+            if not export_id:
+                return None
+            # Stream through every member and drain the gzip trailer so truncated files never match.
+            for member in tar:
+                if member.isfile():
+                    extracted = tar.extractfile(member)
+                    if extracted is not None:
+                        with extracted:
+                            while extracted.read(1024 * 1024):
+                                pass
+            while raw.read(1024 * 1024):
+                pass
+    except (OSError, EOFError, zlib.error, tarfile.TarError):
+        return None
+    return export_id
+
+
 class FileWriter(ArchiveWriter):
-    """Writes ``file:///path``: a new file on the service's file system. It never replaces an existing file."""
+    """Writes ``file:///path``: a new file on the service's file system. It never replaces an existing file.
+
+    Stages the archive in ``target.parent``, fsyncs it, and publishes it with ``os.link`` so a failed write leaves no
+    partial target behind. If ``target`` already exists, it succeeds only when both archives are complete tar.gz
+    files carrying the same non-empty ``REEF.export`` PAX header (a retry after a worker stopped before reporting
+    its result).
+    """
 
     @property
     def schemes(self) -> tuple[str, ...]:
@@ -322,9 +367,35 @@ class FileWriter(ArchiveWriter):
         target = Path(unquote(uri.removeprefix("file://"), errors="surrogateescape"))
         if not target.is_absolute() or not target.parent.is_dir():
             raise ValueError(f"{uri} does not name a file in an existing absolute directory")
-        with archive.open("rb") as source, target.open("xb") as written:
-            while chunk := source.read(1024 * 1024):
-                written.write(chunk)
+        temporary: Path | None = None
+        try:
+            with (
+                archive.open("rb") as source,
+                tempfile.NamedTemporaryFile(
+                    "wb",
+                    dir=target.parent,
+                    prefix=f".{target.name[:64].lstrip('.')}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as written,
+            ):
+                temporary = Path(written.name)
+                while chunk := source.read(1024 * 1024):
+                    written.write(chunk)
+                written.flush()
+                os.fsync(written.fileno())
+            try:
+                os.link(temporary, target)
+            except FileExistsError:
+                expected = export_archive_id(temporary)
+                if expected is not None and export_archive_id(target) == expected:
+                    fsync_dir(target.parent)
+                    return
+                raise
+            fsync_dir(target.parent)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
 
 class S3Writer(ArchiveWriter):

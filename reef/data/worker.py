@@ -175,7 +175,7 @@ class DataExport(DataJob):
         self.writers = writers
 
     def run(self, item: WorkItem) -> ExportResult:
-        return run_export(self.data, self.writers, DATA_EXPORT_KIND_CONTRACT.payload_of(item))
+        return run_export(self.data, self.writers, DATA_EXPORT_KIND_CONTRACT.payload_of(item), export_id=item.id)
 
 
 class DataWorker(QueueWorker):
