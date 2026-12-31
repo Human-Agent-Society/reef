@@ -349,12 +349,11 @@ class RecordRetention(RecordRetentionStore):
         metadata = {row["item_id"]: json.loads(row["metadata_json"]) for row, _ in rows}
         with self.database.transaction() as connection:
             self.database.lock_scenarios(connection, owner, scenarios_of(metadata.values()))
-            present = set(
-                connection.execute(
-                    select(items.c.item_id).where(items.c.owner == owner, items.c.item_id.in_(list(metadata)))
-                ).scalars()
-            )
-            kept = [(row, size) for row, size in rows if row["item_id"] in present]
+            # A new item can reuse a scanned ID. Lock in the same order as ItemDeletes.delete_rows and
+            # release nodes, remove uses and charge losses only for the sequences the scan actually sized.
+            locked = self.database.rows(connection, owner, list(metadata), lock=True, content=False)
+            present = {row["sequence"] for row in locked.values()}
+            kept = [(row, size) for row, size in rows if row["sequence"] in present]
             if not kept:
                 return 0
             ids = [row["item_id"] for row, _ in kept]
