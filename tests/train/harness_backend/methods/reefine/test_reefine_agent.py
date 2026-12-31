@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -717,11 +718,34 @@ def test_agent_run_trial_rechecks_budget_after_workspace_lock(tmp_path: Path, up
     assert run.trials == 0
 
 
+def node_supports_native_typescript(node: str) -> tuple[bool, str]:
+    """Whether ``node`` loads ``.ts`` files without flags (Node.js 22.18.0+ or 23.6.0+)."""
+    probe = subprocess.run(
+        [node, "--version"],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    version = probe.stdout.strip()
+    if probe.returncode != 0:
+        return False, version or f"exit {probe.returncode}"
+    match = re.match(r"v?(\d+)\.(\d+)\.(\d+)", version)
+    if match is None:
+        return False, version
+    major, minor = int(match.group(1)), int(match.group(2))
+    supported = (major == 22 and minor >= 18) or (major == 23 and minor >= 6) or major >= 24
+    return supported, version
+
+
 def run_agent_tools_script(tmp_path: Path, base_url: str, script: str, *, timeout: float = 30.0) -> dict:
     """Load ``agent_tools.ts`` in Node against ``base_url`` and return the JSON line printed by ``script``."""
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed")
+    supported, version = node_supports_native_typescript(node)
+    if not supported:
+        pytest.skip(f"node {version} cannot natively load .ts files; Node.js 22.18.0 (or 23.6.0) or newer is required")
     root = tmp_path / "agent_tools_node"
     typebox = root / "node_modules" / "typebox"
     typebox.mkdir(parents=True)
@@ -898,3 +922,30 @@ def test_agent_tools_aborts_in_flight_request_with_signal(tmp_path: Path, upstre
     assert output["elapsed_ms"] < 3000
     assert output["name"] == "AbortError"
     assert output["code"] == "ABORT_ERR"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("v20.19.0", False),
+        ("v22.17.1", False),
+        ("v22.18.0", True),
+        ("v23.5.0", False),
+        ("v23.6.0", True),
+        ("v24.0.0", True),
+        ("v25.1.0", True),
+        ("unknown", False),
+    ],
+)
+def test_node_helper_skips_when_node_cannot_load_typescript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, expected: bool
+) -> None:
+    fake_node = tmp_path / "node"
+    fake_node.write_text(f"#!/bin/sh\necho {version}\n", encoding="utf-8")
+    fake_node.chmod(0o755)
+    assert node_supports_native_typescript(str(fake_node)) == (expected, version)
+    if not expected:
+        monkeypatch.setattr(shutil, "which", lambda name: str(fake_node) if name == "node" else None)
+        with pytest.raises(pytest.skip.Exception, match=r"Node\.js 22\.18\.0"):
+            run_agent_tools_script(tmp_path, "http://127.0.0.1:9", "console.log('{}')")
