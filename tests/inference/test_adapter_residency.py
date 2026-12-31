@@ -377,3 +377,25 @@ def test_a_failed_eviction_reports_the_engine_error_then_recovers_in_place(peers
     assert current(manager, "math") == "v3"
     assert engine.resident == protected | {active, new}
     assert engine.unloaded == [old]
+
+
+# Fixes: cbc7f725b
+@given(st.integers(1, 8), st.integers(0, 99), st.booleans())
+def test_a_released_scenario_cannot_keep_a_slot_or_evict_its_peers(capacity, chosen, failure):
+    engine = FakeEngine()
+    manager = AdapterResidencyManager(capacity=capacity)
+    peers = {f"s{i}": manager.activate(f"s{i}", "v1", engine, files=FILES) for i in range(capacity)}
+    scenario = f"s{chosen % capacity}"
+    retired = peers.pop(scenario)
+    if failure:
+        engine.fail_unload.add(retired)
+    result = manager.release(retired, engine)
+    assert (result is not None) == failure
+    assert current(manager, scenario) is None
+    assert manager.status()["protected"] == len(peers)
+    assert manager.status()["leaked"] == int(failure)
+    engine.fail_unload.clear()
+    replacement = manager.activate("next", "v1", engine, files=FILES)
+    assert engine.unloaded == [retired]
+    assert engine.resident == set(peers.values()) | {replacement}
+    assert all(current(manager, name) == "v1" for name in peers)

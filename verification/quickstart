@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Exercise the actual CLI and both documented quickstarts with a loopback model provider.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+output=$(realpath -m "${1:?pass a new output directory}")
+mkdir "$output"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null NO_PROXY=127.0.0.1,localhost
+python -m reef.cli --version | tee "$output/version.txt"
+python -m pytest -vv -s -n 0 -o junit_family=legacy -o tmp_path_retention_policy=none --junitxml="$output/quickstart.xml" \
+    tests/deploy/test_provider_startup.py::test_provider_cli_serves_feedback_and_the_readme_quickstart_without_yaml_or_gpu_imports \
+    2>&1 | tee "$output/pytest.log"
+python - "$output" <<'PY'
+import json
+import sys
+from pathlib import Path
+from xml.etree import ElementTree
+root = Path(sys.argv[1])
+case, = ElementTree.parse(root / "quickstart.xml").findall(".//testcase")
+if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
+    raise SystemExit("Quickstart did not pass")
+proof = {p.get("name"): json.loads(p.get("value")) for p in case.findall("properties/property") if p.get("name", "").startswith("reef_")}
+if not {"reef_call", "reef_records"} <= proof.keys():
+    raise SystemExit("Missing quickstart output")
+(root / "result.json").write_text(json.dumps(proof, indent=2) + "\n")
+PY

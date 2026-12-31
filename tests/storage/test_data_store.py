@@ -310,30 +310,47 @@ def test_a_replacement_deletes_only_the_rows_that_it_checked(open_durable_store,
         assert (other.read("acme", "new") is not None) == isinstance(writer, SQLiteDataStore)
 
 
+def assert_sqlite_writer_excluded(store):
+    with closing(sqlite3.connect(store.engine.url.database, timeout=0)) as competing:
+        with pytest.raises(sqlite3.OperationalError) as locked:
+            competing.execute("BEGIN IMMEDIATE")
+        assert locked.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+
+
 @pytest.mark.parametrize("bulk", [False, True])
 def test_a_delete_reports_an_item_that_another_write_replaced(open_durable_store, monkeypatch, bulk):
     with closing(open_durable_store()) as writer, closing(open_durable_store()) as other:
-        if isinstance(writer, SQLiteDataStore):
-            pytest.skip("SQLite runs one write transaction at a time")
+        sqlite = isinstance(writer, SQLiteDataStore)
         writer.create("acme", [trajectory("a"), trajectory("b")])
         deletes = writer.item_writes.item_deletes
         delete_rows = deletes.delete_rows
 
         def delete_after_successor(connection, owner, rows, *, permanent=False):
             monkeypatch.undo()
-            other.delete("acme", "a")
-            other.create("acme", [trajectory("a", "successor")])
+            if sqlite:
+                # BEGIN IMMEDIATE excludes a competing writer between selection and deletion.
+                assert_sqlite_writer_excluded(other)
+            else:
+                other.delete("acme", "a")
+                other.create("acme", [trajectory("a", "successor")])
             return delete_rows(connection, owner, rows, permanent=permanent)
 
         monkeypatch.setattr(deletes, "delete_rows", delete_after_successor)
-        if bulk:
+        if sqlite:
+            if bulk:
+                assert len(writer.delete_many("acme", ["a", "b"])) == 2
+            else:
+                assert writer.delete("acme", "a")
+            # Only after commit can the competing writer publish its successor.
+            other.create("acme", [trajectory("a", "successor")])
+        elif bulk:
             with pytest.raises(ItemNotFoundError, match="replaced item 'a'"):
                 writer.delete_many("acme", ["a", "b"])
         else:
             assert writer.delete("acme", "a") is False
         # The successor stays, and a refused request deletes nothing.
         assert other.read("acme", "a").content["steps"][0]["message"] == "successor"
-        assert other.read("acme", "b") is not None
+        assert (other.read("acme", "b") is None) == (sqlite and bulk)
 
 
 def test_concurrent_deletes_of_the_same_items_both_end(open_durable_store):
@@ -5465,8 +5482,43 @@ def test_overlapping_purge_restore_and_delete_keep_live_nodes_readable(open_dura
     first, second, third = calls(1, 2, 3)
     with closing(open_durable_store()) as store:
         if isinstance(store, SQLiteDataStore):
-            pytest.skip("SQLite serializes write transactions")
-        check_overlapping_purge_restore_and_delete(store, monkeypatch, first, second, third)
+            with closing(open_durable_store()) as other:
+                check_serialized_purge_and_restore(store, other, monkeypatch, first, second, third)
+        else:
+            check_overlapping_purge_restore_and_delete(store, monkeypatch, first, second, third)
+
+
+def check_serialized_purge_and_restore(store, other, monkeypatch, first, second, third):
+    # SQLite excludes a second writer already at the first read of the deleted item. Exercise both commit orders.
+    lock = store.lock_scenarios
+
+    def check_write_lock(*args, **kwargs):
+        assert_sqlite_writer_excluded(other)
+        return lock(*args, **kwargs)
+
+    store.create("acme", [first, second, third])
+    for restore_first in (True, False):
+        assert store.delete("acme", first.item_id)
+        with monkeypatch.context() as patch:
+            probe = Mock(side_effect=check_write_lock)
+            patch.setattr(store, "lock_scenarios", probe)
+            if restore_first:
+                store.deleted_items.restore("acme", [first.item_id])
+            else:
+                assert store.deleted_items.purge("acme", first.item_id)
+            probe.assert_called()
+        if restore_first:
+            assert not other.deleted_items.purge("acme", first.item_id)
+            assert other.read("acme", first.item_id).content == first.content
+            assert node_counts(other) == (3, 5)
+        else:
+            with pytest.raises(ItemNotFoundError):
+                other.deleted_items.restore("acme", [first.item_id])
+            assert node_counts(other) == (3, 4)
+        assert [other.read("acme", item.item_id).content for item in (second, third)] == [
+            second.content,
+            third.content,
+        ]
 
 
 def check_overlapping_purge_restore_and_delete(store, monkeypatch, first, second, third):
@@ -5728,3 +5780,75 @@ def test_concurrent_registration_and_reuse_defeat_a_stale_job_expiry_scan(cutoff
             patch.setattr(uses, "unused_since", refresh_after_scan)
             assert first.job_directories.delete_unused(cutoff) == 0
             assert opened[0].read() == job
+
+
+# Fixes: 650260b9a
+@settings(max_examples=10, deadline=None)
+@given(st.text("é数学猫δab", min_size=1, max_size=9))
+def test_restoring_after_archive_cannot_resurrect_a_unicode_scenario(suffix):
+    name = "数" + suffix
+    peer = name + "b"
+    with (
+        TemporaryDirectory() as root,
+        closing(LocalTaskFileStore(Path(root))) as files,
+        closing(SQLiteDataStore(None, files)) as database,
+    ):
+        database.create("acme", [trajectory("t", scenarios={name: "train", peer: "train"})])
+        database.delete("acme", "t")
+        database.delete_scenario("acme", name)
+        database.deleted_items.restore("acme", ["t"])
+        assert uses_of(database, name, kind="trajectory") == []
+        assert uses_of(database, peer, kind="trajectory") == [("t", "train", None)]
+
+
+# Fixes: cb7a75598
+@settings(max_examples=8, deadline=None)
+@given(st.integers(1, 5), st.integers(1, 4), st.sampled_from(["a", "猫", "🎯"]))
+def test_prune_can_reclaim_deleted_nodes_without_losing_older_live_rows(removed, kept, character):
+    with (
+        TemporaryDirectory() as root,
+        closing(LocalTaskFileStore(Path(root))) as files,
+        closing(SQLiteDataStore(None, files)) as database,
+    ):
+        live = [inference_record(f"keep-{i}", character * 128) for i in range(kept)]
+        database.create("acme", live)
+        cap = held_record_bytes(database)
+        expired = [inference_record(f"drop-{i}", character * 256) for i in range(removed)]
+        database.create("acme", expired)
+        database.delete_many("acme", [item.item_id for item in expired])
+        assert held_record_bytes(database) > cap
+        assert database.record_retention.prune(cap) == 0
+        assert database.deleted_items.page("acme") == ()
+        assert held_record_bytes(database) == cap
+        assert [database.read("acme", item.item_id).content for item in live] == [item.content for item in live]
+        assert database.record_retention.loss("acme", "coding") == RecordLoss()
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.integers(0, 4), st.integers(1, 4), st.integers(0, 3), st.sampled_from(["a", "海", "🦀"]))
+@example(0, 1, 0, "a")
+@example(1, 2, 1, "海")
+def test_pruning_charges_a_shared_parent_only_when_its_last_child_leaves(first, second, kept, character):
+    parent, children = shared_parent_and_children(first + second + kept, character * 128)
+    with closing(LocalTaskFileStore()) as files, closing(SQLiteDataStore(None, files)) as store:
+        store.create("acme", [parent, *children])
+        retention = store.record_retention
+        before = retention.held_bytes()
+        nodes, items = store.nodes_table, store.items_table
+        with store.transaction(read_only=True) as connection:
+            # The parent row can go immediately. Its node must survive while any child still needs it.
+            sizes = connection.execute(
+                select(retention.item_bytes(), nodes.c.body_bytes)
+                .join(nodes, items.c.sequence == nodes.c.node_sequence)
+                .order_by(items.c.sequence)
+            ).all()
+        assert len(sizes) == len(children) + 1
+        for dropped, batch in ((first, 1 + first), (first + second, second)):
+            survivors = sizes[1 + dropped :]
+            cap = sum(row + node for row, node in survivors) + (sizes[0][1] if survivors else 0)
+            assert retention.prune(cap) == batch
+            assert retention.held_bytes() == cap
+            assert retention.loss("acme", "coding").body_bytes == before - cap
+            assert node_counts(store) == (len(survivors) + bool(survivors), 2 * len(survivors))
+            for child in children[dropped:]:
+                assert store.read("acme", child.item_id).content == child.content

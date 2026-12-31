@@ -3561,3 +3561,73 @@ def test_push_snapshot_does_not_succeed_when_failed_push_flush_fails(
     assert isinstance(exc_info.value.__cause__, ArtifactPublicationError)
     assert "receive-pack reply lost after ref update" in str(exc_info.value.__cause__)
     assert run_git("--git-dir", str(remote), "rev-parse", backend.ref_name) == commit
+
+
+# Fixes: 99c523b37
+@pytest.mark.integration
+def test_git_blob_bytes_ignore_checkout_line_ending_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    backend = GitLFSRepositoryBackend(
+        "agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    workspace = backend._workspace
+    source = tmp_path / "source"
+    source.mkdir()
+
+    @settings(max_examples=6, deadline=None)
+    @given(
+        st.lists(st.sampled_from(["\n", "\r", "\r\n"]), min_size=1, max_size=10),
+        st.sampled_from(["lf", "crlf"]),
+        st.booleans(),
+    )
+    @example(["\r\n", "\n", "\r"], "lf", True)
+    @example(["\n"], "crlf", False)
+    def check(endings, rule, executable):
+        payload = "".join(f"β-{i}{end}" for i, end in enumerate(endings)).encode()
+        (source / ".gitattributes").write_text(f"*.txt text eol={rule}\n")
+        file = source / "message.txt"
+        file.write_bytes(payload)
+        file.chmod(0o755 if executable else 0o644)
+        changes, objects = workspace.file_changes(source, (".gitattributes", file.name))
+        assert not objects
+        commit = workspace.commit(changes, parent=None, message="exact text")
+        raw = subprocess.check_output(["git", "cat-file", "blob", f"{commit}:{file.name}"], cwd=workspace.clone_dir)
+        assert raw == payload
+        mode = workspace.client.git("ls-tree", commit, "--", file.name).split()[0]
+        assert mode == ("100755" if executable else "100644")
+
+    check()
+
+
+# Fixes: 99c523b37
+@pytest.mark.unit
+@settings(max_examples=20, deadline=None)
+@given(st.lists(st.booleans(), min_size=1, max_size=8), st.booleans())
+@example([True, False, True], True)
+@example([False], False)
+def test_ref_durability_orders_surviving_files_before_all_ancestor_directories(survives, packed_changed):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        packed = root / "packed-refs"
+        packed.touch()
+        files = {packed} if packed_changed else set()
+        directories = {root}
+        names = []
+        for i, present in enumerate(survives):
+            path = root / "refs" / "heads" / f"branch-{i % 2}" / str(i)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            names.append(path.relative_to(root).as_posix())
+            directories.update((path.parent, path.parents[1], path.parents[2]))
+            if present:
+                path.touch()
+                files.add(path)
+        events = []
+        patch.setattr(git_lfs_workspace, "fsync_file", events.append)
+        patch.setattr(durable_files, "fsync_dir", events.append)
+        git_lfs_workspace.fsync_local_refs(root, names, fsync_packed_refs=packed_changed)
+        assert len(events) == len(files) + len(directories)
+        assert set(events[: len(files)]) == files
+        assert set(events[len(files) :]) == directories
+        for path in directories - {root}:
+            assert events.index(path) < events.index(path.parent)
