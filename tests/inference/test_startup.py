@@ -1597,6 +1597,74 @@ def test_a_queued_early_stop_rechecks_the_owners_policy(startup, monkeypatch):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "attempts,crosses_deadline", [(3, False), (1, True)], ids=["before-deadline", "across-deadline"]
+)
+def test_failed_early_stops_leave_the_deadline_stop_its_attempts(startup, monkeypatch, attempts, crosses_deadline):
+    control, worker, runtime, _ = startup
+    runtime.handler.tracks_requests = True
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
+    monkeypatch.setitem(worker.queue.max_attempts, SERVING_QUEUE, attempts)
+    monkeypatch.setattr(worker, "first_deferral_seconds", 1.0)
+    _, served = stop_all_serving(control, worker, runtime)
+    routes = control.coordination.served_models
+    now = worker.queue.current_time()
+    stop = ScheduledStop(served, now + 4)
+    routes.schedule_stop(stop, control_lease_number=control.lifecycle.publisher.lease_number)
+    monkeypatch.setattr(worker.queue.database, "current_time", lambda: now)
+
+    def unavailable(served):
+        nonlocal now
+        if crosses_deadline:
+            now = stop.stop_after  # The first attempt fails just as the deadline arrives.
+        raise RuntimeError("the engine is unavailable")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(runtime, "stop_serving", unavailable)
+        # With three attempts, backoff puts the early calls at seconds 0, 1 and 3.
+        for _ in range(attempts):
+            assert now < stop.stop_after and worker.run_once()
+            [item] = worker.queue.items(SERVING_QUEUE, kind=STOP_SERVING_KIND)
+            assert item.state == "queued"
+            now = item.available_at
+        assert now == stop.stop_after
+        for _ in range(attempts - 1):
+            assert worker.run_once()
+    # Recover only on the last allowed attempt at the deadline.
+    assert worker.run_once() and runtime.stops == [served]
+    assert not worker.run_once() and routes.due_stops(float("inf")) == ()
+    [item] = worker.queue.items(SERVING_QUEUE, kind=STOP_SERVING_KIND)
+    assert item.state == "finished" and item.attempt_count == 2 * attempts
+
+
+@pytest.mark.unit
+def test_an_early_stop_first_taken_at_the_deadline_has_one_retry_budget(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    runtime.handler.tracks_requests = True
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
+    _, served = stop_all_serving(control, worker, runtime)
+    routes = control.coordination.served_models
+    now = worker.queue.current_time()
+    monkeypatch.setattr(worker.queue.database, "current_time", lambda: now)
+    stop = ScheduledStop(served, now + 2)
+    routes.schedule_stop(stop, control_lease_number=control.lifecycle.publisher.lease_number)
+    with monkeypatch.context() as no_take:
+        no_take.setattr(worker.queue, "take", lambda *args, **kwargs: None)
+        assert not worker.run_once()
+
+    def unavailable(served):
+        raise RuntimeError("the engine is unavailable")
+
+    monkeypatch.setattr(runtime, "stop_serving", unavailable)
+    now = stop.stop_after
+    for _ in range(3):
+        assert worker.run_once()
+    assert not worker.run_once()
+    [item] = worker.queue.items(SERVING_QUEUE, kind=STOP_SERVING_KIND)
+    assert item.state == "failed" and item.attempt_count == 3
+
+
+@pytest.mark.unit
 def test_a_round_selects_stops_of_many_endpoints_without_a_lookup_for_each(startup, monkeypatch):
     control, worker, runtime, _ = startup
     routes = control.coordination.served_models

@@ -375,8 +375,21 @@ class ServingWorker(QueueWorker):
         """Whether ``served`` can stop before its deadline now, from a fresh read of its active calls."""
         return self.can_stop_early(runtime, served) and not self.routes.has_requests(served)
 
+    def fail(
+        self, item: WorkItem, error: str, *, retryable: bool, metadata: Mapping[str, JsonValue] | None = None
+    ) -> None:
+        """Defer retryable early stops without spending the deadline's attempts."""
+        if retryable and item.kind == STOP_SERVING_KIND:
+            # An early attempt can fail after the deadline. Its claim time determines which retries it uses.
+            started = item.attempt_started_at
+            deadline = STOP_SERVING_KIND_CONTRACT.payload_of(item).stop_after
+            if started is not None and max(item.created_at, started) < deadline:
+                self.defer(item, error)
+                return
+        super().fail(item, error, retryable=retryable, metadata=metadata)
+
     def deferral_seconds(self, item: WorkItem) -> float:
-        """A policy change can defer an early stop, but never past the original deadline."""
+        """Cap the backoff for early stops at the original deadline."""
         delay = super().deferral_seconds(item)
         if item.kind != STOP_SERVING_KIND:
             return delay
