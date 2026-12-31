@@ -1597,6 +1597,66 @@ def test_a_queued_early_stop_rechecks_the_owners_policy(startup, monkeypatch):
 
 
 @pytest.mark.unit
+def test_a_round_selects_stops_of_many_endpoints_without_a_lookup_for_each(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    routes = control.coordination.served_models
+    runtime.handler.tracks_requests = True
+    monkeypatch.setattr(runtime, "handler_for", lambda url: None if url == "http://unknown" else runtime.handler)
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: url != "http://disabled")
+    now = worker.queue.current_time()
+    for name, url, stop_after in (
+        ("due", "http://disabled", now - 1),
+        ("idle", "http://one", now + 3600),
+        ("other-idle", "http://two", now + 3600),
+        ("disabled", "http://disabled", now + 3600),
+        ("unknown", "http://unknown", now + 3600),
+    ):
+        stop = ScheduledStop(ServedArtifact(name, url, name), stop_after)
+        routes.schedule_stop(stop, control_lease_number=control.lifecycle.publisher.lease_number)
+    queued = []
+    monkeypatch.setattr(worker.queue, "append_many", queued.extend)
+    monkeypatch.setattr(routes, "has_requests", lambda served: pytest.fail("looked up one endpoint"))
+    assert not worker.run_once()
+    selected = {work.payload["served"]["artifact_id"]: work.serial_key for work in queued}
+    assert selected == {"due": SERVING_QUEUE, "idle": None, "other-idle": None}
+
+
+@pytest.mark.unit
+def test_a_call_that_begins_after_the_early_selection_defers_the_stop(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    runtime.handler.tracks_requests = True
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
+    _, served = stop_all_serving(control, worker, runtime)
+    routes = control.coordination.served_models
+    [stop] = routes.due_stops(float("inf"))
+    now = worker.queue.current_time()
+    monkeypatch.setattr(worker.queue.database, "current_time", lambda: now)
+    append_many = worker.queue.append_many
+    key, lease_number = ScenarioModel("math"), control.lifecycle.publisher.lease_number
+    calls = []
+
+    def append_and_begin_call(works):
+        appended = append_many(works)
+        routes.write(key, served, control_lease_number=lease_number)
+        calls.append(routes.begin_request("math", served))
+        routes.delete(key, control_lease_number=lease_number)
+        return appended
+
+    monkeypatch.setattr(worker.queue, "append_many", append_and_begin_call)
+    assert worker.run_once() and not runtime.stops
+    # Neither a route nor a new schedule protects the endpoint: only the new call does.
+    assert not routes.is_referenced(served) and routes.due_stops(float("inf")) == (stop,)
+    [call] = calls
+    assert call is not None
+    routes.end_request(call)
+    later = now + worker.first_deferral_seconds
+    assert later < stop.stop_after
+    monkeypatch.setattr(worker.queue.database, "current_time", lambda: later)
+    assert worker.run_once() and runtime.stops == [served]
+    assert routes.due_stops(float("inf")) == () and len(calls) == 1
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("fails", [True, False])
 def test_tracking_covers_a_call_until_its_answer_or_failure(startup, monkeypatch, fails):
     control, worker, runtime, app = startup

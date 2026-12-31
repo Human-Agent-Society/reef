@@ -325,10 +325,11 @@ class ServingWorker(QueueWorker):
                 len(previous),
             )
         now = self.queue.current_time()
+        # A call can still begin after this read, so serve_item checks an early stop again.
         due_stops = [
             stop
-            for stop in self.routes.due_stops(float("inf"))
-            if stop.stop_after <= now or self.drained(self.owner.lifecycle.runtime, stop.served)
+            for stop in self.routes.due_or_idle_stops(now)
+            if stop.stop_after <= now or self.can_stop_early(self.owner.lifecycle.runtime, stop.served)
         ]
         if due_stops:
             candidates = [
@@ -363,12 +364,16 @@ class ServingWorker(QueueWorker):
             self.release_unreferenced(self.owner.lifecycle.runtime)
         return super().run_once()
 
-    def drained(self, runtime: InferenceRuntime, served: ServedArtifact) -> bool:
+    def can_stop_early(self, runtime: InferenceRuntime, served: ServedArtifact) -> bool:
         """Only a handler whose replicas register every call can retire before the stop deadline."""
         if not runtime.retire_when_idle(served.url):
             return False
         handler = runtime.handler_for(served.url)
-        return handler is not None and handler.tracks_requests and not self.routes.has_requests(served)
+        return handler is not None and handler.tracks_requests
+
+    def drained(self, runtime: InferenceRuntime, served: ServedArtifact) -> bool:
+        """Whether ``served`` can stop before its deadline now, from a fresh read of its active calls."""
+        return self.can_stop_early(runtime, served) and not self.routes.has_requests(served)
 
     def deferral_seconds(self, item: WorkItem) -> float:
         """A policy change can defer an early stop, but never past the original deadline."""

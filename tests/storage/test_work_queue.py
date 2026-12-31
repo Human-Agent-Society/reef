@@ -1518,6 +1518,45 @@ def test_registered_calls_survive_withdrawal_and_block_stale_cache_hits(open_coo
 
 
 @pytest.mark.unit
+def test_one_statement_finds_the_due_stops_and_the_idle_ones(open_coordination):
+    stores = open_coordination()
+    lease = stores.lease.acquire("control", now=0)
+    table = stores.served
+    assert table.due_or_idle_stops(10) == ()
+    due = ScheduledStop(ServedArtifact("due", "http://one", "m1"), 10)
+    busy = ScheduledStop(ServedArtifact("busy", "http://two", "m2"), 20)
+    # Each idle endpoint has the URL of one busy endpoint and the model of the other.
+    idle = ScheduledStop(ServedArtifact("idle", "http://one", "m2"), 30)
+    busy_alias = ScheduledStop(ServedArtifact("alias", "http://two", "m2"), 40)
+    other_idle = ScheduledStop(ServedArtifact("other", "http://two", "m1"), 50)
+    for stop in (other_idle, busy_alias, idle, busy, due):
+        table.schedule_stop(stop, control_lease_number=lease.number)
+    calls = []
+    for stop in (due, due, busy, busy):
+        table.write(ScenarioModel("s"), stop.served, control_lease_number=lease.number)
+        calls.append(table.begin_request("s", stop.served))
+        table.delete(ScenarioModel("s"), control_lease_number=lease.number)
+    assert all(calls)
+    statements = []
+
+    def record_statement(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    engine = table.database.engine
+    sqlalchemy.event.listen(engine, "before_cursor_execute", record_statement)
+    try:
+        found = table.due_or_idle_stops(10)
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", record_statement)
+    assert len(statements) == 1
+    assert found == (due, idle, other_idle)
+    table.end_request(calls.pop())
+    assert table.due_or_idle_stops(10) == found
+    table.end_request(calls.pop())
+    assert table.due_or_idle_stops(10) == (due, busy, idle, busy_alias, other_idle)
+
+
+@pytest.mark.unit
 def test_admission_rechecks_a_binding_republished_while_waiting_for_the_row(open_coordination, monkeypatch):
     stores = open_coordination()
     table = stores.served

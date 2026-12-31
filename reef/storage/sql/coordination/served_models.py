@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Collection, Mapping, Sequence
 from typing import cast
 
-from sqlalchemy import ColumnElement, and_, delete, exists, insert, not_, select
+from sqlalchemy import ColumnElement, and_, delete, exists, insert, not_, or_, select
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -559,6 +559,20 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
                 .mappings()
                 .all()
             )
+        return tuple(ScheduledStop(served_from_row(row), float(row["stop_after"])) for row in rows)
+
+    def due_or_idle_stops(self, now: float) -> tuple[ScheduledStop, ...]:
+        table, calls = self.tables.scheduled_stop, self.tables.serving_request
+        # Grouping the calls first reads them once, not once per stop, and gives each stop at most one row.
+        busy = select(calls.c.url, calls.c.model_name).distinct().subquery("busy")
+        query = (
+            select(table)
+            .outerjoin(busy, and_(busy.c.url == table.c.url, busy.c.model_name == table.c.model_name))
+            .where(or_(table.c.stop_after <= now, busy.c.url.is_(None)))
+            .order_by(table.c.stop_after)
+        )
+        with self.database.read() as connection:
+            rows = connection.execute(query).mappings().all()
         return tuple(ScheduledStop(served_from_row(row), float(row["stop_after"])) for row in rows)
 
     def all_served(self) -> frozenset[ServedArtifact]:

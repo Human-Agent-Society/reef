@@ -101,6 +101,11 @@ class ServedModelsWriter(ServedModels):
     def has_requests(self, served: ServedArtifact) -> bool:
         """Whether any inference replica holds this URL and model, across scenarios and artifact aliases."""
 
+    @abstractmethod
+    def due_or_idle_stops(self, now: float) -> tuple[ScheduledStop, ...]:
+        """The scheduled stops with ``stop_after <= now``, and the later ones whose endpoint has no registered call
+        (``has_requests``), oldest first, in one read."""
+
     def is_referenced(self, served: ServedArtifact) -> bool:
         """Whether any published route uses ``served``'s engine URL and model name."""
         return any((route.url, route.model_name) == (served.url, served.model_name) for route in self.all_served())
