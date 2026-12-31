@@ -3957,12 +3957,41 @@ def test_check_tools_caches_success_per_path_and_skips_caching_failures(
 
 
 @pytest.mark.integration
+def test_direct_backend_accepts_relative_local_repository_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Direct ``GitLFSRepositoryBackend`` callers may pass a relative ``Path``; ``for-each-ref`` resolves it to an
+    absolute ``--git-dir`` before running with ``cwd=clone_dir``."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    monkeypatch.chdir(tmp_path)
+    relative_repo = Path("artifacts.git")
+    expected_repo = (tmp_path / relative_repo).absolute()
+
+    commands = GitCommands(monkeypatch)
+    backend = GitLFSRepositoryBackend("agent", relative_repo, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
+    assert backend._workspace.local_repository == expected_repo
+    assert commands.named("ls-remote") == []
+    assert commands.ref_reads(expected_repo)
+
+    root = backend.register(root_tree(tmp_path / "root", {"seed.txt": "seed\n"}), metadata={})
+    commands.clear()
+    reopened = GitLFSRepositoryBackend(
+        "agent", relative_repo, work_dir=tmp_path / "work-reopen", cache_dir=tmp_path / "cache"
+    )
+    assert reopened._workspace.local_repository == expected_repo
+    assert reopened.current() == root
+    assert commands.named("ls-remote") == []
+    assert commands.ref_reads(expected_repo)
+
+
+@pytest.mark.integration
 def test_open_repository_uses_single_config_read_fast_path_for_configured_clone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Reopening an already-configured clone checks LFS and clone fsync settings with one ``config --local -z --list``
-    instead of rerunning ``git lfs install`` or setting ``core.hooksPath``, and reinstalls if a hook or filter is
-    removed."""
+    instead of rerunning ``git lfs install`` or setting ``core.hooksPath``, and routes removed, altered, or cleared
+    configuration back through ``git lfs install``."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     remote = tmp_path / "artifacts.git"
@@ -3990,6 +4019,17 @@ def test_open_repository_uses_single_config_read_fast_path_for_configured_clone(
     commands.clear()
     factory.build_backend("agent")
     assert any(cmd[:2] == ("lfs", "install") for cmd in commands.commands)
+    assert hook.is_file()
+
+    # Altering hook content (while keeping it executable) routes through install so Git LFS rejects it loudly.
+    hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hook.chmod(0o755)
+    commands.clear()
+    with pytest.raises(ArtifactPublicationError):
+        factory.build_backend("agent")
+    assert any(cmd[:2] == ("lfs", "install") for cmd in commands.commands)
+    hook.unlink()
+    factory.build_backend("agent")
     assert hook.is_file()
 
     # Clearing a required LFS filter triggers reinstall on the next open.

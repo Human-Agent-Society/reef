@@ -620,6 +620,81 @@ def test_preload_scenarios_prioritizes_requested_scenario_and_stops_when_closed(
 
 
 @pytest.mark.unit
+def test_preload_scenarios_preserves_priority_during_capacity_retry_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deferred preload entries and priority requests made during the pass or capacity-retry wait are retained and
+    honored on the next pass without needing another client retry."""
+    from reef.control.dispatcher_lifecycle import PRELOAD_RETRY_SECONDS
+    from reef.core.errors import ScenarioCapacityFullError
+
+    with make_dispatcher(tmp_path) as dispatcher:
+        attempts: list[tuple[int, str]] = []
+        current_pass = 0
+        retry_waits: list[float] = []
+        real_get_or_create = dispatcher.lifecycle.registry.get_or_create
+
+        def rejecting_first_pass(scenario: str, *args: Any, **kwargs: Any) -> Scenario | None:
+            attempts.append((current_pass, scenario))
+            if current_pass == 0:
+                if scenario == "C":
+                    # Prioritizing an already-deferred scenario during pass 0 queues it for pass 1 without double-try.
+                    dispatcher.lifecycle.prioritize_preload("A")
+                raise ScenarioCapacityFullError(f"full for {scenario}")
+            return real_get_or_create(scenario, *args, **kwargs)
+
+        def fake_wait(timeout: float | None = None) -> bool:
+            nonlocal current_pass
+            assert timeout == PRELOAD_RETRY_SECONDS
+            retry_waits.append(timeout)
+            dispatcher.lifecycle.prioritize_preload("B")
+            current_pass += 1
+            return False
+
+        monkeypatch.setattr(dispatcher.lifecycle.registry, "get_or_create", rejecting_first_pass)
+        monkeypatch.setattr(dispatcher.lifecycle.local_workers.closed, "wait", fake_wait)
+
+        dispatcher.lifecycle.preload_scenarios(("A", "C", "B"))
+        assert retry_waits == [PRELOAD_RETRY_SECONDS]
+        assert attempts == [
+            (0, "A"),
+            (0, "C"),
+            (0, "B"),
+            (1, "A"),
+            (1, "B"),
+            (1, "C"),
+        ]
+        assert not dispatcher.lifecycle.preload_pending
+        assert not dispatcher.lifecycle.preload_pending_set
+        assert not dispatcher.lifecycle.preload_deferred_set
+        assert not dispatcher.lifecycle.preload_priority
+        assert not dispatcher.lifecycle.preload_priority_set
+
+        # Also verify pure retry-wait prioritization when no in-pass request occurred: deferred A,C,B retries B,A,C.
+        attempts.clear()
+        retry_waits.clear()
+        current_pass = 0
+
+        def rejecting_plain_pass(scenario: str, *args: Any, **kwargs: Any) -> Scenario | None:
+            attempts.append((current_pass, scenario))
+            if current_pass == 0:
+                raise ScenarioCapacityFullError(f"full for {scenario}")
+            return real_get_or_create(scenario, *args, **kwargs)
+
+        monkeypatch.setattr(dispatcher.lifecycle.registry, "get_or_create", rejecting_plain_pass)
+        dispatcher.lifecycle.preload_scenarios(("A", "C", "B"))
+        assert retry_waits == [PRELOAD_RETRY_SECONDS]
+        assert attempts == [
+            (0, "A"),
+            (0, "C"),
+            (0, "B"),
+            (1, "B"),
+            (1, "A"),
+            (1, "C"),
+        ]
+
+
+@pytest.mark.unit
 def test_row_selection_notifies_on_starting_only_for_pending_or_starting_states() -> None:
     """``RowSelection.resolve`` invokes ``on_starting`` for ``pending`` and ``starting`` 503 responses while keeping
     ``Retry-After: 30``, and skips it for ``not_serving`` and ``failed``."""
