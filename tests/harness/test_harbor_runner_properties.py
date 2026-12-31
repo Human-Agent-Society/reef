@@ -16,7 +16,7 @@ from hypothesis import strategies as st
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.execution.sandbox.task_environment import environment_config
 from reef.harness.adapters import get_adapter
-from reef.harness.harbor.agent import AdapterAgent, TreeAgent, retry_bridge, task_mcp_overlays
+from reef.harness.harbor.agent import CONTAINER_INSTRUCTION, AdapterAgent, TreeAgent, retry_bridge, task_mcp_overlays
 from reef.harness.harbor.rollouts import COMMAND_FILE, agent_command_exit
 from reef.harness.harbor.runner import adapter_agent_kwargs
 
@@ -52,7 +52,14 @@ def test_current_command_supersedes_previous_exit_even_after_cancellation(code, 
                 return SimpleNamespace(return_code=code, stdout=stdout, stderr=stderr)
             return SimpleNamespace(return_code=0, stdout="", stderr="")
 
-        env = SimpleNamespace(exec=execute, upload_dir=AsyncMock(), is_dir=AsyncMock(return_value=False))
+        uploads = {}
+
+        async def upload_file(source, target):
+            uploads[target] = Path(source).read_text(encoding="utf-8")
+
+        env = SimpleNamespace(
+            exec=execute, upload_dir=AsyncMock(), upload_file=upload_file, is_dir=AsyncMock(return_value=False)
+        )
         if collection_error:
             env.is_dir.side_effect = OSError("cannot collect")
         run = agent.run("task", env, AgentContext())
@@ -61,6 +68,7 @@ def test_current_command_supersedes_previous_exit_even_after_cancellation(code, 
                 asyncio.run(run)
         else:
             asyncio.run(run)
+        assert uploads == {CONTAINER_INSTRUCTION: "task"}
         env.is_dir.assert_awaited_once()
         stored = json.loads(record.read_text())
         diagnostic = agent_command_exit(trial.as_uri())
