@@ -15,11 +15,13 @@ import pytest
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
+from tests.support.runtime_stubs import RunningEngines
 from tests.support.stub_engine import bare_worker
 
 from reef.core.weight_layout import WeightFiles
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
+from reef.inference.contracts import InferenceHandler
 from reef.inference.deployment import InferenceConnection
 from reef.inference.engines import worker as engine_worker
 from reef.inference.engines.control import EngineDescription, EngineInferenceBackend, EngineInferenceService
@@ -30,6 +32,7 @@ from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.engines.vllm.service import VLLMInferenceService
 from reef.inference.engines.vllm.worker import VLLMWorker
 from reef.inference.engines.worker import EngineSlots, EngineWorker
+from reef.inference.serving import AdapterServingRuntime
 
 
 @dataclass(frozen=True)
@@ -506,3 +509,152 @@ def test_worker_refuses_to_load_adapters_or_weights_onto_partial_engines(engine:
     with pytest.raises(RuntimeError, match=f"1 of 2 {engine.name} engines are down and cannot load weights"):
         worker.load_weights_from_disk("/ckpt/hf", "inc:1")
     assert calls == []
+
+
+def test_recover_engines_with_no_adapters_keeps_recovery_pending_when_replacement_dies_before_repause(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class UnusedHandler(InferenceHandler):
+        async def inference(self, artifact, path, payload):
+            raise AssertionError("unused")
+
+    events: list[tuple[str, str]] = []
+    retired: list[Any] = []
+    resume_restored_calls = 0
+
+    def fake_get(refs: list[Any], **_: Any) -> list[Any]:
+        for ref in refs:
+            if isinstance(ref, tuple) and ref[0] == "dead":
+                raise RuntimeError("server process is not running")
+        return list(refs)
+
+    def make_engine(name: str, *, healthy: bool) -> SimpleNamespace:
+        tag = "ok" if healthy else "dead"
+        return SimpleNamespace(
+            name=name,
+            check_health=SimpleNamespace(remote=lambda: (tag, name)),
+            pause_generation=SimpleNamespace(remote=lambda mode: events.append((name, mode)) or ("paused", name)),
+            continue_generation=SimpleNamespace(remote=lambda: events.append((name, "resume")) or ("resumed", name)),
+        )
+
+    healthy = make_engine("healthy", healthy=True)
+    initial_dead = make_engine("initial-dead", healthy=False)
+    dying_replacement = make_engine("dying-replacement", healthy=False)
+    healthy_replacement = make_engine("healthy-replacement", healthy=True)
+    replacements = iter([dying_replacement, healthy_replacement])
+
+    def restart_dead_engines() -> None:
+        group.all_engines = [slot or next(replacements) for slot in group.all_engines]
+
+    monkeypatch.setattr("ray.get", fake_get)
+    monkeypatch.setattr("ray.wait", lambda refs, **_: (list(refs), []))
+    monkeypatch.setattr(engine_worker, "retire_engines", retired.extend)
+    monkeypatch.setattr(
+        RayExecutor, "from_workers", lambda workers: SimpleNamespace(collective_rpc=lambda *args, **kwargs: None)
+    )
+    group = SimpleNamespace(all_engines=[healthy, initial_dead], recover=restart_dead_engines)
+    worker = engine.worker(group, pause_mode="retract")
+    worker.inference_url = lambda: "http://inference:8000"
+    serving = AdapterServingRuntime(
+        RunningEngines(engine.backend(worker)), UnusedHandler(), adapter_capacity=2, health_interval_s=3600.0
+    )
+    serving.open()
+    try:
+        assert serving.residency.current_adapters() == ()
+        original_resume_restored = serving.resume_restored
+
+        def record_resume_restored() -> None:
+            nonlocal resume_restored_calls
+            resume_restored_calls += 1
+            original_resume_restored()
+
+        serving.resume_restored = record_resume_restored
+        events.clear()
+
+        with pytest.raises(RuntimeError, match=f"1 of 2 {engine.name} engine slots are empty after recovery"):
+            serving.recover_engines()
+        assert retired == [initial_dead, dying_replacement]
+        assert group.all_engines == [healthy, None]
+        assert worker.control.paused is True
+        assert worker.control.pause_confirmed is False
+        assert serving.recovery_pending is True
+        assert resume_restored_calls == 0
+        assert not any(action == "resume" for _, action in events)
+
+        serving.recover_engines()
+        assert group.all_engines == [healthy, healthy_replacement]
+        assert worker.control.paused is False
+        assert worker.control.pause_confirmed is False
+        assert serving.recovery_pending is False
+        assert resume_restored_calls == 1
+        assert [event for event in events if event[1] == "resume"] == [
+            ("healthy", "resume"),
+            ("healthy-replacement", "resume"),
+        ]
+    finally:
+        serving.shutdown()
+
+
+def test_recover_engines_fails_when_paused_relaunch_silently_leaves_empty_slot(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class UnusedHandler(InferenceHandler):
+        async def inference(self, artifact, path, payload):
+            raise AssertionError("unused")
+
+    events: list[tuple[str, str]] = []
+    retired: list[Any] = []
+    resume_restored_calls = 0
+
+    def fake_get(refs: list[Any], **_: Any) -> list[Any]:
+        for ref in refs:
+            if isinstance(ref, tuple) and ref[0] == "dead":
+                raise RuntimeError("server process is not running")
+        return list(refs)
+
+    def make_engine(name: str, *, healthy: bool) -> SimpleNamespace:
+        tag = "ok" if healthy else "dead"
+        return SimpleNamespace(
+            name=name,
+            check_health=SimpleNamespace(remote=lambda: (tag, name)),
+            pause_generation=SimpleNamespace(remote=lambda mode: events.append((name, mode)) or ("paused", name)),
+            continue_generation=SimpleNamespace(remote=lambda: events.append((name, "resume")) or ("resumed", name)),
+        )
+
+    healthy = make_engine("healthy", healthy=True)
+    initial_dead = make_engine("initial-dead", healthy=False)
+    monkeypatch.setattr("ray.get", fake_get)
+    monkeypatch.setattr("ray.wait", lambda refs, **_: (list(refs), []))
+    monkeypatch.setattr(engine_worker, "retire_engines", retired.extend)
+    monkeypatch.setattr(
+        RayExecutor, "from_workers", lambda workers: SimpleNamespace(collective_rpc=lambda *args, **kwargs: None)
+    )
+    group = SimpleNamespace(all_engines=[healthy, initial_dead], recover=lambda: None)
+    worker = engine.worker(group, pause_mode="in_place")
+    worker.inference_url = lambda: "http://inference:8000"
+    serving = AdapterServingRuntime(
+        RunningEngines(engine.backend(worker)), UnusedHandler(), adapter_capacity=2, health_interval_s=3600.0
+    )
+    serving.open()
+    try:
+        original_resume_restored = serving.resume_restored
+
+        def record_resume_restored() -> None:
+            nonlocal resume_restored_calls
+            resume_restored_calls += 1
+            original_resume_restored()
+
+        serving.resume_restored = record_resume_restored
+        events.clear()
+
+        with pytest.raises(RuntimeError, match=f"1 of 2 {engine.name} engine slots are empty after recovery"):
+            serving.recover_engines()
+        assert retired == [initial_dead]
+        assert group.all_engines == [healthy, None]
+        assert worker.control.paused is True
+        assert worker.control.pause_confirmed is False
+        assert serving.recovery_pending is True
+        assert resume_restored_calls == 0
+        assert events == [("healthy", "in_place")]
+    finally:
+        serving.shutdown()
