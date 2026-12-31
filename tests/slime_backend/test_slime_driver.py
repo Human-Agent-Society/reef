@@ -4885,18 +4885,38 @@ def test_a_refusal_during_a_failed_preparation_is_the_result_of_the_job(stepped,
 
 
 COLOCATED_CANCEL_DRIVER = r"""
-import sys, time
+import importlib.machinery, sys, time
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import ray
-from tests.support.slime_component import install_slime_parser_stubs
-install_slime_parser_stubs()
+
+for name, attrs in (
+    ("sglang", {}),
+    ("sglang.srt", {}),
+    ("sglang.srt.server_args", {"ServerArgs": type("ServerArgs", (), {})}),
+    ("sglang_router", {}),
+    ("sglang_router.launch_router", {"RouterArgs": type("RouterArgs", (), {})}),
+    ("wandb", {}),
+):
+    if name in sys.modules:
+        continue
+    try:
+        __import__(name)
+    except ImportError:
+        module = ModuleType(name)
+        module.__spec__ = importlib.machinery.ModuleSpec(name, loader=None)
+        for attr, value in attrs.items():
+            setattr(module, attr, value)
+        sys.modules[name] = module
+
 from slime.ray.placement_group import RolloutStartup
 from slime.ray.rollout import RolloutManager
 from slime.ray.training_recovery import RECOVERY_NAMESPACE
-from tests.support.slime_stack import Stack
 from reef.train.slime_backend import driver, runner as slime_runner
 from reef.train.slime_backend.dataset import save_root
+from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
+from reef.train.slime_backend.reef_adapters.batches import TrainingBatchProcessor
+from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings
 from reef.train.slime_backend.rollout_group import SERVING_FILE, SlimeRolloutGroup
 from reef.train.slime_backend.runner import SlimeJobRunner
 
@@ -4940,6 +4960,27 @@ class Serving:
         count = int(count_file.read_text()) if count_file.exists() else 0
         count_file.write_text(str(count + 1))
 
+class TrainGroup:
+    train_parallel_config = {"dp_size": 1}
+
+    def set_rollout_manager(self, rollout_manager):
+        pass
+
+    def update_weights(self):
+        pass
+
+    def async_train(self, rollout_id, rollout_data_ref, external_data=None):
+        return [{"train/loss": 0.5}]
+
+    def async_pop_metrics(self):
+        return [{}]
+
+    def save_model(self, rollout_id, force_sync=False):
+        pass
+
+    def release(self):
+        pass
+
 class Workers:
     is_released, runner = True, None
 
@@ -4962,8 +5003,81 @@ class Workers:
             lease=lease,
         )
         scenario_root = save_root([a for a in settings.arguments if a.startswith("--save-hf=")][-1].split("=", 1)[1])
-        self.runner = Stack(scenario_root, loss_family="slime", rollout_group=group, megatron_lora_rank=0).component
-        self.runner.group.update_weights = lambda: None
+        source = scenario_root / "source-hf"
+        source.mkdir(parents=True, exist_ok=True)
+        args = SlimeArguments(
+            loss_family="slime",
+            loss_type="policy_loss",
+            advantage_estimator="grpo",
+            rewards_normalization=True,
+            n_samples_per_prompt=2,
+            rollout_batch_size=1,
+            over_sampling_batch_size=None,
+            group_rm=False,
+            reward_key=None,
+            custom_generate_function_path=None,
+            data_source_path=None,
+            rollout_function_path="slime.rollout.sglang_rollout.generate_rollout",
+            partial_rollout=False,
+            dynamic_sampling_filter_path=None,
+            rollout_top_p=1.0,
+            use_rollout_routing_replay=False,
+            use_score_centering=False,
+            compute_advantages_and_returns=False,
+            use_rollout_logprobs=False,
+            custom_rollout_data_keys=("producing_artifact_ids",),
+            reef_rollout_tensor_dtypes={},
+            reef_external_batch_keys=(),
+            reef_rollout_log_skip_keys=(),
+            score_centering=False,
+            global_batch_size=1,
+            num_steps_per_rollout=1,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+            hf_checkpoint=str(scenario_root / "model"),
+            megatron_lora_rank=0,
+            megatron_lora_alpha=8,
+            megatron_lora_target_modules=None,
+            save_hf=str(scenario_root / "hf" / "{rollout_id}"),
+            save=str(scenario_root / "megatron"),
+            load=None,
+            megatron_to_hf_mode="raw",
+            ref_load=None,
+            start_rollout_id=0,
+            use_critic=False,
+            critic_save=None,
+            critic_save_interval=1,
+            critic_steps_per_actor=None,
+            num_critic_only_steps=0,
+            decoupled_lr=None,
+            megatron_config_path=None,
+            no_load_optim=False,
+        )
+        storage = CheckpointStorage(
+            RetentionSettings(max_storage_bytes=1 << 30, min_free_space_bytes=0),
+            hf_template=args.save_hf,
+            megatron_root=scenario_root / "megatron",
+            critic_root=None,
+            source_hf=source,
+            measure=lambda path: 1,
+            disk_usage=lambda path: SimpleNamespace(total=1 << 40, free=1 << 40),
+            critic_save_interval=1,
+            saves_optimizer=True,
+        )
+        processor = TrainingBatchProcessor(
+            SlimeArguments(custom_rollout_data_keys=(), reef_rollout_tensor_dtypes={}, use_dynamic_batch_size=True),
+            {"dp_size": 1, "vpp_size": 1},
+        )
+        self.runner = SlimeJobRunner(
+            args,
+            TrainGroup(),
+            None,
+            batch_processor=processor,
+            storage=storage,
+            lora=False,
+            loss_family="slime",
+            rollout_group=group,
+        )
         return self.runner
 
     def close(self):

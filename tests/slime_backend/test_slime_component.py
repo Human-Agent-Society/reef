@@ -2884,6 +2884,7 @@ def test_startup_schedule_requires_an_hf_actor(tmp_path, source):
     [
         ("slime_dataset", {"lr": 1e-6}, None, True),
         ("slime_dataset", {"lr": 5e-7, "clip-grad": 0.5}, None, True),
+        ("slime_dataset", {"lr": 1e-6, "weight-decay": 0.1}, None, True),
         ("slime_dataset", {"lr": 1e-6}, True, True),
         ("slime_dataset", {"lr": 1e-6}, False, True),
         ("sft", {"lr": 1e-6, "disable-compute-advantages-and-returns": True}, None, True),
@@ -2894,6 +2895,7 @@ def test_startup_schedule_requires_an_hf_actor(tmp_path, source):
     ids=[
         "same-parameters",
         "another-lr-and-clip-grad",
+        "another-weight-decay",
         "load-optimizer-state-true",
         "load-optimizer-state-false",
         "sft-after-slime-dataset",
@@ -2948,6 +2950,9 @@ def test_a_job_with_other_parameters_follows_the_serving_session(
     base.reef_rollout_log_skip_keys = ()
     base.lr = 1e-6
     base.clip_grad = 1.0
+    base.weight_decay = 0.01
+    base.start_weight_decay = 0.01
+    base.end_weight_decay = 0.01
     base.loss_type = "policy_loss"
 
     class LocalActor:
@@ -2983,6 +2988,9 @@ def test_a_job_with_other_parameters_follows_the_serving_session(
         for flag, _, value in (argument.partition("=") for argument in arguments):
             if flag in ("--lr", "--clip-grad", "--rollout-temperature"):
                 setattr(parsed, flag[2:].replace("-", "_"), float(value))
+            elif flag == "--weight-decay":
+                # Mirror Megatron's validate_args for the default constant weight-decay schedule.
+                parsed.weight_decay = parsed.start_weight_decay = parsed.end_weight_decay = float(value)
             elif flag in ("--rollout-batch-size", "--rollout-max-response-len"):
                 setattr(parsed, flag[2:].replace("-", "_"), int(value))
         if "--rollout-batch-size" in [argument.partition("=")[0] for argument in arguments]:
@@ -3071,6 +3079,10 @@ def test_a_job_with_other_parameters_follows_the_serving_session(
         assert train_args[1].lr == second_options["lr"]
     if "clip-grad" in second_options:
         assert train_args[1].clip_grad == second_options["clip-grad"]
+    if "weight-decay" in second_options:
+        assert train_args[1].weight_decay == second_options["weight-decay"]
+        assert train_args[1].start_weight_decay == second_options["weight-decay"]
+        assert train_args[1].end_weight_decay == second_options["weight-decay"]
     assert train_args[1].loss_family == second_objective.removesuffix("_dataset")
     if second_load_optimizer_state is not None:
         assert train_args[1].reef_load_optimizer_state is second_load_optimizer_state
@@ -3112,6 +3124,9 @@ def test_serving_session_args_keeps_rollout_fields_and_normalizes_non_rollout_so
     args = SlimeArguments(
         lr=2e-6,
         clip_grad=0.5,
+        weight_decay=0.01,
+        start_weight_decay=0.01,
+        end_weight_decay=0.01,
         loss_family="sft",
         loss_family_ref="reef.train.slime_backend.objectives.sft:SftAlgorithm",
         loss_type="sft_loss",
@@ -3126,6 +3141,9 @@ def test_serving_session_args_keeps_rollout_fields_and_normalizes_non_rollout_so
     for removed in (
         "lr",
         "clip_grad",
+        "weight_decay",
+        "start_weight_decay",
+        "end_weight_decay",
         "loss_family",
         "loss_family_ref",
         "loss_type",
@@ -3141,6 +3159,35 @@ def test_serving_session_args_keeps_rollout_fields_and_normalizes_non_rollout_so
 
     rollout_args = serving_session_args(args, is_rollout=True)
     assert rollout_args.data_source_path == "slime.data.data_source.RolloutDataSourceWithBuffer"
+
+
+@pytest.mark.unit
+def test_serving_session_args_ignores_weight_decay_and_megatron_derived_fields() -> None:
+    base_fields: dict[str, Any] = {
+        "weight_decay": 0.01,
+        "start_weight_decay": 0.01,
+        "end_weight_decay": 0.01,
+        "rollout_temperature": 0.8,
+        "rollout_batch_size": 4,
+        "data_source_path": "reef.train.slime_backend.dataset_source.ReefDatasetSource",
+    }
+    first = serving_session_args(SlimeArguments(**base_fields), is_rollout=True)
+    second = serving_session_args(
+        SlimeArguments(
+            **{
+                **base_fields,
+                "weight_decay": 0.1,
+                "start_weight_decay": 0.1,
+                "end_weight_decay": 0.1,
+            }
+        ),
+        is_rollout=True,
+    )
+    for removed in ("weight_decay", "start_weight_decay", "end_weight_decay"):
+        assert removed not in vars(first)
+        assert removed not in vars(second)
+    assert vars(first) == vars(second)
+    assert serving_config_digest(first) == serving_config_digest(second)
 
 
 @pytest.mark.unit

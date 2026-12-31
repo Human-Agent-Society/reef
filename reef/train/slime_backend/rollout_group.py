@@ -53,8 +53,10 @@ INTERRUPTED_DETACH_TIMEOUT_S = 15.0
 
 #: Slime's built-in queue data source for ``straw`` transport.
 SLIME_QUEUE_SOURCE_PATH = "slime.data.queue_data_source.QueueDataSource"
-#: Slime's built-in asynchronous rollout function.
-SLIME_ASYNC_ROLLOUT_PATH = "slime.rollout.fully_async_rollout.generate_rollout_fully_async"
+#: Slime's built-in asynchronous rollout function, sibling to ``SLIME_SYNC_ROLLOUT_PATH``.
+SLIME_ASYNC_ROLLOUT_PATH = (
+    f"{SLIME_SYNC_ROLLOUT_PATH.rsplit('.', 2)[0]}.fully_async_rollout.generate_rollout_fully_async"
+)
 #: Data source paths built into Slime or Reef that do not pass arbitrary training fields to user hooks.
 DEFAULT_DATA_SOURCE_PATHS = frozenset({None, SLIME_DEFAULT_SOURCE_PATH, SLIME_QUEUE_SOURCE_PATH, DATASET_SOURCE_PATH})
 #: Rollout and evaluation function paths built into Slime.
@@ -99,6 +101,8 @@ TRAINING_ONLY_SERVING_ARGS = frozenset(
         "adam_beta2",
         "adam_eps",
         "weight_decay",
+        "start_weight_decay",
+        "end_weight_decay",
         "clip_grad",
         "attention_dropout",
         "hidden_dropout",
