@@ -13,6 +13,7 @@ from typing import Any
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
+from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE
 from reef.protocol.base import JsonValue, require_integer
 
 
@@ -443,7 +444,8 @@ class _AnthropicEventWriter(_StreamWriter):
     ``text``, ``thinking``, or ``tool``. Only a tool has a call index, its nonnegative position among the reply's calls.
 
     ``start`` emits the header. ``thinking`` and ``text`` use the current block when its kind matches. Otherwise
-    they close it and open a block for the new kind. ``tool_call`` opens a block for a new call. An argument
+    they close it and open a block for the new kind. Closing a thinking block emits a ``signature_delta`` with
+    ``LOCAL_THINKING_SIGNATURE`` before ``content_block_stop``. ``tool_call`` opens a block for a new call. An argument
     fragment for an announced call requires its block to remain open. ``finish`` closes the block and emits the
     stop reason, stop sequence, output token count, and the ``meta_info`` of an aborted message before
     ``message_stop``.
@@ -489,7 +491,10 @@ class _AnthropicEventWriter(_StreamWriter):
     def _close(self) -> list[bytes]:
         if self._open_block is None:
             return []
-        output = [_sse_event({"type": "content_block_stop", "index": self._block_index})]
+        output: list[bytes] = []
+        if self._open_block[0] == "thinking":
+            output.append(self._delta({"type": "signature_delta", "signature": LOCAL_THINKING_SIGNATURE}))
+        output.append(_sse_event({"type": "content_block_stop", "index": self._block_index}))
         self._block_index += 1
         self._open_block = None
         return output
