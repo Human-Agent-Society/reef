@@ -17,7 +17,6 @@ import tempfile
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
@@ -33,6 +32,7 @@ from reef.execution.executor.config import (
     select_executor,
     worker_requirements,
 )
+from reef.execution.executor.failure import ExecutorFailedError
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.execution.executor.uniproc import UniProcExecutor
@@ -54,10 +54,11 @@ from reef.protocol.evaluation.scores import RolloutScore
 
 #: The record file beside one evaluation run's kept trajectory.
 RECORD_RUN_FILE = "run.json"
-#: Bounded wait for a worker's active local/remote executions to stop when cancelled.
-WORKER_CANCEL_TIMEOUT_SECONDS = 30.0
+#: Bounded wait for a worker's active local/remote executions to stop when cancelled
+#: (above E2B's 30 s sandbox deletion timeout plus local process-stop time).
+WORKER_CANCEL_TIMEOUT_SECONDS = 40.0
 #: Slight buffer above ``WORKER_CANCEL_TIMEOUT_SECONDS`` for the Ray cancel RPC round-trip.
-RAY_CANCEL_TIMEOUT_SECONDS = 35.0
+RAY_CANCEL_TIMEOUT_SECONDS = 45.0
 
 
 @dataclass(frozen=True)
@@ -129,10 +130,15 @@ class TaskEvaluationWorker:
         deadline = time.monotonic() + timeout_seconds
         for scope in scopes:
             scope.request_stop()
+
+        def wait_scope(scope: ProcessScope, remaining: float) -> None:
+            if not scope.wait_closed(remaining):
+                raise TimeoutError(f"evaluation worker scope did not close within {timeout_seconds}s")
+
         errors = CloseErrors()
         for scope in scopes:
             remaining = max(0.0, deadline - time.monotonic())
-            errors.attempt(scope.wait_closed, remaining)
+            errors.attempt(wait_scope, scope, remaining)
         errors.raise_first()
 
     def run(self, task_run: TaskRun, models: ModelBindings) -> ScoredRun:
@@ -179,6 +185,7 @@ class TaskEvaluationWorker:
         not a run failure and propagates, so the job stops instead of
         scoring a result that a disk error shaped.
         """
+        scope = CURRENT_PROCESS_SCOPE.get()
         token = RUN_OWNER_LEASE.set(self.owner_lease)
         try:
             result = run_task(
@@ -191,10 +198,14 @@ class TaskEvaluationWorker:
                 keep_dir=record_dir,
             )
         except TaskRunError as error:
+            if scope is not None and scope.closed:
+                raise RuntimeError("evaluation worker was cancelled") from error
             scored = ScoredRun(RolloutScore.failed(), FailureObservation(task=task, stage="launch", cause=str(error)))
             write_run_record(record_dir, task, None, scored)
             return scored
         except TrajectoryError as error:
+            if scope is not None and scope.closed:
+                raise RuntimeError("evaluation worker was cancelled") from error
             scored = ScoredRun(
                 RolloutScore.failed(), FailureObservation(task=task, stage="trajectory", cause=str(error))
             )
@@ -202,6 +213,8 @@ class TaskEvaluationWorker:
             return scored
         finally:
             RUN_OWNER_LEASE.reset(token)
+        if scope is not None and scope.closed:
+            raise RuntimeError("evaluation worker was cancelled")
         scored = self.score_result(result, task, models)
         write_run_record(record_dir, task, result, scored)
         return scored
@@ -481,10 +494,17 @@ class EvaluationWorkerPool:
 
     def shutdown_executor(self, executor: Executor) -> None:
         try:
-            if isinstance(executor, RayExecutor) and executor.failure is None:
-                with suppress(Exception):
-                    executor.collective_rpc_in_group("cancel", "cancel", timeout=RAY_CANCEL_TIMEOUT_SECONDS)
-            executor.shutdown()
+            try:
+                if isinstance(executor, RayExecutor) and executor.failure is None:
+                    try:
+                        executor.collective_rpc_in_group("cancel", "cancel", timeout=RAY_CANCEL_TIMEOUT_SECONDS)
+                    except (TimeoutError, ExecutorFailedError, RuntimeError, OSError):
+                        logging.getLogger(__name__).warning(
+                            "failed to cancel Ray evaluation workers before shutdown",
+                            exc_info=True,
+                        )
+            finally:
+                executor.shutdown()
         finally:
             self.shutdown_done.set()
 

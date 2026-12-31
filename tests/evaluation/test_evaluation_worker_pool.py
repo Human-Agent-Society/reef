@@ -468,7 +468,7 @@ def test_pool_cancel_and_close_wait_for_ray_shutdown_after_worker_cancel():
             non_block: bool = False,
         ) -> Any:
             rpc_entered.set()
-            return HeldFuture(release_shutdown)
+            return HeldFuture(shutdown_entered)
 
         def collective_rpc_in_group(
             self,
@@ -620,6 +620,79 @@ def capture_error(action, errors: list[BaseException]) -> None:
         action()
     except BaseException as exc:
         errors.append(exc)
+
+
+def test_task_evaluation_worker_cancel_reports_timeout_and_waits_for_all_scopes():
+    from reef.evaluation.harness.runner import TaskEvaluationWorker
+    from reef.execution.sandbox.process import LocalExecutor
+    from reef.harness.adapters import get_adapter
+
+    worker = TaskEvaluationWorker(
+        descriptor=get_adapter("pi"),
+        scorer=Scorer(),
+        binary=None,
+        timeout=30.0,
+        executor=LocalExecutor(),
+        forbid_residue=False,
+    )
+    events: list[tuple[str, str]] = []
+
+    class RecordingScope:
+        def __init__(self, name: str, closed: bool) -> None:
+            self.name = name
+            self.closed = closed
+
+        def request_stop(self) -> None:
+            events.append((self.name, "stop"))
+
+        def wait_closed(self, timeout_seconds: float | None = None) -> bool:
+            events.append((self.name, "wait"))
+            return self.closed
+
+    first = RecordingScope("timeout", closed=False)
+    second = RecordingScope("ok", closed=True)
+    worker.active_scopes.update((first, second))
+    with pytest.raises(TimeoutError, match="did not close"):
+        worker.cancel(timeout_seconds=0.1)
+    assert worker.cancelled
+    assert ("timeout", "stop") in events and ("ok", "stop") in events
+    assert ("timeout", "wait") in events and ("ok", "wait") in events
+
+
+def test_pool_shutdown_executor_logs_ray_cancel_failure_and_shuts_down(caplog):
+    import logging
+
+    from reef.execution.executor.ray import RayExecutor
+
+    shutdown_called = False
+
+    class FailingCancelRayExecutor(RayExecutor):
+        def collective_rpc_in_group(
+            self,
+            method: str,
+            concurrency_group: str,
+            *,
+            timeout: float | None = None,
+        ) -> list[object]:
+            raise RuntimeError("rpc boom")
+
+        def shutdown(self) -> None:
+            nonlocal shutdown_called
+            shutdown_called = True
+
+    selection, requirements = evaluation_selection(Scorer(), ExecutorSettings("ray", workers=1))
+    pool = EvaluationWorkerPool(selection, requirements, WorkerSpec(BlockingWorker))
+    executor = FailingCancelRayExecutor.from_workers([object()], owned=True)
+    with caplog.at_level(logging.WARNING, logger="reef.evaluation.harness.runner"):
+        pool.shutdown_executor(executor)
+    assert shutdown_called
+    assert pool.shutdown_done.is_set()
+    assert any(
+        "failed to cancel Ray evaluation workers before shutdown" in record.message
+        and record.exc_info is not None
+        and "rpc boom" in str(record.exc_info[1])
+        for record in caplog.records
+    )
 
 
 class IsolationScorer(TaskScorer):
