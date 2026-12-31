@@ -4033,15 +4033,18 @@ def test_open_repository_uses_single_config_read_fast_path_for_configured_clone(
     assert hook.is_file()
 
     # Clearing a required LFS filter triggers reinstall on the next open.
-    run_git(
-        "--git-dir", str(reopened._workspace.clone_dir / ".git"), "config", "--local", "--unset", "filter.lfs.clean"
-    )
+    git_dir = str(reopened._workspace.clone_dir / ".git")
+    run_git("--git-dir", git_dir, "config", "--local", "--unset", "filter.lfs.clean")
     commands.clear()
     factory.build_backend("agent")
     assert any(cmd[:2] == ("lfs", "install") for cmd in commands.commands)
-    assert (
-        run_git(
-            "--git-dir", str(reopened._workspace.clone_dir / ".git"), "config", "--local", "--get", "filter.lfs.clean"
-        )
-        == "git-lfs clean -- %f"
-    )
+    assert run_git("--git-dir", git_dir, "config", "--local", "--get", "filter.lfs.clean") == "git-lfs clean -- %f"
+
+    # Case-sensitive subsection names remain distinct: filter.LFS.clean must not mask an empty filter.lfs.clean.
+    run_git("--git-dir", git_dir, "config", "--local", "filter.lfs.clean", "")
+    run_git("--git-dir", git_dir, "config", "--local", "filter.LFS.clean", "git-lfs clean -- %f")
+    commands.clear()
+    factory.build_backend("agent")
+    assert any(cmd[:2] == ("lfs", "install") for cmd in commands.commands)
+    assert run_git("--git-dir", git_dir, "config", "--local", "--get", "filter.lfs.clean") == "git-lfs clean -- %f"
+    assert run_git("--git-dir", git_dir, "config", "--local", "--get", "filter.LFS.clean") == "git-lfs clean -- %f"

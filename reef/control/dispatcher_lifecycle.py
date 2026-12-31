@@ -89,6 +89,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         self.preload_deferred_set: set[str] = set()
         self.preload_priority: deque[str] = deque()
         self.preload_priority_set: set[str] = set()
+        self.preload_in_flight: str | None = None
 
     def control_lease_lost(self) -> None:
         """Another control instance took the lease: no local cycle of this instance runs or commits any more, and
@@ -314,7 +315,9 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         """Move ``scenario`` ahead of remaining queued preload entries when it has not finished loading yet."""
         with self.preload_lock:
             if (
-                scenario in self.preload_pending_set or scenario in self.preload_deferred_set
+                scenario in self.preload_pending_set
+                or scenario in self.preload_deferred_set
+                or scenario == self.preload_in_flight
             ) and scenario not in self.preload_priority_set:
                 self.preload_priority.append(scenario)
                 self.preload_priority_set.add(scenario)
@@ -329,6 +332,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
                     self.preload_priority_set.discard(scenario)
                     self.preload_pending_set.discard(scenario)
                     self.preload_priority.extendleft(reversed(kept_priority))
+                    self.preload_in_flight = scenario
                     return scenario
                 if scenario in self.preload_deferred_set:
                     kept_priority.append(scenario)
@@ -339,7 +343,9 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
                 scenario = self.preload_pending.popleft()
                 if scenario in self.preload_pending_set:
                     self.preload_pending_set.discard(scenario)
+                    self.preload_in_flight = scenario
                     return scenario
+            self.preload_in_flight = None
             return None
 
     def preload_scenarios(self, scenarios: tuple[str, ...]) -> None:
@@ -372,6 +378,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
                     scenario = self.next_preload_scenario()
                     if scenario is None:
                         break
+                    deferred_current = False
                     try:
                         # A retry loads a scenario that still exists; it never creates one that a person deleted since.
                         current = self.registry.get_or_create(
@@ -381,17 +388,30 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
                             # The requests that the last run did not finish train now.
                             self.local_workers.wake(current)
                     except ScenarioCapacityFullError:
+                        deferred_current = True
+                        deferred.append(scenario)
+                        with self.preload_lock:
+                            if self.preload_in_flight == scenario:
+                                self.preload_in_flight = None
+                            self.preload_deferred_set.add(scenario)
                         if not retry:
                             logger.info(
                                 "scenario %r is not preloaded yet: the service holds its limit of loaded scenarios",
                                 scenario,
                             )
-                        deferred.append(scenario)
-                        with self.preload_lock:
-                            self.preload_deferred_set.add(scenario)
                     except Exception as exc:
                         logger.exception("failed to preload scenario %r", scenario)
                         self.registry.record_preload_error(scenario, f"{type(exc).__name__}: {exc}")
+                    finally:
+                        if not deferred_current:
+                            with self.preload_lock:
+                                if self.preload_in_flight == scenario:
+                                    self.preload_in_flight = None
+                                if scenario in self.preload_priority_set:
+                                    self.preload_priority_set.discard(scenario)
+                                    self.preload_priority = deque(
+                                        name for name in self.preload_priority if name != scenario
+                                    )
                 if not deferred:
                     return
                 with self.preload_lock:
@@ -412,3 +432,4 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
                 self.preload_deferred_set.clear()
                 self.preload_priority.clear()
                 self.preload_priority_set.clear()
+                self.preload_in_flight = None

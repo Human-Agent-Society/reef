@@ -615,8 +615,11 @@ def test_preload_scenarios_prioritizes_requested_scenario_and_stops_when_closed(
             return real_get_or_create(scenario, *args, **kwargs)
 
         monkeypatch.setattr(dispatcher.lifecycle.registry, "get_or_create", closing_get_or_create)
-        dispatcher.lifecycle.preload_scenarios(("s0", "s4", "s5"))
-        assert loaded_order == ["s0"]
+        try:
+            dispatcher.lifecycle.preload_scenarios(("s0", "s4", "s5"))
+            assert loaded_order == ["s0"]
+        finally:
+            dispatcher.lifecycle.local_workers.closed.clear()
 
 
 @pytest.mark.unit
@@ -669,6 +672,7 @@ def test_preload_scenarios_preserves_priority_during_capacity_retry_wait(
         assert not dispatcher.lifecycle.preload_deferred_set
         assert not dispatcher.lifecycle.preload_priority
         assert not dispatcher.lifecycle.preload_priority_set
+        assert dispatcher.lifecycle.preload_in_flight is None
 
         # Also verify pure retry-wait prioritization when no in-pass request occurred: deferred A,C,B retries B,A,C.
         attempts.clear()
@@ -692,6 +696,65 @@ def test_preload_scenarios_preserves_priority_during_capacity_retry_wait(
             (1, "A"),
             (1, "C"),
         ]
+        assert dispatcher.lifecycle.preload_in_flight is None
+
+
+@pytest.mark.unit
+def test_preload_scenarios_retains_priority_recorded_during_in_flight_rejected_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Demand arriving while a scenario is dequeued and in flight survives its capacity deferral so it runs first
+    on the next pass, and is cleared when a load finishes without deferral."""
+    from reef.control.dispatcher_lifecycle import PRELOAD_RETRY_SECONDS
+    from reef.core.errors import ScenarioCapacityFullError
+
+    with make_dispatcher(tmp_path) as dispatcher:
+        attempts: list[tuple[int, str]] = []
+        current_pass = 0
+        retry_waits: list[float] = []
+        real_get_or_create = dispatcher.lifecycle.registry.get_or_create
+
+        def rejecting_in_flight_pass(scenario: str, *args: Any, **kwargs: Any) -> Scenario | None:
+            attempts.append((current_pass, scenario))
+            if current_pass == 0:
+                if scenario == "B":
+                    dispatcher.lifecycle.prioritize_preload("B")
+                raise ScenarioCapacityFullError(f"full for {scenario}")
+            if scenario == "B":
+                # Demand arriving during a successful load must not linger once it finishes.
+                dispatcher.lifecycle.prioritize_preload("B")
+            elif scenario == "A":
+                assert "B" not in dispatcher.lifecycle.preload_priority_set
+                assert "B" not in dispatcher.lifecycle.preload_priority
+                assert dispatcher.lifecycle.preload_in_flight == "A"
+            return real_get_or_create(scenario, *args, **kwargs)
+
+        def fake_wait(timeout: float | None = None) -> bool:
+            nonlocal current_pass
+            assert timeout == PRELOAD_RETRY_SECONDS
+            retry_waits.append(timeout)
+            current_pass += 1
+            return False
+
+        monkeypatch.setattr(dispatcher.lifecycle.registry, "get_or_create", rejecting_in_flight_pass)
+        monkeypatch.setattr(dispatcher.lifecycle.local_workers.closed, "wait", fake_wait)
+
+        dispatcher.lifecycle.preload_scenarios(("A", "C", "B"))
+        assert retry_waits == [PRELOAD_RETRY_SECONDS]
+        assert attempts == [
+            (0, "A"),
+            (0, "C"),
+            (0, "B"),
+            (1, "B"),
+            (1, "A"),
+            (1, "C"),
+        ]
+        assert not dispatcher.lifecycle.preload_pending
+        assert not dispatcher.lifecycle.preload_pending_set
+        assert not dispatcher.lifecycle.preload_deferred_set
+        assert not dispatcher.lifecycle.preload_priority
+        assert not dispatcher.lifecycle.preload_priority_set
+        assert dispatcher.lifecycle.preload_in_flight is None
 
 
 @pytest.mark.unit

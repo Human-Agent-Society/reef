@@ -425,14 +425,17 @@ def read_local_git_config(git: GitClient, git_dir: Sequence[str], key: str) -> s
 
 
 def read_local_git_config_map(git: GitClient, *, cwd: Path) -> dict[str, str]:
-    """Return local Git config entries in the repository at ``cwd``, keyed by lowercased name."""
+    """Return local Git config entries in the repository at ``cwd``, preserving case-sensitive subsection names.
+
+    ``git config --list`` already emits section and variable names in lowercase while keeping subsection casing intact.
+    """
     output = git.run(("git", "config", "--local", "-z", "--list"), cwd=cwd)
     values: dict[str, str] = {}
     for entry in output.split("\0"):
         if not entry:
             continue
         key, sep, value = entry.partition("\n")
-        values[key.lower()] = value if sep else ""
+        values[key] = value if sep else ""
     return values
 
 
