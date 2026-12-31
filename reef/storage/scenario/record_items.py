@@ -454,7 +454,8 @@ class RunCallStore:
             fallback_payload = fallback_record_payload(request_body, response_body, exc, artifact_id=self.artifact_id)
             fallback_summary = (
                 replace(summary, finish_reason=None)
-                if summary.finish_reason is not None and not is_utf8_json(summary.finish_reason)
+                if summary.finish_reason is not None
+                and ("\0" in summary.finish_reason or not is_utf8_json(summary.finish_reason))
                 else summary
             )
             fallback_item = run_call_item(

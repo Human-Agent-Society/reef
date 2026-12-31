@@ -1947,3 +1947,56 @@ def test_latin1_scenario_tag_and_parent_headers_decode_cleanly(tmp_path: Path, s
             coordination.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_answered_call_with_huge_integer_logprob_stores_fallback_record(tmp_path: Path) -> None:
+    huge = -(10**400)
+
+    async def engine(request: web.Request) -> web.StreamResponse:
+        answer = {
+            "object": "chat.completion",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop",
+                    "logprobs": {"content": [{"token": "ok", "logprob": huge}]},
+                }
+            ],
+        }
+        return web.Response(text=json.dumps(answer), content_type="application/json")
+
+    async def run() -> None:
+        upstream = web.Application()
+        upstream.router.add_post("/v1/chat/completions", engine)
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        coordination = memory_coordination()
+        lease = coordination.control_lease.acquire("control").number
+        try:
+            store = storage.open("plain")
+            async with TestServer(upstream) as engine_server:
+                served = ServedArtifact("artifact-1", str(engine_server.make_url("/")), "m")
+                coordination.served_models.write(ScenarioModel("plain", ACTIVE), served, control_lease_number=lease)
+                app = build_inference_app(coordination, storage, Engines(), tokens=TOKEN)
+                async with TestClient(TestServer(app)) as client:
+                    response = await client.post(
+                        "/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {TOKEN}", "x-reef-scenario": "plain"},
+                        json={"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    raw_response = await response.read()
+                    assert response.status == 200, raw_response
+                    records = tuple(
+                        item for item in store.records.replay("plain") if item.request_type is RequestType.INFERENCE
+                    )
+                    assert len(records) == 1
+                    stored = records[0]
+                    assert stored.payload["raw_record"]["encoding"] == "ascii_json"
+                    assert "OverflowError" in stored.payload["raw_record"]["reason"]
+                    assert stored.payload["response"] == {}
+        finally:
+            storage.close()
+            coordination.close()
+
+    asyncio.run(run())

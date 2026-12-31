@@ -17,6 +17,7 @@ UNENCODABLE_RECORD_ERRORS = (
     AttributeError,
     LookupError,
     RecursionError,
+    OverflowError,
 )
 
 

@@ -198,7 +198,9 @@ class ScenarioCandidates(CandidateArtifacts):
                 include_response=False,
             )
             summary = call.summary
-            if summary.finish_reason is not None and not is_utf8_json(summary.finish_reason):
+            if summary.finish_reason is not None and (
+                "\0" in summary.finish_reason or not is_utf8_json(summary.finish_reason)
+            ):
                 summary = replace(summary, finish_reason=None)
             fallback = evaluation_call_item(
                 scenario,
