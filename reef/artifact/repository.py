@@ -181,7 +181,8 @@ class Repository(ArtifactRepository):
     def synchronize_checkpoint(self, *, read_head: bool = False) -> None:
         """Repair a stale backend head from the committed checkpoint, never vice versa. The head is read when
         ``read_head`` is true or ``backend_head`` is None; else ``backend_head`` is the head. A move of the head from
-        outside Reef does not clear ``backend_head``, so only a read finds it."""
+        outside Reef does not clear ``backend_head``, so only a read finds it. Ensures pending durability flushes
+        for ``checkpoint`` succeed before marking the head synchronized."""
         checkpoint = self.require_checkpoint_artifact()
         # A failure below leaves the head unknown.
         known, self.backend_head = None if read_head else self.backend_head, None
@@ -191,6 +192,7 @@ class Repository(ArtifactRepository):
                 raise ArtifactConflictError("a committed checkpoint without a parent cannot repair a different head")
             parent = self.backend.resolve_snapshot(checkpoint.parent_revision)
             self.backend.commit_snapshot(checkpoint, expected_parent=parent)
+        self.backend.ensure_durable(checkpoint)
         self.backend_head = checkpoint
 
     def materialize(self, ref: SnapshotRef) -> Artifact:
