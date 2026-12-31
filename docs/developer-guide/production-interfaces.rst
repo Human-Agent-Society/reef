@@ -402,7 +402,9 @@ of the serving itself.
      - Return true to release it after the last tracked call closes or at the stop deadline, whichever comes first.
        The deadline applies even if calls remain registered. The default waits for the deadline.
        Before enabling early release, upgrade every evaluation worker, deploy handlers with
-       ``tracks_requests = True`` on every replica and let calls from older workers and replicas finish.
+       ``tracks_requests = True`` on every replica and let all calls and entire rollouts started by older versions finish.
+       A rollout between calls can still issue another untracked request.
+       To roll back, disable early release first and drain queued stops before restoring older versions.
    * - ``open``, ``adopt``, ``handler_for``, ``stop_serving``, ``release_unreferenced_artifacts``, ``shutdown``
      - No
      - The engine owner starts, takes over after a restart, releases what no route uses, and stops
