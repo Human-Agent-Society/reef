@@ -49,7 +49,6 @@ from reef.core.work.data import (
     DATA_IMPORT_KIND,
     DATA_IMPORT_KIND_CONTRACT,
     DATA_QUEUE,
-    MAX_QUERY_LIMIT,
     DataExportRequest,
     DataImportRequest,
     ExportResult,
@@ -66,8 +65,8 @@ TRAJECTORY_FILE_SUFFIXES = (".jsonl", ".jsonl.gz")
 #: An import ends a transaction at ``MAX_ITEMS_PER_CREATE`` items, or at the line that brings its lines to this
 #: many characters.
 MAX_IMPORT_BATCH_CHARACTERS = 32 * 1024 * 1024
-#: The items of an export by ID that ``run_export`` reads at a time. It holds them, and the item that it wrote last.
-#: Each item holds its whole content, so the items of a full request can be larger than the memory of the worker.
+#: The items that ``run_export`` reads at a time, whether selected by ID, by set, or by filter. It holds one page
+#: and the item that it wrote last; each item holds its whole content, so a larger page can exceed worker memory.
 EXPORT_READ_ITEMS = 16
 
 
@@ -235,9 +234,14 @@ def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportReq
         else:
             exported = ItemFilter(trajectory_set=request.set.name)
         after = 0
-        while page := store.query(owner, exported, after=after, limit=MAX_QUERY_LIMIT):
-            yield from page
+        while True:
+            page: tuple[StoredItem, ...] | None = store.query(owner, exported, after=after, limit=EXPORT_READ_ITEMS)
+            if not page:
+                break
             after = page[-1].sequence
+            yield from page
+            # The next read must not hold this page beside its own.
+            page = None
 
     with tempfile.TemporaryDirectory(prefix="reef-data-export-") as work:
         archive = Path(work) / "export.tar.gz"
