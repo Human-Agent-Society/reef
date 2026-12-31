@@ -17,6 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO
+from unittest.mock import patch
 
 import pytest
 from hypothesis import example, given, settings
@@ -60,13 +61,31 @@ def pid_gone(pid: int) -> bool:
     if sys.platform == "linux":
         try:
             stat = Path(f"/proc/{pid}/stat").read_text()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # Reaping before open gives ENOENT. Reaping between open and read can give ESRCH.
             return True
         # Comm (field 2) may contain spaces or parentheses; state follows the final ')'.
         _, sep, rest = stat.rpartition(")")
         return bool(sep) and rest.lstrip().startswith("Z")
     state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
     return not state or state.startswith("Z")
+
+
+@given(st.integers(min_value=1, max_value=255))
+@example(errno.ENOENT)
+@example(errno.ESRCH)
+@example(errno.EACCES)
+def test_only_disappearance_during_a_proc_stat_read_counts_as_exit(number: int) -> None:
+    with (
+        patch.object(sys, "platform", "linux"),
+        patch.object(Path, "read_text", side_effect=OSError(number, "reading proc stat")),
+    ):
+        if number in (errno.ENOENT, errno.ESRCH):
+            assert pid_gone(os.getpid())
+        else:
+            with pytest.raises(OSError) as failure:
+                pid_gone(os.getpid())
+            assert failure.value.errno == number
 
 
 def test_large_stdin_exceeding_pipe_buffer_is_delivered_to_slow_child(tmp_path: Path) -> None:
