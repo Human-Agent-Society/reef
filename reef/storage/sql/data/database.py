@@ -149,7 +149,13 @@ class SQLDataDatabase(ABC):
         connection.info[DELETED_ROWS_INFO_KEY] = True
 
     def finish_delete_mark(self, connection: Connection, *, committed: bool) -> None:
-        """Clear the pending delete marker on ``connection`` and advance ``delete_generation`` when it committed."""
+        """Clear the pending delete marker on ``connection`` and advance ``delete_generation`` when it committed.
+
+        Skip ``connection.info`` when ``connection.invalidated`` is true, because reading ``info`` on an invalidated
+        connection checks out a new pooled connection and an invalidated connection did not commit.
+        """
+        if connection.invalidated:
+            return
         if connection.info.pop(DELETED_ROWS_INFO_KEY, False) and committed:
             with self.delete_generation_lock:
                 self.delete_generation += 1

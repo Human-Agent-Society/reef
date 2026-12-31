@@ -5801,6 +5801,46 @@ def test_delete_generation_tracks_committed_deletes_and_ignores_rollbacks_and_ev
     assert store.delete_generation == initial + 1
 
 
+def test_finish_delete_mark_skips_info_on_invalidated_connection(tmp_path):
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
+        first = inference_record("first", "f" * 200)
+        store.create("acme", [first])
+        initial = store.delete_generation
+
+        class InvalidatedConnection:
+            invalidated = True
+
+            @property
+            def info(self):
+                raise AssertionError("connection.info must not be accessed on an invalidated connection")
+
+        store.finish_delete_mark(InvalidatedConnection(), committed=False)
+        store.finish_delete_mark(InvalidatedConnection(), committed=True)
+        assert store.delete_generation == initial
+
+        connect_attempts = 0
+
+        def fail_connect(dialect, conn_rec, cargs, cparams):
+            nonlocal connect_attempts
+            connect_attempts += 1
+            raise RuntimeError("unexpected reconnect")
+
+        sqlalchemy.event.listen(store.engine, "do_connect", fail_connect)
+        try:
+            with pytest.raises(RuntimeError, match="disconnect"), store.transaction() as connection:
+                rows = store.rows(connection, "acme", [first.item_id], content=False)
+                assert store.deleted_items.delete_rows(connection, "acme", rows, permanent=True)
+                connection.invalidate()
+                raise RuntimeError("disconnect")
+        finally:
+            sqlalchemy.event.remove(store.engine, "do_connect", fail_connect)
+
+        assert connect_attempts == 0
+        assert store.connection.invalidated is True
+        assert store.delete_generation == initial
+
+
 def test_purge_rows_matches_sequence_and_cutoff_and_releases_once(store):
     first, second, third = calls(1, 2, 3)
     store.create("acme", [first, second, third])
