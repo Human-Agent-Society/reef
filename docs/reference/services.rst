@@ -75,7 +75,7 @@ Starts the engines for the versions that each scenario serves, answers model req
 - **Adds work to:** `serving`_, `inference-owner`_
 - **Stores:**
 
-  - coordination store: reads served models; the engine owner writes them
+  - coordination store: replicas read routes and register tracked calls. The engine owner writes routes
   - scenario storage: appends records, and reads whether the round of a recipe script's model call is open
   - artifact repository: stages snapshots in ``storage.artifact-cache-dir``
 
@@ -161,7 +161,7 @@ Each queue has kinds of items. A kind written as ``name:{placeholder}`` is a fam
 ``serving``
 ~~~~~~~~~~~
 
-The serving work of the inference owner. Control adds a serve item for each new selection of a scenario, with the serial key serving:<scenario>, so that the work of one scenario runs in order. The inference owner adds a stop_serving item for each due stop, with the scenario 'serving' and the serial key 'serving', so that the stops run one at a time. When it takes over, it adds a copy of each finished serve item. Control adds one serve_artifact item per dedicated evaluation before admitting rollouts. Other rollouts request their own starts. The serial key is serve_evaluation:<scenario>:<evaluation_id> when dedicated_evaluation is true in the serving config. Shared starts use serve_artifact:<scenario>:<artifact_id>.
+The serving work of the inference owner. Control adds a serve item for each new selection of a scenario, with the serial key serving:<scenario>, so that the work of one scenario runs in order. The inference owner runs one stop_serving item at a time. Early stops omit the 'serving' serial key so a deferred stop cannot delay other deadlines. When the owner takes over, it adds a copy of each finished serve item. Control adds one serve_artifact item per dedicated evaluation before admitting rollouts. Other rollouts request their own starts. The serial key is serve_evaluation:<scenario>:<evaluation_id> when dedicated_evaluation is true in the serving config. Shared starts use serve_artifact:<scenario>:<artifact_id>.
 
 - **Added by:** `control`_, `inference`_, `evaluation`_
 - **Run by:** `inference`_
@@ -207,7 +207,7 @@ Serve a scenario's selected artifact and the artifacts beside it, and publish th
 ``stop_serving`` items
 ^^^^^^^^^^^^^^^^^^^^^^
 
-Stop serving an artifact whose scheduled stop is due, when no route uses its engine any more.
+Stop an unreferenced endpoint at its deadline, or earlier if the runtime opts in and all calls have ended.
 
 **Payload**
 
@@ -216,7 +216,7 @@ Stop serving an artifact whose scheduled stop is due, when no route uses its eng
    ``served`` : object, a ``ServedArtifact``
        the served artifact to stop, with exactly the keys ``artifact_id``, ``url`` and ``model_name`` (non-empty strings).
    ``stop_after`` : number
-       the finite time in seconds since the epoch from which the stop is due.
+       the fallback stop deadline in seconds since the epoch.
 
 **Result**: an empty object, ``{}``.
 

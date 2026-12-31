@@ -23,7 +23,7 @@ class ControlLeaseConflictError(ReefError):
 
 
 class ServedModels(ABC):
-    """Read access to ``served_models``.
+    """Read published routes and register calls that use them.
 
     Values: the state is a partial function from ``ScenarioModel`` to ``ServedArtifact``, a function from scenario
     name to the override that its routes serve with (a JSON object, empty when the scenario sets no serving field), a
