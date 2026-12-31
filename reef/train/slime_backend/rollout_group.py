@@ -16,7 +16,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -28,7 +28,11 @@ from reef.execution.executor.placement import GpuBundles
 from reef.execution.executor.process_guard import DEPLOYMENT_ENV
 from reef.storage.durable_files import read_json, write_json
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
-from reef.train.slime_backend.objectives.native import DATASET_SOURCE_PATH, SLIME_DEFAULT_SOURCE_PATH
+from reef.train.slime_backend.objectives.native import (
+    DATASET_SOURCE_PATH,
+    SLIME_DEFAULT_SOURCE_PATH,
+    SLIME_SYNC_ROLLOUT_PATH,
+)
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup
 
@@ -47,9 +51,37 @@ SERVING_FILE = "reef-serving.json"
 #: Bounded so cleanup finishes well inside ``DRIVER_STOP_TIMEOUT_S`` (60 s).
 INTERRUPTED_DETACH_TIMEOUT_S = 15.0
 
-#: Training-only argument names removed before handing arguments to Slime's serving owner and rollout manager.
-#: None of these fields are read by ``ServingCluster``, ``RolloutManager``, ``BatchBuilder``, ``ReefDatasetSource``,
-#: SGLang deployment/rollout, or Reef's task rollout generator.
+#: Slime's built-in queue data source for ``straw`` transport.
+SLIME_QUEUE_SOURCE_PATH = "slime.data.queue_data_source.QueueDataSource"
+#: Slime's built-in asynchronous rollout function.
+SLIME_ASYNC_ROLLOUT_PATH = "slime.rollout.fully_async_rollout.generate_rollout_fully_async"
+#: Data source paths built into Slime or Reef that do not pass arbitrary training fields to user hooks.
+DEFAULT_DATA_SOURCE_PATHS = frozenset({None, SLIME_DEFAULT_SOURCE_PATH, SLIME_QUEUE_SOURCE_PATH, DATASET_SOURCE_PATH})
+#: Rollout and evaluation function paths built into Slime.
+DEFAULT_ROLLOUT_FUNCTION_PATHS = frozenset({None, SLIME_SYNC_ROLLOUT_PATH, SLIME_ASYNC_ROLLOUT_PATH})
+#: Slime rollout-manager hook flags whose callables receive ``args`` directly.
+#: When any of these (or a non-default data source, rollout/eval function, or per-dataset eval hook) is set,
+#: ``serving_session_args`` keeps the full namespace so custom hooks can read training fields such as
+#: ``loss_type``, ``gamma``, or ``lr`` and ``serving_config_digest`` restarts the session if they change.
+ROLLOUT_MANAGER_HOOK_ARGS = (
+    "custom_rm_path",
+    "eval_custom_rm_path",
+    "custom_reward_post_process_path",
+    "custom_convert_samples_to_train_data_path",
+    "custom_generate_function_path",
+    "rollout_sample_hook_path",
+    "rollout_sample_filter_path",
+    "rollout_all_samples_process_path",
+    "dynamic_sampling_filter_path",
+    "buffer_filter_path",
+    "custom_rollout_log_function_path",
+    "custom_eval_rollout_log_function_path",
+)
+
+#: Training-only argument names removed before handing arguments to Slime's serving owner and rollout manager
+#: when no custom rollout-manager hook is configured. None of these fields are read by ``ServingCluster``,
+#: ``RolloutManager``, ``BatchBuilder``, ``ReefDatasetSource``, SGLang deployment/rollout, or Reef's task rollout
+#: generator.
 TRAINING_ONLY_SERVING_ARGS = frozenset(
     {
         # Optimizer, schedule, and regularization.
@@ -142,6 +174,27 @@ def serving_lease(lease: str) -> Iterator[None]:
         utils.RAY_DEFAULT_ENV_VARS.pop(DEPLOYMENT_ENV)
 
 
+def has_custom_rollout_hook(values: Mapping[str, object]) -> bool:
+    """Whether ``values`` configures a custom Slime rollout-manager hook that receives ``args``."""
+    if any(values.get(name) for name in ROLLOUT_MANAGER_HOOK_ARGS):
+        return True
+    if values.get("data_source_path") not in DEFAULT_DATA_SOURCE_PATHS:
+        return True
+    if values.get("rollout_function_path") not in DEFAULT_ROLLOUT_FUNCTION_PATHS:
+        return True
+    if values.get("eval_function_path") not in DEFAULT_ROLLOUT_FUNCTION_PATHS:
+        return True
+    eval_datasets = values.get("eval_datasets")
+    if isinstance(eval_datasets, list | tuple):
+        for dataset in eval_datasets:
+            if isinstance(dataset, Mapping):
+                if dataset.get("custom_rm_path") or dataset.get("custom_generate_function_path"):
+                    return True
+            elif getattr(dataset, "custom_rm_path", None) or getattr(dataset, "custom_generate_function_path", None):
+                return True
+    return False
+
+
 def serving_session_args(
     args: SlimeArguments, *, is_rollout: bool, family: SlimeAlgorithm | None = None
 ) -> SlimeArguments:
@@ -152,20 +205,26 @@ def serving_session_args(
     ``validate_attachment`` check. Rollout, engine, router, and batch-building fields stay intact so genuine
     rollout changes recycle the session via ``serving_config_digest``.
 
+    When any custom rollout-manager hook is configured (``has_custom_rollout_hook``), all fields are kept so user
+    hooks can read training fields such as ``loss_type``, ``gamma``, or ``lr`` and restart cleanly when those
+    fields change.
+
     For non-rollout jobs (``is_rollout=False``) attaching only to share GPU placements, Slime's unset or default
     ``data_source_path`` is normalized to ``DATASET_SOURCE_PATH`` so a trajectory job can reuse a session started
     by a dataset or task job.
     """
     serving_args = copy.deepcopy(args)
     values = vars(serving_args)
+    if not is_rollout and values.get("data_source_path") in (None, SLIME_DEFAULT_SOURCE_PATH):
+        serving_args.data_source_path = DATASET_SOURCE_PATH
+    if has_custom_rollout_hook(values):
+        return serving_args
     removed = set(TRAINING_ONLY_SERVING_ARGS)
     if family is not None:
         removed.update(family.settings_attributes().values())
     for name in list(values):
         if name in removed or name.startswith("reef_"):
             values.pop(name, None)
-    if not is_rollout and values.get("data_source_path") in (None, SLIME_DEFAULT_SOURCE_PATH):
-        serving_args.data_source_path = DATASET_SOURCE_PATH
     return serving_args
 
 

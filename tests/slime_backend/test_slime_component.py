@@ -3141,3 +3141,106 @@ def test_serving_session_args_keeps_rollout_fields_and_normalizes_non_rollout_so
 
     rollout_args = serving_session_args(args, is_rollout=True)
     assert rollout_args.data_source_path == "slime.data.data_source.RolloutDataSourceWithBuffer"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "hook_fields",
+    [
+        {"custom_rm_path": "pkg.hooks.reward"},
+        {"eval_custom_rm_path": "pkg.hooks.eval_reward"},
+        {"custom_reward_post_process_path": "pkg.hooks.post_reward"},
+        {"custom_convert_samples_to_train_data_path": "pkg.hooks.convert"},
+        {"custom_generate_function_path": "pkg.hooks.generate"},
+        {"rollout_sample_hook_path": ["pkg.hooks.sample"]},
+        {"rollout_sample_filter_path": "pkg.hooks.sample_filter"},
+        {"rollout_all_samples_process_path": "pkg.hooks.process_all"},
+        {"dynamic_sampling_filter_path": "pkg.hooks.dynamic_filter"},
+        {"buffer_filter_path": "pkg.hooks.buffer_filter"},
+        {"custom_rollout_log_function_path": "pkg.hooks.rollout_log"},
+        {"custom_eval_rollout_log_function_path": "pkg.hooks.eval_rollout_log"},
+        {"data_source_path": "pkg.hooks.CustomDataSource"},
+        {"rollout_function_path": "pkg.hooks.custom_rollout"},
+        {"eval_function_path": "pkg.hooks.custom_eval"},
+        {"eval_datasets": [SimpleNamespace(custom_rm_path="pkg.hooks.ds_rm", custom_generate_function_path=None)]},
+        {"eval_datasets": [{"custom_generate_function_path": "pkg.hooks.ds_gen"}]},
+    ],
+)
+def test_serving_session_args_keeps_full_args_when_rollout_hook_is_configured(hook_fields) -> None:
+    base_fields: dict[str, Any] = {
+        "lr": 2e-6,
+        "gamma": 0.99,
+        "loss_type": "policy_loss",
+        "reef_load_optimizer_state": True,
+        "rollout_temperature": 0.8,
+        "rollout_batch_size": 4,
+        "data_source_path": "slime.data.data_source.RolloutDataSourceWithBuffer",
+        "rollout_function_path": "slime.rollout.sglang_rollout.generate_rollout",
+        **hook_fields,
+    }
+    args = SlimeArguments(**base_fields)
+    changed_args = SlimeArguments(**{**base_fields, "lr": 5e-6, "gamma": 0.95, "loss_type": "custom_loss"})
+
+    serving_args = serving_session_args(args, is_rollout=True)
+    changed_serving_args = serving_session_args(changed_args, is_rollout=True)
+
+    assert serving_args.lr == 2e-6
+    assert serving_args.gamma == 0.99
+    assert serving_args.loss_type == "policy_loss"
+    assert serving_args.reef_load_optimizer_state is True
+    assert serving_config_digest(serving_args) != serving_config_digest(changed_serving_args)
+
+
+@pytest.mark.unit
+def test_serving_session_args_strips_training_args_for_builtin_source_and_rollout_paths() -> None:
+    args = SlimeArguments(
+        lr=2e-6,
+        gamma=0.99,
+        loss_type="policy_loss",
+        rollout_sample_hook_path=[],
+        data_source_path="slime.data.queue_data_source.QueueDataSource",
+        rollout_function_path="slime.rollout.fully_async_rollout.generate_rollout_fully_async",
+        eval_function_path="slime.rollout.sglang_rollout.generate_rollout",
+        eval_datasets=[SimpleNamespace(custom_rm_path=None, custom_generate_function_path=None)],
+    )
+    serving_args = serving_session_args(args, is_rollout=True)
+    for removed in ("lr", "gamma", "loss_type"):
+        assert removed not in vars(serving_args)
+
+
+@pytest.mark.unit
+def test_batch_builder_reward_post_process_hook_reads_training_args(tmp_path, monkeypatch) -> None:
+    pytest.importorskip("torch")
+    install_slime_parser_stubs()
+    from slime.data.batch_builder import BatchBuilder
+
+    hook_file = tmp_path / "custom_rollout_hook.py"
+    hook_file.write_text(
+        "def post_process(args, samples):\n"
+        "    assert args.loss_type == 'policy_loss'\n"
+        "    assert args.gamma == 0.97\n"
+        "    assert args.lr == 3e-6\n"
+        "    raw = [sample.reward for sample in samples]\n"
+        "    return raw, [reward * args.gamma for reward in raw]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    args = SlimeArguments(
+        lr=3e-6,
+        gamma=0.97,
+        loss_type="policy_loss",
+        rollout_function_path="slime.rollout.sglang_rollout.generate_rollout",
+        data_source_path="reef.train.slime_backend.dataset_source.ReefDatasetSource",
+        custom_reward_post_process_path="custom_rollout_hook.post_process",
+        custom_convert_samples_to_train_data_path=None,
+    )
+    serving_args = serving_session_args(args, is_rollout=True)
+    builder = BatchBuilder(serving_args)
+
+    raw, processed = builder._post_process_rewards([SimpleNamespace(reward=2.0)])
+    assert raw == [2.0]
+    assert processed == [pytest.approx(1.94)]
+
+    # Changing a training field read by the hook changes the session digest so engines restart cleanly.
+    changed = SlimeArguments(**{**vars(args), "gamma": 0.5})
+    assert serving_config_digest(serving_session_args(changed, is_rollout=True)) != serving_config_digest(serving_args)

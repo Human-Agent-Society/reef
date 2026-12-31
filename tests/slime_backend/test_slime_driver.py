@@ -4889,6 +4889,8 @@ import sys, time
 from pathlib import Path
 from types import SimpleNamespace
 import ray
+from tests.support.slime_component import install_slime_parser_stubs
+install_slime_parser_stubs()
 from slime.ray.placement_group import RolloutStartup
 from slime.ray.rollout import RolloutManager
 from slime.ray.training_recovery import RECOVERY_NAMESPACE
@@ -5001,7 +5003,11 @@ def test_a_cancel_during_generation_leaves_the_deployment_able_to_train(tmp_path
         deadline = time.monotonic() + 60
         component.start_jobs()
         while not (component.root / "generating").exists():
-            assert time.monotonic() < deadline, (component.job_directory("job-0") / "driver.log").read_text()[-3000:]
+            status = component.status("job-0")
+            if status.state != "running" or time.monotonic() >= deadline:
+                log_path = component.job_directory("job-0") / "driver.log"
+                detail = log_path.read_text()[-3000:] if log_path.exists() else (status.error or "no driver.log")
+                raise AssertionError(f"job-0 did not reach generation ({status.state}): {detail}")
             time.sleep(0.1)
         started = time.monotonic()
         component.cancel("job-0")
