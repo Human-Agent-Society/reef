@@ -51,6 +51,9 @@ from reef.artifact.git_lfs_workspace import (
     RefLayout,
     RefUpdate,
     encoded_scenario,
+    fsync_file,
+    fsync_local_refs,
+    git_fsync_config,
     local_directory,
     removal,
     remove_workspace,
@@ -60,6 +63,7 @@ from reef.artifact.git_lfs_workspace import (
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SnapshotRef
+from reef.storage import durable_files
 
 #: The most seconds of one check of a scenario's registration in the Git repository. Requests wait for it, so a remote
 #: that does not answer gives an error and not an endless wait.
@@ -594,8 +598,13 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                     (tree / path).parent.mkdir(parents=True, exist_ok=True)
                     link_or_copy(str(source / path), str(tree / path))
                 for path, text in files.items():
-                    (tree / path).write_text(text, encoding="utf-8")
+                    target = tree / path
+                    target.write_text(text, encoding="utf-8")
+                    fsync_file(target)
+                for directory, _, _ in os.walk(tree, topdown=False):
+                    durable_files.fsync_dir(Path(directory))
                 tree.rename(destination)
+                durable_files.fsync_dir(destination.parent)
         except OSError:
             # Publication already succeeded. Materialization can fetch the snapshot later.
             return
@@ -734,7 +743,7 @@ class GitLFSArtifactBackend(ArtifactBackend):
         archived: list[str] = []
         ref_name = self._refs.scenario(encoded)
         if self._repository.exists():
-            client = GitClient(self._work_dir / ".registration-check")
+            client = GitClient(self._work_dir / ".registration-check", dict(git_fsync_config()))
             git_dir = ("git", "--git-dir", str(self._repository))
             sha = client.run((*git_dir, "rev-parse", "--verify", "--quiet", ref_name), source_error=True)
             if sha:
@@ -746,6 +755,7 @@ class GitLFSArtifactBackend(ArtifactBackend):
                     source_error=True,
                     input_text=f"update {archived_ref} {sha}\ndelete {ref_name} {sha}\n",
                 )
+                fsync_local_refs(self._repository, (archived_ref, ref_name))
                 archived.append(archived_ref)
         work_dir = self._work_dir / encoded
         if remove_workspace(work_dir):
