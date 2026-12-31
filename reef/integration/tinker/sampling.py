@@ -153,7 +153,7 @@ class TinkerSDKSampler(TinkerSampler):
         """The base model's sampling client, made at the first call."""
         if self.base_client is None:
             try:
-                self.base_client = self._service.create_sampling_client(base_model=self._model)
+                self.base_client = self._service.create_sampling_client(base_model=self._model).result()
             except (self._sdk.TinkerError, *retryable_tinker_errors()) as exc:
                 raise upstream_error_from_tinker(exc) from exc
         return self.base_client

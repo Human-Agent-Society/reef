@@ -146,6 +146,9 @@ class Sampler:
         self.topk_logprobs: list | None = None
         self.refusal: Exception | None = None
 
+    def result(self, timeout=None):
+        return self
+
     def get_base_model(self):
         return "Qwen/Qwen3-8B"
 
@@ -1233,3 +1236,79 @@ def test_sampler_translates_retryable_exception_from_sample_future(client, sampl
     assert exc_info.value.status == 502
     assert exc_info.value.retry_after_seconds is None
     assert exc_info.value.__cause__ is error
+
+
+@pytest.mark.unit
+def test_sampler_does_not_cache_a_failed_base_client_future(client, sampler, monkeypatch):
+    error = APIStatusError("billing issue", status_code=402)
+    attempts = 0
+
+    def create_flaky_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        attempts += 1
+        self.events.append(("base_sampler", base_model))
+        if attempts == 1:
+            return FailingCloseFuture(error)
+        return self.sampler
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_flaky_sampling_client)
+    sampler.base_client = None
+    with pytest.raises(UpstreamStatusError, match="billing issue") as exc_info:
+        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert exc_info.value.status == 402
+    assert exc_info.value.__cause__ is error
+    assert sampler.base_client is None
+
+    result = sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert result.tokens == (20, 21)
+    assert sampler.base_client is client._service.sampler
+    assert sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0).tokens == (20, 21)
+    assert [event for event in client._sdk.events if event[0] == "base_sampler"] == [
+        ("base_sampler", client._model)
+    ] * 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("operation", ["chat_template", "base_logprobs"])
+def test_kl_client_does_not_cache_a_failed_base_client_future(client, monkeypatch, operation):
+    class TokenizerSampler(Sampler):
+        def get_tokenizer(self):
+            return TemplateTokenizer({})
+
+    error = APIStatusError("service unavailable", status_code=503)
+    replacement = TokenizerSampler(client._sdk.events)
+    client._service.sampler = replacement
+    attempts = 0
+
+    def create_flaky_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        attempts += 1
+        self.events.append(("base_sampler", base_model))
+        if attempts == 1:
+            return FailingCloseFuture(error)
+        return self.sampler
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_flaky_sampling_client)
+    client.base_client = None
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+
+    def invoke():
+        if operation == "chat_template":
+            return client.chat_template({})
+        return client._base_logprobs([row])
+
+    with pytest.raises(APIStatusError, match="service unavailable") as exc_info:
+        invoke()
+    assert exc_info.value is error
+    assert client.base_client is None
+
+    second = invoke()
+    assert client.base_client is replacement
+    if operation == "base_logprobs":
+        assert second == [[-0.5, -0.7]]
+    else:
+        assert second.tokenizer is not None
+    invoke()
+    assert [event for event in client._sdk.events if event[0] == "base_sampler"] == [
+        ("base_sampler", client._model)
+    ] * 2

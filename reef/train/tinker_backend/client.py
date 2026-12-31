@@ -481,7 +481,7 @@ class TinkerSDKClient(TinkerClient):
 
     def chat_template(self, template_kwargs: Mapping[str, Any]) -> ChatTemplate:
         if self.base_client is None:
-            self.base_client = self._service.create_sampling_client(base_model=self._model)
+            self.base_client = self._service.create_sampling_client(base_model=self._model).result()
         return TokenizerChatTemplate(self.base_client.get_tokenizer(), template_kwargs)
 
     def _base_logprobs(self, rows: Sequence[TokenRow]) -> list[list[float]]:
@@ -489,7 +489,7 @@ class TinkerSDKClient(TinkerClient):
         for attempt in range(2):
             try:
                 if self.base_client is None:
-                    self.base_client = self._service.create_sampling_client(base_model=self._model)
+                    self.base_client = self._service.create_sampling_client(base_model=self._model).result()
                 base_client = self.base_client
                 futures = [
                     base_client.compute_logprobs(self._sdk.ModelInput.from_ints(list(row.tokens))) for row in rows
