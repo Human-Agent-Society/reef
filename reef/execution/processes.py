@@ -19,7 +19,7 @@ import subprocess
 import sys
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,10 +46,18 @@ def close_pipe(selector: selectors.BaseSelector, pipe: IO[bytes] | None) -> None
         pipe.close()
 
 
-def read_pipe(selector: selectors.BaseSelector, pipe: IO[bytes], chunks: list[bytes]) -> tuple[bool, int]:
+def read_pipe(
+    selector: selectors.BaseSelector,
+    pipe: IO[bytes],
+    chunks: list[bytes],
+    max_bytes: int = READ_CHUNK_BYTES,
+) -> tuple[bool, int]:
     """Read available bytes from a non-blocking pipe; return ``(closed, byte_count)``."""
+    read_size = min(READ_CHUNK_BYTES, max_bytes)
+    if read_size <= 0:
+        return False, 0
     try:
-        data = os.read(pipe.fileno(), READ_CHUNK_BYTES)
+        data = os.read(pipe.fileno(), read_size)
     except BlockingIOError:
         return False, 0
     except OSError:
@@ -83,13 +91,16 @@ def drain_pipes(
         if not events:
             break
         for key, _ in events:
+            remaining_budget = byte_budget - read_total
+            if remaining_budget <= 0:
+                break
             if key.data == "stdout" and stdout_pipe is not None:
-                closed, count = read_pipe(selector, stdout_pipe, stdout_chunks)
+                closed, count = read_pipe(selector, stdout_pipe, stdout_chunks, max_bytes=remaining_budget)
                 read_total += count
                 if closed:
                     stdout_pipe = None
             elif key.data == "stderr" and stderr_pipe is not None:
-                closed, count = read_pipe(selector, stderr_pipe, stderr_chunks)
+                closed, count = read_pipe(selector, stderr_pipe, stderr_chunks, max_bytes=remaining_budget)
                 read_total += count
                 if closed:
                     stderr_pipe = None
@@ -111,75 +122,113 @@ def child_exited(process: subprocess.Popen[bytes]) -> tuple[bool, bool]:
             if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
                 return True, True
             return False, False
-        except ChildProcessError:
+        except (AttributeError, ChildProcessError):
             return process.poll() is not None, False
     return process.poll() is not None, False
 
 
-def open_exit_watcher(process: subprocess.Popen[bytes]) -> tuple[Callable[[], tuple[bool, bool]], Callable[[], None]]:
-    """Observe child exit without reaping when supported; return ``(check, close)``."""
+class ExitWatcher(ABC):
+    """Non-blocking observer of one child's exit state owned by ProcessScope.run.
+
+    check returns ``(exited, still_zombie)`` without blocking. Subclasses that
+    keep an OS handle release it in close; close is idempotent.
+    """
+
+    @abstractmethod
+    def check(self) -> tuple[bool, bool]: ...
+
+    @abstractmethod
+    def close(self) -> None: ...
+
+
+class PollExitWatcher(ExitWatcher):
+    """ExitWatcher backed by ``child_exited`` or ``process.poll()``.
+
+    process is the watched child. use_waitid selects ``child_exited``; when
+    False, check falls back directly to ``process.poll()``.
+    """
+
+    def __init__(self, process: subprocess.Popen[bytes], *, use_waitid: bool) -> None:
+        self.process = process
+        self.use_waitid = use_waitid
+
+    def check(self) -> tuple[bool, bool]:
+        if self.use_waitid:
+            return child_exited(self.process)
+        return self.process.poll() is not None, False
+
+    def close(self) -> None:
+        return None
+
+
+def open_exit_watcher(process: subprocess.Popen[bytes]) -> ExitWatcher:
+    """Observe child exit without reaping when supported."""
     if sys.platform == "darwin":
         try:
             kq = select.kqueue()
-        except OSError:
-            return (lambda: (process.poll() is not None, False)), (lambda: None)
-        event = select.kevent(
-            process.pid,
-            filter=select.KQ_FILTER_PROC,
-            flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
-            fflags=select.KQ_NOTE_EXIT,
-        )
+        except (AttributeError, OSError):
+            return PollExitWatcher(process, use_waitid=False)
         try:
+            event = select.kevent(
+                process.pid,
+                filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                fflags=select.KQ_NOTE_EXIT,
+            )
             events = kq.control([event], 1, 0)
-        except OSError:
+        except (AttributeError, OSError):
             kq.close()
-            return (lambda: (process.poll() is not None, False)), (lambda: None)
-        exited = False
-        closed = False
-
-        def close_kqueue() -> None:
-            nonlocal closed
-            if not closed:
-                closed = True
-                kq.close()
+            return PollExitWatcher(process, use_waitid=False)
 
         def event_exited(ev: select.kevent) -> bool:
             if ev.flags & select.KQ_EV_ERROR:
                 return ev.data == errno.ESRCH
             return bool(ev.fflags & select.KQ_NOTE_EXIT)
 
+        already_exited = False
         if events:
             if event_exited(events[0]):
-                exited = True
-                close_kqueue()
+                already_exited = True
+                kq.close()
             else:
-                close_kqueue()
-                return (lambda: (process.poll() is not None, False)), (lambda: None)
+                kq.close()
+                return PollExitWatcher(process, use_waitid=False)
 
-        def check_kqueue() -> tuple[bool, bool]:
-            nonlocal exited
-            if process.returncode is not None:
-                return True, False
-            if exited:
-                return True, True
-            if closed:
-                return process.poll() is not None, False
-            try:
-                ready = kq.control(None, 1, 0)
-            except OSError:
-                close_kqueue()
-                return process.poll() is not None, False
-            if not ready:
-                return False, False
-            if event_exited(ready[0]):
-                exited = True
-                close_kqueue()
-                return True, True
-            close_kqueue()
-            return process.poll() is not None, False
+        class KqueueExitWatcher(ExitWatcher):
+            """ExitWatcher backed by Darwin kqueue NOTE_EXIT without reaping."""
 
-        return check_kqueue, close_kqueue
-    return (lambda: child_exited(process)), (lambda: None)
+            def __init__(self) -> None:
+                self.exited = already_exited
+                self.closed = already_exited
+
+            def check(self) -> tuple[bool, bool]:
+                if process.returncode is not None:
+                    return True, False
+                if self.exited:
+                    return True, True
+                if self.closed:
+                    return process.poll() is not None, False
+                try:
+                    ready = kq.control(None, 1, 0)
+                except OSError:
+                    self.close()
+                    return process.poll() is not None, False
+                if not ready:
+                    return False, False
+                if event_exited(ready[0]):
+                    self.exited = True
+                    self.close()
+                    return True, True
+                self.close()
+                return process.poll() is not None, False
+
+            def close(self) -> None:
+                if not self.closed:
+                    self.closed = True
+                    kq.close()
+
+        return KqueueExitWatcher()
+    return PollExitWatcher(process, use_waitid=True)
 
 
 class ProcessSetup(ABC):
@@ -303,7 +352,11 @@ class RunningProcess:
     termination request sets it to stopped or timed_out and sets kill_at to a
     monotonic deadline. Later requests do not change either. The scope's
     condition protects these fields. kill_sent records whether KILL was already
-    sent, so a reaped group is never signalled twice. Only ProcessScope creates and reads this state.
+    sent, so a reaped group is never signalled twice. exit_watcher observes
+    direct child exit without reaping while ProcessScope.run owns the watcher.
+    signal_error records an unsuppressed PermissionError so cleanup does not
+    retry a failed kill or block waiting on an unstoppable child. Only
+    ProcessScope creates and reads this state.
     """
 
     def __init__(self, process: subprocess.Popen[bytes], request: ProcessRequest) -> None:
@@ -314,6 +367,16 @@ class RunningProcess:
         self.reason: Literal["exited", "timed_out", "stopped"] = "exited"
         self.kill_at: float | None = None
         self.kill_sent = False
+        self.exit_watcher: ExitWatcher | None = None
+        self.signal_error: PermissionError | None = None
+
+    def confirm_exit_without_reaping(self) -> bool:
+        if self.process.returncode is not None:
+            return True
+        if self.exit_watcher is None:
+            return False
+        exited, _ = self.exit_watcher.check()
+        return exited
 
     def signal(self, signum: int) -> None:
         """Signal the group or child; an already removed target needs no signal."""
@@ -326,9 +389,11 @@ class RunningProcess:
                 self.process.send_signal(signum)
         except ProcessLookupError:
             pass
-        except PermissionError:
+        except PermissionError as exc:
             # Darwin reports EPERM when signalling a process group that holds only zombies.
-            if not (sys.platform == "darwin" and self.request.new_session and self.process.returncode is None):
+            # Confirm the direct child exited without reaping before suppressing it.
+            if not (sys.platform == "darwin" and self.request.new_session and self.confirm_exit_without_reaping()):
+                self.signal_error = exc
                 raise
         if signum == signal.SIGKILL:
             self.kill_sent = True
@@ -454,7 +519,7 @@ class ProcessScope(Execution):
             self.live[process.pid] = child
         deadline = None if request.timeout_seconds is None else time.monotonic() + request.timeout_seconds
         selector: selectors.BaseSelector | None = None
-        close_exit_watcher: Callable[[], None] | None = None
+        exit_watcher: ExitWatcher | None = None
         stdin_pipe: IO[bytes] | None = process.stdin
         stdout_pipe: IO[bytes] | None = process.stdout
         stderr_pipe: IO[bytes] | None = process.stderr
@@ -462,9 +527,12 @@ class ProcessScope(Execution):
         stderr_chunks: list[bytes] = []
         stdin_view = memoryview(b"")
         stdin_offset = 0
+        wait_on_exit = True
         try:
             selector = selectors.DefaultSelector()
-            check_exit, close_exit_watcher = open_exit_watcher(process)
+            exit_watcher = open_exit_watcher(process)
+            with self.condition:
+                child.exit_watcher = exit_watcher
             if stdin_bytes is not None and stdin_pipe is not None:
                 if not stdin_bytes:
                     close_pipe(selector, stdin_pipe)
@@ -480,10 +548,12 @@ class ProcessScope(Execution):
                 os.set_blocking(stderr_pipe.fileno(), False)
                 selector.register(stderr_pipe, selectors.EVENT_READ, "stderr")
             while True:
-                exited, still_zombie = check_exit()
+                exited, still_zombie = exit_watcher.check()
                 if exited:
                     break
                 with self.condition:
+                    if child.signal_error is not None:
+                        raise child.signal_error
                     now = time.monotonic()
                     if deadline is not None and now >= deadline:
                         child.request_stop("timed_out", request.grace_seconds)
@@ -566,20 +636,36 @@ class ProcessScope(Execution):
                 )
         except BaseException:
             with self.condition:
-                child.signal(signal.SIGKILL)
-            process.wait()
+                if child.signal_error is not None:
+                    wait_on_exit = False
+                else:
+                    try:
+                        child.signal(signal.SIGKILL)
+                    except PermissionError:
+                        wait_on_exit = False
+                        raise
+            if wait_on_exit:
+                process.wait()
             raise
         finally:
-            if close_exit_watcher is not None:
-                close_exit_watcher()
+            if exit_watcher is not None:
+                with self.condition:
+                    child.exit_watcher = None
+                exit_watcher.close()
             if selector is not None:
                 close_pipe(selector, stdin_pipe)
                 close_pipe(selector, stdout_pipe)
                 close_pipe(selector, stderr_pipe)
                 selector.close()
-            # Popen's context manager closes any remaining pipes after exit or an exception.
-            with process:
-                pass
+            else:
+                for pipe in (stdin_pipe, stdout_pipe, stderr_pipe):
+                    if pipe is not None:
+                        with contextlib.suppress(OSError):
+                            pipe.close()
+            # Popen's context manager closes any remaining pipes and waits after exit or a killable exception.
+            if wait_on_exit:
+                with process:
+                    pass
             with self.condition:
                 self.live.pop(process.pid)
                 self.condition.notify_all()

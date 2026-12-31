@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import os
+import select
+import selectors
 import signal
 import subprocess
 import sys
@@ -12,12 +15,21 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import IO
 
 import pytest
 from tests.support.polling import wait_until, written_pid
 
 from reef.execution import processes
-from reef.execution.processes import ProcessRequest, ProcessScope
+from reef.execution.processes import (
+    EXIT_DRAIN_MAX_BYTES,
+    ExitWatcher,
+    ProcessRequest,
+    ProcessScope,
+    RunningProcess,
+    drain_pipes,
+    open_exit_watcher,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -216,3 +228,190 @@ def test_non_utf8_output_is_decoded_with_replacement_and_normalized_newlines(tmp
 
     crlf_result = ProcessScope().run(request(tmp_path, r"import sys; sys.stdout.buffer.write(b'a\r\nb\rc\n')"))
     assert crlf_result.stdout == "a\nb\nc\n"
+
+
+class FakeExitWatcher(ExitWatcher):
+    """Fixed ExitWatcher result for Darwin EPERM regression tests."""
+
+    def __init__(self, state: tuple[bool, bool]) -> None:
+        self.state = state
+
+    def check(self) -> tuple[bool, bool]:
+        return self.state
+
+    def close(self) -> None:
+        return None
+
+
+def test_open_exit_watcher_falls_back_when_darwin_lacks_kqueue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delattr(select, "kqueue", raising=False)
+    process = subprocess.Popen([sys.executable, "-c", "pass"], cwd=tmp_path)
+    watcher = open_exit_watcher(process)
+    try:
+        wait_until(lambda: watcher.check()[0], message="fallback watcher did not observe exit")
+        assert watcher.check() == (True, False)
+    finally:
+        watcher.close()
+        process.wait()
+
+
+def test_drain_pipes_caps_reads_across_both_pipes_at_byte_budget() -> None:
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    os.set_blocking(out_r, False)
+    os.set_blocking(err_r, False)
+    selector = selectors.DefaultSelector()
+    stdout_pipe = os.fdopen(out_r, "rb", buffering=0)
+    stderr_pipe = os.fdopen(err_r, "rb", buffering=0)
+    selector.register(stdout_pipe, selectors.EVENT_READ, "stdout")
+    selector.register(stderr_pipe, selectors.EVENT_READ, "stderr")
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    try:
+        os.write(out_w, b"o" * 8)
+        os.write(err_w, b"e" * 8)
+        _, _, read_total = drain_pipes(
+            selector,
+            stdout_pipe,
+            stderr_pipe,
+            stdout_chunks,
+            stderr_chunks,
+            timeout=0.5,
+            byte_budget=10,
+        )
+        assert read_total == 10
+        assert sum(len(chunk) for chunk in stdout_chunks) + sum(len(chunk) for chunk in stderr_chunks) == 10
+    finally:
+        os.close(out_w)
+        os.close(err_w)
+        stdout_pipe.close()
+        stderr_pipe.close()
+        selector.close()
+
+
+def test_post_exit_drain_does_not_exceed_byte_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_drain_pipes = processes.drain_pipes
+    drain_calls: list[tuple[int, int]] = []
+
+    def record_drain_pipes(
+        selector: selectors.BaseSelector,
+        stdout_pipe: IO[bytes] | None,
+        stderr_pipe: IO[bytes] | None,
+        stdout_chunks: list[bytes],
+        stderr_chunks: list[bytes],
+        *,
+        timeout: float,
+        byte_budget: int,
+    ) -> tuple[IO[bytes] | None, IO[bytes] | None, int]:
+        out, err, count = real_drain_pipes(
+            selector,
+            stdout_pipe,
+            stderr_pipe,
+            stdout_chunks,
+            stderr_chunks,
+            timeout=timeout,
+            byte_budget=byte_budget,
+        )
+        drain_calls.append((byte_budget, count))
+        return out, err, count
+
+    monkeypatch.setattr(processes, "EXIT_DRAIN_SECONDS", 1.0)
+    monkeypatch.setattr(processes, "drain_pipes", record_drain_pipes)
+    pid_file = tmp_path / "writer.pid"
+    ready_file = tmp_path / "writer.ready"
+    descendant_source = (
+        "import os, pathlib, sys, time; "
+        "parent = int(sys.argv[1]); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+        f"pathlib.Path({str(ready_file)!r}).write_text('ready'); "
+        "\nwhile os.getppid() == parent:\n"
+        "    time.sleep(0.001)\n"
+        "out = b'o' * 1000\n"
+        "err = b'e' * 1000\n"
+        "for _ in range(3000):\n"
+        "    try:\n"
+        "        os.write(1, out)\n"
+        "        os.write(2, err)\n"
+        "    except OSError:\n"
+        "        break\n"
+    )
+    parent_source = (
+        "import os, pathlib, subprocess, sys, time; "
+        f"subprocess.Popen([sys.executable, '-c', {descendant_source!r}, str(os.getpid())], start_new_session=True); "
+        f"ready = pathlib.Path({str(ready_file)!r}); "
+        "\nwhile not ready.exists():\n"
+        "    time.sleep(0.005)\n"
+    )
+    try:
+        ProcessScope().run(request(tmp_path, parent_source, timeout_seconds=10.0))
+    finally:
+        kill_pid(pid_file)
+    assert drain_calls
+    assert all(count <= budget for budget, count in drain_calls)
+    total_drained = sum(count for _, count in drain_calls)
+    assert 0 < total_drained <= EXIT_DRAIN_MAX_BYTES
+
+
+def test_darwin_permission_error_is_suppressed_only_when_exit_is_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    def deny_killpg(_pgid: int, _signum: int) -> None:
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", deny_killpg)
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], cwd=tmp_path)
+    try:
+        child = RunningProcess(process, request(tmp_path, "pass"))
+        child.exit_watcher = FakeExitWatcher((False, False))
+        with pytest.raises(PermissionError):
+            child.signal(signal.SIGKILL)
+        assert not child.kill_sent
+        assert child.signal_error is not None
+
+        child.signal_error = None
+        child.exit_watcher = FakeExitWatcher((True, True))
+        child.signal(signal.SIGTERM)
+        child.signal(signal.SIGKILL)
+        assert child.kill_sent
+        assert child.signal_error is None
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_process_scope_run_raises_promptly_on_darwin_eperm_for_live_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_killpg = os.killpg
+    killpg_calls: list[int] = []
+    pid_file = tmp_path / "live.pid"
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(processes, "open_exit_watcher", lambda _proc: FakeExitWatcher((False, False)))
+
+    def deny_killpg(pgid: int, signum: int) -> None:
+        killpg_calls.append(signum)
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", deny_killpg)
+    scope = ProcessScope()
+    source = f"import os, pathlib, time; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(30)"
+    started = time.monotonic()
+    try:
+        with pytest.raises(PermissionError):
+            scope.run(request(tmp_path, source, timeout_seconds=0.2, grace_seconds=0.0))
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0
+        assert killpg_calls == [signal.SIGKILL]
+        assert scope.pids() == ()
+    finally:
+        if pid_file.exists():
+            with contextlib.suppress(ValueError, ProcessLookupError, PermissionError):
+                real_killpg(int(pid_file.read_text().strip()), signal.SIGKILL)
+        if pid_file.exists():
+            with contextlib.suppress(ValueError, ChildProcessError, OSError):
+                os.waitpid(int(pid_file.read_text().strip()), 0)
