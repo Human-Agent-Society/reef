@@ -1,7 +1,7 @@
-"""The judge server of the skill stream: reef-eval's template judge with two changes.
+"""The judge server of the skill stream: reef-eval's template judge with three changes.
 
 Copied from reef-eval's ``tasks/_template/environment/judge_server.py``
-(the protocol below is the template's, verbatim) with two differences for
+(the protocol below is the template's, verbatim) with three differences for
 a stage whose submissions are evaluation requests rather than solutions:
 
 - ``score.py`` may return ``data`` (here: the step and every skill's
@@ -9,6 +9,9 @@ a stage whose submissions are evaluation requests rather than solutions:
   reef-eval's trace rows carry those fields.
 - ``/final`` reports the LAST submission, not the best: the stage's result
   is the model it ends with, not the best point along the way.
+- When ``score.py`` raises (an evaluation or inference infrastructure error;
+  malformed submissions are scored 0.0 inside ``score.py``), ``/submit``
+  returns HTTP 503 without appending a 0.0 entry to the submission log.
 
 The template's own documentation follows.
 
@@ -131,8 +134,10 @@ class Judge:
                 result = self.score(payload)
                 score, reason = float(result["reward"]), result.get("reason", "")
                 data = dict(result.get("data") or {})
-            except Exception as e:  # a broken submission scores 0, loudly
-                score, reason, data = 0.0, f"scoring failed: {e!r}", {}
+            except Exception as e:
+                # An exception from score.py is an evaluation or inference infrastructure error;
+                # malformed submissions are handled inside score.py and returned as 0.0.
+                return 503, {"error": f"scoring failed: {e!r}"}
             entry = {"n": n, "t": round(now, 3), "score": score, "reason": reason}
             self.log.append({**data, **entry})
             best = max(entry["score"] for entry in self.log)

@@ -213,6 +213,14 @@ def run(args: argparse.Namespace, questions: list[Question], output: Path, recor
     history = weights(native)
     if len(history) != 1 or history[0]["operation"] != "creation":
         raise RuntimeError("Expected a fresh weight history")
+    # The student engines start after the scenario exists and answer 503 until ready.
+    deadline = time.monotonic() + args.update_timeout
+    while not serves(native, SCENARIO, history[-1]["artifact_id"]):
+        check_recipe_run(native, SCENARIO)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Timed out waiting for {SCENARIO} to serve {history[-1]['artifact_id']}")
+        time.sleep(min(2.0, remaining))
     infer = partial(sample, outer, native, records)
     for step in range(1, args.steps + 1):
         current = history[-1]["artifact_id"]

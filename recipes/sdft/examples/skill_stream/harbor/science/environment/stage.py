@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -42,12 +43,33 @@ TRAIN_TIMEOUT_S = float(os.environ.get("SDFT_TRAIN_TIMEOUT_S", "3600"))
 JUDGE_URL = os.environ["JUDGE_URL"].rstrip("/")
 
 
+#: Retries and backoff base when submitting an evaluation request hits a transient 5xx or connection error.
+SUBMIT_ATTEMPTS = 3
+SUBMIT_RETRY_S = 5.0
+TRANSIENT_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+
+
 def submit(step: int) -> dict:
-    """Ask the judge to score the served model now; the judge records the scores."""
+    """Ask the judge to score the served model now; the judge records the scores.
+
+    Retries transient 5xx responses and connection failures before raising so an unscored step fails the stage.
+    """
     body = json.dumps({"task": TASK, "step": step}).encode()
     request = urllib.request.Request(f"{JUDGE_URL}/submit", data=body, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=3600) as response:
-        return json.loads(response.read())
+    attempt = 0
+    while True:
+        try:
+            with urllib.request.urlopen(request, timeout=3600) as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            if error.code not in TRANSIENT_HTTP_STATUSES or attempt + 1 >= SUBMIT_ATTEMPTS:
+                raise
+            error.close()
+        except (urllib.error.URLError, TimeoutError):
+            if attempt + 1 >= SUBMIT_ATTEMPTS:
+                raise
+        time.sleep(SUBMIT_RETRY_S * (2**attempt))
+        attempt += 1
 
 
 def main() -> None:

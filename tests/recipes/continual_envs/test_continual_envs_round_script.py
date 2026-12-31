@@ -20,11 +20,12 @@ from typing import Any
 import pytest
 from reef_client.recipe import ScriptState
 from tests.recipes.continual_envs.rounds import RECIPE, CheckLab, ProgressStore, Rounds, task_name
-from tests.recipes.continual_envs.support import MemoryGenerationService, report
+from tests.recipes.continual_envs.support import SCENARIO, MemoryGenerationService, report
 from tests.support.harbor_tasks import task_for
 from tests.support.script_stops import Stop
 
 from recipes.beta.continual_envs.recipe.src import service as service_module
+from recipes.beta.continual_envs.recipe.src.pool import Pool, ReviewRule
 from recipes.beta.continual_envs.recipe.src.progress import PIECE_CHARACTERS
 from recipes.beta.continual_envs.recipe.src.service import Publication, RefusedError
 from recipes.beta.continual_envs.recipe.src.sessions import source_folder, start_request_id
@@ -860,6 +861,68 @@ def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
     rounds.step()
     state, reason = rounds.run_state()
     assert state == "finished" and reason is not None and reason.startswith(f"config needs {missing}: ")
+
+
+@pytest.mark.unit
+def test_pool_give_back_restores_kept_tasks_and_drops_lost_ones() -> None:
+    value = Pool.empty()
+    pool = Pool(value, ReviewRule(0, 2, 0.2, 0.8, 0.0))
+    for name, benchmark in (("a", "b1"), ("b", "b1"), ("c", "b2")):
+        pool.add(name, benchmark)
+    taken = pool.take(2)
+    assert taken == ["a", "b"]
+    pool.give_back(taken, {"b"})
+    assert value["queue"] == ["a", "c"]
+    assert list(value["tasks"]) == ["a", "c"]
+    assert value["benchmarks"] == {"a": "b1", "c": "b2"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("change", ["deleted", "held out"])
+@pytest.mark.parametrize("with_benchmarks", [True, False])
+def test_the_run_goes_on_when_a_person_takes_a_task_of_the_pool(
+    start: Callable[..., Rounds], change: str, with_benchmarks: bool
+) -> None:
+    rounds = start(NamedTasks(("one", "two", "three")))
+    rounds.accept(*failed_window("a", "b"))
+    drain(rounds, lambda: rounds.job() is not None)
+    rounds.end_job(dict.fromkeys(rounds.job(), (1.0, 0.0)))
+    taken = rounds.progress()["job"]["tasks"][0]
+    if not with_benchmarks:
+        # Simulate state written before pool benchmarks were tracked.
+        pool_state = dict(rounds.progress()["pool"])
+        pool_state.pop("benchmarks", None)
+        rounds.change_progress(pool=pool_state)
+    store = rounds.dispatcher.data.require_store()
+    if change == "deleted":
+        assert store.delete(SCENARIO, taken)
+    else:
+        store.join_set(SCENARIO, "benchmark", "held-out", [taken])
+        store.holds.hold(SCENARIO, SCENARIO, "benchmark", "held-out", "eval")
+    rounds.step()
+    progress = rounds.progress()
+    assert progress["job"]["filed"] is True
+    assert taken not in progress["job"]["tasks"]
+    assert taken not in progress["pool"]["tasks"]
+    assert taken not in progress["pool"]["queue"]
+    assert taken not in progress["pool"].get("benchmarks", {})
+    assert len(progress["job"]["tasks"]) == 2
+
+
+@pytest.mark.integration
+def test_a_job_whose_tasks_are_all_deleted_waits_for_new_tasks(start: Callable[..., Rounds]) -> None:
+    rounds = start(NamedTasks(("one", "two")))
+    rounds.accept(*failed_window("a", "b"))
+    drain(rounds, lambda: rounds.job() is not None)
+    rounds.end_job(dict.fromkeys(rounds.job(), (1.0, 0.0)))
+    store = rounds.dispatcher.data.require_store()
+    for task in rounds.progress()["job"]["tasks"]:
+        assert store.delete(SCENARIO, task)
+    rounds.step()
+    assert rounds.progress()["job"] is None
+    assert rounds.progress()["pool"]["tasks"] == {}
+    assert rounds.progress()["pool"]["queue"] == []
+    assert "new_records" in (rounds.resume() or {})
 
 
 @pytest.mark.integration

@@ -656,6 +656,109 @@ def test_the_routing_tutorial_waits_until_the_artifact_of_its_reports_serves(
 
 
 @pytest.mark.unit
+def test_the_routing_tutorial_waits_until_the_student_serves_before_calling_infer(
+    routing_driver, tmp_path, monkeypatch
+) -> None:
+    import argparse
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    state = {"created": False, "status_reads": 0, "ready": False, "run_state": "running", "inferred_when_ready": []}
+
+    class Native(BaseHTTPRequestHandler):
+        def reply(self, status: int, body: dict) -> None:
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            if not state["created"]:
+                self.reply(404, {"error": {"message": "no such scenario"}})
+            elif self.path.endswith("/inference/status"):
+                state["status_reads"] += 1
+                if state["status_reads"] == 1:
+                    self.reply(503, {"error": {"message": "starting"}})
+                    return
+                if state["status_reads"] >= 3:
+                    state["ready"] = True
+                self.reply(200, {"state": "ready" if state["ready"] else "starting", "artifact_id": "a0"})
+            elif self.path.endswith("/recipe-runs"):
+                self.reply(200, {"runs": [{"run_id": "r", "state": state["run_state"], "reason": "stopped"}]})
+            elif "/recipe-runs/" in self.path:
+                self.reply(200, {"rounds": []})
+            else:
+                rows = [{"artifact_id": "a0", "component": "weights", "operation": "creation", "active": True}]
+                self.reply(200, {"artifacts": rows})
+
+        def log_message(self, *args) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Native)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        globals_dict = routing_driver["run"].__globals__
+        monkeypatch.setenv("REEF_TOKEN", "n")
+        monkeypatch.setenv("ROUTER_TOKEN", "r")
+        monkeypatch.setitem(globals_dict, "NATIVE_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setitem(globals_dict, "read_config", lambda text: {})
+        monkeypatch.setitem(globals_dict, "run_recipe", lambda *args, **kwargs: state.__setitem__("created", True))
+        monkeypatch.setitem(
+            globals_dict,
+            "time",
+            SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: None),
+        )
+
+        def fake_sample(outer, native, records, prompt, seed, tokens, role, artifact_id, **options):
+            state["inferred_when_ready"].append((role, state["ready"]))
+            return {"native_receipt": f"{role}-{prompt}-{seed}", "artifact_id": artifact_id}
+
+        monkeypatch.setitem(globals_dict, "sample", fake_sample)
+        monkeypatch.setitem(globals_dict, "report_student", lambda native, receipt: None)
+        monkeypatch.setitem(
+            globals_dict,
+            "await_update",
+            lambda native, before, reports, timeout: ([*before, {"artifact_id": "a1"}], {}),
+        )
+        args = argparse.Namespace(update_timeout=5.0, recipe_config="c", model="m", steps=1, train_tokens=16)
+        questions = [routing_driver["Question"]("1", "one"), routing_driver["Question"]("2", "two")]
+        output = tmp_path / "ok"
+        output.mkdir()
+        routing_driver["run"](args, questions, output, None)
+        assert state["status_reads"] == 3
+        assert state["inferred_when_ready"]
+        assert all(ready for _, ready in state["inferred_when_ready"])
+
+        # A stopped recipe run fails fast while engines are still starting.
+        state.update(created=False, status_reads=0, ready=False, run_state="stopped", inferred_when_ready=[])
+        monkeypatch.setitem(
+            globals_dict,
+            "serves",
+            lambda native, scenario, artifact_id=None: False,
+        )
+        with pytest.raises(RuntimeError, match="No recipe run trains s"):
+            routing_driver["run"](args, questions, tmp_path / "stopped", None)
+        assert state["inferred_when_ready"] == []
+
+        # If the recipe keeps running but engines never serve, run() times out before calling infer().
+        state.update(created=False, status_reads=0, ready=False, run_state="running", inferred_when_ready=[])
+        clock = [0.0]
+        monkeypatch.setitem(
+            globals_dict,
+            "time",
+            SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda dt: clock.__setitem__(0, clock[0] + dt)),
+        )
+        with pytest.raises(TimeoutError, match="Timed out waiting for s to serve a0"):
+            routing_driver["run"](args, questions, tmp_path / "timeout", None)
+        assert state["inferred_when_ready"] == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.unit
 def test_the_routing_tutorial_serves_the_example_deployment_and_trains_four_samples_a_job(
     tmp_path, monkeypatch
 ) -> None:
