@@ -170,7 +170,7 @@ class RayExecutor(SubmittingExecutor):
         self._monitor_thread: threading.Thread | None = None
 
     def __getstate__(self):
-        # Threads, the runtime lease, and launch cancellation callbacks belong to the launching process.
+        # Threads, the runtime lease, and launch cancellation belong to the launching process.
         state = {
             key: value
             for key, value in self.__dict__.items()

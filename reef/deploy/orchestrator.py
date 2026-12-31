@@ -462,19 +462,22 @@ def _run_orchestrator(
             if routing_controller is not None:
                 routing_controller.request_stop(force=stack.force_stop_requested)
 
-        started = False
+        hangup_received = False
 
         def stop_on_hangup(signum: int, frame: FrameType | None) -> None:
+            nonlocal hangup_received
             # A closed terminal hangs up more than once (its shell, then the kernel), and every later write to it
             # fails. The first hangup is one stop request with the full grace period; later ones are ignored.
             signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            if hangup_received:
+                return
+            hangup_received = True
             with open(os.devnull, "w") as devnull:
                 for descriptor in terminal_descriptors:
                     os.dup2(devnull.fileno(), descriptor)
-            if started:
-                stack.stop_requested = True
-            else:
-                interrupt_startup(signum, frame)
+            stack.stop_requested = True
+            if routing_controller is not None:
+                routing_controller.request_stop(force=False)
 
         # block() installs the steady-state handler only after every process is
         # ready. Until then, interruption must unwind start() and stop its peers
@@ -499,7 +502,6 @@ def _run_orchestrator(
                     f"deployment startup failed: {exc}\n  logs: {run_dir.resolve()}/*.log"
                 ) from exc
             else:
-                started = True
                 stack.block()
         except KeyboardInterrupt:
             # Startup signals unwind the launch tasks before final cleanup.

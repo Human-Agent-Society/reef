@@ -101,8 +101,9 @@ def test_sigterm_during_startup_stops_the_reef_server_process(tmp_path: Path) ->
     script.write_text(
         "from reef.cli import main\n"
         "from reef.deploy import orchestrator\n"
-        f"orchestrator.validate_processes = lambda config, path: {services!r}\n"
-        "main(['serve', '-c', 'stack.yaml'])\n"
+        "if __name__ == '__main__':\n"
+        f"    orchestrator.validate_processes = lambda config, path: {services!r}\n"
+        "    main(['serve', '-c', 'stack.yaml'])\n"
     )
     root = Path(__file__).resolve().parents[2]
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (str(root), os.environ.get("PYTHONPATH"))))}
@@ -198,8 +199,9 @@ def test_sigint_during_startup_cleanup_forces_stop_of_sigterm_ignoring_child(
     script.write_text(
         "from reef.cli import main\n"
         "from reef.deploy import orchestrator\n"
-        f"orchestrator.validate_processes = lambda config, path: {services!r}\n"
-        "main(['serve', '-c', 'stack.yaml'])\n"
+        "if __name__ == '__main__':\n"
+        f"    orchestrator.validate_processes = lambda config, path: {services!r}\n"
+        "    main(['serve', '-c', 'stack.yaml'])\n"
     )
     root = Path(__file__).resolve().parents[2]
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (str(root), os.environ.get("PYTHONPATH"))))}
@@ -464,3 +466,164 @@ def test_prepare_processes_stops_immediately_after_acquire_ray_runtime(tmp_path:
     assert "ray_address" not in stack.config.get("reef", {})
     stack.shutdown()
     assert lease.closed
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX SIGHUP")
+def test_repeated_sighup_during_startup_does_not_force_stop(tmp_path: Path, monkeypatch) -> None:
+    from reef.deploy import stack as stack_module
+
+    run_dir = tmp_path / "logs"
+    config_path = tmp_path / "stack.yaml"
+    _write_stack(config_path, run_dir)
+    observed: dict[str, object] = {}
+    previous_sighup = signal.getsignal(signal.SIGHUP)
+    monkeypatch.setattr(orchestrator, "validate_processes", lambda config, path: [])
+    monkeypatch.setattr(orchestrator, "hangup_stops_stack", lambda routing_controller: True)
+    monkeypatch.setattr(orchestrator.os, "isatty", lambda fd: False)
+
+    class ReentrantHangupStack(stack_module._Stack):
+        def start(self) -> None:
+            handler = signal.getsignal(signal.SIGHUP)
+            assert callable(handler)
+            # Simulate a second SIGHUP arriving before SIG_IGN takes effect (and after stop_requested is set).
+            handler(signal.SIGHUP, None)
+            handler(signal.SIGHUP, None)
+            observed["stop_requested"] = self.stop_requested
+            observed["force_stop_requested"] = self.force_stop_requested
+            self._stopping.set()
+            raise InterruptedError("stack stopped during startup")
+
+        def shutdown(self, grace: float = 30) -> None:
+            handler = signal.getsignal(signal.SIGHUP)
+            if callable(handler):
+                handler(signal.SIGHUP, None)
+            observed["force_stop_in_shutdown"] = self.force_stop_requested
+            super().shutdown(grace)
+
+    monkeypatch.setattr(orchestrator, "_Stack", ReentrantHangupStack)
+    exit_code = orchestrator._run_orchestrator(str(config_path))
+
+    assert exit_code == 0
+    assert observed == {
+        "stop_requested": True,
+        "force_stop_requested": False,
+        "force_stop_in_shutdown": False,
+    }
+    assert signal.getsignal(signal.SIGHUP) == previous_sighup
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_acquire_ray_runtime_restores_startup_sigterm_handler(tmp_path: Path, monkeypatch, fails: bool) -> None:
+    from reef.deploy import stack as stack_module
+
+    class FakeLease:
+        def __init__(self) -> None:
+            self.address = "127.0.0.1:6379"
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    def ray_exit_handler(signum: int, frame) -> None:
+        raise SystemExit(signum)
+
+    leases: list[FakeLease] = []
+
+    def fake_acquire(address):
+        signal.signal(signal.SIGTERM, ray_exit_handler)
+        if fails:
+            raise RuntimeError("ray init failed")
+        lease = FakeLease()
+        leases.append(lease)
+        return lease
+
+    run_dir = tmp_path / "logs"
+    config_path = tmp_path / "stack.yaml"
+    _write_stack(config_path, run_dir)
+    services = [{"name": "ray-svc", "command": [sys.executable, "-c", "pass"], "executor": "ray", "ready_timeout": 60}]
+    monkeypatch.setattr(orchestrator, "validate_processes", lambda config, path: services)
+    monkeypatch.setattr(stack_module, "acquire_ray_runtime", fake_acquire)
+
+    if fails:
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+        stack = stack_module._Stack({}, [], run_dir, 60, config_path)
+        with pytest.raises(RuntimeError, match="ray init failed"):
+            stack._prepare_processes(services)
+        assert signal.getsignal(signal.SIGTERM) == previous_sigterm
+        return
+
+    def prepare_then_sigterm(self, process, selection) -> None:
+        signal.raise_signal(signal.SIGTERM)
+        raise InterruptedError("stack stopped during startup")
+
+    monkeypatch.setattr(stack_module._Stack, "_prepare_process", prepare_then_sigterm)
+    exit_code = orchestrator._run_orchestrator(str(config_path))
+
+    assert exit_code == 0
+    assert len(leases) == 1 and leases[0].closed
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_process_group_sigint_during_mp_startup_exits_cleanly(tmp_path: Path) -> None:
+    pid_files = [tmp_path / "first.pid", tmp_path / "second.pid"]
+    output_file = tmp_path / "serve.log"
+    _write_stack(tmp_path / "stack.yaml", tmp_path / "logs")
+    services = [
+        {
+            "name": name,
+            "executor": "mp",
+            "command": [
+                sys.executable,
+                "-c",
+                (
+                    "import os, time; from pathlib import Path; "
+                    f"Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(120)"
+                ),
+            ],
+            "ready": "false",
+            "ready_timeout": 60,
+        }
+        for name, pid_file in zip(("first", "second"), pid_files, strict=True)
+    ]
+    script = tmp_path / "serve.py"
+    script.write_text(
+        "from reef.cli import main\n"
+        "from reef.deploy import orchestrator\n"
+        "if __name__ == '__main__':\n"
+        f"    orchestrator.validate_processes = lambda config, path: {services!r}\n"
+        "    main(['serve', '-c', 'stack.yaml'])\n"
+    )
+    root = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (str(root), os.environ.get("PYTHONPATH"))))}
+    with output_file.open("w") as output:
+        process = subprocess.Popen(
+            [sys.executable, "-u", script.name],
+            cwd=tmp_path,
+            env=env,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    try:
+        wait_until(
+            lambda: process.poll() is not None or all(path.exists() and bool(path.read_text()) for path in pid_files)
+        )
+        assert process.poll() is None, output_file.read_text()
+        service_pids = [int(path.read_text()) for path in pid_files]
+        os.killpg(process.pid, signal.SIGINT)
+        returncode = process.wait(timeout=WAIT_SECONDS)
+        log_text = output_file.read_text()
+        assert returncode == 0, log_text
+        assert "deployment startup failed" not in log_text, log_text
+        assert "Traceback" not in log_text, log_text
+        for pid in service_pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=5)
+        for path in pid_files:
+            if path.exists() and path.read_text():
+                with suppress(ProcessLookupError):
+                    os.killpg(int(path.read_text()), signal.SIGKILL)

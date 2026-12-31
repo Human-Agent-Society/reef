@@ -27,6 +27,9 @@ STOP_GRACE_S = 5.0
 #: How long ranks get after SIGTERM to finish cleanup (e.g. remote sandbox deletion) before SIGKILL.
 TERMINATE_GRACE_S = 40.0
 
+#: How often worker startup polling wakes up to observe launch cancellation.
+CANCEL_POLL_S = 0.1
+
 # -- Worker process --------------------------------------------------------
 
 
@@ -68,6 +71,13 @@ def _worker_main(connection: Connection, spec_data: bytes, cuda_visible_devices:
     if cuda_visible_devices is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices
     signal.signal(signal.SIGTERM, _terminate_worker)
+
+    # Keep SIGINT as a Python handler rather than SIG_IGN so spawned service
+    # children do not inherit ignored SIGINT; the owner controls shutdown.
+    def ignore_sigint(signum, frame) -> None:
+        pass
+
+    signal.signal(signal.SIGINT, ignore_sigint)
     threading.Thread(target=_watch_parent, daemon=True, name="reef-worker-owner").start()
     worker = None
     try:
@@ -179,13 +189,31 @@ class MultiprocExecutor(SubmittingExecutor):
         specs = [self._spawn_spec(spec) for spec in self.config.workers]
         context = multiprocessing.get_context("spawn")
         deadline = None if self.config.launch_timeout_s is None else monotonic() + self.config.launch_timeout_s
+        cancellation = self.config.cancellation
         try:
             for index, (spec_data, devices) in enumerate(specs):
+                if cancellation is not None and cancellation.is_cancelled():
+                    raise InterruptedError("executor launch cancelled")
                 self._ranks.append(_Rank(context, spec_data, index, self._failure_state, devices))
             for rank in self._ranks:
-                if not rank.connection.poll(remaining_time(deadline)):
-                    raise TimeoutError("mp worker startup timed out")
-                rank.receive()
+                while True:
+                    if cancellation is not None and cancellation.is_cancelled():
+                        raise InterruptedError("executor launch cancelled")
+                    remaining = remaining_time(deadline)
+                    if cancellation is not None:
+                        remaining = CANCEL_POLL_S if remaining is None else min(CANCEL_POLL_S, remaining)
+                    if rank.connection.poll(remaining):
+                        break
+                    if cancellation is not None and cancellation.is_cancelled():
+                        raise InterruptedError("executor launch cancelled")
+                    if deadline is not None and monotonic() >= deadline:
+                        raise TimeoutError("mp worker startup timed out")
+                try:
+                    rank.receive()
+                except BaseException as exc:
+                    if cancellation is not None and cancellation.is_cancelled():
+                        raise InterruptedError("executor launch cancelled") from exc
+                    raise
             if self._ranks:
                 self._monitor_thread = threading.Thread(
                     target=self._monitor_workers, daemon=True, name="reef-mp-monitor"

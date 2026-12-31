@@ -149,7 +149,14 @@ class _Stack:
             # themselves, after their dependencies (possibly a Ray head) are ready.
             # Without an address, own one runtime without reserving driver GPUs.
             if ray_processes or not address or address == "local":
-                self._ray_runtime = acquire_ray_runtime(address)
+                on_main_thread = threading.current_thread() is threading.main_thread()
+                previous_sigterm = signal.getsignal(signal.SIGTERM) if on_main_thread else None
+                try:
+                    self._ray_runtime = acquire_ray_runtime(address)
+                finally:
+                    # ray.init() replaces the driver's SIGTERM handler.
+                    if on_main_thread and previous_sigterm is not None:
+                        signal.signal(signal.SIGTERM, previous_sigterm)
                 address = self._ray_runtime.address
                 if self._stopping.is_set() or self.stop_requested:
                     raise InterruptedError("stack stopped during startup")
