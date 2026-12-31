@@ -11,6 +11,7 @@ class MemoryEngines(InferenceEngineGroup):
         self.failure = None
         self.paused = False
         self.dead_engines = 0
+        self.record_slot_checks = False
 
     def event(self, name):
         self.events.append(name)
@@ -38,6 +39,13 @@ class MemoryEngines(InferenceEngineGroup):
     def terminate(self):
         self.event("terminate_engines")
         return 2
+
+    def require_live_slots(self):
+        if self.failure == "require_live_slots":
+            self.events.append("require_live_slots")
+            raise RuntimeError("failed require_live_slots")
+        if self.record_slot_checks:
+            self.events.append("require_live_slots")
 
 
 @pytest.fixture
@@ -71,15 +79,43 @@ def test_partial_pause_failure_preserves_recovery_barrier(control):
     assert engines.paused
 
 
-@pytest.mark.parametrize("failure", ["recover_engines", "pause_engines"])
+@pytest.mark.parametrize("failure", ["recover_engines", "pause_engines", "require_live_slots"])
 def test_recovery_failure_keeps_the_pause(control, failure):
     controller, engines, _ = control
     controller.pause()
-    if failure == "pause_engines":
+    if failure in ("pause_engines", "require_live_slots"):
         engines.dead_engines = 1
     engines.failure = failure
     with pytest.raises(RuntimeError, match=f"failed {failure}"):
         controller.recover()
+    assert controller.paused
+    assert not controller.pause_confirmed
+
+
+def test_recovery_checks_live_slots_only_while_paused(control):
+    controller, engines, events = control
+    engines.record_slot_checks = True
+    engines.dead_engines = 1
+    assert controller.recover() == 1
+    assert events == ["recover_engines"]
+
+    controller.pause()
+    events.clear()
+    assert controller.recover() == 0
+    assert events == ["recover_engines", "require_live_slots"]
+    assert controller.pause_confirmed
+
+    engines.dead_engines = 1
+    events.clear()
+    assert controller.recover() == 1
+    assert events == ["recover_engines", "pause_engines", "require_live_slots"]
+    assert controller.pause_confirmed
+
+    engines.failure = "require_live_slots"
+    events.clear()
+    with pytest.raises(RuntimeError, match="failed require_live_slots"):
+        controller.recover()
+    assert events == ["recover_engines", "require_live_slots"]
     assert controller.paused
     assert not controller.pause_confirmed
 
