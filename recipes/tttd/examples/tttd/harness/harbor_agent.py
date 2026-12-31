@@ -78,9 +78,10 @@ class HarborAgent(BaseAgent):
         exploration = 1.0
         invalid_reward = 0.0
 
+        scorer = JudgeScorer(JUDGE_URL)
         harness = ReefTTTDiscoverHarness(
             self._client,
-            JudgeScorer(JUDGE_URL),
+            scorer,
             instruction,
             scenario=SCENARIO,
             model=self.model_name,
@@ -130,6 +131,12 @@ class HarborAgent(BaseAgent):
         )
         if result.return_code != 0:
             raise RuntimeError(f"writing {SOLUTION_PATH} failed: {result.stderr}")
+
+        # A resumed trial starts with a fresh judge whose in-memory log lacks earlier steps' submissions.
+        if outcome.start_step > 0 and not any(
+            rollout.solution == best.solution and rollout.search_value is not None for rollout in outcome.results
+        ):
+            await asyncio.to_thread(scorer, best.solution)
 
         valid_receipts = [r.agent_record_id for r in outcome.results if r.agent_record_id and r.solution]
         metadata = dict(context.metadata or {})

@@ -45,6 +45,49 @@ def test_judge_scores_independent_submissions_concurrently(monkeypatch, tmp_path
         responses = list(pool.map(lambda value: judge.submit(str(value).encode()), range(1, 5)))
 
     assert sorted(payload["n"] for status, payload in responses if status == 200) == [0, 1, 2, 3]
+    assert all(payload["valid"] is True for status, payload in responses if status == 200)
     expected_remaining = None if judge.max_submissions is None else judge.max_submissions - 4
     assert judge.status() == {"used": 4, "remaining": expected_remaining, "best": 4.0, "pending": 0}
     assert judge.final_result()["reward"] == 4.0
+
+
+@pytest.mark.parametrize(
+    ("result", "expected_valid", "expected_score"),
+    [
+        ({"reward": 0.0, "reason": "zero radii", "valid": True}, True, 0.0),
+        ({"reward": 1.0, "reason": "bad", "valid": False}, False, 1.0),
+        ({"reward": 0.0, "reason": "legacy invalid"}, False, 0.0),
+        ({"reward": 2.5, "reason": "legacy valid"}, True, 2.5),
+        ({"reward": float("nan"), "reason": "nan", "valid": True}, False, float("nan")),
+    ],
+)
+def test_judge_reports_validity_on_submit(monkeypatch, tmp_path, result, expected_valid, expected_score):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "judge"))
+    module = _load_judge_server(JUDGE_SERVERS[0], "test_tttd_judge_validity")
+    judge = module.Judge()
+    judge.score = lambda _path: result
+
+    status, payload = judge.submit(b"print(1)")
+
+    assert status == 200
+    assert payload["valid"] is expected_valid
+    if expected_score == expected_score:
+        assert payload["score"] == expected_score
+
+
+def test_judge_marks_crashing_scorer_invalid(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "judge"))
+    module = _load_judge_server(JUDGE_SERVERS[0], "test_tttd_judge_exception")
+    judge = module.Judge()
+
+    def boom(_path):
+        raise RuntimeError("boom")
+
+    judge.score = boom
+
+    status, payload = judge.submit(b"print(1)")
+
+    assert status == 200
+    assert payload["score"] == 0.0
+    assert payload["valid"] is False
+    assert "boom" in payload["reason"]
