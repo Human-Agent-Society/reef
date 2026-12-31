@@ -593,8 +593,9 @@ class SlimeJobRunner(SlimeJobs):
         """Finish saving a rollout that an earlier driver committed in Megatron before stopping.
 
         When a Case-3 pre-save intent remains, hold the storage lock while checking the export,
-        re-exporting the missing Hugging Face checkpoint from the already-loaded actor weights, and
-        publishing the storage record so concurrent reconciliation cannot delete the in-progress export.
+        applying any required evictions, re-exporting the missing Hugging Face checkpoint from the
+        already-loaded actor weights, and publishing the storage record so concurrent reconciliation
+        cannot delete the in-progress export.
         """
         with self.storage.hold_lock():
             pending = self.storage.read_pending_intent()
@@ -605,6 +606,16 @@ class SlimeJobRunner(SlimeJobs):
                         f"cannot finish rollout {rollout_id} of job {job_id}"
                     )
                 if not self.storage.is_hf_export_complete(rollout_id):
+                    protected = (
+                        {rollout_id} if self.loaded_rollout_id is None else {self.loaded_rollout_id, rollout_id}
+                    )
+                    storage_plan = self.storage.prepare_recovery_space(active_rollouts=protected)
+                    if storage_plan["blocked"]:
+                        raise RuntimeError(f"checkpoint storage is full: {'; '.join(storage_plan['reasons'])}")
+                    if self.storage.read_pending_intent() is None:
+                        raise RuntimeError(
+                            f"pending save intent for rollout {rollout_id} of job {job_id} was discarded before export"
+                        )
                     self.group.export_hf(rollout_id)
                 self.storage.finish_pending_save(
                     job_id,
@@ -936,7 +947,7 @@ class SlimeWorkers:
         parameters = SlimeJobParameters.from_parameters(job.parameters, is_submitted=True)
         family = objective_loss_family(parameters.objective)
         args, loss_family_config, retention = job_slime_arguments(settings, family, parameters)
-        storage = prepare_checkpoint_storage(args, retention)
+        storage = prepare_checkpoint_storage(args, retention, jobs_root=directory.parent)
         selected = continued_rollout_id(job, directory, storage.megatron_root)
         pending = storage.read_pending_intent()
         if pending is not None and (pending["job_id"], pending["rollout_id"]) != (job.job_id, selected):

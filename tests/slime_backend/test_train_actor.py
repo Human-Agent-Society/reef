@@ -879,3 +879,59 @@ def test_export_hf_for_lora_exports_adapter_from_actor_backup(
     expected = [("export", weight_iterator, actor_weights), ("save", tmp_path / "hf" / "4", ["lora"], 4)]
     assert events == ([("wake_up",), *expected, ("sleep",)] if offload_train else expected)
     assert _StubTimer.started == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "rank,expects_sync,remote_error",
+    [(0, False, None), (2, True, None), (1, False, None), (0, False, "OSError: disk")],
+)
+def test_finish_full_hf_export_syncs_node_writer_ranks_before_barrier(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rank: int,
+    expects_sync: bool,
+    remote_error: str | None,
+) -> None:
+    from reef.train.slime_backend.reef_adapters.training_job.storage import hf_export_complete
+
+    module = _load_train_actor(monkeypatch)
+    output = tmp_path / "hf" / "5"
+    output.mkdir(parents=True)
+    (output / "model.safetensors").write_bytes(b"weights")
+    events: list[str] = []
+
+    def fake_sync(path: Path) -> None:
+        assert path == output
+        events.append("sync")
+
+    def fake_all_gather(target, item):
+        events.append("gather")
+        target[:] = [None, None, remote_error, None]
+
+    monkeypatch.setattr(module, "sync_hf_export_dir", fake_sync)
+    monkeypatch.setattr(
+        module,
+        "write_hf_export_marker",
+        lambda path, rollout_id: (events.append("marker"), (path / ".reef-complete").write_text(str(rollout_id)))[0],
+    )
+    monkeypatch.setattr(module.torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(module.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(module.torch.distributed, "get_world_size", lambda: 4)
+    monkeypatch.setattr(module.torch.distributed, "get_rank", lambda: rank)
+    monkeypatch.setattr(module.torch.distributed, "all_gather_object", fake_all_gather)
+
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.args = Namespace(actor_num_gpus_per_node=2, actor_num_nodes=2)
+
+    if remote_error is not None:
+        with pytest.raises(RuntimeError, match="OSError: disk"):
+            actor.finish_full_hf_export(output, 5, is_rank_zero=(rank == 0))
+        assert not (output / ".reef-complete").exists()
+        return
+
+    actor.finish_full_hf_export(output, 5, is_rank_zero=(rank == 0))
+    expected = (["sync"] if expects_sync else []) + ["gather"] + (["marker"] if rank == 0 else [])
+    assert events == expected
+    assert (output / ".reef-complete").exists() is (rank == 0)
+    assert not hf_export_complete(output, 5)

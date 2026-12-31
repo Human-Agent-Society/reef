@@ -20,7 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from reef.core.errors import InternalError
-from reef.storage.durable_files import fsync_dir, mkdir_durable, read_json, write_json
+from reef.storage.durable_files import fsync_dir, mkdir_durable, read_json, write_json, write_text
+from reef.train.local_jobs import RESULT_FILE
 
 POLICIES = {"latest", "best_reward"}
 Inventory = tuple[list[dict[str, Any]], list[str]]
@@ -189,10 +190,38 @@ def saved_progress(root: Path, rollout_id: int) -> tuple[int | None, dict[str, A
     return count, record
 
 
-def write_hf_export_marker(output_dir: Path, rollout_id: int) -> None:
-    """Write the durable completion marker inside a finished Hugging Face export directory."""
+def sync_hf_export_dir(output_dir: Path) -> None:
+    """Fsync every regular file and subdirectory in ``output_dir``, then ``output_dir`` itself."""
     if output_dir.is_symlink() or not output_dir.is_dir():
         raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {output_dir}")
+    if os.name == "nt":
+        return
+    for current, _subdirs, files in os.walk(output_dir, topdown=False, followlinks=False):
+        current_path = Path(current)
+        if current_path.is_symlink():
+            raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {current_path}")
+        for filename in sorted(files):
+            file_path = current_path / filename
+            if file_path.is_symlink():
+                continue
+            descriptor = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                if stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        fsync_dir(current_path)
+
+
+def write_hf_export_marker(output_dir: Path, rollout_id: int) -> None:
+    """Sync ``output_dir``'s contents and write the durable completion marker inside it.
+
+    Syncing here makes single-node full-weight exports durable before ``.reef-complete``
+    appears. For multi-node exports on a shared filesystem, callers must also sync each
+    writing node and wait on a barrier before rank 0 writes the marker (see
+    ``ReefMegatronTrainRayActor.finish_full_hf_export``).
+    """
+    sync_hf_export_dir(output_dir)
     write_json(
         output_dir / HF_COMPLETE_MARKER,
         {"version": 1, "rollout_id": rollout_id, "directory": str(output_dir.resolve())},
@@ -300,10 +329,12 @@ class CheckpointStorage:
         lora: bool = False,
         critic_save_interval: int = 1,
         saves_optimizer: bool = True,
+        jobs_root: str | Path | None = None,
     ) -> None:
         self.config = config
         self._lora = bool(lora)
         self._saves_optimizer = saves_optimizer
+        self.jobs_root = _optional_path(jobs_root)
         if (
             not isinstance(critic_save_interval, int)
             or isinstance(critic_save_interval, bool)
@@ -379,19 +410,33 @@ class CheckpointStorage:
                 )
             if any(path.exists() or path.is_symlink() for path in self.asset_paths(rollout_id)):
                 raise CheckpointStorageError(f"checkpoint pair target already exists for rollout {rollout_id}")
-            plan = self._plan(active, inventory)
-            while not plan["blocked"] and plan["delete"]:
-                records, errors = inventory
-                catalog = {int(record["rollout_id"]): record for record in records}
-                for candidate in plan["delete"]:
-                    self._delete(catalog.pop(int(candidate)))
-                inventory = list(catalog.values()), errors
-                plan = self._plan(active, inventory)
+            plan, inventory = self.apply_plan_deletions(active, inventory)
             if not plan["blocked"]:
                 # A previous attempt may have staged a count without starting a native save.
                 for iteration in self.required_assets(rollout_id)[1:]:
                     pending_scheduler_path(iteration.parent, rollout_id).unlink(missing_ok=True)
             yield plan
+
+    def apply_plan_deletions(
+        self, active_rollouts: set[int], inventory: Inventory
+    ) -> tuple[dict[str, Any], Inventory]:
+        """Compute a capacity plan and apply evictions until the plan is clear or blocked."""
+        plan = self._plan(active_rollouts, inventory)
+        while not plan["blocked"] and plan["delete"]:
+            records, errors = inventory
+            catalog = {int(record["rollout_id"]): record for record in records}
+            for candidate in plan["delete"]:
+                self._delete(catalog.pop(int(candidate)))
+            inventory = list(catalog.values()), errors
+            plan = self._plan(active_rollouts, inventory)
+        return plan, inventory
+
+    def prepare_recovery_space(self, *, active_rollouts: set[int] | None = None) -> dict[str, Any]:
+        """Reconcile and apply required evictions before re-exporting a Case-3 Hugging Face checkpoint."""
+        with self._locked():
+            inventory = self._reconcile()
+            plan, _ = self.apply_plan_deletions(active_rollouts or set(), inventory)
+            return plan
 
     def check_rollout_owner(self, job_id: str, rollout_id: int) -> bool:
         return self.completed_record(job_id, rollout_id) is not None
@@ -713,9 +758,10 @@ class CheckpointStorage:
         keep_ids = protected & live_sizes.keys()
         kept_bytes = sum(live_sizes[rollout_id] for rollout_id in keep_ids)
         live_bytes = sum(live_sizes.values())
+        cap_reservation = max(reservation, pending_committed_bytes)
         remaining_reserve = max(0, reservation - pending_committed_bytes)
         budget = min(
-            capacity - reservation,
+            capacity - cap_reservation,
             usage.free + live_bytes - remaining_reserve - free_floor,
         )
         for rollout_id in sorted(
@@ -726,7 +772,7 @@ class CheckpointStorage:
                 keep_ids.add(rollout_id)
                 kept_bytes += live_sizes[rollout_id]
         blocked_reasons = errors + ([f"unowned checkpoint assets: {', '.join(unknown)}"] if unknown else [])
-        if kept_bytes + reservation > capacity:
+        if kept_bytes + cap_reservation > capacity:
             blocked_reasons.append("protected checkpoints plus reservation exceed the managed storage cap")
         if usage.free + (live_bytes - kept_bytes) - remaining_reserve < free_floor:
             blocked_reasons.append("checkpoint reservation would violate the filesystem free-space floor")
@@ -802,8 +848,10 @@ class CheckpointStorage:
         fabricating stale critic weights) and staging leftovers, publish ``COMPLETE`` with the intent's metadata, and
         unlink the intent.
         Case 3 (actor tracker advanced and HF export is missing or incomplete): remove incomplete HF, staging, and
-        uncommitted critic directories while keeping the committed actor directory and the intent so the resumed job
-        can re-export HF weights without blocking capacity checks.
+        uncommitted critic directories. When the caller supplied ``jobs_root`` (after confirming prior worker
+        release) and the owning job has a terminal result file, durably discard the abandoned assets and restore
+        affected critic and actor trackers so later jobs can proceed; otherwise keep the committed actor directory
+        and the intent so the resumed job can re-export HF weights without blocking capacity checks.
         """
         rollout_id, job_id = intent["rollout_id"], intent["job_id"]
         assets = self.intent_assets(intent)
@@ -880,9 +928,65 @@ class CheckpointStorage:
             fsync_dir(self.meta_root)
             return
 
-        # Case 3: actor committed, HF export missing or incomplete. Clean the incomplete HF directory and keep the
-        # committed actor checkpoint plus the intent so the resumed job re-exports HF weights.
+        # Case 3: actor committed, HF export missing or incomplete. Clean the incomplete HF directory. Discard the
+        # abandoned assets and restore trackers when the owning job is terminal (confirmed after worker release);
+        # otherwise retain the committed actor checkpoint and intent so the resumed job re-exports HF weights.
         self.remove_asset_durable(hf_path, self._tombstone_path(hf_path, rollout_id, job_id))
+        if self.is_owner_terminal(job_id):
+            logger.warning(
+                "discarding abandoned Case-3 save for rollout %d of terminal job %s",
+                rollout_id,
+                job_id,
+            )
+            self.discard_terminal_intent(job_id, rollout_id, actor_path, committed_critics)
+
+    def is_owner_terminal(self, job_id: str) -> bool:
+        """Return whether ``jobs_root`` is configured and holds a terminal result file for ``job_id``."""
+        return self.jobs_root is not None and (self.jobs_root / job_id / RESULT_FILE).exists()
+
+    def discard_terminal_intent(
+        self,
+        job_id: str,
+        rollout_id: int,
+        actor_path: Path,
+        committed_critics: Sequence[Path],
+    ) -> None:
+        """Discard an abandoned Case-3 save whose owning job is terminal and restore affected trackers.
+
+        Restore critic trackers before the actor tracker so a crash mid-cleanup re-enters Case 3
+        (before the actor tracker moves) or Case 1 (after the actor tracker moves).
+        """
+        records, errors = self._records(allow_deleting=True)
+        if errors:
+            raise CheckpointStorageError(f"cannot restore checkpoint trackers: {'; '.join(errors)}")
+        complete = [record for record in records if record["status"] == "COMPLETE"]
+        for critic_path in committed_critics:
+            self.restore_tracker(critic_path.parent, rollout_id, complete)
+        self.restore_tracker(actor_path.parent, rollout_id, complete)
+        for path in (actor_path, *committed_critics):
+            self.remove_asset_durable(path, self._tombstone_path(path, rollout_id, job_id))
+        for iteration in (actor_path, *committed_critics):
+            pending_scheduler_path(iteration.parent, rollout_id).unlink(missing_ok=True)
+        fsync_dir(self.meta_root)
+        self.intent_path.unlink(missing_ok=True)
+        fsync_dir(self.meta_root)
+
+    @staticmethod
+    def restore_tracker(root: Path, abandoned_rollout_id: int, complete_records: Sequence[Mapping[str, Any]]) -> None:
+        """Restore ``root``'s Megatron tracker to the newest complete checkpoint before ``abandoned_rollout_id``."""
+        candidates = [
+            rollout_id
+            for record in complete_records
+            if (rollout_id := int(record["rollout_id"])) < abandoned_rollout_id
+            and (iteration := megatron_iteration_path(root, rollout_id)).is_dir()
+            and not iteration.is_symlink()
+        ]
+        tracker = root / MEGATRON_TRACKER
+        if candidates:
+            write_text(tracker, str(max(candidates)))
+        else:
+            tracker.unlink(missing_ok=True)
+            fsync_dir(root)
 
     def clean_uncommitted_critics(
         self, job_id: str, rollout_id: int, critic_paths: Sequence[Path]

@@ -81,6 +81,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     _allocated_bytes,
     checkpoint_record_path,
     retention_options,
+    write_hf_export_marker,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import SlimeJobRunner, start_slime_runner
@@ -1607,7 +1608,7 @@ def build_calls(tmp_path, monkeypatch):
         calls["groups"] = (FakeTrainGroup(args.save_hf), FakeTrainGroup(None))
         return calls["groups"]
 
-    def storage(received, retention, check_capacity=True):
+    def storage(received, retention, check_capacity=True, jobs_root=None):
         calls["retention"] = retention
         return checkpoint_storage(tmp_path, critic_root=tmp_path / "megatron-critic")
 
@@ -3199,3 +3200,184 @@ def test_case3_recovery_holds_storage_lock_against_concurrent_preflight(
     finally:
         allow_export_finish.set()
         stack.component.close()
+
+
+@pytest.mark.unit
+def test_case3_recovery_applies_required_evictions_before_export_hf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path
+    source_hf = tmp_path / "model"
+    source_hf.mkdir(parents=True)
+    # Non-LoRA with optimizer state reserves 8 * source_hf = 1,000 bytes.
+    (source_hf / "model.safetensors").write_bytes(b"0" * 125)
+
+    def logical_bytes(path: Path) -> int:
+        if not path.exists() or path.is_symlink() or path.is_file():
+            return path.lstat().st_size if path.exists() or path.is_symlink() else 0
+        return sum(logical_bytes(child) for child in path.iterdir())
+
+    def disk_usage(_path: Path) -> SimpleNamespace:
+        deleted = 0 if (root / "hf" / "0").exists() else 500
+        free = 100 + deleted
+        return SimpleNamespace(total=4000, used=4000 - free, free=free)
+
+    storage = CheckpointStorage(
+        RetentionSettings(max_storage_bytes=3000, min_free_space_bytes=0),
+        hf_template=str(root / "hf" / "{rollout_id}"),
+        megatron_root=root / "megatron",
+        source_hf=source_hf,
+        measure=logical_bytes,
+        disk_usage=disk_usage,
+        saves_optimizer=True,
+    )
+    stack = Stack(tmp_path, storage=storage, start_rollout_id=3, megatron_lora_rank=0)
+    try:
+        for rollout_id, reward in ((0, 0.1), (1, 0.2)):
+            with storage.admit(rollout_id=rollout_id):
+                hf_i, actor_i = storage.pair_paths(rollout_id)
+                hf_i.mkdir(parents=True, exist_ok=True)
+                (hf_i / "data").write_bytes(b"x" * 100)
+                write_hf_export_marker(hf_i, rollout_id)
+                actor_i.mkdir(parents=True, exist_ok=True)
+                (actor_i / "data").write_bytes(b"x" * 400)
+                (actor_i.parent / "latest_checkpointed_iteration.txt").write_text(str(rollout_id), encoding="utf-8")
+                storage.complete("job-0", rollout_id, reward=reward)
+
+        with storage.admit(rollout_id=2):
+            storage.begin_save("job-0", 2, reward=0.3, schedule_state=None)
+            _hf2, actor2 = storage.pair_paths(2)
+            actor2.mkdir(parents=True, exist_ok=True)
+            (actor2 / "data").write_bytes(b"x" * 800)
+            (actor2.parent / "latest_checkpointed_iteration.txt").write_text("2", encoding="utf-8")
+
+        # Sanity-check the probe: 100B free plans delete=[0].
+        plan = storage.validate_capacity(active_rollouts={2})
+        assert not plan["blocked"], plan
+        assert plan["delete"] == [0]
+
+        original_export_hf = stack.group.export_hf
+        saw_eviction_before_export = False
+
+        def checked_export_hf(rollout_id: int) -> None:
+            nonlocal saw_eviction_before_export
+            assert rollout_id == 2
+            assert not storage.pair_paths(0)[0].exists()
+            assert not storage.pair_paths(0)[1].exists()
+            assert not storage._record_path(0).exists()
+            assert storage.pair_paths(1)[0].exists()
+            assert storage.pair_paths(2)[1].exists()
+            saw_eviction_before_export = True
+            original_export_hf(rollout_id)
+
+        monkeypatch.setattr(stack.group, "export_hf", checked_export_hf)
+        stack.component.complete_recovered_rollout("job-0", 2, reward=0.3, schedule_state=None)
+
+        assert saw_eviction_before_export
+        assert storage.is_hf_export_complete(2)
+        assert storage.check_rollout_owner("job-0", 2)
+        assert not storage.intent_path.exists()
+    finally:
+        stack.component.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("owner_terminal", [True, False])
+def test_slime_workers_start_handles_terminal_vs_resumable_case3_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_terminal: bool
+) -> None:
+    from reef.train.local_jobs import RESULT_FILE
+    from reef.train.slime_backend import runner as slime_runner
+    from reef.train.slime_backend.checkpoints import SlimeStart
+    from reef.train.slime_backend.runner import SlimeWorkers
+    from reef.train.slime_backend.settings import SlimeSettings
+
+    (tmp_path / "model").mkdir(parents=True)
+    (tmp_path / "model" / "model.safetensors").write_bytes(b"0" * 4096)
+    args = worker_args(tmp_path, no_save_optim=False, megatron_lora_rank=0)
+    retention = RetentionSettings(max_storage_bytes=1 << 30, min_free_space_bytes=0)
+    storage = CheckpointStorage(
+        retention,
+        hf_template=args.save_hf,
+        megatron_root=args.save,
+        source_hf=args.hf_checkpoint,
+        disk_usage=lambda path: SimpleNamespace(total=1 << 40, used=0, free=1 << 40),
+        saves_optimizer=True,
+    )
+    save_root = storage.root
+    owner_dir = save_root / "reef-jobs" / "job-0"
+    next_dir = save_root / "reef-jobs" / "job-1"
+    owner_dir.mkdir(parents=True)
+    next_dir.mkdir(parents=True)
+    if owner_terminal:
+        write_json(owner_dir / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"})
+
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=0.5, schedule_state=None)
+        _hf0, actor0 = storage.pair_paths(0)
+        actor0.mkdir(parents=True)
+        (actor0 / "weights").write_bytes(b"x" * 16)
+        (actor0.parent / "latest_checkpointed_iteration.txt").write_text("0", encoding="utf-8")
+
+    start_dir = save_root / "reef-starts" / "base"
+    SlimeStart(None, None, {}, None).write(start_dir)
+    job = TrainingJob(
+        "job-1",
+        "slime",
+        str(start_dir),
+        job_data_ref(JobData("sft")),
+        {"objective": "sft"},
+        scenario="s",
+    )
+    settings = SlimeSettings(
+        ray_address="auto",
+        namespace="test",
+        execution={"execution": {"training": "ray"}},
+        arguments=(
+            "--hf-checkpoint",
+            args.hf_checkpoint,
+            "--save",
+            args.save,
+            "--save-hf",
+            args.save_hf,
+            "--num-rollout",
+            "1",
+        ),
+    )
+
+    class StopBeforeRayError(RuntimeError):
+        pass
+
+    class FakeResources:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def start(self) -> None:
+            raise StopBeforeRayError("reached resources.start")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(slime_runner, "job_slime_arguments", lambda *_a, **_kw: (args, None, retention))
+    monkeypatch.setattr(slime_runner, "SlimeDeploymentResources", FakeResources)
+    monkeypatch.setattr(
+        slime_runner,
+        "load_start_checkpoint",
+        lambda _args, selected, _load_opt: assert_selected(selected),
+    )
+
+    def assert_selected(selected: int | None) -> None:
+        assert selected is None
+
+    workers = SlimeWorkers()
+    if owner_terminal:
+        with pytest.raises(StopBeforeRayError):
+            workers.start(settings, job, next_dir)
+        assert not storage.intent_path.exists()
+        assert not storage.pair_paths(0)[1].exists()
+        assert not (storage.megatron_root / "latest_checkpointed_iteration.txt").exists()
+    else:
+        with pytest.raises(RuntimeError, match=r"rollout 0 of job job-0 has an incomplete save"):
+            workers.start(settings, job, next_dir)
+        assert storage.intent_path.exists()
+        assert storage.pair_paths(0)[1].is_dir()

@@ -1238,7 +1238,7 @@ def test_a_job_that_its_driver_would_refuse_keeps_the_idle_driver(reusing, monke
     assert ended(reusing, sft_job(reusing)).state == "finished"
     megatron = scenario_save_root(reusing.root, "other") / "megatron"
 
-    def refuse_storage(args, retention):
+    def refuse_storage(args, retention, jobs_root=None):
         raise RuntimeError("no space for the next checkpoint")
 
     def save_rollout() -> None:
@@ -4134,7 +4134,7 @@ def test_a_reservation_that_did_not_return_its_placement_group_is_a_failed_relea
     # What the real start of the workers gets from Slime's parser and the checkpoints.
     monkeypatch.setattr(slime_runner, "job_slime_arguments", lambda *job: (Namespace(rollout_num_gpus=0), None, None))
     storage = types.SimpleNamespace(megatron_root=tmp_path / "megatron", read_pending_intent=lambda: None)
-    monkeypatch.setattr(slime_runner, "prepare_checkpoint_storage", lambda args, retention: storage)
+    monkeypatch.setattr(slime_runner, "prepare_checkpoint_storage", lambda args, retention, **_kwargs: storage)
     monkeypatch.setattr(slime_runner, "load_start_checkpoint", lambda args, rollout_id, load_optimizer_state: None)
     handler = signal.getsignal(signal.SIGTERM)
     try:

@@ -1299,7 +1299,7 @@ class SlimeTrainingComponent(SlimeJobs):
             parameters = SlimeJobParameters.from_parameters(job.parameters, is_submitted=True)
             settings = replace(files.settings, arguments=(*files.settings.arguments, NO_ROLLOUT_ENGINES))
             args, _, retention = job_slime_arguments(settings, objective_loss_family(parameters.objective), parameters)
-            prepare_checkpoint_storage(args, retention)
+            prepare_checkpoint_storage(args, retention, jobs_root=self.jobs_root)
             self.check_start(job, parameters)
         except (OSError, RuntimeError, ValueError) as exc:
             saved = self.saved(self.job_directory(job.job_id))

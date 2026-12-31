@@ -44,7 +44,12 @@ from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import (
     save_scheduler_progress,
 )
 from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
-from reef.train.slime_backend.reef_adapters.training_job.storage import HF_COMPLETE_MARKER, write_hf_export_marker
+from reef.train.slime_backend.reef_adapters.training_job.storage import (
+    HF_COMPLETE_MARKER,
+    CheckpointStorageError,
+    sync_hf_export_dir,
+    write_hf_export_marker,
+)
 from reef.train.slime_backend.reef_adapters.worker_hooks import (
     APPLIED_LEARNING_RATE,
     OPTIMIZER_UPDATES_METRIC,
@@ -296,8 +301,8 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
             if output_dir is not None:
                 self.prepare_full_hf_export(output_dir, is_rank_zero=is_rank_zero)
             super().save_model(rollout_id, force_sync=force_sync)
-            if output_dir is not None and is_rank_zero:
-                write_hf_export_marker(output_dir, rollout_id)
+            if output_dir is not None:
+                self.finish_full_hf_export(output_dir, rollout_id, is_rank_zero=is_rank_zero)
             return
         with Timer().context("save_model"):
             self._save_lora_model(rollout_id, force_sync=force_sync)
@@ -310,6 +315,37 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         if is_rank_zero:
             marker.unlink(missing_ok=True)
 
+    def finish_full_hf_export(self, output_dir: Path, rollout_id: int, *, is_rank_zero: bool) -> None:
+        """Sync exported files on each node writer rank before rank 0 writes the completion marker."""
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            error: str | None = None
+            world_size = torch.distributed.get_world_size()
+            rank = torch.distributed.get_rank()
+            gpus_per_node = max(
+                1,
+                int(
+                    getattr(self.args, "actor_num_gpus_per_node", None)
+                    or getattr(self.args, "num_gpus_per_node", 1)
+                    or 1
+                ),
+            )
+            inferred_nodes = max(1, (world_size + gpus_per_node - 1) // gpus_per_node)
+            configured_nodes = int(getattr(self.args, "actor_num_nodes", None) or inferred_nodes)
+            num_nodes = max(1, min(configured_nodes, inferred_nodes))
+            writer_ranks = {node * gpus_per_node for node in range(num_nodes) if node * gpus_per_node < world_size}
+            if rank in writer_ranks and not is_rank_zero:
+                try:
+                    sync_hf_export_dir(output_dir)
+                except (OSError, CheckpointStorageError) as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+            errors: list[str | None] = [None] * world_size
+            torch.distributed.all_gather_object(errors, error)
+            failures = [item for item in errors if item is not None]
+            if failures:
+                raise RuntimeError(f"failed to fsync HF export directory {output_dir}: {'; '.join(failures)}")
+        if is_rank_zero:
+            write_hf_export_marker(output_dir, rollout_id)
+
     def export_full_hf(self, rollout_id: int, output_dir: Path) -> None:
         """Export full actor weights via Slime's HF saver and write the completion marker on rank 0."""
         is_rank_zero = self.is_global_rank_zero()
@@ -317,8 +353,7 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         from slime.backends.megatron_utils.hf_checkpoint_saver import save_hf_model_to_path
 
         save_hf_model_to_path(self.args, output_dir, self.model)
-        if is_rank_zero:
-            write_hf_export_marker(output_dir, rollout_id)
+        self.finish_full_hf_export(output_dir, rollout_id, is_rank_zero=is_rank_zero)
 
     def export_lora_hf(self, rollout_id: int, output_dir: Path) -> None:
         """Export this rank's LoRA adapter from the actor backup to ``output_dir``."""
