@@ -39,8 +39,9 @@ COMMAND_BATCH_SIZE = 1000
 #: The file name patterns that Git LFS stores, and the ``.gitattributes`` text that names them.
 LFS_PATTERNS = ("*.safetensors", "*.bin", "*.pt", "*.pth", "*.ckpt")
 LFS_ATTRIBUTES = "".join(f"{pattern} filter=lfs diff=lfs merge=lfs -text\n" for pattern in LFS_PATTERNS)
-#: Disables text, EOL, ident, encoding, and custom filter conversions for non-LFS files even when a tree carries
-#: its own ``.gitattributes`` (for example ``* text=auto``). Placed before ``LFS_ATTRIBUTES`` in ``info/attributes``.
+#: Disables text, EOL, ident, encoding, and custom filter conversions during checkouts even when a tree carries
+#: its own ``.gitattributes`` (for example ``* text=auto`` or a custom filter). Placed before ``LFS_ATTRIBUTES`` in
+#: the clone's ``info/attributes``; ``file_changes`` classifies ``filter=lfs`` without it so tree rules still apply.
 RAW_ATTRIBUTES = "* -text -eol -ident -working-tree-encoding -filter\n"
 #: Two-character hexadecimal directory names used for loose Git objects under ``objects/``.
 OBJECT_SHARD = re.compile(r"[0-9a-f]{2}")
@@ -757,7 +758,8 @@ class GitWorkspace:
         self.lfs_clean_configured = bool(clean_filter)
         # A publish indexes a staged tree that has no .gitattributes of Reef's own, so the LFS
         # patterns also live in the repository's attributes, which take precedence over the tree's.
-        # RAW_ATTRIBUTES comes first so tree .gitattributes entries cannot convert non-LFS bytes.
+        # RAW_ATTRIBUTES comes first so tree .gitattributes entries cannot rewrite bytes or run arbitrary
+        # filters during checkout; file_changes uses a separate attributes dir without -filter for classification.
         if self.local_repository is not None:
             configure_local_repository_fsync(self.local_repository, self.client)
             configure_local_repository_fsync(self.clone_dir / ".git", self.client)
@@ -879,11 +881,29 @@ class GitWorkspace:
         read = [path for path in paths if path not in carried]
         filtered: set[str] = set()
         if read and self.lfs_clean_configured:
-            answer = self.client.run(
-                ("git", f"--work-tree={root}", "check-attr", "-z", "--stdin", "filter"),
-                cwd=self.clone_dir,
-                input_text="\0".join(read),
-            ).split("\0")
+            # Classify against LFS_ATTRIBUTES alone without RAW_ATTRIBUTES's ``-filter`` so custom
+            # ``filter=lfs`` rules in the source tree's ``.gitattributes`` (for example ``*.gguf filter=lfs``)
+            # are preserved while built-in LFS patterns still win.
+            with tempfile.TemporaryDirectory(prefix=UNFINISHED_PREFIX, dir=self.work_dir) as attr_tmp:
+                attr_git_dir = Path(attr_tmp)
+                (attr_git_dir / "info").mkdir()
+                (attr_git_dir / "objects").mkdir()
+                (attr_git_dir / "refs").mkdir()
+                (attr_git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+                (attr_git_dir / "info" / "attributes").write_text(LFS_ATTRIBUTES, encoding="utf-8")
+                answer = self.client.run(
+                    (
+                        "git",
+                        f"--git-dir={attr_git_dir}",
+                        f"--work-tree={root}",
+                        "check-attr",
+                        "-z",
+                        "--stdin",
+                        "filter",
+                    ),
+                    cwd=self.clone_dir,
+                    input_text="\0".join(read),
+                ).split("\0")
             # The answer repeats path, attribute and value for each path.
             filtered = {path for path, value in zip(answer[0::3], answer[2::3], strict=False) if value == "lfs"}
         try:
@@ -1071,7 +1091,8 @@ class GitWorkspace:
 
         With ``atomic``, the remote makes all the updates or none. A remote that has no atomic push gets them one by
         one, in order, so a failure can leave the first ones made. Raise ``ArtifactPublicationError`` when an update
-        is not made, also when the ref is not at its ``RefUpdate.expected``."""
+        is not made, also when the ref is not at its ``RefUpdate.expected``. Raise ``OSError`` when flushing a local
+        repository fails (with the original ``ArtifactPublicationError`` as ``__cause__`` if the push also failed)."""
         options = ["--no-verify"]
         if atomic and len(updates) > 1:
             if self.refuses_atomic_push:
@@ -1097,13 +1118,15 @@ class GitWorkspace:
                 or "--atomic" not in cause.stderr
             ):
                 if self.local_repository is not None:
-                    with suppress(OSError):
+                    try:
                         fsync_local_push(
                             self.local_repository,
                             updates,
                             before_objects,
                             before_packed_refs=before_packed_refs,
                         )
+                    except OSError as flush_error:
+                        raise OSError(f"failed to flush local repository after failed push: {flush_error}") from exc
                 raise
             self.refuses_atomic_push = True
             self.push(*updates)

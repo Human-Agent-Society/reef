@@ -6,6 +6,7 @@ import errno
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -3241,7 +3242,8 @@ def test_reused_local_lfs_object_and_failed_local_push_and_cache_snapshot_are_fs
     assert stored_object in fsynced_files
     assert stored_object.parent in fsynced_dirs
 
-    # Failed local push still calls fsync_local_push with the original snapshot and preserves the push error.
+    # Failed local push calls fsync_local_push with the original snapshot; a successful flush preserves the push
+    # error, while a flush OSError propagates with the original ArtifactPublicationError as __cause__.
     push_fsync_calls: list[tuple[Path, dict[str, tuple[int, int, int]]]] = []
     real_git = GitClient.git
     snapshot_before = git_lfs_workspace.object_directory_states(remote)
@@ -3250,6 +3252,15 @@ def test_reused_local_lfs_object_and_failed_local_push_and_cache_snapshot_are_fs
         if args and args[0] == "push":
             raise ArtifactPublicationError("receive-pack failed after ref update")
         return real_git(client, *args)
+
+    def ok_fsync_push(
+        repo: Path,
+        updates: Sequence[RefUpdate],
+        before: dict[str, tuple[int, int, int]],
+        *,
+        before_packed_refs: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        push_fsync_calls.append((repo, dict(before)))
 
     def failing_fsync_push(
         repo: Path,
@@ -3262,9 +3273,17 @@ def test_reused_local_lfs_object_and_failed_local_push_and_cache_snapshot_are_fs
         raise OSError(errno.EIO, "fsync failed")
 
     monkeypatch.setattr(GitClient, "git", failing_push)
-    monkeypatch.setattr(git_lfs_workspace, "fsync_local_push", failing_fsync_push)
+    monkeypatch.setattr(git_lfs_workspace, "fsync_local_push", ok_fsync_push)
     with pytest.raises(ArtifactPublicationError, match="receive-pack failed after ref update"):
         backend._workspace.push(RefUpdate(backend.ref_name, "a" * 40))
+    assert push_fsync_calls == [(remote, snapshot_before)]
+
+    push_fsync_calls.clear()
+    monkeypatch.setattr(git_lfs_workspace, "fsync_local_push", failing_fsync_push)
+    with pytest.raises(OSError, match="failed to flush local repository after failed push") as exc_info:
+        backend._workspace.push(RefUpdate(backend.ref_name, "a" * 40))
+    assert isinstance(exc_info.value.__cause__, ArtifactPublicationError)
+    assert "receive-pack failed after ref update" in str(exc_info.value.__cause__)
     assert push_fsync_calls == [(remote, snapshot_before)]
 
     # cache_snapshot copies payloads (forced copy fallback) and fsyncs them before directory fsyncs.
@@ -3293,3 +3312,131 @@ def test_reused_local_lfs_object_and_failed_local_push_and_cache_snapshot_are_fs
         idx for idx, (kind, path) in enumerate(events) if kind == "dir" and path == (tmp_path / "cache").resolve()
     )
     assert payload_idx < sub_dir_idx < cache_dir_idx
+
+
+@pytest.mark.integration
+def test_custom_gitattributes_lfs_selection_and_non_lfs_filter_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Custom ``filter=lfs`` rules in a source tree's ``.gitattributes`` (root and nested) still classify files
+    for LFS storage, built-in LFS patterns win even if unset by the tree, non-LFS files keep exact bytes under
+    ``* text=auto``, and arbitrary non-LFS clean/smudge filters never execute during publish or checkout."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    sentinel = tmp_path / "filter-ran"
+    filter_cmd = f"{shlex.quote(sys.executable)} -c " + shlex.quote(
+        f"import pathlib, sys; pathlib.Path({str(sentinel)!r}).write_text('ran'); "
+        "sys.stdout.buffer.write(b'FILTERED:' + sys.stdin.buffer.read())"
+    )
+    git_config = {
+        "filter.evil.clean": filter_cmd,
+        "filter.evil.smudge": filter_cmd,
+        "filter.evil.required": "true",
+    }
+    remote = tmp_path / "artifacts.git"
+    writer = GitLFSRepositoryBackend(
+        "agent",
+        remote,
+        work_dir=tmp_path / "writer" / "work",
+        cache_dir=tmp_path / "writer" / "cache",
+        git_config=git_config,
+    )
+    root = writer.register(root_tree(tmp_path / "root", {"seed.txt": "seed\n"}), metadata={})
+
+    payloads = {
+        "model.gguf": b"custom-gguf-weights\r\n" * 64,
+        "sub/layer.weights": b"nested-custom-weights\r\n" * 64,
+        "base.safetensors": b"builtin-lfs-weights\r\n" * 64,
+        "notes.txt": b"line one\r\nline two\r\n",
+        "script.evil": b"untouched\r\n",
+    }
+    source = tmp_path / "source"
+    (source / "sub").mkdir(parents=True)
+    (source / ".gitattributes").write_bytes(
+        b"* text=auto\n*.gguf filter=lfs diff=lfs merge=lfs -text\n*.evil filter=evil\n*.safetensors -filter\n"
+    )
+    (source / "sub" / ".gitattributes").write_bytes(b"*.weights filter=lfs\n")
+    for relative, data in payloads.items():
+        (source / relative).write_bytes(data)
+
+    writer.contents.store("custom-lfs", source)
+    snapshot = writer.publish(Artifact.local(source), expected_parent=root)
+    writer_checkout = writer.materialize(snapshot).local_path
+    assert writer_checkout is not None
+
+    for lfs_name in ("model.gguf", "sub/layer.weights", "base.safetensors"):
+        oid = hashlib.sha256(payloads[lfs_name]).hexdigest()
+        assert (remote / "lfs" / "objects" / oid[:2] / oid[2:4] / oid).is_file(), lfs_name
+        blob = subprocess.run(
+            ["git", "--git-dir", str(remote), "cat-file", "blob", f"{snapshot.revision}:{lfs_name}"],
+            check=True,
+            capture_output=True,
+        ).stdout
+        assert blob.startswith(b"version https://git-lfs.github.com/spec/v1\n"), lfs_name
+
+    for plain_name in ("notes.txt", "script.evil"):
+        blob = subprocess.run(
+            ["git", "--git-dir", str(remote), "cat-file", "blob", f"{snapshot.revision}:{plain_name}"],
+            check=True,
+            capture_output=True,
+        ).stdout
+        assert blob == payloads[plain_name], plain_name
+
+    reader = GitLFSRepositoryBackend(
+        "agent",
+        remote,
+        work_dir=tmp_path / "reader" / "work",
+        cache_dir=tmp_path / "reader" / "cache",
+        git_config=git_config,
+    )
+    reader_content = reader.contents.materialize("custom-lfs")
+    reader_checkout = reader.materialize(snapshot).local_path
+    assert reader_checkout is not None
+    for checkout in (writer_checkout, reader_checkout, reader_content):
+        for relative, expected in payloads.items():
+            assert (checkout / relative).read_bytes() == expected, (checkout, relative)
+    assert not sentinel.exists()
+
+
+@pytest.mark.integration
+def test_push_snapshot_does_not_succeed_when_failed_push_flush_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If a local push updates the remote ref and then fails while ``fsync_local_push`` raises ``OSError``,
+    ``push_snapshot`` must propagate the error with the original ``ArtifactPublicationError`` as ``__cause__``
+    instead of treating the updated ref as a lost-reply success."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    remote = tmp_path / "artifacts.git"
+    backend = GitLFSRepositoryBackend("agent", remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
+    root = backend.register(root_tree(tmp_path / "root", {"seed.txt": "seed\n"}), metadata={})
+
+    commit = backend.commit_snapshot_files(
+        "",
+        {"reef-artifact.json": json.dumps({"parent_revision": root.revision, "source": {}, "metadata": {}})},
+        root.revision,
+    )
+    real_git = GitClient.git
+
+    def push_then_fail(client: GitClient, *args: str) -> str:
+        if args and args[0] == "push":
+            real_git(client, *args)
+            raise ArtifactPublicationError("receive-pack reply lost after ref update")
+        return real_git(client, *args)
+
+    def failing_fsync_push(
+        repo: Path,
+        updates: Sequence[RefUpdate],
+        before: dict[str, tuple[int, int, int]],
+        *,
+        before_packed_refs: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        raise OSError(errno.EIO, "fsync failed")
+
+    monkeypatch.setattr(GitClient, "git", push_then_fail)
+    monkeypatch.setattr(git_lfs_workspace, "fsync_local_push", failing_fsync_push)
+    with pytest.raises(OSError, match="failed to flush local repository after failed push") as exc_info:
+        backend.push_snapshot(commit, None, RefUpdate(backend.ref_name, commit, expected=root.revision))
+    assert isinstance(exc_info.value.__cause__, ArtifactPublicationError)
+    assert "receive-pack reply lost after ref update" in str(exc_info.value.__cause__)
+    assert run_git("--git-dir", str(remote), "rev-parse", backend.ref_name) == commit
