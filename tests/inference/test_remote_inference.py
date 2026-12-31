@@ -1214,6 +1214,28 @@ def test_health_reports_the_component_process_and_whether_engines_run(component,
     assert service.engines_lost()
 
 
+def test_pinned_health_distinguishes_quarantine_from_unhealthy_engine_poll(component, server):
+    service, _ = pinned_service(component, server)
+    group = default_group(server)
+    group.pins.quarantine()
+    report = service.control.call("GET", "health")
+    assert report["binding_uncertain"] is True
+    assert report["engines_healthy"] is True
+    service.check_engines_health()
+    with pytest.raises(RuntimeError, match="binding recovery"):
+        service.check_health()
+
+    def failing_poll() -> None:
+        raise RuntimeError("engine poll failed")
+
+    group.service.poll = failing_poll
+    unhealthy = service.control.call("GET", "health")
+    assert unhealthy["binding_uncertain"] is True
+    assert unhealthy["engines_healthy"] is False
+    with pytest.raises(RuntimeError, match="engines are unhealthy"):
+        service.check_engines_health()
+
+
 def test_engine_groups_share_the_components_gpus(component, server):
     url = component[0]
     server.num_gpus = 3

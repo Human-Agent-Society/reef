@@ -1779,3 +1779,226 @@ def test_activate_checkpoint_proceeds_when_missing_peer_adapter_cannot_reload(tm
     assert serving.served_artifact("live", "live") is not None
     assert serving.served_artifact("third", "third") is not None
     assert engines.events[-1] == "resume"
+
+
+def test_recover_engines_skips_missing_adapter_before_activate_and_unload(tmp_path):
+    class QuarantineOnUnknownUnload(Engines):
+        def __init__(self) -> None:
+            super().__init__()
+            self.quarantined = False
+            self.loaded_names: list[str] = []
+            self.unloaded_names: list[str] = []
+
+        def load_weight_files(self, files, *, adapter_name, runtime_load_id):
+            self.loaded_names.append(adapter_name)
+            if not files.path.is_dir():
+                raise RuntimeError(f"weight files directory does not exist: {files.path}")
+            super().load_weight_files(files, adapter_name=adapter_name, runtime_load_id=runtime_load_id)
+
+        def unload_adapter(self, name):
+            self.unloaded_names.append(name)
+            self.quarantined = True
+            raise RuntimeError(f"unknown adapter {name}")
+
+        def binding_uncertain(self) -> bool:
+            return self.quarantined
+
+    class QuarantineCheckedEngines(RunningEngines):
+        def check_health(self) -> None:
+            if self.backend.quarantined:
+                raise RuntimeError("the inference component needs binding recovery")
+
+    engines = QuarantineOnUnknownUnload()
+    serving = opened(AdapterServingRuntime(QuarantineCheckedEngines(engines), Handler(), adapter_capacity=3))
+    old_dir = saved_adapter(tmp_path / "old")
+    old_ver = serving.activate_checkpoint(published_snapshot(old_dir, "old"), scenario="old")
+    old_name = adapter_name("old", old_ver)
+    live_ver = serving.activate_checkpoint(
+        published_snapshot(saved_adapter(tmp_path / "live"), "live"), scenario="live"
+    )
+    shutil.rmtree(old_dir)
+    engines.loaded_names.clear()
+    engines.unloaded_names.clear()
+    engines.dead = 1
+    serving.recover_engines()
+    assert old_name not in engines.loaded_names
+    assert old_name not in engines.unloaded_names
+    assert not engines.quarantined
+    assert not serving.recovery_pending
+    assert serving.restore_adapters is None
+    assert serving.serving_adapter_runtime_load_id("old") is None
+    assert old_ver not in serving.loaded_artifact_ids
+    assert serving.serving_adapter_runtime_load_id("live") == live_ver
+    assert serving.served_artifact("live", "live") is not None
+    assert engines.events[-1] == "resume"
+
+
+def remote_quarantining_runtime(tmp_path: Path, *, engines_healthy_on_refusal: bool):
+    from reef.core.http import remote
+    from reef.inference.remote.config import RemoteComponent, RemoteInferenceSettings
+    from reef.inference.remote.runtime import ComponentEngines
+    from reef.inference.remote.service import RemoteInferenceService
+
+    class FakeRemoteControl:
+        def __init__(self) -> None:
+            self.url = "http://remote.test/groups/default"
+            self.owner_sequence: int | None = None
+            self.instance = "comp-1"
+            self.engines_running = False
+            self.uncertain = False
+            self.engines_healthy = True
+            self.refuse_bad = False
+            self.load_ids: list[str] = []
+            self.attempted_loads: list[str] = []
+            self.events: list[object] = []
+
+        def call(self, method, route, *, payload=None, upload_stream=None, query=None, timeout_s=0):
+            if (method, route) == remote.START:
+                self.engines_running = True
+                self.uncertain = False
+                self.engines_healthy = True
+                self.load_ids = []
+                self.events.append("start")
+                return {"ok": True, "instance": self.instance, "request_pinning": True}
+            if (method, route) == remote.STOP:
+                self.engines_running = False
+                self.uncertain = False
+                self.engines_healthy = True
+                self.load_ids = []
+                self.events.append("stop")
+                return {"ok": True}
+            if (method, route) == remote.HEALTH:
+                return remote.health_report(
+                    self.instance,
+                    engines=self.engines_running,
+                    pinned=True,
+                    uncertain=self.uncertain,
+                    engines_healthy=self.engines_healthy,
+                )
+            if (method, route) == remote.INITIALIZE:
+                self.load_ids = [payload["runtime_load_id"]]
+                self.events.append(("init", payload["runtime_load_id"]))
+                return {"ok": True}
+            if (method, route) == remote.LOAD_IDS:
+                return {"runtime_load_ids": list(self.load_ids)}
+            if (method, route) == remote.PAUSE:
+                self.events.append("pause")
+                return {"ok": True}
+            if (method, route) == remote.RESUME:
+                if self.uncertain:
+                    raise RuntimeError("remote inference POST resume returned 503: engine recovery is required")
+                self.events.append("resume")
+                return {"ok": True}
+            if (method, route) == remote.RECOVER:
+                self.events.append("recover")
+                return {"ok": True, "replaced": 0}
+            if (method, route) == remote.WEIGHTS:
+                name = query["adapter_name"]
+                self.attempted_loads.append(name)
+                if self.uncertain:
+                    raise RuntimeError(
+                        "remote inference PUT weights returned 409: "
+                        "pause and drain before loading weights; recover uncertain engines"
+                    )
+                if self.refuse_bad and parse_adapter_name(name)[0] == "bad":
+                    self.uncertain = True
+                    self.engines_healthy = engines_healthy_on_refusal
+                    raise RuntimeError(f"remote inference PUT weights returned 500: engine refused {name}")
+                self.load_ids = [query["runtime_load_id"]]
+                self.events.append(("load", name))
+                return {"ok": True}
+            if method == "DELETE" and route.startswith("adapters/"):
+                if self.uncertain:
+                    raise RuntimeError(
+                        "remote inference DELETE adapters returned 503: recover uncertain engines before unloading"
+                    )
+                self.events.append(("unload", route))
+                return {"ok": True}
+            raise AssertionError(f"unexpected remote call: {method} {route}")
+
+        def close(self) -> None:
+            return
+
+    settings = RemoteInferenceSettings(components=(RemoteComponent("http://remote.test"),))
+    service = RemoteInferenceService(
+        settings,
+        engine="sglang",
+        engine_config={"model_path": "test-model"},
+        num_gpus=1,
+        control_token="token",
+        request_pinning=True,
+        weight_layout="adapter",
+    )
+    fake = FakeRemoteControl()
+    service.control = fake
+    service.set_owner_sequence(1)
+    serving = opened(AdapterServingRuntime(ComponentEngines(service), Handler(), adapter_capacity=3))
+    bad_ver = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "bad"), "bad"), scenario="bad")
+    good_ver = serving.activate_checkpoint(
+        published_snapshot(saved_adapter(tmp_path / "good"), "good"), scenario="good"
+    )
+    fake.attempted_loads.clear()
+    return serving, service, fake, bad_ver, good_ver
+
+
+def test_recover_engines_isolates_quarantining_adapter_refusal_without_blaming_healthy_peer(tmp_path):
+    serving, service, fake, bad_ver, good_ver = remote_quarantining_runtime(tmp_path, engines_healthy_on_refusal=True)
+    good_name = adapter_name("good", good_ver)
+    fake.refuse_bad = True
+    fake.engines_running = False
+
+    with pytest.raises(AdapterResidencyError, match=r"scenarios \['bad'\]"):
+        serving.recover_engines()
+    assert fake.uncertain is True
+    with pytest.raises(RuntimeError, match="binding recovery"):
+        service.check_health()
+    service.check_engines_health()
+    assert good_name not in fake.attempted_loads
+    assert serving.recovery_pending
+    assert serving.restore_adapters is not None
+    assert [adapter.scenario for adapter in serving.restore_adapters] == ["bad", "good"]
+    assert serving.failed_restore_names == {adapter_name("bad", bad_ver)}
+
+    fake.attempted_loads.clear()
+    with pytest.raises(AdapterResidencyError, match="quarantined its bindings"):
+        serving.recover_engines()
+    assert good_name not in fake.attempted_loads
+    assert serving.recovery_pending
+    assert serving.restore_adapters is not None
+    assert [adapter.scenario for adapter in serving.restore_adapters] == ["good"]
+    assert serving.failed_restore_names == set()
+
+    fake.attempted_loads.clear()
+    serving.recover_engines()
+    assert fake.attempted_loads == [good_name]
+    assert not serving.recovery_pending
+    assert serving.restore_adapters is None
+    assert serving.serving_adapter_runtime_load_id("bad") is None
+    assert bad_ver not in serving.loaded_artifact_ids
+    assert serving.serving_adapter_runtime_load_id("good") == good_ver
+    assert serving.served_artifact("good", "good") is not None
+
+
+def test_recover_engines_keeps_restore_targets_when_quarantined_engines_are_unhealthy(tmp_path):
+    serving, service, fake, bad_ver, good_ver = remote_quarantining_runtime(tmp_path, engines_healthy_on_refusal=False)
+    good_name = adapter_name("good", good_ver)
+    fake.refuse_bad = True
+    fake.engines_running = False
+
+    with pytest.raises(AdapterResidencyError, match="engines are unhealthy"):
+        serving.recover_engines()
+    assert fake.uncertain is True
+    with pytest.raises(RuntimeError, match="engines are unhealthy"):
+        service.check_engines_health()
+    assert good_name not in fake.attempted_loads
+    assert serving.recovery_pending
+    assert serving.restore_adapters is not None
+    assert [adapter.scenario for adapter in serving.restore_adapters] == ["bad", "good"]
+    assert serving.failed_restore_names == set()
+
+    fake.refuse_bad = False
+    serving.recover_engines()
+    assert not serving.recovery_pending
+    assert serving.restore_adapters is None
+    assert serving.serving_adapter_runtime_load_id("bad") == bad_ver
+    assert serving.serving_adapter_runtime_load_id("good") == good_ver

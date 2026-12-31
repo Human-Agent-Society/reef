@@ -121,6 +121,10 @@ class ServingEngines(ABC):
     def check_health(self) -> None:
         """Raise when the engines failed."""
 
+    def check_engines_health(self) -> None:
+        """Raise when the engines themselves failed, even if the receiver quarantined its bindings."""
+        self.check_health()
+
     def close(self) -> None:
         """Release what ``open`` took; the default holds nothing."""
         return
@@ -615,10 +619,17 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
         resident = {adapter.runtime_load_id for adapter in self.residency.current_adapters()}
         self.loaded_artifact_ids = {key: value for key, value in self.loaded_artifact_ids.items() if key in resident}
 
-    def engines_healthy_after_restore(self) -> bool:
-        """Return whether the engines pass health and load-ID checks after a partial adapter restore."""
+    def engines_healthy_after_restore(self, *, allow_quarantined: bool = False) -> bool:
+        """Return whether the engines pass health and load-ID checks after a partial adapter restore.
+
+        When ``allow_quarantined`` is true, a receiver that quarantined its bindings after a failed adapter load
+        still counts as healthy if the engines themselves pass ``check_engines_health`` and report load IDs.
+        """
         try:
-            self.engines.check_health()
+            if allow_quarantined:
+                self.engines.check_engines_health()
+            else:
+                self.engines.check_health()
             reported = self.backend.runtime_load_ids()
         except InferenceOwnerLostError:
             raise
@@ -643,14 +654,19 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
         """Retire every engine, start them all again and load each scenario's current adapter; engines are paused.
 
         The adapters are those of ``restore_adapters`` when an earlier restore is unfinished.
-        A scenario whose adapter fails to load serves no adapter afterwards; the other scenarios still load.
+        A scenario whose adapter fails to load serves no adapter afterwards; the other scenarios still load,
+        except that loading stops when the receiver quarantines its bindings so later healthy adapters are not
+        rejected and blamed for the quarantine. An adapter whose files directory is missing is skipped before
+        ``activate`` so cleanup never sends an unload for an adapter the new engines never held.
         ``InferenceOwnerLostError`` propagates immediately. When any adapter fails, engine health and load IDs
-        are checked after the loop: if the engines are unhealthy, ``restore_adapters`` stays intact and
-        ``AdapterResidencyError`` is raised so recovery retries. On healthy engines, an adapter whose files
-        directory is missing or that already failed once on healthy engines is logged and dropped from
-        ``restore_adapters``; a first failure whose files directory exists stays in ``restore_adapters`` and
-        raises ``AdapterResidencyError`` so a transient load error gets one retry. ``engines_replaced`` means
-        that recovery already replaced every engine, so no second restart is needed.
+        are checked after the loop (allowing a quarantined receiver only when the engines themselves still report
+        healthy): if the engines are unhealthy, ``restore_adapters`` stays intact and ``AdapterResidencyError``
+        is raised so recovery retries. On healthy engines, an adapter whose files directory is missing or that
+        already failed once on healthy engines is logged and dropped from ``restore_adapters``; a first failure
+        whose files directory exists stays in ``restore_adapters`` and raises ``AdapterResidencyError`` so a
+        transient load error gets one retry. If the receiver remained quarantined after dropping permanent
+        failures, ``AdapterResidencyError`` is raised so the next recovery replaces the stack before resuming.
+        ``engines_replaced`` means that recovery already replaced every engine, so no second restart is needed.
         """
         if self.restore_adapters is None:
             self.restore_adapters = self.residency.current_adapters()
@@ -659,7 +675,17 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             self.backend.recover()
         self.residency = AdapterResidencyManager(self.residency.capacity)
         failed: list[ResidentAdapter] = []
+        receiver_quarantined = False
+        engines_check_failed = False
         for adapter in self.restore_adapters:
+            if not adapter.files.path.is_dir():
+                logger.error(
+                    "scenario %r adapter %r has no files directory; skipping its reload",
+                    adapter.scenario,
+                    adapter.name,
+                )
+                failed.append(adapter)
+                continue
             try:
                 self.residency.activate(
                     adapter.scenario, adapter.runtime_load_id, self.adapter_engine, files=adapter.files
@@ -671,10 +697,24 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
                     "scenario %r lost its adapter %r in an engine restart", adapter.scenario, adapter.name
                 )
                 failed.append(adapter)
+                try:
+                    receiver_quarantined = self.backend.binding_uncertain()
+                except InferenceOwnerLostError:
+                    raise
+                except (ReefError, RuntimeError, OSError, ValueError):
+                    logger.warning(
+                        "could not check receiver quarantine after adapter %r failed to restore",
+                        adapter.name,
+                        exc_info=True,
+                    )
+                    engines_check_failed = True
+                    break
+                if receiver_quarantined:
+                    break
         if not failed:
             self.failed_restore_names.clear()
             return
-        if not self.engines_healthy_after_restore():
+        if engines_check_failed or not self.engines_healthy_after_restore(allow_quarantined=receiver_quarantined):
             raise AdapterResidencyError(
                 f"the engine restart could not load the adapters of scenarios "
                 f"{[adapter.scenario for adapter in failed]} and the engines are unhealthy"
@@ -701,6 +741,12 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             raise AdapterResidencyError(
                 f"the engine restart could not load the adapters of scenarios "
                 f"{[adapter.scenario for adapter in retryable]}"
+            )
+        if receiver_quarantined:
+            remaining = [adapter.scenario for adapter in self.restore_adapters]
+            raise AdapterResidencyError(
+                f"the receiver quarantined its bindings during adapter restore; replacing the engines "
+                f"for remaining scenarios {remaining}"
             )
         self.failed_restore_names.clear()
 

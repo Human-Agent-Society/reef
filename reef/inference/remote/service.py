@@ -446,6 +446,12 @@ class RemoteInferenceBackend(InferenceBackend):
         health = self.control.call(*remote.HEALTH, timeout_s=HEALTH_TIMEOUT_S)
         return health.get("binding_uncertain") is not True and not remote.engines_lost(health, self.service.instance)
 
+    def binding_uncertain(self) -> bool:
+        if not self.service.request_pinning:
+            return False
+        health = self.control.call(*remote.HEALTH, timeout_s=HEALTH_TIMEOUT_S)
+        return health.get("binding_uncertain") is True
+
     def stage_weight_files(self, files: WeightFiles, *, runtime_load_id: str) -> StagedWeightLoad:
         if files.layout != "full":
             raise ValueError("only full weights are staged")
@@ -598,16 +604,28 @@ class RemoteInferenceService(InferenceService):
     def backend(self, connection: InferenceConnection) -> InferenceBackend:
         return RemoteInferenceBackend(self.control, self)
 
-    def check_health(self) -> None:
+    def health_answer(self) -> Mapping[str, Any]:
         if not self.started or self.closed:
             raise RuntimeError("remote inference service is not running")
         answer = self.control.call(*remote.HEALTH, timeout_s=HEALTH_TIMEOUT_S)
         if remote.engines_lost(answer, self.instance):
             raise RuntimeError("the remote inference component restarted and runs none of this service's engines")
+        return answer
+
+    def check_health(self) -> None:
+        answer = self.health_answer()
         if self.request_pinning and (
             answer.get("request_pinning") is not True or answer.get("binding_uncertain") is not False
         ):
             raise RuntimeError("the inference component needs binding recovery")
+
+    def check_engines_health(self) -> None:
+        """Verify the component still runs healthy engines, even when a failed operation quarantined bindings."""
+        answer = self.health_answer()
+        if self.request_pinning and (
+            answer.get("request_pinning") is not True or answer.get("engines_healthy") is not True
+        ):
+            raise RuntimeError("the remote inference engines are unhealthy")
 
     def poll(self) -> None:
         self.check_health()
