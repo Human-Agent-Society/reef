@@ -32,7 +32,7 @@ from typing import Any, Literal, Self
 from reef.core.activation import ActivationRule, MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.plugins import PluginConfigError, PluginReference, class_reference
-from reef.protocol.evaluation.scores import RolloutScores
+from reef.protocol.evaluation.scores import RolloutScores, mean_score_values
 from reef.protocol.evaluation.selection import VersionScores
 
 
@@ -178,17 +178,17 @@ class EvaluatedActivation(ActivationRule):
 
         low, high = score_bounds
         remaining = total - len(ended_scores)
-        s_sum = math.fsum(scored)
+        observed = mean_score_values(scored)
+        if remaining == 0:
+            return "pass" if self.meets_threshold(observed) else "fail"
         s_sum_exact = sum((Fraction(score) for score in scored), Fraction(0))
         low_exact = Fraction(float(low))
         high_exact = Fraction(float(high))
-        if n_scored > 0 and n_scored / total >= self.min_scored_share:
-            worst_remaining = (
-                s_sum / n_scored
-                if remaining == 0
-                else math.nextafter(float((s_sum_exact + remaining * low_exact) / (n_scored + remaining)), -math.inf)
+        if observed is not None and n_scored / total >= self.min_scored_share:
+            worst_remaining = math.nextafter(
+                float((s_sum_exact + remaining * low_exact) / (n_scored + remaining)), -math.inf
             )
-            if min(s_sum / n_scored, worst_remaining) >= self.min_mean_score:
+            if min(observed, worst_remaining) >= self.min_mean_score:
                 return "pass"
 
         # Find the smallest number k of remaining rollouts that must succeed to meet min_scored_share.
@@ -198,14 +198,12 @@ class EvaluatedActivation(ActivationRule):
         if k > remaining:
             return "fail"
         best_k = (
-            s_sum / n_scored
-            if k == 0
+            observed
+            if k == 0 and observed is not None
             else math.nextafter(float((s_sum_exact + k * high_exact) / (n_scored + k)), math.inf)
         )
-        best_remaining = (
-            s_sum / n_scored
-            if remaining == 0
-            else math.nextafter(float((s_sum_exact + remaining * high_exact) / (n_scored + remaining)), math.inf)
+        best_remaining = math.nextafter(
+            float((s_sum_exact + remaining * high_exact) / (n_scored + remaining)), math.inf
         )
         best_possible = max(best_k, best_remaining)
         if best_possible < self.min_mean_score:
