@@ -2,19 +2,51 @@
 // Both go to the gateway at REEF_AGENT_URL, which holds every credential; this file holds none.
 import { Type } from "typebox";
 import { readFile, writeFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { join } from "node:path";
 
 async function gateway(route, body, signal) {
   const base = process.env.REEF_AGENT_URL;
   if (!base) throw new Error("REEF_AGENT_URL is not set: these tools run only inside a Reefine agent run");
-  const response = await fetch(`${base}${route}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-    signal,
+  const url = new URL(`${base}${route}`);
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error(`Unsupported REEF_AGENT_URL protocol: ${url.protocol}`);
+  }
+  const send = url.protocol === "https:" ? httpsRequest : httpRequest;
+  const payload = Buffer.from(JSON.stringify(body), "utf8");
+  // Use node:http(s) instead of global fetch so undici's 300 s headersTimeout/bodyTimeout
+  // cannot cut off a long trial. Send Content-Length explicitly because AgentGateway.do_POST
+  // reads Content-Length and does not decode chunked POST bodies.
+  const { status, text } = await new Promise((resolve, reject) => {
+    const req = send(
+      url,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": String(payload.length),
+        },
+        signal,
+      },
+      (res) => {
+        res.setTimeout(0);
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("error", reject);
+        res.on("end", () => {
+          resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") });
+        });
+        res.on("close", () => {
+          if (!res.complete) reject(new Error(`${route} connection closed before the response finished`));
+        });
+      },
+    );
+    req.setTimeout(0);
+    req.on("error", reject);
+    req.end(payload);
   });
-  const text = await response.text();
-  if (!response.ok) throw new Error(`${route} answered ${response.status}: ${text.slice(0, 2000)}`);
+  if (status < 200 || status >= 300) throw new Error(`${route} answered ${status}: ${text.slice(0, 2000)}`);
   return { content: [{ type: "text", text }], details: JSON.parse(text) };
 }
 
