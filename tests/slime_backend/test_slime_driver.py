@@ -4133,7 +4133,7 @@ def test_a_reservation_that_did_not_return_its_placement_group_is_a_failed_relea
     monkeypatch.setattr("ray.shutdown", lambda: reach("disconnection"))
     # What the real start of the workers gets from Slime's parser and the checkpoints.
     monkeypatch.setattr(slime_runner, "job_slime_arguments", lambda *job: (Namespace(rollout_num_gpus=0), None, None))
-    storage = types.SimpleNamespace(megatron_root=tmp_path / "megatron")
+    storage = types.SimpleNamespace(megatron_root=tmp_path / "megatron", read_pending_intent=lambda: None)
     monkeypatch.setattr(slime_runner, "prepare_checkpoint_storage", lambda args, retention: storage)
     monkeypatch.setattr(slime_runner, "load_start_checkpoint", lambda args, rollout_id, load_optimizer_state: None)
     handler = signal.getsignal(signal.SIGTERM)

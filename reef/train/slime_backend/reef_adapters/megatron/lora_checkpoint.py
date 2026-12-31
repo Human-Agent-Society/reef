@@ -17,6 +17,7 @@ import torch.distributed as dist
 from reef.artifact.peft import ADAPTER_CONFIG, ADAPTER_METADATA, adapter_metadata_text, file_sha256
 from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
 from reef.train.slime_backend.reef_adapters.megatron.lora import build_sglang_lora_config, is_lora_weight_name
+from reef.train.slime_backend.reef_adapters.training_job.storage import HF_COMPLETE_MARKER
 
 ADAPTER_WEIGHTS_FILE = "adapter_model.safetensors"
 #: Files that change when the tokenizer or chat template changes. They belong
@@ -210,7 +211,14 @@ def _write_adapter_checkpoint(
             files={ADAPTER_CONFIG: file_sha256(config_path), ADAPTER_WEIGHTS_FILE: file_sha256(weights_path)},
         )
         metadata_path.write_text(metadata, encoding="utf-8")
-        for checkpoint_file in (config_path, weights_path, metadata_path):
+        marker_path = temporary / HF_COMPLETE_MARKER
+        marker_path.write_text(
+            json.dumps(
+                {"version": 1, "rollout_id": rollout_id}, allow_nan=False, separators=(",", ":"), sort_keys=True
+            ),
+            encoding="utf-8",
+        )
+        for checkpoint_file in (config_path, weights_path, metadata_path, marker_path):
             descriptor = os.open(checkpoint_file, os.O_RDONLY)
             try:
                 os.fsync(descriptor)

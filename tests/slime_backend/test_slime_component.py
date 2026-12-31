@@ -2865,3 +2865,247 @@ def test_startup_schedule_requires_an_hf_actor(tmp_path, source):
     args = start_args(tmp_path, load=str(actor), hf_checkpoint=str(actor))
     with pytest.raises(ValueError, match="startup schedule"):
         startup.set_startup_schedule(args, 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "stop",
+    [
+        "before_tracker",
+        "during_hf_export",
+        "after_save_before_receipt",
+        "between_actor_and_critic",
+        "after_saved_before_record_rollout",
+    ],
+)
+def test_crash_recovery_across_all_slime_save_points(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+    from reef.train.slime_backend.reef_adapters.training_job.storage import (
+        HF_COMPLETE_MARKER,
+        MEGATRON_TRACKER,
+        checkpoint_has_optimizer_state,
+        pending_scheduler_path,
+    )
+    from reef.train.slime_backend.settings import SlimeSettings
+
+    class PassedPreflightError(Exception):
+        """``SlimeWorkers.start`` passed preflight and intent checks."""
+
+    retention = RetentionSettings(max_storage_bytes=1 << 30, min_free_space_bytes=0)
+    settings = SlimeSettings(("--unused",), {"execution": {"training": "ray"}}, "ray://unused", "test")
+    with_critic = stop == "between_actor_and_critic"
+    (tmp_path / "model").mkdir(parents=True)
+    (tmp_path / "model" / "model.safetensors").write_bytes(b"0" * 4096)
+    args = worker_args(
+        tmp_path,
+        no_save_optim=False,
+        megatron_lora_rank=0,
+        use_critic=with_critic,
+        critic_save=str(tmp_path / "megatron-critic") if with_critic else None,
+    )
+    storage = CheckpointStorage(
+        retention,
+        hf_template=args.save_hf,
+        megatron_root=args.save,
+        critic_root=args.critic_save,
+        source_hf=args.hf_checkpoint,
+        measure=_allocated_bytes,
+        disk_usage=lambda path: SimpleNamespace(total=1 << 40, free=1 << 40),
+        saves_optimizer=True,
+    )
+    stack = Stack(
+        tmp_path,
+        storage=storage,
+        critic=with_critic,
+        megatron_lora_rank=0,
+        use_critic=with_critic,
+        critic_save=args.critic_save,
+    )
+    try:
+        job = TrainingJob(
+            "job-0",
+            "slime",
+            stack.component.base_start,
+            job_data_ref(batch_for(0)),
+            {**parameters("sft"), "load_optimizer_state": True},
+            scenario="s",
+        )
+        directory = stack.component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+        actor_save = stack.group.save_model
+        record_saved = storage.record_saved
+        complete = storage.complete
+
+        def stopped_actor_save(rollout_id: int, force_sync: bool = False) -> None:
+            if stop == "before_tracker":
+                iteration = storage.megatron_root / f"iter_{rollout_id:07d}"
+                iteration.mkdir(parents=True)
+                (iteration / "partial").write_text("partial", encoding="utf-8")
+                save_scheduler_progress(storage.megatron_root, rollout_id, 2)
+                hf = Path(args.save_hf.format(rollout_id=rollout_id))
+                hf.mkdir(parents=True)
+                (hf / "partial.safetensors").write_text("partial", encoding="utf-8")
+                raise SystemExit(1)
+            actor_save(rollout_id, force_sync=force_sync)
+            if stop == "during_hf_export":
+                hf = Path(args.save_hf.format(rollout_id=rollout_id))
+                (hf / "model.safetensors").unlink()
+                (hf / HF_COMPLETE_MARKER).unlink()
+                raise SystemExit(1)
+
+        def stopped_critic_save(rollout_id: int, force_sync: bool = False) -> None:
+            assert storage.critic_root is not None
+            partial = storage.critic_root / f"iter_{rollout_id:07d}"
+            partial.mkdir(parents=True)
+            (partial / "partial").write_text("partial", encoding="utf-8")
+            save_scheduler_progress(storage.critic_root, rollout_id, 2)
+            raise SystemExit(1)
+
+        def stopped_record_saved(*call_args: Any, **call_kwargs: Any) -> None:
+            if stop == "after_save_before_receipt":
+                raise SystemExit(1)
+            record_saved(*call_args, **call_kwargs)
+
+        def stopped_complete(*call_args: Any, **call_kwargs: Any) -> None:
+            complete(*call_args, **call_kwargs)
+            if stop == "after_saved_before_record_rollout":
+                raise SystemExit(1)
+
+        monkeypatch.setattr(stack.group, "save_model", stopped_actor_save)
+        if with_critic:
+            assert stack.critic is not None
+            monkeypatch.setattr(stack.critic, "save_model", stopped_critic_save)
+        monkeypatch.setattr(storage, "record_saved", stopped_record_saved)
+        monkeypatch.setattr(storage, "complete", stopped_complete)
+
+        with pytest.raises(SystemExit):
+            stack.component.run(job, directory)
+    finally:
+        stack.component.close()
+
+    def probe_start(target_job: TrainingJob, target_dir: Path) -> str:
+        monkeypatch.setattr(slime_runner, "job_slime_arguments", lambda *_: (args, None, retention))
+        monkeypatch.setattr(
+            slime_runner, "SlimeDeploymentResources", lambda *_a, **_kw: (_ for _ in ()).throw(PassedPreflightError())
+        )
+        try:
+            slime_runner.SlimeWorkers().start(settings, target_job, target_dir)
+        except PassedPreflightError:
+            return "starts"
+        except (RuntimeError, ValueError) as exc:
+            return f"{type(exc).__name__}: {exc}"
+        return "unexpected"
+
+    other = TrainingJob("job-1", "slime", stack.component.base_start, job.data, job.parameters, scenario="s")
+    if stop == "before_tracker":
+        # Startup weights carry no optimizer state after Case 1 cleans the uncommitted rollout.
+        assert "startup weights hold no optimizer state" in probe_start(job, directory)
+        retry_job = replace(job, parameters={**parameters("sft"), "load_optimizer_state": None})
+        assert probe_start(retry_job, directory) == "starts"
+    else:
+        assert probe_start(job, directory) == "starts"
+    other_outcome = probe_start(other, stack.component.job_directory("job-1"))
+    if stop == "during_hf_export":
+        assert "rollout 0 of job job-0" in other_outcome and "incomplete save" in other_outcome
+        assert not Path(args.save_hf.format(rollout_id=0)).exists()
+        assert storage.intent_path.exists()
+    else:
+        assert not storage.intent_path.exists()
+        assert not storage.receipt_path.exists()
+        if stop == "before_tracker":
+            assert not (storage.megatron_root / "iter_0000000").exists()
+            assert not pending_scheduler_path(storage.megatron_root, 0).exists()
+            retry_other = replace(other, parameters={**parameters("sft"), "load_optimizer_state": None})
+            assert probe_start(retry_other, stack.component.job_directory("job-1")) == "starts"
+        else:
+            assert "unowned checkpoint assets" not in other_outcome
+            assert storage.check_rollout_owner("job-0", 0)
+            assert checkpoint_has_optimizer_state(storage.megatron_root, 0) is True
+            if with_critic:
+                assert storage.critic_root is not None
+                assert not (storage.critic_root / "iter_0000000").exists()
+                assert not (storage.critic_root / MEGATRON_TRACKER).exists()
+
+    expected_start_rollout = 0 if stop == "before_tracker" else 1
+    assert continued_rollout_id(job, directory, storage.megatron_root) == (None if stop == "before_tracker" else 0)
+    if stop != "before_tracker":
+        assert checkpoint_has_optimizer_state(storage.megatron_root, 0) is True
+
+    monkeypatch.undo()
+    resumed_storage = CheckpointStorage(
+        retention,
+        hf_template=args.save_hf,
+        megatron_root=args.save,
+        critic_root=args.critic_save,
+        source_hf=args.hf_checkpoint,
+        measure=_allocated_bytes,
+        disk_usage=lambda path: SimpleNamespace(total=1 << 40, free=1 << 40),
+        saves_optimizer=True,
+    )
+    resumed = Stack(
+        tmp_path,
+        storage=resumed_storage,
+        critic=with_critic,
+        start_rollout_id=expected_start_rollout,
+        megatron_lora_rank=0,
+        use_critic=with_critic,
+        critic_save=args.critic_save,
+    )
+    try:
+        metrics = resumed.component.run(job, directory)
+        (checkpoint,) = resumed.component.saved(directory)
+        assert checkpoint.step == 2
+        assert metrics["trained_steps"] == 2
+        assert checkpoint_has_optimizer_state(resumed_storage.megatron_root, 0) is True
+        assert resumed_storage.check_rollout_owner("job-0", 0)
+        assert not resumed_storage.intent_path.exists()
+        assert not resumed_storage.receipt_path.exists()
+        if stop == "before_tracker":
+            assert resumed.group.train_calls == [(0, ["packed"])]
+            assert resumed.group.hf_exports == []
+        elif stop == "during_hf_export":
+            assert resumed.group.train_calls == []
+            assert resumed.group.hf_exports == [0]
+            assert resumed_storage.is_hf_export_complete(0)
+            assert (Path(args.save_hf.format(rollout_id=0)) / "model.safetensors").is_file()
+        else:
+            assert resumed.group.train_calls == []
+            assert resumed.group.hf_exports == []
+            if with_critic:
+                assert resumed.critic is not None and resumed.critic.saved == []
+    finally:
+        resumed.component.close()
+
+
+@pytest.mark.unit
+def test_resume_slime_loop_reexports_hf_for_case3_intent(tmp_path: Path) -> None:
+    storage = checkpoint_storage(tmp_path)
+    stack = Stack(tmp_path, storage=storage, start_rollout_id=1, rollout_group=SimpleNamespace(close=lambda: None))
+    try:
+        job = TrainingJob(
+            "job-0",
+            "slime",
+            stack.component.base_start,
+            job_data_ref(JobData("dataset")),
+            {"objective": "slime_dataset", "dataset": {"path": "/data/a.jsonl"}},
+            scenario="s",
+        )
+        directory = stack.component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+        write_json(directory / ROLLOUT_FILE, {"rollout_id": 0, "step": 1, "reward": 0.4})
+        with storage.admit(rollout_id=0):
+            storage.begin_save("job-0", 0, reward=0.4, schedule_state=None)
+            iteration = storage.megatron_root / "iter_0000000"
+            iteration.mkdir(parents=True)
+            (storage.megatron_root / "latest_checkpointed_iteration.txt").write_text("0", encoding="utf-8")
+
+        done = stack.component.resume_slime_loop(job, directory)
+        assert done == 1
+        assert stack.group.hf_exports == [0]
+        assert storage.is_hf_export_complete(0)
+        assert storage.check_rollout_owner("job-0", 0)
+        assert not storage.intent_path.exists()
+    finally:
+        stack.component.close()
