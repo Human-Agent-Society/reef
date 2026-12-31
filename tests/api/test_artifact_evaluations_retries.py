@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -194,6 +195,80 @@ def test_a_repeated_cancel_after_partial_retention_preserves_saved_progress(
             status = await (await client.get(route, headers=AUTH)).json()
             assert (status["progress"]["scored"], status["progress"]["cancelled"]) == (1, 3)
             assert status["progress"]["mean_score"] == 1.0
+
+    asyncio.run(run())
+
+
+def test_a_repeated_cancel_after_retention_expires_finishes_cleanup_without_saving_partial_progress(
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    queue = dispatcher.coordination.work_queue
+    evaluations = assemble_evaluations(dispatcher)
+    real_cancel_items = queue.cancel_items
+    fail_next = False
+
+    def fail_once(queue_name: str, item_ids: Sequence[str], error: str) -> int:
+        nonlocal fail_next
+        if fail_next:
+            fail_next = False
+            raise RuntimeError("coordination database refused cancel_items")
+        return real_cancel_items(queue_name, item_ids, error)
+
+    monkeypatch.setattr(queue, "cancel_items", fail_once)
+
+    async def run() -> None:
+        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "rollouts_per_task": 2}
+            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
+            evaluation_id = accepted["evaluation_id"]
+            route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
+            await open_items(queue, 4)
+
+            early = await taken(queue)
+            queue.finish(EVALUATIONS_QUEUE, early.id, "w", {"score": RolloutScore(1.0).to_json()})
+            early_after = queue.read(EVALUATIONS_QUEUE, early.id)
+            assert early_after is not None and early_after.ended_at is not None
+            early_ended_at = early_after.ended_at
+
+            # First cancel stores failed/cancelled, then fails before cancelling siblings or saving progress.
+            nonlocal fail_next
+            fail_next = True
+            first = await client.post(f"{route}/cancel", headers=AUTH)
+            assert first.status == 500
+            with dispatcher.lifecycle.access.locked("s") as current:
+                stored = current.store.evaluations.read(evaluation_id)
+                assert stored is not None and stored.finished_at is not None
+                assert evaluation_id not in current.store.evaluations.ended_progress([evaluation_id])
+            finished_at = stored.finished_at
+
+            # Retention removes the scored rollout while the remaining three rollouts are still open.
+            queue.maintenance.delete_final(finished_before=early_ended_at + 1.0)
+            remaining = queue.items(EVALUATIONS_QUEUE, scenario="s")
+            assert len(remaining) == 3
+            assert all(item.id != early.id and not item.final for item in remaining)
+
+            # Second cancel arrives after retention expired: cleanup finishes, no incomplete snapshot is saved.
+            monkeypatch.setattr(
+                "reef.control.evaluations.results.time",
+                SimpleNamespace(time=lambda: finished_at + evaluations.results.work_retention_seconds + 1.0),
+            )
+            second = await client.post(f"{route}/cancel", headers=AUTH)
+            assert second.status == 200, await second.text()
+            body_after = await second.json()
+            assert (body_after["state"], body_after["error"]) == ("failed", CANCELLED_ERROR)
+            items = queue.items(EVALUATIONS_QUEUE, scenario="s")
+            assert len(items) == 3
+            assert all(item.final and item.state == "failed" and item.error == CANCELLED_ERROR for item in items)
+            assert queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND]) is None
+            with dispatcher.lifecycle.access.locked("s") as current:
+                assert evaluation_id not in current.store.evaluations.ended_progress([evaluation_id])
+
+            evaluations.results.settle("s", evaluation_id)
+            with dispatcher.lifecycle.access.locked("s") as current:
+                assert evaluation_id not in current.store.evaluations.ended_progress([evaluation_id])
 
     asyncio.run(run())
 
