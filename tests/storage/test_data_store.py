@@ -4447,6 +4447,106 @@ def test_pruning_with_external_lifecycle_keeps_inactive_and_live_records(store):
     assert store.read_reference("acme", parent.item_id).content == parent.content
 
 
+def shared_parent_and_children(count: int, filler: str) -> tuple[NewItem, list[NewItem]]:
+    parent_record = conversation("shared-parent", 1, scenario="coding", filler=filler)
+    prefix = [*parent_record.payload["messages"], parent_record.payload["response"]["choices"][0]["message"]]
+    children = [
+        record_item(
+            AgentRecord.create(
+                scenario="coding",
+                request_type=RequestType.INFERENCE,
+                payload={
+                    "model": "m",
+                    "messages": [*prefix, {"role": "user", "content": f"q-{index}"}],
+                    "tools": parent_record.payload["tools"],
+                    "temperature": 0.5,
+                    "response": {"choices": [{"message": {"role": "assistant", "content": f"a-{index}"}}]},
+                },
+                agent_record_id=f"child-{index}",
+                created_at=123.0,
+            )
+        )
+        for index in range(count)
+    ]
+    return record_item(parent_record), children
+
+
+def test_pruning_resets_sizes_across_pages_with_shared_parent(store):
+    from reef.storage.data.deleted_items import ItemLifecycle
+    from reef.storage.sql.data.retention import PRUNE_PAGE_SIZE
+
+    parent, children = shared_parent_and_children(PRUNE_PAGE_SIZE + 1, "p" * 2000)
+    store.create("acme", [parent, *children])
+    assert node_counts(store) == (1 + len(children), 1 + 2 * len(children))
+    with store.transaction(read_only=True) as connection:
+        nodes = store.nodes_table
+        items = store.items_table
+        parent_node_bytes = int(
+            connection.execute(select(nodes.c.body_bytes).where(nodes.c.parent_sequence.is_(None))).scalar_one()
+        )
+        child_node_bytes = int(
+            connection.execute(
+                select(nodes.c.body_bytes)
+                .join(items, items.c.sequence == nodes.c.node_sequence)
+                .where(items.c.item_id == children[-1].item_id)
+            ).scalar_one()
+        )
+        child_row_bytes = int(
+            connection.execute(
+                select(func.length(items.c.content_json)).where(items.c.item_id == children[-1].item_id)
+            ).scalar_one()
+        )
+    assert parent_node_bytes > child_node_bytes > 0
+
+    store.delete("acme", parent.item_id)
+    store.delete_many("acme", [item.item_id for item in children])
+    before_live = held_record_bytes(store)
+    live = inference_record("live", "u" * 100)
+    store.create("acme", [live])
+    live_bytes = held_record_bytes(store) - before_live
+
+    # Cap lands so double-crediting the parent on the first row of page 2 stops purge early and evicts ``live``.
+    assert store.record_retention.prune(live_bytes + child_node_bytes) == 0
+    assert store.deleted_items.page("acme") == ()
+    assert store.record_retention.loss("acme", "coding") == RecordLoss()
+    assert store.read("acme", live.item_id).content == live.content
+    assert held_record_bytes(store) == live_bytes
+
+    # Same multi-page shared-parent pattern for live eviction (without lifecycle).
+    store.delete("acme", live.item_id)
+    store.deleted_items.purge("acme", live.item_id)
+    store.create("acme", [parent, *children, live])
+    held_before_eviction = held_record_bytes(store)
+    assert store.record_retention.prune(live_bytes + child_row_bytes + child_node_bytes) == 1 + len(children)
+    assert store.record_retention.loss("acme", "coding").record_count == 1 + len(children)
+    assert store.record_retention.loss("acme", "coding").body_bytes == held_before_eviction - live_bytes
+    assert store.read("acme", live.item_id).content == live.content
+    assert held_record_bytes(store) == live_bytes
+
+    # Same multi-page shared-parent pattern for live eviction with an external lifecycle retaining the parent.
+    store.delete("acme", live.item_id)
+    store.deleted_items.purge("acme", live.item_id)
+
+    class Policy(ItemLifecycle):
+        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
+
+        def archive(self, owner, item_ids):
+            return store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    store.deleted_items.lifecycle = Policy()
+    parent_lc, children_lc = shared_parent_and_children(PRUNE_PAGE_SIZE + 2, "p" * 2000)
+    store.create("acme", [parent_lc, *children_lc, live])
+    store.deleted_items.lifecycle.archive("acme", [parent_lc.item_id])
+    # Evicting all 258 live children leaves the parent retained by its inactive row; live must survive.
+    assert store.record_retention.prune(live_bytes + child_row_bytes + child_node_bytes) == len(children_lc)
+    assert store.read("acme", live.item_id).content == live.content
+    assert store.read_reference("acme", parent_lc.item_id).content == parent_lc.content
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [live.item_id]
+
+
 def test_purge_rows_matches_sequence_and_cutoff_and_releases_once(store):
     first, second, third = calls(1, 2, 3)
     store.create("acme", [first, second, third])

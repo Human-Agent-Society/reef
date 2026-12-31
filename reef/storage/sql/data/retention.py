@@ -6,7 +6,7 @@ import json
 from collections.abc import Sequence
 
 from sqlalchemy import and_, delete, func, insert, literal, or_, select, update
-from sqlalchemy.engine import RowMapping
+from sqlalchemy.engine import Connection, RowMapping
 
 from reef.core.records_types import RecordLoss
 from reef.core.work.data import check_owner
@@ -70,9 +70,10 @@ class RecordRetention(RecordRetentionStore):
             item_is_inference(deleted, sqlite=self.database.sqlite),
             deleted.c.message_field.is_not(None),
         )
-        sizes = EvictionSizes(nodes, ("owner",))
         after: tuple[float, int] | None = None
         while excess > 0:
+            # Rebuild per page because the previous commit reduced ancestor reference counts in the database.
+            sizes = EvictionSizes(nodes, ("owner",))
             conditions = list(eligible)
             if after is not None:
                 after_time, after_sequence = after
@@ -122,46 +123,48 @@ class RecordRetention(RecordRetentionStore):
                         connection, owner, scenarios_of(json.loads(row["metadata_json"]) for row in rows)
                     )
                     purged += self.item_deletes.purge_rows(connection, owner, rows)
-            if excess <= 0:
-                if purged < len(chosen):
-                    # A concurrent restore or purge took a row before ours; recheck actual bytes before stopping.
-                    excess = self.held_bytes() - max_bytes
-                else:
-                    break
+            if purged < len(chosen):
+                # A concurrent restore or purge took a row before ours; recheck actual bytes before continuing.
+                excess = self.held_bytes() - max_bytes
+            elif excess <= 0:
+                break
 
     def deleted_node_bytes(self, sizes: EvictionSizes) -> int:
         """Return scenario-call node bytes held only by inactive inference records, keeping their counts in ``sizes``
         so live eviction does not over-evict around shared ancestors."""
+        with self.database.transaction(read_only=True) as connection:
+            return self.read_deleted_node_bytes(connection, sizes)
+
+    def read_deleted_node_bytes(self, connection: Connection, sizes: EvictionSizes) -> int:
         deleted = self.database.deleted_table
         freed = 0
         after = 0
-        with self.database.transaction(read_only=True) as connection:
-            while True:
-                page = (
-                    connection.execute(
-                        select(
-                            deleted.c.sequence,
-                            deleted.c.owner,
-                            deleted.c.message_field,
-                            literal(0).label("body_bytes"),
-                        )
-                        .where(
-                            item_is_inference(deleted, sqlite=self.database.sqlite),
-                            deleted.c.message_field.is_not(None),
-                            deleted.c.sequence > after,
-                        )
-                        .order_by(deleted.c.sequence)
-                        .limit(PRUNE_PAGE_SIZE)
+        while True:
+            page = (
+                connection.execute(
+                    select(
+                        deleted.c.sequence,
+                        deleted.c.owner,
+                        deleted.c.message_field,
+                        literal(0).label("body_bytes"),
                     )
-                    .mappings()
-                    .all()
+                    .where(
+                        item_is_inference(deleted, sqlite=self.database.sqlite),
+                        deleted.c.message_field.is_not(None),
+                        deleted.c.sequence > after,
+                    )
+                    .order_by(deleted.c.sequence)
+                    .limit(PRUNE_PAGE_SIZE)
                 )
-                if not page:
-                    break
-                sizes.read(connection, page)
-                for row in page:
-                    freed += sizes.count(row)
-                after = int(page[-1]["sequence"])
+                .mappings()
+                .all()
+            )
+            if not page:
+                break
+            sizes.read(connection, page)
+            for row in page:
+                freed += sizes.count(row)
+            after = int(page[-1]["sequence"])
         return freed
 
     def prune(self, max_bytes: int) -> int:
@@ -172,21 +175,24 @@ class RecordRetention(RecordRetentionStore):
         excess = self.held_bytes() - max_bytes
         if excess <= 0:
             return 0
+        sizes = EvictionSizes(nodes, ("owner",))
         if self.item_deletes.lifecycle is None:
             self.purge_deleted_records(excess, max_bytes)
             excess = self.held_bytes() - max_bytes
             if excess <= 0:
                 return 0
-            sizes = EvictionSizes(nodes, ("owner",))
         else:
             # The deployment owns inactive rows in ``data_deleted_item``: never purge them, and exclude nodes only
             # they retain from live eviction.
-            sizes = EvictionSizes(nodes, ("owner",))
             excess -= self.deleted_node_bytes(sizes)
             if excess <= 0:
                 return 0
         evicted, after = 0, 0
+        first_page = True
         while excess > 0:
+            if not first_page:
+                # Rebuild per page because the previous commit reduced ancestor reference counts in the database.
+                sizes = EvictionSizes(nodes, ("owner",))
             with self.database.transaction(read_only=True) as connection:
                 page = (
                     connection.execute(
@@ -207,9 +213,12 @@ class RecordRetention(RecordRetentionStore):
                     .mappings()
                     .all()
                 )
+                if not page:
+                    break
+                if not first_page and self.item_deletes.lifecycle is not None:
+                    self.read_deleted_node_bytes(connection, sizes)
                 sizes.read(connection, page)
-            if not page:
-                break
+            first_page = False
             chosen: list[tuple[RowMapping, int]] = []
             for row in page:
                 size = sizes.count(row)
