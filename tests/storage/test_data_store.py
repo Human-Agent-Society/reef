@@ -4547,6 +4547,131 @@ def test_pruning_resets_sizes_across_pages_with_shared_parent(store):
     assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [live.item_id]
 
 
+def test_pruning_with_lifecycle_scans_deleted_items_once_across_live_pages(store, monkeypatch):
+    from reef.storage.data.deleted_items import ItemLifecycle
+    from reef.storage.sql.data import retention as retention_module
+
+    monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 2)
+
+    class Policy(ItemLifecycle):
+        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
+
+        def archive(self, owner, item_ids):
+            return store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    def make_record(agent_record_id: str, messages: list[dict], tools: list, reply: str) -> NewItem:
+        return record_item(
+            AgentRecord.create(
+                scenario="coding",
+                request_type=RequestType.INFERENCE,
+                payload={
+                    "model": "m",
+                    "messages": messages,
+                    "tools": tools,
+                    "temperature": 0.5,
+                    "response": {"choices": [{"message": {"role": "assistant", "content": reply}}]},
+                },
+                agent_record_id=agent_record_id,
+                created_at=123.0,
+            )
+        )
+
+    parent_record = conversation("shared-parent", 1, scenario="coding", filler="p" * 4000)
+    tools = parent_record.payload["tools"]
+    parent_prefix = [*parent_record.payload["messages"], parent_record.payload["response"]["choices"][0]["message"]]
+    parent = record_item(parent_record)
+
+    child_1_messages = [*parent_prefix, {"role": "user", "content": "q-1"}]
+    child_1_reply = {"role": "assistant", "content": "c" * 3000}
+    child_1 = make_record("child-1", child_1_messages, tools, child_1_reply["content"])
+    child_1_prefix = [*child_1_messages, child_1_reply]
+
+    child_2 = make_record("child-2", [*parent_prefix, {"role": "user", "content": "q-2"}], tools, "a-2")
+    grandchild_1 = make_record("grandchild-1", [*child_1_prefix, {"role": "user", "content": "g-1"}], tools, "ga-1")
+    grandchild_2 = make_record("grandchild-2", [*child_1_prefix, {"role": "user", "content": "g-2"}], tools, "ga-2")
+    child_3 = make_record("child-3", [*parent_prefix, {"role": "user", "content": "q-3"}], tools, "a-3")
+    child_4 = make_record("child-4", [*parent_prefix, {"role": "user", "content": "q-4"}], tools, "a-4")
+    live = inference_record("live", "u" * 100)
+
+    # Order spans 3 live pages of size 2: [child_1, child_2], [grandchild_1, grandchild_2], [child_3, child_4],
+    # followed by surviving ``live``. Both ``parent`` and ``child_1`` are seen on an earlier page and still referenced
+    # when later pages load their descendants.
+    store.create("acme", [parent, child_1, child_2, grandchild_1, grandchild_2, child_3, child_4, live])
+    assert node_counts(store) == (8, 14)
+    with store.transaction(read_only=True) as connection:
+        items = store.items_table
+        nodes = store.nodes_table
+        item_sequences = {
+            row["item_id"]: int(row["sequence"])
+            for row in connection.execute(select(items.c.item_id, items.c.sequence)).mappings()
+        }
+        parent_of = {
+            int(row["node_sequence"]): None if row["parent_sequence"] is None else int(row["parent_sequence"])
+            for row in connection.execute(select(nodes.c.node_sequence, nodes.c.parent_sequence)).mappings()
+        }
+        child_4_row_bytes = int(
+            connection.execute(
+                select(func.length(items.c.content_json)).where(items.c.item_id == child_4.item_id)
+            ).scalar_one()
+        )
+        child_4_node_bytes = int(
+            connection.execute(
+                select(nodes.c.body_bytes).where(nodes.c.node_sequence == item_sequences[child_4.item_id])
+            ).scalar_one()
+        )
+    assert parent_of[item_sequences[child_1.item_id]] == item_sequences[parent.item_id]
+    assert parent_of[item_sequences[child_2.item_id]] == item_sequences[parent.item_id]
+    assert parent_of[item_sequences[grandchild_1.item_id]] == item_sequences[child_1.item_id]
+    assert parent_of[item_sequences[grandchild_2.item_id]] == item_sequences[child_1.item_id]
+    assert parent_of[item_sequences[child_3.item_id]] == item_sequences[parent.item_id]
+    assert parent_of[item_sequences[child_4.item_id]] == item_sequences[parent.item_id]
+
+    store.deleted_items.lifecycle = Policy()
+    store.deleted_items.lifecycle.archive("acme", [parent.item_id])
+    held_before = held_record_bytes(store)
+    with store.transaction(read_only=True) as connection:
+        live_row_bytes = int(
+            connection.execute(
+                select(func.length(store.items_table.c.content_json)).where(
+                    store.items_table.c.item_id == live.item_id
+                )
+            ).scalar_one()
+        )
+        live_node_bytes = int(
+            connection.execute(
+                select(store.nodes_table.c.body_bytes).where(
+                    store.nodes_table.c.node_sequence == item_sequences[live.item_id]
+                )
+            ).scalar_one()
+        )
+    live_bytes = live_row_bytes + live_node_bytes
+
+    deleted_table_name = store.deleted_table.name.lower()
+    deleted_selects: list[str] = []
+
+    def record_select(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT") and deleted_table_name in statement.lower():
+            deleted_selects.append(statement)
+
+    sqlalchemy.event.listen(store.engine, "before_cursor_execute", record_select)
+    try:
+        evicted = store.record_retention.prune(live_bytes + child_4_row_bytes + child_4_node_bytes)
+    finally:
+        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_select)
+
+    assert evicted == 6
+    assert len(deleted_selects) <= 2
+    loss = store.record_retention.loss("acme", "coding")
+    assert loss.record_count == 6
+    assert loss.body_bytes == held_before - live_bytes
+    assert store.read("acme", live.item_id).content == live.content
+    assert store.read_reference("acme", parent.item_id).content == parent.content
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [live.item_id]
+
+
 def test_purge_rows_matches_sequence_and_cutoff_and_releases_once(store):
     first, second, third = calls(1, 2, 3)
     store.create("acme", [first, second, third])
