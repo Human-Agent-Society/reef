@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from dataclasses import replace
+from urllib.parse import quote
 
 import pytest
+from tests.support.coordination import memory_coordination
+from tests.support.harness_jobs import deployed_live
+from tests.support.harness_service import create_harness_scenario
 
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
+from reef.control.operations.harness import harness_manifest
+from reef.control.scenario.live_objects import LiveObjects
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.adapters import available_adapters, get_adapter
 from reef.harness.runs.model_binding import ModelBinding
@@ -15,6 +24,7 @@ from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.local_engine import LocalEngineRuntime
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 SKILL = "---\nname: fix\ndescription: Fix the failing test first.\n---\n\nRun the tests, then fix.\n"
 COMMAND = "---\ndescription: Ship the change.\n---\n\nRun the tests and commit.\n"
@@ -197,3 +207,53 @@ def test_model_binding_from_runtime_marks_converted_only_for_translated_reef_rou
     )
     multi = ModelBinding.from_runtime(multi_proxy, descriptor=codex, through_reef=True)
     assert multi.api == "responses" and multi.converted is False
+
+
+def layer_base_url(adapter: str, files: dict[str, str], args: list[str]) -> str:
+    if adapter == "claude":
+        return str(json.loads(files["claude/settings.json"])["env"]["ANTHROPIC_BASE_URL"])
+    if adapter == "opencode":
+        return str(json.loads(files["opencode/opencode.json"])["provider"]["reef"]["options"]["baseURL"])
+    if adapter == "pi":
+        return str(json.loads(files["pi-agent/models.json"])["providers"]["reef"]["baseUrl"])
+    provider_arg = next(arg for arg in args if arg.startswith("model_providers.reef="))
+    return provider_arg.split('base_url="', 1)[1].split('"', 1)[0]
+
+
+@pytest.mark.parametrize("adapter", sorted(BINDINGS))
+def test_a_layer_preserves_a_quoted_scenario_url(adapter: str) -> None:
+    """A percent-encoded scenario name with ``/``, ``#``, ``?``, ``%20``, and spaces stays intact across adapters."""
+    descriptor = get_adapter(adapter)
+    served = ModelBinding(base_url="http://upstream.invalid", model="m1", api=BINDINGS[adapter])
+    scenario_url = f"http://reef.invalid/reef/scenarios/{quote('org/team#1?a=b%20c d', safe='')}"
+    layer = layer_install(HarnessTree({}), descriptor, served, scenario_url, "/home/a/install")
+    expected = scenario_url if adapter == "claude" else f"{scenario_url}/v1"
+    assert layer_base_url(adapter, dict(layer.files), list(layer.args)) == expected
+
+
+@pytest.mark.parametrize("adapter", sorted(BINDINGS))
+def test_harness_manifest_client_form_quotes_scenario_name(tmp_path, adapter: str) -> None:
+    """``harness_manifest(..., form='client')`` percent-encodes special scenario names before calling ``layer_install``."""
+    name = "team#1?a=b%20c d"
+    runtime = InferenceProxyRuntime(
+        model_path="m1",
+        base_url="http://upstream.invalid",
+        api_key="dummy",
+        api=BINDINGS[adapter],
+    )
+    live = deployed_live(harness={"adapter": adapter}, live=LiveObjects(runtime=runtime))
+    dispatcher = assemble_dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=live,
+        local_artifact_dir=tmp_path / "local",
+        scenario_storage=SQLiteScenarioStorage(None),
+        coordination=memory_coordination(),
+    ).start()
+    with closing(dispatcher):
+        create_harness_scenario(dispatcher, name, HarnessTree({"skills/fix/SKILL.md": SKILL}))
+        manifest = harness_manifest(
+            dispatcher, name, form="client", service_url="http://reef.invalid/", root="/home/a/install"
+        )
+    scenario_url = f"http://reef.invalid/reef/scenarios/{quote(name, safe='')}"
+    expected = scenario_url if adapter == "claude" else f"{scenario_url}/v1"
+    assert layer_base_url(adapter, manifest["files"], manifest["run"]["args"]) == expected

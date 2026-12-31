@@ -38,8 +38,8 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-assert args[:2] == ["--mode", "json"], args
-prompt = args[args.index("-p") + 1]
+assert args[:3] == ["--mode", "json", "-p"], args
+prompt = args[-1]
 agent_dir = Path(os.environ["PI_CODING_AGENT_DIR"])
 session_dir = Path(os.environ["PI_CODING_AGENT_SESSION_DIR"])
 session_dir.mkdir(parents=True, exist_ok=True)
@@ -170,12 +170,12 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-assert args[0] == "-p" and args[2:4] == ["--output-format", "json"], args
+assert args[:3] == ["-p", "--output-format", "json"] and args[-2] == "--", args
 session = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "workspace" / "s1.jsonl"
 session.parent.mkdir(parents=True)
 # The shell commands an agent runs inherit this env.
 switches = {key: os.environ.get(key) for key in ("DISABLE_AUTOUPDATER", "DISABLE_UPDATES")}
-session.write_text(json.dumps({"type": "user", "env": switches}) + "\\n")
+session.write_text(json.dumps({"type": "user", "env": switches, "prompt": args[-1]}) + "\\n")
 print(json.dumps({"type": "result", "result": "done"}))
 """
 
@@ -307,6 +307,21 @@ def test_claude_run_runs_with_the_updater_and_its_update_commands_off(tmp_path: 
     assert result.exit_code == 0
     assert [event["env"] for event in result.trajectory] == [{"DISABLE_AUTOUPDATER": "1", "DISABLE_UPDATES": "1"}]
     assert result.residue == ()
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "Fix the failing test.",
+        "- Fix the failing test.\n- Keep the API.",
+        "@alice reported a crash in app.py.",
+    ],
+)
+def test_claude_run_passes_the_instruction_after_end_of_options(tmp_path: Path, instruction: str) -> None:
+    files = render_tree(HarnessTree({"rules.md": "Answer briefly."}), get_adapter("claude"))
+    result = run_task(get_adapter("claude"), files, instruction, binary=fake_binary(tmp_path, CLAUDE_FAKE))
+    assert result.exit_code == 0
+    assert [event["prompt"] for event in result.trajectory] == [instruction]
 
 
 def test_missing_binary_raises_run_error(tmp_path: Path) -> None:

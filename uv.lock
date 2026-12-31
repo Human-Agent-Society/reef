@@ -4807,7 +4807,7 @@ requires-dist = [
     { name = "tensorboard", marker = "extra == 'slime'" },
     { name = "tinker", marker = "extra == 'tinker'", specifier = "==0.43.0" },
     { name = "tinker-cookbook", marker = "extra == 'tinker'", specifier = "==0.9.0" },
-    { name = "tokenizers", specifier = ">=0.21" },
+    { name = "tokenizers", specifier = ">=0.21.2" },
     { name = "tomli-w" },
     { name = "transformers", marker = "extra == 'slime'" },
     { name = "wandb", marker = "extra == 'slime'", specifier = ">=0.29.0" },

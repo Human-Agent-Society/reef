@@ -16,6 +16,7 @@ import threading
 import time
 from collections.abc import Iterator
 from dataclasses import replace
+from urllib.parse import quote
 
 import pytest
 from aiohttp import web
@@ -126,6 +127,47 @@ def test_a_client_install_calls_the_scenario_route_and_the_call_is_recorded(tmp_
             assert record.status == 200
             unknown = await client.post("/reef/scenarios/delivery/v1/models", json={})
             assert unknown.status == 404
+
+    asyncio.run(run())
+
+
+def test_a_client_install_routes_special_scenario_names_to_their_own_scenario(tmp_path) -> None:
+    """Scenario names with spaces, ``#``, ``?``, or ``%20`` are percent-encoded so model calls stay isolated."""
+    body = {"messages": [{"role": "user", "content": "hi"}]}
+
+    async def run() -> None:
+        names: list[str] = []
+        async with served_client(channel_dispatcher(tmp_path, (), seed=PI_SEED)) as client:
+            service_url = str(client.make_url("")).rstrip("/")
+            for name in ("team", "a b", "team#1", "ready?", "a%20b"):
+                names.append(name)
+                made = await client.post("/reef/scenarios", json={"name": name})
+                assert made.status in (200, 201), await made.text()
+                params = {"form": "client", "service_url": service_url, "root": "/home/a/i"}
+                answer = await client.get("/reef/harness", params=params, headers={"x-reef-scenario": name})
+                assert answer.status == 200, await answer.text()
+                base = json.loads((await answer.json())["files"]["pi-agent/models.json"])["providers"]["reef"][
+                    "baseUrl"
+                ]
+                assert base == f"{service_url}/reef/scenarios/{quote(name, safe='')}/v1"
+                quoted = quote(name, safe="")
+                deadline = asyncio.get_running_loop().time() + 10.0
+                while True:
+                    status = await client.get(f"/reef/scenarios/{quoted}/inference/status")
+                    if status.status == 200 and (await status.json())["state"] == "ready":
+                        break
+                    if asyncio.get_running_loop().time() >= deadline:
+                        pytest.fail(f"scenario {name!r} inference did not become ready")
+                    await asyncio.sleep(0.05)
+                called = await client.session.post(f"{base}/chat/completions", json=body)
+                assert called.status == 200, f"{name!r}: {called.status} {await called.text()}"
+                receipt = called.headers["x-reef-agent-record-id"]
+                kept = []
+                for other in names:
+                    listed = await (await client.get(f"/reef/scenarios/{quote(other, safe='')}/records")).json()
+                    if receipt in [row["agent_record_id"] for row in listed["records"]]:
+                        kept.append(other)
+                assert kept == [name], f"{name!r}: receipt {receipt} recorded in {kept}"
 
     asyncio.run(run())
 

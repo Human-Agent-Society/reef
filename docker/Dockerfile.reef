@@ -78,9 +78,18 @@ COPY . .
 # Reef with its core dependencies under the base's constraints, so no core
 # dependency moves a package the stack pinned. pyproject.toml keeps GPU
 # packages out of that list.
+# The base's constraints file does not pin OpenTelemetry, and Reef's Harbor
+# dependency pulls a newer opentelemetry-api through fastmcp-slim; upgrading
+# every installed opentelemetry-* package in the same pip call keeps
+# opentelemetry-sdk, exporters, and semantic conventions aligned with it.
 RUN pip uninstall -y slime && \
     PIP_CONSTRAINT= pip install --no-cache-dir --no-deps --group runtime && \
-    pip install --no-cache-dir -e .
+    OTEL_PKGS=$(pip list --format=freeze | awk -F'==' '/^opentelemetry-.*==/{print $1}') && \
+    if [ -n "$OTEL_PKGS" ]; then \
+        pip install --no-cache-dir --upgrade -e . $OTEL_PKGS; \
+    else \
+        pip install --no-cache-dir -e .; \
+    fi
 
 # tests/slime_backend/test_slime_image_patches.py applies the Slime patches of
 # this file in their order here. Keep each patch in its own "git -C ... apply" step.
@@ -110,6 +119,14 @@ RUN python -c "from sglang.srt.server_args import ServerArgs; import transformer
 # `reef serve --help` loads the CLI, the deployment config and the record
 # storage modules without a GPU. A missing core dependency fails the build here.
 RUN reef serve --help > /dev/null
+
+# Verify Ray's dashboard agent and OpenTelemetry SDK internals import cleanly
+# and a single-node CPU-only Ray head starts and stops without leaving session
+# state in the image layer.
+RUN python -c "import ray.dashboard.agent, opentelemetry.sdk.metrics._internal.instrument" && \
+    ray start --head --num-cpus=1 --num-gpus=0 --disable-usage-stats && \
+    ray stop && \
+    rm -rf /tmp/ray
 
 # Run mismatch callbacks without correcting the loss unless TIS is enabled.
 # THUDM/slime#2591 fixes only the two built-in TIS functions, not this call
