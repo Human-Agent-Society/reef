@@ -23,7 +23,7 @@ from typing import Any
 from reef.core.config import interpolate_config
 from reef.deploy.execution import process_executor_config, process_executor_selection
 from reef.deploy.process import DEFAULT_GRACE_TIMEOUT_SECONDS, log_status
-from reef.execution.executor.base import Executor
+from reef.execution.executor.base import Executor, LaunchCancellation
 from reef.execution.executor.config import ExecutorSelection, role_executor_settings, select_executor
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.ray_runtime import RayRuntimeLease, acquire_ray_runtime
@@ -35,6 +35,16 @@ from reef.routing.managed.reef_lifecycle_client import RoutingControlError
 from reef.routing.managed.registry import RoutingOwnershipError
 
 _WATCHDOG_INTERVAL = 5
+
+
+class StackLaunchCancellation(LaunchCancellation):
+    """Observes a stack's stop intent during executor construction without signal-handler locks."""
+
+    def __init__(self, stack: _Stack) -> None:
+        self.stack = stack
+
+    def is_cancelled(self) -> bool:
+        return self.stack._stopping.is_set() or self.stack.stop_requested
 
 
 class _Stack:
@@ -141,6 +151,8 @@ class _Stack:
             if ray_processes or not address or address == "local":
                 self._ray_runtime = acquire_ray_runtime(address)
                 address = self._ray_runtime.address
+                if self._stopping.is_set() or self.stop_requested:
+                    raise InterruptedError("stack stopped during startup")
             self.config.setdefault("reef", {})["ray_address"] = address
         # Publish all eligible endpoints before any of their processes start.
         for process, selection in zip(processes, selections, strict=True):
@@ -167,6 +179,7 @@ class _Stack:
                 selection=selection,
                 source_root=self.source_root,
                 listener=self.listeners.pop(name, None),
+                cancellation=StackLaunchCancellation(self),
             )
         )
         # Register immediately: prepare/start/readiness failures must release it.
@@ -310,17 +323,17 @@ class _Stack:
         self._stopping.set()
         previous_sigint = None
         previous_sigterm = None
-        if threading.current_thread() is threading.main_thread():
-
-            def force_stop_during_shutdown(signum: int, frame: FrameType | None) -> None:
-                # Signal handlers only record intent; the grace loop performs I/O and forced cleanup.
-                self.force_stop_requested = True
-                if self.routing_controller is not None:
-                    self.routing_controller.request_stop(force=True)
-
-            previous_sigint = signal.signal(signal.SIGINT, force_stop_during_shutdown)
-            previous_sigterm = signal.signal(signal.SIGTERM, force_stop_during_shutdown)
         try:
+            if threading.current_thread() is threading.main_thread():
+
+                def force_stop_during_shutdown(signum: int, frame: FrameType | None) -> None:
+                    # Signal handlers only record intent; the grace loop performs I/O and forced cleanup.
+                    self.force_stop_requested = True
+                    if self.routing_controller is not None:
+                        self.routing_controller.request_stop(force=True)
+
+                previous_sigint = signal.signal(signal.SIGINT, force_stop_during_shutdown)
+                previous_sigterm = signal.signal(signal.SIGTERM, force_stop_during_shutdown)
             if self.routing_controller is not None:
                 try:
                     self.routing_controller.request_stop(force=self.force_stop_requested)
@@ -342,12 +355,15 @@ class _Stack:
             while pending and not self.force_stop_requested and time.monotonic() < deadline:
                 living = []
                 for name, executor in pending:
+                    if self.force_stop_requested:
+                        break
                     try:
                         if executor.rpc(0, "tree_alive", timeout=min(2, max(0.01, deadline - time.monotonic()))):
                             living.append((name, executor))
                     except Exception:
                         living.append((name, executor))
-                pending = living
+                if not self.force_stop_requested:
+                    pending = living
                 if pending and not self.force_stop_requested:
                     time.sleep(min(0.05, max(0, deadline - time.monotonic())))
             if pending and self.force_stop_requested:

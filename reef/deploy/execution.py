@@ -11,7 +11,7 @@ from typing import Any
 
 from reef.core.errors import DeployConfigError
 from reef.deploy.process import ProcessWorker, RayProcessWorker
-from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
+from reef.execution.executor.base import Executor, ExecutorLaunch, LaunchCancellation, WorkerSpec
 from reef.execution.executor.config import (
     ExecutorSelection,
     ExecutorSettings,
@@ -70,6 +70,7 @@ def process_executor_config(
     selection: ExecutorSelection | None = None,
     source_root: Path | None = None,
     listener: socket.socket | None = None,
+    cancellation: LaunchCancellation | None = None,
 ) -> ExecutorLaunch:
     """The launch of the executor that runs ``process``; ``listener`` is the socket it serves on, or None.
 
@@ -99,6 +100,7 @@ def process_executor_config(
         backend=backend,
         options=settings.options,
         launch_timeout_s=float(process.get("ready_timeout", timeout)),
+        cancellation=cancellation,
         workers=(
             WorkerSpec(
                 worker_class,

@@ -275,3 +275,192 @@ def test_stack_shutdown_handles_sigint_without_aborting_cleanup(tmp_path: Path, 
     assert stack.force_stop_requested is True
     assert signal.getsignal(signal.SIGINT) == previous_sigint
     assert signal.getsignal(signal.SIGTERM) == previous_sigterm
+
+
+def test_stack_shutdown_stops_polling_remaining_executors_after_second_sigint(tmp_path: Path, monkeypatch) -> None:
+    from reef.deploy import stack as stack_module
+    from reef.execution.executor.uniproc import UniProcExecutor
+
+    stack = stack_module._Stack({}, [], tmp_path, 60, tmp_path / "serve.yaml")
+    events: list[tuple[str, object]] = []
+
+    class Worker:
+        def __init__(self, name: str, *, raise_sigint: bool = False) -> None:
+            self.name = name
+            self.raise_sigint = raise_sigint
+
+        def request_stop(self) -> None:
+            events.append((self.name, "requested"))
+
+        def tree_alive(self) -> bool:
+            events.append((self.name, "tree_alive"))
+            if self.raise_sigint:
+                signal.raise_signal(signal.SIGINT)
+            return True
+
+        def shutdown(self, grace: float) -> None:
+            events.append((self.name, ("shutdown", grace)))
+
+        def read_log(self, name: str, offset: int) -> tuple[str, int]:
+            return "", offset
+
+    monkeypatch.setattr(stack_module.time, "sleep", lambda seconds: pytest.fail("grace wait was not skipped"))
+    stack._executors["first"] = UniProcExecutor.from_workers([Worker("first")])
+    stack._executors["second"] = UniProcExecutor.from_workers([Worker("second", raise_sigint=True)])
+    stack.shutdown(grace=30)
+
+    assert ("second", "tree_alive") in events
+    assert ("first", "tree_alive") not in events
+    assert ("second", ("shutdown", 0)) in events
+    assert ("first", ("shutdown", 0)) in events
+
+
+def test_sigint_during_ray_executor_construction_cancels_and_runs_shutdown_rpcs(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from types import SimpleNamespace
+
+    from reef.deploy import stack as stack_module
+    from reef.execution.executor.ray import FAILURE_POLL_S, RayExecutor
+
+    class FakeTimeoutError(Exception):
+        pass
+
+    class FakeActorDeathError(Exception):
+        pass
+
+    class FakeLease:
+        def __init__(self, label: str) -> None:
+            self.label = label
+            self.address = "127.0.0.1:6379"
+            self.closed = False
+            leases.append(self)
+
+        def close(self) -> None:
+            self.closed = True
+
+    class FakeMethod:
+        def __init__(self, actor, method: str) -> None:
+            self.actor = actor
+            self.method = method
+
+        def remote(self, *args, **kwargs):
+            return (self.actor, self.method, args, kwargs)
+
+    class FakeActor:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def __getattr__(self, method: str):
+            return FakeMethod(self, method)
+
+    class FakeActorBuilder:
+        def __init__(self, worker_cls) -> None:
+            self.worker_cls = worker_cls
+
+        def options(self, **options):
+            return self
+
+        def remote(self, *args, **kwargs):
+            name = args[1][0]["name"]
+            actor = FakeActor(name)
+            created.append(actor)
+            return actor
+
+    class FakeRay:
+        exceptions = SimpleNamespace(GetTimeoutError=FakeTimeoutError, RayActorError=FakeActorDeathError)
+
+        def remote(self, worker_cls):
+            return FakeActorBuilder(worker_cls)
+
+        def get(self, refs, *, timeout=None):
+            if isinstance(refs, list) and len(refs) == 1 and refs[0][1] == "__ray_ready__":
+                actor = refs[0][0]
+                if actor.name == "slow-ray":
+                    waits.append(timeout)
+                    signal.raise_signal(signal.SIGINT)
+                    raise FakeTimeoutError
+                return None
+            actor, method, args, kwargs = refs
+            if method == "describe":
+                return {"host": "127.0.0.1", "pids": {}}
+            if method in {"request_stop", "tree_alive", "shutdown", "read_log"}:
+                shutdown_rpcs.append((actor.name, method, kwargs))
+            if method == "tree_alive":
+                return False
+            if method == "read_log":
+                return "", args[1]
+            return None
+
+        def kill(self, worker, *, no_restart: bool) -> None:
+            assert no_restart is True
+            killed.append(worker)
+
+    leases: list[FakeLease] = []
+    created: list[FakeActor] = []
+    killed: list[FakeActor] = []
+    waits: list[float | None] = []
+    shutdown_rpcs: list[tuple[str, str, dict[str, object]]] = []
+    fake_ray = FakeRay()
+    monkeypatch.setattr("reef.execution.executor.ray._require_ray", lambda: fake_ray)
+    monkeypatch.setattr("reef.execution.executor.ray.acquire_ray_runtime", lambda: FakeLease("executor"))
+    monkeypatch.setattr(stack_module, "acquire_ray_runtime", lambda address: FakeLease("stack"))
+    monkeypatch.setattr(RayExecutor, "_start_monitor", lambda self: None)
+
+    run_dir = tmp_path / "logs"
+    config_path = tmp_path / "stack.yaml"
+    _write_stack(config_path, run_dir)
+    services = [
+        {"name": "ready-ray", "command": [sys.executable, "-c", "pass"], "executor": "ray", "ready_timeout": 3600},
+        {"name": "slow-ray", "command": [sys.executable, "-c", "pass"], "executor": "ray", "ready_timeout": 3600},
+    ]
+    monkeypatch.setattr(orchestrator, "validate_processes", lambda config, path: services)
+
+    started = time.monotonic()
+    exit_code = orchestrator._run_orchestrator(str(config_path))
+    elapsed = time.monotonic() - started
+
+    assert exit_code == 0
+    assert elapsed < 5
+    assert waits == [pytest.approx(FAILURE_POLL_S)]
+    assert [actor.name for actor in created] == ["ready-ray", "slow-ray"]
+    assert [actor.name for actor in killed] == ["slow-ray", "ready-ray"]
+    assert all(lease.closed for lease in leases)
+    assert len(leases) == 3
+    assert shutdown_rpcs == [
+        ("ready-ray", "request_stop", {}),
+        ("ready-ray", "tree_alive", {}),
+        ("ready-ray", "shutdown", {"grace": 0}),
+        ("ready-ray", "read_log", {}),
+    ]
+    assert "received signal during startup, shutting down" in capsys.readouterr().err
+
+
+def test_prepare_processes_stops_immediately_after_acquire_ray_runtime(tmp_path: Path, monkeypatch) -> None:
+    from reef.deploy import stack as stack_module
+
+    class FakeLease:
+        def __init__(self) -> None:
+            self.address = "127.0.0.1:6379"
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    lease = FakeLease()
+    stack = stack_module._Stack({}, [], tmp_path, 60, tmp_path / "serve.yaml")
+
+    def acquire_then_stop(address):
+        stack.stop_requested = True
+        return lease
+
+    monkeypatch.setattr(stack_module, "acquire_ray_runtime", acquire_then_stop)
+    monkeypatch.setattr(
+        stack, "_prepare_process", lambda *args: pytest.fail("_prepare_process must not run after stop")
+    )
+
+    with pytest.raises(InterruptedError, match="stack stopped during startup"):
+        stack._prepare_processes([{"name": "ray-svc", "command": [sys.executable, "-c", "pass"], "executor": "ray"}])
+    assert "ray_address" not in stack.config.get("reef", {})
+    stack.shutdown()
+    assert lease.closed
