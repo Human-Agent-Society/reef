@@ -1368,7 +1368,7 @@ def test_sampler_serializes_concurrent_base_client_initialization(client, sample
         assert second_started.wait(timeout=5)
         threading.Event().wait(0.05)
         assert attempts == 1
-        assert sampler.base_client_lock.locked()
+        assert sampler.pending_base_client is not None
     finally:
         release.set()
         first.join(timeout=5)
@@ -1376,17 +1376,21 @@ def test_sampler_serializes_concurrent_base_client_initialization(client, sample
             second.join(timeout=5)
     assert not first.is_alive() and not second.is_alive()
     if fail_first:
+        assert attempts == 1
+        for name in ("first", "second"):
+            assert isinstance(errors[name], UpstreamStatusError)
+            assert errors[name].status == 402
+            assert errors[name].__cause__ is error
+        assert sampler.pending_base_client is None
+        assert sampler.base_client is None
+        assert sampler.base_sampler() is client._service.sampler
         assert attempts == 2
-        assert isinstance(errors["first"], UpstreamStatusError)
-        assert errors["first"].status == 402
-        assert errors["first"].__cause__ is error
-        assert "second" not in errors
-        assert results["second"] is client._service.sampler
     else:
         assert attempts == 1
         assert errors == {}
         assert results["first"] is client._service.sampler
         assert results["second"] is client._service.sampler
+    assert sampler.pending_base_client is None
     assert sampler.base_client is client._service.sampler
 
 
@@ -1659,32 +1663,202 @@ def test_kl_client_chat_template_survives_concurrent_poison_clear(client):
 def test_sampler_base_client_creation_passes_timeout_and_retries_after_timeout(client, sampler, monkeypatch):
     timeouts: list[float | None] = []
     attempts = 0
+    calls = 0
 
-    class TimeoutFuture(Future):
-        def __init__(self, value, *, fail: bool) -> None:
-            super().__init__(value)
-            self.fail = fail
+    class PendingFuture:
+        def __init__(self, value) -> None:
+            self.value = value
 
         def result(self, timeout=None):
+            nonlocal calls
+            calls += 1
             timeouts.append(timeout)
-            if self.fail:
+            if calls == 1:
                 raise TimeoutError("base client creation timed out")
             return self.value
 
     def create_sampling_client(self, *, model_path=None, base_model=None):
         nonlocal attempts
         attempts += 1
-        return TimeoutFuture(self.sampler, fail=attempts == 1)
+        if attempts == 1:
+            return PendingFuture(self.sampler)
+        return FailingCloseFuture(APIStatusError("billing issue", status_code=402))
 
     monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
     sampler.base_client = None
     with pytest.raises(TimeoutError, match="base client creation timed out"):
         sampler.base_sampler()
     assert sampler.base_client is None
+    pending = sampler.pending_base_client
+    assert pending is not None
+    assert attempts == 1
+
+    # A stale client eviction must not drop the in-flight creation future.
+    sampler.forget_client(None, client=object())
+    assert sampler.pending_base_client is pending
 
     assert sampler.base_sampler() is client._service.sampler
+    assert sampler.pending_base_client is None
     assert sampler.base_client is client._service.sampler
+    assert attempts == 1
     assert timeouts == [sampler._timeout_s, sampler._timeout_s]
+
+    # A real creation failure clears the pending future so the next attempt creates a new session.
+    sampler.forget_client(None)
+    with pytest.raises(UpstreamStatusError, match="billing issue") as exc_info:
+        sampler.base_sampler()
+    assert exc_info.value.status == 402
+    assert sampler.pending_base_client is None
+    assert attempts == 2
+
+    def recover_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        attempts += 1
+        return self.sampler
+
+    monkeypatch.setattr(Service, "create_sampling_client", recover_sampling_client)
+    assert sampler.base_sampler() is client._service.sampler
+    assert sampler.pending_base_client is None
+    assert attempts == 3
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure", ["api_error", "mismatch"])
+def test_sampler_checkpoint_client_resolves_future_with_timeout_and_reuses_pending(
+    client, sampler, monkeypatch, failure
+):
+    path = "tinker://run/sampler"
+    timeouts: list[float | None] = []
+    order: list[str] = []
+    attempts = 0
+    wait_calls = 0
+
+    class WrongModelSampler(Sampler):
+        def get_base_model(self):
+            order.append("get_base_model")
+            return "other/model"
+
+    class OrderedSampler(Sampler):
+        def get_base_model(self):
+            order.append("get_base_model")
+            return "Qwen/Qwen3-8B"
+
+    class FutureOnly:
+        def __init__(self, value, *, fail_timeout: bool = False, error: Exception | None = None) -> None:
+            self.value = value
+            self.fail_timeout = fail_timeout
+            self.error = error
+
+        def result(self, timeout=None):
+            nonlocal wait_calls
+            wait_calls += 1
+            order.append("result")
+            timeouts.append(timeout)
+            if self.fail_timeout and wait_calls == 1:
+                raise TimeoutError("checkpoint creation timed out")
+            if self.error is not None:
+                raise self.error
+            return self.value
+
+    def create_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        attempts += 1
+        assert model_path == path
+        if attempts == 1:
+            return FutureOnly(OrderedSampler(self.events), fail_timeout=True)
+        if attempts == 2:
+            if failure == "api_error":
+                return FutureOnly(None, error=APIStatusError("service unavailable", status_code=503))
+            return FutureOnly(WrongModelSampler(self.events))
+        return FutureOnly(OrderedSampler(self.events))
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
+    with pytest.raises(TimeoutError, match="checkpoint creation timed out"):
+        sampler.sampling_client(path)
+    assert path not in sampler.clients
+    pending = sampler.pending_clients[path]
+    assert attempts == 1
+
+    # A stale client eviction must not drop the in-flight checkpoint creation future.
+    sampler.forget_client(path, client=object())
+    assert sampler.pending_clients[path] is pending
+
+    resolved = sampler.sampling_client(path)
+    assert isinstance(resolved, OrderedSampler)
+    assert path not in sampler.pending_clients
+    assert sampler.clients[path] is resolved
+    assert attempts == 1
+    assert timeouts == [sampler._timeout_s, sampler._timeout_s]
+    assert order == ["result", "result", "get_base_model"]
+
+    # Explicit forget clears the cached client so we can verify real failures clear pending_clients.
+    sampler.forget_client(path)
+    if failure == "api_error":
+        with pytest.raises(UpstreamStatusError, match="service unavailable") as exc_info:
+            sampler.sampling_client(path)
+        assert exc_info.value.status == 502
+    else:
+        with pytest.raises(ValueError, match="does not match"):
+            sampler.sampling_client(path)
+    assert path not in sampler.pending_clients
+    assert path not in sampler.clients
+    assert attempts == 2
+
+    recovered = sampler.sampling_client(path)
+    assert isinstance(recovered, OrderedSampler)
+    assert path not in sampler.pending_clients
+    assert sampler.clients[path] is recovered
+    assert attempts == 3
+
+
+@pytest.mark.unit
+def test_warm_sampler_retries_base_client_creation_timeout_without_duplicate_sessions(
+    tmp_path, client, sampler, monkeypatch
+):
+    from reef.train.tinker_backend.client import SingleModelClients
+    from reef.train.tinker_backend.component import TinkerTrainingComponent
+
+    class TokenizerSampler(Sampler):
+        def get_tokenizer(self):
+            return TemplateTokenizer({True: "Hi"})
+
+    attempts = 0
+    wait_calls = 0
+    timeouts: list[float | None] = []
+    replacement = TokenizerSampler(client._sdk.events)
+
+    class PendingFuture:
+        def result(self, timeout=None):
+            nonlocal wait_calls
+            wait_calls += 1
+            timeouts.append(timeout)
+            if wait_calls == 1:
+                raise TimeoutError("base client still starting")
+            return replacement
+
+    def create_sampling_client(self, *, model_path=None, base_model=None):
+        nonlocal attempts
+        attempts += 1
+        return PendingFuture()
+
+    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
+    sampler.base_client = None
+    sampler.tokenizer = None
+    component = TinkerTrainingComponent(
+        client._model,
+        TinkerSettings(state_dir=str(tmp_path / "state")),
+        SingleModelClients(client._model, client, sampler),
+    )
+    try:
+        component.warm_sampler(client._model, None)
+    finally:
+        component.close()
+
+    assert attempts == 1
+    assert timeouts == [sampler._timeout_s, sampler._timeout_s]
+    assert sampler.pending_base_client is None
+    assert sampler.base_client is replacement
+    assert [event for event in client._sdk.events if event[0] == "sample"] != []
 
 
 @pytest.mark.unit
