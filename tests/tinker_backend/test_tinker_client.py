@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import replace
+from enum import Enum
 from types import SimpleNamespace
 
 import pytest
@@ -213,17 +214,60 @@ class ModelInput:
         return tuple(tokens)
 
 
-class BadRequestError(Exception):
+class TinkerError(Exception):
     pass
 
 
-class NotFoundError(Exception):
+class APIError(TinkerError):
     pass
+
+
+class APIConnectionError(APIError):
+    pass
+
+
+class APITimeoutError(APIConnectionError):
+    pass
+
+
+class APIStatusError(APIError):
+    def __init__(self, message: str, *, status_code: int, response: object | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.response = response
+
+
+class BadRequestError(APIStatusError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=400)
+
+
+class NotFoundError(APIStatusError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=404)
+
+
+class RequestFailedError(TinkerError):
+    def __init__(self, message: str, *, request_id: str = "req-1", category: object = "server") -> None:
+        super().__init__(message)
+        self.request_id = request_id
+        self.category = category
+
+
+class ErrorCategory(Enum):
+    USER = "user"
+    SERVER = "server"
 
 
 class SDK:
+    TinkerError = TinkerError
+    APIError = APIError
+    APIConnectionError = APIConnectionError
+    APITimeoutError = APITimeoutError
+    APIStatusError = APIStatusError
     BadRequestError = BadRequestError
     NotFoundError = NotFoundError
+    RequestFailedError = RequestFailedError
     ModelInput = ModelInput
     Datum = SimpleNamespace
     TensorData = SimpleNamespace
@@ -245,6 +289,7 @@ def client(tmp_path, monkeypatch):
     sdk = SDK()
     monkeypatch.setattr("reef.train.tinker_backend.client.tinker_sdk", lambda: sdk)
     monkeypatch.setattr("reef.integration.tinker.sampling.tinker_sdk", lambda: sdk)
+    monkeypatch.setattr("reef.integration.tinker.service.tinker_sdk", lambda: sdk)
     settings = TinkerSettings(state_dir=str(tmp_path), train_timeout_s=10)
     value = TinkerSDKClient("Qwen/Qwen3-8B", settings, "test-only", lora_rank=32, seed=0)
     value.base_client = Sampler(sdk.events)
@@ -954,3 +999,205 @@ def test_sdk_client_submits_futures_before_waiting_and_reuses_lora_session(clien
     )
     list(client.train_slices(base, [[[row_a]], [[row_b]]], ImportanceSamplingLoss(), [[1e-4], [5e-5]], kl_coef=0.0))
     assert len(full_calls) == 2
+
+
+class FailingCloseFuture(Future):
+    def __init__(self, error: Exception) -> None:
+        super().__init__(None)
+        self.error = error
+
+    def result(self, timeout=None):
+        raise self.error
+
+
+class IdleSampler(Sampler):
+    """A sampling client double that can raise on ``compute_logprobs`` submission or future resolution."""
+
+    def __init__(self, events, *, fail_in_future: bool = False) -> None:
+        super().__init__(events)
+        self.fail_in_future = fail_in_future
+
+    def compute_logprobs(self, prompt):
+        self.events.append(("compute_logprobs", prompt))
+        if self.refusal is not None:
+            if self.fail_in_future:
+                return FailingCloseFuture(self.refusal)
+            raise self.refusal
+        return Future([None, -0.1, -0.5, -0.7])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fail_in_future", [False, True])
+def test_kl_jobs_replace_a_poisoned_base_client_and_retry_once(client, fail_in_future):
+    class KlLoss(ImportanceSamplingLoss):
+        needs_base_logprobs = True
+
+        def check_kl_coef(self, kl_coef: float) -> None:
+            return
+
+    start = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+    poisoned = IdleSampler(client._sdk.events, fail_in_future=fail_in_future)
+    client.base_client = poisoned
+    client.train(start, [[row]], KlLoss(), [1e-4], kl_coef=0.1)
+    poisoned.refusal = BadRequestError(POISONED)
+    client.train(start, [[row]], KlLoss(), [1e-4], kl_coef=0.1)
+    assert client.base_client is client._service.sampler
+    assert [event for event in client._sdk.events if event[0] == "base_sampler"] == [("base_sampler", client._model)]
+    # A second consecutive KL job reuses the replacement client without creating another one.
+    client.train(start, [[row]], KlLoss(), [1e-4], kl_coef=0.1)
+    assert len([event for event in client._sdk.events if event[0] == "base_sampler"]) == 1
+
+
+@pytest.mark.unit
+def test_base_client_poisoned_twice_raises_after_one_retry(client):
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+    poisoned = IdleSampler(client._sdk.events)
+    poisoned.refusal = BadRequestError(POISONED)
+    replacement = IdleSampler(client._sdk.events)
+    replacement.refusal = BadRequestError(POISONED)
+    client.base_client = poisoned
+    client._service.sampler = replacement
+    with pytest.raises(BadRequestError, match="SamplingClient is poisoned"):
+        client._base_logprobs([row])
+    assert len([event for event in client._sdk.events if event[0] == "base_sampler"]) == 1
+    assert len([event for event in client._sdk.events if event[0] == "compute_logprobs"]) == 2
+
+
+@pytest.mark.unit
+def test_train_slices_closes_as_success_when_caller_closes_after_last_yield(client):
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+    gen = client.train_slices(base, [[[row]], [[row]]], ImportanceSamplingLoss(), [[1e-4], [5e-5]], kl_coef=0.0)
+    next(gen)
+    next(gen)
+    gen.close()
+    assert [event for event in client._sdk.events if event[0] == "close"] == [("close", "success")]
+
+
+@pytest.mark.unit
+def test_train_slices_closes_as_errored_on_early_close_or_later_failure(client):
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+    gen = client.train_slices(base, [[[row]], [[row]]], ImportanceSamplingLoss(), [[1e-4], [5e-5]], kl_coef=0.0)
+    next(gen)
+    gen.close()
+    assert [event for event in client._sdk.events if event[0] == "close"] == [("close", "errored")]
+
+    client._sdk.events.clear()
+    calls = 0
+
+    class SecondSliceFailingTrainer(Trainer):
+        def optim_step(self, adam_params):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise TimeoutError("slice 2 failed")
+            return super().optim_step(adam_params)
+
+    client._sdk.trainer = SecondSliceFailingTrainer(client._sdk.events)
+    gen = client.train_slices(base, [[[row]], [[row]]], ImportanceSamplingLoss(), [[1e-4], [5e-5]], kl_coef=0.0)
+    next(gen)
+    with pytest.raises(TimeoutError, match="slice 2 failed"):
+        next(gen)
+    assert [event for event in client._sdk.events if event[0] == "close"] == [("close", "errored")]
+
+
+@pytest.mark.unit
+def test_close_service_logs_non_404_errors_without_masking_results_or_failures(client, caplog, monkeypatch):
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+    with caplog.at_level("WARNING", logger="reef.integration.tinker.service"):
+        monkeypatch.setattr(Service, "close_refusal", NotFoundError("Error code: 404 - Not Found"))
+        client.train(base, [[row]], ImportanceSamplingLoss(), [1e-4], kl_coef=0.0)
+        assert caplog.records == []
+
+        monkeypatch.setattr(Service, "close_refusal", RuntimeError("503 close failed"))
+        checkpoint, _ = client.train(base, [[row]], ImportanceSamplingLoss(), [1e-4], kl_coef=0.0)
+        assert checkpoint.state_path == "tinker://next/state"
+        assert "503 close failed" in caplog.text
+
+        caplog.clear()
+        initialized = client.initialize()
+        assert initialized.state_path == "tinker://next/state"
+        assert "503 close failed" in caplog.text
+
+        caplog.clear()
+        client._sdk.fail = True
+        with pytest.raises(TimeoutError, match="remote optimizer may have completed"):
+            client.train(base, [[row]], ImportanceSamplingLoss(), [1e-4], kl_coef=0.0)
+        assert "503 close failed" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("error", "expected_status", "expected_retry_after"),
+    [
+        (APIStatusError("unauthorized", status_code=401), 401, None),
+        (APIStatusError("payment required", status_code=402), 402, None),
+        (APIStatusError("forbidden", status_code=403), 403, None),
+        (NotFoundError("not found"), 404, None),
+        (APIStatusError("unprocessable", status_code=422), 422, None),
+        (
+            APIStatusError("rate limited", status_code=429, response=SimpleNamespace(headers={"Retry-After": "12"})),
+            429,
+            12.0,
+        ),
+        (
+            APIStatusError("server down", status_code=503, response=SimpleNamespace(headers={"retry-after": "5"})),
+            502,
+            5.0,
+        ),
+        (APITimeoutError("request timed out"), 504, None),
+        (APIConnectionError("connection reset"), 502, None),
+        (RequestFailedError("bad input", category="user"), 400, None),
+        (RequestFailedError("bad enum input", category=ErrorCategory.USER), 400, None),
+        (RequestFailedError("server boom", category="server"), 502, None),
+        (RequestFailedError("unknown boom", category="unknown"), 502, None),
+        (TinkerError("generic sdk error"), 502, None),
+    ],
+)
+def test_sampler_translates_tinker_sdk_errors_to_upstream_status_error(
+    client, sampler, error, expected_status, expected_retry_after
+):
+    sampler.base_client.refusal = error
+    with pytest.raises(UpstreamStatusError) as exc_info:
+        sampler.sample(None, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
+    assert exc_info.value.status == expected_status
+    assert exc_info.value.retry_after_seconds == expected_retry_after
+    assert str(error) in str(exc_info.value)
+
+
+@pytest.mark.unit
+def test_sampler_creation_tokenizer_and_context_windows_translate_sdk_errors(client, sampler, monkeypatch):
+    def fail_create_sampling_client(self, *, model_path=None, base_model=None):
+        raise APIStatusError("billing issue", status_code=402)
+
+    monkeypatch.setattr(Service, "create_sampling_client", fail_create_sampling_client)
+    sampler.base_client = None
+    with pytest.raises(UpstreamStatusError, match="billing issue") as base_exc:
+        sampler.base_sampler()
+    assert base_exc.value.status == 402
+
+    with pytest.raises(UpstreamStatusError, match="billing issue") as path_exc:
+        sampler.sampling_client("tinker://run/sampler")
+    assert path_exc.value.status == 402
+
+    class TokenizerFailure:
+        def get_tokenizer(self):
+            raise APIStatusError("forbidden tokenizer", status_code=403)
+
+    sampler.base_client = TokenizerFailure()
+    sampler.tokenizer = None
+    with pytest.raises(UpstreamStatusError, match="forbidden tokenizer") as tok_exc:
+        sampler.base_tokenizer()
+    assert tok_exc.value.status == 403
+
+    def fail_capabilities(self):
+        raise APIConnectionError("unreachable service")
+
+    monkeypatch.setattr(Service, "get_server_capabilities", fail_capabilities)
+    sampler.context_windows = {}
+    with pytest.raises(UpstreamStatusError, match="unreachable service") as cap_exc:
+        sampler.context_window()
+    assert cap_exc.value.status == 502

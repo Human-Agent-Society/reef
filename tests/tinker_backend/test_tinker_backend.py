@@ -1303,3 +1303,164 @@ def test_a_runtime_without_a_model_serves_each_scenario_the_model_that_it_names(
             handler.sample({**request, "model": "tinker://unknown/sampler"})
     finally:
         runtime.shutdown()
+
+
+def fake_tinker_sdk(*, close_error: Exception | None = None):
+    """A minimal Tinker SDK double recording session close statuses and optionally failing ``Service.close``."""
+    from types import SimpleNamespace
+
+    events: list[tuple[object, ...]] = []
+
+    class Future:
+        def __init__(self, value: object, error: Exception | None = None) -> None:
+            self.value = value
+            self.error = error
+
+        def result(self, timeout: float | None = None) -> object:
+            if self.error is not None:
+                raise self.error
+            return self.value
+
+    class Trainer:
+        def forward_backward(self, data, loss_fn, loss_fn_config=None):
+            return Future(SimpleNamespace(metrics={"loss:sum": -1.0}))
+
+        def optim_step(self, adam_params):
+            return Future(None)
+
+        def save_state(self, name, ttl_seconds):
+            return Future(SimpleNamespace(path=f"tinker://{name}/state"))
+
+        def save_weights_for_sampler(self, name, ttl_seconds):
+            return Future(SimpleNamespace(path=f"tinker://{name}/sampler"))
+
+    class Service:
+        def create_rest_client(self):
+            return self
+
+        def get_server_capabilities(self):
+            return SimpleNamespace(supported_models=[SimpleNamespace(model_name=MODEL, max_context_length=40960)])
+
+        def get_weights_info_by_tinker_path(self, path):
+            return Future(SimpleNamespace(base_model=MODEL, is_lora=True, lora_rank=32))
+
+        def create_training_client_from_state_with_optimizer(self, path):
+            return Trainer()
+
+        def create_lora_training_client(self, *, base_model, rank, seed):
+            return Trainer()
+
+        def close(self, status):
+            events.append(("close", status))
+            return Future(None, error=close_error)
+
+    class FakeModelInput:
+        @staticmethod
+        def from_ints(tokens):
+            return tuple(tokens)
+
+    return SimpleNamespace(
+        TinkerError=RuntimeError,
+        NotFoundError=LookupError,
+        BadRequestError=ValueError,
+        ModelInput=FakeModelInput,
+        Datum=SimpleNamespace,
+        TensorData=SimpleNamespace,
+        AdamParams=SimpleNamespace,
+        SamplingParams=SimpleNamespace,
+        events=events,
+        ServiceClient=lambda **kwargs: Service(),
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("save_interval", "steps"), [(None, [3]), (1, [1, 2, 3])])
+def test_a_finished_job_closes_its_session_as_success(tmp_path, monkeypatch, save_interval, steps):
+    from reef.train.tinker_backend.client import TinkerSDKClient
+
+    sdk = fake_tinker_sdk()
+    monkeypatch.setattr("reef.train.tinker_backend.client.tinker_sdk", lambda: sdk)
+    monkeypatch.setattr("reef.integration.tinker.sampling.tinker_sdk", lambda: sdk)
+    monkeypatch.setattr("reef.integration.tinker.service.tinker_sdk", lambda: sdk)
+    settings = TinkerSettings(state_dir=str(tmp_path / "state"), train_timeout_s=10)
+    sdk_client = TinkerSDKClient(MODEL, settings, "test-only", lora_rank=32, seed=0)
+    component = TinkerTrainingComponent(MODEL, settings, SingleModelClients(MODEL, sdk_client))
+    component.start_jobs()
+    sdk.events.clear()
+    try:
+        status = train(component, batch(3), reference(SampleObjective()), save_interval=save_interval)
+    finally:
+        component.close()
+    closed = [event[1] for event in sdk.events if event[0] == "close"]
+    assert status.state == "finished" and [item.step for item in status.checkpoints] == steps
+    assert closed[:1] == ["success"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("save_interval", [None, 1])
+def test_a_job_with_saved_weights_finishes_when_session_close_fails(tmp_path, monkeypatch, caplog, save_interval):
+    from reef.train.tinker_backend.client import TinkerSDKClient
+
+    sdk = fake_tinker_sdk(close_error=TimeoutError("the session finish did not answer"))
+    monkeypatch.setattr("reef.train.tinker_backend.client.tinker_sdk", lambda: sdk)
+    monkeypatch.setattr("reef.integration.tinker.sampling.tinker_sdk", lambda: sdk)
+    monkeypatch.setattr("reef.integration.tinker.service.tinker_sdk", lambda: sdk)
+    settings = TinkerSettings(state_dir=str(tmp_path / "state"), train_timeout_s=10)
+    sdk_client = TinkerSDKClient(MODEL, settings, "test-only", lora_rank=32, seed=0)
+    component = TinkerTrainingComponent(MODEL, settings, SingleModelClients(MODEL, sdk_client))
+    component.start_jobs()
+    sdk.events.clear()
+    with caplog.at_level("WARNING", logger="reef.integration.tinker.service"):
+        status = train(component, batch(3), reference(SampleObjective()), save_interval=save_interval)
+    component.close()
+    steps = [item.step for item in status.checkpoints]
+    assert status.state == "finished" and steps == ([3] if save_interval is None else [1, 2, 3])
+    assert "the session finish did not answer" in caplog.text
+
+
+@pytest.mark.unit
+def test_served_tinker_endpoint_returns_upstream_status_and_reason(tmp_path):
+    import httpx
+
+    class FailingSampler(RemoteClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.error: Exception | None = None
+
+        def sample(self, sampler_path, prompt, params, *, topk_logprobs):
+            if self.error is not None:
+                raise self.error
+            return super().sample(sampler_path, prompt, params, topk_logprobs=topk_logprobs)
+
+    remote = FailingSampler()
+    training = TinkerTrainingComponent(
+        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), SingleModelClients(MODEL, RemoteClient())
+    )
+    runtime = TinkerInferenceRuntime(SameSampler(remote), base_model=MODEL)
+    dispatcher = dispatcher_for(tmp_path, live=LiveObjects(runtime=runtime, training=training))
+    served = Served(create_app(dispatcher, tokens=TOKEN))
+    try:
+        dispatcher.lifecycle.registry.get_or_create("math")
+        wait_for_serving(dispatcher)
+        headers = {"Authorization": f"Bearer {TOKEN}", "x-reef-scenario": "math"}
+        chat = {"messages": [{"role": "user", "content": "hi"}]}
+        for status, expected, message, retry_after in (
+            (402, 402, "billing required", None),
+            (403, 403, "forbidden key", None),
+            (429, 429, "slow down", 7.0),
+            (503, 502, "backend down", None),
+            (504, 502, "upstream timed out", None),
+        ):
+            remote.error = UpstreamStatusError(message, status=status, retry_after_seconds=retry_after)
+            answer = httpx.post(
+                f"http://127.0.0.1:{served.port}/v1/chat/completions", json=chat, headers=headers, timeout=30
+            )
+            assert answer.status_code == expected
+            assert message in answer.text
+            if retry_after is not None:
+                assert answer.headers["Retry-After"] == "7"
+    finally:
+        served.close()
+        dispatcher.close()
+        training.close()
+        runtime.shutdown()

@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from reef.core.errors import UpstreamStatusError
+from reef.core.http.errors import upstream_status
 from reef.core.reasoning import ClosingTagWarning
 from reef.integration.tinker.sampling import TinkerSampler, sample_chat
 from reef.train.task_rollouts import CHAT_COMPLETIONS_PATH, RolloutChat
@@ -54,6 +55,6 @@ class SamplerChat(RolloutChat):
                 closing_tag_warning=self.closing_tag_warning,
             )
         except UpstreamStatusError as exc:
-            return exc.status, {"error": {"message": str(exc)}}
+            return upstream_status(exc), {"error": {"message": str(exc)}}
         except (ValueError, TimeoutError) as exc:
             return 502, {"error": {"message": f"the Tinker sampler failed: {exc}"}}

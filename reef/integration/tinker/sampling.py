@@ -29,7 +29,12 @@ from typing import Any
 from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, UpstreamStatusError
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.core.trajectory.rendering import merge_leading_system
-from reef.integration.tinker.service import close_service, served_context_windows, tinker_sdk
+from reef.integration.tinker.service import (
+    close_service,
+    served_context_windows,
+    tinker_sdk,
+    upstream_error_from_tinker,
+)
 
 #: The reply length of a request that names none, when the sampler does not know the model's context window.
 DEFAULT_MAX_TOKENS = 1024
@@ -146,13 +151,19 @@ class TinkerSDKSampler(TinkerSampler):
     def base_sampler(self) -> Any:
         """The base model's sampling client, made at the first call."""
         if self.base_client is None:
-            self.base_client = self._service.create_sampling_client(base_model=self._model)
+            try:
+                self.base_client = self._service.create_sampling_client(base_model=self._model)
+            except self._sdk.TinkerError as exc:
+                raise upstream_error_from_tinker(exc) from exc
         return self.base_client
 
     def base_tokenizer(self) -> Any:
         """The base model's tokenizer, from its sampling client at the first call."""
         if self.tokenizer is None:
-            self.tokenizer = self.base_sampler().get_tokenizer()
+            try:
+                self.tokenizer = self.base_sampler().get_tokenizer()
+            except self._sdk.TinkerError as exc:
+                raise upstream_error_from_tinker(exc) from exc
         return self.tokenizer
 
     def render(self, messages: list[dict[str, str]], *, template_kwargs: Mapping[str, Any]) -> list[int]:
@@ -181,8 +192,12 @@ class TinkerSDKSampler(TinkerSampler):
         if sampler_path is None:
             return self.base_sampler()
         if sampler_path not in self.clients:
-            sampler = self._service.create_sampling_client(model_path=sampler_path)
-            if sampler.get_base_model() != self._model:
+            try:
+                sampler = self._service.create_sampling_client(model_path=sampler_path)
+                base_model = sampler.get_base_model()
+            except self._sdk.TinkerError as exc:
+                raise upstream_error_from_tinker(exc) from exc
+            if base_model != self._model:
                 raise ValueError("remote Tinker sampler checkpoint does not match the configured model")
             self.clients[sampler_path] = sampler
         return self.clients[sampler_path]
@@ -208,14 +223,13 @@ class TinkerSDKSampler(TinkerSampler):
                 ).result(timeout=self._timeout_s)
                 break
             except self._sdk.BadRequestError as exc:
-                message = str(exc)
-                if POISONED_CLIENT in message and attempt == 0:
+                if POISONED_CLIENT in str(exc) and attempt == 0:
                     # Tinker refuses every later call on a client that it poisoned, such as one left idle too long.
                     self.forget_client(sampler_path)
                     continue
-                if "context window" in message:
-                    message = f"{CONTEXT_LENGTH_EXCEEDED} {message}"
-                raise UpstreamStatusError(message, status=400) from exc
+                raise upstream_error_from_tinker(exc) from exc
+            except self._sdk.TinkerError as exc:
+                raise upstream_error_from_tinker(exc) from exc
         if len(result.sequences) != 1:
             raise ValueError("Tinker returned an unexpected number of sequences")
         sequence = result.sequences[0]
