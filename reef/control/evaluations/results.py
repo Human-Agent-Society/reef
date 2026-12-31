@@ -206,6 +206,9 @@ class EvaluationResults:
         evaluation_id = cancelled.evaluation_id
         items = self.reads.rollouts(evaluation_id, scenario, payload=False)
         templates = self.reads.templates(evaluation_id, scenario, payload=False)
+        # Preserve stored ended progress when a repeated cancel arrives after retention pruned all items.
+        if not items and not templates and evaluation_id in store.ended_progress([evaluation_id]):
+            return
         self.reads.queue.cancel_items(
             EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], CANCELLED_ERROR
         )
