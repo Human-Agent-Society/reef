@@ -630,7 +630,7 @@ class RoutingDeploymentController(DeploymentPolicyHost):
                 if self.inspect_failures >= INSPECT_FAILURE_LIMIT:
                     failure = "container_health"
                 else:
-                    self.next_inspect = now + 1
+                    self.next_inspect = time.monotonic() + 1
             else:
                 self.inspect_failures = 0
                 try:

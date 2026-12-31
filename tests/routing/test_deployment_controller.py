@@ -1128,8 +1128,8 @@ def test_a_transient_docker_http_500_on_inspect_keeps_a_healthy_stack_running(
         controller.next_inspect = 0
 
         def stop_after_recovery_read() -> None:
-            if good_read.wait(timeout=5):
-                stack.stop_requested = True
+            good_read.wait(timeout=5)
+            stack.stop_requested = True
 
         stopper = threading.Thread(target=stop_after_recovery_read, daemon=True)
         stopper.start()
@@ -1137,6 +1137,7 @@ def test_a_transient_docker_http_500_on_inspect_keeps_a_healthy_stack_running(
             stack.run_until_stopped()
             stopper.join(timeout=2)
             assert stack.stop_requested, "one failed Docker read stopped the stack"
+            assert good_read.is_set(), "Docker recovery read did not succeed before timeout"
             assert controller.state == "ready"
             assert controller.restart_count == 0
             assert controller.inspect_failures == 0
@@ -1213,6 +1214,25 @@ def test_periodic_inspect_failures_recover_only_after_consecutive_limit(
     assert case.controller.inspect_failures == 0
     assert case.actions.index("control:close") < case.actions.index("remove") < case.actions.index("start")
     assert case.actions.index("start") < case.actions.index("control:open")
+
+
+def test_slow_failed_periodic_inspect_schedules_retry_after_failure(
+    case: ControllerCase, monkeypatch: pytest.MonkeyPatch, clock: SteppingClock
+) -> None:
+    opened(case)
+
+    def slow_failing_inspect(ownership: DeploymentOwnership, timeout_seconds: float = 5) -> ContainerInventory:
+        clock.sleep(2)
+        raise ContainerCommandError("Docker HTTP request failed with status 500")
+
+    monkeypatch.setattr(case.runtime, "inspect", slow_failing_inspect)
+    started = clock.now
+    case.controller.next_inspect = started
+    case.controller.tick()
+    assert case.controller.state == "ready"
+    assert case.controller.inspect_failures == 1
+    assert clock.now == started + 2
+    assert case.controller.next_inspect == clock.now + 1
 
 
 def test_ownership_conflict_on_periodic_inspect_is_fatal_immediately(
