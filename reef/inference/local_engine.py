@@ -24,7 +24,7 @@ from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.sources import model_directory
 from reef.core.config import config_option
 from reef.inference.contracts import InferenceRuntime
-from reef.inference.engines.process import ENGINE_PROCESS_TOKEN_ENV, stop_process_tree
+from reef.inference.engines.process import ENGINE_PROCESS_TOKEN_ENV, PRESERVE_ENVIRON_ENV, stop_process_tree
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.registry import RuntimeFactory, config_string
 from reef.inference.startup import StartupFailedError, redeploying
@@ -116,7 +116,9 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         logger.info("starting the local engine for model %s: %s", model, " ".join(command))
         token = uuid.uuid4().hex
         # The engine stays in this process's group, so the deployment stops it with the Reef server.
-        process = subprocess.Popen(command, env={**os.environ, ENGINE_PROCESS_TOKEN_ENV: token})
+        process = subprocess.Popen(
+            command, env={**os.environ, ENGINE_PROCESS_TOKEN_ENV: token, PRESERVE_ENVIRON_ENV: "1"}
+        )
         deadline = time.monotonic() + self.ready_timeout_seconds
         while time.monotonic() < deadline:
             if process.poll() is not None:

@@ -6,12 +6,14 @@ import errno
 import logging
 import os
 import random
+import signal
 import socket
 import subprocess
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack, suppress
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -31,8 +33,12 @@ PORT_RECHECK_SECONDS = 1.0
 #: Unique per-launch token inherited by an engine's child and worker processes so shutdown can still find and
 #: stop reparented orphans after the launcher exits, without detaching the engine from its owner's process group.
 ENGINE_PROCESS_TOKEN_ENV = "REEF_ENGINE_PROCESS_TOKEN"
+#: Prevents ``setproctitle`` (used by vLLM ``EngineCore`` workers) from overwriting ``/proc/<pid>/environ``
+#: and erasing ``REEF_ENGINE_PROCESS_TOKEN``.
+PRESERVE_ENVIRON_ENV = "SPT_NOENV"
 #: Poll interval when waiting for stopping engine processes to exit.
 STOP_POLL_SECONDS = 0.05
+PROC_ROOT = Path("/proc")
 
 
 class PortConflictError(InternalError, RuntimeError):
@@ -134,9 +140,193 @@ def local_gpu_id(physical_gpu: int) -> int:
     raise ValueError(f"GPU {physical_gpu} is outside CUDA_VISIBLE_DEVICES")
 
 
+def parse_proc_stat(stat_text: str) -> tuple[str, int] | None:
+    """Return ``(state, ppid)`` from a ``/proc/<pid>/stat`` line, or None if malformed."""
+    end_comm = stat_text.rfind(")")
+    if end_comm == -1:
+        return None
+    fields = stat_text[end_comm + 1 :].split()
+    if len(fields) < 2:
+        return None
+    try:
+        return fields[0], int(fields[1])
+    except ValueError:
+        return None
+
+
+def proc_entries(proc_root: Path | None = None) -> dict[int, tuple[str, int]]:
+    """Map each readable PID under ``proc_root`` to its ``(state, ppid)``."""
+    root = PROC_ROOT if proc_root is None else proc_root
+    entries: dict[int, tuple[str, int]] = {}
+    try:
+        children = list(root.iterdir())
+    except OSError:
+        return entries
+    for entry in children:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        with suppress(OSError):
+            parsed = parse_proc_stat((entry / "stat").read_text(encoding="utf-8", errors="replace"))
+            if parsed is not None:
+                entries[pid] = parsed
+    return entries
+
+
+def proc_descendant_pids(root_pid: int, entries: Mapping[int, tuple[str, int]]) -> set[int]:
+    """Return live non-zombie recursive descendant PIDs of ``root_pid`` from ``entries``."""
+    children_by_parent: dict[int, list[int]] = {}
+    for pid, (state, ppid) in entries.items():
+        if state != "Z":
+            children_by_parent.setdefault(ppid, []).append(pid)
+    descendants: set[int] = set()
+    stack = list(children_by_parent.get(root_pid, ()))
+    while stack:
+        pid = stack.pop()
+        if pid in descendants:
+            continue
+        descendants.add(pid)
+        stack.extend(children_by_parent.get(pid, ()))
+    return descendants
+
+
+def proc_tagged_pids(
+    token: str,
+    *,
+    token_env: str = ENGINE_PROCESS_TOKEN_ENV,
+    proc_root: Path | None = None,
+    entries: Mapping[int, tuple[str, int]] | None = None,
+) -> list[int]:
+    """Return live non-zombie PIDs (excluding this process) with ``token_env == token`` in ``proc_root``."""
+    root = PROC_ROOT if proc_root is None else proc_root
+    self_pid = os.getpid()
+    needle = f"{token_env}={token}".encode()
+    snapshot = proc_entries(root) if entries is None else entries
+    matches: list[int] = []
+    for pid, (state, _) in snapshot.items():
+        if pid == self_pid or state == "Z":
+            continue
+        with suppress(OSError):
+            environ = (root / str(pid) / "environ").read_bytes()
+            if needle in environ.split(b"\0"):
+                matches.append(pid)
+    return matches
+
+
+def collect_proc_targets(
+    process: subprocess.Popen[bytes],
+    *,
+    tracked: Iterable[int] = (),
+    token: str | None = None,
+    token_env: str = ENGINE_PROCESS_TOKEN_ENV,
+    proc_root: Path | None = None,
+) -> set[int]:
+    """Return live non-zombie PIDs (excluding this process) that are tracked, descended from ``process``, or tagged."""
+    root = PROC_ROOT if proc_root is None else proc_root
+    self_pid = os.getpid()
+    entries = proc_entries(root)
+    targets = {pid for pid in tracked if pid != self_pid and pid in entries and entries[pid][0] != "Z"}
+    if process.poll() is None:
+        targets.update(pid for pid in proc_descendant_pids(process.pid, entries) if pid != self_pid)
+    if token is not None:
+        targets.update(proc_tagged_pids(token, token_env=token_env, proc_root=root, entries=entries))
+    return targets
+
+
+def wait_proc_targets(
+    process: subprocess.Popen[bytes],
+    targets: set[int],
+    *,
+    token: str | None,
+    token_env: str,
+    timeout: float,
+    proc_root: Path | None = None,
+) -> None:
+    """Wait up to ``timeout`` seconds for ``process`` and ``targets`` (plus any newly tagged PIDs) to exit."""
+    root = PROC_ROOT if proc_root is None else proc_root
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        if process.poll() is None:
+            remaining = max(0.0, deadline - time.monotonic())
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=min(remaining, STOP_POLL_SECONDS))
+        remaining_targets = collect_proc_targets(
+            process, tracked=targets, token=token, token_env=token_env, proc_root=root
+        )
+        targets.update(remaining_targets)
+        if process.poll() is not None and not remaining_targets:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(STOP_POLL_SECONDS, remaining))
+
+
+def stop_process_tree_proc(
+    process: subprocess.Popen[bytes],
+    *,
+    token: str | None,
+    token_env: str,
+    timeout: float,
+    proc_root: Path | None = None,
+) -> None:
+    """Stop ``process``, its descendants, and tagged processes using ``proc_root`` and ``os.kill``."""
+    root = PROC_ROOT if proc_root is None else proc_root
+    targets = collect_proc_targets(process, token=token, token_env=token_env, proc_root=root)
+    if process.poll() is None:
+        with suppress(ProcessLookupError, OSError):
+            process.terminate()
+    for pid in targets:
+        if pid == process.pid:
+            continue
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.kill(pid, signal.SIGTERM)
+    wait_proc_targets(process, targets, token=token, token_env=token_env, timeout=timeout, proc_root=root)
+
+    survivors = collect_proc_targets(process, tracked=targets, token=token, token_env=token_env, proc_root=root)
+    if not survivors and process.poll() is not None:
+        return
+    if process.poll() is None:
+        with suppress(ProcessLookupError, OSError):
+            process.kill()
+    for pid in survivors:
+        if pid == process.pid:
+            continue
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.kill(pid, signal.SIGKILL)
+    wait_proc_targets(process, survivors, token=token, token_env=token_env, timeout=timeout, proc_root=root)
+
+
+def stop_process_direct(process: subprocess.Popen[bytes], *, timeout: float) -> None:
+    """Terminate ``process``, wait up to ``timeout`` seconds, then kill and wait again if still running."""
+    if process.poll() is not None:
+        return
+    wait_seconds = max(0.0, timeout)
+    with suppress(ProcessLookupError, OSError):
+        process.terminate()
+    with suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=wait_seconds)
+        return
+    if process.poll() is not None:
+        return
+    with suppress(ProcessLookupError, OSError):
+        process.kill()
+    with suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=wait_seconds)
+
+
 def tagged_processes(token: str, *, token_env: str = ENGINE_PROCESS_TOKEN_ENV) -> list[Any]:
-    """Return live non-zombie processes (excluding this process) with ``token_env == token``."""
-    import psutil
+    """Return live non-zombie processes (excluding this process) with ``token_env == token``.
+
+    Returns ``psutil.Process`` objects when optional ``psutil`` is installed, integer PIDs from ``/proc`` on Linux
+    when ``psutil`` is absent, and an empty list on non-Linux hosts without ``psutil``.
+    """
+    try:
+        import psutil
+    except ModuleNotFoundError:
+        if PROC_ROOT.is_dir():
+            return proc_tagged_pids(token, token_env=token_env)
+        return []
 
     self_pid = os.getpid()
     matches: list[Any] = []
@@ -157,7 +347,10 @@ def has_live_processes(
     token: str | None = None,
     token_env: str = ENGINE_PROCESS_TOKEN_ENV,
 ) -> bool:
-    """Return True if ``process`` is alive or any live non-zombie process carries ``token_env == token``."""
+    """Return True if ``process`` is alive or any live non-zombie process carries ``token_env == token``.
+
+    Without ``psutil`` on non-Linux hosts, only ``process.poll() is None`` is checked.
+    """
     return process.poll() is None or (token is not None and bool(tagged_processes(token, token_env=token_env)))
 
 
@@ -171,11 +364,19 @@ def stop_process_tree(
     """Stop ``process``, its descendants, and any processes carrying ``token_env == token``.
 
     Sends SIGTERM first, waits up to ``timeout`` seconds for exit (treating zombies as exited), then sends
-    SIGKILL to any surviving targets and waits up to ``timeout`` seconds more.
+    SIGKILL to any surviving targets and waits up to ``timeout`` seconds more. When optional ``psutil`` is absent,
+    uses ``/proc`` on Linux and stops ``process`` directly on non-Linux hosts.
     """
     if token is None and process.poll() is not None:
         return
-    import psutil
+    try:
+        import psutil
+    except ModuleNotFoundError:
+        if PROC_ROOT.is_dir():
+            stop_process_tree_proc(process, token=token, token_env=token_env, timeout=timeout)
+        else:
+            stop_process_direct(process, timeout=timeout)
+        return
 
     self_pid = os.getpid()
     process_errors = (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError)
@@ -423,6 +624,7 @@ class RayHealthProbe:
 
 __all__ = [
     "ENGINE_PROCESS_TOKEN_ENV",
+    "PRESERVE_ENVIRON_ENV",
     "EngineGroup",
     "EngineStartup",
     "PortConflictError",
