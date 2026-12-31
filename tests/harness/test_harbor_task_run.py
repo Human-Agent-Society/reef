@@ -7,6 +7,7 @@ import base64
 import hashlib
 import io
 import json
+import shlex
 import shutil
 import socket
 import subprocess
@@ -95,7 +96,7 @@ def test_only_an_adapter_with_an_npm_uv_or_git_install_and_a_text_prompt_plays_a
         for name in ("claude", "pi", "opencode", "codex", "python", "hermes")
     )
     # An adapter whose own command takes the task directory runs it itself; native declares no install.
-    assert not can_run_in_task_container(replace(get_adapter("pi"), takes_task_directory=True))
+    assert not can_run_in_task_container(replace(get_adapter("pi"), task_on_stdin=False, takes_task_directory=True))
     assert not can_run_in_task_container(get_adapter("native"))
 
 
@@ -232,6 +233,37 @@ def test_an_instruction_that_starts_with_a_dash_reaches_the_agent_after_the_end_
     environment = RecordingEnvironment()
     asyncio.run(agent.run("- You are given a state dictionary.", environment, AgentContext()))
     assert " -- '- You are given a state dictionary.' </dev/null" in environment.commands[-2]
+
+
+@pytest.mark.parametrize("adapter_name", ["claude", "pi", "codex", "opencode"])
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "Fix the failing test.",
+        "- Fix the failing test.\n- Keep the API.",
+        "@alice reported a crash in app.py.",
+    ],
+)
+def test_leading_dash_and_at_instructions_reach_the_agent_as_its_prompt(
+    tmp_path: Path, adapter_name: str, instruction: str
+) -> None:
+    adapter = get_adapter(adapter_name)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    agent = AdapterAgent(logs, **adapter_agent_kwargs(adapter, adapter.install, tmp_path / "files", 60.0))
+    environment = RecordingEnvironment()
+    asyncio.run(agent.run(instruction, environment, AgentContext()))
+    (command,) = [cmd for cmd in environment.commands if '"$agent" ' in cmd]
+    redirection = f" <{CONTAINER_INSTRUCTION}" if adapter.task_on_stdin else " </dev/null"
+    assert command.endswith(redirection)
+    arguments = shlex.split(command[command.index('"$agent" ') : -len(redirection)])[1:]
+    if adapter.task_on_stdin:
+        assert environment.uploads[CONTAINER_INSTRUCTION] == instruction
+        assert instruction not in arguments
+        if adapter_name == "pi":
+            assert arguments == ["--mode", "json", "-p", "-e", f"{CONTAINER_ROOT}/plugin"]
+    else:
+        assert arguments[-2:] == ["--", instruction]
 
 
 def test_dependency_directory_precedes_the_adapters_own_path(tmp_path: Path) -> None:
@@ -458,7 +490,8 @@ def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_a
         asyncio.run(agent.install(environment))
         asyncio.run(agent.run("Play.", environment, AgentContext()))
         (install,) = (command for command in environment.commands if "npm rebuild" in command)
-        return install, environment.commands[-2]
+        (run,) = (command for command in environment.commands if '"$agent" ' in command)
+        return install, run
 
     # Reef uploads the Node of the container's platform and the agent that npm installed on the host for it. The
     # container unpacks both outside the user's home and reaches no registry: no curl, no package manager, no
@@ -471,6 +504,7 @@ def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_a
     assert glibc.uploads == {
         "/tmp/reef-node.tar.gz": "the x64-glibc-217 build",
         "/tmp/reef-agent.tar.gz": "the x64 glibc bundle",
+        CONTAINER_INSTRUCTION: "Play.",
     }
     assert "tar -xzf /tmp/reef-node.tar.gz -C /opt/reef/node --strip-components=1" in install
     assert "tar -xzf /tmp/reef-agent.tar.gz -C /opt/reef && " in install
@@ -493,7 +527,7 @@ def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_a
         pi.install.packages,
         {},
     )
-    assert musl.uploads == {"/tmp/reef-agent.tar.gz": "the arm64 musl bundle"}
+    assert musl.uploads == {"/tmp/reef-agent.tar.gz": "the arm64 musl bundle", CONTAINER_INSTRUCTION: "Play."}
     assert "reef-node.tar.gz -C" not in install and "npm rebuild --global --prefix=/opt/reef/npm" in install
 
 
@@ -1155,7 +1189,7 @@ class TimedOutContainer(RecordingEnvironment):
         self.downloads: list[tuple[str, Path]] = []
 
     async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
-        if "mkdir -p" in command or "chmod -R" in command or "rm -f" in command:
+        if "mkdir -p" in command or "chmod -R" in command or "chmod a+r" in command or "rm -f" in command:
             self.commands.append(command)
             self.events.append(command)
             return SimpleNamespace(return_code=0, stdout="", stderr="")
