@@ -264,9 +264,7 @@ def test_a_probe_at_its_limit_stops_the_shell_and_its_children(tmp_path, monkeyp
         worker.shutdown(grace=0)
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX owner leases")
-@pytest.mark.parametrize("ignores_term", [False, True], ids=["graceful", "sigkill"])
-def test_remote_service_dies_when_its_owner_lease_closes(tmp_path, ignores_term):
+def leased_service(tmp_path, ignores_term):
     pid_file = tmp_path / "service-child.pid"
     command = [
         sys.executable,
@@ -276,6 +274,13 @@ def test_remote_service_dies_when_its_owner_lease_closes(tmp_path, ignores_term)
         + f"Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(120)",
     ]
     worker = RayProcessWorker({}, [{"name": "prm", "command": command}], tmp_path, 10, tmp_path / "config.yaml")
+    return worker, pid_file
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX owner leases")
+@pytest.mark.parametrize("ignores_term", [False, True], ids=["graceful", "sigkill"])
+def test_remote_service_dies_when_its_owner_lease_closes(tmp_path, ignores_term):
+    worker, pid_file = leased_service(tmp_path, ignores_term)
     try:
         worker.start()
         child_pid = written_pid(pid_file)
@@ -286,6 +291,30 @@ def test_remote_service_dies_when_its_owner_lease_closes(tmp_path, ignores_term)
         assert worker.status()["prm"] is not None
         with pytest.raises(ProcessLookupError):
             os.kill(child_pid, 0)
+    finally:
+        worker.shutdown(grace=0)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX owner leases")
+@pytest.mark.parametrize("stop", [subprocess.Popen.terminate, subprocess.Popen.kill])
+def test_ray_direct_child_death_retires_a_service_that_ignores_termination(tmp_path, stop):
+    """Ray can kill its worker's direct children before closing the owner's lease."""
+    worker, pid_file = leased_service(tmp_path, ignores_term=True)
+    try:
+        worker.start()
+        child_pid = written_pid(pid_file)
+        leader = worker._procs["prm"]
+        assert os.getpgid(child_pid) == leader.pid
+        stop(leader)
+
+        def service_exited():
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+
+        wait_until(service_exited, timeout_seconds=8, message="the service outlived its process supervisor")
     finally:
         worker.shutdown(grace=0)
 
