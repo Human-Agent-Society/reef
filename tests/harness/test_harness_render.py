@@ -1205,6 +1205,14 @@ def test_a_descriptor_made_in_code_sends_the_instruction_on_stdin_alone(fields) 
         ("hermes", {"packages": ["tool@1"]}, "'packages' and 'commands' are only for the npm kind"),
         ("pi", {"extras": ["mcp"]}, "'extras' is only for the git kind"),
         ("hermes", {"extras": ["mcp]; x"]}, "'extras' must be a list of names"),
+        ("pi", {"overrides": ["pillow>=12.2.0,<13"]}, "'overrides' is only for the git kind"),
+        ("hermes", {"overrides": ["pillow"]}, "'overrides' must be a list of versioned package requirements"),
+        ("hermes", {"overrides": ["-r /etc/passwd"]}, "'overrides' must be a list of versioned package requirements"),
+        (
+            "hermes",
+            {"overrides": ["pillow @ https://example.com/p.whl"]},
+            "'overrides' must be a list of versioned package requirements",
+        ),
     ],
 )
 def test_an_npm_install_alone_adds_packages_and_commands(tmp_path, adapter: str, install, message: str) -> None:
@@ -1227,7 +1235,7 @@ def test_deps_do_not_depend_on_the_install_kind(tmp_path, adapter: str) -> None:
     data["deps"] = ["rg"]
     assert load_descriptor(write_descriptor(tmp_path, data)).deps == ("rg",)
     data["deps"] = ["../rg"]
-    with pytest.raises(DescriptorError, match="supported commands"):
+    with pytest.raises(DescriptorError, match="command names"):
         load_descriptor(write_descriptor(tmp_path, data))
 
 
@@ -1251,6 +1259,21 @@ def test_a_resume_invocation_of_an_agent_that_reads_stdin_has_the_task_in_tokens
     data["run"]["task"]["resume_argv"] = "run --continue"
     with pytest.raises(DescriptorError, match="run task 'resume_argv' must be a list of non-empty strings"):
         load_descriptor(write_descriptor(tmp_path, data))
+
+
+def test_a_descriptor_declares_its_stream_rewrites_and_refuses_unknown_names(tmp_path) -> None:
+    assert get_adapter("pi").stream_rewrites == ()
+    assert get_adapter("codex").stream_rewrites == ("openrouter_web_search",)
+
+    custom = descriptor_data("pi")
+    custom["run"] = {**custom["run"], "stream_rewrites": ["openrouter_web_search"]}
+    loaded = load_descriptor(write_descriptor(tmp_path, custom))
+    assert loaded.stream_rewrites == ("openrouter_web_search",)
+
+    invalid = descriptor_data("pi")
+    invalid["run"] = {**invalid["run"], "stream_rewrites": ["unknown_rewrite"]}
+    with pytest.raises(DescriptorError, match="unknown rewrites: unknown_rewrite"):
+        load_descriptor(write_descriptor(tmp_path, invalid))
 
 
 def test_opencode_alone_of_the_bundled_adapters_reads_its_task_from_stdin() -> None:

@@ -16,7 +16,7 @@ from sqlalchemy import bindparam, delete, insert, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.trajectory.atif_calls import call_shape
-from reef.core.trajectory.index import ParentCandidate, RecentRequestValues, call_key
+from reef.core.trajectory.index import CreateValues, ParentCandidate, RecentRequestValues, call_key
 from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError, canonical_json
 from reef.storage.data.item_kinds import TaskFilesReference
@@ -70,14 +70,14 @@ def trajectory_batches[T](values: Iterable[tuple[T, int]]) -> Iterator[list[T]]:
 class PendingCreate:
     """A ``create`` call whose rows are ready, and that waits for a transaction that writes them. ``parents`` holds
     the stored nodes that can be the parent of a node in ``calls`` (``TrajectoryNodes.candidates``), read before the
-    lock. ``expected_instance_ids`` is None, or the instance of each stored set that the transaction checks before it
+    lock. None asks the transaction to read them under the lock. ``expected_instance_ids`` is None, or the instance of each stored set that the transaction checks before it
     writes the rows (``check_expected_instances``)."""
 
     prepared: list[tuple[NewItem, dict[str, Any], str]]
     values: dict[str, dict[str, Any]]
     calls: dict[str, NewNode]
     generation: tuple[str, str] | None
-    parents: dict[tuple[str, str], list[ParentCandidate]] = field(default_factory=dict)
+    parents: dict[tuple[str, str], list[ParentCandidate]] | None = None
     expected_instance_ids: dict[str, dict[str, str]] | None = None
     done: Event = field(default_factory=Event)
     lead: bool = False
@@ -91,8 +91,8 @@ class ItemWrites:
     ``item_deletes`` are the uses, sets, call totals and deletes that a write changes in its transaction. ``waiting``
     maps each group of concurrent creates, an owner and the set of the scenarios of its items, to its creates that wait
     for a transaction, in the order they came; ``group_lock`` guards it. A group has a key only while a create of it
-    waits or writes. ``request_values`` keeps the request values of the record items written last, so a create hashes
-    only the messages that a model call adds to its conversation (``RecentRequestValues``).
+    waits or writes. ``request_values`` keeps the request values of the record items written last, so a create encodes
+    and hashes only the messages that a model call adds to its conversation (``RecentRequestValues``).
 
     Purpose: ``SQLDataStore`` delegates ``create``, ``replace_trajectories``, ``update``, ``replace_task``,
     ``replace_trajectory`` and ``scenario_generation`` of ``DataStore`` to it. Concurrent creates of one group share
@@ -124,7 +124,8 @@ class ItemWrites:
         expected_instance_ids: Mapping[str, Mapping[str, str]] | None = None,
     ) -> PendingCreate:
         """Validate a create and prepare its rows and segments before taking the transaction's write locks."""
-        prepared = prepared_items(owner, items, self.database.task_files)
+        request_values = CreateValues(recent=self.request_values)
+        prepared = prepared_items(owner, items, self.database.task_files, request_values)
         expected = (
             None
             if expected_instance_ids is None
@@ -160,8 +161,8 @@ class ItemWrites:
             content = dict(item.content) if isinstance(item.content, Mapping) else None
             place = places.get(item.item_id)
             payload = content["payload"] if content is not None and metadata["kind"] == "record" else None
-            key = None if payload is None else call_key(payload, self.request_values)
             shape = None if payload is None else call_shape(payload)
+            key = None if payload is None or shape is None else call_key(payload, request_values, shape)
             if content is not None and shape is not None:
                 content["payload"] = {}
             if payload is not None and key is not None and shape is not None:
@@ -190,8 +191,10 @@ class ItemWrites:
                 "segment_offset": None if place is None else place.offset,
                 "segment_length": None if place is None else place.length,
             }
-        parents: dict[tuple[str, str], list[ParentCandidate]] = {}
-        if calls:
+        # A second identical reply can arrive after an optimistic read. Resolve ties at write time,
+        # even when this batch also has ordinary calls and some of its inserts are duplicates.
+        parents = None
+        if calls and not any(call.key.require_unique_reply for call in calls.values()):
             # The parents are read here, so the transaction that holds the lock does not wait for these reads.
             with self.database.transaction(read_only=True) as connection:
                 parents = self.database.trajectory_nodes(owner).candidates(connection, list(calls.values()))
@@ -329,7 +332,6 @@ class ItemWrites:
         prepared = [entry for pending in batch for entry in pending.prepared]
         values: dict[str, dict[str, Any]] = {}
         calls: dict[str, NewNode] = {}
-        parents: dict[tuple[str, str], dict[int, ParentCandidate]] = {}
         first: dict[str, PendingCreate] = {}
         for pending in batch:
             for item_id, value in pending.values.items():
@@ -337,8 +339,11 @@ class ItemWrites:
                 first.setdefault(item_id, pending)
             for item_id, call in pending.calls.items():
                 calls.setdefault(item_id, call)
-            for key, found in pending.parents.items():
-                parents.setdefault(key, {}).update((candidate.sequence, candidate) for candidate in found)
+        # The candidates that a create read hold only the nodes that its own calls can take (``candidates``), as of
+        # its read. Another create of the batch can need a node that that read left out, so a batch of several
+        # creates with calls reads its candidates in the transaction.
+        with_calls = [pending for pending in batch if pending.calls]
+        parents = with_calls[0].parents if len(with_calls) == 1 else None
         with transaction as connection:
             holds = self.item_uses.lock_uses(connection, owner, [metadata for _, metadata, _ in prepared])
             # The items of each checked set name it, so lock_uses took HOLDS_LOCK, and no stored set changes here.
@@ -355,6 +360,17 @@ class ItemWrites:
                 connection, owner, (row["segment_id"] for row in values.values() if row["segment_id"])
             )
             sequences = self.database.write_new_items(connection, list(values.values()))
+            if self.item_deletes.lifecycle is not None and sequences:
+                # Check after the unique insert, which serializes with deactivation. Never read retained payloads.
+                inactive = self.database.deleted_table
+                for keys in batches(list(sequences)):
+                    reserved = connection.scalar(
+                        select(inactive.c.item_id)
+                        .where(inactive.c.owner == owner, inactive.c.item_id.in_(keys))
+                        .limit(1)
+                    )
+                    if reserved is not None:
+                        raise ItemConflictError(f"item {reserved!r} of {owner!r} is inactive")
             metadata_of = {entry[0].item_id: entry[1] for entry in reversed(prepared)}
             inserted = {item_id: (sequence, metadata_of[item_id]) for item_id, sequence in sequences.items()}
             self.item_uses.write_uses(connection, owner, inserted, holds)
@@ -367,7 +383,7 @@ class ItemWrites:
                     for item_id, sequence in sorted(sequences.items(), key=lambda pair: pair[1])
                     if item_id in calls
                 ],
-                {key: list(found.values()) for key, found in parents.items()},
+                parents,
             )
             # Check every create against the first row for this ID, including concurrent retries. A conflict rolls
             # back all inserts of this batch.

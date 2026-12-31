@@ -18,6 +18,7 @@ from typing import Any
 
 from reef.core.config import interpolate_config
 from reef.core.errors import DeployConfigError
+from reef.core.yaml_loading import MarkedSafeLoader
 
 try:
     import yaml
@@ -100,7 +101,7 @@ def _repeated_keys(node: yaml.Node, path: str = "") -> list[str]:
 
 def _load_yaml_document(handle: Any) -> tuple[Any, list[str]]:
     """Load one YAML document as ``yaml.safe_load`` does, also reporting repeated mapping keys."""
-    loader = yaml.SafeLoader(handle)
+    loader = MarkedSafeLoader(handle)
     try:
         node = loader.get_single_node()
         if node is None:

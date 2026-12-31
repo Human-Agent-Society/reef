@@ -23,8 +23,10 @@ declares four things and, optionally, the checks of the agent's config files:
   ``stdin``, true when the agent reads the task from stdin once its
   ``{task}`` arguments are left out (``task_on_stdin``), ``skills``, the directory under the root where the agent reads the skills
   that a Harbor task gives it, and ``mcp``, how the agent reads the MCP
-  servers that a Harbor task gives it (``TaskMcpServers``); and ``layer``,
-  how a person's machine runs the agent (``AdapterLayer``).
+  servers that a Harbor task gives it (``TaskMcpServers``); ``layer``,
+  how a person's machine runs the agent (``AdapterLayer``); and
+  ``stream_rewrites``, the changes that Reef makes to the model streams it
+  relays to this agent (``STREAM_REWRITES`` lists the names).
 - ``config`` (optional checks): named JSON config files with their enforced
   defaults (a ``primary`` target is required) and their checks (a key of the
   merged config and the matcher every value there must match; see
@@ -263,6 +265,10 @@ _INSTALL_VERSION_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 _INSTALL_REPOSITORY_PATTERN = re.compile(r"^https://[A-Za-z0-9._/-]+$")
 #: An optional dependency group of a git install's Python package.
 _INSTALL_EXTRA_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+#: A PEP 440 version override for a git install (``uv pip install --override``), such as ``pillow>=12.2.0,<13``.
+INSTALL_OVERRIDE_PATTERN = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:===|==|!=|<=|>=|~=|<|>)[A-Za-z0-9._*+-]+(?:,(?:===|==|!=|<=|>=|~=|<|>)[A-Za-z0-9._*+-]+)*$"
+)
 #: One more npm package of an npm install, as ``name@version``.
 _INSTALL_PACKAGE_SPEC_PATTERN = re.compile(r"^@?[A-Za-z0-9._/-]+@[A-Za-z0-9._-]+$")
 #: An npm install's command name, and the path of its file under the npm prefix once ``{cpu}`` is filled in.
@@ -280,7 +286,10 @@ class InstallSpec:
     installed binary lands relative to the install prefix (``binary_path``).
     The ``git`` kind adds the ``repository`` to clone and the ``ref`` to
     check out, and can add ``extras``, the optional dependency groups of the
-    Python package to install with it. The ``npm`` kind can add ``packages``, more npm packages as
+    Python package to install with it, and ``overrides``, PEP 440 dependency
+    overrides passed to ``uv pip install --override`` when building a container
+    bundle (for example to allow a wheel-bearing version on older ``manylinux``
+    platforms). The ``npm`` kind can add ``packages``, more npm packages as
     ``name@version`` that the agent's npm bundle for a task container holds,
     such as pi's MCP SDK. ``commands`` maps a command name to
     a file under the bundle's npm prefix, where ``{cpu}`` is the container's
@@ -298,6 +307,7 @@ class InstallSpec:
     packages: tuple[str, ...] = ()
     commands: Mapping[str, str] = field(default_factory=dict)
     extras: tuple[str, ...] = ()
+    overrides: tuple[str, ...] = ()
 
 
 def with_extras(requirement: str, extras: Sequence[str]) -> str:
@@ -444,6 +454,8 @@ class AdapterDescriptor:
     #: How a person's machine runs the agent with a snapshot over its own configuration; ``None`` when the adapter
     #: does not run on a person's machine.
     layer: AdapterLayer | None = None
+    #: The names of the changes that Reef makes to the model streams it relays to this agent (``STREAM_REWRITES``).
+    stream_rewrites: tuple[str, ...] = ()
     #: Commands the agent needs on its PATH in a Harbor trial, regardless of how the agent installs.
     deps: tuple[str, ...] = ()
 

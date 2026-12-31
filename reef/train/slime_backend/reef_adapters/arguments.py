@@ -76,6 +76,7 @@ class SlimeArguments(Namespace):
     # Megatron's --moe-router-enable-expert-bias: a training step can change the bias, also if it skips the optimizer.
     moe_router_enable_expert_bias: bool = False
     ckpt_step: int | None
+    reef_startup_scheduler_samples: int | None = None
     reef_executor_backend: str
     reef_train_executor_options: dict[str, object]
     # Slime's --train-env-vars: environment variables of the training workers, over the Ray cluster's.

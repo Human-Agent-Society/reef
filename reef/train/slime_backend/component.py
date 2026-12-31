@@ -1172,8 +1172,9 @@ class SlimeTrainingComponent(SlimeJobs):
         last time, if the job's result could not be written, or if another component waits for a driver. The last check
         comes before this component's next job, so a queue of jobs here does not keep the other component waiting.
 
-        The error of that write is raised and ends the job thread. A restart resumes the job from its checkpoints.
-        A closing component writes no result. ``close_resources`` then stops the driver and raises its error.
+        The error of that write is raised; the job thread of the base catches it and runs the job again after a short
+        delay, from its checkpoints. A closing component writes no result. ``close_resources`` then stops the driver
+        and raises its error.
         """
         is_recorded = False
         try:

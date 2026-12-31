@@ -21,8 +21,15 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.store import ScenarioSettings
-from reef.storage.sql.scenario.postgres import PostgresRecordDatabase, PostgresScenarioStorage
-from reef.storage.sql.setup import postgres_url
+from reef.storage.sql.coordination.database import PostgresCoordinationDatabase
+from reef.storage.sql.coordination.store import open_coordination
+from reef.storage.sql.data.store import PostgresDataStore
+from reef.storage.sql.scenario.postgres import (
+    PostgresRecordDatabase,
+    PostgresScenarioDatabase,
+    PostgresScenarioStorage,
+)
+from reef.storage.sql.setup import advisory_lock_key, advisory_lock_namespace_of, postgres_url
 
 
 MEMORY_ARTIFACTS = {
@@ -296,3 +303,78 @@ def test_close_drains_the_active_name_and_rejects_waiting_and_new_work(postgres_
             assert files.close_count == 0
         shutdown.result(timeout=60)
     assert files.close_count == 1
+
+
+def held_advisory_locks(connection: Connection) -> set[int]:
+    """The keys of the transaction locks that ``connection`` holds, as signed 64-bit numbers."""
+    rows = connection.execute(
+        text(
+            "SELECT classid::bigint, objid::bigint FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+        )
+    )
+    keys = {(high << 32) | low for high, low in rows}
+    return {key - 2**64 if key >= 2**63 else key for key in keys}
+
+
+def test_the_default_advisory_lock_keys_stay_those_of_earlier_releases():
+    """An old and a new process that share a schema must exclude each other during an upgrade."""
+    for names in (("reef-record-schema",), ("reef-record-generation", "math"), ("reef-data-use", "acme", "math")):
+        prefix, *parts = names
+        digest = hashlib.sha256(":".join((prefix, "reef_records", *parts)).encode()).digest()
+        namespace = advisory_lock_namespace_of("reef_records", None)
+        assert advisory_lock_key(prefix, *parts, namespace=namespace) == int.from_bytes(digest[:8], "big", signed=True)
+
+
+@pytest.mark.parametrize("namespace", ["", "  "])
+def test_an_empty_advisory_lock_namespace_is_refused(namespace):
+    with pytest.raises(ValueError, match="advisory_lock_namespace"):
+        advisory_lock_namespace_of("reef_records", namespace)
+
+
+def test_a_store_takes_its_locks_in_its_namespace(postgres_config, tmp_path):
+    url, schema = postgres_config
+    with closing(PostgresScenarioStorage(url, tmp_path, schema=schema, advisory_lock_namespace="worker-1")) as storage:
+        database, data = storage._database, storage.data
+        assert isinstance(data, PostgresDataStore)
+        with database.transaction() as connection:
+            database.lock_generation(connection, "math")
+            assert held_advisory_locks(connection) == {
+                advisory_lock_key("reef-record-generation", "math", namespace="worker-1")
+            }
+            with pytest.raises(ValueError, match="advisory_lock_namespace"):
+                PostgresScenarioDatabase(database, name="math", advisory_lock_namespace="worker-2")
+        assert data.engine is not None
+        with data.engine.begin() as connection:
+            data.lock_scenarios(connection, "acme", ["math"])
+            assert held_advisory_locks(connection) == {
+                advisory_lock_key("reef-data-use", "acme", "math", namespace="worker-1_data")
+            }
+
+
+def test_two_namespaces_do_not_wait_for_each_other(postgres_config):
+    url, schema = postgres_config
+    with (
+        closing(PostgresRecordDatabase(url, schema=schema, advisory_lock_namespace="worker-1")) as first,
+        closing(PostgresRecordDatabase(url, schema=schema, advisory_lock_namespace="worker-2")) as second,
+        first.transaction() as one,
+        second.transaction() as two,
+    ):
+        first.lock_generation(one, "math")
+        two.execute(text("SET LOCAL lock_timeout = '2s'"))
+        second.lock_generation(two, "math")
+
+
+def test_the_coordination_store_scopes_its_namespace(postgres_config, tmp_path):
+    url, schema = postgres_config
+    coordination = open_coordination(
+        "postgres",
+        agent_record_dir=str(tmp_path),
+        record_database_url=url,
+        record_database_schema=schema,
+        advisory_lock_namespace="worker-1",
+    )
+    try:
+        assert isinstance(coordination.database, PostgresCoordinationDatabase)
+        assert coordination.database.advisory_lock_namespace == "worker-1_coordination"
+    finally:
+        coordination.database.close()

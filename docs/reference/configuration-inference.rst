@@ -76,9 +76,10 @@ the section.
      - Runs the engines on other hosts (`Choose where the engines run`_).
    * - ``inference.max-loaded-adapters``
      - integer
-     - ``1``
+     - ``2``
      - The adapters that an engine keeps loaded. Set at least the number of training scenarios. One more lets a new
-       adapter load beside the served one, without a pause of generation.
+       adapter load beside the served one, without a pause of generation. A value above 1 is an engine setting: it
+       selects Reef's engines.
    * - ``inference.prefix-sharing``
      - boolean
      - ``false``

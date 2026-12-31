@@ -9,6 +9,7 @@ stream so clients see tokens as they are produced.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from typing import Any
 
@@ -26,6 +27,7 @@ from reef.inference.chat import (
     normalize_finish_reason,
     positive_max_tokens,
     requests_logprobs,
+    response_json_schema,
     stream_ids,
 )
 from reef.inference.chat_streaming import (
@@ -94,6 +96,9 @@ class SGLangGenerateClient(NativeGenerateClient):
                 sampling[key] = request[key]
         if "seed" in request:
             sampling["sampling_seed"] = request["seed"]
+        schema = response_json_schema(request)
+        if schema is not None:
+            sampling["json_schema"] = json.dumps(schema)
         for key, value in defaults.items():
             if key != "max_new_tokens":
                 sampling.setdefault(key, value)
@@ -593,7 +598,15 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
             # Streaming parsers are stateful. Parse the complete sample with a
             # fresh instance for the canonical response that the record keeps.
             response = await asyncio.to_thread(self.build_stream_response, call, captured)
-            provider_response, frames = self._finish_frames(call, relay, response, chat_id, message_id, created)
+            provider_response, frames = self._finish_frames(
+                call,
+                relay,
+                response,
+                chat_id,
+                message_id,
+                created,
+                engine_finish_reason=captured.finish_reason,
+            )
             stream.record_response = provider_response
             for frame in frames:
                 yield frame

@@ -138,12 +138,9 @@ def process_anchor_weights(checkpoint: str) -> StartingWeights:
 def anchor_checkpoint(args: Namespace) -> str:
     """The checkpoint of the anchor: the one that ``anchor-checkpoint`` names, else the first start of the scenario.
 
-    The first start holds the weights before any job, and every job's workers can load it. It is the reference
-    model (``--ref-load``) when the arguments name one, else the model of the scenario (``--hf-checkpoint``):
-    the same order as the first load of a Megatron Bridge start (``use_megatron_bridge_first_start_load``). A
-    process that runs one job outside a Reef service can set ``--hf-checkpoint`` to the start of that job, and it
-    then names the first start as the reference model. Empty, without any of the three: the anchor is the weights
-    that the worker starts with.
+    Use the reference model (``--ref-load``) when present. Otherwise use the model of the scenario
+    (``--hf-checkpoint``). A standalone job can load a trained actor and keep the original reference as its
+    anchor. Without a checkpoint for the anchor, copy the weights that the worker starts with.
     """
     return args.distill_anchor_checkpoint.strip() or args.ref_load or args.hf_checkpoint or ""
 
@@ -683,8 +680,8 @@ class BlockTopKDivergence(torch.autograd.Function):
         if tp_world > 1:
             dist.all_reduce(reduced, op=dist.ReduceOp.SUM, group=tp_group)
 
-        lse = row_max + reduced[:, -1].log()
-        student_at = reduced[:, :-1] - lse[:, None]
+        log_sum = reduced[:, -1].log()
+        student_at = reduced[:, :-1] - row_max[:, None] - log_sum[:, None]
         sampled_log_probs = student_at[:, -1].detach()
         if settings.divergence == "reverse" and settings.top_k_distribution == "renormalized":
             values = sampled_reverse_kl(
@@ -700,7 +697,9 @@ class BlockTopKDivergence(torch.autograd.Function):
                 jsd_beta=settings.jsd_beta,
                 distribution=settings.top_k_distribution,
             )
-        ctx.save_for_backward(logits, rows, lse, student_at, in_shard, local_ids, teacher_at_ids, teacher_at_sampled)
+        ctx.save_for_backward(
+            logits, rows, row_max, log_sum, student_at, in_shard, local_ids, teacher_at_ids, teacher_at_sampled
+        )
         ctx.temperature = temperature
         ctx.settings = settings
         ctx.block_size = block_size
@@ -716,7 +715,9 @@ class BlockTopKDivergence(torch.autograd.Function):
             (logits,) = ctx.saved_tensors
             return (torch.zeros_like(logits), None, None, None, None, None, None, None, None, None, None)
 
-        logits, rows, lse, student_at, in_shard, local_ids, teacher_at_ids, teacher_at_sampled = ctx.saved_tensors
+        logits, rows, row_max, log_sum, student_at, in_shard, local_ids, teacher_at_ids, teacher_at_sampled = (
+            ctx.saved_tensors
+        )
         device = logits.device
         flat = logits.reshape(-1, logits.size(-1))
         with torch.enable_grad():
@@ -752,7 +753,9 @@ class BlockTopKDivergence(torch.autograd.Function):
             block = flat[rows[positions]].to(ctx.block_dtype)
             if ctx.temperature != 1.0:
                 block = block / ctx.temperature
-            chunk_grad = -grad_sum[positions, None] * (block - lse[positions, None]).exp()
+            chunk_grad = (
+                -grad_sum[positions, None] * (block - row_max[positions, None] - log_sum[positions, None]).exp()
+            )
             masked_grad = torch.where(in_shard[positions], grad_at[positions], torch.zeros_like(grad_at[positions]))
             chunk_grad.scatter_add_(-1, local_ids[positions], masked_grad)
             flat_gradient[rows[positions]] = chunk_grad.to(gradient.dtype)

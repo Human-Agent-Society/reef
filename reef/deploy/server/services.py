@@ -59,6 +59,7 @@ from reef.deploy.server.startup_objects import (
     harness_components,
 )
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
+from reef.harness.adapters import adapter_stream_rewrites
 from reef.inference.api.app import add_inference_routes, deployment_replica
 from reef.inference.api.routed import ReplicaRecords, add_replica_routing
 from reef.inference.api.served_models import ServedModelsCache
@@ -177,7 +178,7 @@ class InferenceApp(ServiceApp):
                     runtime,
                     upstream_api_key=settings.upstream_api_key,
                     inference_timeout_s=settings.inference_timeout_s,
-                    for_codex=deployment_adapter(settings) == "codex",
+                    stream_rewrites=adapter_stream_rewrites(deployment_adapter(settings)),
                     connection_limit=settings.inference_connection_limit,
                     scenarios=scenarios,
                     named_models=NamedModels.from_config(
@@ -194,7 +195,7 @@ class InferenceApp(ServiceApp):
                     app,
                     settings,
                     ReplicaRecords(ServedModelsCache(coordination.served_models), storage, scenarios),
-                    for_codex=harness_adapter(live) == "codex",
+                    stream_rewrites=adapter_stream_rewrites(harness_adapter(live)),
                     environ=environ,
                 )
             if runtime is not None and runtime.serves_requests and backends is not None:

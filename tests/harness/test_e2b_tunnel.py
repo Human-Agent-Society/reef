@@ -472,7 +472,9 @@ def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content(drop_at:
 
 
 @pytest.mark.unit
-def test_a_reply_that_a_proxy_sends_on_with_its_length_reaches_the_process() -> None:
+def test_a_reply_that_a_proxy_sends_on_with_its_length_reaches_the_process(monkeypatch) -> None:
+    # Let the last idle GET finish during teardown, before another test captures stderr.
+    monkeypatch.setattr(relay_module, "POLL_SECONDS", 0.2)
     # A proxy that has the whole chunked reply before it sends the headers on can give it a Content-Length.
     relay = Relay("test-secret")
     relay_server = serve(relay.tunnel_handler())
@@ -501,7 +503,8 @@ def test_a_reply_that_a_proxy_sends_on_with_its_length_reaches_the_process() -> 
                 self.send_header("Content-Type", answer.getheader("Content-Type", ""))
                 self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            if data:  # A 204 has no body. The stopped pump can already have closed its poll.
+                self.wfile.write(data)
 
         def do_GET(self) -> None:
             self.send_on(b"")

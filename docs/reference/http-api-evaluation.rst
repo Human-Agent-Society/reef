@@ -346,15 +346,32 @@ package, inside the ZIP:
 .. container:: config
 
    ``deps`` : list : required
-       Distinct names of supported commands, for Linux x64 and arm64:
+       Distinct command names, for Linux x64 and arm64. A name is 1 to 64 characters of ``a-z``, ``0-9``, ``.``,
+       ``-`` and ``_``, and starts with a letter or a digit.
 
        - ``rg``: ripgrep from ``@vscode/ripgrep`` 1.18.0.
        - ``python3``: the standalone CPython 3.12 of ``python-build-standalone``. The agent gets it only when the image
          has no ``python3`` of version 3.7 or later, so an image keeps its own Python and packages.
+       - Any other name is an operator dependency. Reef first checks that the command in the image answers
+         ``--version``. Otherwise the worker needs a trusted Linux glibc archive for that CPU.
+
+For an operator dependency, the operator keeps a read-only archive directory in ``REEF_DEP_ARCHIVES`` (default
+``/opt/reef/archives``) with one ``index.json``:
+
+.. code:: json
+
+   {"nuclei": {"x64": "<sha256>", "arm64": "<sha256>"}}
+
+The value is the lowercase SHA-256 digest of the archive of that command for that CPU, and the archive is
+``<command>-<cpu>-<digest>.tar.gz`` in the same directory, where ``<cpu>`` is ``x64`` or ``arm64``. Each archive
+contains ``runtime/bin/<command>`` and its libraries. The command must work through a symlink and answer
+``--version`` with exit code 0. Only install archives from a trusted operator. Reef unpacks them as root in the
+sandbox. A missing index entry, a missing or damaged archive, or a command that does not start fails setup before
+the agent runs.
 
 - The file has at most 4 KiB and no other key.
 - The command is on the ``PATH`` of the agent. Services and verifiers keep their own ``PATH``.
-- The worker downloads the pinned build from ``registry.npmjs.org`` or ``github.com`` when its cache does not have it,
+- For rg and python3 the worker downloads the pinned build from ``registry.npmjs.org`` or ``github.com`` when its cache does not have it,
   checks the SHA-256, and uploads it through Harbor. The sandbox needs no network access for this step.
 - A stdio MCP server of a task whose command is ``python3`` needs no entry here. When the image has no such Python, Reef
   starts the server with the standalone one, which stays off the ``PATH`` of the agent.
@@ -761,8 +778,16 @@ Each rollout has:
    ``attempt_count``, ``stopped_attempt_count``, ``deferred_attempt_count`` : integer
        Its attempts, those that a stop ended, and those that found no sandbox capacity.
 
-   ``started_at``, ``ended_at`` : number or null
-       Unix seconds.
+   ``attempts`` : list
+       One entry per attempt from ``1`` to ``attempt_count`` (empty before the rollout starts or after the queue no
+       longer holds it). Each entry has ``attempt``, ``outcome`` (``running``, ``finished``, ``failed``, ``deferred``,
+       ``handed_back``, ``stopped``, ``lease_expired``, ``cancelled`` or ``unknown`` for an unrecorded attempt from an
+       older Reef), ``error``, ``cause``, ``score``, ``trial_exception``, ``started_at`` and ``ended_at``. Unless
+       ``calls=false``, each entry also includes ``calls`` and ``verifier_calls`` for that attempt.
+
+   ``started_at``, ``attempt_started_at``, ``ended_at`` : number or null
+       Unix seconds. ``started_at`` is when the first non-given-back attempt started (null while only deferred or
+       stopped attempts have run); ``attempt_started_at`` is when attempt ``attempt_count`` was taken.
 
    ``score`` : number, string or null
        Null until it ends; ``"failed"`` when the scoring failed.
@@ -821,7 +846,12 @@ Each total of calls is ``{count, failed, prompt_tokens, completion_tokens}``, or
       {"scenario": "my-agent", "evaluation_id": "9f86d081884c4d659a2feaa0c55ad015",
        "rollouts": [
          {"task": "sum-391", "task_index": 0, "repeat": 0, "state": "finished", "attempt_count": 1,
-          "stopped_attempt_count": 0, "deferred_attempt_count": 0, "started_at": 1767000010.0, "ended_at": 1767000350.0,
+          "stopped_attempt_count": 0, "deferred_attempt_count": 0,
+          "attempts": [{"attempt": 1, "outcome": "finished", "error": null, "cause": null, "score": 1.0,
+                        "trial_exception": null, "started_at": 1767000010.0, "ended_at": 1767000350.0,
+                        "calls": {"count": 14, "failed": 0, "prompt_tokens": 81240, "completion_tokens": 5312},
+                        "verifier_calls": null}],
+          "started_at": 1767000010.0, "attempt_started_at": 1767000010.0, "ended_at": 1767000350.0,
           "score": 1.0, "outcome": "scored", "rewards": {"reward": 1.0}, "error": null, "cause": null,
           "trial_exception": null, "truncated_calls": 0,
           "latest_calls": {"count": 14, "failed": 0, "prompt_tokens": 81240, "completion_tokens": 5312},
@@ -1300,6 +1330,11 @@ Retry failed rollouts
 
 Runs the rollouts that failed without a score again. Earlier calls and attempt counts stay. When the evaluation ends,
 the activation rule of the scenario applies.
+
+A retry uses the pinned task files when the evaluation recorded their digest. Otherwise it uses the current
+task by name. If the deployment manages retention and archived the task on this scenario's ``eval`` split, the
+retry can read the version at archival. That version can differ from the first attempt's files. The task stays
+out of new evaluations and training.
 
 **Request:** JSON body, which you can leave out:
 

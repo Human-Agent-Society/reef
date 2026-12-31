@@ -261,9 +261,10 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
         owner = request.match_info["owner"]
 
         def create() -> dict[str, Any]:
+            # str.splitlines also splits on U+2028 and similar separators, which JSON leaves unescaped in strings.
             documents = [
                 (item_id, document)
-                for item_id, document, characters in jsonl_trajectories([("the body", text.splitlines())])
+                for item_id, document, characters in jsonl_trajectories([("the body", text.split("\n"))])
             ]
             return create_trajectory_items(data, owner, documents, metadata, set_instances=set_instances)
 
@@ -446,10 +447,16 @@ def register_one_item_routes(app: web.Application, data: DataAccess) -> None:
             url, expires_at = signed_download_url(request, download_seconds(request))
             return web.json_response({"url": url, "expires_at": expires_at})
         owner, item_id = request.match_info["owner"], request.match_info["item_id"]
-        return await archive_response(request, lambda work: item_archive(data, owner, item_id, work))
+        return await archive_response(request, lambda work: item_archive(data, owner, item_id, work, reference=True))
 
     async def read(request: web.Request) -> web.Response:
-        item = await asyncio.to_thread(read_item, data, request.match_info["owner"], request.match_info["item_id"])
+        item = await asyncio.to_thread(
+            read_item,
+            data,
+            request.match_info["owner"],
+            request.match_info["item_id"],
+            reference=request.query.get("reference") == "1",
+        )
         return web.json_response(item)
 
     async def delete(request: web.Request) -> web.Response:

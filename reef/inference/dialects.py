@@ -29,6 +29,7 @@ import httpx
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
+from reef.core.trajectory.streams import without_partial_tool_calls
 from reef.inference.anthropic import strip_billing_header_blocks
 from reef.inference.chat_streaming import sse_failure, sse_frame
 from reef.inference.contracts import InferenceHandler
@@ -95,6 +96,8 @@ RESPONSES_SERVICE_FIELDS = frozenset(
 )
 #: The fields of the Responses API that need state or work of the provider.
 RESPONSES_REFUSED = frozenset({"background", "conversation", "previous_response_id", "prompt"})
+#: The types of ``text.format`` that LiteLLM gives to Chat Completions, or that ask for plain text.
+RESPONSES_TEXT_FORMATS = ("text", "json_object", "json_schema")
 RESPONSES_ITEMS = frozenset(
     {
         "additional_tools",
@@ -426,7 +429,7 @@ class ChatExchange(httpx.AsyncBaseTransport):
             self.answered = True
             if not isinstance(answer, InferenceStream):
                 self.completion = answer
-                return httpx.Response(200, json=stopped(self.completion), request=request)
+                return httpx.Response(200, json=for_litellm(self.completion), request=request)
             self.stream = answer
             headers = {name.lower(): value.lower() for name, value in self.stream.headers.items()}
             if "text/event-stream" not in headers.get("content-type", "") or "content-encoding" in headers:
@@ -609,6 +612,25 @@ def stopped(completion: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def for_litellm(completion: Mapping[str, Any]) -> dict[str, Any]:
+    """The backend's buffered ``completion`` as LiteLLM reads it: an engine abort renamed to ``stop``, and a reply that
+    the token limit cut without the tool calls whose arguments did not arrive in full.
+
+    LiteLLM parses the arguments of each tool call of a buffered reply and raises for text that is not JSON. A reply
+    that the token limit cut has such a call, and the raise would hide the reply's text, its usage and its
+    ``max_tokens`` stop reason behind a 502. A reply that ended normally keeps its calls, so that arguments that are
+    not JSON there stay the unusable answer that the call reports. ``completion`` itself keeps the whole reply."""
+    reply = stopped(completion)
+    return {**reply, "choices": [choice_for_litellm(choice) for choice in reply["choices"]]}
+
+
+def choice_for_litellm(choice: Mapping[str, Any]) -> Mapping[str, Any]:
+    """``choice`` with only the tool calls that arrived in full when the token limit cut it."""
+    if choice.get("finish_reason") != "length":
+        return choice
+    return without_partial_tool_calls({"choices": [choice]})["choices"][0]
+
+
 def requested_tokens(chat: Mapping[str, Any]) -> dict[str, Any]:
     """The fields of Reef's extension of the Messages API (``reef.inference.anthropic``) that ``chat`` holds: the log
     probabilities and the token IDs that the client asked for."""
@@ -734,6 +756,17 @@ class ResponsesCall(ConvertedCall):
         reasoning = payload.get("reasoning")
         if reasoning is not None and not isinstance(reasoning, Mapping):
             raise refused("reasoning must be an object")
+        text = payload.get("text")
+        if text is not None and not isinstance(text, Mapping):
+            raise refused("text must be an object")
+        shape = (text or {}).get("format")
+        if shape is not None:
+            # LiteLLM drops a type that it does not know and replaces a missing schema by {}: the reply would be free
+            # text that the client takes for the format it asked for.
+            if not isinstance(shape, Mapping) or shape.get("type") not in RESPONSES_TEXT_FORMATS:
+                raise refused(f"text.format must have one of the types {', '.join(RESPONSES_TEXT_FORMATS)}")
+            if shape["type"] == "json_schema" and not isinstance(shape.get("schema"), Mapping):
+                raise refused("text.format of type json_schema needs a schema object")
 
     def extensions(self) -> dict[str, Any]:
         known = RESPONSES_CONVERTED | RESPONSES_SERVICE_FIELDS | RESPONSES_REFUSED

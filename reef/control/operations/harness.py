@@ -205,10 +205,8 @@ def harness_import(
         )
     finally:
         artifact.discard()
-    with locked_file_scenario(dispatcher, scenario_name) as scenario:
-        _, selected = scenario.resolve_artifact(published.artifact_id, published.component)
-        manifest = harness_manifest_for_artifact(scenario, selected, source=True)
-    return HarnessImportAnswer(manifest["artifact_id"], parent_artifact_id, True, merged, paths, imported.ignored)
+    # Nothing can fail between the commit and the answer: a caller that retries on an error would sync twice.
+    return HarnessImportAnswer(published.artifact_id, parent_artifact_id, True, merged, paths, imported.ignored)
 
 
 def harness_artifacts(dispatcher: Dispatcher, scenario_name: str) -> dict[str, Any]:

@@ -34,15 +34,15 @@ class StreamRelay:
     """The relay of an engine's streams to the clients of one inference replica.
 
     Values: ``records`` appends the record of a stream. ``timeout_seconds`` is the positive time that a stream has,
-    from the call to the engine to its last chunk. ``for_codex`` is whether SSE streams are rewritten for a Codex
-    client.
+    from the call to the engine to its last chunk. ``stream_rewrites`` are the names of the
+    changes to its SSE streams (``run.stream_rewrites`` of the adapter).
 
     Purpose: ``InferenceReplica`` makes one and gives each streaming call of a row to ``relay_stream``.
     """
 
     records: CallRecords
     timeout_seconds: float
-    for_codex: bool
+    stream_rewrites: tuple[str, ...]
 
     async def relay_stream(
         self,
@@ -114,7 +114,7 @@ class StreamRelay:
             response = web.StreamResponse(status=upstream.status, headers=headers)
             await response.prepare(request)
             relay = (
-                SSERelay(path, response, for_codex=self.for_codex, captured_stream=captured_stream)
+                SSERelay(path, response, stream_rewrites=self.stream_rewrites, captured_stream=captured_stream)
                 if "text/event-stream" in content_type.lower()
                 else None
             )

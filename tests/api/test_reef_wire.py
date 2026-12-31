@@ -60,6 +60,7 @@ def test_report_payload_round_trips(body: dict, stored: dict | None) -> None:
         ({"score": "high"}, "score must be a number"),
         ({"score": float("nan")}, "score must be finite"),
         ({"score": float("-inf")}, "score must be finite"),
+        ({"score": 10**400}, "score must be finite"),
         ({"feedback": ["not", "valid"]}, "feedback must be a string or an object"),
         ({"feedback": 42}, "feedback must be a string or an object"),
     ],
@@ -121,3 +122,14 @@ def test_parse_content_length_rejects_duplicate_headers(parser) -> None:
         parser(message)
     with pytest.raises(ValueError, match="multiple Content-Length"):
         parser({"Content-Length": "2", "content-length": "2"})
+
+
+def test_only_the_header_sets_the_recorded_session_digest() -> None:
+    body = {"metadata": {"session_key_sha256": "forged", "tags": {"trajectory-scope": "fake"}}}
+    headers = {"x-reef-scenario": "a", "x-reef-tag-trajectory-scope": "verified"}
+    parsed = parse_request_headers(headers, RequestType.INFERENCE)
+    assert with_request_tags(body, parsed) == {"metadata": {"tags": {"trajectory-scope": "verified"}}}
+    assert with_request_tags(body, RequestHeaders("a", RequestType.INFERENCE)) == {
+        "metadata": {"tags": {"trajectory-scope": "fake"}}
+    }
+    assert body["metadata"]["session_key_sha256"] == "forged"

@@ -37,9 +37,9 @@ from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.run import TaskResult, TaskRunError, run_task
 from reef.harness.runs.trajectory import (
     TrajectoryError,
-    agent_work,
     failed_trial_error,
     final_assistant_text,
+    reader_for,
     root_header,
     stage_path,
 )
@@ -150,7 +150,8 @@ class TaskEvaluationWorker:
     def score_result(self, result: TaskResult, task: str, models: ModelBindings) -> ScoredRun:
         """The score and the observations of a run that completed."""
         residue = len(result.residue)
-        agents = agent_work(result.trajectory)
+        # The run's own format: another format's lines can look alike (a pi session also starts with a session line).
+        agents = reader_for(self.descriptor.trajectory_format).agent_work(result.trajectory)
         path = stage_path(result.trajectory)
         if residue and self.forbid_residue:
             cause = f"{residue} file(s) outside the cleanup whitelist: {result.residue[0]}"
@@ -352,6 +353,18 @@ class EvaluationWorkerPool:
                 self.executor.shutdown()
                 raise
             return BatchRuns(len(pending), finished, first_error)
+
+    def can_run(self) -> bool:
+        """Whether the pool can still run work: it is not closed, and its executor has no failure.
+
+        The pool never restarts a failed worker, so its owner replaces it: ``HarnessTrainingComponent.backend_for``
+        builds a new backend, with a new pool, for the next job.
+        """
+        with self.lock:
+            if self.closed:
+                return False
+            executor = self.executor
+            return executor is None or executor.failure is None
 
     def close(self) -> None:
         with self.lock:

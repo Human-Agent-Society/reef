@@ -10,6 +10,7 @@ from tests.support.tokenizers import TemplateTokenizer
 
 from reef.core.errors import UpstreamStatusError
 from reef.core.reasoning import ClosingTagWarning
+from reef.core.trajectory.rendering import normalize_messages_for_template
 from reef.inference.tinker import chat_stream
 from reef.integration.tinker.sampling import (
     DEFAULT_MAX_TOKENS,
@@ -750,6 +751,27 @@ def test_a_client_can_send_back_an_answer_with_its_reasoning_content():
     assert again["training"]["request_messages"][1] == answer
     with pytest.raises(UpstreamStatusError, match="system/user/assistant messages"):
         chat(sampler, messages=[{"role": "user", "content": "go", "reasoning_content": "plan"}])
+
+
+@pytest.mark.unit
+def test_the_sampled_prompt_folds_the_leading_system_messages_as_training_does():
+    rendered = []
+
+    class RenderedMessages(TextSampler):
+        def render(self, messages, *, template_kwargs):
+            rendered.append(messages)
+            return super().render(messages, template_kwargs=template_kwargs)
+
+    sent = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "system", "content": "Answer in French."},
+        {"role": "user", "content": "go"},
+    ]
+    answer = chat(RenderedMessages([1, 2], [12], window=4096), messages=sent)
+    assert rendered == [normalize_messages_for_template(sent)]
+    assert rendered[0][0]["content"] == "Be brief.\n\nAnswer in French."
+    # The capture keeps the messages as the client sent them.
+    assert answer["training"]["request_messages"] == sent
 
 
 class TemplateSampler(TinkerSampler):

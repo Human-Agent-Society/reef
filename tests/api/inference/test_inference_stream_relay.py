@@ -30,6 +30,7 @@ from reef.artifact.artifact import Artifact
 from reef.core.http.wire import parse_request_headers
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
+from reef.harness.adapters import get_adapter
 from reef.inference.api.row_selection import RowSelection
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
@@ -141,7 +142,11 @@ def relay_stores(tmp_path: Path) -> Iterator[tuple[Coordination, SQLiteScenarioS
 
 
 def relay_client(
-    coordination: Coordination, storage: SQLiteScenarioStorage, handler: InferenceHandler, *, for_codex: bool = False
+    coordination: Coordination,
+    storage: SQLiteScenarioStorage,
+    handler: InferenceHandler,
+    *,
+    stream_rewrites: tuple[str, ...] = (),
 ) -> TestClient:
     number = coordination.control_lease.acquire("control-1").number
     coordination.served_models.write(
@@ -149,7 +154,9 @@ def relay_client(
         ServedArtifact("artifact-1", "http://engine.invalid", "anthropic/claude"),
         control_lease_number=number,
     )
-    app = build_inference_app(coordination, storage, FixedEngineClients(handler), tokens=None, for_codex=for_codex)
+    app = build_inference_app(
+        coordination, storage, FixedEngineClients(handler), tokens=None, stream_rewrites=stream_rewrites
+    )
     return TestClient(TestServer(app))
 
 
@@ -179,7 +186,9 @@ def test_codex_deployment_reads_web_search_call_and_reef_keeps_the_raw_item(
 ) -> None:
     async def run() -> None:
         coordination, storage = relay_stores
-        client = relay_client(coordination, storage, ScriptedStreamHandler(), for_codex=True)
+        client = relay_client(
+            coordination, storage, ScriptedStreamHandler(), stream_rewrites=get_adapter("codex").stream_rewrites
+        )
         async with client:
             response = await _post_codex_stream(client)
             assert response.status == 200
@@ -210,7 +219,7 @@ def test_codex_deployment_reads_web_search_call_and_reef_keeps_the_raw_item(
 def test_non_codex_deployment_reads_the_raw_item(relay_stores: tuple[Coordination, SQLiteScenarioStorage]) -> None:
     async def run() -> None:
         coordination, storage = relay_stores
-        client = relay_client(coordination, storage, ScriptedStreamHandler(), for_codex=False)
+        client = relay_client(coordination, storage, ScriptedStreamHandler(), stream_rewrites=())
         async with client:
             response = await _post_codex_stream(client)
             assert response.status == 200

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -108,6 +109,7 @@ async def ask(
     write: bool = True,
     stream: bool = False,
     engines: EngineClients | None = None,
+    session: str = "",
 ) -> tuple[int, dict[str, Any], str, Any]:
     """Send one chat request and return the status, the headers, the text and the record store. ``engine`` answers
     it, or nothing at ``engine_url``. ``write`` False writes no served model. ``engines`` gives the handler of the
@@ -124,13 +126,14 @@ async def ask(
         app = build_inference_app(coordination, storage, engines if engines is not None else Engines(), tokens=TOKEN)
         async with TestClient(TestServer(app)) as client:
             body = {"model": "any", "messages": [{"role": "user"}], "stream": stream}
-            response = await client.post("/v1/chat/completions", headers=HEADERS, json=body)
+            headers = {**HEADERS, "x-reef-session-key": session} if session else HEADERS
+            response = await client.post("/v1/chat/completions", headers=headers, json=body)
             return response.status, dict(response.headers), await response.text(), store.records
 
 
 @pytest.mark.unit
 def test_a_request_goes_to_the_served_artifact_and_its_record_joins_the_record_store(tmp_path: Path) -> None:
-    status, headers, _, records = asyncio.run(ask(tmp_path, engine_app()))
+    status, headers, _, records = asyncio.run(ask(tmp_path, engine_app(), session="private-key"))
     assert status == 200
     assert headers[ARTIFACT_HEADER] == "artifact-1"
     (item,) = inference_records(records)
@@ -138,6 +141,8 @@ def test_a_request_goes_to_the_served_artifact_and_its_record_joins_the_record_s
     assert item.artifact_id == "artifact-1"
     assert item.payload["metadata"]["tags"] == {"session": "s1"}
     assert item.payload["response"]["model"] == "math-v1"
+    assert item.payload["metadata"]["session_key_sha256"] == hashlib.sha256(b"private-key").hexdigest()
+    assert "private-key" not in str(item.payload)
 
 
 @pytest.mark.unit
@@ -1187,7 +1192,7 @@ def test_a_deployment_replica_waits_the_runtimes_timeout_and_its_proxies_send_th
                 runtime,
                 upstream_api_key="upstream-key",
                 inference_timeout_s=12.0,
-                for_codex=False,
+                stream_rewrites=(),
             )
             engines = replica.engines
             assert isinstance(engines, DeploymentEngineClients)
@@ -1507,7 +1512,8 @@ def test_a_complete_stream_that_no_relay_reads_keeps_its_text_in_the_record(tmp_
 
     engine = web.Application()
     engine.router.add_post("/v1/chat/completions", plain_sse)
-    status, _, text, records = asyncio.run(ask(tmp_path, engine, stream=True))
+    status, _, text, records = asyncio.run(ask(tmp_path, engine, stream=True, session="stream-key"))
     assert status == 200 and "[DONE]" in text
     (item,) = inference_records(records)
     assert item.payload["response"]["message"] == {"role": "assistant", "content": "The answer."}
+    assert item.payload["metadata"]["session_key_sha256"] == hashlib.sha256(b"stream-key").hexdigest()

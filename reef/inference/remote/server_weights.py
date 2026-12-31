@@ -31,7 +31,8 @@ class StreamQueueReader(io.RawIOBase):
     Values: ``chunks`` holds up to ``UPLOAD_QUEUE_CHUNKS`` non-empty ``bytes`` chunks or ``None`` for EOF.
     ``loop`` and ``space_event`` signal the async producer when the reader frees queue capacity or exits.
     ``closed_event`` unblocks ``read()`` on abort or cancellation. ``stream_error`` stores an upload failure
-    reported by the producer under ``lock``. ``remainder`` holds unread bytes from the last popped chunk.
+    reported by the producer under ``lock``. ``remainder`` holds a ``memoryview`` over unread bytes from the last
+    popped chunk so small ``tarfile`` reads do not copy the remaining tail on every call.
     ``ended`` becomes True when ``read()`` takes the EOF marker; each later read then returns ``b""`` at once.
     Purpose: ``RemoteInferenceWeights.load_weights`` passes incoming bytes straight to
     ``tarfile.open(..., mode="r|*")`` without writing a temporary ``.tar`` file on disk.
@@ -44,7 +45,7 @@ class StreamQueueReader(io.RawIOBase):
         self.closed_event = threading.Event()
         self.lock = threading.Lock()
         self.stream_error: BaseException | None = None
-        self.remainder = b""
+        self.remainder = memoryview(b"")
         self.ended = False
 
     def readable(self) -> bool:
@@ -59,10 +60,10 @@ class StreamQueueReader(io.RawIOBase):
             return b""
         if self.remainder:
             if size is None or size < 0 or len(self.remainder) <= size:
-                data = self.remainder
-                self.remainder = b""
+                data = self.remainder.tobytes()
+                self.remainder = memoryview(b"")
                 return data
-            data = self.remainder[:size]
+            data = self.remainder[:size].tobytes()
             self.remainder = self.remainder[size:]
             return data
         while True:
@@ -88,8 +89,9 @@ class StreamQueueReader(io.RawIOBase):
                 return b""
             if size is None or size < 0 or len(item) <= size:
                 return item
-            self.remainder = item[size:]
-            return item[:size]
+            view = memoryview(item)
+            self.remainder = view[size:]
+            return view[:size].tobytes()
 
     def abort(self, error: BaseException | None = None) -> None:
         if error is not None:
@@ -116,7 +118,7 @@ def unpack_archive(archive: StreamQueueReader, directory: Path) -> None:
         if not data:
             break
         head += data
-    archive.remainder = head + archive.remainder
+    archive.remainder = memoryview(head + archive.remainder if archive.remainder else head)
     with tarfile.open(fileobj=archive, mode="r|*") as tar:
         tar.extractall(directory, filter="data")
 

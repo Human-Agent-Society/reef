@@ -232,7 +232,7 @@ class EvaluationCallReads:
             return None
         data, owner = place
         record_id = evaluation_call_id(evaluation_id, task_index, repeat, attempt, index, caller)
-        item = data.read(owner, f"{scenario}/{record_id}")
+        item = data.read_reference(owner, f"{scenario}/{record_id}")
         if item is None or item.kind != "record" or record_source(item.metadata) != "evaluation":
             return None
         return stored_evaluation_call(item).to_json()

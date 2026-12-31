@@ -23,7 +23,7 @@ from reef.core.trajectory.index import RecordLink
 from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
 from reef.core.work.jobs import JobLoader, JobPayload, JobRequestSummary, JobSource
 from reef.storage.data.call_totals import EvaluationCallTotalStore
-from reef.storage.data.deleted_items import DeletedItems
+from reef.storage.data.deleted_items import DeletedItems, ItemLifecycle
 from reef.storage.data.item_kinds import TASK_PARTITION_PREFIX, TaskFilesReference, copied_record, task_partition
 from reef.storage.data.item_uses import ItemUses
 from reef.storage.data.items import (
@@ -113,6 +113,7 @@ __all__ = [
     "ItemConflictError",
     "ItemFilter",
     "ItemGroup",
+    "ItemLifecycle",
     "ItemNotFoundError",
     "ItemUse",
     "ItemUses",

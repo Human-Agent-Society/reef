@@ -5,7 +5,8 @@ write some answers with leading zeros, such as ``033``. So that rule refuses a c
 ``### 0335``. This verifier compares the integers instead.
 
 The reply comes from the ATIF trajectory that Reef's harness agents leave in ``/logs/agent``. A run that left none
-scores 0, and so does one whose command failed: Reef leaves its exit code in ``command.json`` beside the trajectory.
+scores 0, and so does one whose command failed or did not end: Reef leaves the exit code of each command that ended in
+``command.json`` beside the trajectory.
 """
 
 import json
@@ -52,7 +53,7 @@ def reward_of(logs: Path, answer: str) -> int:
     if expected is None:
         raise ValueError(f"the expected answer {answer!r} is no integer after ###")
     command = logs / "command.json"
-    if command.is_file() and json.loads(command.read_text(encoding="utf-8"))["exit_code"] != 0:
+    if not command.is_file() or json.loads(command.read_text(encoding="utf-8"))["exit_code"] != 0:
         return 0
     return int(integer_answer(last_reply(logs)) == expected)
 

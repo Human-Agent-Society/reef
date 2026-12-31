@@ -101,8 +101,8 @@ class InferenceSection:
 
     Values: matches the 23 ``inference.*`` fields of ``ServiceSettings`` plus
     ``inference_runtime``. ``inference_connection_limit`` is None or a positive
-    integer (not bool). ``inference_max_loaded_adapters`` is a positive integer
-    (not bool). ``inference_prefix_sharing`` is None or bool. ``inference_serving``
+    integer (not bool). ``inference_max_loaded_adapters`` is None or a positive
+    integer (not bool). ``inference_prefix_sharing`` is None or bool. ``inference_serving``
     is None or a non-empty string. ``inference_serving_config`` is a mapping.
     Purpose: ``ServiceSettings.inference`` constructs and validates this view, and
     ``ServiceSettings.from_sections`` reads it.
@@ -117,7 +117,7 @@ class InferenceSection:
     inference_remote: Mapping[str, Any] = field(default_factory=dict)
     inference_serving: str | None = None
     inference_serving_config: Mapping[str, Any] = field(default_factory=dict)
-    inference_max_loaded_adapters: int = 1
+    inference_max_loaded_adapters: int | None = None
     inference_prefix_sharing: bool | None = None
     upstream_url: str | None = None
     upstream_api_key: str | None = None
@@ -140,7 +140,7 @@ class InferenceSection:
         ):
             raise ValueError("inference.connection-limit must be a positive integer")
         adapters = self.inference_max_loaded_adapters
-        if isinstance(adapters, bool) or not isinstance(adapters, int) or adapters <= 0:
+        if adapters is not None and (isinstance(adapters, bool) or not isinstance(adapters, int) or adapters <= 0):
             raise ValueError("inference.max-loaded-adapters must be a positive int")
         if self.inference_prefix_sharing is not None and not isinstance(self.inference_prefix_sharing, bool):
             raise ValueError("inference.prefix-sharing must be true or false")

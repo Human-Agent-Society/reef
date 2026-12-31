@@ -192,6 +192,29 @@ def test_the_reading_of_a_long_dockerfile_takes_little_time(files: dict[str, str
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("section", "path"),
+    [
+        ("environment", "docker-compose.yaml"),
+        ("environment", "Docker-Compose.yaml"),
+        ("tests", "docker-compose.yaml"),
+        ("tests", "DOCKER-COMPOSE.YAML"),
+    ],
+)
+def test_a_compose_file_is_refused(section: str, path: str) -> None:
+    document = {**DOCUMENT, "environment": dict(DOCUMENT["environment"]), "tests": dict(DOCUMENT["tests"])}
+    document[section][path] = "services:\n  main:\n    platform: linux/amd64\n"
+    with pytest.raises(admission.AdmissionError, match=r"must not hold a docker-compose\.yaml"):
+        admission.task_files(document)
+
+
+@pytest.mark.unit
+def test_a_compose_file_below_a_directory_is_kept() -> None:
+    # Only the file Harbor gives to Docker Compose, directly under environment/ or tests/, is refused.
+    assert refusal_of({"Dockerfile": TMUX, "conf/docker-compose.yaml": "services: {}\n"}) == ""
+
+
+@pytest.mark.unit
 def test_the_readers_have_the_same_limits(spade: ModuleType) -> None:
     for name in ("MAX_WILDCARD_SOURCES", "MAX_WILDCARD_CHARS", "COPY_FLAGS", "ESCAPE_DIRECTIVE", "HEREDOC_PATTERN"):
         assert getattr(admission, name) == getattr(spade, name), name

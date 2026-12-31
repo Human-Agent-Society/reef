@@ -12,7 +12,6 @@ of a SQLite database, or for a row that a numbered write holds in PostgreSQL.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import time
 from abc import abstractmethod
@@ -38,7 +37,13 @@ from reef.storage.sql.coordination.schema import (
     backlog_view_query,
     coordination_tables,
 )
-from reef.storage.sql.setup import configure_sqlite_wal, postgres_url, validate_postgres_schema
+from reef.storage.sql.setup import (
+    advisory_lock_key,
+    advisory_lock_namespace_of,
+    configure_sqlite_wal,
+    postgres_url,
+    validate_postgres_schema,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -351,10 +356,14 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
     (``current_time``). ``clock_engine`` gives the connection of each sample after the first: a new one, outside the pool
     of ``engine``. ``clock_lock`` is held while a thread takes a sample, so at most one runs. ``next_sample_at`` is the
     earliest time of this process's monotonic clock for the next sample, ``SAMPLE_RETRY_SECONDS`` after the last attempt.
+    ``advisory_lock_namespace`` scopes the advisory lock keys (``advisory_lock_namespace_of``).
     """
 
-    def __init__(self, database_url: str, *, schema: str = "reef_coordination") -> None:
+    def __init__(
+        self, database_url: str, *, schema: str = "reef_coordination", advisory_lock_namespace: str | None = None
+    ) -> None:
         validate_postgres_schema(schema)
+        self.advisory_lock_namespace = advisory_lock_namespace_of(schema, advisory_lock_namespace)
         self.clock = HostClock()
         self.clock_lock = Lock()
         self.next_sample_at = 0.0
@@ -367,9 +376,7 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
             self.clock_engine = create_engine(postgres_url(database_url), poolclass=NullPool, hide_parameters=True)
         except ModuleNotFoundError:
             raise ReefError("the PostgreSQL coordination database requires the reef-infra[postgres] extra") from None
-        key = int.from_bytes(
-            hashlib.sha256(f"reef-coordination-schema:{schema}".encode()).digest()[:8], "big", signed=True
-        )
+        key = advisory_lock_key("reef-coordination-schema", namespace=self.advisory_lock_namespace)
         try:
             with self.engine.begin() as connection:
                 # Serialize the check-then-create of the schema across services that start together.

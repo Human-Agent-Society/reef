@@ -178,13 +178,13 @@ class ServiceSettings:
             public_path=("inference", "serving_config"),
         ),
     )
-    inference_max_loaded_adapters: int = config_option(
-        1,
+    inference_max_loaded_adapters: int | None = config_option(
+        None,
         public_path=("inference", "max_loaded_adapters"),
         help=(
             "Adapters the serving engines keep resident when the snapshots are PEFT adapters. Set at "
             "least the number of training scenarios; one more lets a new adapter load beside the "
-            "served one, without a pause of generation."
+            "served one, without a pause of generation. Default: 2."
         ),
     )
     inference_prefix_sharing: bool | None = config_option(

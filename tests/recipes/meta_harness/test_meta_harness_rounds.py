@@ -1139,3 +1139,11 @@ def test_a_round_without_the_url_of_the_models_says_what_is_missing(monkeypatch)
     models = source_module("models")
     with pytest.raises(models.SettingsError, match=r"'proposer' names a model of inference\.models"):
         models.Model("round-token", "proposer", 1.0)
+
+
+@pytest.mark.integration
+def test_an_object_in_the_reasoning_is_no_part_of_the_proposal(rounds: Callable[..., MetaHarnessRounds]) -> None:
+    search = rounds(iterations=1)
+    reasoning = 'The config is {"tools": []}, so I only change the rules.'
+    search.finished(f"<think>\n{reasoning}\n</think>\n\n{proposal_reply(SEED, tree(4))}")
+    assert search.state()["attempts"] == [] and search.serving() == tree(4)
