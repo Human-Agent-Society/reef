@@ -84,6 +84,8 @@ CHUNK_BYTES = 1024 * 1024
 MAX_CREATE_BYTES = 10 * 1024 * 1024
 #: A strong quoted validator binding a stored set incarnation ID and positive integer revision.
 VALIDATOR_ETAG_PATTERN = re.compile(r'"([^":]+):([1-9][0-9]*)"')
+#: A strong quoted validator holding a single hold generation token.
+GENERATION_ETAG_PATTERN = re.compile(r'"([^"]+)"')
 
 
 def parse_if_match_validator(header: str | None) -> tuple[str, int] | None:
@@ -99,6 +101,19 @@ def parse_if_match_validator(header: str | None) -> tuple[str, int] | None:
     if match is None or not INSTANCE_ID_PATTERN.fullmatch(match.group(1)):
         raise ValueError('If-Match must be a single strong quoted "<instance_id>:<revision>" validator')
     return match.group(1), int(match.group(2))
+
+
+def parse_if_match_generation(header: str | None) -> str | None:
+    """Parse an ``If-Match`` header holding one strong quoted ``"<generation>"`` validator.
+
+    Return None when ``header`` is None, or the generation string when it matches ``INSTANCE_ID_PATTERN``. Raise
+    ``ValueError`` for weak tags, unquoted values, empty strings, wildcards, or multiple tokens."""
+    if header is None:
+        return None
+    match = GENERATION_ETAG_PATTERN.fullmatch(header.strip())
+    if match is None or not INSTANCE_ID_PATTERN.fullmatch(match.group(1)):
+        raise ValueError('If-Match must be a single strong quoted "<generation>" validator')
+    return match.group(1)
 
 
 def query_int(request: web.Request, name: str, default: int) -> int:
@@ -550,9 +565,16 @@ def register_hold_routes(app: web.Application, data: DataAccess) -> None:
         )
         if request.method == "PUT":
             body = await read_object(request)
-            return web.json_response(await asyncio.to_thread(hold_set, data, *names, body))
+            result, etag = await asyncio.to_thread(hold_set, data, *names, body)
+            return web.json_response(result, headers=None if etag is None else {"ETag": etag})
+        if_match_headers = request.headers.getall("If-Match", ())
+        if len(if_match_headers) > 1:
+            raise ValueError('If-Match must be a single strong quoted "<generation>" validator')
+        expected_generation = parse_if_match_generation(if_match_headers[0] if if_match_headers else None)
         split = request.query.get("split")
-        return web.json_response(await asyncio.to_thread(release_set, data, *names, split))
+        return web.json_response(
+            await asyncio.to_thread(release_set, data, *names, split, expected_generation=expected_generation)
+        )
 
     async def set_holds(request: web.Request) -> web.Response:
         """The holds of one set or collection by the scenarios of the owner, from the query ``kind`` and ``name``."""

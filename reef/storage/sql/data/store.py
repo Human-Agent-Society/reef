@@ -254,13 +254,25 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def collection_counts(self, owner: str, benchmarks: Sequence[str]) -> tuple[dict[str, int], int]:
         return self.holds.collection_counts(owner, benchmarks)
 
-    def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:
-        return self.item_writes.update(owner, item_ids, patch)
+    def update(
+        self,
+        owner: str,
+        item_ids: Sequence[str],
+        patch: Mapping[str, Any],
+        *,
+        expected_revisions: Mapping[str, int] | None = None,
+    ) -> tuple[StoredItem, ...]:
+        return self.item_writes.update(owner, item_ids, patch, expected_revisions=expected_revisions)
 
     def update_lists(
-        self, owner: str, item_ids: Sequence[str], changes: Mapping[str, ListChange]
+        self,
+        owner: str,
+        item_ids: Sequence[str],
+        changes: Mapping[str, ListChange],
+        *,
+        expected_revisions: Mapping[str, int] | None = None,
     ) -> tuple[StoredItem, ...]:
-        return self.item_writes.update_lists(owner, item_ids, changes)
+        return self.item_writes.update_lists(owner, item_ids, changes, expected_revisions=expected_revisions)
 
     def join_set(self, owner: str, kind: str, name: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
         return self.item_writes.join_set(owner, kind, name, item_ids)

@@ -56,6 +56,7 @@ from reef.storage.data.items import (
     DeletedItem,
     ItemConflictError,
     ItemNotFoundError,
+    ItemRevisionConflictError,
     NewItem,
     ScenarioArchivedError,
     StoredItem,
@@ -66,6 +67,7 @@ from reef.storage.data.metadata import ListChange
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import (
     MAX_SET_ATTRIBUTES_BYTES,
+    HoldPreconditionError,
     ScenarioHold,
     SetInUseError,
     SetRevisionConflictError,
@@ -2794,8 +2796,9 @@ def test_a_scenario_that_holds_a_benchmark_uses_its_tasks_without_a_write_to_the
     store.create("acme", [benchmark_task(tmp_path, "sort", "lists")])
     before = {item.item_id: item.metadata for item in store.query("acme", ItemFilter(kind="task"))}
 
-    held = ScenarioHold("coding", "benchmark", "math", "train", 2)
-    assert store.holds.hold("acme", "coding", "benchmark", "math", "train") == held
+    held = store.holds.hold("acme", "coding", "benchmark", "math", "train")
+    assert held.generation is not None and INSTANCE_ID_PATTERN.fullmatch(held.generation)
+    assert held == ScenarioHold("coding", "benchmark", "math", "train", 2, generation=held.generation)
 
     assert uses_of(store, "coding") == [("add", "train", "math"), ("sub", "train", "math")]
     assert {item.item_id: item.metadata for item in store.query("acme", ItemFilter(kind="task"))} == before
@@ -2944,7 +2947,8 @@ def test_a_scenario_that_holds_a_trajectory_set_uses_its_trajectories(store, tmp
     # A benchmark with the name of the set is another set: its task is no trajectory.
     store.create("acme", [benchmark_task(tmp_path, "add", "day-1")])
     held = store.holds.hold("acme", "coding", "trajectory_set", "day-1", "train")
-    assert held == ScenarioHold("coding", "trajectory_set", "day-1", "train", 1)
+    assert held.generation is not None and INSTANCE_ID_PATTERN.fullmatch(held.generation)
+    assert held == ScenarioHold("coding", "trajectory_set", "day-1", "train", 1, generation=held.generation)
     assert uses_of(store, "coding", kind="trajectory") == [("t1", "train", "day-1")]
     assert uses_of(store, "coding") == [] and store.read("acme", "t1").scenarios == {}
 
@@ -2984,7 +2988,8 @@ def test_a_scenario_that_holds_a_collection_follows_the_benchmarks_of_the_collec
 
     # The hold of "all" holds its own benchmark and that of the collection under it. A task counts once.
     held = store.holds.hold("acme", "review", "collection", "all", "eval")
-    assert held == ScenarioHold("review", "collection", "all", "eval", 3)
+    assert held.generation is not None and INSTANCE_ID_PATTERN.fullmatch(held.generation)
+    assert held == ScenarioHold("review", "collection", "all", "eval", 3, generation=held.generation)
     assert uses_of(store, "review") == [("sum", "eval", "extra"), ("add", "eval", "lite"), ("sort", "eval", "lite")]
     assert store.holds.of_scenario("acme", "review") == (held,)
     assert store.holds.holders("acme", "benchmark", ["lite"]) == ("review",)
@@ -3062,24 +3067,24 @@ def test_the_holds_of_a_set_list_direct_holds_and_holds_through_a_collection(sto
     store.task_collections.write("acme", TaskCollection("inner", benchmarks=("lite",)))
     store.task_collections.write("acme", TaskCollection("outer", collections=("inner",)))
     store.task_collections.write("acme", TaskCollection("other", benchmarks=("full",)))
-    store.holds.hold("acme", "math", "benchmark", "lite", "eval")
-    store.holds.hold("acme", "math", "collection", "inner", "eval")
+    math_lite = store.holds.hold("acme", "math", "benchmark", "lite", "eval")
+    math_inner = store.holds.hold("acme", "math", "collection", "inner", "eval")
     store.holds.hold("acme", "code", "collection", "outer", "train")
     store.holds.hold("acme", "code", "collection", "other", "train")
-    store.holds.hold("acme", "code", "trajectory_set", "day-1", "train")
+    code_day1 = store.holds.hold("acme", "code", "trajectory_set", "day-1", "train")
 
     # A direct hold comes before a hold through a collection; a nested collection gives the outer one as via.
     assert store.holds.holds_of_set("acme", "benchmark", "lite") == (
         ScenarioHold("code", "benchmark", "lite", "train", 2, via="outer"),
-        ScenarioHold("math", "benchmark", "lite", "eval", 2),
+        ScenarioHold("math", "benchmark", "lite", "eval", 2, generation=math_lite.generation),
         ScenarioHold("math", "benchmark", "lite", "eval", 2, via="inner"),
     )
     # A collection has only its direct holds: "outer" holds "inner" but is no hold of it.
     assert store.holds.holds_of_set("acme", "collection", "inner") == (
-        ScenarioHold("math", "collection", "inner", "eval", 2),
+        ScenarioHold("math", "collection", "inner", "eval", 2, generation=math_inner.generation),
     )
     assert store.holds.holds_of_set("acme", "trajectory_set", "day-1") == (
-        ScenarioHold("code", "trajectory_set", "day-1", "train", 1),
+        ScenarioHold("code", "trajectory_set", "day-1", "train", 1, generation=code_day1.generation),
     )
     # A held benchmark without items, an unknown set and another owner give the holds that exist, or none.
     assert store.holds.holds_of_set("acme", "benchmark", "full") == (
@@ -3111,7 +3116,6 @@ def test_collection_counts_batch_more_than_1000_benchmarks_and_count_shared_task
     names = tuple(f"b{index:04d}" for index in range(1005))
     store.create("acme", [benchmark_task(tmp_path, "shared", names[0], names[-1])])
     store.task_collections.write("acme", TaskCollection("wide", benchmarks=names))
-    expected = ScenarioHold("math", "collection", "wide", "eval", 1)
     param_counts: list[int] = []
 
     def record(conn, cursor, statement, parameters, context, executemany):
@@ -3120,7 +3124,9 @@ def test_collection_counts_batch_more_than_1000_benchmarks_and_count_shared_task
 
     sqlalchemy.event.listen(store.engine, "before_cursor_execute", record)
     try:
-        assert store.holds.hold("acme", "math", "collection", "wide", "eval") == expected
+        held = store.holds.hold("acme", "math", "collection", "wide", "eval")
+        expected = ScenarioHold("math", "collection", "wide", "eval", 1, generation=held.generation)
+        assert held == expected
         assert store.holds.of_scenario("acme", "math") == (expected,)
         assert store.holds.holds_of_set("acme", "collection", "wide") == (expected,)
     finally:
@@ -3280,7 +3286,7 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
             nodes = {index["name"] for index in tables.get_indexes("data_record_node", schema=schema)}
             assert "data_record_node_scenario_bytes" in nodes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(12,)]
+            assert versions.fetchall() == [(13,)]
         # A new use after the upgrade has its item's sequence too.
         store.create("acme", calls(3))
         assert read(store)[1] == ["coding/call-1", "coding/call-2", "coding/call-3"]
@@ -3609,7 +3615,8 @@ def test_a_hold_is_made_only_while_its_expected_set_instance_is_current(store, t
     math, _ = store.stored_sets.create("acme", "benchmark", name="math")
 
     held = store.holds.hold("acme", "coding", "benchmark", "math", "train", expected_instance_id=math.instance_id)
-    assert held == ScenarioHold("coding", "benchmark", "math", "train", 1)
+    assert held.generation is not None and INSTANCE_ID_PATTERN.fullmatch(held.generation)
+    assert held == ScenarioHold("coding", "benchmark", "math", "train", 1, generation=held.generation)
 
     # Mismatch, or an absent set: no hold and no use begins.
     for name, instance_id, state in (
@@ -3874,7 +3881,7 @@ def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(
         assert store.stored_sets.create("acme", "trajectory_set", name="day-1")[1]
         with store.transaction(read_only=True) as connection:
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(12,)]
+            assert versions.fetchall() == [(13,)]
 
 
 def test_a_store_makes_the_table_of_the_segment_reclaims_in_a_database_that_lacks_it(open_durable_store):
@@ -3888,7 +3895,7 @@ def test_a_store_makes_the_table_of_the_segment_reclaims_in_a_database_that_lack
     with closing(open_durable_store()) as store, store.transaction(read_only=True) as connection:
         assert sqlalchemy.inspect(connection).has_table("data_segment_reclaim", schema=schema)
         versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-        assert versions.fetchall() == [(12,)]
+        assert versions.fetchall() == [(13,)]
 
 
 def test_a_store_upgrades_data_set_to_revision_1_from_version_11(open_durable_store):
@@ -3918,7 +3925,7 @@ def test_a_store_upgrades_data_set_to_revision_1_from_version_11(open_durable_st
                 assert {"legacy-a": legacy_a.instance_id, "legacy-b": legacy_b.instance_id} == first_ids
             with store.transaction(read_only=True) as connection:
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(12,)]
+                assert versions.fetchall() == [(13,)]
     with closing(open_durable_store()) as store:
         updated = store.stored_sets.update(
             "acme",
@@ -3929,6 +3936,414 @@ def test_a_store_upgrades_data_set_to_revision_1_from_version_11(open_durable_st
             expected_instance_id=first_ids["legacy-a"],
         )
         assert updated is not None and updated.revision == 2 and updated.instance_id == first_ids["legacy-a"]
+
+
+def test_a_hold_carries_a_generation_and_releases_only_when_expected_generation_matches(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "math")])
+    store.task_collections.write("acme", TaskCollection("nightly", benchmarks=("math",)))
+
+    first = store.holds.hold("acme", "coding", "benchmark", "math", "train")
+    assert first.generation is not None and INSTANCE_ID_PATTERN.fullmatch(first.generation)
+    assert first.etag == f'"{first.generation}"'
+    # Re-holding an already held set keeps the existing generation unchanged.
+    assert store.holds.hold("acme", "coding", "benchmark", "math", "train") == first
+    assert store.holds.of_scenario("acme", "coding") == (first,)
+    assert store.holds.holds_of_set("acme", "benchmark", "math") == (first,)
+
+    # Collection-derived holds carry no generation of their own.
+    collection_hold = store.holds.hold("acme", "review", "collection", "nightly", "eval")
+    assert collection_hold.generation is not None
+    derived = [hold for hold in store.holds.holds_of_set("acme", "benchmark", "math") if hold.via == "nightly"]
+    assert len(derived) == 1 and derived[0].generation is None and derived[0].etag is None
+    with pytest.raises(ValueError, match="only a direct hold has a generation"):
+        ScenarioHold("review", "benchmark", "math", "eval", 1, via="nightly", generation=first.generation)
+
+    # A stale expected_generation fails with 412 and leaves the hold and uses intact.
+    with pytest.raises(HoldPreconditionError, match="generation") as mismatched:
+        store.holds.release("acme", "coding", "benchmark", "math", "train", expected_generation="other")
+    assert mismatched.value.status == 412 and mismatched.value.code == "precondition_failed"
+    assert not mismatched.value.retryable
+    assert store.holds.of_scenario("acme", "coding") == (first,)
+
+    # Invalid expected_generation values fail with ValueError.
+    for bad in ("", "has space", "a:b"):
+        with pytest.raises(ValueError, match="hold generation"):
+            store.holds.release("acme", "coding", "benchmark", "math", "train", expected_generation=bad)
+
+    # Matching expected_generation releases the hold; repeating it on the absent hold fails with 412.
+    assert store.holds.release("acme", "coding", "benchmark", "math", "train", expected_generation=first.generation)
+    assert store.holds.of_scenario("acme", "coding") == ()
+    with pytest.raises(HoldPreconditionError, match="does not hold") as absent:
+        store.holds.release("acme", "coding", "benchmark", "math", "train", expected_generation=first.generation)
+    assert absent.value.status == 412 and not absent.value.retryable
+
+    # Re-creating the hold issues a new generation; the old generation cannot release the new hold.
+    second = store.holds.hold("acme", "coding", "benchmark", "math", "train")
+    assert second.generation is not None and second.generation != first.generation
+    with pytest.raises(HoldPreconditionError):
+        store.holds.release("acme", "coding", "benchmark", "math", "train", expected_generation=first.generation)
+    assert store.holds.of_scenario("acme", "coding") == (second,)
+    assert store.holds.release("acme", "coding", "benchmark", "math", "train", expected_generation=second.generation)
+
+
+def test_item_metadata_revision_advances_on_changes_and_guards_updates(store, tmp_path):
+    t1, t2 = store.create("acme", [trajectory("t1", scenarios={"s1": "train"}), trajectory("t2")])
+    assert t1.metadata_revision == 1 and t2.metadata_revision == 1
+    assert store.read("acme", "t1").metadata_revision == 1
+    assert store.query("acme", ItemFilter(kind="trajectory"), content=False)[0].metadata_revision == 1
+    assert store.uses.page("acme", "s1", kinds=("trajectory",), content=False)[0].item.metadata_revision == 1
+
+    # Matching expected_revisions succeeds and increments metadata_revision on changed items only.
+    (u1, u2) = store.update("acme", ["t1", "t2"], {"note": "v2"}, expected_revisions={"t1": 1, "t2": 1})
+    assert u1.metadata_revision == 2 and u2.metadata_revision == 2
+    # A no-op patch with a matching revision leaves metadata_revision unchanged.
+    (noop,) = store.update("acme", ["t1"], {"note": "v2"}, expected_revisions={"t1": 2})
+    assert noop.metadata_revision == 2
+
+    # A stale revision on one item rejects the entire batch atomically and writes nothing.
+    (u1_v3,) = store.update_lists("acme", ["t1"], {"tags": ListChange(added=("gold",))}, expected_revisions={"t1": 2})
+    assert u1_v3.metadata_revision == 3
+    with pytest.raises(ItemRevisionConflictError, match="metadata_revision 3, expected 2") as conflict:
+        store.update("acme", ["t1", "t2"], {"note": "v3"}, expected_revisions={"t1": 2, "t2": 2})
+    assert conflict.value.status == 412 and conflict.value.code == "precondition_failed"
+    assert not conflict.value.retryable
+    assert store.read("acme", "t1").metadata["note"] == "v2"
+    assert store.read("acme", "t2").metadata["note"] == "v2"
+    assert store.read("acme", "t2").metadata_revision == 2
+
+    with pytest.raises(ItemRevisionConflictError, match="metadata_revision 3, expected 2"):
+        store.update_lists(
+            "acme", ["t1", "t2"], {"tags": ListChange(added=("silver",))}, expected_revisions={"t1": 2, "t2": 2}
+        )
+    assert store.read("acme", "t2").metadata.get("tags") is None
+
+    # Soft delete and restore preserve metadata_revision.
+    assert store.delete("acme", "t1")
+    with pytest.raises(ItemRevisionConflictError, match="stores no item 't1'"):
+        store.update("acme", ["t1"], {"note": "ghost"}, expected_revisions={"t1": 3})
+    deleted_page = store.deleted_items.page("acme")
+    assert deleted_page[0].item.metadata_revision == 3
+    assert store.deleted_items.read("acme", ["t1"])[0].item.metadata_revision == 3
+    (restored,) = store.deleted_items.restore("acme", ["t1"])
+    assert restored.metadata_revision == 3
+    assert store.read("acme", "t1").metadata_revision == 3
+
+    # Archiving a scenario rewrites metadata["scenarios"] and advances metadata_revision.
+    assert store.delete_scenario("acme", "s1") == 1
+    assert store.read("acme", "t1").metadata_revision == 4
+
+    # Invalid expected_revisions values fail with ValueError.
+    for bad in ({}, {"other": 1}, {"t1": 0}, {"t1": -1}, {"t1": True}):
+        with pytest.raises(ValueError, match="expected_revisions"):
+            store.update("acme", ["t1"], {"note": "bad"}, expected_revisions=bad)
+
+
+def test_restore_returns_locked_reread_metadata_revision(store, monkeypatch):
+    store.create("acme", [trajectory("t1", note="same")])
+    assert store.delete("acme", "t1")
+    original_deleted_rows = store.deleted_items.deleted_rows
+    lock_calls: list[bool] = []
+
+    def deleted_rows_with_concurrent_revision_bump(connection, owner, item_ids, *, lock=False):
+        lock_calls.append(lock)
+        if lock:
+            deleted = store.deleted_table
+            connection.execute(
+                sqlalchemy.update(deleted)
+                .where(deleted.c.owner == owner, deleted.c.item_id == "t1")
+                .values(metadata_revision=3)
+            )
+        return original_deleted_rows(connection, owner, item_ids, lock=lock)
+
+    monkeypatch.setattr(store.deleted_items, "deleted_rows", deleted_rows_with_concurrent_revision_bump)
+    (restored,) = store.deleted_items.restore("acme", ["t1"])
+    monkeypatch.undo()
+    assert lock_calls == [False, True]
+    assert restored.metadata_revision == 3
+    assert store.read("acme", "t1").metadata_revision == 3
+    (updated,) = store.update("acme", ["t1"], {"note": "after"}, expected_revisions={"t1": restored.metadata_revision})
+    assert updated.metadata_revision == 4
+
+
+def test_purge_locks_deleted_rows_after_scenarios_and_counts_locked_rows(store, monkeypatch):
+    first, second = calls(1, 2)
+    store.create("acme", [first, second, trajectory("t1", scenarios={"s1": "train"})])
+    created = {item_id: store.read("acme", item_id) for item_id in (first.item_id, second.item_id, "t1")}
+    for item_id in (first.item_id, second.item_id, "t1"):
+        assert store.delete("acme", item_id)
+
+    original_lock_scenarios = store.deleted_items.database.lock_scenarios
+    original_deleted_rows = store.deleted_items.deleted_rows
+    original_release = TrajectoryNodes.release
+    events: list[tuple] = []
+    released_sequences: list[list[int]] = []
+    vanish_ids: set[str] = set()
+    simulating_vanish = False
+
+    def record_lock_scenarios(connection, owner, scenarios, *, shared=()):
+        events.append(("lock_scenarios", sorted(scenarios)))
+        return original_lock_scenarios(connection, owner, scenarios, shared=shared)
+
+    def record_deleted_rows(connection, owner, item_ids, *, lock=False):
+        nonlocal simulating_vanish
+        events.append(("deleted_rows", lock, sorted(item_ids)))
+        if lock and vanish_ids:
+            deleted = store.deleted_table
+            simulating_vanish = True
+            try:
+                connection.execute(
+                    sqlalchemy.delete(deleted).where(deleted.c.owner == owner, deleted.c.item_id.in_(vanish_ids))
+                )
+            finally:
+                simulating_vanish = False
+        return original_deleted_rows(connection, owner, item_ids, lock=lock)
+
+    def record_release(self, connection, node_sequences):
+        released_sequences.append(list(node_sequences))
+        return original_release(self, connection, node_sequences)
+
+    def record_delete(conn, cursor, statement, parameters, context, executemany):
+        if (
+            not simulating_vanish
+            and statement.lstrip().upper().startswith("DELETE ")
+            and "data_deleted_item" in statement
+        ):
+            events.append(("delete",))
+
+    monkeypatch.setattr(store.deleted_items.database, "lock_scenarios", record_lock_scenarios)
+    monkeypatch.setattr(store.deleted_items, "deleted_rows", record_deleted_rows)
+    monkeypatch.setattr(TrajectoryNodes, "release", record_release)
+    sqlalchemy.event.listen(store.engine, "before_cursor_execute", record_delete)
+    try:
+        # purge_before locks scenarios, then locks deleted rows, deletes only locked rows, and returns locked count.
+        vanish_ids.add(second.item_id)
+        purged = store.deleted_items.purge_before(time.time() + 60)
+        assert purged == 2
+        assert events == [
+            ("deleted_rows", False, sorted((first.item_id, second.item_id, "t1"))),
+            ("lock_scenarios", ["coding", "s1"]),
+            ("deleted_rows", True, sorted((first.item_id, second.item_id, "t1"))),
+            ("delete",),
+        ]
+        assert released_sequences == [[created[first.item_id].sequence]]
+        assert store.deleted_items.page("acme") == ()
+
+        # purge also acquires scenarios then locks the row, and returns False if the row vanished before the lock.
+        store.create("acme", [trajectory("gone", scenarios={"s1": "train"})])
+        assert store.delete("acme", "gone")
+        events.clear()
+        released_sequences.clear()
+        vanish_ids.clear()
+        vanish_ids.add("gone")
+        assert store.deleted_items.purge("acme", "gone") is False
+        assert events == [
+            ("deleted_rows", False, ["gone"]),
+            ("lock_scenarios", ["s1"]),
+            ("deleted_rows", True, ["gone"]),
+        ]
+        assert released_sequences == []
+    finally:
+        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_delete)
+
+
+def test_purge_before_keeps_row_restored_and_redeleted_before_locked_reread(store, monkeypatch):
+    (first,) = calls(1)
+    store.create("acme", [first])
+    assert store.delete("acme", first.item_id)
+    cutoff = time.time() - 10.0
+    deleted = store.deleted_table
+    with store.transaction() as connection:
+        connection.execute(
+            sqlalchemy.update(deleted)
+            .where(deleted.c.owner == "acme", deleted.c.item_id == first.item_id)
+            .values(deleted_at=cutoff - 60.0)
+        )
+    original_row = store.deleted_items.read("acme", [first.item_id])[0]
+    original_deleted_rows = store.deleted_items.deleted_rows
+    original_release = TrajectoryNodes.release
+    released_sequences: list[list[int]] = []
+    next_deleted_at: list[float] = []
+
+    def redelete_before_lock(connection, owner, item_ids, *, lock=False):
+        if lock and next_deleted_at:
+            connection.execute(
+                sqlalchemy.update(deleted)
+                .where(deleted.c.owner == owner, deleted.c.item_id == first.item_id)
+                .values(deleted_at=next_deleted_at.pop())
+            )
+        return original_deleted_rows(connection, owner, item_ids, lock=lock)
+
+    def record_release(self, connection, node_sequences):
+        released_sequences.append(list(node_sequences))
+        return original_release(self, connection, node_sequences)
+
+    monkeypatch.setattr(store.deleted_items, "deleted_rows", redelete_before_lock)
+    monkeypatch.setattr(TrajectoryNodes, "release", record_release)
+
+    # Same sequence re-deleted after the cutoff: retention keeps it and releases nothing.
+    newer_after_cutoff = cutoff + 60.0
+    next_deleted_at.append(newer_after_cutoff)
+    assert store.deleted_items.purge_before(cutoff) == 0
+    (kept,) = store.deleted_items.read("acme", [first.item_id])
+    assert kept.item.sequence == original_row.item.sequence
+    assert kept.deleted_at == newer_after_cutoff
+    assert released_sequences == []
+
+    # Same sequence re-deleted with a newer timestamp still below the cutoff: deleted_at mismatch skips it.
+    with store.transaction() as connection:
+        connection.execute(
+            sqlalchemy.update(deleted)
+            .where(deleted.c.owner == "acme", deleted.c.item_id == first.item_id)
+            .values(deleted_at=cutoff - 60.0)
+        )
+    newer_before_cutoff = cutoff - 10.0
+    next_deleted_at.append(newer_before_cutoff)
+    assert store.deleted_items.purge_before(cutoff) == 0
+    (kept,) = store.deleted_items.read("acme", [first.item_id])
+    assert kept.item.sequence == original_row.item.sequence
+    assert kept.deleted_at == newer_before_cutoff
+    assert released_sequences == []
+
+
+def test_purge_skips_replacement_row_from_another_scenario_without_releasing_node(store, monkeypatch):
+    first = record_item(conversation("call-1", 1, scenario="coding"))
+    other = record_item(conversation("call-1", 1, scenario="review"))
+    store.create("acme", [first, other])
+    assert store.delete("acme", first.item_id)
+    assert store.delete("acme", other.item_id)
+    deleted = store.deleted_table
+    with store.transaction() as connection:
+        first_row = store.deleted_items.deleted_rows(connection, "acme", [first.item_id])[first.item_id]
+        other_row = store.deleted_items.deleted_rows(connection, "acme", [other.item_id])[other.item_id]
+        connection.execute(
+            sqlalchemy.delete(deleted).where(deleted.c.owner == "acme", deleted.c.item_id == other.item_id)
+        )
+    original_lock_scenarios = store.deleted_items.database.lock_scenarios
+    original_deleted_rows = store.deleted_items.deleted_rows
+    original_release = TrajectoryNodes.release
+    locked_scenarios: list[list[str]] = []
+    released_sequences: list[list[int]] = []
+    replacement: dict | None = None
+
+    def record_lock_scenarios(connection, owner, scenarios, *, shared=()):
+        locked_scenarios.append(sorted(scenarios))
+        return original_lock_scenarios(connection, owner, scenarios, shared=shared)
+
+    def replace_before_lock(connection, owner, item_ids, *, lock=False):
+        nonlocal replacement
+        if lock and replacement is not None:
+            row = replacement
+            replacement = None
+            connection.execute(
+                sqlalchemy.update(deleted)
+                .where(deleted.c.owner == owner, deleted.c.item_id == first.item_id)
+                .values(
+                    sequence=int(row["sequence"]),
+                    metadata_json=row["metadata_json"],
+                    message_field=row["message_field"],
+                    deleted_at=float(row["deleted_at"]),
+                )
+            )
+        return original_deleted_rows(connection, owner, item_ids, lock=lock)
+
+    def record_release(self, connection, node_sequences):
+        released_sequences.append(list(node_sequences))
+        return original_release(self, connection, node_sequences)
+
+    monkeypatch.setattr(store.deleted_items.database, "lock_scenarios", record_lock_scenarios)
+    monkeypatch.setattr(store.deleted_items, "deleted_rows", replace_before_lock)
+    monkeypatch.setattr(TrajectoryNodes, "release", record_release)
+
+    # purge locks only "coding", sees the replacement from "review", skips it, and does not release its node.
+    replacement = dict(other_row)
+    assert store.deleted_items.purge("acme", first.item_id) is False
+    assert locked_scenarios == [["coding"]]
+    assert released_sequences == []
+    (kept,) = store.deleted_items.read("acme", [first.item_id])
+    assert kept.item.sequence == int(other_row["sequence"])
+    assert kept.item.metadata == json.loads(other_row["metadata_json"])
+
+    # purge_before locks only "review", sees the replacement from "coding", skips it, and does not release its node.
+    locked_scenarios.clear()
+    replacement = dict(first_row)
+    assert store.deleted_items.purge_before(time.time() + 60) == 0
+    assert locked_scenarios == [["review"]]
+    assert released_sequences == []
+    (kept,) = store.deleted_items.read("acme", [first.item_id])
+    assert kept.item.sequence == int(first_row["sequence"])
+    assert kept.item.metadata == json.loads(first_row["metadata_json"])
+
+
+def test_replace_task_returns_metadata_and_revision_from_locked_reread(store, tmp_path, monkeypatch):
+    first, second = tmp_path / "first" / "fix-bug", tmp_path / "second" / "fix-bug"
+    for directory, text in ((first, "Fix the bug.\n"), (second, "Fix the bug in parse.\n")):
+        directory.mkdir(parents=True)
+        (directory / "instruction.md").write_text(text)
+    (created,) = store.create(
+        "acme", [NewItem("fix-bug", first, {"kind": "task", "note": "v1", "scenarios": {"coding": "train"}})]
+    )
+    patched_metadata = {**created.metadata, "note": "v2"}
+    original_rows = store.rows
+    lock_calls: list[bool] = []
+
+    def rows_with_concurrent_note_patch(connection, owner, item_ids, *, lock=False, content=True):
+        lock_calls.append(lock)
+        if lock:
+            items = store.items_table
+            connection.execute(
+                sqlalchemy.update(items)
+                .where(items.c.owner == owner, items.c.item_id == "fix-bug")
+                .values(metadata_json=canonical_json(patched_metadata), metadata_revision=2)
+            )
+        return original_rows(connection, owner, item_ids, lock=lock, content=content)
+
+    monkeypatch.setattr(store, "rows", rows_with_concurrent_note_patch)
+    replaced = store.replace_task("acme", "fix-bug", second)
+    monkeypatch.undo()
+    assert lock_calls == [False, True]
+    assert replaced.metadata["note"] == "v2"
+    assert replaced.metadata_revision == 2
+    current = store.read("acme", "fix-bug")
+    assert current.metadata["note"] == "v2"
+    assert current.metadata_revision == 2
+
+
+def test_a_store_upgrades_data_preconditions_from_version_12(open_durable_store, tmp_path):
+    with closing(open_durable_store()) as store:
+        store.create("acme", [benchmark_task(tmp_path, "add", "math"), benchmark_task(tmp_path, "gone", "math")])
+        assert store.delete("acme", "gone")
+        store.holds.hold("acme", "coding", "benchmark", "math", "train")
+        store.holds.hold("acme", "coding", "benchmark", "math", "eval")
+        schema = store.uses_table.schema
+        prefix = "" if schema is None else f"{schema}."
+        with store.transaction() as connection:
+            connection.exec_driver_sql(f"ALTER TABLE {prefix}data_scenario_hold DROP COLUMN generation")
+            connection.exec_driver_sql(f"ALTER TABLE {prefix}data_item DROP COLUMN metadata_revision")
+            connection.exec_driver_sql(f"ALTER TABLE {prefix}data_deleted_item DROP COLUMN metadata_revision")
+            connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 12")
+    first_generations: dict[str, str] = {}
+    for attempt in range(2):
+        with closing(open_durable_store()) as store:
+            holds = store.holds.of_scenario("acme", "coding")
+            assert len(holds) == 2
+            by_split = {hold.split: hold.generation for hold in holds}
+            assert all(gen is not None and INSTANCE_ID_PATTERN.fullmatch(gen) for gen in by_split.values())
+            assert by_split["train"] != by_split["eval"]
+            if attempt == 0:
+                first_generations = {split: str(gen) for split, gen in by_split.items()}
+            else:
+                assert by_split == first_generations
+            assert store.read("acme", "add").metadata_revision == 1
+            assert store.deleted_items.read("acme", ["gone"])[0].item.metadata_revision == 1
+            with store.transaction(read_only=True) as connection:
+                versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
+                assert versions.fetchall() == [(13,)]
+    with closing(open_durable_store()) as store:
+        assert store.holds.release(
+            "acme", "coding", "benchmark", "math", "train", expected_generation=first_generations["train"]
+        )
+        (updated,) = store.update("acme", ["add"], {"note": "upgraded"}, expected_revisions={"add": 1})
+        assert updated.metadata_revision == 2
 
 
 def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_store, tmp_path):
@@ -3998,9 +4413,9 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
                 assert ("data_item_by_item_id" in indexes) == (connection.dialect.name == "postgresql")
                 assert "data_item_task_by_sequence" not in indexes
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(12,)]
+                assert versions.fetchall() == [(13,)]
     with closing(open_durable_store()) as store, store.transaction() as connection:
-        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 13")
+        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 14")
     with pytest.raises(ReefError, match="a later Reef wrote them"):
         open_durable_store()
 
@@ -4032,7 +4447,7 @@ def test_a_store_drops_the_tables_of_the_task_digest_move(open_durable_store):
             indexes = {index["name"] for index in tables.get_indexes("data_item", schema=schema)}
             assert "data_item_task_by_sequence" not in indexes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(12,)]
+            assert versions.fetchall() == [(13,)]
 
 
 def test_a_store_upgrades_the_older_names_of_version_9_to_the_current_ones(open_durable_store):
@@ -4073,7 +4488,7 @@ def test_a_store_upgrades_the_older_names_of_version_9_to_the_current_ones(open_
             assert store.delete("acme", "gone")
             with store.transaction(read_only=True) as connection:
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(12,)]
+                assert versions.fetchall() == [(13,)]
             sets = {found.name: found for found in store.stored_sets.read("acme", "trajectory_set")}
             assert sets.keys() == {"samples:math", "samples:code", "samples:eval"}
             assert sets["samples:eval"].source_key == "samples:eval"
@@ -5103,12 +5518,12 @@ def test_restore_refuses_removed_or_replaced_deleted_row(store, monkeypatch):
     store.delete("acme", first.item_id)
     original_deleted_rows = store.deleted_items.deleted_rows
 
-    def vanished_on_recheck(connection, owner, item_ids):
+    def vanished_on_recheck(connection, owner, item_ids, *, lock=False):
         nonlocal seen
         seen += 1
         if seen == 2:
             return {}
-        return original_deleted_rows(connection, owner, item_ids)
+        return original_deleted_rows(connection, owner, item_ids, lock=lock)
 
     seen = 0
     monkeypatch.setattr(store.deleted_items, "deleted_rows", vanished_on_recheck)
@@ -5116,10 +5531,10 @@ def test_restore_refuses_removed_or_replaced_deleted_row(store, monkeypatch):
         store.deleted_items.restore("acme", [first.item_id])
     assert store.read("acme", first.item_id) is None
 
-    def replaced_sequence_on_recheck(connection, owner, item_ids):
+    def replaced_sequence_on_recheck(connection, owner, item_ids, *, lock=False):
         nonlocal seen
         seen += 1
-        rows = original_deleted_rows(connection, owner, item_ids)
+        rows = original_deleted_rows(connection, owner, item_ids, lock=lock)
         if seen == 2:
             return {key: {**value, "sequence": int(value["sequence"]) + 1} for key, value in rows.items()}
         return rows
