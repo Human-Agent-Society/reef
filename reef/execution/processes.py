@@ -9,15 +9,17 @@ reclaim detached descendants, containers, or remote sandboxes owned by a program
 from __future__ import annotations
 
 import contextlib
+import errno
 import math
 import os
+import select
 import selectors
 import signal
 import subprocess
 import sys
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -112,6 +114,72 @@ def child_exited(process: subprocess.Popen[bytes]) -> tuple[bool, bool]:
         except ChildProcessError:
             return process.poll() is not None, False
     return process.poll() is not None, False
+
+
+def open_exit_watcher(process: subprocess.Popen[bytes]) -> tuple[Callable[[], tuple[bool, bool]], Callable[[], None]]:
+    """Observe child exit without reaping when supported; return ``(check, close)``."""
+    if sys.platform == "darwin":
+        try:
+            kq = select.kqueue()
+        except OSError:
+            return (lambda: (process.poll() is not None, False)), (lambda: None)
+        event = select.kevent(
+            process.pid,
+            filter=select.KQ_FILTER_PROC,
+            flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+            fflags=select.KQ_NOTE_EXIT,
+        )
+        try:
+            events = kq.control([event], 1, 0)
+        except OSError:
+            kq.close()
+            return (lambda: (process.poll() is not None, False)), (lambda: None)
+        exited = False
+        closed = False
+
+        def close_kqueue() -> None:
+            nonlocal closed
+            if not closed:
+                closed = True
+                kq.close()
+
+        def event_exited(ev: select.kevent) -> bool:
+            if ev.flags & select.KQ_EV_ERROR:
+                return ev.data == errno.ESRCH
+            return bool(ev.fflags & select.KQ_NOTE_EXIT)
+
+        if events:
+            if event_exited(events[0]):
+                exited = True
+                close_kqueue()
+            else:
+                close_kqueue()
+                return (lambda: (process.poll() is not None, False)), (lambda: None)
+
+        def check_kqueue() -> tuple[bool, bool]:
+            nonlocal exited
+            if process.returncode is not None:
+                return True, False
+            if exited:
+                return True, True
+            if closed:
+                return process.poll() is not None, False
+            try:
+                ready = kq.control(None, 1, 0)
+            except OSError:
+                close_kqueue()
+                return process.poll() is not None, False
+            if not ready:
+                return False, False
+            if event_exited(ready[0]):
+                exited = True
+                close_kqueue()
+                return True, True
+            close_kqueue()
+            return process.poll() is not None, False
+
+        return check_kqueue, close_kqueue
+    return (lambda: child_exited(process)), (lambda: None)
 
 
 class ProcessSetup(ABC):
@@ -251,11 +319,17 @@ class RunningProcess:
         """Signal the group or child; an already removed target needs no signal."""
         if signum == signal.SIGKILL and self.kill_sent:
             return
-        with contextlib.suppress(ProcessLookupError):
+        try:
             if self.request.new_session:
                 os.killpg(self.process.pid, signum)
             else:
                 self.process.send_signal(signum)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # Darwin reports EPERM when signalling a process group that holds only zombies.
+            if not (sys.platform == "darwin" and self.request.new_session and self.process.returncode is None):
+                raise
         if signum == signal.SIGKILL:
             self.kill_sent = True
 
@@ -380,6 +454,7 @@ class ProcessScope(Execution):
             self.live[process.pid] = child
         deadline = None if request.timeout_seconds is None else time.monotonic() + request.timeout_seconds
         selector: selectors.BaseSelector | None = None
+        close_exit_watcher: Callable[[], None] | None = None
         stdin_pipe: IO[bytes] | None = process.stdin
         stdout_pipe: IO[bytes] | None = process.stdout
         stderr_pipe: IO[bytes] | None = process.stderr
@@ -389,6 +464,7 @@ class ProcessScope(Execution):
         stdin_offset = 0
         try:
             selector = selectors.DefaultSelector()
+            check_exit, close_exit_watcher = open_exit_watcher(process)
             if stdin_bytes is not None and stdin_pipe is not None:
                 if not stdin_bytes:
                     close_pipe(selector, stdin_pipe)
@@ -404,6 +480,9 @@ class ProcessScope(Execution):
                 os.set_blocking(stderr_pipe.fileno(), False)
                 selector.register(stderr_pipe, selectors.EVENT_READ, "stderr")
             while True:
+                exited, still_zombie = check_exit()
+                if exited:
+                    break
                 with self.condition:
                     now = time.monotonic()
                     if deadline is not None and now >= deadline:
@@ -416,9 +495,6 @@ class ProcessScope(Execution):
                         if next_deadline is None
                         else max(0.001, min(POLL_INTERVAL_SECONDS, next_deadline - now))
                     )
-                exited, still_zombie = child_exited(process)
-                if exited:
-                    break
                 if not selector.get_map():
                     time.sleep(interval)
                     continue
@@ -461,7 +537,7 @@ class ProcessScope(Execution):
                 exit_code = process.wait()
                 drain_bytes = 0
                 if request.new_session and (stdout_pipe is not None or stderr_pipe is not None):
-                    # Without os.waitid (e.g. macOS), process.poll() already reaped the direct child.
+                    # If exit observation fell back to process.poll(), the direct child is already reaped.
                     # Drain immediately readable output first and signal only if a pipe stays open.
                     stdout_pipe, stderr_pipe, drain_bytes = drain_pipes(
                         selector,
@@ -494,6 +570,8 @@ class ProcessScope(Execution):
             process.wait()
             raise
         finally:
+            if close_exit_watcher is not None:
+                close_exit_watcher()
             if selector is not None:
                 close_pipe(selector, stdin_pipe)
                 close_pipe(selector, stdout_pipe)
