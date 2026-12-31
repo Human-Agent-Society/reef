@@ -862,12 +862,27 @@ def normalize_finish_reason(value: Any) -> str:
     return "stop"
 
 
-def positive_max_tokens(request: Mapping[str, Any], defaults: Mapping[str, Any], default_key: str) -> int:
-    """The completion budget from the OpenAI fields, else the handler defaults, else 512."""
-    value = request.get(
-        "max_completion_tokens",
-        request.get("max_tokens", request.get("max_new_tokens", defaults.get(default_key, 512))),
+def positive_max_tokens(request: Mapping[str, Any], defaults: Mapping[str, Any], default_key: str) -> int | None:
+    """The completion budget from the OpenAI fields or the handler defaults, or None when none is set.
+
+    Checks ``max_completion_tokens``, ``max_tokens``, ``max_new_tokens``, and ``defaults[default_key]`` in
+    order, treating ``None`` as unset. Raises ``ValueError`` when the chosen value is not a positive integer.
+    """
+    value = next(
+        (
+            candidate
+            for candidate in (
+                request.get("max_completion_tokens"),
+                request.get("max_tokens"),
+                request.get("max_new_tokens"),
+                defaults.get(default_key),
+            )
+            if candidate is not None
+        ),
+        None,
     )
+    if value is None:
+        return None
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise ValueError("max_completion_tokens must be a positive integer")
     return value
