@@ -253,6 +253,9 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
         is_loaded = is_optimizer_state_loaded(
             Path(critic_save).expanduser(), critic_rollout_id, critic_args.reef_load_optimizer_state
         )
+        if is_loaded and not getattr(critic_args, "use_checkpoint_opt_param_scheduler", False):
+            # Allow follow-up jobs to change critic lr, batch size, or schedule options unless explicitly kept.
+            critic_args.override_opt_param_scheduler = True
         if not is_loaded:
             logger.warning(
                 "the critic loads rollout %d's checkpoint without its optimizer state: it rebuilds the fp32 master "
@@ -266,7 +269,8 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
         # run's, not the checkpoint's: the earlier run may have used another
         # batch size, and Megatron otherwise refuses a schedule whose total
         # iteration count differs.
-        critic_args.override_opt_param_scheduler = True
+        if not getattr(critic_args, "use_checkpoint_opt_param_scheduler", False):
+            critic_args.override_opt_param_scheduler = True
         load, reason = critic_init, "starts from the checkpoint in --critic-init"
         is_loaded = critic_args.reef_load_optimizer_state is not False
     else:

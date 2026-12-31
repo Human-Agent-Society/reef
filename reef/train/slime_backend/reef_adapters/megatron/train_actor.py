@@ -45,6 +45,7 @@ from reef.train.slime_backend.reef_adapters.megatron.lora_checkpoint import (
     save_lora_adapter_to_path,
 )
 from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import (
+    aligned_optimizer_load,
     restore_scheduler_progress,
     save_scheduler_progress,
 )
@@ -135,7 +136,8 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
             flash_attn_4_version=installed_flash_attn_4_version(),
             environ=os.environ,
         )
-        result = super().init(args, role, with_ref=with_ref, with_opd_teacher=with_opd_teacher)
+        with aligned_optimizer_load(args):
+            result = super().init(args, role, with_ref=with_ref, with_opd_teacher=with_opd_teacher)
         # Slime leaves the last reference or teacher in the live model unless it offloads the actor.
         # A worker hook can copy these weights over the actor backup before Slime switches back.
         if role == "actor" and (with_ref or with_opd_teacher) and not args.offload_train:

@@ -304,6 +304,9 @@ def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_opt
     args.finetune = False
     args.no_load_rng = False
     args.no_load_optim = not is_loaded
+    if is_loaded and not getattr(args, "use_checkpoint_opt_param_scheduler", False):
+        # Allow follow-up jobs to change lr, batch size, or schedule options unless the checkpoint scheduler is kept.
+        args.override_opt_param_scheduler = True
     if not is_loaded:
         logger.warning(
             "the actor loads rollout %d's checkpoint without its optimizer state: it rebuilds the fp32 master "

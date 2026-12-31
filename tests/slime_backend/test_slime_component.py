@@ -2504,6 +2504,38 @@ def test_a_job_loads_the_checkpoint_it_continues_and_its_optimizer_state_as_it_c
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
+    ("record", "load_optimizer_state", "use_checkpoint_scheduler", "expected_override"),
+    [
+        ({"has_optimizer_state": True}, None, False, True),
+        ({"has_optimizer_state": True}, True, False, True),
+        ({"has_optimizer_state": True}, None, True, False),
+        ({"has_optimizer_state": True}, False, False, False),
+        ({"has_optimizer_state": False}, None, False, False),
+    ],
+)
+def test_load_start_checkpoint_overrides_scheduler_unless_checkpoint_scheduler_kept(
+    tmp_path: Path,
+    record: dict[str, bool],
+    load_optimizer_state: bool | None,
+    use_checkpoint_scheduler: bool,
+    expected_override: bool,
+) -> None:
+    saved_rollout(tmp_path, 5, record)
+    args = start_args(
+        tmp_path,
+        override_opt_param_scheduler=False,
+        use_checkpoint_opt_param_scheduler=use_checkpoint_scheduler,
+    )
+    startup.load_start_checkpoint(args, 5, load_optimizer_state)
+    assert args.override_opt_param_scheduler is expected_override
+
+    first = start_args(tmp_path / "empty", load="/models/test", override_opt_param_scheduler=False)
+    startup.load_start_checkpoint(first, None, None)
+    assert first.override_opt_param_scheduler is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
     ("record", "message"),
     [
         ({"has_optimizer_state": False}, "states that it holds none"),
