@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -130,3 +131,147 @@ def test_sigterm_during_startup_stops_the_reef_server_process(tmp_path: Path) ->
         if pid_file.exists():
             with suppress(ProcessLookupError):
                 os.killpg(int(pid_file.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.parametrize(
+    ("peer_fails", "first_signal", "expected_code"),
+    [
+        pytest.param(False, signal.SIGINT, 0, id="double-sigint"),
+        pytest.param(False, signal.SIGTERM, 0, id="sigterm-then-sigint"),
+        pytest.param(True, signal.SIGINT, 1, id="peer-failure-then-sigint"),
+    ],
+)
+def test_sigint_during_startup_cleanup_forces_stop_of_sigterm_ignoring_child(
+    tmp_path: Path, peer_fails: bool, first_signal: signal.Signals, expected_code: int
+) -> None:
+    pid_file = tmp_path / "engine.pid"
+    sigterm_file = tmp_path / "engine.sigterm"
+    output_file = tmp_path / "serve.log"
+    _write_stack(tmp_path / "stack.yaml", tmp_path / "logs")
+    engine_script = (
+        "import os, signal, time\n"
+        "from pathlib import Path\n"
+        "ignored = False\n"
+        "def ignore(signum, frame):\n"
+        "    global ignored\n"
+        "    ignored = True\n"
+        "signal.signal(signal.SIGTERM, ignore)\n"
+        f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "deadline = time.monotonic() + 120\n"
+        "while time.monotonic() < deadline:\n"
+        "    if ignored:\n"
+        f"        Path({str(sigterm_file)!r}).write_text('ignored')\n"
+        "        ignored = False\n"
+        "    time.sleep(0.05)\n"
+    )
+    services = [
+        {
+            "name": "engine",
+            "command": [sys.executable, "-c", engine_script],
+            "ready": "false",
+            "ready_timeout": 100,
+        }
+    ]
+    if peer_fails:
+        services.append(
+            {
+                "name": "reef",
+                "command": [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import time\n"
+                        "from pathlib import Path\n"
+                        f"target = Path({str(pid_file)!r})\n"
+                        "deadline = time.monotonic() + 30\n"
+                        "while not (target.exists() and target.read_text()):\n"
+                        "    assert time.monotonic() < deadline\n"
+                        "    time.sleep(0.05)\n"
+                        "raise SystemExit(3)\n"
+                    ),
+                ],
+                "ready": "false",
+                "ready_timeout": 100,
+            }
+        )
+    script = tmp_path / "serve.py"
+    script.write_text(
+        "from reef.cli import main\n"
+        "from reef.deploy import orchestrator\n"
+        f"orchestrator.validate_processes = lambda config, path: {services!r}\n"
+        "main(['serve', '-c', 'stack.yaml'])\n"
+    )
+    root = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (str(root), os.environ.get("PYTHONPATH"))))}
+    with output_file.open("w") as output:
+        process = subprocess.Popen(
+            [sys.executable, "-u", script.name],
+            cwd=tmp_path,
+            env=env,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    try:
+        wait_until(lambda: process.poll() is not None or (pid_file.exists() and bool(pid_file.read_text())))
+        assert process.poll() is None
+        engine_pid = int(pid_file.read_text())
+        if not peer_fails:
+            process.send_signal(first_signal)
+        # Wait until shutdown() has sent SIGTERM and the child ignored it, so the 30s grace wait is active.
+        wait_until(lambda: process.poll() is not None or sigterm_file.exists())
+        assert process.poll() is None
+        os.kill(engine_pid, 0)
+        started_force = time.monotonic()
+        process.send_signal(signal.SIGINT)
+        returncode = process.wait(timeout=WAIT_SECONDS)
+        elapsed = time.monotonic() - started_force
+        log_text = output_file.read_text()
+        assert returncode == expected_code, log_text
+        assert elapsed < 15, f"expected forced cleanup to skip the 30s grace wait, took {elapsed:.2f}s:\n{log_text}"
+        assert "forcing process cleanup" in log_text, log_text
+        assert "Traceback" not in log_text, log_text
+        if peer_fails:
+            assert "reef" in log_text and "exit code 3" in log_text, log_text
+        with pytest.raises(ProcessLookupError):
+            os.kill(engine_pid, 0)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=5)
+        if pid_file.exists() and pid_file.read_text():
+            with suppress(ProcessLookupError):
+                os.killpg(int(pid_file.read_text()), signal.SIGKILL)
+
+
+def test_stack_shutdown_handles_sigint_without_aborting_cleanup(tmp_path: Path, monkeypatch) -> None:
+    from reef.deploy import stack as stack_module
+    from reef.execution.executor.uniproc import UniProcExecutor
+
+    stack = stack_module._Stack({}, [], tmp_path, 60, tmp_path / "serve.yaml")
+    events: list[object] = []
+    previous_sigint = signal.getsignal(signal.SIGINT)
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+    class Worker:
+        def request_stop(self) -> None:
+            events.append("requested")
+
+        def tree_alive(self) -> bool:
+            signal.raise_signal(signal.SIGINT)
+            return True
+
+        def shutdown(self, grace: float) -> None:
+            events.append(("shutdown", grace))
+
+        def read_log(self, name: str, offset: int) -> tuple[str, int]:
+            return "", offset
+
+    monkeypatch.setattr(stack_module.time, "sleep", lambda seconds: pytest.fail("grace wait was not skipped"))
+    stack._executors["service"] = UniProcExecutor.from_workers([Worker()])
+    stack.shutdown(grace=30)
+
+    assert events == ["requested", ("shutdown", 0)]
+    assert stack.force_stop_requested is True
+    assert signal.getsignal(signal.SIGINT) == previous_sigint
+    assert signal.getsignal(signal.SIGTERM) == previous_sigterm
