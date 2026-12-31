@@ -707,6 +707,16 @@ def test_matched_stop_string_and_response_finish_reason(
             },
             False,
         ),
+        (
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "a"}],
+                "stop_reason": "max_tokens",
+                "stop_sequence": "\nObservation:",
+            },
+            False,
+        ),
     ],
     ids=[
         "eos-stop-trains",
@@ -717,6 +727,7 @@ def test_matched_stop_string_and_response_finish_reason(
         "anthropic-stop-sequence-excluded",
         "tool-calls-stop-string-excluded",
         "anthropic-tool-use-stop-sequence-excluded",
+        "anthropic-max-tokens-with-stop-sequence",
     ],
 )
 def test_stop_string_reply_does_not_train_unsampled_eot(response: dict[str, Any], trains: bool) -> None:
@@ -734,7 +745,12 @@ def test_stop_string_reply_does_not_train_unsampled_eot(response: dict[str, Any]
         assert rendered.training["tokens"] == [2, 213, 9, 197, EndOfTurnTemplate.EOT]
         assert rendered.training["loss_mask"] == [1, 1]
     else:
-        expected = "length" if response.get("choices", [{}])[0].get("finish_reason") == "length" else "stop_sequence"
+        if response.get("choices", [{}])[0].get("finish_reason") == "length":
+            expected = "length"
+        elif response.get("stop_reason") == "max_tokens":
+            expected = "max_tokens"
+        else:
+            expected = "stop_sequence"
         assert sample.trajectory["steps"][-1]["metrics"] == {"extra": {"finish_reason": expected}}
         assert result.data.samples == ()
         assert f"finish reasons of the abnormal ends: {expected}" in result.reasons()

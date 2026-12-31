@@ -112,16 +112,18 @@ def finish_reason(reply: Mapping[str, Any]) -> str | None:
 
     It is ``"stop_sequence"`` when a stop string ended the reply: a chat completion's first choice whose
     ``finish_reason`` is ``"stop"`` or ``"tool_calls"`` and in which ``matched_stop_string`` finds a stop string, or
-    an Anthropic message with a non-empty ``stop_sequence`` (also when its ``stop_reason`` is ``"tool_use"``).
-    Otherwise it is that of a chat completion's first choice, an Anthropic ``stop_reason``, or the reason in an
-    OpenAI response's ``incomplete_details``, else its ``status``.
+    an Anthropic message with a non-empty ``stop_sequence`` whose ``stop_reason`` is ``None``, ``"end_turn"``,
+    ``"stop_sequence"``, or ``"tool_use"``. Otherwise it is that of a chat completion's first choice, an Anthropic
+    ``stop_reason``, or the reason in an OpenAI response's ``incomplete_details``, else its ``status``.
     """
     choices = reply.get("choices")
     choice = mapping(choices[0]) if isinstance(choices, list) and choices else {}
     choice_reason = choice.get("finish_reason")
     stop_sequence = reply.get("stop_sequence")
     if (choice_reason in ("stop", "tool_calls") and matched_stop_string(choice) is not None) or (
-        isinstance(stop_sequence, str) and stop_sequence
+        isinstance(stop_sequence, str)
+        and stop_sequence
+        and reply.get("stop_reason") in (None, "end_turn", "stop_sequence", "tool_use")
     ):
         return "stop_sequence"
     reasons = (
