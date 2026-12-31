@@ -6,6 +6,11 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   workflow_dispatch:
+    inputs:
+      platform_checks:
+        description: Also run Seatbelt on macOS and Docker Harbor and local Ray on Linux
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -244,7 +249,7 @@ jobs:
       - run: >-
           uv pip install --system --python python -r pyproject.toml --extra e2b --extra postgres
           "hypothesis>=6.100" "z3-solver>=4.13" pytest pytest-cov "coverage==$COVERAGE_VERSION" pytest-xdist==3.9.0
-          numpy ray openai "psutil>=5.9" "opentelemetry-sdk>=1.25" "opentelemetry-exporter-otlp-proto-http>=1.25"
+          numpy ray openai setproctitle "psutil>=5.9" "opentelemetry-sdk>=1.25" "opentelemetry-exporter-otlp-proto-http>=1.25"
       # Install the pinned training runtime without its GPU dependencies: the
       # tests need it importable, not its GPU stack, and the
       # full requirements pull CUDA torch and the nvidia wheels, which
@@ -341,6 +346,9 @@ jobs:
         run: |
           python -m pytest verification/retired --junitxml=retired.xml
           python verification/history.py --full --junit source.xml --junit retired.xml
+          python verification/history.py --required-report source.xml --modules \
+            tests/inference/engines/vllm/test_vllm_engine.py tests/inference/test_local_engine.py \
+            tests/storage/test_data_store.py tests/deploy/test_open_file_limit.py
         env:
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_SYSTEM: /dev/null
@@ -379,6 +387,56 @@ jobs:
           path: .coverage.${{ matrix.suite }}
           include-hidden-files: true
           if-no-files-found: error
+
+  # These checks need macOS or a Linux runner with a local Docker bridge.
+  platform-checks:
+    if: github.event_name == 'workflow_dispatch' && inputs.platform_checks
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git submodule update --init third_party/reef-client
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install uv==0.12.13
+          uv pip install --system --python python ./third_party/reef-client -e . \
+            "hypothesis>=6.100" pytest pytest-xdist==3.9.0 psutil
+      - name: Run Seatbelt on macOS or Harbor and Ray on Linux
+        shell: bash
+        env:
+          RAY_USAGE_STATS_ENABLED: "0"
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            command -v sandbox-exec
+            tests=(
+              tests/harness/test_native_harness.py::test_a_seatbelt_run_runs_tool_calls_under_the_run_profile
+              tests/harness/test_program_executor.py::test_seatbelt_confines_reads_and_writes_to_the_run
+              tests/harness/test_program_executor.py::test_seatbelt_network_reaches_only_forwarded_loopback_ports
+            )
+          else
+            uv pip install --system --python python ray
+            host=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+            test -n "$host"
+            export REEF_HARBOR_E2E_HOST="$host" REEF_HARBOR_E2E=1 REEF_TEST_RAY=1
+            tests=(
+              tests/recipes/minimal/test_minimal_rounds.py
+              tests/deploy/test_process_executor_ray.py
+              tests/harness/test_evolution_executor_ray.py
+              tests/inference/engines/sglang/test_inference_control.py
+              tests/recipes/openclawrl/test_openclawrl_gpu_pool.py
+            )
+          fi
+          python -m pytest -n 0 "${tests[@]}" --junitxml=platform.xml
+          python verification/history.py --required-report platform.xml --modules "${tests[@]%%::*}"
 
   # The one required check per suite; Reef supports Python 3.12 only.
   test:

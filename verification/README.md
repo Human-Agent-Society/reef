@@ -40,6 +40,11 @@ SDK modules after installing the optional dependencies and requires each module 
 selected source from fixed Git revisions, sometimes with substituted dependencies.
 They preserve old behavior separately from tests of the live package.
 
+The Linux source job installs `setproctitle` and rejects skips in the engine cleanup,
+data store and file limit modules. For a manual CI run, enable `platform_checks` to
+require the macOS Seatbelt tests, the two Docker Harbor rounds and the real Ray
+tests using logical GPU allocations. These jobs need no model credentials.
+
 ## Proof boundaries
 
 [Transition proofs](../tests/core/test_transition_proofs.py) check satisfiable preconditions

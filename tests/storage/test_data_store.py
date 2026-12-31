@@ -310,6 +310,13 @@ def test_a_replacement_deletes_only_the_rows_that_it_checked(open_durable_store,
         assert (other.read("acme", "new") is not None) == isinstance(writer, SQLiteDataStore)
 
 
+def assert_sqlite_writer_excluded(store):
+    with closing(sqlite3.connect(store.engine.url.database, timeout=0)) as competing:
+        with pytest.raises(sqlite3.OperationalError) as locked:
+            competing.execute("BEGIN IMMEDIATE")
+        assert locked.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+
+
 @pytest.mark.parametrize("bulk", [False, True])
 def test_a_delete_reports_an_item_that_another_write_replaced(open_durable_store, monkeypatch, bulk):
     with closing(open_durable_store()) as writer, closing(open_durable_store()) as other:
@@ -322,10 +329,7 @@ def test_a_delete_reports_an_item_that_another_write_replaced(open_durable_store
             monkeypatch.undo()
             if sqlite:
                 # BEGIN IMMEDIATE excludes a competing writer between selection and deletion.
-                with closing(sqlite3.connect(other.engine.url.database, timeout=0)) as competing:
-                    with pytest.raises(sqlite3.OperationalError) as locked:
-                        competing.execute("BEGIN IMMEDIATE")
-                    assert locked.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                assert_sqlite_writer_excluded(other)
             else:
                 other.delete("acme", "a")
                 other.create("acme", [trajectory("a", "successor")])
@@ -5471,8 +5475,43 @@ def test_overlapping_purge_restore_and_delete_keep_live_nodes_readable(open_dura
     first, second, third = calls(1, 2, 3)
     with closing(open_durable_store()) as store:
         if isinstance(store, SQLiteDataStore):
-            pytest.skip("SQLite serializes write transactions")
-        check_overlapping_purge_restore_and_delete(store, monkeypatch, first, second, third)
+            with closing(open_durable_store()) as other:
+                check_serialized_purge_and_restore(store, other, monkeypatch, first, second, third)
+        else:
+            check_overlapping_purge_restore_and_delete(store, monkeypatch, first, second, third)
+
+
+def check_serialized_purge_and_restore(store, other, monkeypatch, first, second, third):
+    # SQLite excludes a second writer already at the first read of the deleted item. Exercise both commit orders.
+    lock = store.lock_scenarios
+
+    def check_write_lock(*args, **kwargs):
+        assert_sqlite_writer_excluded(other)
+        return lock(*args, **kwargs)
+
+    store.create("acme", [first, second, third])
+    for restore_first in (True, False):
+        assert store.delete("acme", first.item_id)
+        with monkeypatch.context() as patch:
+            probe = Mock(side_effect=check_write_lock)
+            patch.setattr(store, "lock_scenarios", probe)
+            if restore_first:
+                store.deleted_items.restore("acme", [first.item_id])
+            else:
+                assert store.deleted_items.purge("acme", first.item_id)
+            probe.assert_called()
+        if restore_first:
+            assert not other.deleted_items.purge("acme", first.item_id)
+            assert other.read("acme", first.item_id).content == first.content
+            assert node_counts(other) == (3, 5)
+        else:
+            with pytest.raises(ItemNotFoundError):
+                other.deleted_items.restore("acme", [first.item_id])
+            assert node_counts(other) == (3, 4)
+        assert [other.read("acme", item.item_id).content for item in (second, third)] == [
+            second.content,
+            third.content,
+        ]
 
 
 def check_overlapping_purge_restore_and_delete(store, monkeypatch, first, second, third):
