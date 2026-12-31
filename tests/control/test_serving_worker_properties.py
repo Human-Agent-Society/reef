@@ -210,3 +210,26 @@ def test_queued_stop_rechecks_policy_tracking_and_active_calls_until_its_deadlin
             with pytest.raises(ItemDeferredError):
                 worker.serve_item(item, Event())
             runtime.stop_serving.assert_not_called()
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    st.floats(0, 1e10),
+    st.floats(0, 1e10),
+    st.floats(0, 1e10),
+    st.integers(0, 10000),
+)
+@example(0.9, 1.5, 1.0, 3)
+@example(0.03, 0.03, 0.29, 0)
+@example(200.0, 150.0, 1000.0, 0)
+def test_deferred_stop_uses_one_clock_read_and_never_rounds_past_the_deadline(now, later, deadline, count):
+    worker = serving_worker()
+    stop = ScheduledStop(ServedArtifact("a", "http://old", "model"), deadline)
+    item = SimpleNamespace(kind=STOP_SERVING_KIND, id="stop", payload=stop.to_json(), deferred_attempt_count=count)
+    worker.queue.current_time.side_effect = [now, later]
+    worker.defer(item, "waiting for the endpoint to drain")
+    available = worker.queue.give_back.call_args.kwargs["available_at"]
+    backoff = min(worker.first_deferral_seconds * 2 ** min(count, 32), worker.max_deferral_seconds)
+    assert now <= available <= now + backoff
+    assert available == max(now, min(deadline, now + backoff))
+    worker.queue.current_time.assert_called_once_with()

@@ -714,20 +714,25 @@ class QueueWorker(ServiceWorker):
         ``fail`` does: else the give-back raises, and the item stays held until its lease expires and uses an
         attempt."""
         reason = reason.strip() or "waiting for capacity"
-        delay_seconds = self.deferral_seconds(item)
-        logger.info("worker %s gives %s back for %.0f s: %s", self.worker_id, item.id, delay_seconds, reason)
+        now = self.queue.current_time()
+        available_at = self.deferral_time(item, now)
+        logger.info("worker %s gives %s back for %.0f s: %s", self.worker_id, item.id, available_at - now, reason)
         try:
             self.queue.give_back(
                 self.queue_name,
                 item.id,
                 self.worker_id,
-                available_at=self.queue.current_time() + delay_seconds,
+                available_at=available_at,
                 error=reason,
                 deferred=True,
                 claim=item,
             )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
+
+    def deferral_time(self, item: WorkItem, now: float) -> float:
+        """When to retry, using one queue clock reading for both the backoff and any deadline."""
+        return now + self.deferral_seconds(item)
 
     def deferral_seconds(self, item: WorkItem) -> float:
         """The wait of ``item`` after a refusal for want of capacity: ``first_deferral_seconds``, doubled for each
