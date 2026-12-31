@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from reef.core.weight_layout import WeightFiles
 from reef.inference.engine_contracts import AdapterEngine
@@ -331,3 +333,69 @@ def test_release_propagates_owner_lost_error(engine: FakeEngine, monkeypatch: py
         manager.release(first, engine)
     assert caught.value is fence
     assert manager.status()["leaked"] == 0
+
+
+# Fixes: eb0c3987c
+@given(st.integers(1, 8), st.booleans())
+def test_full_capacity_refuses_publication_without_disturbing_any_protected_scenario(capacity, newcomer):
+    engine = FakeEngine()
+    manager = AdapterResidencyManager(capacity=capacity)
+    names = {f"s{i}": manager.activate(f"s{i}", "v1", engine, files=FILES) for i in range(capacity)}
+    requested = "new" if newcomer else "s0"
+    with pytest.raises(AdapterCapacityExhaustedError) as refused:
+        manager.activate(requested, "v2", engine, files=FILES)
+    assert type(refused.value) is AdapterCapacityExhaustedError
+    assert f"at least {capacity + int(newcomer) + 1} slots" in str(refused.value)
+    assert engine.unloaded == []
+    assert engine.resident == set(names.values())
+    for scenario, name in names.items():
+        assert current(manager, scenario) == "v1"
+        assert manager.activate(scenario, "v1", engine, files=FILES) == name
+    assert len(engine.loaded) == capacity
+
+
+# Fixes: 9aa2bf66b
+@given(st.integers(0, 5), st.integers(1, 4))
+def test_a_failed_eviction_reports_the_engine_error_then_recovers_in_place(peers, failures):
+    engine = FakeEngine()
+    manager = AdapterResidencyManager(capacity=peers + 2)
+    protected = {manager.activate(f"peer{i}", "v1", engine, files=FILES) for i in range(peers)}
+    old = manager.activate("math", "v1", engine, files=FILES)
+    active = manager.activate("math", "v2", engine, files=FILES)
+    engine.fail_unload.add(old)
+    for _ in range(failures):
+        with pytest.raises(AdapterEvictionFailedError) as failed:
+            manager.activate("math", "v3", engine, files=FILES)
+        assert isinstance(failed.value.__cause__, RuntimeError)
+        assert str(failed.value.__cause__) in str(failed.value)
+        assert manager.status()["leaked"] == 1
+        assert current(manager, "math") == "v2"
+        assert engine.resident == protected | {old, active}
+    engine.fail_unload.clear()
+    new = manager.activate("math", "v3", engine, files=FILES)
+    assert manager.status()["leaked"] == 0
+    assert current(manager, "math") == "v3"
+    assert engine.resident == protected | {active, new}
+    assert engine.unloaded == [old]
+
+
+# Fixes: cbc7f725b
+@given(st.integers(1, 8), st.integers(0, 99), st.booleans())
+def test_a_released_scenario_cannot_keep_a_slot_or_evict_its_peers(capacity, chosen, failure):
+    engine = FakeEngine()
+    manager = AdapterResidencyManager(capacity=capacity)
+    peers = {f"s{i}": manager.activate(f"s{i}", "v1", engine, files=FILES) for i in range(capacity)}
+    scenario = f"s{chosen % capacity}"
+    retired = peers.pop(scenario)
+    if failure:
+        engine.fail_unload.add(retired)
+    result = manager.release(retired, engine)
+    assert (result is not None) == failure
+    assert current(manager, scenario) is None
+    assert manager.status()["protected"] == len(peers)
+    assert manager.status()["leaked"] == int(failure)
+    engine.fail_unload.clear()
+    replacement = manager.activate("next", "v1", engine, files=FILES)
+    assert engine.unloaded == [retired]
+    assert engine.resident == set(peers.values()) | {replacement}
+    assert all(current(manager, name) == "v1" for name in peers)

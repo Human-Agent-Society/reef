@@ -36,7 +36,7 @@ from queue import LifoQueue
 from threading import Lock, RLock
 from typing import Any, Literal
 
-from sqlalchemy import URL, MetaData, Table, case, cast, create_engine, func, select
+from sqlalchemy import URL, LargeBinary, MetaData, Table, case, cast, create_engine, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -332,6 +332,13 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def is_inference(self) -> ColumnElement[bool]:
         return item_is_inference(self.items_table, sqlite=self.sqlite)
+
+    def item_content_bytes(self) -> ColumnElement[int]:
+        # length(text) counts characters. Match the UTF-8 bytes that the writer and segment store count.
+        content = self.items_table.c.content_json
+        if self.sqlite:
+            return func.length(cast(content, LargeBinary))
+        return func.octet_length(func.convert_to(content, "UTF8"))
 
     def evaluation_id(self) -> ColumnElement[Any]:
         return item_evaluation_id(self.items_table, sqlite=self.sqlite)

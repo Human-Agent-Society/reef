@@ -19,6 +19,8 @@ import unicodedata
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / ".github" / "scripts"))
@@ -136,13 +138,21 @@ def test_reef_imports_no_plugin_kind_and_not_the_assembly_list() -> None:
     assert importers == []
 
 
+# Fixes: 8ecb2539e
 @pytest.mark.unit
-def test_the_kinds_that_a_training_image_imports_need_no_sqlalchemy() -> None:
+@settings(max_examples=4, deadline=None)
+@given(
+    st.permutations(
+        ["reef.storage.data.job_data", "reef.storage.data.training_job", "reef.protocol.training.job_data"]
+    )
+)
+@example(["reef.storage.data.training_job", "reef.protocol.training.job_data", "reef.storage.data.job_data"])
+def test_the_kinds_that_a_training_image_imports_need_no_sqlalchemy(modules) -> None:
     # A training image installs Reef without its dependencies and holds no SQLAlchemy. It writes a training backend,
     # runs agents in sandboxes, and reads the formats of a job, so these kinds must import there.
     code = (
         "import sys; sys.modules['sqlalchemy'] = None; from reef.plugins import "
-        "harbor_task, harness, inference_runtime, sandbox, training_backend"
+        f"harbor_task, harness, inference_runtime, sandbox, training_backend; import {', '.join(modules)}"
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr

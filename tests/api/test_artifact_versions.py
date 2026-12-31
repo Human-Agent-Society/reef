@@ -8,10 +8,13 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Thread, current_thread
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.api.inference.served_artifacts import serving_dispatcher
 from tests.support.artifact_versions import ImportingComponent, RecordingExperimentTracker, dispatcher, train
 from tests.support.coordination import memory_coordination
@@ -694,11 +697,18 @@ def test_commit_preserves_experiment_metadata_and_isolates_tracker_failures(
         value.close()
 
 
+# Fixes: f30a5b3d8
 @pytest.mark.unit
-@pytest.mark.parametrize("lose_ack", [False, True])
-def test_experiment_events_follow_durable_commits_and_a_new_training_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lose_ack: bool
-) -> None:
+@settings(max_examples=6, deadline=None)
+@given(st.booleans(), st.integers(1, 3))
+@example(False, 1)
+@example(True, 1)
+def test_experiment_events_follow_durable_commits_and_a_new_training_start(lose_ack, wait_at):
+    with TemporaryDirectory() as root, pytest.MonkeyPatch.context() as monkeypatch:
+        check_event_order(Path(root), monkeypatch, lose_ack, wait_at)
+
+
+def check_event_order(tmp_path, monkeypatch, lose_ack, wait_at):
     tracker = RecordingExperimentTracker()
     value, runtime, _ = dispatcher(tmp_path, experiment_tracker=tracker)
     scenario = value.lifecycle.registry.get_or_create("math")
@@ -707,15 +717,18 @@ def test_experiment_events_follow_durable_commits_and_a_new_training_start(
     advance_to = scenario.commits.advance_to
 
     def record(event: TrainingExperimentEvent) -> None:
-        observed.append((event.context.commit_number, scenario.store.history()[-1].commit_number))
-        recorded.set()
+        history = scenario.store.history()
+        assert sum(commit.commit_number == event.context.commit_number for commit in history) == 1
+        observed.append((event.context.commit_number, history[-1].commit_number))
+        if event.context.commit_number == wait_at:
+            recorded.set()
 
     def record_start(event: TrainFromExperimentEvent) -> None:
         observed.append((event.commit_number, scenario.store.history()[-1].commit_number))
         observed.append(runtime.inference.inference_admission_status["open"])
 
     def advance_after_report(commit: CommitRecord) -> None:
-        if commit.commit_number == 1:
+        if commit.commit_number == wait_at:
             # A stored commit can be reported before the in-memory scenario advances.
             assert recorded.wait(30), "the tracker did not report the stored commit"
         advance_to(commit)

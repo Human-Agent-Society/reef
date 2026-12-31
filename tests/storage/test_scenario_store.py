@@ -10,13 +10,15 @@ import textwrap
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing, suppress
+from contextlib import closing, nullcontext, suppress
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from threading import Barrier, Event, Thread, get_ident
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 from tests.support.records import memory_records
@@ -342,8 +344,14 @@ def test_conflicting_sessions_have_only_one_winner(open_durable_storage):
     second_factory.close()
 
 
-@pytest.mark.parametrize("write", [False, True], ids=["reader", "writer"])
-def test_memory_sessions_wait_for_another_sessions_transaction(write: bool) -> None:
+# Fixes: 3f0865076
+@settings(max_examples=5, deadline=None)
+@given(st.booleans(), st.booleans(), st.integers(0, 5))
+@example(False, False, 0)
+@example(False, True, 0)
+@example(True, False, 0)
+@example(True, True, 0)
+def test_memory_sessions_wait_for_another_sessions_transaction(write: bool, rollback: bool, prior: int) -> None:
     with (
         closing(SQLiteScenarioStorage()) as storage,
         closing(storage.open("math")) as first,
@@ -351,22 +359,27 @@ def test_memory_sessions_wait_for_another_sessions_transaction(write: bool) -> N
     ):
         database = first._database
         assert isinstance(database, SQLiteScenarioDatabase)
+        for step in range(1, prior + 1):
+            first.append_commit(expected_commit_number=step - 1, commit=commit(step))
         started = Event()
 
         def append() -> None:
             started.set()
-            second.append_commit(expected_commit_number=0, commit=commit())
+            second.append_commit(expected_commit_number=prior, commit=commit(prior + 1))
 
         with ThreadPoolExecutor(max_workers=1) as pool:
-            with database._transaction(write=write) as connection:
+            outcome = pytest.raises(RuntimeError, match="abort first") if rollback else nullcontext()
+            with outcome, database._transaction(write=write) as connection:
                 # Shared-cache reads lock the table until their transaction ends.
                 connection.exec_driver_sql("SELECT commit_number FROM scenario_commit").fetchall()
                 pending = pool.submit(append)
                 assert started.wait(60)
                 with pytest.raises(TimeoutError):
                     pending.result(timeout=0.1)
+                if rollback:
+                    raise RuntimeError("abort first")
             pending.result(timeout=60)
-        assert first.history() == (commit(),)
+        assert first.history() == second.history() == tuple(commit(step) for step in range(1, prior + 2))
 
 
 def test_session_refreshes_cached_history_after_another_writer(open_durable_storage):

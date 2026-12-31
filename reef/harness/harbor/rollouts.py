@@ -19,7 +19,6 @@ import argparse
 import asyncio
 import contextlib
 import json
-import math
 import os
 import re
 import sys
@@ -45,6 +44,7 @@ from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 from reef.execution.sandbox.task_environment import HarborEnvironmentConfig, environment_config
 from reef.harness.capture import CaptureObserver, SharedCaptureProxy
+from reef.protocol.base import finite_float
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples.generator import RolloutTurn, TaskRollout
 
@@ -259,16 +259,7 @@ def checked_labels(labels: Mapping[str, str]) -> dict[str, str]:
 
 def rollout_reward(rewards: Mapping[str, float]) -> float | None:
     """The verifier's primary reward (``primary_reward``); None when it names none or wrote nothing finite."""
-    value = primary_reward(rewards)
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        reward = float(value)
-    except OverflowError:
-        return None
-    if not math.isfinite(reward):
-        return None
-    return reward
+    return finite_float(primary_reward(rewards))
 
 
 def missing_reward_error(rewards: Mapping[str, object]) -> str | None:

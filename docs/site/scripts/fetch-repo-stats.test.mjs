@@ -19,8 +19,8 @@ function fixture(context) {
     const DAY = 24 * 60 * 60 * 1000;
     const now = Date.now();
     const createdAt = new Date(now - 365 * DAY).toISOString();
-    const manyCommits = Array.from({ length: 1200 }, (_, index) => ({
-      commit: { committer: { date: new Date(now - Math.floor(index / 40) * DAY).toISOString() } },
+    const commits = Array.from({ length: Number(process.env.STATS_COMMITS) }, (_, index) => ({
+      commit: { committer: { date: new Date(now - (index % 30) * DAY).toISOString() } },
     }));
     const pull = { number: 1, title: "Fix", html_url: "https://example.com/pull/1", user, pull_request: { merged_at: mergedAt } };
     globalThis.fetch = async (url) => {
@@ -36,9 +36,7 @@ function fixture(context) {
       } else if (path.endsWith("/contributors")) {
         data = [user];
       } else if (path.endsWith("/commits")) {
-        data = process.env.STATS_MANY_COMMITS === "1"
-          ? manyCommits.slice((page - 1) * 100, page * 100)
-          : [{ commit: { committer: { date: mergedAt } } }];
+        data = commits.slice((page - 1) * 100, page * 100);
       } else if (path.startsWith("/search/")) {
         data = { total_count: process.env.STATS_FAILURE ? 352 : 351, items: [pull] };
       } else {
@@ -50,10 +48,10 @@ function fixture(context) {
   return {
     target: join(directory, "lib/repo-stats.generated.json"),
     cache: join(directory, ".next/cache/repo-stats.json"),
-    run(failure = "", lifecycle = "prebuild", manyCommits = false) {
+    run(failure = "", lifecycle = "prebuild", commitCount = 1) {
       return spawnSync(process.execPath, ["--import", pathToFileURL(hook).href, script], {
         encoding: "utf8",
-        env: { ...process.env, GITHUB_TOKEN: "test-token", STATS_FAILURE: failure, STATS_MANY_COMMITS: manyCommits ? "1" : "", npm_lifecycle_event: lifecycle },
+        env: { ...process.env, GITHUB_TOKEN: "test-token", STATS_FAILURE: failure, STATS_COMMITS: String(commitCount), npm_lifecycle_event: lifecycle },
       });
     },
   };
@@ -78,27 +76,41 @@ test("a complete fetch caches statistics and restores a corrupt generated file",
   assert.equal(readFileSync(site.target, "utf8"), snapshot);
 });
 
-test("commit activity follows every page instead of stopping at 400 commits", (context) => {
+// Fixes: a0a9c5d97
+test("commit activity counts each day once across full and partial pages", (context) => {
   const site = fixture(context);
-  const result = site.run("", "prebuild", true);
-  assert.equal(result.status, 0, result.stderr);
-  const stats = JSON.parse(readFileSync(site.target, "utf8"));
-  assert.equal(stats.commitsByDay.reduce((sum, day) => sum + day.count, 0), 1200);
-  assert.equal(stats.mergedPulls.windowDays, stats.commitsByDay.length);
+  for (const pages of [1, 4, 12]) {
+    for (const tail of [-1, 0, 1]) {
+      const count = pages * 100 + tail;
+      const result = site.run("", "prebuild", count);
+      assert.equal(result.status, 0, result.stderr);
+      const stats = JSON.parse(readFileSync(site.target, "utf8"));
+      assert.equal(stats.commitsByDay.reduce((sum, day) => sum + day.count, 0), count);
+      // The fixture rotates through 30 dates. The most recent dates receive the remainder.
+      const byDate = stats.commitsByDay.slice(-30).reverse();
+      for (const [age, day] of byDate.entries()) {
+        assert.equal(day.count, Math.floor(count / 30) + Number(age < count % 30));
+      }
+      assert.equal(stats.mergedPulls.windowDays, stats.commitsByDay.length);
+    }
+  }
 });
 
-for (const source of ["target", "cache"]) {
-  test(`partial GitHub outage reuses the complete ${source} snapshot without mixing dates or counts`, (context) => {
-    const site = fixture(context);
-    assert.equal(site.run().status, 0);
-    const previous = readFileSync(site.target, "utf8");
-    rmSync(source === "target" ? site.cache : site.target);
-    const result = site.run("core");
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stderr, /using complete snapshot/);
-    assert.equal(readFileSync(site.target, "utf8"), previous);
-  });
-}
+// Fixes: 8868dbbbd
+test("a GitHub outage reuses a whole snapshot without mixing counts or dates", (context) => {
+  for (const source of ["target", "cache"]) {
+    for (const outage of ["core", "all"]) {
+      const site = fixture(context);
+      assert.equal(site.run().status, 0);
+      const previous = readFileSync(site.target, "utf8");
+      rmSync(source === "target" ? site.cache : site.target);
+      const result = site.run(outage);
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stderr, /using complete snapshot/);
+      assert.equal(readFileSync(site.target, "utf8"), previous);
+    }
+  }
+});
 
 test("production refuses an incomplete snapshot when GitHub core requests fail", (context) => {
   const site = fixture(context);

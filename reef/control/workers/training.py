@@ -147,16 +147,20 @@ class LocalTrainingWorkers:
         the coordination lock, either the registry has no instance, or ``remove`` still comes and takes this worker.
         """
         with self.lock:
-            if self.phase not in ("opening", "running") or self.registry.get_optional(scenario) is None:
-                return
-            key = (scenario, component)
-            worker = self.workers.get(key)
-            if worker is None:
-                worker = self._launch_worker_locked(scenario, component)
-            elif self.phase == "running":
-                self.pending_wakes.add(worker.ready)
-            if self.phase == "running":
-                worker.ready.set()
+            self.start_locked(scenario, component)
+
+    def start_locked(self, scenario: str, component: str | None) -> None:
+        """A transferred wake has the same eligibility rules as a new one. The caller holds the lock."""
+        if self.phase not in ("opening", "running") or self.registry.get_optional(scenario) is None:
+            return
+        key = (scenario, component)
+        worker = self.workers.get(key)
+        if worker is None:
+            worker = self._launch_worker_locked(scenario, component)
+        elif self.phase == "running":
+            self.pending_wakes.add(worker.ready)
+        if self.phase == "running":
+            worker.ready.set()
 
     def wake(self, current: Scenario) -> None:
         """Wake the worker of each trainer of ``current`` that trains."""
@@ -264,11 +268,9 @@ class LocalTrainingWorkers:
                     self.workers.pop(key, None)
                     if restart and self.phase == "running":
                         try:
-                            replacement = self._launch_worker_locked(scenario, component)
+                            self.start_locked(scenario, component)
                         except Exception as exc:
                             restart_error = exc
-                        else:
-                            replacement.ready.set()
             if restart_error is not None:
                 logger.error(
                     "local backend worker failed to restart for scenario %r component %r: %s",

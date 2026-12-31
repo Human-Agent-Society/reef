@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
+from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.harness_jobs import harness_jobs
-from tests.support.harness_service import create_harness_scenario, harness_dispatcher, train_request
+from tests.support.harness_service import create_harness_scenario, drive_job, harness_dispatcher, train_request
 
 from reef.control.api.app import create_app
 from reef.protocol.records import AgentRecord, RequestType
@@ -172,3 +176,44 @@ def test_requests_beyond_eight_are_accepted_and_pending_status_tracks_consumptio
     finally:
         release.set()
         dispatcher.close()
+
+
+# Fixes: ed9c6f3f7
+@settings(max_examples=4, deadline=None)
+@given(st.lists(st.integers(1, 999), min_size=2, max_size=5, unique=True), st.integers(1, 3))
+def test_manual_training_screens_before_storage_and_consumes_only_one_accepted_request_per_step(numbers, retries):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        jobs, live = harness_jobs(root, lambda workspace, services: None)
+        dispatcher = harness_dispatcher(root, live, hold_local_cycles=True)
+
+        async def run():
+            scenario = create_harness_scenario(dispatcher, "agents")
+            ids = [f"training-{number}" for number in numbers]
+            bodies = [
+                {**train_request(f"review example {number}", jobs), "agent_record_id": name}
+                for number, name in zip(numbers, ids, strict=True)
+            ]
+            async with TestClient(TestServer(create_app(dispatcher))) as client:
+                response = await _post(client, bodies[0], scenario="missing")
+                assert response.status == 404
+                assert not dispatcher.scenarios.has("missing")
+                # Stub only the screen's classification so that all submitted text is ordinary task prose.
+                with patch("reef.control.ingest.directive_shaped", return_value=True):
+                    response = await _post(client, bodies[0])
+                    assert response.status == 400
+                    assert bodies[0]["text"] not in await response.text()
+                assert scenario.pending_requests() == 0
+                for body in [*bodies, *([bodies[0]] * retries)]:
+                    response = await _post(client, body)
+                    assert response.status == 200, await response.text()
+                    assert (await response.json())["agent_record_id"] == body["agent_record_id"]
+            assert [request.id for request in scenario.training_requests.queued()] == ids
+            await asyncio.to_thread(drive_job, scenario)
+            assert [request.id for request in scenario.training_requests.queued()] == ids[1:]
+            assert scenario.pending_requests() == len(ids) - 1
+
+        try:
+            asyncio.run(run())
+        finally:
+            dispatcher.close()

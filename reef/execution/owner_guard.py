@@ -1,7 +1,7 @@
 """Run one command in the process group of this guard, and retire the group when its owner goes away.
 
 Usage: ``python owner_guard.py OWNER_FD [--timeout-seconds S] [--grace-seconds S] [--stop-on-signal]
-[--retire-group-after-exit] -- COMMAND...``
+[--retire-group-after-exit] [--guard-in-child] -- COMMAND...``
 
 The caller starts the guard as the leader of a new session and keeps the write end of a pipe; ``OWNER_FD`` is the
 read end. The command runs in the guard's process group, so the guard reaches it and every descendant that stays in
@@ -11,6 +11,9 @@ the group. The guard stops the group when one of these happens first:
 - ``--timeout-seconds`` pass;
 - the guard receives SIGTERM or SIGINT, with ``--stop-on-signal`` only;
 - the command exits, with ``--retire-group-after-exit`` only.
+
+With ``--guard-in-child``, the group leader waits while its child guards the command. Ray kills its workers' direct
+children on exit. The guard remains in the original private group and also stops the command if the leader dies.
 
 To stop the group, the guard sends SIGTERM to it, waits ``--grace-seconds`` (0 by default) and then sends SIGKILL to
 it. The guard reaps the command first, so no zombie outlives it, and stays through the whole grace, since a
@@ -33,6 +36,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import IO
 
 #: The path of this script, which callers run with the Python interpreter.
 SCRIPT = Path(__file__)
@@ -40,22 +44,22 @@ SCRIPT = Path(__file__)
 CHECK_SECONDS = 0.1
 
 
-def retire_group(command: subprocess.Popen[bytes], grace_seconds: float) -> None:
+def retire_group(command: subprocess.Popen[bytes], grace_seconds: float, group: int) -> None:
     """Stop the guard's process group as the module docstring describes. Does not return: SIGKILL ends the guard."""
-    if os.getpgrp() != os.getpid():
-        raise RuntimeError("the owner guard must lead its process group")
+    if os.getpgrp() != group:
+        raise RuntimeError("the owner guard must belong to its original private process group")
     if grace_seconds > 0:
         # The guard stays to escalate, so it ignores the SIGTERM that it sends to its own group.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         grace_end = time.monotonic() + grace_seconds
-        os.killpg(os.getpid(), signal.SIGTERM)
+        os.killpg(group, signal.SIGTERM)
         try:
             command.wait(timeout=grace_seconds)
         except subprocess.TimeoutExpired:
             command.kill()
             command.wait()
         time.sleep(max(0.0, grace_end - time.monotonic()))
-    os.killpg(os.getpid(), signal.SIGKILL)
+    os.killpg(group, signal.SIGKILL)
 
 
 def main(arguments: list[str]) -> int:
@@ -65,6 +69,7 @@ def main(arguments: list[str]) -> int:
     parser.add_argument("--grace-seconds", type=float, default=0.0)
     parser.add_argument("--stop-on-signal", action="store_true")
     parser.add_argument("--retire-group-after-exit", action="store_true")
+    parser.add_argument("--guard-in-child", action="store_true")
     # The command follows the first "--" whole, so argparse never reads its arguments, its own "--" included.
     if "--" not in arguments or arguments.index("--") == len(arguments) - 1:
         parser.error("give the command after --")
@@ -72,10 +77,13 @@ def main(arguments: list[str]) -> int:
     options = parser.parse_args(arguments[:separator])
     command_arguments = arguments[separator + 1 :]
     stopping = False
+    leader_lease: IO[bytes] | None = None
 
     def request_stop(signum: int, frame: object) -> None:
         nonlocal stopping
         stopping = True
+        if leader_lease is not None:
+            leader_lease.close()
 
     def child_exited(signum: int, frame: object) -> None:
         return
@@ -83,6 +91,27 @@ def main(arguments: list[str]) -> int:
     if options.stop_on_signal:
         signal.signal(signal.SIGTERM, request_stop)
         signal.signal(signal.SIGINT, request_stop)
+    group = os.getpid()
+    leader_fd = None
+    if options.guard_in_child:
+        if os.getpgrp() != group:
+            raise RuntimeError("the owner guard must lead its process group")
+        # Fork in this single-threaded launcher, before starting the command. The child stays in
+        # this group, keeping its ID reserved even after Ray kills and reaps the leader.
+        leader_fd, writer = os.pipe()
+        child = os.fork()
+        if child:
+            os.close(leader_fd)
+            os.close(options.owner_fd)
+            # Forward a direct stop to the guard as EOF. Waiting keeps the leader's status
+            # accurate through the grace period, even for a command that ignores SIGTERM.
+            with os.fdopen(writer, "wb", buffering=0) as leader_lease:
+                if stopping:
+                    leader_lease.close()
+                _, status = os.waitpid(child, 0)
+                return os.waitstatus_to_exitcode(status)
+        os.close(writer)
+
     wake_read, wake_write = os.pipe()
     os.set_blocking(wake_read, False)
     os.set_blocking(wake_write, False)
@@ -93,6 +122,8 @@ def main(arguments: list[str]) -> int:
         deadline = None if options.timeout_seconds is None else time.monotonic() + options.timeout_seconds
         with selectors.DefaultSelector() as selector:
             selector.register(options.owner_fd, selectors.EVENT_READ)
+            if leader_fd is not None:
+                selector.register(leader_fd, selectors.EVENT_READ)
             selector.register(wake_read, selectors.EVENT_READ)
             while command.poll() is None and not stopping:
                 wait_seconds = CHECK_SECONDS
@@ -106,7 +137,7 @@ def main(arguments: list[str]) -> int:
                     if key.fd == wake_read:
                         with contextlib.suppress(BlockingIOError):
                             os.read(wake_read, 64)
-                    elif key.fd == options.owner_fd and not os.read(options.owner_fd, 1):
+                    elif not os.read(key.fd, 1):
                         owner_closed = True
                 if owner_closed:
                     break
@@ -116,8 +147,10 @@ def main(arguments: list[str]) -> int:
         os.close(wake_read)
         os.close(wake_write)
     os.close(options.owner_fd)
+    if leader_fd is not None:
+        os.close(leader_fd)
     if command.returncode is None or options.retire_group_after_exit:
-        retire_group(command, options.grace_seconds)
+        retire_group(command, options.grace_seconds, group)
     return command.returncode if command.returncode >= 0 else 128 - command.returncode
 
 

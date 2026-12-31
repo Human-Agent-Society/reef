@@ -25,7 +25,6 @@ in its own way (``decide``), or any other ``Evaluation``.
 
 from __future__ import annotations
 
-import math
 from abc import ABC
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -39,6 +38,7 @@ from reef.core.evaluation.selection import (
     UpdateCandidate,
 )
 from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
+from reef.protocol.base import is_finite_number
 from reef.protocol.evaluation.scores import PairedMeans, RolloutScores, pair_rollouts
 from reef.protocol.evaluation.selection import EVALUATION_SIDES, Evaluation, VersionScores
 
@@ -213,7 +213,7 @@ class ComparePolicy(TaskScorePolicy):
     ):
         if statistic not in STATISTICS:
             raise ValueError(f"the compare statistic must be one of {', '.join(STATISTICS)}")
-        if isinstance(min_margin, bool) or not math.isfinite(min_margin) or min_margin < 0:
+        if not is_finite_number(min_margin) or min_margin < 0:
             raise ValueError("min_margin must be a finite number of at least 0")
         if isinstance(min_scored_share, bool) or not 0 <= min_scored_share <= 1:
             raise ValueError("min_scored_share must be a number from 0 to 1")
@@ -300,7 +300,7 @@ class FloorPolicy(TaskScorePolicy):
     def __init__(
         self, evaluator: HarnessCandidateEvaluator, *, floor_score: float = 1.0, min_scored_share: float = 0.0
     ) -> None:
-        if isinstance(floor_score, bool) or not math.isfinite(floor_score) or floor_score <= 0:
+        if not is_finite_number(floor_score) or floor_score <= 0:
             raise ValueError("floor_score must be a positive number")
         if isinstance(min_scored_share, bool) or not 0 <= min_scored_share <= 1:
             raise ValueError("min_scored_share must be a number from 0 to 1")
