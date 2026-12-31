@@ -286,3 +286,31 @@ def test_a_server_that_does_not_answer_in_time_is_an_error(answer: bytes | None,
         finally:
             done.set()
             thread.join()
+
+
+@pytest.mark.unit
+def test_recipe_commands_percent_encode_scenario_and_run_id(monkeypatch) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def record_call(self, method: str, path: str, body: bytes | None = None, content_type: str = "application/json"):
+        calls.append((method, path))
+        if path.endswith("/output"):
+            return {"round": 0, "attempt": 1, "src": None, "tests": None}
+        return {}
+
+    monkeypatch.setattr(ReefServer, "call", record_call)
+    scenario = "org/team#1?a=b%20c d"
+    run_id = "run/1#x?y=z%20w v"
+    quoted_scenario = "org%2Fteam%231%3Fa%3Db%2520c%20d"
+    quoted_run = "run%2F1%23x%3Fy%3Dz%2520w%20v"
+    base = ["--url", "http://127.0.0.1:9"]
+    cli_main(["recipe", "status", scenario, *base])
+    cli_main(["recipe", "status", scenario, run_id, *base])
+    cli_main(["recipe", "output", scenario, run_id, "0", *base])
+    cli_main(["recipe", "stop", scenario, run_id, *base])
+    assert calls == [
+        ("GET", f"/reef/scenarios/{quoted_scenario}/recipe-runs"),
+        ("GET", f"/reef/scenarios/{quoted_scenario}/recipe-runs/{quoted_run}"),
+        ("GET", f"/reef/scenarios/{quoted_scenario}/recipe-runs/{quoted_run}/rounds/0/output"),
+        ("POST", f"/reef/scenarios/{quoted_scenario}/recipe-runs/{quoted_run}/stop"),
+    ]
