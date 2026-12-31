@@ -5822,3 +5822,33 @@ def test_prune_can_reclaim_deleted_nodes_without_losing_older_live_rows(removed,
         assert held_record_bytes(database) == cap
         assert [database.read("acme", item.item_id).content for item in live] == [item.content for item in live]
         assert database.record_retention.loss("acme", "coding") == RecordLoss()
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.integers(0, 4), st.integers(1, 4), st.integers(0, 3), st.sampled_from(["a", "海", "🦀"]))
+@example(0, 1, 0, "a")
+@example(1, 2, 1, "海")
+def test_pruning_charges_a_shared_parent_only_when_its_last_child_leaves(first, second, kept, character):
+    parent, children = shared_parent_and_children(first + second + kept, character * 128)
+    with closing(LocalTaskFileStore()) as files, closing(SQLiteDataStore(None, files)) as store:
+        store.create("acme", [parent, *children])
+        retention = store.record_retention
+        before = retention.held_bytes()
+        nodes, items = store.nodes_table, store.items_table
+        with store.transaction(read_only=True) as connection:
+            # The parent row can go immediately. Its node must survive while any child still needs it.
+            sizes = connection.execute(
+                select(retention.item_bytes(), nodes.c.body_bytes)
+                .join(nodes, items.c.sequence == nodes.c.node_sequence)
+                .order_by(items.c.sequence)
+            ).all()
+        assert len(sizes) == len(children) + 1
+        for dropped, batch in ((first, 1 + first), (first + second, second)):
+            survivors = sizes[1 + dropped :]
+            cap = sum(row + node for row, node in survivors) + (sizes[0][1] if survivors else 0)
+            assert retention.prune(cap) == batch
+            assert retention.held_bytes() == cap
+            assert retention.loss("acme", "coding").body_bytes == before - cap
+            assert node_counts(store) == (len(survivors) + bool(survivors), 2 * len(survivors))
+            for child in children[dropped:]:
+                assert store.read("acme", child.item_id).content == child.content

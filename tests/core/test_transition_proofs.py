@@ -5,7 +5,7 @@ models, not of the Python interpreter, thread interleavings, a database implemen
 """
 
 import pytest
-from z3 import And, Array, Bool, Bools, If, Implies, Int, Ints, IntSort, Not, Or, Solver, Store, sat, unsat
+from z3 import And, Array, Bool, Bools, If, Implies, Int, Ints, IntSort, Not, Or, Reals, Solver, Store, sat, unsat
 
 from reef.core.work.queue import MAX_LOG_LINES
 from reef.execution.work_logs import MAX_FLUSH_RETRIES
@@ -258,4 +258,79 @@ def test_dropping_an_incomplete_step_removes_exactly_a_suffix_before_shuffle():
         (index < total - dropped) == Not(in_tail),
         Implies(in_tail, And(dropped > 0, index - complete < dropped)),
         Implies(Not(in_tail), index + dropped < total),
+    )
+
+
+@pytest.mark.unit
+def test_retirement_preserves_due_stops_and_caps_retries_across_clock_changes():
+    """ServingWorker.serve_item and defer. Route reads are stable. Queue times are independent reals."""
+    created, checked, now, deadline, backoff = Reals("created checked now deadline backoff")
+    listed, refreshed, in_use, policy, tracked, busy = Bools("listed refreshed in_use policy tracked busy")
+    eligible = And(listed, Not(refreshed), Not(in_use))
+    effective = If(created > checked, created, checked)
+    drained = And(policy, tracked, Not(busy))
+    wait = And(eligible, effective < deadline, Not(drained))
+    stop = And(eligible, Not(wait))
+    # Time can change between the stop decision and the give-back, even beyond the deadline.
+    latest = If(now > deadline, now, deadline)
+    retry = If(now + backoff < latest, now + backoff, latest)
+    prove(
+        [backoff >= 0],
+        Implies(Or(Not(listed), refreshed, in_use), Not(Or(stop, wait))),
+        Implies(And(eligible, Or(created >= deadline, checked >= deadline, drained)), stop),
+        Implies(And(stop, created < deadline, checked < deadline), And(policy, tracked, Not(busy))),
+        Implies(wait, And(now <= retry, retry <= now + backoff)),
+        Implies(And(wait, now >= deadline), retry == now),
+        Implies(And(wait, now < deadline), retry <= deadline),
+        Implies(And(wait, now + backoff >= deadline, now < deadline), retry == deadline),
+        Implies(And(wait, now + backoff < deadline), retry == now + backoff),
+    )
+
+
+@pytest.mark.unit
+def test_eviction_preserves_replacements_and_charges_each_generation_at_most_once():
+    """One candidate per owner and ID. Sequence 0 denotes absence. A lock holds through removal.
+
+    Positive sequences are unique and immutable. Replaying a stale snapshot must be harmless
+    even if another writer has inserted a fresh item since the first eviction.
+    """
+    scanned, current, fresh, size, count, total = Ints("scanned current fresh size count total")
+    replaced = Bool("replaced")
+
+    def evict(sequence, records, charged):
+        matched = sequence == scanned
+        return If(matched, 0, sequence), records + If(matched, 1, 0), charged + If(matched, size, 0)
+
+    after, records, charged = evict(current, count, total)
+    before_replay = If(replaced, fresh, after)
+    remaining, replay_count, replay_total = evict(before_replay, records, charged)
+    prove(
+        [scanned > 0, current >= 0, fresh > scanned, size > 0, count >= 0, total >= 0],
+        Implies(current != scanned, And(after == current, records == count, charged == total)),
+        Implies(current == scanned, And(after == 0, records == count + 1, charged == total + size)),
+        records + If(after > 0, 1, 0) == count + If(current > 0, 1, 0),
+        And(remaining == before_replay, replay_count == records, replay_total == charged),
+    )
+
+
+@pytest.mark.unit
+def test_shared_node_is_charged_once_independent_of_eviction_order_or_paging():
+    """EvictionSizes.count for one node. A reference is either a record or a child node.
+
+    Disjoint batches of references are released with no intervening writes. A final release also
+    passes one release to the parent, so the same transition applies up the ancestor chain.
+    """
+    refs, first, second, size = Ints("refs first second size")
+
+    def release(remaining, batch):
+        return If(And(remaining > 0, remaining == batch), size, 0)
+
+    forward = release(refs, first) + release(refs - first, second)
+    reverse = release(refs, second) + release(refs - second, first)
+    prove(
+        [refs > 0, first >= 0, second >= 0, first + second <= refs, size > 0],
+        forward == reverse,
+        forward == release(refs, first + second),
+        Implies(first + second < refs, forward == 0),
+        Implies(first + second == refs, forward == size),
     )
