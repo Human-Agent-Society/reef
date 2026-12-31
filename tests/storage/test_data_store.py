@@ -2428,7 +2428,14 @@ def test_a_call_listing_advances_by_indexed_sequence_only_as_each_page_is_consum
     items = []
     for index in range(7):
         items.extend([rollout_call(0, 1, index), rollout_call(0, 1, index, scenario="elsewhere")])
+    # If every record belongs to e1, SQLite can legitimately choose the equally selective (owner, kind,
+    # sequence) index. Give it statistics on records of the same kind spread across many evaluations.
+    call, _ = evaluation_call(0, 1, 0)
+    store.create("acme", [evaluation_call_item("coding", "a1", f"other-{i}", call) for i in range(64)])
     expected = store.create("acme", items)[::2]
+    if isinstance(store, SQLiteDataStore):
+        with store.transaction() as connection:
+            connection.exec_driver_sql("ANALYZE data_item")
     query = store.query
     starts = []
     statements = []
@@ -2474,7 +2481,7 @@ def test_a_call_listing_advances_by_indexed_sequence_only_as_each_page_is_consum
             else:
                 for statement, parameters in statements:
                     plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
-                    assert any("data_item_by_evaluation_sequence" in row[-1] for row in plan)
+                    assert any("data_item_by_evaluation_sequence" in row[-1] for row in plan), plan
 
     check()
 
