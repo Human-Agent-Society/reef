@@ -8,11 +8,13 @@ A job's ``objective`` parameter names its algorithm: a built-in name of the back
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, TypeVar
 
 from reef.core.plugins import import_plugin_class
+from reef.core.trajectory.atif import trajectory_reward
+from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData, trajectories
 from reef.train.step_scheduling import StepScheduling
 
@@ -100,6 +102,81 @@ class WeightAlgorithm:
         """
         steps = next_steps(state)
         return TrainingSignal("train", {"steps": steps}, {"steps": steps, "samples": len(trajectories(data))})
+
+
+def group_attempts(group: Sequence[TrajectorySample]) -> tuple[tuple[TrajectorySample, ...], ...]:
+    """Partition a comparison group's samples into attempts, grouping consecutive segments of one attempt.
+
+    ``reef.core.trajectory.rendering.rendered_job_data`` splits a multi-turn trajectory that does not extend one
+    prefix into ``n >= 2`` consecutive samples marked ``training["segment"] = {"index": i, "count": n}`` for
+    ``0 <= i < n``. Unsegmented samples remain 1-element tuples. ``ValueError``: a segment mark is malformed,
+    does not start at index 0, is truncated before ``count`` samples, or breaks the consecutive
+    ``0..count - 1`` run with matching ``count``.
+    """
+
+    def segment_mark(sample: TrajectorySample) -> tuple[int, int] | None:
+        segment = sample.training.get("segment")
+        if segment is None:
+            return None
+        if not isinstance(segment, Mapping) or set(segment) != {"index", "count"}:
+            raise ValueError("training segment must be a mapping with keys 'index' and 'count'")
+        index, count = segment["index"], segment["count"]
+        if (
+            isinstance(index, bool)
+            or not isinstance(index, int)
+            or isinstance(count, bool)
+            or not isinstance(count, int)
+            or count < 2
+            or not 0 <= index < count
+        ):
+            raise ValueError(
+                "training segment must hold integer index and count with count >= 2 and 0 <= index < count, "
+                f"got {segment!r}"
+            )
+        return index, count
+
+    attempts: list[tuple[TrajectorySample, ...]] = []
+    position = 0
+    while position < len(group):
+        first = segment_mark(group[position])
+        if first is None:
+            attempts.append((group[position],))
+            position += 1
+            continue
+        index, count = first
+        if index != 0:
+            raise ValueError(f"multi-segment attempt must start at segment index 0, got index {index} of {count}")
+        end = position + count
+        if end > len(group):
+            raise ValueError(
+                f"multi-segment attempt declares {count} segments, "
+                f"but only {len(group) - position} remain in the group"
+            )
+        for offset in range(1, count):
+            mark = segment_mark(group[position + offset])
+            if mark != (offset, count):
+                raise ValueError(
+                    f"expected segment {offset} of {count} at group offset {position + offset}, got {mark!r}"
+                )
+        attempts.append(tuple(group[position:end]))
+        position = end
+    return tuple(attempts)
+
+
+def attempt_reward(attempt: Sequence[TrajectorySample]) -> float:
+    """The shared finite reward of an attempt's segments.
+
+    Reads ``trajectory_reward`` on every segment so a missing, non-finite, or mismatched reward cannot hide behind
+    the first segment. ``ValueError``: the attempt is empty, a segment has no finite reward, or segments disagree
+    on the reward.
+    """
+    if not attempt:
+        raise ValueError("an attempt must contain at least one sample")
+    rewards = [trajectory_reward(sample) for sample in attempt]
+    reward = rewards[0]
+    if any(other != reward for other in rewards[1:]):
+        raise ValueError(f"segments of one attempt must share the same reward, got {rewards!r}")
+    return reward
 
 
 def next_steps(state: Mapping[str, Any]) -> int:
