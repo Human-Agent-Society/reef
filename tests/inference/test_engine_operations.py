@@ -273,11 +273,15 @@ def test_worker_reloads_full_weights_into_every_engine_with_the_version(engine: 
         worker.load_weights_from_disk("/ckpt/hf", "inc:3")
 
 
-def test_worker_pauses_in_the_configured_mode_and_recovers_only_dead_engines(engine: Engine, ray_get: None) -> None:
+def test_worker_pauses_in_the_configured_mode_and_recovers_only_dead_engines(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, ray_get: None
+) -> None:
     events: list[Any] = []
+    monkeypatch.setattr("ray.wait", lambda refs, **_: (list(refs), []))
 
     def control_engine(name: str) -> SimpleNamespace:
         return SimpleNamespace(
+            check_health=SimpleNamespace(remote=lambda: object()),
             pause_generation=SimpleNamespace(remote=lambda mode: events.append((name, "pause", mode))),
             continue_generation=SimpleNamespace(remote=lambda: events.append((name, "resume"))),
         )
@@ -297,17 +301,75 @@ def test_worker_pauses_in_the_configured_mode_and_recovers_only_dead_engines(eng
     assert events.count("recover") == 1, "nothing dead: no second recovery"
 
 
+def test_worker_check_health_and_recover_replace_dead_and_hung_server_processes(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    healthy_ref = ("ok",)
+    dead_ref = ("dead",)
+    hung_ref = ("hung",)
+    retired: list[Any] = []
+    relaunch_calls = 0
+
+    def fake_get(refs: list[Any], **_: Any) -> list[Any]:
+        values = []
+        for ref in refs:
+            if ref == dead_ref:
+                raise RuntimeError("server process is not running")
+            values.append(ref)
+        return values
+
+    def fake_wait(refs: list[Any], **_: Any) -> tuple[list[Any], list[Any]]:
+        ready = [ref for ref in refs if ref != hung_ref]
+        pending = [ref for ref in refs if ref == hung_ref]
+        return ready, pending
+
+    def raise_submit() -> Any:
+        raise RuntimeError("actor unreachable")
+
+    monkeypatch.setattr("ray.get", fake_get)
+    monkeypatch.setattr("ray.wait", fake_wait)
+    monkeypatch.setattr(engine_worker, "retire_engines", retired.extend)
+
+    healthy = SimpleNamespace(name="healthy", check_health=SimpleNamespace(remote=lambda: healthy_ref))
+    dead = SimpleNamespace(name="dead", check_health=SimpleNamespace(remote=lambda: dead_ref))
+    hung = SimpleNamespace(name="hung", check_health=SimpleNamespace(remote=lambda: hung_ref))
+    unreachable = SimpleNamespace(name="unreachable", check_health=SimpleNamespace(remote=raise_submit))
+
+    def restart_dead_engines() -> None:
+        nonlocal relaunch_calls
+        relaunch_calls += 1
+        group.all_engines = [slot or healthy for slot in group.all_engines]
+
+    group = SimpleNamespace(all_engines=[healthy, dead], recover=restart_dead_engines)
+    worker = engine.worker(group)
+    with pytest.raises(RuntimeError, match="server process is not running"):
+        worker.check_health()
+    group.all_engines = [healthy, dead, hung, unreachable]
+    with pytest.raises(RuntimeError, match="actor unreachable"):
+        worker.check_health()
+    slots = EngineSlots(worker)
+    assert slots.recover() == 3
+    assert retired == [dead, hung, unreachable]
+    assert relaunch_calls == 1
+    assert group.all_engines == [healthy, healthy, healthy, healthy]
+    worker.check_health()
+    assert slots.recover() == 0
+    assert relaunch_calls == 1
+
+
 def test_engine_control_reaches_only_the_live_engines(
     engine: Engine, monkeypatch: pytest.MonkeyPatch, ray_get: None
 ) -> None:
     calls: list[tuple[str, tuple, dict]] = []
     live = SimpleNamespace(
+        check_health=SimpleNamespace(remote=lambda: object()),
         pause_generation=Remote(calls, "pause_generation"),
         continue_generation=Remote(calls, "continue_generation"),
         get_runtime_load_id=Remote(calls, "get_runtime_load_id", "weights:1"),
     )
     group = SimpleNamespace(all_engines=[None, live])
     retired = []
+    monkeypatch.setattr("ray.wait", lambda refs, **_: (list(refs), []))
     monkeypatch.setattr(engine_worker, "retire_engines", retired.extend)
     worker = engine.worker(group, pause_mode="retract")
 
@@ -319,3 +381,128 @@ def test_engine_control_reaches_only_the_live_engines(
     assert group.all_engines == [None, None]
     assert retired == [live]
     assert [name for name, _, _ in calls] == ["get_runtime_load_id", "pause_generation", "continue_generation"]
+
+
+def test_pause_retires_failed_engine_beside_healthy_slot_then_recovery_pauses_both(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[tuple[str, str]] = []
+    retired: list[Any] = []
+
+    def fake_get(refs: list[Any], **_: Any) -> list[Any]:
+        for ref in refs:
+            if isinstance(ref, tuple) and ref[0] == "dead":
+                raise RuntimeError("server process is not running")
+        return list(refs)
+
+    def make_healthy(name: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            name=name,
+            check_health=SimpleNamespace(remote=lambda: ("ok", name)),
+            pause_generation=SimpleNamespace(remote=lambda mode: events.append((name, mode)) or ("paused", name)),
+        )
+
+    def refuse_pause(mode: str) -> Any:
+        raise ConnectionError("server process exited")
+
+    healthy = make_healthy("healthy")
+    replacement = make_healthy("replacement")
+    dead = SimpleNamespace(
+        name="dead",
+        check_health=SimpleNamespace(remote=lambda: ("dead", "dead")),
+        pause_generation=SimpleNamespace(remote=refuse_pause),
+    )
+
+    def restart_dead_engines() -> None:
+        group.all_engines = [slot or replacement for slot in group.all_engines]
+
+    monkeypatch.setattr("ray.get", fake_get)
+    monkeypatch.setattr("ray.wait", lambda refs, **_: (list(refs), []))
+    monkeypatch.setattr(engine_worker, "retire_engines", retired.extend)
+    group = SimpleNamespace(all_engines=[healthy, dead], recover=restart_dead_engines)
+    worker = engine.worker(group, pause_mode="retract")
+
+    assert worker.pause_generation_for_update() == [("paused", "healthy")]
+    assert retired == [dead]
+    assert group.all_engines == [healthy, None]
+    assert worker.control.paused is True
+    assert worker.control.pause_confirmed is True
+    assert events == [("healthy", "retract")]
+
+    assert worker.recover_updatable_engines() == 1
+    assert group.all_engines == [healthy, replacement]
+    assert worker.control.paused is True
+    assert worker.control.pause_confirmed is True
+    assert events == [("healthy", "retract"), ("healthy", "retract"), ("replacement", "retract")]
+
+
+def test_pause_retires_all_failed_engines_and_recovery_pauses_replacements(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[tuple[str, str]] = []
+    retired: list[Any] = []
+    replacements = iter(["replacement-0", "replacement-1"])
+
+    def fake_get(refs: list[Any], **_: Any) -> list[Any]:
+        for ref in refs:
+            if isinstance(ref, tuple) and ref[0] == "dead":
+                raise RuntimeError("server process is not running")
+        return list(refs)
+
+    def refuse_pause(mode: str) -> Any:
+        raise ConnectionError("server process exited")
+
+    def make_dead(name: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            name=name,
+            check_health=SimpleNamespace(remote=lambda: ("dead", name)),
+            pause_generation=SimpleNamespace(remote=refuse_pause),
+        )
+
+    def make_healthy(name: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            name=name,
+            check_health=SimpleNamespace(remote=lambda: ("ok", name)),
+            pause_generation=SimpleNamespace(remote=lambda mode: events.append((name, mode)) or ("paused", name)),
+        )
+
+    dead_engines = [make_dead("dead-0"), make_dead("dead-1")]
+
+    def restart_dead_engines() -> None:
+        group.all_engines = [slot or make_healthy(next(replacements)) for slot in group.all_engines]
+
+    monkeypatch.setattr("ray.get", fake_get)
+    monkeypatch.setattr("ray.wait", lambda refs, **_: (list(refs), []))
+    monkeypatch.setattr(engine_worker, "retire_engines", retired.extend)
+    group = SimpleNamespace(all_engines=list(dead_engines), recover=restart_dead_engines)
+    worker = engine.worker(group, pause_mode="in_place")
+
+    assert worker.pause_generation_for_update() == []
+    assert retired == dead_engines
+    assert group.all_engines == [None, None]
+    assert worker.control.paused is True
+    assert worker.control.pause_confirmed is True
+    assert events == []
+
+    assert worker.recover_updatable_engines() == 2
+    assert [slot.name for slot in group.all_engines] == ["replacement-0", "replacement-1"]
+    assert worker.control.paused is True
+    assert worker.control.pause_confirmed is True
+    assert events == [("replacement-0", "in_place"), ("replacement-1", "in_place")]
+
+
+def test_worker_refuses_to_load_adapters_or_weights_onto_partial_engines(engine: Engine, ray_get: None) -> None:
+    calls: list[tuple[str, tuple, dict]] = []
+    live = SimpleNamespace(
+        load_lora_adapter_from_disk=Remote(calls, "load"),
+        set_runtime_load_id=Remote(calls, "version"),
+        update_weights_from_disk=Remote(calls, "update"),
+    )
+    group = SimpleNamespace(all_engines=[live, None])
+    worker = engine.worker(group)
+
+    with pytest.raises(RuntimeError, match=f"1 of 2 {engine.name} engines are down and cannot load an adapter"):
+        worker.load_adapter_from_disk("math", "/ckpt/adapter", "inc:1")
+    with pytest.raises(RuntimeError, match=f"1 of 2 {engine.name} engines are down and cannot load weights"):
+        worker.load_weights_from_disk("/ckpt/hf", "inc:1")
+    assert calls == []

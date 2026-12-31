@@ -29,6 +29,11 @@ def is_refusal_object(value: Mapping[str, object]) -> bool:
     return value.get("error") is not None and not any(key in value for key in REFUSAL_EXCLUDED_KEYS)
 
 
+def is_vllm_usage_chunk(value: Mapping[str, object]) -> bool:
+    """Whether JSON object ``value`` is a vLLM trailing usage-only stream event (``choices == []`` with ``usage``)."""
+    return value.get("choices") == [] and isinstance(value.get("usage"), Mapping) and value.get("error") is None
+
+
 def has_finish_reason(value: Mapping[str, object], engine: str) -> bool:
     """Whether JSON object ``value`` carries a native finish reason for ``engine``."""
     if engine == "sglang":
@@ -61,7 +66,9 @@ class StreamCompletionVerifier:
     - ``single_refusal`` is true iff ``frame_count >= 1`` and the first JSON event satisfied
       ``is_refusal_object``.
     - ``has_error`` is true iff any observed JSON event had a truthy ``"error"`` value.
-    - ``last_has_finish_reason`` is true iff the most recently observed JSON event satisfied ``has_finish_reason``.
+    - ``last_has_finish_reason`` is true iff the most recently observed JSON event satisfied ``has_finish_reason``;
+      for engines other than ``"sglang"`` (vLLM), events matching ``is_vllm_usage_chunk`` leave this value unchanged,
+      matching ``VLLMStreamCapture.accept``.
     - ``failed`` is a monotonic ``bool`` latch that becomes true upon trailing data after ``SSE_DONE``,
       invalid JSON, a non-object JSON event, or an unfinished non-whitespace event at EOF; once true, subsequent
       bytes are ignored and buffers are cleared.
@@ -193,7 +200,8 @@ class StreamCompletionVerifier:
             self.single_refusal = is_refusal_object(value)
         if value.get("error"):
             self.has_error = True
-        self.last_has_finish_reason = has_finish_reason(value, self.engine)
+        if self.engine == "sglang" or not is_vllm_usage_chunk(value):
+            self.last_has_finish_reason = has_finish_reason(value, self.engine)
 
 
 def generation_stopped(body: bytes, engine: str) -> bool:

@@ -102,6 +102,11 @@ class ReefSGLangEngine(InferenceEngine):
     def get_url(self) -> str:
         return f"http://{self.server_host}:{self.server_port}"
 
+    def check_health(self) -> None:
+        """Raise ``RuntimeError`` if the SGLang server process has not started or has exited."""
+        if self.process is None or not self.process.is_alive():
+            raise RuntimeError(f"SGLang engine {self.rank} server process is not running")
+
     def shutdown(self) -> None:
         try:
             if self.router_ip:
