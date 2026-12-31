@@ -399,6 +399,7 @@ class RayProcessWorker(ProcessWorker):
                     "1",
                     "--stop-on-signal",
                     "--retire-group-after-exit",
+                    "--guard-in-child",
                     "--",
                     *command,
                 ],
