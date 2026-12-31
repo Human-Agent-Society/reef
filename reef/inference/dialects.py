@@ -30,7 +30,7 @@ from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
 from reef.core.trajectory.streams import without_partial_tool_calls
-from reef.inference.anthropic import strip_billing_header_blocks
+from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE, strip_billing_header_blocks, thinking_signature
 from reef.inference.chat_streaming import sse_failure, sse_frame
 from reef.inference.contracts import InferenceHandler
 from reef.inference.types import InferenceArtifact, InferenceStream
@@ -255,8 +255,8 @@ class ConvertedCall(ModelCall):
         backend's chat completion."""
 
     @abstractmethod
-    def event_frame(self, event: Any, chat: Mapping[str, Any]) -> bytes:
-        """One event of LiteLLM's stream as Server-Sent Events bytes of the client's dialect. The event that ends the
+    def event_frames(self, event: Any, chat: Mapping[str, Any]) -> tuple[bytes, ...]:
+        """One event of LiteLLM's stream as Server-Sent Events frames of the client's dialect. The event that ends the
         reply also gets what LiteLLM leaves out of ``chat``, as in ``reply``."""
 
     @abstractmethod
@@ -348,7 +348,8 @@ class ConvertedCall(ModelCall):
                 async for event in events:
                     if exchange.failure is not None:
                         break
-                    yield self.event_frame(event, exchange.completion)
+                    for frame in self.event_frames(event, exchange.completion):
+                        yield frame
             except Exception as exc:
                 failure = f"the backend's stream could not be converted: {exc}"
             if exchange.failure is not None:
@@ -652,10 +653,16 @@ def event_bytes(event: Mapping[str, Any]) -> bytes:
 
 
 class MessagesCall(ConvertedCall):
-    """A call to the Anthropic Messages API."""
+    """A call to the Anthropic Messages API.
+
+    ``signed_thinking`` maps each open thinking block's index to whether it has already carried a non-blank signature
+    (in ``content_block_start`` or a ``signature_delta``), so a blank signature is replaced with
+    ``LOCAL_THINKING_SIGNATURE`` and an unsigned block receives one before ``content_block_stop``.
+    """
 
     def __init__(self, handler: InferenceHandler, payload: Mapping[str, Any], *, model_name: str | None) -> None:
         super().__init__(handler, payload, model_name=model_name)
+        self.signed_thinking: dict[int, bool] = {}
         if named := sorted(MESSAGES_REFUSED & payload.keys()):
             raise refused(f"it cannot take the field {named[0]!r}")
         max_tokens = payload.get("max_tokens")
@@ -701,6 +708,7 @@ class MessagesCall(ConvertedCall):
         return fields
 
     async def convert(self, litellm: ModuleType, exchange: ChatExchange, *, stream: bool) -> Any:
+        self.signed_thinking.clear()
         fields = {key: value for key, value in self.payload.items() if key in MESSAGES_CONVERTED and value is not None}
         system = fields.get("system")
         if isinstance(system, list):
@@ -714,7 +722,11 @@ class MessagesCall(ConvertedCall):
 
     def reply(self, converted: Any, chat: Mapping[str, Any]) -> dict[str, Any]:
         content = [
-            {**block, "signature": ""} if block.get("type") == "thinking" and not block.get("signature") else block
+            (
+                {**block, "signature": thinking_signature(block.get("signature"))}
+                if block.get("type") == "thinking"
+                else block
+            )
             for block in converted["content"]
         ]
         return {
@@ -723,11 +735,57 @@ class MessagesCall(ConvertedCall):
             **requested_tokens(chat),
         }
 
-    def event_frame(self, event: Any, chat: Mapping[str, Any]) -> bytes:
-        tokens = requested_tokens(chat)
-        if not tokens or not event.startswith(b"event: message_delta"):
-            return event
-        return event_bytes({**json.loads(frame_data(event)), **tokens})
+    def event_frames(self, event: Any, chat: Mapping[str, Any]) -> tuple[bytes, ...]:
+        if event.startswith(b"event: message_delta"):
+            tokens = requested_tokens(chat)
+            return (event_bytes({**json.loads(frame_data(event)), **tokens}),) if tokens else (event,)
+        if event.startswith(b"event: content_block_start") and b"thinking" in event:
+            payload = json.loads(frame_data(event))
+            block = payload.get("content_block")
+            index = payload.get("index")
+            if (
+                isinstance(block, Mapping)
+                and block.get("type") == "thinking"
+                and isinstance(index, int)
+                and not isinstance(index, bool)
+            ):
+                signature = block.get("signature")
+                self.signed_thinking[index] = isinstance(signature, str) and bool(signature.strip())
+            return (event,)
+        if event.startswith(b"event: content_block_delta") and b"signature_delta" in event:
+            payload = json.loads(frame_data(event))
+            delta = payload.get("delta")
+            if isinstance(delta, Mapping) and delta.get("type") == "signature_delta":
+                index = payload.get("index")
+                has_index = isinstance(index, int) and not isinstance(index, bool)
+                signature = delta.get("signature")
+                resolved = thinking_signature(signature)
+                if resolved != signature:
+                    if has_index and self.signed_thinking.get(index):
+                        return ()
+                    if has_index:
+                        self.signed_thinking[index] = True
+                    return (event_bytes({**payload, "delta": {**delta, "signature": resolved}}),)
+                if has_index:
+                    self.signed_thinking[index] = True
+            return (event,)
+        if self.signed_thinking and event.startswith(b"event: content_block_stop"):
+            payload = json.loads(frame_data(event))
+            index = payload.get("index")
+            if (
+                isinstance(index, int)
+                and not isinstance(index, bool)
+                and index in self.signed_thinking
+                and not self.signed_thinking.pop(index)
+            ):
+                signature_event = {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "signature_delta", "signature": LOCAL_THINKING_SIGNATURE},
+                }
+                return (event_bytes(signature_event), event)
+            return (event,)
+        return (event,)
 
     def error_frame(self, message: str) -> bytes:
         return event_bytes({"type": "error", "error": {"type": "api_error", "message": message}})
@@ -808,7 +866,7 @@ class ResponsesCall(ConvertedCall):
             output.append(item)
         return output
 
-    def event_frame(self, event: Any, chat: Mapping[str, Any]) -> bytes:
+    def event_frames(self, event: Any, chat: Mapping[str, Any]) -> tuple[bytes, ...]:
         fields = event.model_dump(mode="json", exclude_none=True)
         response = fields.get("response")
         if response is not None and response.get("output"):
@@ -818,7 +876,7 @@ class ResponsesCall(ConvertedCall):
             fields["item"].setdefault("summary", [])
         fields["sequence_number"] = self.event_count
         self.event_count += 1
-        return event_bytes(fields)
+        return (event_bytes(fields),)
 
     def error_frame(self, message: str) -> bytes:
         return event_bytes(

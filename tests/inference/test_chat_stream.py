@@ -5,6 +5,7 @@ import json
 import pytest
 from tests.support.json_reads import count_json_reads
 
+from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE
 from reef.inference.chat_streaming import (
     ChatStreamRelay,
     StreamedToolCall,
@@ -325,3 +326,24 @@ def test_two_calls_of_one_tool_match_in_order_when_only_the_second_streamed_whol
     (delta,) = json.loads(frame.decode()[len("data: ") :])["choices"][0]["delta"]["tool_calls"]
     assert (delta["index"], delta["function"]["arguments"]) == (0, '"}')
     assert [call["id"] for call in calls] == [relay._tools.ids[0], relay._tools.ids[1]]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("after", ["text", "tool_use", "finish"])
+def test_an_anthropic_stream_writer_emits_signature_delta_before_closing_thinking(after: str) -> None:
+    writer = _AnthropicEventWriter("msg-1", model="model", input_tokens=1)
+    frames = [*writer.start(), *writer.thinking("plan")]
+    if after == "text":
+        frames.extend(writer.text("answer"))
+    elif after == "tool_use":
+        frames.extend(writer.tool_call(0, "call-1", "bash", "{}", announced=True))
+    frames.extend(writer.finish({"stop_reason": "end_turn", "stop_sequence": None}, output_tokens=2))
+    events = [json.loads(line[6:]) for frame in frames for line in frame.splitlines() if line.startswith(b"data: {")]
+    thinking_events = [event for event in events if event.get("index") == 0]
+    kinds = [
+        event["delta"]["type"] if event["type"] == "content_block_delta" else event["type"]
+        for event in thinking_events
+    ]
+    assert kinds == ["content_block_start", "thinking_delta", "signature_delta", "content_block_stop"]
+    assert thinking_events[0]["content_block"]["signature"] == ""
+    assert thinking_events[2]["delta"]["signature"] == LOCAL_THINKING_SIGNATURE
