@@ -1410,6 +1410,63 @@ def test_agent_propagates_programming_errors_instead_of_retrying(monkeypatch) ->
 
 
 @pytest.mark.unit
+def test_turn_decision_ignores_skipped_tool_calls(monkeypatch, tmp_path) -> None:
+    modules = load_modules(monkeypatch)
+    report = modules.report
+    next_week = {"command": "./novamind-operation next-week 'grow' 990000 980000 970000"}
+    scripts: dict[str, str] = {}
+    multi_call = {
+        "response": {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "c1",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": json.dumps({"path": "docs/cli.md"})},
+                            },
+                            {
+                                "id": "c2",
+                                "type": "function",
+                                "function": {"name": "bash", "arguments": json.dumps(next_week)},
+                            },
+                            {
+                                "id": "c3",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps(
+                                        {"path": "skipped.py", "content": "nm.pricing.set_prices(A=10)"}
+                                    ),
+                                },
+                            },
+                        ],
+                    }
+                }
+            ]
+        }
+    }
+    assert report.turn_decision(multi_call, scripts) is None
+    assert scripts == {}
+
+    harness = create_harness(monkeypatch, modules, tmp_path)
+    simulation = Simulation()
+    task, tools = Task(simulation), Tools(simulation)
+    responses = [
+        response(tool_call("c1", "read_file", {"path": "docs/cli.md"}), tool_call("c2", "bash", next_week)),
+        response(tool_call("c3", "bash", next_week)),
+        response(tool_call("c4", "bash", next_week)),
+    ]
+    context, _model, _downloads = play(monkeypatch, modules, harness, task, tools, responses)
+    assert [name for name, _arguments in tools.calls] == ["read_file", "bash", "bash"]
+    assert context.metadata["reef"]["agent_record_decisions"] == [None, "next_week", "next_week"]
+    assert [payload["references"] for _scenario, payload in harness.client.calls] == [["r-2"], ["r-3"]]
+
+
+@pytest.mark.unit
 def test_tool_script_rejects_non_object_arguments(monkeypatch, tmp_path) -> None:
     modules = load_modules(monkeypatch)
     assert run_tool(modules, tmp_path, "bash", ["ls"]) == {"result": "Error: Tool arguments must be a JSON object"}
