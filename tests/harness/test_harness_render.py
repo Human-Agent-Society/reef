@@ -1245,8 +1245,9 @@ def test_claude_and_opencode_declare_how_to_continue_a_session(tmp_path) -> None
         adapter = get_adapter(name)
         first = headless_argv(adapter, name, "go on", tmp_path)
         again = headless_argv(adapter, name, "go on", tmp_path, resume=True)
-        # The same run, with --continue after the first argument.
+        # The same run, with --continue after the first argument, and "--" immediately before the task.
         assert again == [*first[:2], "--continue", *first[2:]]
+        assert first[-2:] == ["--", "go on"] and again[-2:] == ["--", "go on"]
     with pytest.raises(ProgramLaunchError, match="adapter 'codex' cannot continue a session"):
         headless_argv(get_adapter("codex"), "codex", "go on", tmp_path, resume=True)
 
@@ -1276,8 +1277,8 @@ def test_a_descriptor_declares_its_stream_rewrites_and_refuses_unknown_names(tmp
         load_descriptor(write_descriptor(tmp_path, invalid))
 
 
-def test_opencode_alone_of_the_bundled_adapters_reads_its_task_from_stdin() -> None:
-    assert [name for name in BUILTIN_ADAPTERS if get_adapter(name).task_on_stdin] == ["opencode"]
+def test_opencode_and_pi_alone_of_the_bundled_adapters_read_their_task_from_stdin() -> None:
+    assert [name for name in BUILTIN_ADAPTERS if get_adapter(name).task_on_stdin] == ["opencode", "pi"]
 
 
 def test_no_bundled_adapter_keeps_host_environment_or_has_a_bind_mounted_root() -> None:
@@ -1285,3 +1286,26 @@ def test_no_bundled_adapter_keeps_host_environment_or_has_a_bind_mounted_root() 
     for name in BUILTIN_ADAPTERS:
         descriptor = get_adapter(name)
         assert descriptor.host_env == {} and not descriptor.is_root_bind_mounted, name
+
+
+def test_descriptor_layer_validates_converted_args(tmp_path: Path) -> None:
+    base = descriptor_data("codex")
+    base["run"]["layer"]["converted_args"] = [["-c", "window={context_window}"]]
+    loaded = load_descriptor(write_descriptor(tmp_path, base))
+    assert loaded.layer is not None and loaded.layer.converted_args == (("-c", "window={context_window}"),)
+
+    for bad, message in (
+        ([["-c", "k={token}"]], r"layer converted_args must not hold \{token\}"),
+        ([[]], "layer converted_args must be non-empty groups of strings"),
+        ([[123]], "layer converted_args must be non-empty groups of strings"),
+        ("-c x", "run layer 'converted_args' must be a list of argument groups"),
+    ):
+        invalid = descriptor_data("codex")
+        invalid["run"]["layer"]["converted_args"] = bad
+        with pytest.raises(DescriptorError, match=message):
+            load_descriptor(write_descriptor(tmp_path, invalid))
+
+    unknown_key = descriptor_data("codex")
+    unknown_key["run"]["layer"]["extra"] = []
+    with pytest.raises(DescriptorError, match="args, converted_args, env, register and unregister"):
+        load_descriptor(write_descriptor(tmp_path, unknown_key))

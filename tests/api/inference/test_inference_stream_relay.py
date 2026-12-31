@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import closing, nullcontext
 from pathlib import Path
@@ -27,10 +28,12 @@ from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 
 from reef.artifact.artifact import Artifact
+from reef.core.errors import ServiceUnavailableError
 from reef.core.http.wire import parse_request_headers
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.harness.adapters import get_adapter
+from reef.inference.api.call_records import CallRecords
 from reef.inference.api.row_selection import RowSelection
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
@@ -40,6 +43,7 @@ from reef.inference.chat_streaming import parse_sse_payload
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.types import InferenceArtifact, InferenceStream
+from reef.protocol.base import ReefError
 from reef.protocol.records import RequestType
 from reef.storage.coordination.store import Coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -411,3 +415,63 @@ def test_a_stream_that_the_client_cuts_is_recorded_unless_the_client_records_it(
     else:
         [record] = records
         assert {name: record[name] for name in recorded} == recorded
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "failure",
+    [ReefError("record refused"), ServiceUnavailableError("record store down")],
+)
+def test_stream_relay_aborts_without_second_response_when_record_stream_raises(
+    relay_stores: tuple[Coordination, SQLiteScenarioStorage],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: ReefError,
+) -> None:
+    """A ``ReefError`` from ``record_stream`` after headers are sent aborts instead of writing a second response."""
+    calls = 0
+
+    def fail_record(self: CallRecords, *args: object, **kwargs: object) -> str:
+        nonlocal calls
+        calls += 1
+        raise failure
+
+    monkeypatch.setattr(CallRecords, "record_stream", fail_record)
+
+    async def run() -> None:
+        coordination, storage = relay_stores
+        payload = json.dumps({"stream": True, "model": "anthropic/claude", "input": []}).encode()
+        async with relay_client(coordination, storage, ScriptedStreamHandler()) as client:
+            assert client.port is not None
+            reader, writer = await asyncio.open_connection("127.0.0.1", client.port)
+            raw = bytearray()
+            try:
+                writer.write(
+                    b"POST /v1/responses HTTP/1.1\r\n"
+                    b"Host: reef\r\n"
+                    b"x-reef-scenario: reef-codex\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(payload)}\r\n\r\n".encode()
+                    + payload
+                )
+                await writer.drain()
+                async with asyncio.timeout(5):
+                    try:
+                        while data := await reader.read(65536):
+                            raw.extend(data)
+                    except ConnectionResetError:
+                        pass
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            assert re.findall(rb"HTTP/1\.[01] \d{3}", raw) == [b"HTTP/1.1 200"], bytes(raw)
+            assert b"response.created" in raw
+            assert b"response.completed" not in raw and b'"reef"' not in raw
+            assert calls == 1
+
+            async with asyncio.timeout(5), _post_codex_stream(client) as answer:
+                assert answer.status == 200
+                with pytest.raises(aiohttp.ClientError):
+                    await answer.read()
+            assert calls == 2
+
+    asyncio.run(run())

@@ -424,6 +424,15 @@ def test_an_endpoint_stops_its_loop_when_a_call_or_the_connections_do_not_end(ki
     assert endpoint.server.loop is None and thread is not None and not thread.is_alive()
     assert loop is not None and loop.is_closed()
 
+    # A timed-out task can never run its done callback on the now closed loop.
+    async def restarted(path: str, payload: dict):
+        return 200, {"ok": True}
+
+    monkeypatch.setattr(endpoint, "answer", restarted)
+    with endpoint:
+        assert post_json(endpoint.url, {}) == (200, b'{"ok": true}')
+        assert all(task.get_loop() is endpoint.server.loop for task in endpoint.server.registration.inflight_tasks)
+
 
 def test_artifact_endpoint_closes_fast_without_five_second_stall() -> None:
     import time
@@ -585,3 +594,47 @@ def test_a_shared_host_refuses_the_call_of_a_rollout_that_does_not_drain(monkeyp
         assert refused.value.code == 503
     finally:
         host.close()
+
+
+def test_served_rollout_keeps_its_route_until_cancelled_calls_finish(monkeypatch) -> None:
+    from reef.evaluation.service.endpoints import LocalCandidateEndpoints
+
+    started, finish, released = threading.Event(), threading.Event(), threading.Event()
+
+    @contextlib.contextmanager
+    def serving_runtime(scenario, served):
+        try:
+            yield SimpleNamespace(serves_any_artifact=False)
+        finally:
+            released.set()
+
+    async def slow_call(self, path, payload):
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            while not finish.is_set():
+                await asyncio.sleep(0.01)
+            raise
+
+    monkeypatch.setattr(ArtifactEndpoint, "answer", slow_call)
+    served = ServedArtifact("art-1", "http://engine.test", "m")
+    rollout = SimpleNamespace(
+        scenario="s", served=served, evaluation_id="e", task_index=0, repeat=0, log_probs=False, serving_config=None
+    )
+    endpoints = LocalCandidateEndpoints(SimpleNamespace(serving_runtime=serving_runtime))
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with endpoints.open(rollout, served) as endpoint:
+                call = pool.submit(post_json, endpoint.url, {})
+                assert started.wait(timeout=5)
+                monkeypatch.setattr(artifact_endpoint_server, "LOOP_STEP_TIMEOUT_SECONDS", 0.2)
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                call.result(timeout=5)
+            assert refused.value.code == 503
+            assert not released.is_set()
+            finish.set()
+            assert released.wait(timeout=5)
+    finally:
+        finish.set()
+        endpoints.close()

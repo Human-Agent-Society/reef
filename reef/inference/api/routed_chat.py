@@ -60,6 +60,7 @@ async def relay_routed_stream(
     body = bytearray()
     error: str | None = None
     record_attempted = False
+    unhandled = False
     response: web.StreamResponse | None = None
     try:
         # Only Reef issues receipts and artifact headers. This request selected an external target.
@@ -113,38 +114,54 @@ async def relay_routed_stream(
     except ConnectionResetError as exc:
         if response is None:
             error = f"{type(exc).__name__}: {exc}"
+            unhandled = True
             raise
         error = ROUTED_DISCONNECT_ERROR
     except asyncio.CancelledError:
         error = ROUTED_CANCELLED_ERROR
+        unhandled = True
         raise
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
+        unhandled = True
+        raise
+    except BaseException:
+        unhandled = True
         raise
     finally:
         if error is not None:
             logger.warning("routed stream for record %s ended early: %s", pending.item.agent_record_id, error)
         try:
-            await upstream.close()
-        finally:
-            if not record_attempted:
-                raw_body = b"" if upstream.record_response is not None else bytes(body)
-                await routed.persist(
-                    asyncio.to_thread(
-                        record_stream_and_persist,
-                        routed,
-                        pending,
-                        upstream,
-                        raw_body,
-                        complete=False,
-                        error=error,
-                        aggregated_text=None,
-                        aborted=None,
+            try:
+                await upstream.close()
+            finally:
+                if not record_attempted:
+                    raw_body = b"" if upstream.record_response is not None else bytes(body)
+                    await routed.persist(
+                        asyncio.to_thread(
+                            record_stream_and_persist,
+                            routed,
+                            pending,
+                            upstream,
+                            raw_body,
+                            complete=False,
+                            error=error,
+                            aggregated_text=None,
+                            aborted=None,
+                        )
                     )
-                )
-    if error is not None and error != INFERENCE_ABORT_ERROR and request.transport is not None:
-        # Standard SDKs accept a clean HTTP EOF even without an SSE terminal event.
-        request.transport.abort()
+        except BaseException:
+            unhandled = True
+            raise
+        finally:
+            if (
+                (unhandled or (error is not None and error != INFERENCE_ABORT_ERROR))
+                and response is not None
+                and response.prepared
+                and request.transport is not None
+            ):
+                # Standard SDKs accept a clean HTTP EOF even without an SSE terminal event.
+                request.transport.abort()
     return response
 
 
