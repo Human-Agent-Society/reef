@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
@@ -23,6 +25,7 @@ from reef.core.work.inference import (
     ServePayload,
     ServeRequest,
 )
+from reef.execution.workers import ItemDeferredError
 
 
 def serving_worker():
@@ -33,7 +36,10 @@ def serving_worker():
         worker_id="owner",
     )
     worker.owner = Mock(lease_lost=Event())
+    worker.owner.lifecycle.runtime.dropped_scenarios.return_value = {}
     worker.routes.due_stops.return_value = ()
+    worker.routes.due_or_idle_stops.return_value = ()
+    worker.queue.current_time.return_value = 0.0
     return worker
 
 
@@ -165,7 +171,9 @@ def test_a_retirement_invalidates_only_scenarios_that_must_reactivate_the_stoppe
     stop = ScheduledStop(stopped, 1.0)
     worker.routes.due_stops.return_value = (stop,)
     worker.routes.is_referenced.return_value = referenced
-    worker.serve_item(SimpleNamespace(kind=STOP_SERVING_KIND, payload=stop.to_json()), Event())
+    # The stop was already due when queued. A later clock rollback cannot make it early.
+    item = SimpleNamespace(kind=STOP_SERVING_KIND, payload=stop.to_json(), created_at=stop.stop_after)
+    worker.serve_item(item, Event())
     assert runtime.stop_serving.call_count == int(not referenced)
     assert set(worker.activated) == {key for key, value in bindings.items() if value is not None}
 
@@ -177,3 +185,28 @@ def test_a_retirement_invalidates_only_scenarios_that_must_reactivate_the_stoppe
         assert [call.args[-1] for call in activate.call_args_list] == [
             f"s{i}" for i, same in enumerate(same_url) if same and not referenced
         ]
+
+
+# Fixes: 2e518e9ab
+def test_queued_stop_rechecks_policy_tracking_and_active_calls_until_its_deadline():
+    served = ServedArtifact("a", "http://old", "model")
+    stop = ScheduledStop(served, 1.0)
+    for created, now, policy, tracking, active in product(
+        (0.0, 1.0, 2.0), (0.0, 1.0, 2.0), (False, True), (False, True), (False, True)
+    ):
+        worker = serving_worker()
+        runtime = worker.owner.lifecycle.runtime
+        runtime.retire_when_idle.return_value = policy
+        runtime.handler_for.return_value = SimpleNamespace(tracks_requests=tracking)
+        worker.routes.due_stops.return_value = (stop,)
+        worker.routes.is_referenced.return_value = False
+        worker.routes.has_requests.return_value = active
+        worker.queue.current_time.return_value = now
+        item = SimpleNamespace(kind=STOP_SERVING_KIND, payload=stop.to_json(), created_at=created)
+        if created >= stop.stop_after or now >= stop.stop_after or (policy and tracking and not active):
+            worker.serve_item(item, Event())
+            runtime.stop_serving.assert_called_once_with(served)
+        else:
+            with pytest.raises(ItemDeferredError):
+                worker.serve_item(item, Event())
+            runtime.stop_serving.assert_not_called()
