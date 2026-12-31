@@ -16,9 +16,17 @@ function fixture(context) {
   writeFileSync(hook, `
     const user = { login: "contributor", type: "User", avatar_url: "https://example.com/avatar", html_url: "https://example.com/user", contributions: 1 };
     const mergedAt = new Date().toISOString();
+    const DAY = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    const createdAt = new Date(now - 365 * DAY).toISOString();
+    const manyCommits = Array.from({ length: 1200 }, (_, index) => ({
+      commit: { committer: { date: new Date(now - Math.floor(index / 40) * DAY).toISOString() } },
+    }));
     const pull = { number: 1, title: "Fix", html_url: "https://example.com/pull/1", user, pull_request: { merged_at: mergedAt } };
     globalThis.fetch = async (url) => {
-      const path = new URL(url).pathname;
+      const parsed = new URL(url);
+      const path = parsed.pathname;
+      const page = Number(parsed.searchParams.get("page") ?? 1);
       if (process.env.STATS_FAILURE === "all" || (process.env.STATS_FAILURE === "core" && !path.startsWith("/search/"))) {
         return new Response("{}", { status: 403 });
       }
@@ -28,11 +36,13 @@ function fixture(context) {
       } else if (path.endsWith("/contributors")) {
         data = [user];
       } else if (path.endsWith("/commits")) {
-        data = [{ commit: { committer: { date: mergedAt } } }];
+        data = process.env.STATS_MANY_COMMITS === "1"
+          ? manyCommits.slice((page - 1) * 100, page * 100)
+          : [{ commit: { committer: { date: mergedAt } } }];
       } else if (path.startsWith("/search/")) {
         data = { total_count: process.env.STATS_FAILURE ? 352 : 351, items: [pull] };
       } else {
-        data = { stargazers_count: 4274, forks_count: 347, created_at: mergedAt };
+        data = { stargazers_count: 4274, forks_count: 347, created_at: createdAt };
       }
       return Response.json(data);
     };
@@ -40,10 +50,10 @@ function fixture(context) {
   return {
     target: join(directory, "lib/repo-stats.generated.json"),
     cache: join(directory, ".next/cache/repo-stats.json"),
-    run(failure = "", lifecycle = "prebuild") {
+    run(failure = "", lifecycle = "prebuild", manyCommits = false) {
       return spawnSync(process.execPath, ["--import", pathToFileURL(hook).href, script], {
         encoding: "utf8",
-        env: { ...process.env, GITHUB_TOKEN: "test-token", STATS_FAILURE: failure, npm_lifecycle_event: lifecycle },
+        env: { ...process.env, GITHUB_TOKEN: "test-token", STATS_FAILURE: failure, STATS_MANY_COMMITS: manyCommits ? "1" : "", npm_lifecycle_event: lifecycle },
       });
     },
   };
@@ -66,6 +76,15 @@ test("a complete fetch caches statistics and restores a corrupt generated file",
   const recovery = site.run("all");
   assert.equal(recovery.status, 0, recovery.stderr);
   assert.equal(readFileSync(site.target, "utf8"), snapshot);
+});
+
+test("commit activity follows every page instead of stopping at 400 commits", (context) => {
+  const site = fixture(context);
+  const result = site.run("", "prebuild", true);
+  assert.equal(result.status, 0, result.stderr);
+  const stats = JSON.parse(readFileSync(site.target, "utf8"));
+  assert.equal(stats.commitsByDay.reduce((sum, day) => sum + day.count, 0), 1200);
+  assert.equal(stats.mergedPulls.windowDays, stats.commitsByDay.length);
 });
 
 for (const source of ["target", "cache"]) {

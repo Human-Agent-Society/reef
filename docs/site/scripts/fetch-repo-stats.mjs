@@ -129,7 +129,7 @@ await step("commit activity", async () => {
     counts.set(new Date(windowStart.getTime() + day * DAY).toISOString().slice(0, 10), 0);
   }
   counts.set(now.toISOString().slice(0, 10), counts.get(now.toISOString().slice(0, 10)) ?? 0);
-  for (let page = 1; page <= 4; page += 1) {
+  for (let page = 1; ; page += 1) {
     const commits = await get(`/repos/${repo}/commits?since=${windowStart.toISOString()}&per_page=100&page=${page}`);
     for (const commit of commits) {
       const date = commit.commit?.committer?.date?.slice(0, 10);
