@@ -454,12 +454,13 @@ class ArtifactEndpointServer:
     def start(self) -> None:
         """Start the event loop, open ``connections``, and bind the aiohttp loopback server."""
         self.responder.closed.clear()
-        # The abort event of an earlier start belongs to that start's loop, which is closed.
-        self.registration.abort_event = None
+        # A timed-out drain may leave tasks whose done callbacks cannot run on the closed loop.
+        # Keep each handler and its drain on the same registration for the lifetime of this loop.
+        registration = self.registration = EndpointRegistration(self.responder)
         app = web.Application(client_max_size=REQUEST_BODY_MAX_BYTES)
 
         async def handle(request: web.Request) -> web.StreamResponse:
-            return await self.registration.handle_http_request(request, request.path, self.runtime.connections)
+            return await registration.handle_http_request(request, request.path, self.runtime.connections)
 
         app.router.add_post("/{tail:.*}", handle)
         self.runtime.start(app)
