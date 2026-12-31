@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -19,14 +20,54 @@ UNENCODABLE_RECORD_ERRORS = (
 )
 
 
-def safe_ascii_json(value: object) -> str:
-    """Encode ``value`` as ASCII JSON text, escaping non-ASCII characters including lone surrogates.
+def replace_non_finite_floats(value: object, seen: set[int]) -> object:
+    """Return ``value`` with non-finite floats replaced by ``"NaN"``, ``"Infinity"``, or ``"-Infinity"``."""
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    if isinstance(value, dict | list | tuple):
+        obj_id = id(value)
+        if obj_id in seen:
+            raise ValueError("Circular reference detected")
+        seen.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                return {
+                    (
+                        replace_non_finite_floats(key, seen)
+                        if isinstance(key, float) and not math.isfinite(key)
+                        else key
+                    ): replace_non_finite_floats(item, seen)
+                    for key, item in value.items()
+                }
+            if isinstance(value, list):
+                return [replace_non_finite_floats(item, seen) for item in value]
+            return tuple(replace_non_finite_floats(item, seen) for item in value)
+        finally:
+            seen.remove(obj_id)
+    return value
 
-    Falls back to ``repr`` (and then the type name) when JSON encoding fails, so the returned text is always valid
-    UTF-8 JSON text.
+
+def safe_ascii_json(value: object) -> str:
+    """Encode ``value`` as valid RFC 8259 ASCII JSON text, escaping non-ASCII characters including lone surrogates.
+
+    Replaces non-finite floats (``NaN``, ``Infinity``, ``-Infinity``) with string representations before encoding with
+    ``allow_nan=False`` so strict JSON decoders accept the text without losing the surrounding structure. Falls back to
+    ``repr`` (and then the type name, which loses body contents) when JSON encoding fails, so the returned text is
+    always valid UTF-8 JSON text.
     """
     try:
-        return json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+        try:
+            return json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True, allow_nan=False)
+        except ValueError:
+            return json.dumps(
+                replace_non_finite_floats(value, set()),
+                ensure_ascii=True,
+                separators=(",", ":"),
+                sort_keys=True,
+                allow_nan=False,
+            )
     except (TypeError, ValueError, RecursionError):
         try:
             return json.dumps(repr(value), ensure_ascii=True)

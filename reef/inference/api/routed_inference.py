@@ -219,8 +219,9 @@ class RoutedInference:
         try:
             return self.records.accept_record(item)
         except UNENCODABLE_RECORD_ERRORS as exc:
+            request_body = {key: value for key, value in item.payload.items() if key != "response"}
             fallback_payload = fallback_record_payload(
-                item.payload,
+                request_body,
                 response,
                 exc,
                 artifact_id=item.artifact_id,

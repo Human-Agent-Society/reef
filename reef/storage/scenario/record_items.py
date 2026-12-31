@@ -39,7 +39,13 @@ from typing import Any, cast
 
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
 from reef.core.model_calls import CallSummary
-from reef.core.records_types import FALLBACK_RECORD_KEY, UNENCODABLE_RECORD_ERRORS, RecordLoss, fallback_record_payload
+from reef.core.records_types import (
+    FALLBACK_RECORD_KEY,
+    UNENCODABLE_RECORD_ERRORS,
+    RecordLoss,
+    fallback_record_payload,
+    is_utf8_json,
+)
 from reef.core.trajectory.atif import TrajectoryBuilder
 from reef.core.trajectory.index import RecordLink, RequestValues, TrajectoryIndex, declared_parent, trajectory_calls
 from reef.core.work.data import MAX_QUERY_LIMIT
@@ -446,8 +452,17 @@ class RunCallStore:
             )
             response_body: object = payload.get("response") if isinstance(payload, Mapping) else None
             fallback_payload = fallback_record_payload(request_body, response_body, exc, artifact_id=self.artifact_id)
+            fallback_summary = (
+                replace(summary, finish_reason=None)
+                if summary.finish_reason is not None and not is_utf8_json(summary.finish_reason)
+                else summary
+            )
             fallback_item = run_call_item(
-                replace(record, payload=fallback_payload), self.source, self.run_id, self.session, asdict(summary)
+                replace(record, payload=fallback_payload),
+                self.source,
+                self.run_id,
+                self.session,
+                asdict(fallback_summary),
             )
             self.create_call_item(fallback_item)
             logger.warning(

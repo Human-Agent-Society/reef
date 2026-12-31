@@ -1131,6 +1131,7 @@ def test_routed_unencodable_response_and_bad_references_return_answer_with_fallb
                         [record] = scenario.records.replay("coding")
                         assert record.references == ()
                         assert record.payload["raw_record"]["encoding"] == "ascii_json"
+                        assert "response" not in json.loads(record.payload["raw_record"]["request_json"])
                         assert r"\ud83d" in record.payload["raw_record"]["response_json"]
                         assert record.payload["response"] == {}
                         assert "routing" in record.payload["metadata"]

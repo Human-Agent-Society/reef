@@ -21,7 +21,7 @@ from reef.control.recipe.rounds.models import SetPlan, fingerprint_of
 from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.core.errors import MissingResourceError
 from reef.core.http.auth import RoundCredential
-from reef.core.records_types import UNENCODABLE_RECORD_ERRORS, safe_reason
+from reef.core.records_types import FALLBACK_RECORD_KEY, UNENCODABLE_RECORD_ERRORS, safe_reason
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import TeacherRequest
 from reef.core.values import check_finite_numbers
@@ -483,19 +483,28 @@ def group_trajectories(
                         raise ValueError(
                             f"record {call_record.agent_record_id!r} is no call: a record's calls are inference records"
                         )
-                if len({canonical_json(call_record.payload.get("tools") or None) for call_record in inferences}) > 1:
+                if any(FALLBACK_RECORD_KEY in call_record.payload for call_record in inferences):
+                    logger.warning(
+                        "skipping record %s in %s: fallback record omits tool metadata",
+                        record_id,
+                        scenario,
+                    )
+                elif len({canonical_json(call_record.payload.get("tools") or None) for call_record in inferences}) > 1:
                     # A trajectory has one list of tools, with which the trainer renders each reply.
                     raise ValueError(
                         f"the calls of record {record.agent_record_id!r} have different tools: one sample has one list"
                     )
-                try:
-                    built = choice.applied(reported_trajectory(record, inferences))
-                    if valid_trajectory(built):
-                        given.append(built)
-                    else:
-                        logger.warning("skipping record %s in %s: trajectory cannot be stored", record_id, scenario)
-                except UNENCODABLE_RECORD_ERRORS as exc:
-                    logger.warning("skipping record %s in %s: %s", record_id, scenario, safe_reason(exc))
+                else:
+                    try:
+                        built = choice.applied(reported_trajectory(record, inferences))
+                        if valid_trajectory(built):
+                            given.append(built)
+                        else:
+                            logger.warning(
+                                "skipping record %s in %s: trajectory cannot be stored", record_id, scenario
+                            )
+                    except UNENCODABLE_RECORD_ERRORS as exc:
+                        logger.warning("skipping record %s in %s: %s", record_id, scenario, safe_reason(exc))
         # A call of the record that is gone leaves the record without a trajectory, rather than with a part of one.
         elif all(calls and all(call in available for call in calls) for calls in paths[record_id]):
             try:

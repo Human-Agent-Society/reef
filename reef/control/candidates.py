@@ -17,7 +17,12 @@ from threading import Lock
 from reef.artifact.artifact import Artifact
 from reef.control.scenario.access import ScenarioAccess
 from reef.core.evaluation.calls import EvaluationCall, EvaluationTrajectory
-from reef.core.records_types import FALLBACK_RECORD_KEY, UNENCODABLE_RECORD_ERRORS, fallback_record_payload
+from reef.core.records_types import (
+    FALLBACK_RECORD_KEY,
+    UNENCODABLE_RECORD_ERRORS,
+    fallback_record_payload,
+    is_utf8_json,
+)
 from reef.core.serving import ServedArtifact
 from reef.evaluation.service.endpoints import CandidateArtifacts
 from reef.inference.contracts import InferenceRuntime
@@ -192,11 +197,14 @@ class ScenarioCandidates(CandidateArtifacts):
                 artifact_id=artifact_id,
                 include_response=False,
             )
+            summary = call.summary
+            if summary.finish_reason is not None and not is_utf8_json(summary.finish_reason):
+                summary = replace(summary, finish_reason=None)
             fallback = evaluation_call_item(
                 scenario,
                 artifact_id,
                 evaluation_id,
-                replace(call, request=fallback_payload, response={}),
+                replace(call, summary=summary, request=fallback_payload, response={}),
             )
             data.create(owner, [fallback], generation=generation)
             logger.warning(

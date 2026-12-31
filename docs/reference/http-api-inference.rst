@@ -55,8 +55,12 @@ How a request selects its artifact
   a fallback record instead:
 
   - ``payload.raw_record`` holds ``{"encoding": "ascii_json", "reason": "<error>", "request_json": "<ASCII JSON>",
-    "response_json": "<ASCII JSON>"}``. Non-ASCII characters, including lone surrogates, are escaped as ASCII so the
-    stored text is valid UTF-8 and preserves the original bodies.
+    "response_json": "<ASCII JSON>"}``. Non-ASCII characters, including lone surrogates, are escaped as ASCII, and
+    non-finite floats (``NaN``, ``Infinity``, ``-Infinity``) are written as strings so the stored text is valid
+    RFC 8259 UTF-8 JSON. When JSON encoding fails, the encoder falls back to JSON-encoded ``repr(value)``, and if
+    ``repr`` also fails (for example, a container holding an integer over Python's digit limit), it falls back to
+    ``"<unencodable <type>>"``, which loses the body contents. The original bodies are preserved only when retained by
+    the JSON or ``repr`` encoder.
   - Conversation fields (``messages``, ``input``, ``system``, ``instructions``, ``tools``) are omitted so trajectory
     indexing never parses the unencodable bodies, and ``payload.response`` is ``{}`` (recording ``text_available: False``
     in the ATIF step patch while keeping ``raw_record`` in ``extra.reef.records[i].payload``). A reader tells a

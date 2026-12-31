@@ -574,6 +574,93 @@ def test_register_set_skips_unbuildable_record_and_keeps_valid_and_fallback_reco
     in_round(dispatcher, check)
 
 
+def test_register_set_skips_report_with_fallback_call_without_failing_unrelated_records(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path)
+
+    async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
+        tools = [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}]
+        dispatcher.records.accept_record(call("good", "2+2?"))
+        dispatcher.records.accept_record(
+            AgentRecord.create(
+                agent_record_id="t1",
+                scenario="s",
+                request_type=RequestType.INFERENCE,
+                payload={
+                    "messages": [{"role": "user", "content": "one"}],
+                    "tools": tools,
+                    "response": {"choices": [{"message": {"role": "assistant", "content": "a"}}]},
+                },
+            )
+        )
+        dispatcher.records.accept_record(
+            AgentRecord.create(
+                agent_record_id="t2",
+                scenario="s",
+                request_type=RequestType.INFERENCE,
+                payload={
+                    "messages": [{"role": "user", "content": "two"}],
+                    "response": {"choices": [{"message": {"role": "assistant", "content": "b"}}]},
+                },
+            )
+        )
+        dispatcher.records.accept_record(
+            AgentRecord.create(
+                agent_record_id="fb-call",
+                scenario="s",
+                request_type=RequestType.INFERENCE,
+                payload={
+                    "raw_record": {
+                        "encoding": "ascii_json",
+                        "reason": "UnicodeEncodeError: surrogates not allowed",
+                        "request_json": "{}",
+                        "response_json": "{}",
+                    },
+                    "response": {},
+                },
+            )
+        )
+        dispatcher.records.accept_record(
+            AgentRecord.create(
+                agent_record_id="rep-fb",
+                scenario="s",
+                request_type=RequestType.REPORT,
+                payload={"score": 1.0},
+            )
+        )
+        dispatcher.records.accept_record(
+            AgentRecord.create(
+                agent_record_id="rep-mismatch",
+                scenario="s",
+                request_type=RequestType.REPORT,
+                payload={"score": 1.0},
+            )
+        )
+        made = await client.post(
+            f"{ROUND}/sets",
+            headers=src,
+            json={
+                "key": "k-fb",
+                "records": ["good", {"record": "rep-fb", "calls": ["t1", "fb-call"]}],
+            },
+        )
+        assert made.status == 200, await made.text()
+        result = await made.json()
+        assert (result["trajectory_count"], result["skipped"]) == (1, ["rep-fb"])
+
+        mismatched = await client.post(
+            f"{ROUND}/sets",
+            headers=src,
+            json={
+                "key": "k-mismatch",
+                "records": [{"record": "rep-mismatch", "calls": ["t1", "t2"]}],
+            },
+        )
+        assert mismatched.status == 400, await mismatched.text()
+        assert "different tools" in await mismatched.text()
+
+    in_round(dispatcher, check)
+
+
 @pytest.mark.integration
 def test_the_reads_of_a_set_registration_do_not_grow_with_the_depth_of_its_trajectories(
     tmp_path: Path, monkeypatch

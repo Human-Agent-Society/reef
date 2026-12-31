@@ -10,6 +10,7 @@ import pytest
 from harbor.models.trajectories import Trajectory
 from tests.support.conversations import conversation
 
+from reef.core.records_types import safe_ascii_json
 from reef.core.trajectory import atif
 from reef.core.trajectory.atif import TrajectoryBuilder, make_trajectory
 from reef.core.trajectory.atif_calls import (
@@ -220,6 +221,33 @@ def test_fallback_record_is_distinguishable_from_an_empty_reply() -> None:
         }
     ]
     assert trajectory["extra"]["reef"]["records"][0]["payload"]["raw_record"] == raw
+
+
+def test_safe_ascii_json_encodes_non_finite_floats_and_fallbacks_as_strict_json() -> None:
+    def reject_constant(token: str) -> Any:
+        raise AssertionError(f"non-strict JSON constant: {token}")
+
+    shared = [float("inf"), float("-inf")]
+    encoded = safe_ascii_json(
+        {"score": float("nan"), "limits": shared, "again": shared, "text": "ok\ud83d", "flag": True}
+    )
+    assert encoded.isascii()
+    decoded = json.loads(encoded, parse_constant=reject_constant)
+    assert decoded == {
+        "again": ["Infinity", "-Infinity"],
+        "flag": True,
+        "limits": ["Infinity", "-Infinity"],
+        "score": "NaN",
+        "text": "ok\ud83d",
+    }
+
+    cyclic: dict[str, Any] = {}
+    cyclic["self"] = cyclic
+    cyclic_decoded = json.loads(safe_ascii_json(cyclic), parse_constant=reject_constant)
+    assert isinstance(cyclic_decoded, str) and "{...}" in cyclic_decoded
+
+    oversized = json.loads(safe_ascii_json({"n": 10**5000, "message": "keep"}), parse_constant=reject_constant)
+    assert oversized == "<unencodable dict>"
 
 
 def test_private_fields_stay_in_extra_and_tools_take_the_function_schema() -> None:
