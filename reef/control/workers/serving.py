@@ -40,7 +40,7 @@ from reef.core.work.inference import (
     StartupReport,
 )
 from reef.core.work.queue import WorkItem
-from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
+from reef.execution.workers import ItemDeferredError, ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.inference.contracts import InferenceRuntime
 from reef.inference.lifecycle import RuntimeLifecycle
 from reef.inference.startup import (
@@ -324,7 +324,13 @@ class ServingWorker(QueueWorker):
                 len(kept),
                 len(previous),
             )
-        due_stops = self.routes.due_stops(self.queue.current_time())
+        now = self.queue.current_time()
+        # A call can still begin after this read, so serve_item checks an early stop again.
+        due_stops = [
+            stop
+            for stop in self.routes.due_or_idle_stops(now)
+            if stop.stop_after <= now or self.can_stop_early(self.owner.lifecycle.runtime, stop.served)
+        ]
         if due_stops:
             candidates = [
                 (f"stop:{hashlib.sha256(json.dumps(stop.to_json(), sort_keys=True).encode()).hexdigest()}", stop)
@@ -336,7 +342,13 @@ class ServingWorker(QueueWorker):
             }
             new_stops = [
                 STOP_SERVING_KIND_CONTRACT.new_work(
-                    SERVING_QUEUE, item_id, "serving", STOP_SERVING_KIND, stop, serial_key=SERVING_QUEUE
+                    SERVING_QUEUE,
+                    item_id,
+                    "serving",
+                    STOP_SERVING_KIND,
+                    stop,
+                    # A deferred early stop must not hold up unrelated deadlines. run_item serializes retirement.
+                    serial_key=SERVING_QUEUE if stop.stop_after <= now else None,
                 )
                 for item_id, stop in candidates
                 if item_id not in existing
@@ -351,6 +363,38 @@ class ServingWorker(QueueWorker):
         ):
             self.release_unreferenced(self.owner.lifecycle.runtime)
         return super().run_once()
+
+    def can_stop_early(self, runtime: InferenceRuntime, served: ServedArtifact) -> bool:
+        """Only a handler whose replicas register every call can retire before the stop deadline."""
+        if not runtime.retire_when_idle(served.url):
+            return False
+        handler = runtime.handler_for(served.url)
+        return handler is not None and handler.tracks_requests
+
+    def drained(self, runtime: InferenceRuntime, served: ServedArtifact) -> bool:
+        """Whether ``served`` can stop before its deadline now, from a fresh read of its active calls."""
+        return self.can_stop_early(runtime, served) and not self.routes.has_requests(served)
+
+    def fail(
+        self, item: WorkItem, error: str, *, retryable: bool, metadata: Mapping[str, JsonValue] | None = None
+    ) -> None:
+        """Defer retryable early stops without spending the deadline's attempts."""
+        if retryable and item.kind == STOP_SERVING_KIND:
+            # An early attempt can fail after the deadline. Its claim time determines which retries it uses.
+            started = item.attempt_started_at
+            deadline = STOP_SERVING_KIND_CONTRACT.payload_of(item).stop_after
+            if started is not None and max(item.created_at, started) < deadline:
+                self.defer(item, error)
+                return
+        super().fail(item, error, retryable=retryable, metadata=metadata)
+
+    def deferral_seconds(self, item: WorkItem) -> float:
+        """Cap the backoff for early stops at the original deadline."""
+        delay = super().deferral_seconds(item)
+        if item.kind != STOP_SERVING_KIND:
+            return delay
+        deadline = STOP_SERVING_KIND_CONTRACT.payload_of(item).stop_after
+        return min(delay, max(0.0, deadline - self.queue.current_time()))
 
     def has_running_work(self) -> bool:
         """Whether any multi-slot item thread is still running or committing its result."""
@@ -457,11 +501,16 @@ class ServingWorker(QueueWorker):
             # The payload is parsed before the comparison, so that a stop_after of another type fails the item.
             asked = STOP_SERVING_KIND_CONTRACT.payload_of(item)
             served = asked.served
-            # Its item exists because the stop was due. The queue's time can go back a little since, and an item that
-            # ends without a stop deletes the schedule, so only whether the same stop is still scheduled counts here.
+            # A newer publication can replace the schedule while the stop is queued.
             due = any(stop == asked for stop in self.routes.due_stops(float("inf")))
             refreshed = (served.url, served.model_name) in self.endpoints_served_during_retirement
             if due and not refreshed and not self.routes.is_referenced(served):
+                # Recheck both the new owner's policy and active calls. A stop already due at enqueue
+                # stays due even if the queue clock goes backwards.
+                if max(item.created_at, self.queue.current_time()) < asked.stop_after and not self.drained(
+                    runtime, served
+                ):
+                    raise ItemDeferredError("waiting for the endpoint to drain or its stop deadline")
                 # A scenario that this endpoint served must activate the same artifact again to serve it again.
                 stopped_scenarios = [
                     scenario

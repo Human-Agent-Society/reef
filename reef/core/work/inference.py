@@ -42,8 +42,8 @@ from reef.protocol.base import JsonValue, MessageError, ReefError, require_text
 
 #: The name of a scenario's active artifact in ``ScenarioModel``.
 ACTIVE = "active"
-#: The seconds an inference replica caches ``served_models`` at most. Control keeps a replaced value serving at
-#: least this long, so that a replica that read it before the change still reaches it.
+#: Seconds of route cache allowance before a stop. Handlers that register calls instead recheck the
+#: binding against the shared store before sending, even on a cache hit.
 CACHE_SECONDS = 5.0
 
 
@@ -91,18 +91,16 @@ class ServedBesideArtifact:
 
 @dataclass(frozen=True)
 class ScheduledStop(Message):
-    """The payload of a ``stop_serving`` item: a served artifact that inference stops serving from a time on.
+    """The payload of a ``stop_serving`` item: a withdrawn artifact and its fallback deadline.
 
     JSON keys:
 
     - ``served`` (object, a ``ServedArtifact``): the served artifact to stop, with exactly the keys ``artifact_id``,
       ``url`` and ``model_name`` (non-empty strings).
-    - ``stop_after`` (number): the finite time in seconds since the epoch from which the stop is due.
+    - ``stop_after`` (number): the fallback stop deadline in seconds since the epoch.
 
-    Purpose: a route update (``ServedModelsWriter``) schedules one when it replaces or removes a ``served_models``
-    value that no row names any more, so that requests that already read the old value end first
-    (``stop_delay_seconds``); inference's ``ServingWorker`` adds an item for each due stop (``due_stops``), reads it,
-    and asks the runtime at ``served.url`` to stop serving the value when no row names it, then deletes the stop.
+    Purpose: the serving worker keeps a withdrawn endpoint until this deadline. A runtime that opts in can
+    release it earlier once no route or registered call uses it.
     """
 
     served: ServedArtifact
@@ -523,7 +521,7 @@ SERVE_KIND_CONTRACT = WorkKind(
 )
 STOP_SERVING_KIND_CONTRACT = WorkKind(
     STOP_SERVING_KIND,
-    "Stop serving an artifact whose scheduled stop is due, when no route uses its engine any more.",
+    "Stop an unreferenced endpoint at its deadline, or earlier if the runtime opts in and all calls have ended.",
     ScheduledStop,
     EmptyMessage,
     EmptyMessage,
@@ -538,9 +536,9 @@ SERVE_ARTIFACT_KIND_CONTRACT = WorkKind(
 SERVING_CONTRACT = QueueContract(
     SERVING_QUEUE,
     "The serving work of the inference owner. Control adds a serve item for each new selection of a scenario, with "
-    "the serial key serving:<scenario>, so that the work of one scenario runs in order. The inference owner adds a "
-    "stop_serving item for each due stop, with the scenario 'serving' and the serial key 'serving', so that the "
-    "stops run one at a time. When it takes over, it adds a copy of each finished serve item. Control adds one "
+    "the serial key serving:<scenario>, so that the work of one scenario runs in order. The inference owner runs "
+    "one stop_serving item at a time. Early stops omit the 'serving' serial key so a deferred stop cannot delay "
+    "other deadlines. When the owner takes over, it adds a copy of each finished serve item. Control adds one "
     "serve_artifact item per dedicated evaluation before admitting rollouts. Other rollouts request their own "
     "starts. The serial key is serve_evaluation:<scenario>:<evaluation_id> when "
     "dedicated_evaluation is true in the serving config. Shared starts use serve_artifact:<scenario>:<artifact_id>.",

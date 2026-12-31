@@ -675,10 +675,14 @@ def test_a_ready_status_names_the_engine_state_that_its_handler_reports(tmp_path
 
 
 @pytest.mark.unit
-def test_a_client_that_disconnects_cancels_the_engine_call_and_leaves_no_record(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("tracked", [False, True])
+def test_a_client_that_disconnects_cancels_the_engine_call_and_leaves_no_record(
+    tmp_path: Path, monkeypatch, tracked
+) -> None:
     """A production runner does not cancel a handler when its client disconnects, so the replica watches the
     connection while it waits for the engine."""
     monkeypatch.setattr("reef.inference.api.service.CLIENT_CHECK_SECONDS", 0.05)
+    monkeypatch.setattr(HttpInferenceHandler, "tracks_requests", tracked)
 
     async def check() -> None:
         storage = SQLiteScenarioStorage(tmp_path / "records")
@@ -718,9 +722,13 @@ def test_a_client_that_disconnects_cancels_the_engine_call_and_leaves_no_record(
                         )
                     )
                     await asyncio.wait_for(engine_called.wait(), timeout=30)
+                    assert coordination.served_models.has_requests(served) is tracked
                     call.cancel()
                     await asyncio.wait({call})
                 await asyncio.wait_for(engine_cancelled.wait(), timeout=30)
+                async with asyncio.timeout(5):
+                    while coordination.served_models.has_requests(served):
+                        await asyncio.sleep(0.01)
             finally:
                 await runner.cleanup()
         assert inference_records(store.records) == ()
