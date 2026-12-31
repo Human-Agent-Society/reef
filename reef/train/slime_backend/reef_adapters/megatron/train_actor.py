@@ -30,6 +30,7 @@ from torch_memory_saver import torch_memory_saver
 from reef.train.slime_backend.objectives.distill.teacher import TeacherWeights
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, check_step_counts, rank_step_counts
 from reef.train.slime_backend.reef_adapters.megatron.attention_backend import (
+    installed_flash_attn_4_version,
     installed_flash_attn_version,
     resolve_attention_backend_for_device,
 )
@@ -80,6 +81,25 @@ def _loss_family_hook(args: Any, arg_name: str) -> Any:
     return load_function(path)
 
 
+def current_rank_cuda_device(environ: Mapping[str, str]) -> int:
+    """Return the CUDA device index Slime selects for this worker rank.
+
+    Matches ``slime.ray.train_actor.TrainRayActor.init``, which parses
+    ``LOCAL_RANK`` before calling ``accelerator.set_device``. Falls back to
+    ``torch.cuda.current_device()`` when ``LOCAL_RANK`` is unset, negative, or
+    not a valid integer.
+    """
+    raw = environ.get("LOCAL_RANK")
+    if raw is not None:
+        try:
+            parsed = int(raw)
+        except ValueError:
+            parsed = -1
+        if parsed >= 0:
+            return parsed
+    return int(torch.cuda.current_device())
+
+
 class ReefMegatronTrainRayActor(MegatronTrainRayActor):
     """Expose Reef training operations on one Slime actor or critic rank.
 
@@ -103,8 +123,18 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
     def init(self, args, role, with_ref=False, with_opd_teacher=False):
         # Ray can give the worker variables that the service never saw, such as an external cluster's.
         validate_training_worker_environment(args, os.environ)
-        compute_capability = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
-        resolve_attention_backend_for_device(args, compute_capability, installed_flash_attn_version())
+        compute_capability = (
+            torch.cuda.get_device_capability(current_rank_cuda_device(os.environ))
+            if torch.cuda.is_available()
+            else None
+        )
+        resolve_attention_backend_for_device(
+            args,
+            compute_capability,
+            installed_flash_attn_version(),
+            flash_attn_4_version=installed_flash_attn_4_version(),
+            environ=os.environ,
+        )
         result = super().init(args, role, with_ref=with_ref, with_opd_teacher=with_opd_teacher)
         # Slime leaves the last reference or teacher in the live model unless it offloads the actor.
         # A worker hook can copy these weights over the actor backup before Slime switches back.
