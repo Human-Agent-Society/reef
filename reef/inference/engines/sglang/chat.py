@@ -77,6 +77,12 @@ class SGLangGenerateClient(NativeGenerateClient):
     error_label = "SGLang /generate"
 
     def sampling_params(self, request: Mapping[str, Any], defaults: Mapping[str, Any]) -> dict[str, Any]:
+        """Translate provider sampling fields to SGLang ``/generate`` names.
+
+        When neither the request nor ``defaults`` sets a token limit, sends ``"max_new_tokens": None`` (JSON
+        ``null``): omitting the field lets SGLang's ``SamplingParams`` default cap the reply at 128 tokens,
+        whereas ``null`` asks ``Scheduler.init_req_max_new_tokens`` for the rest of the context window.
+        """
         sampling: dict[str, Any] = {"max_new_tokens": positive_max_tokens(request, defaults, "max_new_tokens")}
         for key in (
             "temperature",
