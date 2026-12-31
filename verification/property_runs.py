@@ -5,6 +5,11 @@ from hypothesis import is_hypothesis_test
 from hypothesis.statistics import collector
 
 
+def _drop_generated(properties):
+    if properties:
+        properties[:] = [pair for pair in properties if pair[0] != "reef_generated"]
+
+
 @pytest.hookimpl(wrapper=True, trylast=True)
 def pytest_runtest_call(item):
     """Run inside Hypothesis's own wrapper so its statistics reporter still receives each run."""
@@ -24,9 +29,17 @@ def pytest_runtest_call(item):
     else:
         result = yield
     # Reserve this key for the collector. A test's own record_property cannot supply it.
-    if item.user_properties:
-        item.user_properties[:] = [pair for pair in item.user_properties if pair[0] != "reef_generated"]
-    # Non-strict XPASS appears as a successful case in JUnit. It cannot guard a fix.
-    if generated is not None and item.get_closest_marker("xfail") is None:
+    _drop_generated(item.user_properties)
+    if generated is not None:
         item.user_properties.append(("reef_generated", generated))
     return result
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_makereport(item, call):
+    """Non-strict XPASS appears as a successful case in JUnit. Exclude active xfail reports."""
+    report = yield
+    if hasattr(report, "wasxfail"):
+        _drop_generated(item.user_properties)
+        _drop_generated(report.user_properties)
+    return report

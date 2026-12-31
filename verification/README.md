@@ -49,7 +49,7 @@ python verification/history.py --full --junit /tmp/reef-source.xml --junit /tmp/
 ```
 
 For the site, set `CHROME_BIN` to a local Chrome or Chromium executable or install the
-Playwright browser with `./node_modules/.bin/playwright-core install --only-shell chromium`.
+Playwright browser with `./docs/site/node_modules/.bin/playwright-core install --only-shell chromium`.
 The build requires GitHub statistics or a complete local cache.
 
 For backfilling the historical inventory, place `# Fixes: 123456789` above the first

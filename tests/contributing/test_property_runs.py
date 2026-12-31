@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from verification.history import check_generated
@@ -115,3 +115,42 @@ def test_each_passing_case_requires_exactly_one_valid_count(counts, outcome):
         else:
             with pytest.raises(ValueError, match="test_value"):
                 check_generated(nodes, report)
+
+
+@settings(max_examples=5, deadline=None)
+@given(condition=st.booleans(), strict=st.booleans(), stacked_active=st.booleans())
+@example(condition=False, strict=False, stacked_active=False)
+@example(condition=False, strict=False, stacked_active=True)
+@example(condition=True, strict=False, stacked_active=False)
+def test_xfail_marker_records_generated_counts_only_when_inactive(condition, strict, stacked_active):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        stacked = '@pytest.mark.xfail(strict=False, reason="outer")\n' if stacked_active else ""
+        (root / "test_xfail_state.py").write_text(
+            f"""import pytest
+from hypothesis import given, strategies as st
+
+{stacked}@pytest.mark.xfail(condition={condition!r}, reason="conditional", strict={strict!r})
+@given(st.booleans())
+def test_case(bit):
+    assert bit or not bit
+""",
+            encoding="utf-8",
+        )
+        report = root / "result.xml"
+        repo_root = str(Path(__file__).resolve().parents[2])
+        pythonpath = os.pathsep.join(filter(None, [repo_root, os.environ.get("PYTHONPATH")]))
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "-p", "verification.property_runs", f"--junitxml={report}"],
+            cwd=root,
+            env={**os.environ, "PYTHONPATH": pythonpath, "PYTEST_ADDOPTS": ""},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode == (1 if condition and strict else 0), result.stdout + result.stderr
+        if condition or stacked_active:
+            with pytest.raises(ValueError, match="test_case"):
+                check_generated({"test_xfail_state.py::test_case"}, report)
+        else:
+            check_generated({"test_xfail_state.py::test_case"}, report)

@@ -4,6 +4,8 @@ import argparse
 import ast
 import json
 import re
+import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 
 from verification.history import FIX, check_generated, git
@@ -63,12 +65,54 @@ def has_check(test: ast.FunctionDef) -> bool:
     return False
 
 
-def properties(path: str, blob: str) -> dict[str, str]:
+def eligible_test(path: str) -> bool:
+    test_path = Path(path)
+    return test_path.match("test_*.py") and "data" not in test_path.parts
+
+
+def read_blobs(blobs: Sequence[str]) -> dict[str, bytes]:
+    unique = list(dict.fromkeys(blob for blob in blobs if blob.strip("0")))
+    if not unique:
+        return {}
+    output = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        input="\n".join(unique).encode("ascii") + b"\n",
+        capture_output=True,
+        check=True,
+    ).stdout
+    contents: dict[str, bytes] = {}
+    offset = 0
+    while offset < len(output):
+        end = output.index(b"\n", offset)
+        oid, kind, size_text = output[offset:end].decode("ascii").split()
+        if kind != "blob":
+            raise ValueError(f"Expected blob object for {oid}, got {kind}")
+        start = end + 1
+        size = int(size_text)
+        contents[oid] = output[start : start + size]
+        offset = start + size + 1
+    return contents
+
+
+def baseline_entries(base: str) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    for record in git("ls-tree", "-r", "--full-tree", "-z", base, "--", "tests").split("\0"):
+        if not record:
+            continue
+        meta, path = record.split("\t", 1)
+        mode, kind, oid = meta.split()
+        if kind == "blob" and mode != "120000" and eligible_test(path):
+            entries.append((path, oid))
+    return entries
+
+
+def parse_properties(path: str, source: str | bytes) -> dict[str, str]:
     """Compare executable definitions without function names, comments or docstrings."""
-    if not blob.strip("0"):
+    needle: str | bytes = b"given" if isinstance(source, bytes) else "given"
+    if needle not in source:
         return {}
     tests = {}
-    for test in ast.parse(git("cat-file", "blob", blob), filename=path).body:
+    for test in ast.parse(source, filename=path).body:
         if not isinstance(test, ast.FunctionDef) or not test.name.startswith("test_"):
             continue
         decorators = [
@@ -88,19 +132,41 @@ def properties(path: str, blob: str) -> dict[str, str]:
     return tests
 
 
+def properties(path: str, blob: str) -> dict[str, str]:
+    """Compare executable definitions without function names, comments or docstrings."""
+    if not blob.strip("0"):
+        return {}
+    return parse_properties(path, git("cat-file", "blob", blob))
+
+
 def added(base: str, head: str) -> dict[str, str]:
-    """Read both sides of changes from Git, including deletions so moves cannot count as fixes."""
-    before = {}
-    after = {}
+    """Read both sides of changes from Git, including all baseline tests so copies cannot count as fixes."""
+    before: dict[str, str] = {}
+    after: dict[str, str] = {}
+    changed_before: list[tuple[str, str]] = []
+    changed_after: list[tuple[str, str]] = []
     raw = git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", base, head, "--", "tests/*.py")
     parts = raw.split("\0")[:-1]
     for header, path in zip(parts[::2], parts[1::2], strict=True):
-        if not Path(path).match("test_*.py") or "data" in Path(path).parts:
+        if not eligible_test(path):
             continue
-        _, _, old, new, _ = header.split()
-        before.update(properties(path, old))
-        after.update(properties(path, new))
+        old_mode, new_mode, old, new, _ = header.split()
+        if old_mode.lstrip(":") != "120000" and old.strip("0"):
+            changed_before.append((path, old))
+        if new_mode != "120000" and new.strip("0"):
+            changed_after.append((path, new))
+    base_files = baseline_entries(base)
+    blobs = read_blobs([oid for _, oid in (*base_files, *changed_before, *changed_after)])
+    before_paths = set()
+    for path, oid in changed_before:
+        before_paths.add(path)
+        before.update(parse_properties(path, blobs[oid]))
+    for path, oid in changed_after:
+        after.update(parse_properties(path, blobs[oid]))
     existing = set(before.values())
+    for path, oid in base_files:
+        if path not in before_paths:
+            existing.update(parse_properties(path, blobs[oid]).values())
     return {node: body for node, body in after.items() if node not in before and body not in existing}
 
 

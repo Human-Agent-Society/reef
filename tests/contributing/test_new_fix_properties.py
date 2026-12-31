@@ -2,9 +2,10 @@
 
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from verification import fixes
@@ -118,4 +119,34 @@ def test_a_squash_with_two_fix_bullets_needs_two_distinct_properties(commit, com
         assert len(fixes.required(base, head)) == 2
     else:
         with pytest.raises(ValueError, match="2 distinct new"):
+            fixes.required(base, head)
+
+
+@settings(max_examples=5, deadline=None)
+@given(
+    source_dir=st.sampled_from(["feature", "other", "nested/area"]),
+    target_dir=st.sampled_from(["copied", "other", "deep/sub"]),
+    renamed=st.text(alphabet="abcdefghijklmnopqrstuvwxyz_", min_size=1, max_size=12),
+)
+@example(source_dir="feature", target_dir="copied", renamed="clone")
+def test_copying_a_property_from_an_unchanged_file_cannot_cover_a_fix(source_dir, target_dir, renamed):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        patch.chdir(directory)
+        git("init", "-q", "-b", "main")
+        git("config", "user.name", "Regression tests")
+        git("config", "user.email", "test@example.org")
+        original = Path("tests") / source_dir / "test_original.py"
+        original.parent.mkdir(parents=True, exist_ok=True)
+        original.write_text(FIRST)
+        git("add", "tests")
+        git("commit", "-qm", "test: baseline property")
+        base = fixes.revision("HEAD")
+        copy = Path("tests") / target_dir / f"test_{renamed}.py"
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_text(FIRST.replace("test_first", f"test_{renamed}"))
+        git("add", "tests")
+        git("commit", "-qm", "fix: copy existing property")
+        head = fixes.revision("HEAD")
+        assert not fixes.added(base, head)
+        with pytest.raises(ValueError, match="distinct new"):
             fixes.required(base, head)
