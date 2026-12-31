@@ -712,17 +712,18 @@ def test_inference_domain_errors_match_non_model_and_model_contracts(
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "failure",
+    ("failure", "expect_text_on_model_route"),
     [
-        ValueError("secret client payload"),
-        ReefError("secret client payload"),
-        ServiceUnavailableError("secret client payload"),
-        web.HTTPBadRequest(text="secret client payload"),
+        (ValueError("secret client payload"), False),
+        (ReefError("secret client payload"), False),
+        (ServiceUnavailableError("secret client payload"), False),
+        (UpstreamStatusError("upstream detail", status=502), True),
+        (web.HTTPBadRequest(text="secret client payload", reason="secret client payload"), False),
     ],
 )
 @pytest.mark.parametrize("is_model_route", [False, True], ids=["service-route", "model-route"])
 def test_translate_errors_aborts_started_stream_without_second_response(
-    caplog: pytest.LogCaptureFixture, failure: Exception, is_model_route: bool
+    caplog: pytest.LogCaptureFixture, failure: Exception, expect_text_on_model_route: bool, is_model_route: bool
 ) -> None:
     """Once ``mark_response_started`` ran, ``translate_errors`` aborts instead of writing a second response."""
 
@@ -741,7 +742,7 @@ def test_translate_errors_aborts_started_stream_without_second_response(
         async with TestClient(TestServer(app)) as client:
             assert client.port is not None
             caplog.clear()
-            with caplog.at_level(logging.WARNING, logger="reef.core.http.errors"):
+            with caplog.at_level(logging.WARNING):
                 reader, writer = await asyncio.open_connection("127.0.0.1", client.port)
                 raw = bytearray()
                 try:
@@ -759,9 +760,23 @@ def test_translate_errors_aborts_started_stream_without_second_response(
             assert re.findall(rb"HTTP/1\.[01] \d{3}", raw) == [b"HTTP/1.1 200"], bytes(raw)
             assert b"data: first\n\n" in raw
             messages = [record.getMessage() for record in caplog.records if record.name == "reef.core.http.errors"]
-            assert len(messages) == 1 and "after response headers were sent" in messages[0]
-            if is_model_route:
-                assert "secret client payload" not in messages[0]
+            expected_kind = (
+                f"HTTP {failure.status}" if isinstance(failure, web.HTTPException) else type(failure).__name__
+            )
+            assert len(messages) == 1
+            assert expected_kind in messages[0] and "after response headers were sent" in messages[0]
+            formatter = logging.Formatter("%(name)s:%(levelname)s:%(message)s")
+            formatted_logs = [formatter.format(record) for record in caplog.records]
+            server_logs = [entry for entry in formatted_logs if entry.startswith("aiohttp.server:ERROR:")]
+            assert server_logs
+            payload = failure.text if isinstance(failure, web.HTTPException) else str(failure)
+            assert payload is not None
+            if is_model_route and not expect_text_on_model_route:
+                # Check formatted records including aiohttp.server tracebacks so chained causes cannot leak.
+                assert all(payload not in entry for entry in formatted_logs), formatted_logs
+            elif expect_text_on_model_route:
+                assert payload in messages[0]
+                assert any(payload in entry for entry in server_logs)
 
             async with asyncio.timeout(5), client.get("/stream", headers={"Authorization": "Bearer secret"}) as answer:
                 assert answer.status == 200

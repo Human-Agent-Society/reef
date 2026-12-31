@@ -275,7 +275,9 @@ async def translate_errors(request: web.Request, handler):
     The log of a mapped error holds its text. On a model route, a 4xx that Reef itself refused logs only the type
     and the status, because its text can repeat the client's request. Once ``RESPONSE_STARTED`` is set on the
     request, the middleware logs the failure, aborts ``request.transport``, and raises a non-``HTTPException``
-    (the domain exception, or ``RuntimeError`` for an ``HTTPException``) instead of writing a second HTTP response.
+    instead of writing a second HTTP response: ``RuntimeError`` without the original cause for an
+    ``HTTPException`` or a non-upstream domain error on a model route (so the server error log omits request text),
+    and otherwise the original domain exception or ``RuntimeError`` chained from the ``HTTPException``.
     """
     try:
         return await handler(request)
@@ -291,6 +293,8 @@ async def translate_errors(request: web.Request, handler):
             )
             if request.transport is not None:
                 request.transport.abort()
+            if model_route(request):
+                raise RuntimeError(f"HTTP {exc.status} after response headers were sent") from None
             raise RuntimeError(f"HTTP {exc.status} after response headers were sent") from exc
         answer = translate_http_error(request, exc)
         if answer is None:
@@ -298,7 +302,8 @@ async def translate_errors(request: web.Request, handler):
         raise raised_answer(answer) from exc
     except tuple(error_type for error_type, _ in ERROR_STATUS_TABLE) as exc:
         if request.get(RESPONSE_STARTED, False):
-            if model_route(request) and not isinstance(exc, UpstreamStatusError):
+            redact = model_route(request) and not isinstance(exc, UpstreamStatusError)
+            if redact:
                 # The text of these refusals can repeat the client's request, at any length.
                 logger.warning(
                     "%s %r failed with %s after response headers were sent",
@@ -316,6 +321,8 @@ async def translate_errors(request: web.Request, handler):
                 )
             if request.transport is not None:
                 request.transport.abort()
+            if redact:
+                raise RuntimeError(f"{type(exc).__name__} after response headers were sent") from None
             raise
         translated = translate_model_error(exc) if model_route(request) else translate_error(exc)
         if translated is None:
