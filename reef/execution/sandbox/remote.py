@@ -599,8 +599,9 @@ class RemoteSession(ProgramExecutor):
         raise ProgramLaunchError(f"a {self.provider} sandbox cannot give a file piece by piece")
 
     def write_tree(self, directory: Path, remote: str) -> None:
-        """Copy the contents of ``directory`` to the absolute sandbox path ``remote``, owned by root. Files that are
-        there already stay, unless the copy holds the same name."""
+        """Copy the contents of ``directory`` to the absolute sandbox path ``remote``, owned by root.
+        Preserve the host task's modes, including which scripts its runner can execute. Existing files
+        stay unless the copy holds the same name."""
         target = shlex.quote(remote)
         with self.copy_archive() as archive:
             try:
@@ -608,7 +609,7 @@ class RemoteSession(ProgramExecutor):
             except Exception as exc:
                 raise ProgramLaunchError(f"could not copy {remote} to the {self.provider} sandbox: {exc}") from exc
             outcome = self.execute(
-                f"mkdir -p {target} && tar xzf {archive} --no-same-owner -C {target}", env={}, timeout=TREE_COPY_S
+                f"mkdir -p {target} && tar xzpf {archive} --no-same-owner -C {target}", env={}, timeout=TREE_COPY_S
             )
         if outcome.exit_code != 0:
             raise ProgramLaunchError(
@@ -819,7 +820,8 @@ class TunnelPump:
         self.ready = threading.Event()
         self.failure: str | None = None
         self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_until_complete, args=(self.main(),), daemon=True)
+        # A session may close before the pump starts. Create the coroutine only in its consumer.
+        self.thread = threading.Thread(target=lambda: self.loop.run_until_complete(self.main()), daemon=True)
         self.task: asyncio.Task[None] | None = None
 
     def evict_completed(self) -> None:

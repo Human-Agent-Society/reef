@@ -94,15 +94,25 @@ class StepScheduling:
             )
 
 
+def check_token_counts(token_counts: Sequence[int]) -> None:
+    for count in token_counts:
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError(f"token counts must be non-negative integers, got {count!r}")
+
+
 def pack_rollouts(token_counts: Sequence[int], packing_length: int) -> list[list[int]]:
     """Pack rollouts of ``token_counts`` tokens into packs of at most ``packing_length`` tokens.
 
+    Counts must be non-negative integers and the limit must be a positive integer.
     The result lists every rollout index exactly once. Best-fit decreasing
     fills the packs: each rollout, longest first, goes into the pack whose
     free tokens it fills most closely, or into a new pack. A rollout longer
     than ``packing_length`` is a pack of its own. Packs are ordered by their
     first rollout, and the rollouts in a pack keep their order.
     """
+    if isinstance(packing_length, bool) or not isinstance(packing_length, int) or packing_length <= 0:
+        raise ValueError(f"packing_length must be a positive int, got {packing_length!r}")
+    check_token_counts(token_counts)
     packs: list[list[int]] = []
     # (free tokens, pack index) of the packs that can take more, in ascending order.
     free_tokens: list[tuple[int, int]] = []
@@ -196,6 +206,8 @@ def plan_rollout_steps(
         if token_counts is None or len(token_counts) != len(rollout_ids):
             raise ValueError("packing needs the token count of every row")
         unit_name = "packs"
+        # Reject invalid rows before another row in the comparison set can mask them.
+        check_token_counts(token_counts)
         group_tokens = [sum(token_counts[row] for row in group) for group in ordered_groups]
         units = pack_rollouts(group_tokens, scheduling.packing_length)
 

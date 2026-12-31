@@ -29,6 +29,7 @@ import httpx
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
+from reef.core.trajectory.atif import prompt_text_parts
 from reef.core.trajectory.streams import without_partial_tool_calls
 from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE, strip_billing_header_blocks, thinking_signature
 from reef.inference.chat_streaming import sse_failure, sse_frame
@@ -374,9 +375,9 @@ def chat_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]
     cleaned: list[dict[str, Any]] = []
     for message in messages:
         kept = {key: value for key, value in message.items() if key != "thinking_blocks"}
-        content = kept.get("content")
-        if isinstance(content, list) and content and all(part.get("type") == "text" for part in content):
-            kept["content"] = "\n".join(part["text"] for part in content)
+        text = prompt_text_parts(kept.get("content"))
+        if text is not None:
+            kept["content"] = text
         if kept.get("tool_calls"):
             kept["tool_calls"] = [
                 {key: value for key, value in call.items() if key != "index"} for call in kept["tool_calls"]

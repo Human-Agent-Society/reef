@@ -334,6 +334,10 @@ def make_multi_turn_policy_trajectory(
             leading_prompt_length = len(prompt)
         elif not transcript.append_prompt(prompt, realign_threshold, scaffold_tolerance):
             return None
+        else:
+            # A rewrite can shorten even the initial prompt. The next output starts at the new end of the
+            # transcript, including any scaffolding kept from earlier turns. Keep every response tensor aligned.
+            leading_prompt_length = min(leading_prompt_length, len(transcript.tokens))
         transcript.append_output(turn, output)
 
     loss_mask = transcript.token_mask[leading_prompt_length:]

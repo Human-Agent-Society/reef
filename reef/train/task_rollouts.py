@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 import threading
 import time
@@ -35,6 +34,7 @@ from reef.core.evaluation.requests import rename_legacy_sandbox_key
 from reef.core.http.wire import parse_content_length
 from reef.execution.sandbox.task_environment import task_images_from_environ
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab, TaskRolloutError, TaskRolloutRunner
+from reef.protocol.base import finite_float
 from reef.protocol.evaluation.scores import RolloutScores
 from reef.protocol.headers import TAG_HEADER_PREFIX
 from reef.protocol.records import AgentRecord, RequestType
@@ -96,9 +96,7 @@ class HarborSettings:
         if self.agent_host is not None and (not isinstance(self.agent_host, str) or not self.agent_host):
             raise ValueError("agent_host must be a non-empty host or None")
         reward = self.verifier_timeout_reward
-        if reward is not None and (
-            isinstance(reward, bool) or not isinstance(reward, (int, float)) or not math.isfinite(reward)
-        ):
+        if reward is not None and finite_float(reward) is None:
             raise ValueError("verifier_timeout_reward must be a finite number or None")
         fraction = self.max_failed_fraction
         # The range check also refuses NaN and infinity, and compares an int too large for a float exactly.
@@ -159,12 +157,7 @@ class RolloutSettings(HarborSettings):
         if isinstance(count, bool) or not isinstance(count, int) or count < 2:
             raise ValueError(f"rollouts_per_task must be an int of at least 2, got {count!r}")
         deadline = self.step_deadline_seconds
-        if deadline is not None and (
-            isinstance(deadline, bool)
-            or not isinstance(deadline, (int, float))
-            or not math.isfinite(deadline)
-            or deadline <= 0
-        ):
+        if deadline is not None and (finite_float(deadline) is None or deadline <= 0):
             raise ValueError("step_deadline_seconds must be a positive finite number or None")
         super().__post_init__()
 

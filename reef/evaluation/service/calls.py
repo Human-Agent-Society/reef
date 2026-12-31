@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import threading
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -29,7 +28,7 @@ from reef.core.work.evaluation import EvaluationRollout
 from reef.evaluation.service.artifact_endpoint import refusal_limit
 from reef.evaluation.service.endpoints import CandidateEndpoints
 from reef.harness.capture import CaptureObserver, call_answered
-from reef.protocol.base import JsonValue
+from reef.protocol.base import JsonValue, finite_float
 
 logger = logging.getLogger(__name__)
 
@@ -187,8 +186,13 @@ def verifier_output(
 def verifier_rewards(rewards: Mapping[str, float]) -> dict[str, JsonValue] | None:
     """The rewards that a rollout keeps beside its score (RFC #1297): the first ``MAX_VERIFIER_REWARDS`` finite
     rewards of its verifier, by name, or None when the verifier wrote none. Nothing reads them to score."""
-    kept = {name: value for name, value in rewards.items() if math.isfinite(value)}
-    return dict(list(kept.items())[:MAX_VERIFIER_REWARDS]) or None
+    kept: dict[str, JsonValue] = {}
+    for name, value in rewards.items():
+        if finite_float(value) is not None:
+            kept[name] = value
+            if len(kept) == MAX_VERIFIER_REWARDS:
+                break
+    return kept or None
 
 
 @dataclass(frozen=True)
@@ -246,8 +250,9 @@ class CallRefusals:
     Values: ``lasting`` counts the refused calls of a ``PAYMENT`` or ``ACCESS`` limit, an int of at least 0, and
     ``last_lasting`` is the last of them, None exactly when ``lasting`` is 0. An agent does not send such a call again,
     so they count whatever calls follow. ``rate`` counts the ``RATE`` refusals since the last answered call
-    (``call_answered``), an int of at least 0. An agent sends such a call again on its own, so a later answer clears them. ``last`` is the
-    last refusal that counts: the last ``RATE`` refusal while ``rate`` is above 0, else ``last_lasting``.
+    (``call_answered``), an int of at least 0. An agent sends such a call again on its own, so a later answer clears
+    those refusals. ``last`` is the most recent refusal that still counts. Each refusal replaces it, and an answered
+    call restores ``last_lasting``.
 
     Operations: ``add(answered, refusal)`` counts one call. A ``RATE`` refusal adds 1 to ``rate``; another refusal adds
     1 to ``lasting``; an answered call sets ``rate`` to 0; any other call changes nothing. ``refusal()`` is None when

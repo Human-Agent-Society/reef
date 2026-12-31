@@ -5,9 +5,14 @@ from __future__ import annotations
 import json
 from contextlib import closing
 from dataclasses import replace
-from urllib.parse import quote
+from itertools import pairwise
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import quote, unquote, urlsplit
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 from tests.support.harness_jobs import deployed_live
 from tests.support.harness_service import create_harness_scenario
@@ -257,3 +262,65 @@ def test_harness_manifest_client_form_quotes_scenario_name(tmp_path, adapter: st
     scenario_url = f"http://reef.invalid/reef/scenarios/{quote(name, safe='')}"
     expected = scenario_url if adapter == "claude" else f"{scenario_url}/v1"
     assert layer_base_url(adapter, manifest["files"], manifest["run"]["args"]) == expected
+
+
+# Fixes: 62fc5b755
+@settings(max_examples=16, deadline=None)
+@given(st.integers(2048, 1_000_000), st.one_of(st.none(), st.integers(2048, 1_000_000)), st.booleans())
+def test_codex_layer_keeps_window_precedence_across_native_and_converted_routes(
+    metadata_window: int, override: int | None, reasoning: bool
+) -> None:
+    codex = get_adapter("codex")
+    tree = HarnessTree({"skills/fix/SKILL.md": SKILL})
+    for apis in (("responses",), ("openai", "responses"), ("openai",)):
+        runtime = InferenceProxyRuntime(model_path="m1", base_url="http://upstream.invalid", apis=apis)
+        bound = ModelBinding.from_runtime(runtime, descriptor=codex, through_reef=True)
+        served = replace(bound, context_window=override, metadata=ModelMetadata(metadata_window, reasoning))
+        layer = layer_install(tree, codex, served, "http://reef.invalid/reef/scenarios/s", "/home/a/install")
+        assert bound.api == "responses"
+        assert bound.converted == ("responses" not in apis)
+        # Every setting must be a complete -c pair, with no later flag overriding the window or policy.
+        options = [value for flag, value in pairwise(layer.args) if flag == "-c"]
+        window = [value for value in options if value.startswith("model_context_window=")]
+        assert window == [f"model_context_window={override or metadata_window}"]
+        search = [value for value in options if value.startswith("web_search=")]
+        assert search == ([] if "responses" in apis else ['web_search="disabled"'])
+
+
+# Fixes: 087b551e9
+@pytest.mark.parametrize("adapter", sorted(BINDINGS))
+@settings(max_examples=4, deadline=None)
+@given(st.text(alphabet="abc123 %?#+é雪", min_size=1, max_size=10), st.booleans())
+def test_client_model_url_round_trips_one_scenario_name(adapter: str, suffix: str, separate: bool) -> None:
+    # An already percent-looking substring must survive one URL decode as literal text.
+    name = f"team%20?#{suffix}end"
+    service = "http://reef.invalid/control/"
+    inference = "http://models.invalid/engine/" if separate else None
+    runtime = InferenceProxyRuntime(
+        model_path="m1", base_url="http://upstream.invalid", api_key="dummy", api=BINDINGS[adapter]
+    )
+    live = deployed_live(harness={"adapter": adapter}, live=LiveObjects(runtime=runtime))
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        dispatcher = assemble_dispatcher(
+            InMemoryRepositoryBackend.factory(directory=root / "repository"),
+            live=live,
+            local_artifact_dir=root / "local",
+            scenario_storage=SQLiteScenarioStorage(None),
+            coordination=memory_coordination(),
+        ).start()
+        with closing(dispatcher):
+            create_harness_scenario(dispatcher, name, HarnessTree({"skills/fix/SKILL.md": SKILL}))
+            manifest = harness_manifest(
+                dispatcher, name, form="client", service_url=service, inference_url=inference, root="/home/a/install"
+            )
+    url = layer_base_url(adapter, manifest["files"], manifest["run"]["args"])
+    parsed = urlsplit(url)
+    target = urlsplit(inference or service)
+    assert (parsed.scheme, parsed.netloc, parsed.query, parsed.fragment) == (target.scheme, target.netloc, "", "")
+    prefix = target.path + "reef/scenarios/"
+    assert parsed.path.startswith(prefix)
+    segment, *remaining = parsed.path.removeprefix(prefix).split("/")
+    assert remaining == ([] if adapter == "claude" else ["v1"])
+    assert segment.isascii() and " " not in segment
+    assert unquote(segment) == name

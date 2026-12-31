@@ -42,6 +42,7 @@ from reef.harness.runs.trajectory import sum_agents
 from reef.harness.tree.checks import clip_record_text
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.protocol.base import finite_float
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.protocol.evaluation.selection import EVALUATION_SIDES
 from reef.storage.data.local_tasks import files_digest
@@ -87,7 +88,7 @@ class EvaluationContext:
         if names != sorted(set(names)):
             raise ValueError("EvaluationContext.named_models must be sorted by name, each name once")
         timeout = self.task_timeout_s
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout):
+        if finite_float(timeout) is None:
             raise ValueError("EvaluationContext.task_timeout_s must be a finite number")
         if timeout <= 0:
             raise ValueError("EvaluationContext.task_timeout_s must be above 0")

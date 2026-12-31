@@ -1,0 +1,297 @@
+"""Persistence and cleanup across restarts, interrupted operations and resource failures."""
+
+import shutil
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+from sqlalchemy import MetaData
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.schema import CreateIndex
+
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
+from reef.core.records_types import RecordLoss
+from reef.protocol.base import canonical_json
+from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.data.items import NewItem
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.segments import LocalSegmentStore, SegmentNotFoundError, SegmentPartition
+from reef.storage.scenario.evaluations import EvaluationStart
+from reef.storage.scenario.observer import CommitObserver, close_observers
+from reef.storage.scenario.record_items import record_item
+from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.sql.coordination.schema import coordination_tables
+from reef.storage.sql.data import compaction, writes
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
+from reef.storage.sql.setup import enable_wal, postgres_url
+
+
+# Fixes: 964287bed
+@settings(max_examples=8, deadline=None)
+@given(st.integers(1, 2), st.lists(st.booleans(), min_size=1, max_size=5))
+def test_resuming_an_archive_keeps_the_last_transaction_with_its_database(stop_after, changes):
+    """Keep another connection open so the last write is still in the WAL at interruption."""
+    with TemporaryDirectory() as root, closing(SQLiteScenarioStorage(Path(root))) as store:
+        paths = store.state_paths("math")
+        move = shutil.move
+
+        def interrupted(source, target):
+            if source == str(paths[stop_after]):
+                raise OSError("interrupted")
+            return move(source, target)
+
+        with closing(SQLiteScenarioDatabase(paths[0])) as writer:
+            for i, serves in enumerate(changes):
+                last = ScenarioSettings(owner=f"owner-{i}", serves=serves)
+                writer.write_settings(last)
+            with patch.object(shutil, "move", interrupted), pytest.raises(OSError, match="interrupted"):
+                store.archive("math")
+            moved = store.archive("math")
+            folder = Path(moved[0]).parent
+            assert all((folder / path.name).exists() for path in paths)
+            assert store.archive("math") == ()
+        with closing(SQLiteScenarioDatabase(folder / paths[0].name, create=False)) as archived:
+            assert archived.read_settings() == last
+
+
+# Fixes: 44970c807
+@settings(deadline=None)
+@given(st.sampled_from(["create_engine", "upgrade_schema"]), st.sampled_from([OSError, RuntimeError, SystemExit]))
+def test_failed_sqlite_open_cleans_up_its_private_job_directory(stage, error):
+    with TemporaryDirectory() as root, closing(LocalTaskFileStore()) as files:
+        with (
+            patch("tempfile.tempdir", root),
+            patch(f"reef.storage.sql.data.store.{stage}", side_effect=error("failed")),
+            pytest.raises(error, match="failed"),
+        ):
+            SQLiteDataStore(None, files)
+        assert not list(Path(root).glob("reef-job-directories-*"))
+
+
+# Fixes: ad7cbd351
+@given(st.lists(st.booleans(), min_size=1, max_size=10))
+def test_interrupting_observers_never_prevent_later_closes(interrupts):
+    closed = []
+
+    class Observer(CommitObserver):
+        def __init__(self, position):
+            self.position = position
+
+        def close(self):
+            closed.append(self.position)
+            if interrupts[self.position]:
+                raise SystemExit(self.position)
+
+    observers = [Observer(i) for i in range(len(interrupts))]
+    if any(interrupts):
+        with pytest.raises(SystemExit) as error:
+            close_observers(observers)
+        assert error.value.code == interrupts.index(True)
+    else:
+        close_observers(observers)
+    assert closed == list(range(len(interrupts)))
+
+
+# Fixes: 8fab49094
+@given(st.lists(st.sampled_from(["locked", "busy", "delete", "truncate"]), max_size=8))
+def test_open_retries_busy_and_unchanged_journal_modes_until_wal(contention):
+    """SQLite can report a competing opener either by error or by returning the previous journal mode."""
+    replies = [
+        (
+            OperationalError("switch", None, Exception(mode))
+            if mode in ("locked", "busy")
+            else Mock(fetchone=lambda mode=mode: (mode,))
+        )
+        for mode in contention
+    ]
+    connection = Mock()
+    connection.exec_driver_sql.side_effect = [*replies, Mock(fetchone=lambda: ("wal",))]
+    enable_wal(connection, "db", timeout_seconds=30, retry_seconds=0)
+    assert connection.exec_driver_sql.call_count == len(contention) + 1
+
+
+# Fixes: c15678499
+@given(
+    st.dictionaries(
+        st.sampled_from(
+            [
+                "connect_timeout",
+                "keepalives",
+                "keepalives_idle",
+                "keepalives_interval",
+                "keepalives_count",
+                "tcp_user_timeout",
+            ]
+        ),
+        st.integers(1, 30).map(str),
+    )
+)
+def test_postgres_timeouts_fill_only_the_parameters_missing_from_the_url(overrides):
+    query = "&".join(f"{key}={value}" for key, value in overrides.items())
+    url = postgres_url(f"postgresql://localhost/db?{query}")
+    expected = {
+        "connect_timeout": "10",
+        "keepalives": "1",
+        "keepalives_idle": "30",
+        "keepalives_interval": "10",
+        "keepalives_count": "3",
+        "tcp_user_timeout": "60000",
+    }
+    assert url.query == {**expected, **overrides}
+
+
+# Fixes: 5c6368f5e
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.integers(0, 8), max_size=12))
+@example([2, 0, 0, 3, 1])
+def test_evaluation_start_ids_ignore_duplicate_or_unknown_evaluations(numbers):
+    with closing(SQLiteScenarioDatabase()) as db:
+        evaluations = db.evaluation_store()
+        request = ArtifactEvaluationRequest("r", "weights", harness={"name": "terminus-2"})
+        for i in range(3):
+            start = EvaluationStart(f"start-{i}", "0" * 64, "{}")
+            evaluations.create(
+                evaluation_id=f"e{i}", owner="worker", request=request, created_at=float(i), start=start
+            )
+        assert evaluations.start_ids([f"e{i}" for i in numbers]) == {f"e{i}": f"start-{i}" for i in numbers if i < 3}
+
+
+# Fixes: e557fee55
+@settings(max_examples=10, deadline=None)
+@given(st.lists(st.booleans(), min_size=1, max_size=6))
+def test_one_missing_segment_prevents_publication_even_while_the_catalog_entry_survives(reclaimed):
+    with TemporaryDirectory() as root, closing(LocalTaskFileStore()) as files:
+        segments = LocalSegmentStore(Path(root))
+        with closing(SQLiteDataStore(None, files, segments)) as store:
+            partition = SegmentPartition(segments, "owner")
+            ids = [store.write_segment(partition, ["{}"])[0].segment_id for _ in reclaimed]
+            for segment_id, gone in zip(ids, reclaimed, strict=True):
+                if gone:
+                    segments.delete("owner", segment_id)
+            with store.transaction() as connection:
+                if any(reclaimed):
+                    with pytest.raises(SegmentNotFoundError):
+                        store.check_segments(connection, "owner", ids)
+                else:
+                    store.check_segments(connection, "owner", ids)
+
+
+# Fixes: 4b33acbfa
+@settings(max_examples=10, deadline=None)
+@given(st.integers(1, 8), st.text(max_size=30))
+@example(1, "海")
+@example(3, "🌊é")
+def test_individual_items_wait_for_a_full_utf8_segment_then_move_together(count, message):
+    content = {"schema_version": "ATIF-v1.7", "agent": {}, "steps": [{"source": "user", "message": message}]}
+    size = len(canonical_json(content).encode("utf-8"))
+    with TemporaryDirectory() as root, closing(LocalTaskFileStore()) as files:
+        segments = LocalSegmentStore(Path(root))
+        with (
+            closing(SQLiteDataStore(None, files, segments)) as store,
+            patch.object(writes, "CREATE_SEGMENT_BYTES", 2 * size),
+            patch.object(compaction, "PACK_BYTES", count * size),
+        ):
+            for i in range(count):
+                assert not list(Path(root).glob("*/*.jsonl"))
+                store.create("owner", [NewItem(f"t{i}", content, {"kind": "trajectory"})])
+                store.maintain()
+            (segment,) = Path(root).glob("*/*.jsonl")
+            assert segment.read_bytes() == (canonical_json(content).encode() + b"\n") * count
+            assert all(store.read("owner", f"t{i}").content == content for i in range(count))
+
+
+# Fixes: 09114bf0f
+@settings(max_examples=12, deadline=None)
+@given(st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789_", max_size=62))
+@example("s" * 62)
+def test_postgres_coordination_indexes_have_unique_short_names(suffix):
+    """Compile PostgreSQL DDL offline for schemas of different lengths."""
+
+    metadata = MetaData(schema="s" + suffix)
+    coordination_tables(metadata, sqlite=False)
+    dialect = postgresql.dialect()
+    names = []
+    for table in metadata.sorted_tables:
+        for index in table.indexes:
+            ddl = str(CreateIndex(index).compile(dialect=dialect))
+            name = ddl.split(" INDEX ", 1)[1].split()[0].strip('"')
+            assert name == index.name  # The dialect must never truncate a generated name.
+            assert 0 < len(name.encode()) <= 63
+            names.append(name)
+    assert names and len(names) == len(set(names))
+
+
+@settings(max_examples=8, deadline=None)
+@given(st.text(alphabet="abc海🦀é", min_size=1, max_size=15), st.booleans())
+@example("海", False)
+@example("海", True)
+def test_retention_and_archive_charge_the_same_utf8_bytes_as_the_writer(message, archive):
+    item = record_item(AgentRecord("a", "math", RequestType.REPORT, {"note": message}, 1.0))
+    size = len(canonical_json(item.content).encode("utf-8"))
+    with (
+        TemporaryDirectory() as root,
+        closing(LocalTaskFileStore()) as files,
+        closing(SQLiteDataStore(None, files, LocalSegmentStore(Path(root)))) as store,
+    ):
+        store.create("owner", [item])
+        retention = store.record_retention
+        if archive:
+            retention.use_segment_archive()
+        assert retention.prune(size) == 0
+        assert not list(Path(root).glob("*/*.jsonl"))
+        assert retention.prune(size - 1) == (0 if archive else 1)
+        if archive:
+            assert len(list(Path(root).glob("*/*.jsonl"))) == 1
+            assert store.read("owner", item.item_id).content == item.content
+        else:
+            assert store.read("owner", item.item_id) is None
+            assert retention.loss("owner", "math").body_bytes == size
+
+
+@settings(max_examples=14, deadline=None)
+@given(st.lists(st.booleans(), min_size=1, max_size=6), st.sampled_from(["a", "海", "🦀"]))
+@example([True], "a")
+@example([False, True, False], "海")
+def test_pruning_charges_only_the_scanned_records_and_preserves_reused_ids(replace, character):
+    def report(index, note):
+        return record_item(AgentRecord(str(index), "math", RequestType.REPORT, {"note": note}, 1.0))
+
+    def size(item):
+        return len(canonical_json(item.content).encode("utf-8"))
+
+    replacements = [report(i, character) for i, changed in enumerate(replace) if changed]
+    cap = sum(map(size, replacements))
+    # Each original exceeds the whole cap so the scan chooses all of them in one page.
+    originals = [report(i, character * (cap + 1)) for i in range(len(replace))]
+    with closing(LocalTaskFileStore()) as files, closing(SQLiteDataStore(None, files)) as store:
+        inserted = store.create("owner", originals)
+        retention = store.record_retention
+        evict = retention.evict_records
+
+        def interleave(owner, rows):
+            for replacement in replacements:
+                assert store.delete(owner, replacement.item_id)
+                store.create(owner, [replacement])
+            return evict(owner, rows)
+
+        removed = [i for i, changed in enumerate(replace) if not changed]
+        with patch.object(retention, "evict_records", interleave):
+            assert retention.prune(cap) == len(removed)
+        for item in replacements:
+            assert store.read("owner", item.item_id).content == item.content
+        for i in removed:
+            assert store.read("owner", originals[i].item_id) is None
+        assert retention.prune(cap) == 0
+        sequences = [inserted[i].sequence for i in removed]
+        assert retention.loss("owner", "math") == RecordLoss(
+            len(removed),
+            sum(size(originals[i]) for i in removed),
+            min(sequences, default=0),
+            max(sequences, default=0),
+        )

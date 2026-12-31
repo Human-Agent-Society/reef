@@ -9,17 +9,16 @@ from __future__ import annotations
 
 import itertools
 import json
-import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 from reef.core.errors import unfinished_reason
-from reef.core.trajectory.atif_calls import folded_steps, payload_provider, response_metrics
+from reef.core.trajectory.atif_calls import folded_steps, payload_provider, plain_message, response_metrics
 from reef.core.trajectory.index import atif_form, value_bytes
 from reef.core.trajectory.payloads import OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, message_entry
 from reef.core.trajectory.streams import recorded_response
-from reef.protocol.base import canonical_json
+from reef.protocol.base import canonical_json, finite_float
 from reef.protocol.records import AgentRecord
 from reef.protocol.samples import TrajectorySample
 
@@ -36,10 +35,10 @@ def source_record_id(item: TrajectorySample) -> str:
 
 def trajectory_reward(item: TrajectorySample) -> float:
     """Read the finite reward required by a policy objective."""
-    reward = item.metadata.get("reward")
-    if isinstance(reward, bool) or not isinstance(reward, (float, int)) or not math.isfinite(reward):
+    reward = finite_float(item.metadata.get("reward"))
+    if reward is None:
         raise ValueError("training requires a finite reward in ATIF extra.reef.reward")
-    return float(reward)
+    return reward
 
 
 #: The fields of a provider payload that hold a call's conversation, its tools or its answer. The steps and
@@ -89,6 +88,22 @@ def recorded_payload(item: TrajectorySample) -> Mapping[str, Any]:
     return {**_project_exchange(item.trajectory), **last}
 
 
+def prompt_text_parts(content: object) -> str | None:
+    """Join the parts of a prompt with line breaks, or return None unless all parts are text.
+
+    A message in a request can include a previous assistant turn. Its parts have the same boundaries as a
+    user's. Generated reply fragments can split a word and are joined before normalization.
+    """
+    if not isinstance(content, list) or not content:
+        return None
+    texts: list[str] = []
+    for part in content:
+        if not isinstance(part, Mapping) or part.get("type") != "text" or not isinstance(part.get("text"), str):
+            return None
+        texts.append(part["text"])
+    return "\n".join(texts)
+
+
 def prompt_of(sample: TrajectorySample) -> str | None:
     """The trace's last user message, the prompt an evaluation would run; ``None`` for a tool-only turn."""
     messages = recorded_payload(sample).get("messages")
@@ -101,9 +116,14 @@ def prompt_of(sample: TrajectorySample) -> str | None:
         if isinstance(content, str) and content.strip():
             return content
         if isinstance(content, Sequence) and not isinstance(content, str):
-            text = "".join(
-                part.get("text", "") for part in content if isinstance(part, Mapping) and part.get("type") == "text"
-            )
+            text = prompt_text_parts(content)
+            if text is None:
+                # Keep the existing text projection of a mixed image and text trace.
+                text = "".join(
+                    part.get("text", "")
+                    for part in content
+                    if isinstance(part, Mapping) and part.get("type") == "text"
+                )
             if text.strip():
                 return text
     return None
@@ -515,9 +535,11 @@ def _provider_content(content: Any) -> Any:
     return parts
 
 
-def atif_messages(trajectory: Mapping[str, Any]) -> list[dict[str, Any]]:
+def atif_messages(trajectory: Mapping[str, Any], *, fold_replies: bool = False) -> list[dict[str, Any]]:
     """The provider chat messages of an ATIF document's ``steps``, in step order.
 
+    With ``fold_replies``, join the text parts of a generated reply without a separator, as ``folded_steps`` does.
+    Copied agent steps are prompt messages, so they keep their parts for the chat template's normalizer.
     An ``agent`` step becomes an ``assistant`` message with its reasoning and tool calls; a step of another source
     keeps the source as its role. Each result of a step's observation follows the step as a ``tool`` message, or as
     a ``user`` message when it names no tool call. ``ValueError``: ``steps`` is not a list of objects, each with a
@@ -554,6 +576,8 @@ def atif_messages(trajectory: Mapping[str, Any]) -> list[dict[str, Any]]:
             "role": "assistant" if source == "agent" else source,
             "content": _provider_content(step.get("message", "")),
         }
+        if fold_replies and source == "agent" and not step.get("is_copied_context"):
+            message["content"] = plain_message(message["content"])
         if step.get("reasoning_content"):
             message["reasoning_content"] = step["reasoning_content"]
         if step.get("tool_calls"):
@@ -581,9 +605,13 @@ def atif_messages(trajectory: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _project_exchange(trajectory: Mapping[str, Any]) -> Mapping[str, Any]:
-    messages = atif_messages(trajectory)
-    final = messages[-1] if messages and messages[-1]["role"] == "assistant" else None
+    # Earlier generated fragments are already one reply when the next request reads them. Keep the
+    # final response in its original provider form so that a projection preserves its parts.
+    messages = atif_messages(trajectory, fold_replies=True)
+    final = messages.pop() if messages and messages[-1]["role"] == "assistant" else None
+    if final is not None:
+        final["content"] = _provider_content(trajectory["steps"][-1].get("message", ""))
     return {
-        "messages": messages[:-1] if final is not None else messages,
+        "messages": messages,
         "response": {"choices": [{"message": final}]} if final is not None else {},
     }

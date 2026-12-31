@@ -8,7 +8,6 @@ reward. :class:`ScoredRun` is one run as the evaluation keeps it, and
 
 from __future__ import annotations
 
-import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -19,7 +18,7 @@ from reef.core.tasks.harbor import primary_reward
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.run import TaskResult
-from reef.protocol.base import ReefError
+from reef.protocol.base import ReefError, finite_float
 from reef.protocol.evaluation.scores import RolloutScore
 
 
@@ -86,9 +85,10 @@ def verifier_reward(task: str, result: TaskResult) -> float:
     if row.get("failed") or reward is None:
         detail = f": {row['error']}" if row.get("error") else ""
         raise VerifierFailedError(f"the verifier for {task!r} wrote no reward{detail}")
-    if isinstance(reward, bool) or not isinstance(reward, (int, float)) or not math.isfinite(reward):
+    score = finite_float(reward)
+    if score is None:
         raise VerifierFailedError(f"the verifier reward for {task!r} must be a finite number, not {reward!r}")
-    return float(reward)
+    return score
 
 
 class VerifierRewardScorer(TaskScorer):

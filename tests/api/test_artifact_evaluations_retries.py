@@ -13,12 +13,16 @@ import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.artifact_evaluations import (
     AUTH,
     TOKEN,
@@ -248,70 +252,85 @@ def test_a_resume_can_change_max_concurrent_rollouts(dispatcher_stack, tmp_path:
     asyncio.run(run())
 
 
-def test_a_retry_of_an_evaluation_that_too_many_failures_stopped_runs_on(
-    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
-    evaluations = assemble_evaluations(dispatcher)
-    queue = dispatcher.coordination.work_queue
-    access = dispatcher.lifecycle.access
-    queue_retry, locked = queue.retry, access.locked
-    settling_threads: set[int] = set()
-    at_lock = threading.Event()
+# Fixes: 5d20f4d3a
+@settings(max_examples=3, deadline=None)
+@given(st.integers(1, 8))
+@example(1)
+@example(2)
+def test_a_retry_of_an_evaluation_that_too_many_failures_stopped_runs_on(retry_prefix) -> None:
+    with (
+        TemporaryDirectory() as directory,
+        ExitStack() as dispatcher_stack,
+        pytest.MonkeyPatch.context() as monkeypatch,
+    ):
+        tmp_path = Path(directory)
+        extra_per_task = (retry_prefix + 1) // 2
+        dispatcher = dispatcher_stack.enter_context(
+            dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime()))
+        )
+        evaluations = assemble_evaluations(dispatcher)
+        queue = dispatcher.coordination.work_queue
+        access = dispatcher.lifecycle.access
+        queue_retry, locked = queue.retry, access.locked
+        settling_threads: set[int] = set()
+        at_lock = threading.Event()
 
-    def observed_lock(scenario: str, **options):
-        if threading.get_ident() in settling_threads:
-            at_lock.set()
-        return locked(scenario, **options)
+        def observed_lock(scenario: str, **options):
+            if threading.get_ident() in settling_threads:
+                at_lock.set()
+            return locked(scenario, **options)
 
-    def settle(evaluation_id: str) -> None:
-        settling_threads.add(threading.get_ident())
-        evaluations.results.settle("s", evaluation_id)
+        def settle(evaluation_id: str) -> None:
+            settling_threads.add(threading.get_ident())
+            evaluations.results.settle("s", evaluation_id)
 
-    async def run() -> None:
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
-        async with TestClient(server) as client:
-            artifact_id = await created(client, tmp_path, "add", "sort")
-            body = {
-                "artifact_id": artifact_id,
-                "harness": {"name": "terminus-2"},
-                # With one rollout queued again, enough failed rollouts stay for a second stop.
-                "rollouts_per_task": FAILURE_CHECK_ROLLOUTS // 2 + 1,
-                "max_failed_fraction": 0.5,
-            }
-            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
-            route = f"/reef/scenarios/s/evaluations/{accepted['evaluation_id']}"
-            with locked("s"):
-                # No settle runs meanwhile, so the stop cancels no rollout.
-                for _ in range(FAILURE_CHECK_ROLLOUTS + 2):
-                    item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
-                    queue.fail(EVALUATIONS_QUEUE, item.id, "w", "the sandbox refused the task", retryable=False)
-            stopped = await finished(client, accepted["evaluation_id"])
-            assert (stopped["state"], stopped["progress"]["cancelled"]) == ("failed", 0)
+        async def run() -> None:
+            server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
+            async with TestClient(server) as client:
+                artifact_id = await created(client, tmp_path, "add", "sort")
+                body = {
+                    "artifact_id": artifact_id,
+                    "harness": {"name": "terminus-2"},
+                    # Even after the retry prefix, enough failures remain for a second stop.
+                    "rollouts_per_task": FAILURE_CHECK_ROLLOUTS // 2 + extra_per_task,
+                    "max_failed_fraction": 0.5,
+                }
+                accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
+                route = f"/reef/scenarios/s/evaluations/{accepted['evaluation_id']}"
+                with locked("s"):
+                    # No settle runs meanwhile, so the stop cancels no rollout.
+                    for _ in range(FAILURE_CHECK_ROLLOUTS + 2 * extra_per_task):
+                        item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+                        queue.fail(EVALUATIONS_QUEUE, item.id, "w", "the sandbox refused the task", retryable=False)
+                stopped = await finished(client, accepted["evaluation_id"])
+                assert (stopped["state"], stopped["progress"]["cancelled"]) == ("failed", 0)
 
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                settlements: list[Future[None]] = []
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    settlements: list[Future[None]] = []
+                    retried = []
 
-                def retry_beside_a_settle(
-                    queue_name: str, item_id: str, *args: object, **kwargs: object
-                ) -> WorkItem | None:
-                    # A settle starts when one rollout is queued again and the others are still failed.
-                    item = queue_retry(queue_name, item_id, *args, **kwargs)
-                    if not settlements:
-                        settlements.append(pool.submit(settle, accepted["evaluation_id"]))
-                        assert at_lock.wait(30), "the settle did not reach the scenario lock"
-                    return item
+                    def retry_beside_a_settle(
+                        queue_name: str, item_id: str, *args: object, **kwargs: object
+                    ) -> WorkItem | None:
+                        # A settle starts while a prefix is queued again and the others are still failed.
+                        item = queue_retry(queue_name, item_id, *args, **kwargs)
+                        retried.append(item_id)
+                        if len(retried) == retry_prefix:
+                            settlements.append(pool.submit(settle, accepted["evaluation_id"]))
+                            assert at_lock.wait(30), "the settle did not reach the scenario lock"
+                        return item
 
-                monkeypatch.setattr(access, "locked", observed_lock)
-                monkeypatch.setattr(queue, "retry", retry_beside_a_settle)
-                assert (await client.post(f"{route}/retry", headers=AUTH)).status == 202
-                await asyncio.wrap_future(settlements[0])
-            answer = await (await client.get(route, headers=AUTH)).json()
-            assert (answer["state"], answer["error"]) == ("running", None)
-            states = {item.state for item in queue.items(EVALUATIONS_QUEUE, scenario="s")}
-            assert states == {"queued"}
+                    monkeypatch.setattr(access, "locked", observed_lock)
+                    monkeypatch.setattr(queue, "retry", retry_beside_a_settle)
+                    assert (await client.post(f"{route}/retry", headers=AUTH)).status == 202
+                    await asyncio.wrap_future(settlements[0])
+                answer = await (await client.get(route, headers=AUTH)).json()
+                assert (answer["state"], answer["error"]) == ("running", None)
+                items = queue.items(EVALUATIONS_QUEUE, scenario="s")
+                assert len(retried) == len(set(retried)) == len(items) == FAILURE_CHECK_ROLLOUTS + 2 * extra_per_task
+                assert {item.state for item in items} == {"queued"}
 
-    asyncio.run(run())
+        asyncio.run(run())
 
 
 def test_after_a_failure_stop_a_retry_runs_the_failed_rollouts_and_a_resume_the_stopped_ones(
@@ -367,76 +386,84 @@ def test_after_a_failure_stop_a_retry_runs_the_failed_rollouts_and_a_resume_the_
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("expire_completed", [False, True])
-def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(
-    dispatcher_stack, tmp_path: Path, expire_completed: bool
-) -> None:
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
-    queue = dispatcher.coordination.work_queue
+# Fixes: b044f8bf8, ae78ba82d, 689242c48
+@settings(max_examples=3, deadline=None)
+@given(st.integers(6, 9), st.booleans())
+@example(6, True)
+@example(6, False)
+@example(8, False)
+def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(per_task, expire_completed) -> None:
+    with TemporaryDirectory() as directory, ExitStack() as dispatcher_stack:
+        tmp_path = Path(directory)
+        pending = 2 * per_task - FAILURE_CHECK_ROLLOUTS
+        dispatcher = dispatcher_stack.enter_context(
+            dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime()))
+        )
+        queue = dispatcher.coordination.work_queue
 
-    async def run() -> None:
-        server = TestServer(create_app(dispatcher, tokens=TOKEN))
-        async with TestClient(server) as client:
-            artifact_id = await created(client, tmp_path, "add", "sort")
-            body = {
-                "artifact_id": artifact_id,
-                "harness": {"name": "terminus-2"},
-                "rollouts_per_task": 6,
-                "max_failed_fraction": 0.5,
-                "max_concurrent_rollouts": 1,
-            }
-            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
-            evaluation_id = accepted["evaluation_id"]
-            route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
-            failed_ids = set()
-            completed = await taken(queue)
-            queue.finish(EVALUATIONS_QUEUE, completed.id, "w", {"score": RolloutScore(1.0).to_json()})
-            cutoff = time.time()
-            for _ in range(FAILURE_CHECK_ROLLOUTS - 1):
-                item = await taken(queue)
-                failed_ids.add(item.id)
-                queue.fail(EVALUATIONS_QUEUE, item.id, "w", "the sandbox refused the task", retryable=False)
-            stopped = await finished(client, evaluation_id)
-            assert (stopped["progress"]["failed"], stopped["progress"]["cancelled"]) == (9, 0)
+        async def run() -> None:
+            server = TestServer(create_app(dispatcher, tokens=TOKEN))
+            async with TestClient(server) as client:
+                artifact_id = await created(client, tmp_path, "add", "sort")
+                body = {
+                    "artifact_id": artifact_id,
+                    "harness": {"name": "terminus-2"},
+                    "rollouts_per_task": per_task,
+                    "max_failed_fraction": 0.5,
+                    "max_concurrent_rollouts": 1,
+                }
+                accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
+                evaluation_id = accepted["evaluation_id"]
+                route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
+                failed_ids = set()
+                completed = await taken(queue)
+                queue.finish(EVALUATIONS_QUEUE, completed.id, "w", {"score": RolloutScore(1.0).to_json()})
+                cutoff = time.time()
+                for _ in range(FAILURE_CHECK_ROLLOUTS - 1):
+                    item = await taken(queue)
+                    failed_ids.add(item.id)
+                    queue.fail(EVALUATIONS_QUEUE, item.id, "w", "the sandbox refused the task", retryable=False)
+                stopped = await finished(client, evaluation_id)
+                assert (stopped["progress"]["failed"], stopped["progress"]["cancelled"]) == (9, 0)
 
-            assert (await client.post(f"{route}/retry", headers=AUTH)).status == 202
-            if expire_completed:
-                # The queue lost the scored rollout of the running evaluation: the next settle fails the evaluation,
-                # and no rollout runs on (issue #1888). The results thread can do so before the rollout finishes.
-                item = await taken(queue)
-                queue.maintenance.delete_final(finished_before=cutoff)
-                with contextlib.suppress(WorkLeaseLostError):
+                assert (await client.post(f"{route}/retry", headers=AUTH)).status == 202
+                if expire_completed:
+                    # The queue lost the scored rollout of the running evaluation: the next settle fails the evaluation,
+                    # and no rollout runs on (issue #1888). The results thread can do so before the rollout finishes.
+                    item = await taken(queue)
+                    queue.maintenance.delete_final(finished_before=cutoff)
+                    with contextlib.suppress(WorkLeaseLostError):
+                        queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
+                    lost = await finished(client, evaluation_id)
+                    assert (lost["state"], lost["error"]) == ("failed", ROLLOUTS_LOST_ERROR)
+                    assert all(item.final for item in queue.items(EVALUATIONS_QUEUE, scenario="s"))
+                    assert (await client.post(f"{route}/resume", headers=AUTH)).status == 409
+                    return
+                retained = failed_ids | {completed.id}
+                for _ in range(FAILURE_CHECK_ROLLOUTS - 1):
+                    item = await taken(queue)
+                    assert item.id in failed_ids and item.attempt_count == 2
                     queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
-                lost = await finished(client, evaluation_id)
-                assert (lost["state"], lost["error"]) == ("failed", ROLLOUTS_LOST_ERROR)
-                assert all(item.final for item in queue.items(EVALUATIONS_QUEUE, scenario="s"))
-                assert (await client.post(f"{route}/resume", headers=AUTH)).status == 409
-                return
-            retained = failed_ids | {completed.id}
-            for _ in range(FAILURE_CHECK_ROLLOUTS - 1):
-                item = await taken(queue)
-                assert item.id in failed_ids and item.attempt_count == 2
-                queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
 
-            async def failed_evaluation() -> dict[str, Any] | None:
-                answer = await (await client.get(route, headers=AUTH)).json()
-                assert {item.id for item in queue.items(EVALUATIONS_QUEUE, scenario="s")} == retained
-                return answer if answer["state"] == "failed" else None
+                async def failed_evaluation() -> dict[str, Any] | None:
+                    answer = await (await client.get(route, headers=AUTH)).json()
+                    assert {item.id for item in queue.items(EVALUATIONS_QUEUE, scenario="s")} == retained
+                    return answer if answer["state"] == "failed" else None
 
-            settled = await async_wait_for_value(failed_evaluation)
-            assert settled["error"] == "too many rollouts failed: 2 unstarted rollouts wait for a resume"
-            assert (settled["progress"]["scored"], settled["progress"]["cancelled"]) == (len(retained), 0)
-            assert (settled["progress"]["total"], settled["progress"]["ended"]) == (12, len(retained))
+                settled = await async_wait_for_value(failed_evaluation)
+                assert settled["error"] == f"too many rollouts failed: {pending} unstarted rollouts wait for a resume"
+                assert (settled["progress"]["scored"], settled["progress"]["cancelled"]) == (len(retained), 0)
+                assert (settled["progress"]["total"], settled["progress"]["ended"]) == (2 * per_task, len(retained))
 
-            assert (await client.post(f"{route}/resume", headers=AUTH)).status == 202
-            for _ in range(2):
-                item = await taken(queue)
-                assert item.id not in failed_ids and item.attempt_count == 1
-                queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
-            complete = await finished(client, evaluation_id)
-            assert (complete["state"], complete["mean_score"]) == ("finished", 1.0)
+                assert (await client.post(f"{route}/resume", headers=AUTH)).status == 202
+                for _ in range(pending):
+                    item = await taken(queue)
+                    assert item.id not in failed_ids and item.attempt_count == 1
+                    queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
+                complete = await finished(client, evaluation_id)
+                assert (complete["state"], complete["mean_score"]) == ("finished", 1.0)
 
-    asyncio.run(run())
+        asyncio.run(run())
 
 
 @pytest.mark.integration
