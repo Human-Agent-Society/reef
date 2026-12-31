@@ -110,8 +110,8 @@ def group_attempts(group: Sequence[TrajectorySample]) -> tuple[tuple[TrajectoryS
     ``reef.core.trajectory.rendering.rendered_job_data`` splits a multi-turn trajectory that does not extend one
     prefix into ``n >= 2`` consecutive samples marked ``training["segment"] = {"index": i, "count": n}`` for
     ``0 <= i < n``. Unsegmented samples remain 1-element tuples. ``ValueError``: a segment mark is malformed,
-    does not start at index 0, is truncated before ``count`` samples, or breaks the consecutive
-    ``0..count - 1`` run with matching ``count``.
+    does not start at index 0, is truncated before ``count`` samples, breaks the consecutive
+    ``0..count - 1`` run with matching ``count``, or crosses a ``group_id`` boundary.
     """
 
     def segment_mark(sample: TrajectorySample) -> tuple[int, int] | None:
@@ -157,6 +157,11 @@ def group_attempts(group: Sequence[TrajectorySample]) -> tuple[tuple[TrajectoryS
             if mark != (offset, count):
                 raise ValueError(
                     f"expected segment {offset} of {count} at group offset {position + offset}, got {mark!r}"
+                )
+            if group[position + offset].group_id != group[position].group_id:
+                raise ValueError(
+                    "segments of one attempt must share the same group_id, "
+                    f"got {group[position].group_id!r} and {group[position + offset].group_id!r}"
                 )
         attempts.append(tuple(group[position:end]))
         position = end

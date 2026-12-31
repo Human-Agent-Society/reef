@@ -176,6 +176,14 @@ def test_attempt_reward_checks_every_segment() -> None:
 
 
 @pytest.mark.unit
+def test_group_attempts_refuses_segments_crossing_group_id() -> None:
+    first = replace(recorded_trajectory("a", {}, 1.0), group_id="g1").with_training(segment={"index": 0, "count": 2})
+    second = replace(recorded_trajectory("a", {}, 1.0), group_id="g2").with_training(segment={"index": 1, "count": 2})
+    with pytest.raises(ValueError, match="same group_id"):
+        group_attempts((first, second))
+
+
+@pytest.mark.unit
 def test_comparison_set_advantages_counts_multi_segment_attempt_once() -> None:
     samples = (
         *segmented_attempt("a", 1.0, 4, group="main"),
