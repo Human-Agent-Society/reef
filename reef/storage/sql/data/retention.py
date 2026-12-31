@@ -288,6 +288,8 @@ class RecordRetention(RecordRetentionStore):
             SegmentCompaction(self.database).archive_records(max_bytes)
             return 0
         items, nodes = self.database.items_table, self.database.nodes_table
+        seen_delete_generation = self.database.delete_generation
+        seen_data_version = self.database.data_version()
         excess = self.held_bytes() - max_bytes
         if excess <= 0:
             return 0
@@ -309,17 +311,32 @@ class RecordRetention(RecordRetentionStore):
                 return 0
         evicted, after, page_index = 0, 0, 0
         while excess > 0:
-            if self.item_deletes.lifecycle is not None and page_index > 0 and touched_shared:
-                with self.database.transaction(read_only=True) as connection:
-                    credited, removed, _ = self.refresh_inactive_shared(
-                        connection, inactive_counted, touched_shared, list(touched_shared), inactive_only_bytes
-                    )
-                    if credited or removed:
-                        inactive_credited_bytes += credited
-                        inactive_credited_bytes -= self.drop_vanished_inactive(connection, inactive_only_bytes)
-                        excess = self.held_bytes(connection) - inactive_credited_bytes - max_bytes
-                if excess <= 0:
-                    break
+            if self.item_deletes.lifecycle is not None and page_index > 0:
+                current_delete_generation = self.database.delete_generation
+                current_data_version = self.database.data_version()
+                # ``delete_generation`` catches in-process deletes/purges after commit, and ``data_version`` catches
+                # writes by other SQLite connections to the same file. Cross-process PostgreSQL deletes outside
+                # ``touched_shared`` reconcile on the next ``prune()`` (matching ``lifecycle is None``), as
+                # PostgreSQL has no schema-free O(1) row-delete counter.
+                external_change = current_delete_generation != seen_delete_generation or (
+                    seen_data_version is not None and current_data_version != seen_data_version
+                )
+                if touched_shared or external_change:
+                    with self.database.transaction(read_only=True) as connection:
+                        credited = 0
+                        removed: set[tuple[tuple[str, ...], int]] = set()
+                        if touched_shared:
+                            credited, removed, _ = self.refresh_inactive_shared(
+                                connection, inactive_counted, touched_shared, list(touched_shared), inactive_only_bytes
+                            )
+                        if credited or removed or external_change:
+                            seen_delete_generation = current_delete_generation
+                            seen_data_version = current_data_version
+                            inactive_credited_bytes += credited
+                            inactive_credited_bytes -= self.drop_vanished_inactive(connection, inactive_only_bytes)
+                            excess = self.held_bytes(connection) - inactive_credited_bytes - max_bytes
+                    if excess <= 0:
+                        break
             # Rebuild per page because previous commits and concurrent deletes lower database reference counts.
             sizes = EvictionSizes(nodes, ("owner",))
             with self.database.transaction(read_only=True) as connection:

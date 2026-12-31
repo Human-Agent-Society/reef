@@ -418,11 +418,29 @@ class SQLiteDataStore(SQLDataStore):
                     raise ReefError("the data store is closed")
                 if self.wal_file is not None:
                     self.empty_large_wal(self.connection, self.wal_file)
-                with self.connection.begin():
-                    # Another process can hold the file: take the write lock now, within the busy timeout, so a read
-                    # never has to upgrade to a write, which SQLite refuses at once under contention.
-                    self.connection.exec_driver_sql("BEGIN" if read_only else "BEGIN IMMEDIATE")
-                    yield self.connection
+                committed = False
+                try:
+                    with self.connection.begin():
+                        # Another process can hold the file: take the write lock now, within the busy timeout, so a read
+                        # never has to upgrade to a write, which SQLite refuses at once under contention.
+                        self.connection.exec_driver_sql("BEGIN" if read_only else "BEGIN IMMEDIATE")
+                        yield self.connection
+                    committed = True
+                finally:
+                    self.finish_delete_mark(self.connection, committed=committed)
+
+    def data_version(self) -> int | None:
+        """SQLite's ``PRAGMA data_version`` on the write connection of a file-backed store, or ``None`` in memory.
+
+        It advances when another connection commits a write to the database file and does not change for commits made
+        on this store's own write connection.
+        """
+        if self.wal_file is None:
+            return None
+        with self.lock:
+            if self.connection is None:
+                raise ReefError("the data store is closed")
+            return int(self.connection.connection.execute("PRAGMA data_version").fetchone()[0])
 
     def open_connection(self) -> Connection:
         """A new connection to the database. The services of one host open the same file at once; the first switches
@@ -568,14 +586,19 @@ class PostgresDataStore(SQLDataStore):
         with (
             self.holders.holding(),
             pooled.execution_options(isolation_level=isolation) as connection,
-            connection.begin(),
         ):
-            if self.segments is not None and segment_access is not None:
-                # LOCK precedes the first snapshot. Readers and publishers can overlap. Only reclamation waits.
-                mode = "EXCLUSIVE" if segment_access == "reclaim" else "ROW SHARE"
-                table = connection.dialect.identifier_preparer.format_table(self.segment_table)
-                connection.exec_driver_sql(f"LOCK TABLE {table} IN {mode} MODE")
-            yield connection
+            committed = False
+            try:
+                with connection.begin():
+                    if self.segments is not None and segment_access is not None:
+                        # LOCK precedes the first snapshot. Readers and publishers can overlap. Only reclamation waits.
+                        mode = "EXCLUSIVE" if segment_access == "reclaim" else "ROW SHARE"
+                        table = connection.dialect.identifier_preparer.format_table(self.segment_table)
+                        connection.exec_driver_sql(f"LOCK TABLE {table} IN {mode} MODE")
+                    yield connection
+                committed = True
+            finally:
+                self.finish_delete_mark(connection, committed=committed)
 
     def metadata_string(self, key: str) -> ColumnElement[str]:
         metadata = cast(self.items_table.c.metadata_json, JSONB)
