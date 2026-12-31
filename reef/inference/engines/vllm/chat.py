@@ -73,7 +73,13 @@ class VLLMGenerateClient(NativeGenerateClient):
     error_label = "vLLM /inference/v1/generate"
 
     def sampling_params(self, request: Mapping[str, Any], defaults: Mapping[str, Any]) -> dict[str, Any]:
-        sampling: dict[str, Any] = {"max_tokens": positive_max_tokens(request, defaults, "max_tokens")}
+        """Translate provider sampling fields to vLLM ``/inference/v1/generate`` names.
+
+        Omits ``max_tokens`` when neither the request nor ``defaults`` sets a token limit so vLLM applies its
+        server default (the rest of the context window, not ``SamplingParams``'s default of 16).
+        """
+        max_tokens = positive_max_tokens(request, defaults, "max_tokens")
+        sampling: dict[str, Any] = {} if max_tokens is None else {"max_tokens": max_tokens}
         for key in (
             "temperature",
             "top_p",

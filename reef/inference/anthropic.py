@@ -21,6 +21,15 @@ TOKEN_REQUEST_KEYS = ("logprobs", "return_token_ids")
 #: Claude Code starts its system prompt with a block of this prefix. Its value changes with each request, so it would
 #: end the shared prefix of a conversation's turns, and with it the engine's prefix cache.
 BILLING_HEADER = "x-anthropic-billing-header:"
+#: Placeholder signature for thinking blocks from local models, which do not emit Anthropic's cryptographic
+#: signature. Clients such as pi treat a missing or blank signature as an aborted block and resend the thinking text
+#: as visible assistant content, so Reef sends this non-empty value and ignores it on return.
+LOCAL_THINKING_SIGNATURE = "reef-unsigned"
+
+
+def thinking_signature(value: object) -> str:
+    """Return ``value`` when it is a non-blank string, else ``LOCAL_THINKING_SIGNATURE``."""
+    return value if isinstance(value, str) and value.strip() else LOCAL_THINKING_SIGNATURE
 
 
 def strip_billing_header_blocks[BlockT](blocks: Sequence[BlockT]) -> list[BlockT]:
@@ -312,10 +321,9 @@ def anthropic_response(original_request: Mapping[str, Any], response: Mapping[st
             {
                 "type": "thinking",
                 "thinking": reasoning,
-                # Local reasoning parsers do not produce Anthropic's
-                # cryptographic signature. Engines' own compatibility
-                # layers likewise emit an empty signature for local models.
-                "signature": "",
+                # Local reasoning parsers do not produce Anthropic's cryptographic signature;
+                # clients treat a blank signature as aborted thinking and resend it as text.
+                "signature": LOCAL_THINKING_SIGNATURE,
             }
         )
     text = message.get("content")
