@@ -12,14 +12,13 @@ The queue runs items with the same serial key in creation order. An item waits u
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Any, Generic, Literal, TypeVar
 
 from reef.core.messages import Message
-from reef.protocol.base import JsonValue, MessageError, require_text
+from reef.protocol.base import JsonValue, MessageError, finite_float, require_integer, require_text
 
 #: The state of a work item. ``finished`` and ``failed`` are final.
 WorkState = Literal["queued", "assigned", "running", "finished", "failed"]
@@ -124,8 +123,7 @@ class WorkItem:
         for optional_time, name in ((self.started_at, "started_at"), (self.ended_at, "ended_at")):
             if optional_time is not None and not is_finite_time(optional_time):
                 raise ValueError(f"{name} is a finite time or None")
-        if isinstance(self.attempt_count, bool) or not isinstance(self.attempt_count, int) or self.attempt_count < 0:
-            raise ValueError("attempt_count is an integer from 0")
+        require_integer(self.attempt_count, "attempt_count")
         stopped = self.stopped_attempt_count
         if isinstance(stopped, bool) or not isinstance(stopped, int) or not 0 <= stopped <= self.attempt_count:
             raise ValueError("stopped_attempt_count is an integer from 0 to attempt_count")
@@ -144,8 +142,8 @@ class WorkItem:
             raise ValueError("a work item has an ended_at exactly when it is final")
         if not isinstance(self.metadata, Mapping):
             raise TypeError("a work item's metadata is a JSON object")
-        if self.created_sequence < 1 or self.changed_sequence < self.created_sequence:
-            raise ValueError("sequences are positive and changed_sequence is not before created_sequence")
+        require_integer(self.created_sequence, "created_sequence", minimum=1)
+        require_integer(self.changed_sequence, "changed_sequence", minimum=self.created_sequence)
 
     @property
     def final(self) -> bool:
@@ -171,15 +169,9 @@ class WorkItem:
         recorded = self.metadata.get(ATTEMPT_STARTED_AT)
         if isinstance(recorded, Mapping):
             attempt = recorded.get("attempt")
-            at = recorded.get("at")
-            if (
-                not isinstance(attempt, bool)
-                and attempt == self.attempt_count
-                and isinstance(at, (int, float))
-                and not isinstance(at, bool)
-                and math.isfinite(at)
-            ):
-                return float(at)
+            at = finite_float(recorded.get("at"))
+            if not isinstance(attempt, bool) and attempt == self.attempt_count and at is not None:
+                return at
         if self.attempt_count == 1:
             return self.started_at
         return None
@@ -197,7 +189,7 @@ class WorkItem:
 
 def is_finite_time(value: object) -> bool:
     """Whether ``value`` is a finite int or float that is not a bool: a time in seconds."""
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    return finite_float(value) is not None
 
 
 #: The most log lines that one attempt of a work item keeps.

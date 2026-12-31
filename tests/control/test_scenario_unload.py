@@ -6,9 +6,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 from tests.support.harness_jobs import TEST_METHOD
 from tests.support.polling import wait_until
@@ -468,3 +471,22 @@ def test_get_or_create_existing_unloaded_scenario_skips_duplicate_has_registrati
         assert has_calls == 1
     finally:
         dispatcher.close()
+
+
+# Fixes: b64e18d26
+@settings(max_examples=6, deadline=None)
+@given(st.integers(1, 3), st.integers(1, 5))
+def test_publication_never_refreshes_a_scenarios_idle_time(size, cycles):
+    with TemporaryDirectory() as directory:
+        dispatcher = make_dispatcher(Path(directory))
+        try:
+            registry = dispatcher.lifecycle.registry
+            names = {f"scenario-{i}" for i in range(size)}
+            for name in sorted(names):
+                registry.get_or_create(name)
+            cutoff = time.monotonic()
+            for _ in range(cycles):
+                publish_loaded(dispatcher.lifecycle.publisher)
+                assert set(registry.unused_since(cutoff)) == names
+        finally:
+            dispatcher.close()

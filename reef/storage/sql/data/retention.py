@@ -7,6 +7,7 @@ from collections.abc import Sequence
 
 from sqlalchemy import and_, delete, func, insert, literal, or_, select, update
 from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.records_types import RecordLoss
 from reef.core.work.data import check_owner
@@ -43,6 +44,10 @@ class RecordRetention(RecordRetentionStore):
     def use_segment_archive(self) -> None:
         self.archive = True
 
+    def item_bytes(self) -> ColumnElement[int]:
+        """Use the same byte count for the total and for each eviction from that total."""
+        return func.coalesce(self.database.item_content_bytes(), self.database.items_table.c.segment_length, 0)
+
     def held_bytes(self) -> int:
         """The inference row bytes in ``data_item`` plus all scenario-call node bytes in ``data_record_node``.
 
@@ -50,14 +55,10 @@ class RecordRetention(RecordRetentionStore):
         (``record_link_scope``), so no node of an inference record needs it. Both counts read the rows of a partial
         index (``data_item_of_inference``, ``data_record_node_scenario_bytes``).
         """
-        items, nodes = self.database.items_table, self.database.nodes_table
+        nodes = self.database.nodes_table
         with self.database.transaction(read_only=True) as connection:
             held = connection.execute(
-                select(
-                    func.coalesce(
-                        func.sum(func.coalesce(func.length(items.c.content_json), items.c.segment_length)), 0
-                    )
-                ).where(self.database.is_inference())
+                select(func.coalesce(func.sum(self.item_bytes()), 0)).where(self.database.is_inference())
             ).scalar_one()
             held += connection.execute(
                 select(func.coalesce(func.sum(nodes.c.body_bytes), 0)).where(node_of_scenario_call(nodes))
@@ -290,9 +291,7 @@ class RecordRetention(RecordRetentionStore):
                             items.c.item_id,
                             items.c.message_field,
                             items.c.metadata_json,
-                            func.coalesce(func.length(items.c.content_json), items.c.segment_length, 0).label(
-                                "body_bytes"
-                            ),
+                            self.item_bytes().label("body_bytes"),
                         )
                         .where(self.database.is_inference(), items.c.sequence > after)
                         .order_by(items.c.sequence)
