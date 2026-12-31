@@ -909,3 +909,74 @@ def test_write_export_requires_directory_read_permission_before_publishing(tmp_p
 
     assert not target.exists()
     assert leftover_temp_files(out_dir) == []
+
+
+def test_retry_by_ids_returns_retained_archive_after_item_deleted(tmp_path: Path) -> None:
+    data = opened_data(tmp_path)
+    store = data.require_store()
+    second_trajectory = {**TRAJECTORY, "session_id": "t2"}
+    store.create(
+        "acme",
+        [
+            NewItem("t1", TRAJECTORY, {"kind": "trajectory"}),
+            NewItem("t2", second_trajectory, {"kind": "trajectory"}),
+        ],
+    )
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    target = out_dir / "export.tar.gz"
+    transfer_id = str(start_transfer(data, "acme", "exports", {"uri": target.as_uri(), "ids": ["t1", "t2"]})["id"])
+
+    first_result = run_export(
+        data,
+        ArchiveWriters(),
+        DataExportRequest(owner="acme", uri=target.as_uri(), ids=("t1", "t2")),
+        export_id=transfer_id,
+    )
+    assert first_result.items == 2
+    original_inode = target.stat().st_ino
+    retained_bytes = target.read_bytes()
+    stale = export_staging_path(out_dir, transfer_id)
+    stale.write_bytes(retained_bytes[:-1])
+
+    assert store.delete("acme", "t2") is True
+    status = wait_for_transfer(data, transfer_id)
+    assert status["state"] == "finished", status
+    assert status["result"] == {"items": 2, "bytes": len(retained_bytes)}
+    assert target.stat().st_ino == original_inode
+    assert target.read_bytes() == retained_bytes
+    assert not stale.exists()
+    assert leftover_temp_files(out_dir) == []
+
+    # When the destination itself is the deterministic staging path, pre-rebuild retry must keep it intact.
+    staging_dest_dir = tmp_path / "staging-dest"
+    staging_dest_dir.mkdir()
+    dest_id = "data_export:dest-is-staging"
+    staging_target = export_staging_path(staging_dest_dir, dest_id)
+    write_sample_archive(staging_target, export_id=dest_id, payload=b'{"id":"t1"}\n')
+    staging_target_bytes = staging_target.read_bytes()
+    staging_target_inode = staging_target.stat().st_ino
+    req = DataExportRequest(owner="acme", uri=staging_target.as_uri(), ids=("t2",))
+    retried = run_export(data, ArchiveWriters(), req, export_id=dest_id)
+    assert retried.items == 1
+    assert retried.size_bytes == len(staging_target_bytes)
+    assert staging_target.stat().st_ino == staging_target_inode
+    assert staging_target.read_bytes() == staging_target_bytes
+
+
+def test_self_referencing_symlink_at_staging_path_falls_back_cleanly(tmp_path: Path) -> None:
+    writer = FileWriter()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    export_id = "data_export:symlink-loop"
+    archive = tmp_path / "export.tar.gz"
+    write_sample_archive(archive, export_id=export_id)
+    staging = export_staging_path(out_dir, export_id)
+    staging.symlink_to(staging)
+    target = out_dir / "export.tar.gz"
+
+    assert writer.write_export(target.as_uri(), archive) is None
+    assert target.read_bytes() == archive.read_bytes()
+    assert staging.is_symlink()
+    assert os.readlink(staging) == str(staging)
+    assert leftover_temp_files(out_dir) == [staging]

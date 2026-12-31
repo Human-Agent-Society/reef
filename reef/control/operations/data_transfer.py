@@ -235,15 +235,41 @@ def trajectory_file_lines(path: Path) -> Iterator[str]:
         raise ValueError(f"{path.name} is not UTF-8 text or not complete gzip: {exc}") from exc
 
 
+def file_export_target(uri: str) -> Path:
+    """Return the filesystem path named by a ``file://`` export URI."""
+    return Path(unquote(uri.removeprefix("file://"), errors="surrogateescape"))
+
+
+def existing_file_export(uri: str, export_id: str) -> ExportResult | None:
+    """Return the retained ``ExportResult`` when ``uri`` already holds a complete archive for ``export_id``."""
+    target = file_export_target(uri)
+    if not target.is_absolute() or not target.parent.is_dir():
+        return None
+    existing = export_archive_info(target)
+    if existing is None or existing[0] != export_id:
+        return None
+    sync_regular_file(target)
+    fsync_dir(target.parent)
+    if not same_path(export_staging_path(target.parent, export_id), target):
+        cleanup_deterministic_staging(target.parent, export_id)
+    return ExportResult(existing[1], existing[2])
+
+
 def run_export(
     data: DataAccess, writers: ArchiveWriters, request: DataExportRequest, *, export_id: str | None = None
 ) -> ExportResult:
     """Write the items that ``request`` selects to a tar.gz at ``request.uri``; return what it wrote.
 
     When ``export_id`` is non-empty, store it in the archive's ``REEF.export`` PAX header so a retry can recognize
-    its own completed archive without clobbering another export or an unrelated file.
+    its own completed archive without clobbering another export or an unrelated file. For the built-in
+    ``FileWriter``, check the destination before reading items so a retry still succeeds even if a selected item
+    has since been deleted.
     """
     store = data.require_store()
+    if export_id and isinstance(writers, ArchiveWriters) and type(writers.writer_for(request.uri)) is FileWriter:
+        existing = existing_file_export(request.uri, export_id)
+        if existing is not None:
+            return existing
     owner = request.owner
 
     def selected_items() -> Iterator[StoredItem]:
@@ -482,7 +508,7 @@ def same_path(candidate: Path, protected: Path) -> bool:
         return True
     try:
         return candidate.resolve(strict=False) == protected.resolve(strict=False)
-    except OSError:
+    except (OSError, RuntimeError):
         return False
 
 
@@ -770,7 +796,7 @@ class FileWriter(ArchiveWriter):
 
     def write_export(self, uri: str, archive: Path) -> ExportResult | None:
         """Write ``archive`` to ``uri``; return the retained archive's metadata on an idempotent retry, else None."""
-        target = Path(unquote(uri.removeprefix("file://"), errors="surrogateescape"))
+        target = file_export_target(uri)
         if not target.is_absolute() or not target.parent.is_dir():
             raise ValueError(f"{uri} does not name a file in an existing absolute directory")
         check_dir_syncable(target.parent)
