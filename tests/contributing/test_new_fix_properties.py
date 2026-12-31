@@ -38,7 +38,7 @@ def commit(tmp_path, monkeypatch):
     st.from_regex(r"[a-z][a-z0-9_-]{0,16}", fullmatch=True),
     st.sampled_from(["!", ""]),
 )
-def test_conventional_fixes_always_activate_the_gate(prefix, scope, breaking):
+def test_conventional_titles_always_identify_fixes(prefix, scope, breaking):
     assert fixes.declares_fix(f"{prefix}({scope}){breaking}: correct the result")
     assert not fixes.declares_fix(f"test({scope}){breaking}: broaden the domain")
 
