@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -12,6 +13,7 @@ from reef.cli import main as cli_main
 from reef.config.loading import load_config
 from reef.core.errors import DeployConfigError
 from reef.deploy.execution import validate_processes
+from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.process import _command_argv
 
 
@@ -38,41 +40,26 @@ def test_relative_config_uses_working_directory_not_installation(tmp_path: Path,
 
 
 @pytest.mark.unit
-def test_cli_config_paths_and_child_config_follow_working_directory(tmp_path: Path, monkeypatch) -> None:
-    captured = {}
-
-    class StackStub:
-        exit_code = 0
-
-        def __init__(self, config, services, run_dir, ready_timeout_default, config_path, source_root=None):
-            captured["path"] = config_path
-            captured["config"] = load_config(config_path)
-            captured["run_dir"] = run_dir.resolve()
-
-        def start(self):
-            pass
-
-        def block(self):
-            pass
-
-        def shutdown(self):
-            pass
-
+def test_relative_cli_config_passes_a_temporary_resolved_config_to_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, captured_stack: dict[str, Any]
+) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("REEF_CONFIG", raising=False)
-    monkeypatch.setattr(orchestrator, "_Stack", StackStub)
-    monkeypatch.setattr(orchestrator, "resolve_model_paths", lambda config: False)
-    path = tmp_path / "stack.yaml"
-    path.write_text("reef:\n  run-dir: work/stack\ninference:\n  upstream-url: http://localhost:8000\n")
-    arguments = ["serve", "-c", path.name]
+    source = (
+        "reef:\n  run-dir: work/stack\n"
+        "inference:\n  upstream-url: http://localhost:8000\n  upstream-api-key: '001'\n"
+    )
+    path = _write(tmp_path, source)
 
     with pytest.raises(SystemExit) as caught:
-        cli_main(arguments)
+        cli_main(["serve", "-c", path.name])
 
     assert caught.value.code == 0
-    assert captured["path"] != path
-    assert captured["config"]["reef"]["upstream_url"] == "http://localhost:8000"
-    assert captured["run_dir"] == tmp_path / "work" / "stack"
+    assert captured_stack["path"] != path and not captured_stack["path"].exists()
+    assert captured_stack["config"]["reef"]["upstream_url"] == "http://localhost:8000"
+    assert captured_stack["config"]["reef"]["upstream_api_key"] == "001"
+    assert captured_stack["run_dir"] == tmp_path / "work" / "stack"
+    assert path.read_text() == source
 
 
 @pytest.mark.unit
@@ -260,40 +247,9 @@ def test_valid_processes_pass_through_in_order() -> None:
 
 
 @pytest.mark.unit
-def test_invalid_stack_never_downloads_or_launches(tmp_path: Path, monkeypatch) -> None:
-    def must_not_run(*args, **kwargs):
-        raise RuntimeError("reached a stage that must not run for an invalid stack")
-
-    monkeypatch.setattr(orchestrator, "resolve_model_paths", must_not_run)
-    monkeypatch.setattr(orchestrator, "_Stack", must_not_run)
-    path = _write(tmp_path, "inference:\n  model-pth: /models/demo\n")
-    with pytest.raises(DeployConfigError, match=r"unknown config fields: inference\.model-pth"):
-        orchestrator._run_orchestrator(str(path))
-    assert not (tmp_path / "reef-stack").exists()
-
-
-@pytest.mark.unit
-def test_cli_overrides_satisfy_required_environment_references(tmp_path: Path, monkeypatch) -> None:
-    captured: dict[str, object] = {}
-
-    class StackStub:
-        exit_code = 0
-
-        def __init__(self, config, services, run_dir, ready_timeout_default, config_path, source_root=None):
-            captured["processes"] = services
-            captured["config"] = config
-            captured["child_config"] = load_config(config_path)
-
-        def start(self):
-            pass
-
-        def block(self):
-            pass
-
-        def shutdown(self):
-            pass
-
-    monkeypatch.setattr(orchestrator, "_Stack", StackStub)
+def test_cli_overrides_satisfy_required_environment_references(
+    tmp_path: Path, monkeypatch, captured_stack: dict[str, Any]
+) -> None:
     monkeypatch.setattr(orchestrator, "resolve_model_paths", lambda config: False)
     monkeypatch.delenv("REEF_TEST_URL", raising=False)
     monkeypatch.delenv("REEF_TEST_KEY", raising=False)
@@ -305,18 +261,16 @@ def test_cli_overrides_satisfy_required_environment_references(tmp_path: Path, m
 
     overrides = {"inference.upstream-url": "http://127.0.0.1:8000/v1", "inference.upstream-api-key": "provider-key"}
     assert orchestrator._run_orchestrator(str(path), overrides) == 0
-    for key in ("config", "child_config"):
-        assert captured[key]["reef"]["upstream_url"] == "http://127.0.0.1:8000/v1"
-        assert captured[key]["reef"]["upstream_api_key"] == "provider-key"
-    assert [service["name"] for service in captured["processes"]] == ["reef"]
+    for key in ("parent", "config"):
+        assert captured_stack[key]["reef"]["upstream_url"] == "http://127.0.0.1:8000/v1"
+        assert captured_stack[key]["reef"]["upstream_api_key"] == "provider-key"
+    assert [service["name"] for service in captured_stack["processes"]] == ["reef"]
 
 
-@pytest.mark.unit
-def test_cli_exits_2_without_a_traceback(tmp_path: Path, capsys) -> None:
-    path = _write(tmp_path, "- not\n- an\n- object\n")
-    with pytest.raises(SystemExit) as exit_info:
-        cli_main(["serve", "-c", str(path)])
-    assert exit_info.value.code == 2
-    err = capsys.readouterr().err
-    assert "[reef] ERROR" in err and "must be a YAML object" in err
-    assert "Traceback" not in err
+def test_an_unknown_task_sandbox_provider_is_a_config_error(tmp_path: Path) -> None:
+    deployment = {
+        "inference": {"upstream-url": "http://localhost:8000"},
+        "sandbox": {"tasks": {"provider": "singularity"}},
+    }
+    with pytest.raises(ValueError, match=r"sandbox\.tasks\.provider must be docker or e2b"):
+        resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")

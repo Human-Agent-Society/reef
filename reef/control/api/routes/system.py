@@ -20,9 +20,9 @@ def page_headers(headers: Mapping[str, str], query: Mapping[str, str]) -> dict[s
     header; the header wins when both are present. The page key stands in for
     the token in :mod:`reef.core.http.auth`, for the page routes alone.
     """
-    merged = dict(headers.items())
+    merged = {key.lower(): value for key, value in headers.items()}
     scenario = query.get("scenario", "").strip()
-    if scenario and not any(key.lower() == SCENARIO_HEADER for key in merged):
+    if scenario and SCENARIO_HEADER not in merged:
         merged[SCENARIO_HEADER] = scenario
     return merged
 
@@ -68,7 +68,7 @@ def register_system_routes(app: web.Application, *, request_handling: RequestHan
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def status(request: web.Request) -> web.Response:
-        value = await asyncio.to_thread(lambda: dispatcher.build_training_status())
+        value = await asyncio.to_thread(lambda: dispatcher.training_status.build())
         return web.json_response(value)
 
     # One to nine digits: a step that is no number, or longer than any catalog, is no row; the router's own 404 answers it.

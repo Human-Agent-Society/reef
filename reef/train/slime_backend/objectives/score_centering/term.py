@@ -30,7 +30,7 @@ from reef.train.slime_backend.objectives.score_centering import (
     ScoreCentering,
     settings_from_args,
 )
-from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids
+from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, split_response_rows
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,18 @@ def importance_weight(ratio: torch.Tensor, weight: PolicyGradientWeight) -> torc
         inside = (ratio > weight.lower) & (ratio < weight.upper)
         return torch.where(inside, ratio, torch.zeros_like(ratio))
     return torch.ones_like(ratio)
+
+
+def tail_mass(log_probs: torch.Tensor, probabilities: torch.Tensor) -> torch.Tensor:
+    """Subtract the other candidates from the complement of the largest log probability.
+
+    Even float64 exp can round the largest probability to one before we take its complement.
+    """
+    if log_probs.size(-1) == 1:
+        return -log_probs[:, 0].expm1()
+    largest, index = log_probs.max(dim=-1, keepdim=True)
+    others = probabilities.scatter(-1, index, 0.0)
+    return -largest[:, 0].expm1() - others.sum(dim=-1)
 
 
 def centering_term(
@@ -88,16 +100,23 @@ def centering_term(
     with torch.no_grad():
         sampler_log_probs = sampler_head_log_probs.to(accumulate)
         sampler_head_probs = sampler_log_probs.exp()
-        trainer_head_probs = trainer_head.detach().to(accumulate).exp()
+        trainer_log_probs = trainer_head.detach().to(accumulate)
+        trainer_head_probs = trainer_log_probs.exp()
         sampler_head_mass = sampler_head_probs.sum(dim=-1)
         trainer_head_mass = trainer_head_probs.sum(dim=-1)
-        sampler_tail = 1.0 - sampler_head_mass
-        trainer_tail = 1.0 - trainer_head_mass
+        # If the floor exceeds sqrt(eps), rounding a mass near one costs at most sqrt(eps)
+        # in relative precision at the floor. Keep the usual reduction on that path.
+        if min_tail_mass >= torch.finfo(accumulate).eps ** 0.5:
+            sampler_tail = 1.0 - sampler_head_mass
+            trainer_tail = 1.0 - trainer_head_mass
+        else:
+            sampler_tail = tail_mass(sampler_log_probs, sampler_head_probs)
+            trainer_tail = tail_mass(trainer_log_probs, trainer_head_probs)
         tail_clipped = (sampler_tail < min_tail_mass) | (trainer_tail < min_tail_mass)
         tail_ratio = sampler_tail.clamp(min=min_tail_mass) / trainer_tail.clamp(min=min_tail_mass)
         # A tail token's ratio p / q is 1 / rho under the q = rho p approximation.
         alpha = tail_ratio * importance_weight(1.0 / tail_ratio, weight)
-        head_weight = importance_weight((trainer_head.detach().to(accumulate) - sampler_log_probs).exp(), weight)
+        head_weight = importance_weight((trainer_log_probs - sampler_log_probs).exp(), weight)
         coefficients = (sampler_head_probs * head_weight - alpha[:, None] * trainer_head_probs).to(dtype)
     return CenteringTerm(
         term=advantages.to(dtype) * (coefficients * trainer_head).sum(dim=-1),
@@ -116,10 +135,16 @@ def score_centering_term(
     sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
     weight: PolicyGradientWeight,
     settings: ScoreCentering,
+    *,
+    responses: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+    global_lse: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """The reduced term of one micro-batch and its metrics, as sums of per-sample means."""
+    """The reduced term of one micro-batch and its metrics, as sums of per-sample means.
+
+    When ``responses`` is supplied it is reused instead of calling ``get_responses``. When ``global_lse``
+    is supplied, ``gather_log_probs_at_ids`` reuses the per-row total or two-column cache without another reduction.
+    """
     from megatron.core import mpu
-    from slime.backends.megatron_utils.loss import get_responses
 
     if mpu.get_context_parallel_world_size() > 1:
         raise NotImplementedError("score centering supports context parallel = 1 only")
@@ -130,47 +155,69 @@ def score_centering_term(
     tp_world = dist.get_world_size(group=tp_group) if dist.is_initialized() else 1
     tp_rank = dist.get_rank(group=tp_group) if dist.is_initialized() else 0
 
-    per_sample: list[CenteringTerm] = []
-    responses = get_responses(
-        logits,
-        args=args,
-        unconcat_tokens=batch["unconcat_tokens"],
-        total_lengths=batch["total_lengths"],
-        response_lengths=batch["response_lengths"],
+    response_rows = (
+        responses
+        if responses is not None
+        else split_response_rows(
+            logits,
+            args=args,
+            unconcat_tokens=batch["unconcat_tokens"],
+            total_lengths=batch["total_lengths"],
+            response_lengths=batch["response_lengths"],
+        )
     )
+    row_chunks: list[torch.Tensor] = []
+    head_id_chunks: list[torch.Tensor] = []
+    head_lp_chunks: list[torch.Tensor] = []
+    advantage_chunks: list[torch.Tensor] = []
     for index, ((rows, _), head_ids, head_log_probs, advantages) in enumerate(
-        zip(responses, batch[TOPK_INDICES_KEY], batch[TOPK_LOG_PROBS_KEY], batch["advantages"], strict=True)
+        zip(response_rows, batch[TOPK_INDICES_KEY], batch[TOPK_LOG_PROBS_KEY], batch["advantages"], strict=True)
     ):
-        device = rows.device
-        head_ids = head_ids.to(device=device, dtype=torch.long)
-        if head_ids.size(0) != rows.size(0) or head_ids.size(-1) != settings.top_k:
+        if head_ids.dim() != 2 or head_ids.size(0) != rows.size(0) or head_ids.size(-1) != settings.top_k:
             raise ValueError(
                 f"score centering sample {index} has a {tuple(head_ids.shape)} head for a {rows.size(0)}-token "
                 f"response and top_k={settings.top_k}"
             )
         vocab_size = rows.size(-1) * tp_world
-        if head_ids.numel() and int(head_ids.max()) >= vocab_size:
+        # Check bounds on CPU before transfer so GPU tensors do not trigger a per-sample D2H sync.
+        if head_ids.device.type == "cpu" and head_ids.numel() and int(head_ids.max()) >= vocab_size:
             raise ValueError(f"score centering sample {index} names a token id outside the {vocab_size}-token vocab")
-        per_sample.append(
-            centering_term(
-                gather_log_probs_at_ids(rows, head_ids, tp_group, tp_world, tp_rank),
-                head_log_probs.to(device=device),
-                advantages.to(device=device),
-                weight,
-                settings.min_tail_mass,
-            )
-        )
-    term = sum_of_sample_mean(torch.cat([sample.term for sample in per_sample], dim=0))
-    reported = {
-        "correction_l1": [sample.correction for sample in per_sample],
-        "sampler_head_mass": [sample.sampler_head_mass for sample in per_sample],
-        "trainer_head_mass": [sample.trainer_head_mass for sample in per_sample],
-        "tail_ratio": [sample.tail_ratio for sample in per_sample],
-        "tail_clipped": [sample.tail_clipped for sample in per_sample],
+        device = rows.device
+        row_chunks.append(rows)
+        head_id_chunks.append(head_ids.to(device=device, dtype=torch.long))
+        head_lp_chunks.append(head_log_probs.to(device=device))
+        advantage_chunks.append(advantages.to(device=device))
+    if not row_chunks or sum(chunk.size(0) for chunk in row_chunks) == 0:
+        zero = sum_of_sample_mean(logits.new_zeros((0,), dtype=torch.float32))
+        metrics = {
+            "score_centering_term": zero.detach().clone(),
+            "score_centering_correction_l1": zero.detach().clone(),
+            "score_centering_sampler_head_mass": zero.detach().clone(),
+            "score_centering_trainer_head_mass": zero.detach().clone(),
+            "score_centering_tail_ratio": zero.detach().clone(),
+            "score_centering_tail_clipped": zero.detach().clone(),
+        }
+        return zero, metrics
+    all_rows = torch.cat(row_chunks, dim=0)
+    all_head_ids = torch.cat(head_id_chunks, dim=0)
+    all_head_log_probs = torch.cat(head_lp_chunks, dim=0)
+    all_advantages = torch.cat(advantage_chunks, dim=0)
+    batched = centering_term(
+        gather_log_probs_at_ids(all_rows, all_head_ids, tp_group, tp_world, tp_rank, log_sum_exp=global_lse),
+        all_head_log_probs,
+        all_advantages,
+        weight,
+        settings.min_tail_mass,
+    )
+    term = sum_of_sample_mean(batched.term)
+    metrics = {
+        "score_centering_term": term.detach().clone(),
+        "score_centering_correction_l1": sum_of_sample_mean(batched.correction),
+        "score_centering_sampler_head_mass": sum_of_sample_mean(batched.sampler_head_mass),
+        "score_centering_trainer_head_mass": sum_of_sample_mean(batched.trainer_head_mass),
+        "score_centering_tail_ratio": sum_of_sample_mean(batched.tail_ratio),
+        "score_centering_tail_clipped": sum_of_sample_mean(batched.tail_clipped),
     }
-    metrics = {"score_centering_term": term.detach().clone()}
-    for name, values in reported.items():
-        metrics[f"score_centering_{name}"] = sum_of_sample_mean(torch.cat(values, dim=0))
     return term, metrics
 
 

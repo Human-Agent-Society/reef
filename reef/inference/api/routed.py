@@ -17,13 +17,16 @@ from aiohttp import web
 from aiohttp.typedefs import Handler
 
 from reef.config.settings import ServiceSettings
+from reef.core.errors import ServiceUnavailableError
 from reef.core.http.web import add_public_route
 from reef.core.http.wire import SCENARIO_HEADER
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
 from reef.inference.api.served_models import ServedModelsCache
+from reef.inference.api.startup_status import KnownScenarios
 from reef.inference.connections import ProviderConnections
 from reef.observability.operations import OperationMetrics
+from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import PendingWrites
@@ -43,24 +46,33 @@ ROUTER_CHECK_INTERVAL_SECONDS = 5.0
 class ReplicaRecords(RoutedRecords):
     """The Scenarios and records of an inference replica, which reads ``cache`` and appends to ``storage``.
 
-    The replica creates no Scenario, as for its ordinary records. ``operations`` measures the replica's routed requests
-    over all Scenarios.
+    The replica registers no Scenario, as for its ordinary records. ``scenarios`` tells which Scenarios are registered:
+    a manifest can name one that is not, or that was deleted. ``operations`` measures the replica's routed requests over
+    all Scenarios.
+
+    ``open_scenario`` ignores ``create``: a request that must create nothing asks ``has_scenario`` first, because the
+    append of a record opens the storage of any name.
     """
 
-    def __init__(self, cache: ServedModelsCache, storage: ScenarioStorage) -> None:
+    def __init__(self, cache: ServedModelsCache, storage: ScenarioStorage, scenarios: KnownScenarios) -> None:
         self.cache = cache
         self.storage = storage
+        self.scenarios = scenarios
         self.operations = OperationMetrics(("serve/request",))
 
-    def open_scenario(self, name: str, model: str) -> RoutedScenario:
+    def open_scenario(self, name: str, model: str, *, create: bool) -> RoutedScenario:
         return RoutedScenario(self.operations, self.cache.serving_config(name))
 
-    def accept_record(self, item: AgentRecord) -> AgentRecord:
-        store = self.storage.open(item.scenario)
+    def has_scenario(self, name: str) -> bool:
+        # Read for each call: a kept answer would let calls reach a provider after the Scenario's deletion.
         try:
-            return store.records.append_result(item).item
-        finally:
-            store.close()
+            return self.scenarios.has(name)
+        except (ReefError, OSError) as exc:
+            logger.warning("Could not check scenario registration for %s: %s", name, type(exc).__name__)
+            raise ServiceUnavailableError("The registration of the scenario could not be read.") from exc
+
+    def accept_record(self, item: AgentRecord) -> AgentRecord:
+        return self.storage.append_record(item).item
 
 
 class ReplicaRouter:
@@ -89,8 +101,10 @@ class ReplicaRouter:
 
     async def verified_runtime_hash(self) -> str | None:
         """The hash of the runtime that the router serves, or None when it is not ready or not active."""
-        runtime = await asyncio.to_thread(self.management.runtime_hashes)
-        is_ready = await asyncio.to_thread(self.management.ready)
+        runtime, is_ready = await asyncio.gather(
+            asyncio.to_thread(self.management.runtime_hashes),
+            asyncio.to_thread(self.management.ready),
+        )
         if (
             not is_ready
             or runtime.activation_status != "active"
@@ -130,20 +144,20 @@ def add_replica_routing(
     settings: ServiceSettings,
     records: ReplicaRecords,
     *,
-    for_codex: bool,
+    stream_rewrites: tuple[str, ...],
     environ: Mapping[str, str] | None = None,
 ) -> None:
     """Serve the Scenarios of ``settings.routing_manifest`` through their router on ``app``, and add ``/readyz``.
 
     Assembly verifies that this deployment trains neither weights nor a harness before calling this function.
-    ``for_codex`` selects the Codex receipt format for its responses.
+    ``stream_rewrites`` are the names of the changes to its streams (``run.stream_rewrites`` of the adapter).
 
     Raise ``ValueError`` when the deployment cannot route: no service token, an invalid manifest or one that does
     not name its router image (Reef builds an image only for a managed
     deployment), or a missing router token or provider credential.
     """
     if settings.routing_manifest is None:
-        raise ValueError("replica routing requires reef.routing_manifest")
+        raise ValueError("replica routing requires reef.routing-manifest")
     environment = os.environ if environ is None else environ
     if not settings.tokens:
         raise ValueError("routing requires a service token")
@@ -164,6 +178,7 @@ def add_replica_routing(
             f"http://127.0.0.1:{policy.sr_management_port}",
             environment[SELECTION_TOKEN_ENV],
             policy.selection_timeout_seconds,
+            policy.preview_max_concurrency,
         )
     )
     writes = PendingWrites()
@@ -188,7 +203,7 @@ def add_replica_routing(
             and request.path == "/v1/chat/completions"
             and any(name in routing.snapshot.scenarios for name in names)
         ):
-            return await serve_routed_chat(request, router.routing, router.routed, for_codex=for_codex)
+            return await serve_routed_chat(request, router.routing, router.routed, stream_rewrites=stream_rewrites)
         return await handler(request)
 
     async def readiness(request: web.Request) -> web.Response:

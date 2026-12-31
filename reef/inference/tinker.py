@@ -28,18 +28,18 @@ from reef.artifact.base_root import read_base_root
 from reef.artifact.sources import read_reference
 from reef.core.config import config_option
 from reef.core.errors import UpstreamStatusError
-from reef.core.evaluation import ArtifactKind, PolicyModel
+from reef.core.evaluation.policy import ArtifactKind, PolicyModel
 from reef.core.reasoning import ClosingTagWarning
 from reef.core.serving import ServedArtifact
-from reef.inference.contracts import (
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.registry import RuntimeFactory, config_secret
+from reef.inference.types import (
     InferenceArtifact,
-    InferenceHandler,
-    InferenceRuntime,
     InferenceStream,
     RuntimeLoadId,
+    converted_apis,
     new_runtime_load_id_incarnation,
 )
-from reef.inference.registry import RuntimeFactory, config_secret
 from reef.integration.tinker.checkpoint import MANIFEST, TinkerArtifact
 from reef.integration.tinker.sampling import TinkerSamplers, TinkerSDKSamplers, sample_chat
 from reef.protocol.base import JsonValue
@@ -290,6 +290,10 @@ class TinkerInferenceRuntime(InferenceRuntime):
         return self._handler
 
     @property
+    def client_apis(self) -> tuple[str, ...]:
+        return converted_apis(self._handler.native_apis)
+
+    @property
     def model_path(self) -> str:
         return self._model or ""
 
@@ -344,6 +348,10 @@ class TinkerInferenceHandler(InferenceHandler):
     def __init__(self, runtime: TinkerInferenceRuntime) -> None:
         self._runtime = runtime
         self.closing_tag_warning = ClosingTagWarning()
+
+    @property
+    def native_apis(self) -> tuple[str, ...]:
+        return ("openai",)
 
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Sample from the sampler that the request's ``model`` names (``address_model``)."""
@@ -436,7 +444,6 @@ class TinkerInferenceRuntimeFactory(RuntimeFactory):
         self,
         config: Mapping[str, Any],
         model_path: str,
-        recipe_config: Mapping[str, Any],
         environ: Mapping[str, str],
     ) -> InferenceRuntime:
         key = config_secret(config, environ, "api_key", "api_key_env")

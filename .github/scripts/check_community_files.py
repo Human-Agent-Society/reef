@@ -180,7 +180,7 @@ def validate_workflows() -> None:
                 errors += 1
             if action.startswith("actions/checkout@"):
                 following = "\n".join(lines[number : number + 4])
-                if not re.search(r"^\s+persist-credentials:\s*false\s*$", following, re.M):
+                if not re.search(r"^\s+persist-credentials:\s*false\s*$", following, re.MULTILINE):
                     fail(f"{workflow.name}:{number}: checkout must set persist-credentials: false")
                     errors += 1
     if errors:

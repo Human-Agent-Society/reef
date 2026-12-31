@@ -11,8 +11,8 @@ import pytest
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
 from reef.inference import deployment as registry
+from reef.inference.engines.control import EngineExecutor
 from reef.inference.engines.vllm.config import VLLMSettings
-from reef.inference.engines.vllm.control import VLLMExecutor
 from reef.inference.engines.vllm.service import VLLMInferenceService
 
 
@@ -31,17 +31,11 @@ def test_factory_accepts_plain_input_without_starting_workers(monkeypatch, execu
     options = base_values(executor=executor, executor_options={"custom": "value"}, options={"max-model-len": 4096})
     service = registry.inference_service_for("vllm", options)
     assert isinstance(service, VLLMInferenceService)
-    assert service.config.executor is VLLMExecutor
+    assert service.config.executor is EngineExecutor
     assert service.config.executor_options == {"custom": "value"}
     assert service.config.options["max_model_len"] == 4096
     assert options["executor"] == executor
     service.close()
-
-
-@pytest.mark.parametrize("executor", ["mp", "uni"])
-def test_factory_rejects_non_native_executor_aliases(executor):
-    with pytest.raises(ValueError, match="vLLM inference requires ray"):
-        VLLMInferenceService.from_config(base_values(executor=executor))
 
 
 def test_config_derives_reef_serving_options():
@@ -76,11 +70,6 @@ def test_config_rejects_settings_reef_cannot_serve(values, message):
         VLLMSettings(**values)
 
 
-def test_two_engines_serve_behind_a_configured_router():
-    config = VLLMSettings(**base_values(num_gpus=4, router_url="http://router:8000"))
-    assert config.engine_count == 2
-
-
 def test_factory_imports_and_builds_with_training_stack_and_vllm_blocked():
     result = subprocess.run(
         [
@@ -92,8 +81,8 @@ sys.modules.update(dict.fromkeys(('slime', 'megatron', 'torch', 'vllm', 'reef.tr
 from reef.inference.engines.vllm.service import VLLMInferenceService
 service = VLLMInferenceService.from_config(dict(model_path='model', num_gpus=1, gpus_per_engine=1, gpus_per_node=1))
 assert service.config.options['logprobs_mode'] == 'processed_logprobs'
-from reef.inference.engines.vllm import backend, control, engine, launch, service as service_module, worker
-from reef.inference.contracts import InferenceEngine
+from reef.inference.engines.vllm import engine, launch, service as service_module, worker
+from reef.inference.engine_contracts import InferenceEngine
 assert engine.ReefVLLMEngine.__bases__ == (InferenceEngine,)
 assert not any(name.startswith(('slime.', 'reef.train.slime_backend.', 'reef.inference.engines.sglang')) for name in sys.modules)
 service.close()

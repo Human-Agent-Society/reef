@@ -9,9 +9,8 @@ lives in :mod:`reef.deploy.server.startup`; CLI syntax lives in :mod:`reef.deplo
 from __future__ import annotations
 
 import ipaddress
-import json
 import os
-import re
+import resource
 import signal
 import socket
 import sys
@@ -25,21 +24,17 @@ from typing import Any
 import yaml
 
 from reef.config.layout import (
-    MODEL_SETTING_REPLACEMENT,
-    RECIPE_SECTIONS,
-    REMOVED_MODEL_SETTINGS,
     component_config_arguments,
     normalize_component_config,
     normalize_component_layout,
+    reject_former_settings,
     reject_null_settings,
     translate_layout,
-    translate_override_key,
     translate_references,
 )
 from reef.config.loading import interpolate_environment, load_config, recipe_source_root
-from reef.config.parsing import normalize_service_config, service_config_from_mapping, service_override
+from reef.config.parsing import check_component_sections, normalize_service_config, service_config_from_mapping
 from reef.config.settings import ServiceSettings, service_config_arguments
-from reef.control.recipe.errors import RecipeConfigError
 from reef.core.config import config_value, interpolate_config
 from reef.core.errors import DeployConfigError, InternalError, RuntimeConfigError
 from reef.deploy.cli import (
@@ -50,10 +45,10 @@ from reef.deploy.cli import (
     build_serve_parser,
     native_override,
     object_override_path,
+    override_argument,
 )
 from reef.deploy.diagnostics import startup_report
 from reef.deploy.execution import process_executor_selection, validate_processes
-from reef.deploy.generator import attach_generator_process
 from reef.deploy.inference import assemble_provider_processes, command_line_config, resolve_model_paths
 from reef.deploy.process import log_status
 from reef.deploy.stack import _Stack
@@ -64,8 +59,44 @@ from reef.routing.managed.deployment_controller_policy import RoutingDeploymentE
 from reef.routing.managed.docker_compose import DockerComposeRuntime
 
 
+#: The open files that a server process may have. vLLM and SGLang set the same limit when they start.
+OPEN_FILE_LIMIT = 65535
+
+
+def hangup_stops_stack(routing_controller: RoutingDeploymentController | None) -> bool:
+    """Whether a hangup stops the stack: on POSIX, without managed routing, unless SIGHUP is already ignored.
+
+    A local process runs in a session of its own, so a closed terminal or SSH session hangs up only this process.
+    The default action would end this process and leave the others running. An ignored SIGHUP (``nohup``) stays
+    ignored. A routed deployment uses SIGHUP to reload its policy instead. Read it before this process installs a
+    handler of its own.
+    """
+    return os.name == "posix" and routing_controller is None and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN
+
+
 class DeployStartupError(InternalError):
     """A deployment failed to start; includes its reason and local log location."""
+
+
+def raise_open_file_limit() -> None:
+    """Raise this process's soft limit on open files to ``OPEN_FILE_LIMIT``, or to its hard limit when that is lower.
+
+    Many systems give a process a soft limit of 256 or 1024 and a much higher hard limit. Each loaded scenario
+    keeps its database files open, and each request in progress keeps a connection, so a server reaches the soft
+    limit first. A soft limit that is already as high stays. A process that stays below ``OPEN_FILE_LIMIT`` logs
+    its limit, and the server starts all the same.
+    """
+    soft_limit, hard_limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft_limit == resource.RLIM_INFINITY or soft_limit >= OPEN_FILE_LIMIT:
+        return
+    raised_limit = OPEN_FILE_LIMIT if hard_limit == resource.RLIM_INFINITY else min(OPEN_FILE_LIMIT, hard_limit)
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (raised_limit, hard_limit))
+    except (OSError, ValueError) as exc:
+        log_status(f"the limit of {soft_limit} open files stays: {exc}")
+        return
+    if raised_limit < OPEN_FILE_LIMIT:
+        log_status(f"this process may open {raised_limit} files, which is its hard limit")
 
 
 def _write_resolved_config(config: dict[str, Any]) -> Path:
@@ -113,49 +144,32 @@ class ResolvedConfig:
     weight_training: bool
 
 
-#: A ``${...}`` reference to a value of a recipe section, which a deployment file does not hold.
-RECIPE_REFERENCE = re.compile(rf"\$\{{(?:{'|'.join(RECIPE_SECTIONS)})[.}}][^}}]*\}}?")
-
-
 def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, source: str | Path) -> ResolvedConfig:
     """Resolve a public layout, its selected schemas, ``overrides`` and the environment of the file ``source``.
 
     It adds no process, starts nothing and downloads no model. Raise ``DeployConfigError`` for an invalid
-    configuration, an unknown override, or an override of a recipe section.
+    configuration, a value that ``ServiceSettings`` refuses, or an unknown override.
     """
     resolved_config_path = Path(source).resolve()
     config = translate_layout(config)
-    overrides = {translate_override_key(key): value for key, value in (overrides or {}).items()}
-    removed = {".".join(path) for path in REMOVED_MODEL_SETTINGS}
-    for key in overrides:
-        if key.replace("-", "_") in removed:
-            raise DeployConfigError(f"--{key} was removed: {MODEL_SETTING_REPLACEMENT}")
-        if key.partition(".")[0] in RECIPE_SECTIONS:
-            raise DeployConfigError(
-                f"--{key} sets a recipe, and the deployment file holds none: set it in a recipe file and mount it "
-                "with reef scenario mount (docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)"
-            )
-    selected, source_root = _component_selection(config, overrides or {}, resolved_config_path)
+    overrides = overrides or {}
+    reject_former_settings({}, overrides)
+    selected, source_root = _component_selection(config, overrides, resolved_config_path)
     if source_root is not None:
         log_status(f"recipe package resolves from {source_root}")
     try:
         arguments = component_config_arguments(selected)
         config = normalize_component_layout(config, arguments)
-        for key, value in (overrides or {}).items():
+        options = (*service_config_arguments(), *arguments)
+        for key in overrides:
             if (
-                service_override(key, value) is None
+                override_argument(key, options) is None
                 and native_override(key) is None
-                and object_override_path(key, (*service_config_arguments(), *arguments)) is None
-                and not any(f"--{key}" in (*argument.flags, *argument.negative_flags) for argument in arguments)
+                and object_override_path(key, options) is None
             ):
                 raise DeployConfigError(f"unknown configuration flag --{key}")
-        config = _apply_overrides(config, overrides or {}, arguments=arguments)
+        config = _apply_overrides(config, overrides, arguments=arguments)
         config = translate_references(config, arguments)
-        recipe_reference = RECIPE_REFERENCE.search(json.dumps(config))
-        if recipe_reference is not None:
-            raise DeployConfigError(
-                f"{recipe_reference[0]} refers to a recipe, and the deployment file holds none: give the value itself"
-            )
         config = interpolate_environment(config, resolved_config_path)
         # A deployment trains weights exactly when it names a training backend; ${VAR} is applied by now.
         training = bool(config_value(config, "reef", "training_backend"))
@@ -166,6 +180,8 @@ def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, 
         normalized_config = normalize_component_config(normalize_service_config(config), arguments)
         if training:
             apply_configured_model(normalized_config)
+        # Check the values together here, so that every caller names the file for a value that the server refuses.
+        service_config_from_mapping(normalized_config)
     except DeployConfigError:
         raise
     except ValueError as exc:
@@ -219,7 +235,6 @@ def assemble_processes(resolved: ResolvedConfig, source: str | Path) -> None:
             assemble_training_processes(resolved.config)
         else:
             assemble_provider_processes(resolved.config)
-        attach_generator_process(resolved.config)
     except DeployConfigError:
         raise
     except ValueError as exc:
@@ -289,6 +304,11 @@ def load_deployment(config_path: str | None, overrides: dict[str, str] | None) -
     given = load_config(path, interpolate_env=False) if config_path else command_line_config(os.environ)
     source = _config_source(path if config_path else None)
     resolved = resolve_config(given, overrides, path)
+    if not config_path and overrides and "reef.tokens" in overrides:
+        # Keep the no-file environment credential during rotation, including an empty CLI list.
+        tokens = given.get("reef", {}).get("tokens", ())
+        supplied = resolved.config["reef"]["tokens"]
+        resolved.config["reef"]["tokens"] = tuple(dict.fromkeys((*tokens, *supplied)))
     try:
         listener = bind_reef_port(resolved)
     except ValueError as exc:
@@ -311,6 +331,7 @@ def run_one_service(config_path: str | None, overrides: dict[str, str] | None, s
     The process starts no other process: the inference engines, the other services and the shared store run on
     their own. It reads and checks the configuration as ``reef serve`` does (``load_deployment``).
     """
+    raise_open_file_limit()
     loaded = load_deployment(config_path, overrides)
     log_status(loaded.source)
     if local_model_required(loaded.resolved):
@@ -323,7 +344,7 @@ def run_one_service(config_path: str | None, overrides: dict[str, str] | None, s
     log_status(f"service: {service}")
     try:
         app = build_service_app(service, settings)
-    except (RecipeConfigError, RuntimeConfigError):
+    except RuntimeConfigError:
         raise
     except ValueError as exc:
         raise DeployConfigError(str(exc)) from exc
@@ -338,7 +359,12 @@ def _run_orchestrator(
     config_path: str | None, overrides: dict[str, str] | None = None, *, print_config: bool = False
 ) -> int:
     loaded = load_deployment(config_path, overrides)
-    log_status(loaded.source)
+    try:
+        check_component_sections(service_config_from_mapping(loaded.resolved))
+    except ValueError as exc:
+        if loaded.listener is not None:
+            loaded.listener.close()
+        raise DeployConfigError(f"config {loaded.path}: {exc}") from exc
     report = startup_report(
         loaded.given,
         loaded.resolved,
@@ -354,6 +380,7 @@ def _run_orchestrator(
         if loaded.listener is not None:
             loaded.listener.close()
         return 0
+    log_status(loaded.source)
     for line in report:
         log_status(line)
     config, processes, source_root = loaded.resolved, loaded.processes, loaded.source_root
@@ -369,13 +396,15 @@ def _run_orchestrator(
         if any(process_executor_selection(config, process).settings.backend != "uni" for process in processes):
             raise DeployConfigError("managed routing requires uni execution for every process")
         if len(processes) != 1 or processes[0]["name"] != "reef":
-            raise DeployConfigError("managed routing requires a record-only Reef server with external providers")
+            raise DeployConfigError(
+                "managed routing requires a Reef server that trains nothing and external providers"
+            )
         routing_controller = RoutingDeploymentController(
             settings.routing_deployment, settings.routed_service(), DockerComposeRuntime()
         )
     preparation_sigterm = signal.getsignal(signal.SIGTERM)
     preparation_sigint = signal.getsignal(signal.SIGINT)
-    # Ordinary deployments never touch SIGHUP, which some platforms lack.
+    # SIGHUP exists only on POSIX. An ordinary deployment sets its own SIGHUP handler around the stack below.
     preparation_sighup = signal.getsignal(signal.SIGHUP) if routing_controller is not None else signal.SIG_DFL
 
     def stop_routing_preparation(signum: int, frame: FrameType | None) -> None:
@@ -433,12 +462,29 @@ def _run_orchestrator(
                 log_status("received signal during startup, shutting down")
                 raise KeyboardInterrupt
 
+        started = False
+
+        def stop_on_hangup(signum: int, frame: FrameType | None) -> None:
+            # A closed terminal hangs up more than once (its shell, then the kernel), and every later write to it
+            # fails. The first hangup is one stop request with the full grace period; later ones are ignored.
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            with open(os.devnull, "w") as devnull:
+                for descriptor in terminal_descriptors:
+                    os.dup2(devnull.fileno(), descriptor)
+            if started:
+                stack.stop_requested = True
+            else:
+                interrupt_startup(signum, frame)
+
         # block() installs the steady-state handler only after every process is
         # ready. Until then, interruption must unwind start() and stop its peers.
         previous_sigterm = signal.signal(signal.SIGTERM, interrupt_startup)
         previous_sigint = signal.getsignal(signal.SIGINT)
         if routing_controller is not None:
             signal.signal(signal.SIGINT, interrupt_startup)
+        hangup_stops = hangup_stops_stack(routing_controller)
+        terminal_descriptors = [descriptor for descriptor in (1, 2) if os.isatty(descriptor)]
+        previous_sighup = signal.signal(signal.SIGHUP, stop_on_hangup) if hangup_stops else signal.SIG_DFL
         try:
             try:
                 stack.start()
@@ -446,6 +492,7 @@ def _run_orchestrator(
                 raise DeployStartupError(
                     f"deployment startup failed: {exc}\n  logs: {run_dir.resolve()}/*.log"
                 ) from exc
+            started = True
             stack.block()
         except KeyboardInterrupt:
             # Startup signals unwind the launch tasks before final cleanup.
@@ -456,6 +503,8 @@ def _run_orchestrator(
             finally:
                 signal.signal(signal.SIGTERM, previous_sigterm)
                 signal.signal(signal.SIGINT, previous_sigint)
+                if hangup_stops:
+                    signal.signal(signal.SIGHUP, previous_sighup)
         return stack.exit_code
     finally:
         try:
@@ -488,8 +537,8 @@ def provider_overrides(
     if key is None:
         key = environ.get("REEF_UPSTREAM_API_KEY", "").strip()
         for name, value in (overrides or {}).items():
-            declared = service_override(name, value)
-            if declared is not None and declared[0].name == "upstream_api_key":
+            declared = override_argument(name, service_config_arguments())
+            if declared is not None and declared.name == "upstream_api_key":
                 key = value.strip()
         if not key:
             raise DeployConfigError(
@@ -526,7 +575,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.model is not None:
             raise DeployConfigError(
                 "reef serve --model was removed: each scenario names its model. Start Reef with "
-                "--provider or -c <file>, and create each scenario with its model (reef scenario mount --model, or "
+                "--provider or -c <file>, and create each scenario with its model (reef recipe run --model, or "
                 "the model of POST /reef/scenarios)"
             )
         if args.provider:
@@ -551,6 +600,7 @@ def run_service(config_path: str | Path | None = None) -> int:
     selected_config = config_path or os.environ.get("REEF_CONFIG")
     if selected_config is None:
         raise SystemExit("[reef] ERROR: the Reef server process requires REEF_CONFIG")
+    raise_open_file_limit()
     settings = service_config_from_mapping(load_config(selected_config))
     from reef.deploy.server.startup import build_app
     from reef.routing.lifecycle import LifecycleSettings

@@ -13,13 +13,14 @@ from uuid import uuid4
 
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 
+from reef.core.cancellation import wait_ended
 from reef.core.http import remote
 from reef.core.http.remote import ENGINE_GROUPS_PATH
 from reef.core.http.wire import SERVED_MODEL_HEADER
 from reef.inference.http import HOP_BY_HOP_HEADERS
 from reef.inference.remote.config import require_no_external_kv_cache
 from reef.inference.remote.engine_group import EngineGroup
-from reef.inference.remote.pins import generation_stopped
+from reef.inference.remote.pins import StreamCompletionVerifier, generation_stopped
 from reef.inference.remote.server_control import EngineControl, authorize, control_call
 from reef.inference.remote.server_weights import RemoteInferenceWeights
 
@@ -41,7 +42,7 @@ class RemoteInferenceServer:
     positive number of GPUs that all engine groups hold together. ``control.groups`` maps each group name that a control
     route named to its ``EngineGroup``. ``weights.shared_filesystem`` is True
     when the component sees the control plane's files at the same paths: then
-    a full-weight load may name a directory instead of uploading it.
+    a full-weight or adapter load may name a directory instead of uploading it.
     ``control.owner_sequence`` is the greatest positive serving-owner sequence accepted by this process, initially zero.
     Older owners cannot mutate any engines; the mark survives engine restarts but not a component restart.
     ``session`` forwards requests of groups without pinning. ``pinned_session`` forwards every admitted pinned
@@ -57,8 +58,8 @@ class RemoteInferenceServer:
     sends, replacing the group's running engines, and refuses any other backend name. It answers 409 when
     ``num_gpus`` is set and the other groups leave fewer GPUs free than the start asks for. The group's
     other control routes call its engines' ``InferenceBackend``, one at a time.
-    ``PUT weights`` loads an uploaded tar, or, with ``weights.shared_filesystem`` and
-    full weights, the directory that its ``path`` query names, in place.
+    ``PUT weights`` loads an uploaded tar, or, with ``weights.shared_filesystem``,
+    the directory that its ``path`` query names, in place.
     ``instance_id`` names this process: ``PUT engines``, a group's ``GET health`` and the component's
     ``GET groups`` report it, so the control plane sees a restarted component, which runs no
     engines. ``weights`` holds the version, receiver operation, weight-load, and adapter-unload handlers.
@@ -220,6 +221,10 @@ class RemoteInferenceServer:
                     group.pins.enabled = True
                     group.pins.layout = start.weight_layout
                     group.pins.drain_timeout_s = start.drain_timeout_s
+                    # SGLang keys its prefix cache by adapter, and its load and unload leave the other adapters alone.
+                    group.pins.changes_adapters_while_serving = (
+                        start.weight_layout == "adapter" and backend_name == "sglang"
+                    )
                 try:
                     await control_call(group, partial(group.start_stack, backend_name, config, num_gpus))
                     self.control.check_owner(request, group)
@@ -230,7 +235,14 @@ class RemoteInferenceServer:
             except BaseException:
                 group.settle_reserved_gpus()
                 raise
-        return web.json_response({"ok": True, "instance": self.instance_id, "request_pinning": pinning})
+        return web.json_response(
+            {
+                "ok": True,
+                "instance": self.instance_id,
+                "request_pinning": pinning,
+                "adapter_loads_while_serving": pinning and group.pins.changes_adapters_while_serving,
+            }
+        )
 
     async def stop_engines(self, request: web.Request) -> web.StreamResponse:
         group = self.control.authorized_group(request)
@@ -341,7 +353,8 @@ class RemoteInferenceServer:
         async def relay_pinned() -> web.StreamResponse:
             nonlocal client_gone
             response: web.StreamResponse | None = None
-            captured = bytearray()
+            captured: bytearray | None = None
+            verifier: StreamCompletionVerifier | None = None
             connected = True
             try:
                 async with session.request(
@@ -355,6 +368,12 @@ class RemoteInferenceServer:
                             if name.lower() not in HOP_BY_HOP_HEADERS
                         },
                     )
+                    content_type = upstream.headers.get("Content-Type", "")
+                    if upstream.status < 400:
+                        if "text/event-stream" in content_type:
+                            verifier = StreamCompletionVerifier(self.engine)
+                        else:
+                            captured = bytearray()
                     if not client_gone:
                         try:
                             await response.prepare(request)
@@ -363,20 +382,23 @@ class RemoteInferenceServer:
                     else:
                         connected = False
                     async for chunk in upstream.content.iter_any():
-                        captured.extend(chunk)
+                        if verifier is not None:
+                            verifier.feed(chunk)
+                        elif captured is not None:
+                            captured.extend(chunk)
                         if connected and not client_gone:
                             try:
                                 await response.write(chunk)
                             except ConnectionResetError:
                                 # The engine may still generate: retain its pin and drain the upstream response.
                                 connected = False
-                    if not 400 <= upstream.status < 500:
-                        if upstream.status >= 500:
-                            raise ValueError("the upstream failed without establishing whether generation stopped")
-                        if not generation_stopped(
-                            bytes(captured), upstream.headers.get("Content-Type", ""), self.engine
-                        ):
+                    if upstream.status >= 500:
+                        raise ValueError("the upstream failed without establishing whether generation stopped")
+                    if verifier is not None:
+                        if not verifier.finish():
                             raise ValueError("the upstream ended without a verified native generation")
+                    elif captured is not None and not generation_stopped(bytes(captured), self.engine):
+                        raise ValueError("the upstream ended without a verified native generation")
                     if connected and not client_gone:
                         # Completion was verified above; losing the client now cannot invalidate the weights.
                         with suppress(ConnectionResetError):
@@ -393,15 +415,11 @@ class RemoteInferenceServer:
         relay_task = asyncio.create_task(relay_pinned())
         relay_pin = pins.transfer(relay_pin, relay_task)
         relay_task.add_done_callback(pins.release)
-        while not relay_task.done():
-            try:
-                await asyncio.shield(relay_task)
-            except asyncio.CancelledError:
-                client_gone = True
-            except Exception:
-                break
-        if client_gone:
+        try:
+            return await asyncio.shield(relay_task)
+        except asyncio.CancelledError:
+            client_gone = True
+            await wait_ended(relay_task)
             with suppress(BaseException):
                 relay_task.result()
-            raise asyncio.CancelledError
-        return relay_task.result()
+            raise

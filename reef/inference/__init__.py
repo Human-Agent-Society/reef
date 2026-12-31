@@ -7,7 +7,8 @@ targets for routed requests and streams responses. Importing the model
 contracts and engines does not load those handlers.
 
 The modules at the package root hold the contracts and their coordination:
-``contracts`` the request, runtime and backend contracts; ``deployment`` the
+``contracts`` the request, runtime and backend contracts; ``lifecycle`` the
+ownership and shutdown state machine for a runtime's engines; ``deployment`` the
 inference component; ``registry`` the serving runtime kinds; ``serving`` and
 ``residency`` the serving of saved weights on engines; ``engine_groups`` the
 serving of each scenario's full weights in engine groups of their own; ``connections`` the outbound HTTP
@@ -21,7 +22,8 @@ The other root modules are runtimes and the chat formats that they share. ``http
 provider or endpoint (the inference proxy runtime). ``chat`` answers OpenAI and Anthropic chat requests over an
 engine's token-native generate API, ``anthropic`` converts Anthropic Messages payloads to and from the internal chat
 shape, and ``chat_streaming`` decodes and writes the event streams of both formats. ``null`` is the runtime of a
-deployment that runs no engine. ``tinker`` serves Tinker's hosted sampler.
+deployment that runs no engine. ``dialects`` prepares each client call for its backend, and converts a Messages or
+Responses call for a backend that serves Chat Completions, with LiteLLM. ``tinker`` serves Tinker's hosted sampler.
 
 ``engines`` runs serving engines on this machine: ``engines.sglang`` and
 ``engines.vllm``, each with the same module for each role, on the shared

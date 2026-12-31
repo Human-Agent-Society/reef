@@ -1,45 +1,46 @@
-"""Service-worker assembly for :class:`reef.control.dispatcher.Dispatcher`.
-
-Each service role registers its workers in one place (training, control or non-control deletion follower, inference,
-and samples/task generation). ``Dispatcher`` keeps the scenario API and lifecycle and delegates worker creation here.
-"""
+"""Assemble an idle dispatcher and register the workers for its service roles."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Lock
 
 from reef.artifact.backend import ArtifactBackend
-from reef.control.recipe.host import HostedSampleWorkers, ProcessHost
-from reef.control.recipe.round_loop import RoundActivation, RoundLoop
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.artifacts import ArtifactOperations
+from reef.control.data_access import DataAccess
+from reef.control.dispatcher import Dispatcher
+from reef.control.dispatcher_lifecycle import DispatcherLifecycle
+from reef.control.dispatcher_records import DispatcherRecords
+from reef.control.dispatcher_settings import DispatcherSettings
+from reef.control.evaluation_reads import EvaluationReads
+from reef.control.recipe.rounds.loop import RoundActivation, RoundLoop
 from reef.control.scenario.access import ScenarioAccess
-from reef.control.scenario.factory import RecipeLoader
-from reef.control.scenario.live_objects import LiveObjects, deployment_checks
+from reef.control.scenario.admission import ScenarioAdmission
+from reef.control.scenario.factory import ScenarioFactory
+from reef.control.scenario.live_objects import LiveObjects, deployment_checks, refuses_images, trained_modalities
 from reef.control.scenario.registry import ScenarioRegistry
+from reef.control.serving import ScenarioServing
+from reef.control.trainers.memory_store import memory_data_store
+from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.data_sync import DataSyncWorker, ItemSync
-from reef.control.workers.samples import LocalSampleProducers
 from reef.control.workers.scenario_deletes import DeletedScenarioCleanup, DeletedScenarioFollower
-from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher, take_control_lease
+from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher
 from reef.control.workers.serving import ServingWorker
 from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
-from reef.control.workers.training import LocalTrainingWorkers
-from reef.control.workers.training_manager import ManagedTraining, TrainingManagerWorker
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.work.inference import CACHE_SECONDS
-from reef.execution.workers import ServiceSet, ServiceWorkers
-from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration
-from reef.storage.coordination.control_lease import ControlLeaseState
+from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
+from reef.observability.base import ExperimentTracker, NullExperimentTracker
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
+from reef.storage.scenario.records import RecordAccess
 from reef.storage.scenario.store import ScenarioStorage
 from reef.train.component import TrainingComponent
-from reef.train.manager import TrainingManager
+from reef.train.service.job_queue import JobExperimentRecorder, JobQueueComponent
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
-
-#: The generation rounds that one samples service process runs at once, each of another trainer.
-GENERATION_SLOTS = 8
 
 
 @dataclass(frozen=True)
@@ -51,19 +52,16 @@ class AssembledWorkers:
     - ``sweeper``: ``EndedWorkSweeper | None``. Non-``None`` iff ``services.runs_control`` is true.
     - ``round_loop``: ``RoundLoop | None``. Non-``None`` iff ``services.runs_control`` is true; the dispatcher stops
       it when control loses its lease.
-    - ``sample_workers``: ``HostedSampleWorkers | None``. Non-``None`` iff ``services.runs_samples`` is true and
-      ``live.recipe_host`` is a ``ProcessHost``.
 
     Invariant: ``publisher``, ``sweeper`` and ``round_loop`` are all ``None`` (non-control process) or all
     non-``None`` (control process).
 
-    Purpose: ``assemble_service_workers`` constructs this value and ``Dispatcher.__init__`` stores its fields for
-    serving publication, retention sweeping, and hosted sample-worker cleanup.
+    Purpose: ``assemble_service_workers`` constructs this value and ``assemble_dispatcher`` stores its fields for
+    serving publication, retention sweeping and the round loop.
     """
 
     publisher: ServedModelsPublisher | None = None
     sweeper: EndedWorkSweeper | None = None
-    sample_workers: HostedSampleWorkers | None = None
     round_loop: RoundLoop | None = None
 
     def __post_init__(self) -> None:
@@ -71,8 +69,6 @@ class AssembledWorkers:
             raise TypeError("publisher must be a ServedModelsPublisher or None")
         if self.sweeper is not None and not isinstance(self.sweeper, EndedWorkSweeper):
             raise TypeError("sweeper must be an EndedWorkSweeper or None")
-        if self.sample_workers is not None and not isinstance(self.sample_workers, HostedSampleWorkers):
-            raise TypeError("sample_workers must be a HostedSampleWorkers or None")
         if self.round_loop is not None and not isinstance(self.round_loop, RoundLoop):
             raise TypeError("round_loop must be a RoundLoop or None")
         if not (self.publisher is None) == (self.sweeper is None) == (self.round_loop is None):
@@ -126,39 +122,27 @@ def assemble_control_publisher(
     coordination: Coordination,
     live: LiveObjects,
     registry: ScenarioRegistry,
-    control_lease: ControlLeaseState | None,
+    wait_for_control: bool,
     control_instance: ControlInstance,
-    start: bool = True,
 ) -> ServedModelsPublisher | None:
-    """Take the control lease and register ``ServedModelsPublisher`` when ``services.runs_control`` is true.
+    """Register ``ServedModelsPublisher`` when ``services.runs_control`` is true.
 
-    Return the publisher so the caller can store it before adding workers that
-    check the publisher handle immediately when ``workers`` is already running. When ``start`` is true, call
-    ``publisher.start()`` immediately so a slow startup does not let the lease expire. When ``start`` is false,
-    the lease is still taken (or reused from ``control_lease``), while the publisher thread starts only when
-    ``workers.start()`` runs. Return ``None`` when control is disabled.
+    Dispatcher.start acquires the lease and starts renewal before reading registrations.
+    Return None when control is disabled.
     """
     if not services.runs_control:
         return None
-    lease = (
-        take_control_lease(coordination.control_lease, instance_id("control"))
-        if control_lease is None
-        else control_lease
-    )
     runtime = live.runtime
     request_timeout_seconds = 300.0 if runtime is None else runtime.inference_timeout_s
     publisher = ServedModelsPublisher(
         registry,
         coordination,
         control_instance,
-        lease,
-        instance_id=lease.instance_id,
+        instance_id=instance_id("control"),
+        wait_for_control=wait_for_control,
         stop_delay_seconds=CACHE_SECONDS + request_timeout_seconds,
     )
     workers.add(publisher)
-    if start:
-        # The publisher extends the lease; it starts now, so a slow start-up does not let the lease expire.
-        publisher.start()
     return publisher
 
 
@@ -167,41 +151,41 @@ def assemble_service_workers(
     *,
     services: ServiceSet,
     coordination: Coordination,
-    queue: WorkQueue,
     live: LiveObjects,
     registry: ScenarioRegistry,
     access: ScenarioAccess,
     backend_factory: ArtifactBackend,
-    record_storage: ScenarioStorage,
     record_retention_lock: Lock,
-    local_workers: LocalTrainingWorkers,
     local_artifact_dir: Path | None,
     publisher: ServedModelsPublisher | None,
     work_retention_seconds: float,
-    training_manager: TrainingManager | None,
     data_store: DataStore | None,
-    recipes: RecipeLoader | None,
     store_changes: StoreChanges,
     item_sync: ItemSync,
-    managed_training: ManagedTraining,
     round_activation: RoundActivation,
 ) -> AssembledWorkers:
-    """Register control, inference, and samples workers for ``services`` and return the handles kept by control.
+    """Register control and inference workers for ``services`` and return the handles kept by control.
 
     A control process also runs the round loop of the recipe runs (``RoundLoop``), which serves each round's choice
     through ``round_activation``.
 
-    When ``services.runs_control`` is true, ``publisher`` must already be created and started by
+    When ``services.runs_control`` is true, ``publisher`` must already be registered by
     :func:`assemble_control_publisher` so callers can store it before adding the other workers.
     """
     sweeper: EndedWorkSweeper | None = None
-    sample_workers: HostedSampleWorkers | None = None
     round_loop: RoundLoop | None = None
 
     if services.runs_control:
         if publisher is None:
             raise ValueError("publisher is required when services.runs_control is true")
-        workers.add(StoreChangesWatcher(registry, coordination.work_queue, store_changes))
+        round_loop = RoundLoop(
+            registry,
+            coordination.work_queue,
+            live.recipe_sources,
+            round_activation,
+            isolated=live.rounds_isolated,
+        )
+        workers.add(StoreChangesWatcher(registry, coordination.work_queue, store_changes, round_loop))
         deletions = DeletedScenarioCleanup(
             coordination.work_queue,
             registry,
@@ -219,9 +203,6 @@ def assemble_service_workers(
             scenarios=access,
         )
         workers.add(sweeper)
-        if training_manager is not None:
-            workers.add(TrainingManagerWorker(training_manager, managed_training))
-        round_loop = RoundLoop(registry, coordination.work_queue, live.recipe_sources, round_activation)
         workers.add(round_loop)
         if data_store is not None:
             workers.add(DataSyncWorker(coordination.work_queue, item_sync, worker_id=instance_id("data-sync")))
@@ -242,40 +223,160 @@ def assemble_service_workers(
             )
         )
 
-    if services.runs_control or services.runs_samples:
-        # Control runs the record selections with its loaded scenarios and wakes their trainers. The samples
-        # service makes the samples of the record sets that control queued.
-        stage_environ = {} if recipes is None else recipes.stage_environ()
-        # Where recipes run out of control's process, their samples classes run out of this one too.
-        host = live.recipe_host
-        sample_workers = HostedSampleWorkers(host) if services.runs_samples and isinstance(host, ProcessHost) else None
-        workers.add(
-            SamplesWorker(
-                queue,
-                LocalSampleProducers(registry, local_workers) if services.runs_control else None,
-                worker_id=instance_id("samples"),
-                maker=(
-                    SampleMaker(StoredSampleSources(record_storage), stage_environ, sample_workers)
-                    if services.runs_samples
-                    else None
-                ),
-            )
-        )
-        if services.runs_samples:
-            # The rounds of the generated-task stages run on a worker of their own: a round can take minutes.
-            workers.add(
-                SamplesWorker(
-                    queue,
-                    None,
-                    worker_id=instance_id("task-generation"),
-                    generation=TaskGeneration(StoredSampleSources(record_storage), stage_environ),
-                    slots=GENERATION_SLOTS,
-                )
-            )
-
     return AssembledWorkers(
         publisher=publisher,
         sweeper=sweeper,
-        sample_workers=sample_workers,
         round_loop=round_loop,
+    )
+
+
+def assemble_dispatcher(
+    backend_factory: ArtifactBackend | None = None,
+    *,
+    live: LiveObjects | None = None,
+    local_artifact_dir: Path | None = None,
+    allow_implicit_creation: bool = True,
+    experiment_tracker: ExperimentTracker | None = None,
+    scenario_storage: ScenarioStorage,
+    record_access: RecordAccess | None = None,
+    hold_local_cycles: bool = False,
+    scenario_idle_unload_seconds: float | None = None,
+    scenario_admission: ScenarioAdmission | None = None,
+    coordination: Coordination,
+    wait_for_control: bool = False,
+    components: frozenset[str] = frozenset(SERVICE_NAMES),
+    work_retention_seconds: float = 7 * 24 * 3600.0,
+    training_max_jobs: int = 1,
+) -> Dispatcher:
+    """Build an idle dispatcher. No lease is held and no service worker starts until start().
+
+    The caller supplies the scenario and coordination stores. An omitted backend stores artifacts in memory.
+    A standby sets wait_for_control to wait for the active instance. Otherwise a busy lease raises ReefError.
+    The dispatcher closes the supplied resources on shutdown.
+    """
+    if backend_factory is None:
+        backend_factory = InMemoryRepositoryBackend.factory()
+    services = ServiceSet.of(components)
+    queue = coordination.work_queue
+    workers = ServiceWorkers()
+    live = LiveObjects() if live is None else live
+    data_store = live.data_store
+    # The store of the job data directories of the training jobs: the deployment's data store when supplied, else
+    # the store of the items that the scenarios train on, or one in memory.
+    job_directory_store: DataStore
+    if data_store is not None:
+        job_directory_store = data_store
+    elif scenario_storage.data_store is not None:
+        job_directory_store = scenario_storage.data_store
+    else:
+        job_directory_store = memory_data_store()
+
+    # Training. Every job component's jobs go through the jobs queue: the weight trainer's and a harness's
+    # alike. The training service runs one worker for each of them.
+    # The components that the process built. Its training workers run their jobs and close them; a process
+    # that runs no training service should hold none, and the dispatcher closes those that it holds.
+    job_components = live.job_components()
+    assemble_training_workers(
+        workers,
+        services=services,
+        job_components=job_components,
+        queue=queue,
+        job_directory_store=job_directory_store,
+        backend_factory=backend_factory,
+        live=live,
+        local_artifact_dir=local_artifact_dir,
+        training_max_jobs=training_max_jobs,
+    )
+    # The live objects as the trainers see them: each component is the jobs queue's view of the backend whose
+    # facts the process holds, and the data store is the store of the job data directories.
+    trainer_live = replace(
+        live,
+        training=None if live.training_facts is None else JobQueueComponent(live.training_facts, queue),
+        harness=None if live.harness_facts is None else JobQueueComponent(live.harness_facts, queue),
+        data_store=job_directory_store,
+    )
+    tracker = experiment_tracker if experiment_tracker is not None else NullExperimentTracker()
+    if trainer_live.job_components() and not isinstance(tracker, NullExperimentTracker):
+        tracker = JobExperimentRecorder(tracker, queue)
+    experiment_tracker = tracker
+
+    # Scenarios.
+    factory = ScenarioFactory(
+        backend_factory,
+        live=trainer_live,
+        local_artifact_dir=local_artifact_dir,
+        scenario_storage=scenario_storage,
+        experiment_tracker=experiment_tracker,
+        served_models=coordination.served_models,
+        training_requests=TrainingRequestQueue(queue),
+        runs_control=services.runs_control,
+    )
+    lifecycle = DispatcherLifecycle(
+        factory,
+        queue=queue,
+        served_models=coordination.served_models,
+        data_store=data_store,
+        admission=scenario_admission,
+        allow_implicit_creation=allow_implicit_creation,
+        work_retention_seconds=work_retention_seconds,
+        runs_control=services.runs_control,
+    )
+    registry = lifecycle.registry
+    access = lifecycle.access
+    work = lifecycle.work
+
+    publisher = assemble_control_publisher(
+        workers,
+        services=services,
+        coordination=coordination,
+        live=trainer_live,
+        registry=registry,
+        wait_for_control=wait_for_control,
+        control_instance=lifecycle,
+    )
+    lifecycle.publisher = publisher
+    serving = ScenarioServing(registry, coordination.served_models, publisher)
+    records = DispatcherRecords(work, record_access, refuses_images=refuses_images(trainer_live))
+    artifacts = ArtifactOperations(work)
+    settings = DispatcherSettings(work, serving)
+    assembled = assemble_service_workers(
+        workers,
+        services=services,
+        coordination=coordination,
+        live=trainer_live,
+        registry=registry,
+        access=access,
+        backend_factory=backend_factory,
+        record_retention_lock=lifecycle.record_retention_lock,
+        local_artifact_dir=local_artifact_dir,
+        publisher=publisher,
+        work_retention_seconds=work_retention_seconds,
+        data_store=data_store,
+        store_changes=work,
+        item_sync=settings,
+        round_activation=serving,
+    )
+    lifecycle.sweeper = assembled.sweeper
+    lifecycle.round_loop = assembled.round_loop
+    return Dispatcher(
+        backend_factory=backend_factory,
+        services=services,
+        coordination=coordination,
+        workers=workers,
+        storage=scenario_storage,
+        job_directory_store=job_directory_store,
+        job_components=job_components,
+        live=trainer_live,
+        experiment_tracker=experiment_tracker,
+        lifecycle=lifecycle,
+        scenarios=registry.directory,
+        data=DataAccess(data_store, queue, settings, trained_modalities(live)),
+        evaluation_reads=EvaluationReads(settings, queue, data_store),
+        serving=serving,
+        records=records,
+        artifacts=artifacts,
+        settings=settings,
+        hold_local_cycles=hold_local_cycles,
+        work_retention_seconds=work_retention_seconds,
+        scenario_idle_unload_seconds=scenario_idle_unload_seconds,
     )

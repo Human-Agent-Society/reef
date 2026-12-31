@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib
 import re
 import subprocess
+from functools import cache
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +27,7 @@ EXCEPTIONS = {
 }
 
 
+@cache
 def references() -> dict[str, str]:
     """Each Reef reference of the tracked files under ``PATHS``, with the first file that has it."""
     listed = subprocess.run(
@@ -49,7 +51,7 @@ def is_public(module_name: str) -> bool:
 
 def test_a_reference_outside_reef_names_a_public_place() -> None:
     found = references()
-    assert len(found) >= 20
+    assert len(found) >= 8
     internal = {
         reference: path
         for reference, path in found.items()

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import re
+import stat
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -16,7 +19,7 @@ from reef.core.errors import InternalError
 from reef.harness.runners.native import Session
 from reef.harness.runners.native.artifact_client import ArtifactClient, EventWriter
 from reef.harness.runners.native.enforce import Enforcer, InProcessEnforcer, Tool
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 
 SERVE_LOG = "serve.jsonl"
 SOCKET_NAME = "serve.sock"
@@ -29,8 +32,9 @@ SOURCE_DIR = "source"
 FOLLOW_MODES = ("head", "pinned")
 DEFAULT_POLL_INTERVAL_S = 60.0
 DEFAULT_TURN_TIMEOUT_S = 600.0
-#: Longer than this and the socket path does not fit ``sun_path``; a short one under /tmp stands in.
+#: Longer than this and the socket path does not fit ``sun_path``; a short one in a private directory under /tmp stands in.
 MAX_SOCKET_PATH_BYTES = 100
+SHORT_SOCKET_ROOT = Path("/tmp")
 _SESSION_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -60,14 +64,27 @@ def tree_layout(tree: Path) -> tuple[Path, Path]:
     )
 
 
+def private_socket_directory() -> Path:
+    """The directory under /tmp for the sockets of this user, made on first use. ``ServeError`` when the entry is not a
+    directory that this user owns and that is closed to every other user: another user could listen in it."""
+    directory = SHORT_SOCKET_ROOT / f"reef-native-{os.getuid()}"
+    with contextlib.suppress(FileExistsError):  # an existing entry is checked below, whoever made it
+        directory.mkdir(mode=0o700)
+    entry = directory.lstat()
+    if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.getuid() or stat.S_IMODE(entry.st_mode) & 0o077:
+        raise ServeError(f"{directory} is not a private directory of this user; name a socket with --socket")
+    return directory
+
+
 def socket_path(tree: Path, override: Path | None = None) -> Path:
-    """``native/serve.sock`` under the tree, or a short path under /tmp when that one does not fit a socket address."""
+    """``native/serve.sock`` under the tree, or a short path in ``private_socket_directory`` when that one does not fit
+    a socket address."""
     if override is not None:
         return override
     dest, native = tree_layout(tree)
     path = native / SOCKET_NAME
     if len(str(path).encode("utf-8")) > MAX_SOCKET_PATH_BYTES:
-        return Path("/tmp") / f"reef-native-{hashlib.sha256(str(dest).encode('utf-8')).hexdigest()[:12]}.sock"
+        return private_socket_directory() / f"{hashlib.sha256(str(dest).encode('utf-8')).hexdigest()[:12]}.sock"
     return path
 
 
@@ -101,7 +118,7 @@ def read_artifact_info(dest: Path) -> dict[str, Any]:
 
 def _without_v1(url: str) -> str:
     url = url.rstrip("/")
-    return url[:-3] if url.endswith("/v1") else url
+    return url.removesuffix("/v1")
 
 
 def _last_text(messages: Sequence[Mapping[str, Any]]) -> str:
@@ -184,13 +201,22 @@ class BuiltinToolEnforcer(Enforcer):
 class _Pending:
     """One queued harness mount and the answer whoever queued it waits for; the manifest is fetched when it lands.
 
-    Values: ``artifact_id`` is the artifact to mount. ``identity`` names the mount in status and logs.
+    Values: ``artifact_id`` is the artifact to mount. ``identity`` names the mount in status and logs. ``watched`` is
+    true for a head that the watch announced, and false for a mount that an operator asked for. ``source`` names who
+    asked, for the log. ``manifest`` is the artifact's manifest, or None until ``Server.prepare_manifest`` fetched it.
+    ``generation`` is 0 until the server first queues the mount; then it is a positive int that does not change, larger
+    than that of each mount queued before. ``result`` is empty until ``settle``, which stores the answer and then sets ``_done``, so a caller
+    of ``wait`` reads a complete answer. A mount is settled once.
     """
 
-    def __init__(self, artifact_id: str, source: str, manifest: Mapping[str, Any] | None = None) -> None:
+    def __init__(
+        self, artifact_id: str, source: str, manifest: Mapping[str, Any] | None = None, *, watched: bool = False
+    ) -> None:
+        self.watched = watched
         self.manifest: dict[str, Any] | None = None if manifest is None else dict(manifest)
         self.source = source
         self.artifact_id = artifact_id
+        self.generation: int = 0
         self.result: dict[str, Any] = {}
         self._done = threading.Event()
 
@@ -223,6 +249,7 @@ __all__ = [
     "MAX_SOCKET_PATH_BYTES",
     "MOUNTS_DIR",
     "SERVE_LOG",
+    "SHORT_SOCKET_ROOT",
     "SOCKET_NAME",
     "SOURCE_DIR",
     "BuiltinToolEnforcer",
@@ -230,6 +257,7 @@ __all__ = [
     "EventSink",
     "ServeError",
     "ServeSession",
+    "private_socket_directory",
     "read_artifact_info",
     "read_source",
     "socket_path",

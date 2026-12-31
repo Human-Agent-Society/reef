@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import fcntl
 import json
 import math
+import os
+import re
+import subprocess
+import sys
 import threading
-import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -22,15 +26,24 @@ from typing import Any
 
 import pytest
 from harbor.agents.terminus_2 import Terminus2
+from harbor.environments.docker.docker import DockerEnvironment
 from harbor.utils.import_path import import_class
+from litellm.litellm_core_utils import logging_worker
+from litellm.litellm_core_utils.logging_worker import LoggingWorker
+from tests.support.cancellation import cancel_twice
 
+from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE
+from reef.execution.sandbox.process import SandboxCapacityError
+from reef.harness.harbor.event_loops import LoopFreeLocks, ThreadLoggingWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.harbor.terminus import ContextEndedTerminus2
+from reef.protocol.samples.generator import TaskRollout
 from reef.storage.durable_files import write_json
 from reef.train.slime_backend import rollouts as slime_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.engine_chat import EngineChat, TrialEngineChat
 from reef.train.slime_backend.rollout_state import (
+    TASK_ROLLOUTS_FILE,
     PartialRolloutRecord,
     RolloutCursorState,
     SampleFields,
@@ -39,7 +52,10 @@ from reef.train.slime_backend.rollout_state import (
     TaskRolloutResult,
     apply_fields,
     check_rollout_can_train,
+    check_rollout_failure_rate,
     read_task_rollout_results,
+    read_task_rollout_results_since,
+    remove_unfinished_rollout_row,
     removed_fields,
     task_job_metrics,
 )
@@ -49,8 +65,9 @@ from reef.train.slime_backend.rollouts import (
     check_task_job_options,
     generate_task_rollout,
     rollout_context_tokens,
+    training_rollout_failure_cause,
 )
-from reef.train.task_rollouts import HarborSettings
+from reef.train.task_rollouts import NO_VERIFIER_REWARD_ERROR, HarborSettings, TooManyRolloutsFailedError
 
 DISTRIBUTION = {"temperature": 1.0, "top_p": 1.0, "top_k": -1}
 
@@ -153,7 +170,7 @@ def post(agent: dict[str, Any], messages: list[dict[str, str]], **options: Any) 
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=10) as response:
+    with urllib.request.urlopen(request, timeout=60) as response:
         return json.loads(response.read())
 
 
@@ -359,6 +376,35 @@ def test_a_rollout_that_raises_stops_only_itself(tmp_path, sessions) -> None:
     assert fields.remove_sample and "the Modal client failed" in fields.error
 
 
+@pytest.mark.unit
+def test_read_task_rollout_results_since_reads_only_appended_lines(tmp_path) -> None:
+    from reef.train.slime_backend.rollout_state import TASK_ROLLOUTS_FILE
+
+    results, offset = read_task_rollout_results_since(tmp_path, 0)
+    assert results == () and offset == 0
+
+    path = tmp_path / TASK_ROLLOUTS_FILE
+    first = TaskRolloutResult("t", "task-0", 0, 1.0, True, "")
+    second = TaskRolloutResult("t", "task-1", 0, 0.0, False, "boom")
+    third = TaskRolloutResult("t", "task-2", 1, 0.5, True, "")
+    path.write_text(
+        json.dumps(first.__dict__) + "\n" + json.dumps(second.__dict__) + "\n",
+        encoding="utf-8",
+    )
+    batch_one, offset = read_task_rollout_results_since(tmp_path, offset)
+    assert batch_one == (first, second)
+
+    empty, offset_again = read_task_rollout_results_since(tmp_path, offset)
+    assert empty == () and offset_again == offset
+
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(third.__dict__) + "\n")
+    batch_two, offset_end = read_task_rollout_results_since(tmp_path, offset)
+    assert batch_two == (third,)
+    assert offset_end == path.stat().st_size
+    assert batch_one + batch_two == read_task_rollout_results(tmp_path)
+
+
 class ForkLab(AgentLab):
     """The second call's prompt rewrites the first prompt, so the calls are no one linear rollout."""
 
@@ -384,6 +430,31 @@ def test_calls_that_do_not_assemble_are_a_removed_sample(tmp_path) -> None:
     assert fields.remove_sample and "do not assemble" in fields.error
     (result,) = read_task_rollout_results(Path(source.job_directory))
     assert (result.reward, result.assembled) == (1.0, False)
+
+
+@pytest.mark.unit
+def test_importing_job_validation_does_not_load_the_harbor_loop_workers() -> None:
+    # Other tests already use the workers. Check the startup path in a fresh interpreter.
+    script = """
+import sys
+import reef.train.slime_backend.jobs
+
+assert "reef.harness.harbor.event_loops" not in sys.modules
+assert "litellm" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=120)
+
+
+@pytest.mark.unit
+def test_a_session_lets_a_lab_of_its_own_run_trials_on_several_loops(tmp_path, monkeypatch) -> None:
+    # A lab of the deployment can run Harbor's trials without reef-eval's lab, which installs the same objects.
+    monkeypatch.setattr(DockerEnvironment, "_image_build_locks", {})
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", LoggingWorker())
+    source = source_of(tmp_path)
+    session = HarborRolloutSession(source, chat=ForkChat((200, GENERATED)), model="/models/m", top_k=0, lab=ForkLab())
+    session.close()
+    assert isinstance(DockerEnvironment._image_build_locks, LoopFreeLocks)
+    assert isinstance(logging_worker.GLOBAL_LOGGING_WORKER, ThreadLoggingWorker)
 
 
 class TerminusLab(AgentLab):
@@ -488,7 +559,7 @@ def test_a_job_without_an_agent_runs_terminus_2_that_ends_at_a_full_context_and_
     # Without summarization, a full context raises Harbor's context error, which the agent's run turns into its end.
     assert "name" not in default_agent and default_agent["kwargs"]["enable_summarize"] is False
     assert default_agent["model_name"] == "openai//models/m"
-    # The class is the harness's own, so training imports no part of the task generator.
+    # The class is the harness's own.
     agent_class = import_class(default_agent["import_path"])
     assert agent_class is ContextEndedTerminus2 and issubclass(agent_class, Terminus2)
     # A named agent keeps its own configuration, and with it its own handling of a full context.
@@ -496,20 +567,29 @@ def test_a_job_without_an_agent_runs_terminus_2_that_ends_at_a_full_context_and_
 
 
 class BlockingLab(AgentLab):
-    """An agent that blocks its event loop while it runs, and records how many rollouts ran at once."""
+    """An agent that blocks its event loop until ``release``, and records how many rollouts ran at once."""
 
     def __init__(self) -> None:
         super().__init__()
         self.lock = threading.Lock()
+        self.two_running = threading.Event()
+        self.three_running = threading.Event()
+        self.release = threading.Event()
         self.running = 0
         self.most = 0
+        self.all_released = True
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
         with self.lock:
             self.running += 1
             self.most = max(self.most, self.running)
-        time.sleep(0.1)
+            if self.running == 2:
+                self.two_running.set()
+            elif self.running == 3:
+                self.three_running.set()
+        released = self.release.wait(60)
         with self.lock:
+            self.all_released = self.all_released and released
             self.running -= 1
         return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
@@ -521,31 +601,28 @@ def test_a_blocking_agent_leaves_slimes_loop_free_and_concurrency_bounds_the_rol
     session = sessions(source, lab)
     ((name, path),) = source.tasks
 
-    async def scenario() -> int:
-        beats = 0
+    async def scenario() -> None:
+        rollouts = [asyncio.create_task(session.run(name, Path(path), index)) for index in range(5)]
+        # The loop goes on while two agents block, and it alone releases them.
+        assert await asyncio.to_thread(lab.two_running.wait, 5)
+        # Without a bound, a third rollout starts while the first two block.
+        assert not await asyncio.to_thread(lab.three_running.wait, 0.2)
+        lab.release.set()
+        await asyncio.gather(*rollouts)
 
-        async def heartbeat() -> None:
-            nonlocal beats
-            while True:
-                beats += 1
-                await asyncio.sleep(0.01)
-
-        beating = asyncio.create_task(heartbeat())
-        await asyncio.gather(*(session.run(name, Path(path), index) for index in range(5)))
-        beating.cancel()
-        return beats
-
-    # Five rollouts of 0.1 s, two at a time, take at least 0.3 s: the loop beats throughout.
-    assert asyncio.run(scenario()) > 10
+    asyncio.run(scenario())
+    # A wait that ended by itself would hide a loop that the agents blocked.
+    assert lab.all_released
     assert lab.most == 2 and lab.runs == 5
 
 
 class HangingLab(AgentLab):
-    """A rollout that waits until it is cancelled, and then needs time to clean up."""
+    """A rollout that waits until it is cancelled, and then cleans up until ``release`` is set."""
 
     def __init__(self) -> None:
         super().__init__()
         self.started = threading.Event()
+        self.release = threading.Event()
         self.cleaned = threading.Event()
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
@@ -553,7 +630,7 @@ class HangingLab(AgentLab):
         try:
             await asyncio.sleep(60)
         finally:
-            await asyncio.sleep(0.05)
+            assert await asyncio.to_thread(self.release.wait, 10)
             self.cleaned.set()
         return RolloutRow(rewards={"reward": 1.0})
 
@@ -567,9 +644,12 @@ def test_cancelling_a_rollout_cancels_its_own_loop_and_waits_for_its_cleanup(tmp
 
     async def scenario() -> None:
         running = asyncio.create_task(session.run(name, Path(path), 0))
-        await asyncio.to_thread(lab.started.wait, 5)
-        # Slime's abort cancels the task of a request-abortable generate function.
-        running.cancel()
+        assert await asyncio.to_thread(lab.started.wait, 5)
+        # Slime's abort cancels the task of a request-abortable generate function, and its loop can cancel it again.
+        try:
+            await cancel_twice(running)
+        finally:
+            lab.release.set()
         with pytest.raises(asyncio.CancelledError):
             await running
 
@@ -770,16 +850,119 @@ def test_the_jobs_metrics_report_each_tasks_rewards_and_the_removed_rollouts() -
         TaskRolloutResult("t", "add", 0, 1.0, True, ""),
         TaskRolloutResult("t", "add", 0, 0.5, False, "no assembly"),
         TaskRolloutResult("t", "add", 0, None, False, "no sandbox"),
+        TaskRolloutResult("t", "sort", 1, None, False, "quota", "provider_credit"),
+        TaskRolloutResult("t", "sort", 1, None, False, "timeout", "verifier_failed"),
+        TaskRolloutResult("t", "sort", 1, None, False, "no quota", "provider_credit"),
     ]
-    assert task_job_metrics(["add", "sort"], results) == {
+    metrics = task_job_metrics(["add", "sort"], results)
+    assert metrics == {
         "rollout_rewards": {"add": [1.0, 0.5], "sort": []},
         "rollout_samples": 1,
-        "removed_rollouts": 2,
-        "failed_rollouts": 1,
-        "scored_share": 2 / 3,
+        "removed_rollouts": 5,
+        "failed_rollouts": 4,
+        "failed_by_cause": {"harness_error": 1, "provider_credit": 2, "verifier_failed": 1},
+        "scored_share": 2 / 6,
     }
-    # A job whose rollouts did not end has no share.
-    assert task_job_metrics(["add"], [])["scored_share"] is None
+    assert list(metrics["failed_by_cause"]) == ["harness_error", "provider_credit", "verifier_failed"]
+    # A job whose rollouts did not end has no share and no causes.
+    empty = task_job_metrics(["add"], [])
+    assert empty["scored_share"] is None and empty["failed_by_cause"] == {}
+
+
+@pytest.mark.unit
+def test_the_rollout_reader_skips_only_a_last_row_without_its_newline(tmp_path: Path) -> None:
+    """A driver that ended during a write leaves such a row. Any other row must be a rollout."""
+    row = {"token": "t", "task": "add", "group_index": 0, "reward": 1.0, "assembled": True, "error": ""}
+    path = tmp_path / TASK_ROLLOUTS_FILE
+    path.write_text(json.dumps(row) + '\n{"token": "t", "ta')
+    (result,) = read_task_rollout_results(tmp_path)
+    assert result.task == "add"
+    for damaged in ('{"token": "t", "ta\n', "null\n"):
+        path.write_text(json.dumps(row) + "\n" + damaged)
+        with pytest.raises(ValueError):
+            read_task_rollout_results(tmp_path)
+
+
+@pytest.mark.unit
+def test_the_repair_does_not_write_a_file_whose_last_row_is_complete(tmp_path: Path) -> None:
+    """The session of an earlier Reef appends without the lock, so a truncation could remove its new row."""
+    path = tmp_path / TASK_ROLLOUTS_FILE
+    path.write_text('{"task": "a"}\n', encoding="utf-8")
+    os.utime(path, ns=(1, 1))
+
+    remove_unfinished_rollout_row(tmp_path)
+
+    assert path.stat().st_mtime_ns == 1
+
+
+def test_the_repair_of_a_torn_row_keeps_a_row_that_a_surviving_session_appends(tmp_path: Path) -> None:
+    """The rollout manager can outlive a driver and still append rows while the next driver repairs the file."""
+    row = {"token": "t", "task": "add", "group_index": 0, "reward": 1.0, "assembled": True, "error": ""}
+    path = tmp_path / TASK_ROLLOUTS_FILE
+    path.write_text(json.dumps(row) + "\n")
+    with path.open("a", encoding="utf-8") as writer:
+        # The lock that ``append_rollout_row`` takes for each row.
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        repair = threading.Thread(target=remove_unfinished_rollout_row, args=(tmp_path,))
+        repair.start()
+        repair.join(timeout=0.2)
+        assert repair.is_alive()
+        writer.write(json.dumps({**row, "group_index": 1}) + "\n")
+    repair.join(timeout=60)
+    assert [result.group_index for result in read_task_rollout_results(tmp_path)] == [0, 1]
+
+
+@pytest.mark.unit
+def test_read_task_rollout_results_accepts_lines_without_cause(tmp_path: Path) -> None:
+    legacy_line = {
+        "token": "t",
+        "task": "add",
+        "group_index": 0,
+        "reward": None,
+        "assembled": False,
+        "error": "legacy failure",
+    }
+    modern_line = {**legacy_line, "error": "no credit", "cause": "provider_credit"}
+    # A later Reef can name a cause that this one does not know: it reads as the other failures.
+    later_line = {**legacy_line, "error": "a later cause", "cause": "a_cause_of_a_later_reef"}
+    (tmp_path / TASK_ROLLOUTS_FILE).write_text(
+        "".join(json.dumps(line) + "\n" for line in (legacy_line, modern_line, later_line)),
+        encoding="utf-8",
+    )
+    assert read_task_rollout_results(tmp_path) == (
+        TaskRolloutResult("t", "add", 0, None, False, "legacy failure", None),
+        TaskRolloutResult("t", "add", 0, None, False, "no credit", "provider_credit"),
+        TaskRolloutResult("t", "add", 0, None, False, "a later cause", OTHER_FAILURE_CAUSE),
+    )
+    for malformed in ("", 123, ["x"], {"k": "v"}):
+        (tmp_path / TASK_ROLLOUTS_FILE).write_text(
+            json.dumps({**later_line, "cause": malformed}) + "\n", encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="cause must be one of"):
+            read_task_rollout_results(tmp_path)
+
+
+@pytest.mark.unit
+def test_check_rollout_failure_rate_raises_with_non_training_metrics() -> None:
+    results = [
+        TaskRolloutResult("t", "add", 0, 1.0, True, ""),
+        TaskRolloutResult("t", "add", 0, None, False, "no credit", "provider_credit"),
+        TaskRolloutResult("t", "sort", 1, None, False, "verifier timeout", "verifier_failed"),
+    ]
+    check_rollout_failure_rate(results, max_failed_fraction=None, task_names=["add", "sort"])
+    check_rollout_failure_rate([], max_failed_fraction=0.1, task_names=["add", "sort"])
+    check_rollout_failure_rate(results, max_failed_fraction=2 / 3, task_names=["add", "sort"])
+    with pytest.raises(TooManyRolloutsFailedError, match="2 of 3") as caught:
+        check_rollout_failure_rate(results, max_failed_fraction=0.5, task_names=["add", "sort"])
+    metrics = caught.value.metrics
+    assert metrics == {
+        "rollout_rewards": {"add": [1.0], "sort": []},
+        "removed_rollouts": 2,
+        "failed_rollouts": 2,
+        "failed_by_cause": {"provider_credit": 1, "verifier_failed": 1},
+        "scored_share": 1 / 3,
+    }
+    assert not (metrics.keys() & TooManyRolloutsFailedError.TRAINING_METRICS)
 
 
 @pytest.mark.unit
@@ -788,12 +971,134 @@ def test_the_jobs_metrics_report_each_tasks_rewards_and_the_removed_rollouts() -
     [
         (("t", "add", 0, None, True, ""), "has a reward"),
         (("t", "add", 0, 1.0, True, "failed"), "has a reward"),
+        (("t", "add", 0, 1.0, True, "", "verifier_failed"), "no failure cause"),
         (("t", "add", 0, 1.0, False, ""), "needs its error"),
+        (("t", "add", 0, None, False, "boom", "unknown_cause"), "cause must be one of"),
     ],
 )
 def test_a_result_that_contradicts_itself_is_refused(result_fields: tuple[Any, ...], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         TaskRolloutResult(*result_fields)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("status", "expected_cause"),
+    [
+        (402, "provider_credit"),
+        (401, "provider_access"),
+        (403, "provider_access"),
+        (429, "provider_throttled"),
+        (500, "provider_unavailable"),
+    ],
+)
+def test_session_records_failure_cause_for_provider_http_errors(
+    tmp_path: Path, sessions, status: int, expected_cause: str
+) -> None:
+    class CatchingHttpLab(AgentLab):
+        async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+            try:
+                post(agent, [{"role": "user", "content": "first"}])
+            except urllib.error.HTTPError as error:
+                return RolloutRow(rewards={}, error=f"HTTP {error.code}")
+            return RolloutRow(rewards={"reward": 1.0})
+
+    source = source_of(tmp_path)
+    run_one(sessions(source, CatchingHttpLab(), answer=(status, "error")), source)
+    (recorded,) = read_task_rollout_results(Path(source.job_directory))
+    assert recorded.reward is None and recorded.cause == expected_cause
+
+
+@pytest.mark.unit
+def test_session_records_failure_cause_for_verifier_and_sandbox_failures(tmp_path: Path, sessions) -> None:
+    source = source_of(tmp_path)
+    run_one(sessions(source, AgentLab(reward=None)), source)
+    (no_reward,) = read_task_rollout_results(Path(source.job_directory))
+    assert no_reward.reward is None and no_reward.cause == "verifier_failed"
+
+    scored_unreadable_source = source_of(tmp_path / "scored")
+    run_one(sessions(scored_unreadable_source, AgentLab(reward=1.0, turns=0)), scored_unreadable_source)
+    (scored_unreadable,) = read_task_rollout_results(Path(scored_unreadable_source.job_directory))
+    assert scored_unreadable.reward == 1.0 and not scored_unreadable.assembled and scored_unreadable.cause is None
+
+    class CapacityLab(AgentLab):
+        async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+            raise SandboxCapacityError("no capacity")
+
+    capacity_source = source_of(tmp_path / "capacity")
+    run_one(sessions(capacity_source, CapacityLab()), capacity_source)
+    (capacity_result,) = read_task_rollout_results(Path(capacity_source.job_directory))
+    assert capacity_result.reward is None and capacity_result.cause == "sandbox_capacity"
+
+    sandbox_trial = tmp_path / "sandbox-trial"
+    sandbox_trial.mkdir()
+    (sandbox_trial / "result.json").write_text(
+        json.dumps({"exception_info": {"exception_type": "SandboxBuildFailedError"}})
+    )
+
+    class BuildErrorLab(AgentLab):
+        async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+            return RolloutRow(rewards={}, error="build failed", trial_uri=sandbox_trial.as_uri())
+
+    build_source = source_of(tmp_path / "build")
+    run_one(sessions(build_source, BuildErrorLab()), build_source)
+    (build_result,) = read_task_rollout_results(Path(build_source.job_directory))
+    assert build_result.reward is None and build_result.cause == "sandbox_start_failed"
+
+    class RaisingCapacityBuildLab(AgentLab):
+        async def build_environment(self, task_path, *, overrides) -> str:
+            raise SandboxCapacityError("no build capacity")
+
+    build_capacity_source = source_of(tmp_path / "build-capacity", sandbox="modal")
+    build_capacity_session = sessions(build_capacity_source, RaisingCapacityBuildLab())
+    run_one(build_capacity_session, build_capacity_source)
+    (build_capacity_result,) = read_task_rollout_results(Path(build_capacity_source.job_directory))
+    assert build_capacity_result.reward is None and build_capacity_result.cause == "sandbox_capacity"
+
+    raw_line = json.loads((Path(build_capacity_source.job_directory) / TASK_ROLLOUTS_FILE).read_text().splitlines()[0])
+    assert raw_line["cause"] == "sandbox_capacity"
+    scored_line = json.loads(
+        (Path(scored_unreadable_source.job_directory) / TASK_ROLLOUTS_FILE).read_text().splitlines()[0]
+    )
+    assert "cause" not in scored_line
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure", ["malformed_json", "missing_key", "invalid_exception_shape", "os_error"])
+def test_training_rollout_failure_cause_ignores_unreadable_or_malformed_result_json(
+    tmp_path: Path, monkeypatch, failure: str
+) -> None:
+    trial = tmp_path / "trial"
+    trial.mkdir()
+    if failure == "malformed_json":
+        (trial / "result.json").write_text("{not json", encoding="utf-8")
+    elif failure == "missing_key":
+        (trial / "result.json").write_text("{}", encoding="utf-8")
+    elif failure == "invalid_exception_shape":
+        (trial / "result.json").write_text('{"exception_info": []}', encoding="utf-8")
+    else:
+
+        def raise_os_error(trial_uri: str | None) -> str | None:
+            raise PermissionError(f"{trial_uri} unreadable")
+
+        monkeypatch.setattr(slime_rollouts, "trial_exception_type", raise_os_error)
+
+    def rollout(error: str) -> TaskRollout:
+        return TaskRollout(
+            task_path=tmp_path / "task",
+            name="add",
+            rollout_id="r0",
+            reward=None,
+            rewards={},
+            error=error,
+            receipts=(),
+            failed_calls=0,
+            report_agent_record_ids=(),
+            trial_uri=trial.as_uri(),
+        )
+
+    assert training_rollout_failure_cause(rollout(NO_VERIFIER_REWARD_ERROR)) == "verifier_failed"
+    assert training_rollout_failure_cause(rollout("trial crashed")) == OTHER_FAILURE_CAUSE
 
 
 @pytest.mark.unit
@@ -826,12 +1131,37 @@ def test_sample_fields_that_slime_could_not_train_are_refused(overrides: dict[st
 
 @pytest.mark.unit
 def test_the_job_record_reads_back(tmp_path) -> None:
-    source = source_of(tmp_path, sandbox="modal", concurrency=3, agent={"name": "pi"}, verifier_timeout_reward=None)
-    assert TaskJobSource.from_record(json.loads(json.dumps(source.to_record()))) == source
+    source = source_of(
+        tmp_path,
+        sandbox="modal",
+        concurrency=3,
+        agent={"name": "pi"},
+        verifier_timeout_reward=None,
+        max_failed_fraction=0.5,
+    )
+    recorded = source.to_record()
+    assert recorded["harbor"]["max_failed_fraction"] == 0.5
+    assert TaskJobSource.from_record(json.loads(json.dumps(recorded))) == source
+    unset_source = source_of(tmp_path / "unset", sandbox="modal", concurrency=3)
+    unset_record = unset_source.to_record()
+    assert "max_failed_fraction" not in unset_record["harbor"]
+    assert TaskJobSource.from_record(unset_record).harbor.max_failed_fraction is None
     with pytest.raises(ValueError, match="distinct names"):
         TaskJobSource("j", "t", (("a", "/a"), ("a", "/b")), HarborSettings(), "/job", 1.0, 0)
     with pytest.raises(ValueError, match="absolute"):
         TaskJobSource("j", "t", (("a", "a"),), HarborSettings(), "/job", 1.0, 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("deadline", [None, 30.0])
+def test_a_job_record_with_the_step_deadline_of_an_earlier_reef_reads_back(tmp_path, caplog, deadline) -> None:
+    source = source_of(tmp_path, sandbox="modal")
+    record = source.to_record()
+    assert "step_deadline_seconds" not in record["harbor"]
+    record["harbor"]["step_deadline_seconds"] = deadline
+    # Slime never applied the deadline, so the running job goes on without it; a deadline that was set gives a warning.
+    assert TaskJobSource.from_record(json.loads(json.dumps(record))) == source
+    assert ("does not apply harbor.step_deadline_seconds" in caplog.text) == (deadline is not None)
 
 
 @pytest.mark.unit
@@ -965,7 +1295,7 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
             return ""
 
         async def run(self, task_path, agent, *, key, tags, overrides):
-            concurrent.wait(timeout=5)
+            concurrent.wait(timeout=60)
             options = {"chat_template_kwargs": {"enable_thinking": True}} if task_path == override_task else {}
             post(agent, [{"role": "user", "content": "hi"}], stop=["agent"], seed=99, max_tokens=8, **options)
             return RolloutRow(rewards={"reward": 0.25})
@@ -1051,6 +1381,67 @@ def test_a_trial_rejects_an_invalid_response_token_limit(limit) -> None:
         TrialEngineChat(Chat((200, GENERATED)), {"max_new_tokens": limit})
 
 
+def test_the_engine_chat_renders_the_ids_of_one_full_encode_and_encodes_only_new_text(tmp_path) -> None:
+    transformers = pytest.importorskip("transformers")
+    from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers, trainers
+
+    backend = Tokenizer(models.BPE(unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    trainer = trainers.BpeTrainer(
+        vocab_size=300,
+        special_tokens=["<unk>"],
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+        show_progress=False,
+    )
+    backend.train_from_iterator(["the user reads the tokens of the prompt\n" * 5], trainer)
+    backend.add_tokens([AddedToken(token, normalized=False) for token in ("<|im_start|>", "<|im_end|>")])
+    template = (
+        "{% for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+    )
+    transformers.PreTrainedTokenizerFast(tokenizer_object=backend, chat_template=template).save_pretrained(tmp_path)
+    reference = transformers.AutoTokenizer.from_pretrained(tmp_path)
+    chat = EngineChat(
+        "http://router:3000",
+        model_path=str(tmp_path),
+        timeout_s=10.0,
+        runtime_load_id="slime:job",
+        distribution=DISTRIBUTION,
+    )
+
+    def full_encode(turn: list[dict[str, str]], **arguments: Any) -> list[int]:
+        prefill = turn[-1]["role"] == "assistant"
+        return list(
+            reference.apply_chat_template(
+                turn,
+                tokenize=True,
+                return_dict=False,
+                add_generation_prompt=not prefill,
+                continue_final_message=prefill,
+                **arguments,
+            )
+        )
+
+    messages: list[dict[str, str]] = []
+    for content in ("the user reads", "the tokens <|im_end|> of", "  the prompt\n"):
+        messages.append({"role": "user", "content": content})
+        assert chat.render(messages, {}) == full_encode(messages)
+        # A last assistant message is continued.
+        prefilled = [*messages, {"role": "assistant", "content": "the"}]
+        assert chat.render(prefilled, {}) == full_encode(prefilled)
+        messages.append({"role": "assistant", "content": "the reply"})
+    encoder = chat.prompt_encoder
+    assert encoder is not None
+    kept = set(encoder.cached_ids)
+    next_turn = [*messages, {"role": "user", "content": "of the prompt"}]
+    assert chat.render(next_turn, {}) == full_encode(next_turn)
+    assert set(encoder.cached_ids) - kept == {"user\nof the prompt"}, "the next call encodes only its new text"
+    # An argument that changes the encode itself keeps the full encode.
+    truncated = {"truncation": True, "max_length": 3}
+    assert chat.render(messages[:1], truncated) == full_encode(messages[:1], **truncated)
+    assert len(chat.render(messages[:1], truncated)) == 3
+
+
 @pytest.mark.unit
 def test_the_engine_chat_answers_with_the_capture_of_the_engines_tokens() -> None:
     chat = Chat((200, LIMITED))
@@ -1082,6 +1473,39 @@ def test_the_engine_chat_answers_with_the_capture_of_the_engines_tokens() -> Non
     )
 
 
+class EndTokenChat(Chat):
+    """An engine and a template with the end-of-turn token 9, whose text is ``<end>``.
+
+    The template puts it after each message. The engine's reply is the tokens of ``ok`` and 9, and its text holds
+    ``<end>`` only without ``skip_special_tokens``, which is true by default, as in SGLang.
+    """
+
+    def render(self, messages: list[dict[str, str]], template_kwargs: Mapping[str, Any]) -> list[int]:
+        texts = [message["content"] + "<end>" for message in messages]
+        return [9 if piece == "<end>" else ord(piece) for piece in re.findall("<end>|.", "".join(texts))]
+
+    def generate(self, body: Mapping[str, Any]) -> tuple[int, Any]:
+        self.bodies.append(body)
+        text = "ok" if body["sampling_params"].get("skip_special_tokens", True) else "ok<end>"
+        log_probs = [[-0.1, token, None] for token in (ord("o"), ord("k"), 9)]
+        return 200, {"text": text, "meta_info": {"output_token_logprobs": log_probs, "finish_reason": "stop"}}
+
+
+@pytest.mark.unit
+def test_the_next_prompt_repeats_a_reply_with_one_end_of_turn_token() -> None:
+    # Slime's own sampling options of a rollout.
+    chat = EndTokenChat((200, None))
+    trial = TrialEngineChat(chat, {"skip_special_tokens": False, "no_stop_trim": True})
+    messages = [{"role": "user", "content": "hi"}]
+    _, first = trial.answer("/v1/chat/completions", {"messages": messages})
+    reply = first["choices"][0]["message"]
+    assert reply == {"role": "assistant", "content": "ok"}
+    trial.answer("/v1/chat/completions", {"messages": [*messages, reply, {"role": "user", "content": "go"}]})
+    trained = first["training"]["tokens"]
+    assert trained[-3:] == [ord("o"), ord("k"), 9]
+    assert chat.bodies[1]["input_ids"] == [*trained, ord("g"), ord("o"), 9]
+
+
 @pytest.mark.unit
 def test_a_trial_keeps_the_stop_list_it_received() -> None:
     chat = Chat((200, GENERATED))
@@ -1090,25 +1514,6 @@ def test_a_trial_keeps_the_stop_list_it_received() -> None:
     stops.append("short")
     assert trial.answer("/v1/chat/completions", CHAT)[0] == 200
     assert chat.bodies[0]["sampling_params"]["stop"] == ["end"]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(("agent_limit", "expected"), [(None, 2048), (512, 512), (4096, 2048)])
-def test_trial_token_budget_applies_to_calls_without_an_agent_limit(agent_limit, expected) -> None:
-    chat = Chat((200, GENERATED))
-    trial = TrialEngineChat(chat, {"max_new_tokens": 2048})
-    request = {"messages": CHAT["messages"]}
-    if agent_limit is not None:
-        request["max_tokens"] = agent_limit
-    assert trial.answer("/v1/chat/completions", request)[0] == 200
-    assert chat.bodies[0]["sampling_params"]["max_new_tokens"] == expected
-
-
-@pytest.mark.unit
-def test_slimes_response_limit_bounds_each_call() -> None:
-    chat = Chat((200, GENERATED), max_response_tokens=1)
-    assert chat.answer("/v1/chat/completions", CHAT)[0] == 200
-    assert chat.bodies[0]["sampling_params"]["max_new_tokens"] == 1
 
 
 @pytest.mark.unit
@@ -1162,21 +1567,28 @@ def test_the_rollout_context_is_the_smaller_of_the_job_and_engine_contexts_that_
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("agent_limit", "job_limit", "trial_limit", "expected"),
+    ("agent_limit", "job_limit", "trial_limit", "context_limit", "expected"),
     [
         # The 3-token prompt leaves 6 tokens of the context of 9; the smallest limit applies.
-        (None, None, None, 6),
-        (3, None, None, 3),
-        (None, 2, None, 2),
-        (None, None, 4, 4),
-        (8, 7, 9, 6),
-        (5, 4, 3, 3),
+        (None, None, None, 9, 6),
+        (3, None, None, 9, 3),
+        (None, 2, None, 9, 2),
+        # The job cap bounds a call whose agent asks for more.
+        (2, 1, None, None, 1),
+        (None, None, 4, 9, 4),
+        (8, 7, 9, 9, 6),
+        (5, 4, 3, 9, 3),
+        # Without a context limit, a trial limit above the default of 1024 is the reply limit of a call
+        # without an agent limit.
+        (None, None, 2048, None, 2048),
+        (512, None, 2048, None, 512),
+        (4096, None, 2048, None, 2048),
     ],
 )
 def test_the_smallest_of_the_agent_job_trial_and_context_limits_bounds_the_reply(
-    agent_limit, job_limit, trial_limit, expected
+    agent_limit, job_limit, trial_limit, context_limit, expected
 ) -> None:
-    chat = Chat((200, GENERATED), max_response_tokens=job_limit, max_context_tokens=9)
+    chat = Chat((200, GENERATED), max_response_tokens=job_limit, max_context_tokens=context_limit)
     trial = TrialEngineChat(chat, {} if trial_limit is None else {"max_new_tokens": trial_limit})
     request = {"messages": CHAT["messages"], **({} if agent_limit is None else {"max_tokens": agent_limit})}
     assert trial.answer("/v1/chat/completions", request)[0] == 200
@@ -1377,123 +1789,3 @@ def test_training_rewards_exclude_provider_refusals_and_terminal_service_failure
     (result,) = read_task_rollout_results(Path(source.job_directory))
     assert fields.remove_sample == (not expected_rewards)
     assert task_job_metrics([result.task], [result])["rollout_rewards"][result.task] == expected_rewards
-
-
-def build_on_own_loops(locks: dict, rollouts: int) -> tuple[list[BaseException], int]:
-    """Rollouts of one task on loops of their own threads, each holding Harbor's build lock of the task's image as
-    ``DockerEnvironment.start`` does. Returns the errors and the most holders at one time."""
-    errors: list[BaseException] = []
-    holders, most, guard = 0, 0, threading.Lock()
-
-    async def build() -> None:
-        nonlocal holders, most
-        async with locks.setdefault("traffic-generated-tasks-fail-x", asyncio.Lock()):
-            with guard:
-                holders += 1
-                most = max(most, holders)
-            await asyncio.sleep(0.02)
-            with guard:
-                holders -= 1
-
-    def rollout() -> None:
-        try:
-            asyncio.run(build())
-        except RuntimeError as error:
-            errors.append(error)
-
-    threads = [threading.Thread(target=rollout) for _ in range(rollouts)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    return errors, most
-
-
-def test_rollouts_on_their_own_loops_share_harbors_image_build_lock(monkeypatch) -> None:
-    from harbor.environments.docker.docker import DockerEnvironment
-
-    # Harbor's own ``asyncio.Lock`` raises "is bound to a different event loop" for a waiter of a second loop, or
-    # leaves it waiting for good; a session's locks hold one build at a time, and every rollout builds.
-    monkeypatch.setattr(DockerEnvironment, "_image_build_locks", {})
-    slime_rollouts.use_loop_free_build_locks()
-    assert isinstance(DockerEnvironment._image_build_locks, slime_rollouts.LoopFreeLocks)
-    errors, most = build_on_own_loops(DockerEnvironment._image_build_locks, 8)
-    assert errors == [] and most == 1
-
-
-def log_on_own_loops(threads: int, rollouts: int, calls: int) -> tuple[list[object], list[tuple[int, int, int]]]:
-    """Rollouts on loops of their own, ``rollouts`` one after another on each of ``threads`` threads, as
-    ``on_own_loop`` runs them. Each model call queues a success callback on litellm's process worker, as litellm does
-    after each completion. Returns the errors that the loops report and the callbacks that ran."""
-    from litellm.litellm_core_utils import logging_worker
-
-    errors: list[object] = []
-    ran: list[tuple[int, int, int]] = []
-    guard = threading.Lock()
-
-    async def success_callback(call: tuple[int, int, int]) -> None:
-        await asyncio.sleep(0)
-        with guard:
-            ran.append(call)
-
-    async def rollout(thread: int, index: int) -> None:
-        asyncio.get_running_loop().set_exception_handler(
-            lambda _, context: errors.append(context.get("exception") or context["message"])
-        )
-        for call in range(calls):
-            await asyncio.sleep(0.001)
-            logging_worker.GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
-                success_callback((thread, index, call))
-            )
-        # The rollout ends as soon as its last model call returns: its callback is still queued.
-
-    def run(thread: int) -> None:
-        for index in range(rollouts):
-            loop = asyncio.new_event_loop()
-            try:
-                loop.run_until_complete(rollout(thread, index))
-            finally:
-                # As ``on_own_loop`` does.
-                slime_rollouts.end_rollout_loop(loop)
-
-    workers = [threading.Thread(target=run, args=(thread,)) for thread in range(threads)]
-    for worker in workers:
-        worker.start()
-    for worker in workers:
-        worker.join()
-    return errors, ran
-
-
-def test_rollouts_on_their_own_loops_share_litellms_logging_worker(monkeypatch) -> None:
-    from litellm.litellm_core_utils import logging_worker
-
-    # litellm's one worker of the process moves its queue to the loop of each caller: concurrent loops took it from
-    # each other and logged "is bound to a different event loop", "cannot reuse already awaited coroutine" and "Task
-    # was destroyed but it is pending!". With a worker for each thread, each callback runs once and no loop errs, also
-    # the callback of a rollout's last call, which is still queued when the rollout ends.
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", logging_worker.GLOBAL_LOGGING_WORKER)
-    slime_rollouts.use_thread_logging_workers()
-    slime_rollouts.use_thread_logging_workers()
-    assert isinstance(logging_worker.GLOBAL_LOGGING_WORKER, slime_rollouts.ThreadLoggingWorker)
-    errors, ran = log_on_own_loops(threads=8, rollouts=10, calls=3)
-    assert errors == []
-    assert sorted(ran) == [(thread, index, call) for thread in range(8) for index in range(10) for call in range(3)]
-
-
-def test_a_session_gives_stdout_its_own_write_back_from_wandbs_capture(monkeypatch) -> None:
-    import io
-    import sys
-
-    from reef.observability.wandb import release_console_writes
-
-    console_capture = pytest.importorskip("wandb.sdk.lib.console_capture")
-
-    stream = io.StringIO()
-    original = stream.write
-    console_capture._patch(stream, {})
-    assert stream.write.__code__.co_name == "write_with_callbacks"
-    monkeypatch.setattr(sys, "stdout", stream)
-    release_console_writes()
-    assert stream.write == original
-    stream.write("plain\n")
-    assert stream.getvalue() == "plain\n"

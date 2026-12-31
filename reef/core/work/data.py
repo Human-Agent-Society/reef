@@ -12,6 +12,7 @@ Each queue has one service that takes its items, so a worker of one service neve
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, Self, get_args
@@ -22,6 +23,8 @@ from reef.protocol.base import JsonValue, MessageError
 
 ItemKind = Literal["trajectory", "task", "record", "artifact"]
 ITEM_KINDS: tuple[ItemKind, ...] = get_args(ItemKind)
+ExportSetKind = Literal["benchmark", "trajectory_set"]
+EXPORT_SET_KINDS: tuple[ExportSetKind, ...] = get_args(ExportSetKind)
 
 #: The most items that one query returns or one export selects by ID.
 MAX_QUERY_LIMIT = 1000
@@ -44,16 +47,61 @@ DATA_SYNC_KIND = "data_sync"
 
 #: The item kinds that an import creates.
 IMPORT_ITEM_KINDS = ("task", "trajectory")
+#: For each item kind of ``IMPORT_ITEM_KINDS``, the kind of its sets and the metadata key that lists the sets of an
+#: item: the benchmarks of a task and the trajectory sets of a trajectory (``reef.storage.data.sets.SET_KEYS``).
+IMPORT_SET_KEYS: Mapping[str, tuple[ExportSetKind, str]] = {
+    "task": ("benchmark", "benchmarks"),
+    "trajectory": ("trajectory_set", "trajectory_sets"),
+}
 #: The keys of an export request that can be missing or null.
 EXPORT_OPTIONAL_KEYS = ("ids", "kind", "scenario")
 
 URI_ERROR = "a transfer names a uri such as s3://bucket/prefix or file:///path"
-IMPORT_KEYS_ERROR = "an import holds only 'uri' and 'metadata', an object"
+IMPORT_KEYS_ERROR = "an import holds 'uri', 'metadata', an object, and optionally 'set_instances', an object"
 IMPORT_KIND_ERROR = f"an import's metadata.kind is one of {', '.join(IMPORT_ITEM_KINDS)}"
-EXPORT_KEYS_ERROR = "an export holds 'uri', and 'ids' or the query fields 'kind' and 'scenario'"
-EXPORT_IDS_ERROR = f"an export's ids are 1 to {MAX_QUERY_LIMIT} item IDs, without query fields"
+EXPORT_KEYS_ERROR = "an export holds 'uri', and 'ids', 'set', or the query fields 'kind' and 'scenario'"
+EXPORT_IDS_ERROR = f"an export's ids are 1 to {MAX_QUERY_LIMIT} item IDs, without query fields or 'set'"
 EXPORT_KIND_ERROR = f"an export's kind is one of {', '.join(ITEM_KINDS)}"
 EXPORT_SCENARIO_ERROR = "an export's scenario is a string or null"
+EXPORT_SET_ERROR = (
+    f"an export's set is an object with 'kind' in {', '.join(EXPORT_SET_KINDS)} and a non-empty string 'name'"
+)
+EXPORT_SET_CONFLICT_ERROR = "an export's set cannot be combined with 'ids', 'kind', or 'scenario'"
+
+#: The form of the instance ID of a stored set (``StoredSet.instance_id``): letters, digits, ``_`` and ``-``.
+INSTANCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def check_set_instances(value: object) -> dict[str, dict[str, str]]:
+    """Return ``value`` as a dict if it gives the expected instance of each of some stored sets (RFC #2953).
+
+    The value is a JSON object with at least one key. Each key is a set kind of ``EXPORT_SET_KINDS``. Each value is a
+    JSON object with at least one key: a non-empty set name, mapped to the instance ID that the caller read for that
+    set, a string that matches ``INSTANCE_ID_PATTERN``. An item write or an import sends it as ``set_instances``.
+
+    Raises:
+        MessageError: ``value`` is not of this form. The message names the first part that is wrong.
+    """
+    if not isinstance(value, Mapping) or not value:
+        raise MessageError("set_instances is an object that names at least one set kind", key="set_instances")
+    checked: dict[str, dict[str, str]] = {}
+    for kind, names in value.items():
+        if kind not in EXPORT_SET_KINDS:
+            raise MessageError(
+                f"a set kind of set_instances is one of {', '.join(EXPORT_SET_KINDS)}", key="set_instances"
+            )
+        if not isinstance(names, Mapping) or not names:
+            raise MessageError(f"set_instances.{kind} is an object that names at least one set", key="set_instances")
+        for name, instance_id in names.items():
+            if not isinstance(name, str) or not name:
+                raise MessageError(f"a set name of set_instances.{kind} is a non-empty string", key="set_instances")
+            if not isinstance(instance_id, str) or not INSTANCE_ID_PATTERN.fullmatch(instance_id):
+                raise MessageError(
+                    f"set_instances.{kind}.{name} is an instance ID that matches {INSTANCE_ID_PATTERN.pattern}",
+                    key="set_instances",
+                )
+        checked[kind] = dict(names)
+    return checked
 
 
 def transfer_uri(body: Mapping[str, JsonValue]) -> str:
@@ -104,6 +152,11 @@ class DataImportRequest(Message):
     - ``metadata`` (object): the metadata of each item that the import stores. Its ``kind`` is ``"task"`` (each Harbor
       task directory becomes a task item) or ``"trajectory"`` (each line of a JSON Lines file becomes a trajectory
       item).
+    - ``set_instances`` (object, optional): the instance ID that the client read for each of some stored sets of
+      the items, by set kind and set name (``check_set_instances``, RFC #2953). Each named set is of the kind of
+      the sets of the items (``IMPORT_SET_KEYS``), and its name is in the list of sets of ``metadata``.
+      Each transaction of the import stores its items only when each named set exists with this instance ID. The
+      key is absent when the client sent none.
 
     Purpose: the data service's routes make it in ``start_transfer`` (``of_body``); the data service's ``DataImport``
     runs it, and the transfer status route (``transfer_json``) shows its body.
@@ -112,6 +165,7 @@ class DataImportRequest(Message):
     owner: str
     uri: str
     metadata: dict[str, JsonValue]
+    set_instances: dict[str, dict[str, str]] | None = None
 
     def __post_init__(self) -> None:
         read_text({"owner": self.owner}, "owner")
@@ -119,6 +173,19 @@ class DataImportRequest(Message):
             raise MessageError(URI_ERROR)
         if not isinstance(self.metadata, Mapping) or self.metadata.get("kind") not in IMPORT_ITEM_KINDS:
             raise MessageError(IMPORT_KIND_ERROR)
+        if self.set_instances is not None:
+            set_kind, key = IMPORT_SET_KEYS[self.kind]
+            names = self.metadata.get(key, [])
+            if not isinstance(names, list) or not all(isinstance(name, str) and name for name in names):
+                raise MessageError(f"metadata.{key} must be a list of non-empty strings", key=key)
+            listed = set(names)
+            for kind, expected in check_set_instances(self.set_instances).items():
+                for name in expected:
+                    if kind != set_kind or name not in listed:
+                        raise MessageError(
+                            f"set_instances names the {kind} {name!r}, which metadata.{key} does not list",
+                            key="set_instances",
+                        )
 
     @property
     def kind(self) -> str:
@@ -126,7 +193,10 @@ class DataImportRequest(Message):
         return str(self.metadata["kind"])
 
     def to_json(self) -> dict[str, JsonValue]:
-        return {"owner": self.owner, "uri": self.uri, "metadata": dict(self.metadata)}
+        value: dict[str, JsonValue] = {"owner": self.owner, "uri": self.uri, "metadata": dict(self.metadata)}
+        if self.set_instances is not None:
+            value["set_instances"] = {kind: dict(names) for kind, names in self.set_instances.items()}
+        return value
 
     def body(self) -> dict[str, JsonValue]:
         """The request body: ``to_json()`` without ``owner``."""
@@ -141,14 +211,66 @@ class DataImportRequest(Message):
         """The import of ``owner`` that the request ``body`` asks for.
 
         Raises:
-            MessageError: ``body`` is not ``{uri, metadata}`` as the class docstring defines them. The message
-                names the first check that fails: the ``uri``, the keys, then ``metadata.kind``.
+            MessageError: ``body`` is not ``{uri, metadata, set_instances?}`` as the class docstring defines them.
+                The message names the first check that fails: the ``uri``, the keys, the form of ``set_instances``,
+                ``metadata.kind``, then the sets of ``set_instances`` in ``metadata``.
         """
         uri = transfer_uri(body)
         metadata = body.get("metadata")
-        if body.keys() != {"uri", "metadata"} or not isinstance(metadata, Mapping):
+        if body.keys() - {"set_instances"} != {"uri", "metadata"} or not isinstance(metadata, Mapping):
             raise MessageError(IMPORT_KEYS_ERROR)
-        return cls(owner, uri, dict(metadata))
+        # A key with null is refused: only a missing key checks nothing.
+        set_instances = check_set_instances(body["set_instances"]) if "set_instances" in body else None
+        return cls(owner, uri, dict(metadata), set_instances)
+
+
+@dataclass(frozen=True)
+class ExportSet(Message):
+    """The benchmark or trajectory set that a ``data_export`` request selects.
+
+    Values: ``kind`` is ``"benchmark"`` or ``"trajectory_set"`` (``EXPORT_SET_KINDS``); ``name`` is a non-empty
+    string naming that set. ``__post_init__`` checks both conditions and raises ``MessageError`` otherwise.
+
+    JSON keys:
+
+    - ``kind`` (string): ``"benchmark"`` or ``"trajectory_set"``.
+    - ``name`` (string): the non-empty name of the set.
+
+    Purpose: ``DataExportRequest`` holds it in ``set`` to export all items in one benchmark or trajectory set;
+    ``run_export`` reads it to build the store query.
+    """
+
+    kind: ExportSetKind
+    name: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, str) or self.kind not in EXPORT_SET_KINDS:
+            raise MessageError(EXPORT_SET_ERROR)
+        if not isinstance(self.name, str) or not self.name:
+            raise MessageError(EXPORT_SET_ERROR)
+
+    def to_json(self) -> dict[str, JsonValue]:
+        """Return the JSON object ``{"kind": self.kind, "name": self.name}``."""
+        return {"kind": self.kind, "name": self.name}
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        """Build an ``ExportSet`` from a JSON mapping with exact keys ``kind`` and ``name``.
+
+        Raises:
+            MessageError: ``value`` is not a mapping with exact keys ``kind`` and ``name`` in the domain of
+                ``ExportSet``.
+        """
+        if not isinstance(value, Mapping) or value.keys() != {"kind", "name"}:
+            raise MessageError(EXPORT_SET_ERROR)
+        raw_kind = value["kind"]
+        kind = next((set_kind for set_kind in EXPORT_SET_KINDS if set_kind == raw_kind), None)
+        if kind is None:
+            raise MessageError(EXPORT_SET_ERROR)
+        name = value["name"]
+        if not isinstance(name, str) or not name:
+            raise MessageError(EXPORT_SET_ERROR)
+        return cls(kind, name)
 
 
 @dataclass(frozen=True)
@@ -156,8 +278,16 @@ class DataExportRequest(Message):
     """The payload of a ``data_export`` item: an export of items of one owner to a tar.gz archive at a URI.
 
     The request body of ``POST /reef/namespaces/{owner}/data/exports`` is this object without ``owner``. A request
-    with ``ids`` has no ``kind`` and no ``scenario`` key. Without ``ids``, the export writes every item of the owner
-    that matches ``kind`` and ``scenario``.
+    with ``ids`` has no ``kind``, ``scenario``, or ``set`` key. A request with ``set`` has no ``ids``, ``kind``, or
+    ``scenario`` key. Without ``ids`` or ``set``, the export writes every item of the owner that matches ``kind`` and
+    ``scenario``.
+
+    Values: ``owner`` passes ``check_owner``; ``uri`` is a string containing ``"://"``; ``ids`` is None or 1 to
+    ``MAX_QUERY_LIMIT`` non-empty strings; ``kind`` is None or in ``ITEM_KINDS``; ``scenario`` is None or a string;
+    ``null_keys`` is a sorted tuple of distinct keys in ``EXPORT_OPTIONAL_KEYS`` whose fields are None; ``set`` is
+    None or an ``ExportSet``. ``ids`` excludes ``kind``, ``scenario``, and ``set`` (including in ``null_keys``).
+    ``set`` excludes ``ids``, ``kind``, and ``scenario`` (including in ``null_keys``). ``__post_init__`` checks all
+    conditions and raises ``MessageError`` otherwise.
 
     JSON keys:
 
@@ -166,10 +296,13 @@ class DataExportRequest(Message):
     - ``uri`` (string): where the archive goes, such as ``s3://bucket/key`` or ``file:///path``; it holds ``://``.
     - ``ids`` (list of string or null): the IDs of the items to write, 1 to ``MAX_QUERY_LIMIT`` non-empty IDs. Left
       out when null, except that a null that the request gave stays.
-    - ``kind`` (string or null): without ``ids``, write only the items of this kind, one of ``ITEM_KINDS``. Left out
-      when null, except that a null that the request gave stays.
-    - ``scenario`` (string or null): without ``ids``, write only the items that this scenario uses. Left out when
-      null, except that a null that the request gave stays.
+    - ``kind`` (string or null): without ``ids`` or ``set``, write only the items of this kind, one of
+      ``ITEM_KINDS``. Left out when null, except that a null that the request gave stays.
+    - ``scenario`` (string or null): without ``ids`` or ``set``, write only the items that this scenario uses. Left
+      out when null, except that a null that the request gave stays.
+    - ``set`` (object): without ``ids``, ``kind``, or ``scenario``, write only the items in this benchmark or
+      trajectory set, ``{"kind": "benchmark" | "trajectory_set", "name": "<non-empty name>"}`` (``ExportSet``). Left
+      out when absent; explicit null is rejected.
 
     Purpose: the data service's routes make it in ``start_transfer`` (``of_body``); the data service's ``DataExport``
     runs it, and the transfer status route (``transfer_json``) shows its body.
@@ -181,6 +314,8 @@ class DataExportRequest(Message):
     kind: ItemKind | None = None
     scenario: str | None = None
     null_keys: tuple[str, ...] = ()
+    # Placed after null_keys so 6-argument positional callers keep working.
+    set: ExportSet | None = None
 
     def __post_init__(self) -> None:
         # An owner is a name that ``check_owner`` takes, also for an item that code outside the data routes makes.
@@ -190,6 +325,8 @@ class DataExportRequest(Message):
             raise MessageError(str(error), key="owner") from error
         if not isinstance(self.uri, str) or "://" not in self.uri:
             raise MessageError(URI_ERROR)
+        if self.set is not None and not isinstance(self.set, ExportSet):
+            raise MessageError(EXPORT_SET_ERROR)
         if self.null_keys != tuple(sorted(set(self.null_keys))) or not set(self.null_keys) <= set(
             EXPORT_OPTIONAL_KEYS
         ):
@@ -201,6 +338,7 @@ class DataExportRequest(Message):
             or not all(isinstance(item_id, str) and item_id for item_id in self.ids)
             or self.kind is not None
             or self.scenario is not None
+            or self.set is not None
             or {"kind", "scenario"} & set(self.null_keys)
         ):
             raise MessageError(EXPORT_IDS_ERROR)
@@ -208,15 +346,25 @@ class DataExportRequest(Message):
             raise MessageError(EXPORT_KIND_ERROR)
         if self.scenario is not None and not isinstance(self.scenario, str):
             raise MessageError(EXPORT_SCENARIO_ERROR)
+        if self.set is not None and (
+            self.ids is not None or self.kind is not None or self.scenario is not None or bool(self.null_keys)
+        ):
+            raise MessageError(EXPORT_SET_CONFLICT_ERROR)
 
     def optional_values(self) -> dict[str, JsonValue]:
         """Each key of ``EXPORT_OPTIONAL_KEYS`` with its JSON value; None for a key that is missing or null."""
-        return {"ids": None if self.ids is None else list(self.ids), "kind": self.kind, "scenario": self.scenario}
+        return {
+            "ids": None if self.ids is None else list(self.ids),
+            "kind": self.kind,
+            "scenario": self.scenario,
+        }
 
     def to_json(self) -> dict[str, JsonValue]:
         optional = {
             key: value for key, value in self.optional_values().items() if value is not None or key in self.null_keys
         }
+        if self.set is not None:
+            optional["set"] = self.set.to_json()
         return {"owner": self.owner, "uri": self.uri, **optional}
 
     def body(self) -> dict[str, JsonValue]:
@@ -233,10 +381,10 @@ class DataExportRequest(Message):
 
         Raises:
             MessageError: ``body`` is not an export request as the class docstring defines it. The message names
-                the first check that fails: the ``uri``, the keys, ``ids``, ``kind``, then ``scenario``.
+                the first check that fails: the ``uri``, the keys, ``ids``, ``kind``, ``scenario``, then ``set``.
         """
         uri = transfer_uri(body)
-        if not body.keys() <= {"uri", *EXPORT_OPTIONAL_KEYS}:
+        if not body.keys() <= {"uri", *EXPORT_OPTIONAL_KEYS, "set"}:
             raise MessageError(EXPORT_KEYS_ERROR)
         listed = body.get("ids")
         ids: tuple[str, ...] | None = None
@@ -247,7 +395,7 @@ class DataExportRequest(Message):
                 not isinstance(listed, list)
                 or len(ids) != len(listed)
                 or not 1 <= len(ids) <= MAX_QUERY_LIMIT
-                or body.keys() & {"kind", "scenario"}
+                or body.keys() & {"kind", "scenario", "set"}
             ):
                 raise MessageError(EXPORT_IDS_ERROR)
         named_kind = body.get("kind")
@@ -257,8 +405,16 @@ class DataExportRequest(Message):
         scenario = body.get("scenario")
         if scenario is not None and not isinstance(scenario, str):
             raise MessageError(EXPORT_SCENARIO_ERROR)
+        export_set: ExportSet | None = None
+        if "set" in body:
+            if body.keys() & {"ids", "kind", "scenario"}:
+                raise MessageError(EXPORT_SET_CONFLICT_ERROR)
+            raw_set = body["set"]
+            if not isinstance(raw_set, Mapping):
+                raise MessageError(EXPORT_SET_ERROR)
+            export_set = ExportSet.from_json(raw_set)
         null_keys = tuple(key for key in EXPORT_OPTIONAL_KEYS if key in body and body[key] is None)
-        return cls(owner, uri, ids, kind, scenario, null_keys)
+        return cls(owner, uri, ids=ids, kind=kind, scenario=scenario, null_keys=null_keys, set=export_set)
 
 
 @dataclass(frozen=True)
@@ -370,7 +526,7 @@ DATA_IMPORT_KIND_CONTRACT = WorkKind(
 #: A ``data_export`` item. Its ``scenario`` field holds the owner, not a scenario.
 DATA_EXPORT_KIND_CONTRACT = WorkKind(
     DATA_EXPORT_KIND,
-    "Write items of one owner, by ID or by kind and scenario, to a tar.gz archive at a URI.",
+    "Write items of one owner, by ID, by set, or by kind and scenario, to a tar.gz archive at a URI.",
     DataExportRequest,
     ExportResult,
     EmptyMessage,
@@ -386,8 +542,7 @@ DATA_CONTRACT = QueueContract(
 #: A ``data_sync`` item; its result is ``{}``.
 DATA_SYNC_KIND_CONTRACT = WorkKind(
     DATA_SYNC_KIND,
-    "Sync the item's scenario, when it is loaded and has the owner, with the owner's items: wake its trainers, "
-    "whose record selections read the new and changed items.",
+    "Sync the item's scenario, when it is loaded and has the owner, with the owner's items, and wake its trainers.",
     DataSyncRequest,
     EmptyMessage,
     EmptyMessage,
@@ -403,12 +558,14 @@ DATA_SYNC_CONTRACT = QueueContract(
 
 
 def check_owner(owner: object) -> str:
-    """Return ``owner`` if it is a valid owner: a non-empty string without ``/``, other than ``.`` and ``..``.
+    """Return ``owner`` if it is a valid owner: a non-empty string without ``/`` or NUL, other than ``.`` and ``..``.
 
     These are the rules of a scenario name. Raise ``ValueError`` otherwise.
     """
     if not isinstance(owner, str) or not owner or "/" in owner or owner in (".", ".."):
         raise ValueError(f"owner must be a non-empty name without '/', got {owner!r}")
+    if "\0" in owner:
+        raise ValueError(f"owner must not contain a NUL character, got {owner!r}")
     return owner
 
 
@@ -425,7 +582,10 @@ __all__ = [
     "DATA_SYNC_KIND",
     "DATA_SYNC_KIND_CONTRACT",
     "DATA_SYNC_QUEUE",
+    "EXPORT_SET_KINDS",
     "IMPORT_ITEM_KINDS",
+    "IMPORT_SET_KEYS",
+    "INSTANCE_ID_PATTERN",
     "ITEM_KINDS",
     "MAX_QUERY_LIMIT",
     "OWNER_SCOPED_KINDS",
@@ -434,7 +594,10 @@ __all__ = [
     "DataImportRequest",
     "DataSyncRequest",
     "ExportResult",
+    "ExportSet",
+    "ExportSetKind",
     "ItemCount",
     "ItemKind",
     "check_owner",
+    "check_set_instances",
 ]

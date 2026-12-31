@@ -1,16 +1,21 @@
 Data Service REST APIs
 ======================
 
-In a split deployment, Control can submit training jobs, evaluation rollouts
-and sample generation requests to Data. Each service has its own REST
-contract on the same Data server. Workers call Data to collect and report
-work. Control can also append and read records synchronously.
+This API is internal. The services of one split Reef deployment use it to
+exchange work, so that they need no direct access to the work queues in SQL.
+Read this page if you operate such a deployment or change its services.
+Applications and agents use the public `HTTP API <../http-api.rst>`__ instead.
 
-The following paths are relative to ``/internal/v1``. Each link opens the
-OpenAPI file for that resource. Keep `common definitions <runtime/common.yaml>`__
-and the `message schemas <messages.schema.json>`__ alongside the files when
-resolving references. The `training walkthrough <runtime-training.rst>`__
-shows complete requests and responses from a running server.
+Control submits training jobs, evaluation rollouts and other requests to Data. Workers call Data to collect and report work. Control can
+also append and read records synchronously. The API is optional: by default,
+each service uses the shared SQL store directly.
+
+Each resource has its own REST contract on the same Data server. The following
+paths are relative to ``/internal/v1``. Each link opens the OpenAPI file for
+that resource. Keep `common definitions <runtime/common.yaml>`__ and the
+`message schemas <messages.schema.json>`__ alongside the files when resolving
+references. The `training walkthrough <runtime-training.rst>`__ shows complete
+requests and responses from a server.
 
 .. list-table::
    :header-rows: 1
@@ -30,9 +35,6 @@ shows complete requests and responses from a running server.
    * - `Evaluations <runtime/evaluations.yaml>`__
      - ``/evaluations``
      - Submit a template or rollout. Read one ``/{rollout_id}`` or page ``/{evaluation_id}/results?scenario=demo``.
-   * - `Samples <runtime/samples.yaml>`__
-     - ``/samples/generations``
-     - Select ``make_samples``, ``generate_tasks`` or ``record_selection``. Read ``/{generation_id}/results``.
    * - `Records <runtime/records.yaml>`__
      - ``/records``
      - Append and read by record ID or list a scenario's retained records.
@@ -41,13 +43,14 @@ shows complete requests and responses from a running server.
      - Control selects a model through ``/serving/request``. Inference publishes routes with an ownership claim.
    * - `Transfers <runtime/data-transfers.yaml>`__ and `syncs <runtime/data-syncs.yaml>`__
      - ``/data/transfers`` and ``/data/syncs``
-     - Imports and exports belong to a data owner. An export's optional scenario filter can differ from the owner.
+     - Import, export or copy data. Imports and exports belong to a data owner. An export's optional scenario filter can differ from the owner.
    * - `Harness imports <runtime/harness-imports.yaml>`__ and `scenario deletions <runtime/scenario-deletions.yaml>`__
      - ``/harness/imports`` and ``/scenarios/deletions``
      - Look up a harness import or a scenario cleanup by ID.
    * - `Recipe rounds <runtime/recipe-rounds.yaml>`__
      - ``/recipes/rounds``
      - Control queues each attempt of each round of a recipe run; Evaluation claims it and runs it as a Harbor trial.
+       The operation ``run_isolated`` is for a worker with a sandbox of its own for each round.
 
 Where the code lives
 --------------------
@@ -80,10 +83,12 @@ direct SQL operation. The single-process server rejects queue HTTP settings.
 2. On ``reef serve --service data``, set ``REEF_QUEUE_TOKENS`` to a JSON object
    mapping roles to their secrets. For example, a test deployment might use
    ``{"control":"<control-secret>","training":"<training-secret>"}`` with the
-   placeholders replaced. Start Data first. Its own workers use local SQL.
+   placeholders replaced. The roles are ``control``, ``inference``, ``training``,
+   ``evaluation``, ``data`` and ``harness``. Data does not start with another
+   role in this object. Start Data first. Its own workers use local SQL.
 3. On each client, set ``REEF_QUEUE_URL`` to Data's origin, such as
    ``http://127.0.0.1:8901``, and ``REEF_QUEUE_TOKEN`` to that role's value.
-   The client roles are ``control``, ``samples``, ``training``, ``evaluation``,
+   The client roles are ``control``, ``training``, ``evaluation``,
    ``inference`` and ``harness``. Keep lease and attempt settings consistent.
    A client that cannot reach Data reports the failure. It never retries a
    remote write against a local queue.
@@ -115,6 +120,29 @@ Use a new check ID and new keys for a new run.
    curl --fail-with-body -sS "$checks/check-1/results" \
      -H "Authorization: Bearer $CONTROL_SECRET" -H "X-Reef-Deployment: $REEF_QUEUE_DEPLOYMENT" \
      | jq '{check_id,status,result}'
+
+Read the backlog of a queue
+---------------------------
+
+An autoscaler can choose its number of workers from the open work of a collection. Send ``POST`` to the collection's
+``/backlog`` with ``{}``, or with ``{"operations": [...]}`` to count these operations only (``backends`` have the same
+names here). The credential's role must be one that can read the collection.
+
+.. code-block:: bash
+
+   curl --fail-with-body -sS "$REEF_QUEUE_URL/internal/v1/evaluations/backlog" \
+     -H "Authorization: Bearer $EVALUATION_SECRET" -H "X-Reef-Deployment: $REEF_QUEUE_DEPLOYMENT" \
+     -H "Idempotency-Key: $(uuidgen)" -H 'Content-Type: application/json' --data-binary '{}'
+
+The answer counts every scenario, for example
+``{"ready": 3, "waiting": 1, "held": 2, "oldest_ready_age_seconds": 12.5}``:
+
+- ``ready``: a worker can take each of these items now.
+- ``waiting``: queued items whose ``available_at`` is later, or that follow an open item with their ordering key.
+- ``held``: items that a worker has.
+- ``oldest_ready_age_seconds``: how long the oldest ready item has been available, or null without a ready item.
+
+``ready + held`` is the number of worker slots that have work now. The data service's clock decides what is ready.
 
 How work completes
 ------------------
@@ -157,6 +185,23 @@ How work completes
    Data logs its sequence, omits that resource from the response and returns
    ``has_more: true``. Continue until ``has_more`` is false, even on an empty page.
 
+Message fields
+--------------
+
+A submission holds the fields of one work message beside its resource fields,
+such as ``job_id`` and ``ordering_key``. The `service reference <../services.rst>`__
+describes the fields of each payload, result and progress entry. The
+`message schemas <messages.schema.json>`__ give the same fields as JSON Schema.
+
+Data accepts only the form that Reef itself writes:
+
+* Send each required field, with ``null`` when it is nullable and has no value.
+  Only a training job can omit its nullable fields.
+* Omit an optional field that has no value, unless its schema allows ``null``.
+* Do not send unknown fields.
+
+Another form returns HTTP 422. This also applies to a ``result``.
+
 Records
 -------
 
@@ -184,9 +229,9 @@ the write for seven days. Reuse the key and body after a lost reply.
 Changing the body under that key returns HTTP 409. Reads and empty polls
 reserve no keys. Records use the separate identity rules above.
 
-The SQL upgrade adds ``work_item.submission_mode``, ``work_item.cancelled``, ``work_request`` and
-``work_signing_key`` even when HTTP is disabled. Existing work is treated as
-appended, so a later coalescing request can create a separate queued item.
+The SQL upgrade adds ``work_item.submission_mode``, ``work_item.cancelled``,
+``work_item.queue_sequence``, ``work_request`` and ``work_signing_key`` even when
+HTTP is disabled. Existing work is treated as appended, so a later coalescing request can create a separate queued item.
 Earlier failures retain their prior classification because their cause cannot be inferred from error text.
 Protect the store and its backups because they contain private inputs and
 the signing key. Drain workers before changing transport across a deployment.
@@ -198,6 +243,5 @@ artifacts, scenario state and internal record consumption and change tracking.
 The SQL scheduler remains in place. No Temporal installation is required.
 
 `RFC #2123 <https://github.com/Human-Agent-Society/reef/issues/2123>`__ tracks
-the design review. The `original proposal <proposal.rst>`__ covers a wider
-storage boundary and an earlier generic task format. Use the contracts
-linked above when calling the running server.
+a wider design, with shared metadata behind the same API. The server does not
+implement that design.

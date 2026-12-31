@@ -8,8 +8,8 @@ serve the checkpoints instead: they load each snapshot's adapter, which
 ``reef.integration.tinker.weights.TinkerSamplerWeights`` downloads from the manifest's
 sampler path.
 
-``service_settings`` and ``settings_values`` are shared with Spindle's full-parameter deployment
-(``reef.train.spindle_backend.launch``).
+``service_settings``, ``settings_values`` and ``TinkerServiceDeployment`` are shared with Spindle's
+full-parameter deployment (``reef.train.spindle_backend.launch``).
 """
 
 from __future__ import annotations
@@ -40,17 +40,52 @@ def service_settings[T: TinkerServiceSettings](options: Mapping[str, Any], confi
         raise DeployConfigError(f"training.options: {exc}") from exc
 
 
-def tinker_settings(options: Mapping[str, Any]) -> TinkerSettings:
-    """Parse ``training.options`` into the Tinker settings."""
-    return service_settings(options, TinkerSettings)
-
-
 def settings_values(config: Mapping[str, Any]) -> dict[str, Any]:
     """The settings fields of a parsed component config: every key but ``type``."""
     return {key: value for key, value in config.items() if key != "type"}
 
 
-class TinkerDeployment(InProcessTrainingDeployment):
+class TinkerServiceDeployment[T: TinkerServiceSettings](InProcessTrainingDeployment):
+    """A deployment that trains on a Tinker-compatible service in the Reef server and serves through its sampler.
+
+    Values: the class attributes describe the service. ``service_name`` names it in errors. ``settings_type`` is the
+    class of its ``training.options``. ``parameterization`` is the sampler's ``parameterization`` value, or None to
+    leave the key out of the sampler's configuration.
+    Purpose: ``TinkerDeployment`` and ``SpindleFullDeployment`` subclass it; the deployment assembly calls ``prepare``
+    and ``trainer_serving_config``.
+    """
+
+    service_name: str
+    settings_type: type[T]
+    parameterization: str | None = None
+
+    def service_settings(self, settings: Mapping[str, Any]) -> T:
+        """Parse the deployment's ``training.options`` into ``settings_type``."""
+        return service_settings(settings["training_backend_options"], self.settings_type)
+
+    def prepare(self, config: dict[str, Any], settings: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
+        """Raise ``DeployConfigError`` when the API key's environment variable is unset or blank."""
+        service = self.service_settings(settings)
+        if not os.environ.get(service.api_key_env, "").strip():
+            raise DeployConfigError(f"{self.service_name} requires the environment variable {service.api_key_env}")
+        return super().prepare(config, settings)
+
+    def trainer_serving_config(self, settings: Mapping[str, Any]) -> dict[str, Any]:
+        """The service's sampler, which serves each snapshot with the training settings' key and project."""
+        service = self.service_settings(settings)
+        serving: dict[str, Any] = {
+            "type": "tinker",
+            "api_key_env": service.api_key_env,
+            "project_id": service.project_id,
+            "base_url": service.base_url,
+            "timeout_s": service.inference_timeout_s,
+        }
+        if self.parameterization is not None:
+            serving["parameterization"] = self.parameterization
+        return serving
+
+
+class TinkerDeployment(TinkerServiceDeployment[TinkerSettings]):
     """Train with Tinker in the Reef server; serve through Tinker's sampler unless the inference section says otherwise.
 
     Each scenario trains a LoRA of the model that it names, so the deployment may name no model.
@@ -60,27 +95,12 @@ class TinkerDeployment(InProcessTrainingDeployment):
     requires_local_model = False
     trains_scenario_models = True
     default_serving = "trainer"
-
-    def prepare(self, config: dict[str, Any], settings: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
-        tinker = tinker_settings(settings["training_backend_options"])
-        if not os.environ.get(tinker.api_key_env, "").strip():
-            raise DeployConfigError(f"Tinker requires the environment variable {tinker.api_key_env}")
-        return super().prepare(config, settings)
-
-    def trainer_serving_config(self, settings: Mapping[str, Any]) -> dict[str, Any]:
-        """Tinker's sampler, which serves each snapshot's manifest with the training settings' key and project."""
-        tinker = tinker_settings(settings["training_backend_options"])
-        return {
-            "type": "tinker",
-            "api_key_env": tinker.api_key_env,
-            "project_id": tinker.project_id,
-            "base_url": tinker.base_url,
-            "timeout_s": tinker.inference_timeout_s,
-        }
+    service_name = "Tinker"
+    settings_type = TinkerSettings
 
     def engine_weights(self, settings: Mapping[str, Any]) -> EngineWeights:
         """Each snapshot's adapter at its sampler path, downloaded into ``state_dir/sampler-weights``."""
-        tinker = tinker_settings(settings["training_backend_options"])
+        tinker = self.service_settings(settings)
         return EngineWeights(
             ArtifactFormat("adapter", tinker.lora_rank, ("all",)),
             {

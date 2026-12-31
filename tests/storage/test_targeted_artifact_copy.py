@@ -1,7 +1,6 @@
 """Tests for targeted artifact copy requests and full repair pass compatibility."""
 
-import contextlib
-from collections.abc import Iterator
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -9,7 +8,7 @@ import pytest
 
 from reef.core.work.data import ARTIFACT_COPY_KIND, ArtifactCopyRequest, check_owner
 from reef.core.work.queue import WorkItem
-from reef.data.worker import ArtifactCopy, copy_scenario_artifacts
+from reef.data.worker import ArtifactCopy
 from reef.protocol.base import MessageError
 from reef.storage.data.artifact_items import artifact_copy_key, request_artifact_copy
 
@@ -54,7 +53,7 @@ def test_request_artifact_copy_uses_distinct_serial_keys_for_targeted_ids() -> N
     assert payloads[2] == {"artifact_ids": ["a2"]}
 
 
-def test_copy_scenario_artifacts_filters_before_read_many() -> None:
+def test_copy_scenario_artifacts_filters_before_read_many(idle_dispatcher, monkeypatch) -> None:
     rows = [
         {"artifact_id": "a1", "component": "model"},
         {"artifact_id": "a2", "component": "model"},
@@ -82,41 +81,29 @@ def test_copy_scenario_artifacts_filters_before_read_many() -> None:
         components = SimpleNamespace(single=True, components={"model": SimpleNamespace(kind="model")})
         repository = SimpleNamespace(snapshot_uri=lambda ref: f"file:///{ref}/")
 
-        def artifacts(self) -> list[dict]:
-            return rows
+        artifact_catalog = SimpleNamespace(artifacts=lambda: rows)
 
         def resolve_artifact(self, artifact_id: str, component: str):
             return None, SimpleNamespace(ref=artifact_id)
 
-    data_store = Store()
-
-    class Dispatcher:
-        record_storage = SimpleNamespace(read_settings=lambda scenario: SimpleNamespace(owner="owner"))
-        live = SimpleNamespace(options={}, training_facts=None, harness_facts=None)
-        queue = None
-        data_store_ref = data_store
-
-        @contextlib.contextmanager
-        def locked_scenario(self, scenario: str) -> Iterator[Current]:
-            yield Current()
-
-    dispatcher = Dispatcher()
-    dispatcher.data_store = data_store  # type: ignore[attr-defined]
+    dispatcher = idle_dispatcher
+    job = ArtifactCopy(dispatcher.lifecycle.access, replace(dispatcher.data, store=Store()), None)
+    monkeypatch.setattr(dispatcher.storage, "read_settings", lambda scenario: SimpleNamespace(owner="owner"))
+    monkeypatch.setattr(dispatcher.lifecycle.registry, "require", lambda scenario: Current())
 
     # Targeted copy reads and creates only a2.
-    assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("a2",)) == 1  # type: ignore[arg-type]
+    assert job.copy("scen", artifact_ids=("a2",)) == 1
     assert read_calls == [["scen/a2"]]
     assert created_ids == ["scen/a2"]
 
     # Missing target ID exits before calling read_many.
     read_calls.clear()
     created_ids.clear()
-    assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("missing",)) == 0  # type: ignore[arg-type]
+    assert job.copy("scen", artifact_ids=("missing",)) == 0
     assert read_calls == []
     assert created_ids == []
 
     # Legacy empty payload runs full repair pass through ArtifactCopy.run.
-    job = ArtifactCopy(dispatcher)  # type: ignore[arg-type]
     item = WorkItem(
         "data", "c:1", "scen", ARTIFACT_COPY_KIND, {}, state="running", worker_id="w", lease_expires_at=10.0
     )
@@ -124,15 +111,11 @@ def test_copy_scenario_artifacts_filters_before_read_many() -> None:
     assert read_calls == [["scen/a1", "scen/a2", "scen/a3"]]
     assert created_ids == ["scen/a1", "scen/a2", "scen/a3"]
     # Second copy where create reports inserted=False must count 0 newly stored items.
-    assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("a2",)) == 0  # type: ignore[arg-type]
+    assert job.copy("scen", artifact_ids=("a2",)) == 0
 
 
-def test_artifact_copy_request_normalizes_duplicates_and_http_admission_key() -> None:
+def test_artifact_copy_key_names_its_artifacts_in_an_http_request() -> None:
     from reef.data.tasks import submit_task
-
-    req = ArtifactCopyRequest(("a1", "a2", "a1"))
-    assert req.artifact_ids == ("a1", "a2")
-    assert ArtifactCopyRequest.from_json(req.to_json()) == req
 
     captured: list[tuple[str, str, str, str, dict]] = []
 

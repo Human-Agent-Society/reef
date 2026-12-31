@@ -18,7 +18,7 @@ from reef.artifact.artifact import REPOSITORY_FILES, Artifact, ArtifactValidator
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.sources import SourceFiles
 from reef.core.artifact_selection import validate_component_name
-from reef.core.evaluation import ARTIFACT_KINDS, ArtifactKind
+from reef.core.evaluation.policy import ARTIFACT_KINDS, ArtifactKind
 
 #: The kinds of a component that the inference runtime loads.
 WEIGHT_KINDS: tuple[ArtifactKind, ...] = ("model", "model_adapter")
@@ -82,7 +82,7 @@ class ArtifactLayout(ABC):
     a copy of the files (RFC #980). It returns the unpublished artifact in ``directory``, with the ID
     ``artifact_id`` or a new one (``Artifact.local``).
 
-    Purpose: a recipe binds it on ``ComponentSpec.layout``. The committer stores an import with it, and the
+    Purpose: a deployment binds it on ``ComponentSpec.layout``. The committer stores an import with it, and the
     scenario factory stores the artifact item that a new scenario starts from.
     """
 
@@ -258,7 +258,7 @@ class ComponentChecks(ABC):
 
     Purpose: the job worker of the training service (``reef.train.service.worker.TrainingJobWorker``) checks each
     checkpoint with it before it stores the checkpoint. ``reef.control.scenario.live_objects.DeploymentChecks`` gives the checks
-    that a recipe declares.
+    of the deployment's components.
     """
 
     @abstractmethod

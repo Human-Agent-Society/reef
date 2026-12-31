@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import logging
@@ -11,6 +10,7 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from dataclasses import replace
 from pathlib import Path
 
 from reef.artifact.artifact import Artifact
@@ -41,7 +41,8 @@ from reef.core.work.inference import (
 )
 from reef.core.work.queue import WorkItem
 from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
-from reef.inference.contracts import InferenceOwnerLostError, InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
+from reef.inference.lifecycle import RuntimeLifecycle
 from reef.inference.startup import (
     STARTUP_FAILED_PREFIX,
     RequestingAttempt,
@@ -53,9 +54,11 @@ from reef.inference.startup import (
     serving_work,
     stopping,
 )
+from reef.inference.types import InferenceOwnerLostError
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.store import Coordination
-from reef.storage.coordination.work_queue import LeaseExtender, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_leases import LeaseExtender
+from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
 #: How often held serving work looks whether a newer request replaced it.
@@ -65,25 +68,102 @@ REPLACED_CHECK_SECONDS = 2.0
 class ServingLease(LeaseExtender):
     """Renew one inference owner's work lease and stop its runtime after lease loss.
 
-    ``runtime`` is the owner's runtime. ``stopped`` stops its serving worker.
-    Only an inference-owner item is accepted. A lost lease ends ownership permanently for this runtime instance.
-    Engine calls already in progress must still return before their thread can stop.
+    ``lifecycle`` holds the runtime and its current owner sequence. ``stopped`` stops its serving worker.
+    The runtime lifecycle holds the engine state. Only inference-owner work is accepted.
+    An open in progress stops renewal when the worker drains. Otherwise the claim renews through
+    shutdown. Losing it closes admission even before the runtime opens.
     """
 
     def __init__(
-        self, queue: WorkQueue, item: WorkItem, worker_id: str, runtime: InferenceRuntime, stopped: threading.Event
+        self, queue: WorkQueue, item: WorkItem, worker_id: str, lifecycle: RuntimeLifecycle, stopped: threading.Event
     ) -> None:
         if item.queue != INFERENCE_OWNER_QUEUE or item.kind != INFERENCE_OWNER_QUEUE:
             raise ValueError("a serving lease needs inference ownership work")
         super().__init__(queue, item, worker_id)
-        self.runtime = runtime
+        self.lifecycle = lifecycle
         self.stopped = stopped
+
+    @classmethod
+    def acquire(
+        cls, queue: WorkQueue, worker_id: str, lifecycle: RuntimeLifecycle, stopped: threading.Event
+    ) -> ServingLease | None:
+        """Start renewal of the shared inference claim, or return None while another worker holds it."""
+        queue.request(
+            INFERENCE_OWNER_QUEUE, "inference", INFERENCE_OWNER_QUEUE, INFERENCE_OWNER_QUEUE, EmptyMessage().to_json()
+        )
+        item = queue.take(INFERENCE_OWNER_QUEUE, worker_id, [INFERENCE_OWNER_QUEUE])
+        if item is None:
+            return None
+        queue.start(INFERENCE_OWNER_QUEUE, item.id, worker_id, claim=item)
+        owner = cls(queue, item, worker_id, lifecycle, stopped)
+        owner.__enter__()
+        logger.info("inference worker %s holds runtime ownership", worker_id)
+        return owner
+
+    def open_runtime(self) -> None:
+        """Open once across serving slots. A partial open can be retried until ownership ends."""
+        started = time.monotonic()
+        opened = self.lifecycle.open(self.item.changed_sequence, self.stopped, self.lease_lost)
+        if self.stopped.is_set() or self.lease_lost.is_set():
+            raise WorkLeaseLostError("inference ownership ended during runtime startup")
+        if opened:
+            logger.info("opened the inference runtime in %.1f s", time.monotonic() - started)
+
+    def fence(self) -> None:
+        """Stop renewal and shut down when the receiver has accepted a newer owner."""
+        self.stopped.set()
+        self.stop()
+        if self.lease_lost.is_set():
+            return
+        self.lease_lost.set()
+        try:
+            self.lifecycle.shutdown_lease(self.item.changed_sequence, self.stopped, self.lease_lost)
+        except Exception:
+            logger.exception("cleanup of the superseded inference owner failed")
+
+    def release(self) -> None:
+        """Renew through shutdown and finish only after cleanup succeeds.
+
+        The service group discards stopped workers. Retry a failed engine close once here while
+        renewal is active. If both attempts fail, leave the claim unfinished and stop renewal.
+        A later explicit stop must validate that claim before renewing it during cleanup.
+        """
+        renewal: LeaseExtender = self
+        if (
+            self.done.is_set()
+            and self.lifecycle.needs_shutdown(self.item.changed_sequence)
+            and not self.lease_lost.is_set()
+        ):
+            try:
+                self.queue.extend_lease(self.item.queue, self.item.id, self.worker_id, claim=self.item)
+            except WorkLeaseLostError:
+                self.lease_lost.set()
+            else:
+                renewal = LeaseExtender(self.queue, self.item, self.worker_id)
+                renewal.__enter__()
+        try:
+            try:
+                self.lifecycle.shutdown_lease(self.item.changed_sequence, self.stopped, self.lease_lost)
+            except Exception:
+                logger.warning("retrying shutdown of inference worker %s", self.worker_id, exc_info=True)
+                self.lifecycle.shutdown_lease(self.item.changed_sequence, self.stopped, self.lease_lost)
+        finally:
+            renewal.stop()
+        self.lease_lost.set()
+        try:
+            self.queue.finish(
+                INFERENCE_OWNER_QUEUE, self.item.id, self.worker_id, EmptyMessage().to_json(), claim=self.item
+            )
+        except WorkLeaseLostError:
+            logger.info("inference worker %s no longer holds the claim after cleanup", self.worker_id)
+            return
+        logger.info("inference worker %s released runtime ownership", self.worker_id)
 
     def run(self) -> None:
         super().run()
         if self.lease_lost.is_set():
             self.stopped.set()
-            self.runtime.shutdown()
+            self.lifecycle.shutdown_lease(self.item.changed_sequence, self.stopped, self.lease_lost)
 
 
 class QueueStartupReporter(StartupReporter):
@@ -101,8 +181,10 @@ class QueueStartupReporter(StartupReporter):
         self.lock = threading.Lock()
 
     def add(self, report: StartupReport) -> None:
+        """Store ``report`` with the queue's time, because the startup status compares it with the item's times."""
         with self.lock:
             try:
+                report = replace(report, at=self.queue.current_time())
                 if self.number is None:
                     current = self.queue.read(self.item.queue, self.item.id)
                     if (
@@ -140,8 +222,7 @@ class ServingWorker(QueueWorker):
     a URL that the runtime does not serve (``InferenceRuntime.handler_for``), such as one of a stopped stack, goes
     before the runtime opens. The owner offers the other routes to the runtime after it opens
     (``InferenceRuntime.adopt``). ``owner`` is None before ownership. ``recovered`` becomes true after the
-    recovery. ``open_attempted`` becomes true before the first call that opens the runtime, and ``opened`` after a
-    call that opened it: ``stop`` also shuts down a runtime that opened in part. ``release_due`` is whether a
+    recovery. The lease owns runtime startup and shutdown. ``release_due`` is whether a
     serving work ran since the runtime last released what no route uses
     (``InferenceRuntime.release_unreferenced_artifacts``). ``activated`` maps each scenario to the artifact that
     this worker activated for it last, until the worker stops the endpoint that serves that artifact for the scenario.
@@ -173,19 +254,17 @@ class ServingWorker(QueueWorker):
         self.live = live
         self.backends = backends
         self.routes = coordination.served_models
+        self.requests = coordination.serving_requests
         self.local_artifact_dir = local_artifact_dir
         self.stop_delay_seconds = CACHE_SECONDS + (300.0 if runtime is None else runtime.inference_timeout_s)
-        self.open_attempted = False
-        self.opened = False
-        # Slots open the runtime once.
-        self.open_lock = threading.Lock()
         self.owner: ServingLease | None = None
         self.recovered = False
         self.release_due = False
+        self.next_requeue_at = 0.0
         self.activated: dict[str, str] = {}
         # The last start of each candidate, by scenario and serve_artifact payload: when it began, and its result.
         # Other serving work clears it, because a later start can give another endpoint.
-        self.candidate_starts: dict[tuple[str, str], tuple[float, ServeArtifactResult]] = {}
+        self.candidate_starts: dict[tuple[str, str], tuple[int, ServeArtifactResult]] = {}
         # Retirement waits for serving work to commit its routes.
         self.serving_work_changed = threading.Condition()
         self.starting_items: set[int] = set()
@@ -194,25 +273,20 @@ class ServingWorker(QueueWorker):
         self.endpoints_served_during_retirement: set[tuple[str, str]] = set()
         # Engines can read selected files after startup. Keep local views alive until this worker stops.
         self.repositories: dict[str, Repository] = {}
-        self.repositories_lock = threading.Lock()
+        # One lock for each scenario, which its open holds while it fetches from the artifact store.
+        self.repository_locks: dict[str, threading.Lock] = {}
+
+    def begin_stop(self) -> None:
+        """Prevent new work and stop extending a stalled startup before waiting for worker threads."""
+        super().begin_stop()
+        owner = self.owner
+        if owner is not None and owner.lifecycle.opening.is_set():
+            owner.done.set()
 
     def stop(self) -> None:
         super().stop()
         if self.owner is not None:
-            try:
-                if not self.owner.lease_lost.is_set() and self.open_attempted:
-                    self.owner.runtime.shutdown()
-            finally:
-                self.owner.stop()
-            with contextlib.suppress(WorkLeaseLostError):
-                self.queue.finish(
-                    INFERENCE_OWNER_QUEUE,
-                    self.owner.item.id,
-                    self.worker_id,
-                    EmptyMessage().to_json(),
-                    claim=self.owner.item,
-                )
-            logger.info("inference worker %s released runtime ownership", self.worker_id)
+            self.owner.release()
             self.owner = None
         self.repositories.clear()
 
@@ -220,36 +294,28 @@ class ServingWorker(QueueWorker):
         if self.stopped.is_set():
             return False
         if self.owner is None:
-            runtime = self.live.runtime
-            if runtime is None or not runtime.serves_requests:
+            lifecycle = self.live.runtime_lifecycle
+            if lifecycle is None or not lifecycle.runtime.serves_requests:
                 return False
-            self.requeue_expired()
-            self.queue.request(
-                INFERENCE_OWNER_QUEUE,
-                "inference",
-                INFERENCE_OWNER_QUEUE,
-                INFERENCE_OWNER_QUEUE,
-                EmptyMessage().to_json(),
-            )
-            item = self.queue.take(INFERENCE_OWNER_QUEUE, self.worker_id, [INFERENCE_OWNER_QUEUE])
-            if item is None:
-                return False
-            self.queue.start(INFERENCE_OWNER_QUEUE, item.id, self.worker_id, claim=item)
-            self.owner = ServingLease(self.queue, item, self.worker_id, runtime, self.stopped)
-            self.owner.__enter__()
-            logger.info("inference worker %s holds runtime ownership", self.worker_id)
-        if self.owner.lease_lost.is_set():
+            now_monotonic = time.monotonic()
+            if now_monotonic >= self.next_requeue_at:
+                self.requeue_expired()
+                self.next_requeue_at = now_monotonic + 5.0
+            self.owner = ServingLease.acquire(self.queue, self.worker_id, lifecycle, self.stopped)
+        if self.owner is None or self.owner.lease_lost.is_set():
             return False
         if not self.recovered:
             previous = tuple(self.routes.all_served())
             # Routes at another URL go before the open.
-            own = tuple(served for served in previous if self.owner.runtime.handler_for(served.url) is not None)
+            own = tuple(
+                served for served in previous if self.owner.lifecycle.runtime.handler_for(served.url) is not None
+            )
             if len(own) < len(previous):
-                self.routes.recover_completed(
+                self.requests.recover_completed(
                     self.owner.item, self.worker_id, stop_delay_seconds=self.stop_delay_seconds, kept=own
                 )
             kept = self.adopted(own) if previous else ()
-            self.routes.recover_completed(
+            self.requests.recover_completed(
                 self.owner.item, self.worker_id, stop_delay_seconds=self.stop_delay_seconds, kept=kept
             )
             self.recovered = True
@@ -258,18 +324,41 @@ class ServingWorker(QueueWorker):
                 len(kept),
                 len(previous),
             )
-        for stop in self.routes.due_stops(time.time()):
-            identifier = hashlib.sha256(json.dumps(stop.to_json(), sort_keys=True).encode()).hexdigest()
-            # Every stop has the scenario "serving" and the serial key "serving": the stops run one at a time.
-            self.queue.append(
+        due_stops = self.routes.due_stops(self.queue.current_time())
+        if due_stops:
+            candidates = [
+                (f"stop:{hashlib.sha256(json.dumps(stop.to_json(), sort_keys=True).encode()).hexdigest()}", stop)
+                for stop in due_stops
+            ]
+            existing = {
+                item.id: item
+                for item in self.queue.read_items(SERVING_QUEUE, [item_id for item_id, _ in candidates], payload=False)
+            }
+            new_stops = [
                 STOP_SERVING_KIND_CONTRACT.new_work(
-                    SERVING_QUEUE, f"stop:{identifier}", "serving", STOP_SERVING_KIND, stop, serial_key=SERVING_QUEUE
+                    SERVING_QUEUE, item_id, "serving", STOP_SERVING_KIND, stop, serial_key=SERVING_QUEUE
                 )
-            )
-        # With one serving slot, each work ran to its end in this thread, so none runs now.
-        if self.release_due and self.opened and self.owner.runtime.serving_slots == 1:
-            self.release_unreferenced(self.owner.runtime)
+                for item_id, stop in candidates
+                if item_id not in existing
+            ]
+            if new_stops:
+                self.queue.append_many(new_stops)
+        # Release only when no serving work is in flight, so every completed route is committed first.
+        if (
+            self.release_due
+            and self.owner.lifecycle.running(self.owner.item.changed_sequence)
+            and not self.has_running_work()
+        ):
+            self.release_unreferenced(self.owner.lifecycle.runtime)
         return super().run_once()
+
+    def has_running_work(self) -> bool:
+        """Whether any multi-slot item thread is still running or committing its result."""
+        if self.slots == 1:
+            return False
+        with self._item_threads_lock:
+            self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
+            return bool(self.item_threads)
 
     def release_unreferenced(self, runtime: InferenceRuntime) -> None:
         """Make the owner's runtime release what a serving work loaded and did not publish, because the work failed
@@ -284,24 +373,14 @@ class ServingWorker(QueueWorker):
             raise self.receiver_ownership_lost() from exc
         self.release_due = False
 
-    def open_runtime(self, runtime: InferenceRuntime) -> None:
-        started = time.monotonic()
-        if self.owner is None or self.owner.lease_lost.is_set():
-            raise WorkLeaseLostError("the serving worker has no runtime ownership")
-        runtime.set_owner_sequence(self.owner.item.changed_sequence)
-        self.open_attempted = True
-        runtime.open()
-        self.opened = True
-        logger.info("opened the inference runtime in %.1f s", time.monotonic() - started)
-
     def adopted(self, previous: tuple[ServedArtifact, ...]) -> tuple[ServedArtifact, ...]:
         """Open the owner's runtime and return the routes of ``previous`` whose engines it took over. A runtime that
         does not open takes over none: the routes go, and the first serving opens it again."""
         if self.owner is None:
             raise WorkLeaseLostError("the serving worker has no runtime ownership")
-        runtime = self.owner.runtime
+        runtime = self.owner.lifecycle.runtime
         try:
-            self.open_runtime(runtime)
+            self.owner.open_runtime()
         except InferenceOwnerLostError as exc:
             raise self.receiver_ownership_lost() from exc
         except Exception:
@@ -347,24 +426,17 @@ class ServingWorker(QueueWorker):
         """
         self.stopped.set()
         if self.owner is not None:
-            self.owner.stop()
-            self.owner.lease_lost.set()
-            try:
-                self.owner.runtime.shutdown()
-            except Exception:
-                logger.exception("cleanup of the superseded inference owner failed")
+            self.owner.fence()
         return WorkLeaseLostError("the inference receiver accepted a newer owner")
 
     def serve_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
         """Activate, publish or retire the selection while this worker retains runtime ownership."""
         if self.stopped.is_set():
             raise WorkerStoppedError
-        runtime = self.live.runtime
-        if runtime is None:
-            raise ValueError("the process has no inference runtime")
         owner = self.owner
         if owner is None or owner.lease_lost.is_set():
             raise WorkLeaseLostError("the serving worker lost runtime ownership")
+        runtime = owner.lifecycle.runtime
         requester = None
         if item.kind == SERVE_ARTIFACT_KIND and (rollout := candidate_rollout(item.id)) is not None:
             rollout_id, attempt = rollout
@@ -376,9 +448,7 @@ class ServingWorker(QueueWorker):
             requester = RequestingAttempt(self.queue, SERVING_QUEUE, item.id, item.scenario, item.attempt_count)
             if requester.stopped():
                 raise WorkLeaseLostError("the evaluation start ended")
-        with self.open_lock:
-            if not self.opened:
-                self.open_runtime(runtime)
+        owner.open_runtime()
         if lease_lost.is_set() or owner.lease_lost.is_set():
             raise WorkLeaseLostError("the serving worker lost its lease")
         if item.kind != SERVE_ARTIFACT_KIND:
@@ -387,7 +457,9 @@ class ServingWorker(QueueWorker):
             # The payload is parsed before the comparison, so that a stop_after of another type fails the item.
             asked = STOP_SERVING_KIND_CONTRACT.payload_of(item)
             served = asked.served
-            due = any(stop == asked for stop in self.routes.due_stops(time.time()))
+            # Its item exists because the stop was due. The queue's time can go back a little since, and an item that
+            # ends without a stop deletes the schedule, so only whether the same stop is still scheduled counts here.
+            due = any(stop == asked for stop in self.routes.due_stops(float("inf")))
             refreshed = (served.url, served.model_name) in self.endpoints_served_during_retirement
             if due and not refreshed and not self.routes.is_referenced(served):
                 # A scenario that this endpoint served must activate the same artifact again to serve it again.
@@ -413,9 +485,10 @@ class ServingWorker(QueueWorker):
                 else (item.scenario, json.dumps(candidate.to_json(), sort_keys=True))
             )
             start = self.candidate_starts.get(key) if key is not None else None
-            if start is not None and item.created_at < start[0]:
+            if start is not None and item.created_sequence < start[0]:
                 return start[1].to_json()
-            began = time.time()
+            # The claim of this item came before the start. The queue numbers both changes, so no clock decides.
+            began = item.changed_sequence
             try:
                 with serving_work(
                     lease_lost,
@@ -440,7 +513,7 @@ class ServingWorker(QueueWorker):
                 self.candidate_starts.pop(next(iter(self.candidate_starts), key), None)
             self.candidate_starts[key] = (began, result)
             return result.to_json()
-        selected = self.routes.current_request(item.scenario)
+        selected = self.requests.current_request(item.scenario)
         if selected is None or selected.id != item.id:
             return ServeResult({}).to_json()
         request = SERVE_KIND_CONTRACT.payload_of(item).request
@@ -476,7 +549,7 @@ class ServingWorker(QueueWorker):
                 stop.set()
                 return
             try:
-                current = self.routes.current_request(item.scenario)
+                current = self.requests.current_request(item.scenario)
             except Exception:
                 logger.warning("could not read the current serving request of %s", item.scenario, exc_info=True)
                 continue
@@ -586,17 +659,15 @@ class ServingWorker(QueueWorker):
         return ServeResult(models)
 
     def repository(self, scenario: str) -> Repository:
-        """The repository of ``scenario``, which this worker keeps while its backend stays. Slots share it."""
-        with self.repositories_lock:
-            return self.repository_of(scenario)
-
-    def repository_of(self, scenario: str) -> Repository:
-        backend = self.backends(scenario)
-        repository = self.repositories.get(scenario)
-        if repository is None or repository.backend is not backend:
-            repository = Repository(backend, backend.current(), local_dir=self.local_artifact_dir)
-            self.repositories[scenario] = repository
-        return repository
+        """The repository of ``scenario``, which this worker keeps while its backend stays. Slots share it: calls for
+        one scenario wait for the call that opens it, and no call waits for another scenario."""
+        with self.repository_locks.setdefault(scenario, threading.Lock()):
+            backend = self.backends(scenario)
+            repository = self.repositories.get(scenario)
+            if repository is None or repository.backend is not backend:
+                repository = Repository(backend, backend.current(), local_dir=self.local_artifact_dir)
+                self.repositories[scenario] = repository
+            return repository
 
     def serve_artifact(
         self, scenario: str, candidate: ServeArtifactRequest, runtime: InferenceRuntime
@@ -617,7 +688,7 @@ class ServingWorker(QueueWorker):
         # Older work has no snapshot. The published config is
         # older until that request publishes its routes, and an artifact's engine must not start with it. The config
         # goes to this call only: an evaluation does not change what serves the scenario.
-        current = self.routes.current_request(scenario)
+        current = self.requests.current_request(scenario)
         request = None if current is None else SERVE_KIND_CONTRACT.payload_of(current).request
         if request is not None:
             config = dict(request.serving_config)
@@ -637,10 +708,10 @@ class ServingWorker(QueueWorker):
             return
         if item.kind == STOP_SERVING_KIND:
             stop = STOP_SERVING_KIND_CONTRACT.payload_of(item)
-            self.routes.complete_stop(item, self.worker_id, stop, owner=self.owner.item)
+            self.requests.complete_stop(item, self.worker_id, stop, owner=self.owner.item)
         else:
             request = SERVE_KIND_CONTRACT.payload_of(item).request
-            self.routes.complete_request(
+            self.requests.complete_request(
                 item,
                 self.worker_id,
                 ServeResult.from_json(result).routes,

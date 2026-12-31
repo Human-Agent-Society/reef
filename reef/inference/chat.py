@@ -14,6 +14,7 @@ native request and parses the native response into a
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -25,13 +26,23 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import jinja2
+
 from reef.core.errors import UpstreamStatusError
+from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
+from reef.core.trajectory.rendering import merge_leading_system
 from reef.inference.anthropic import anthropic_request, anthropic_response
 from reef.inference.chat_streaming import ChatStreamRelay, _AnthropicEventWriter, _OpenAIChunkWriter, _StreamWriter
-from reef.inference.contracts import InferenceArtifact, InferenceStream, parse_full_weight_name
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
-from reef.protocol.base import JsonValue, ReefError
+from reef.inference.types import (
+    REQUEST_SESSION_KEY,
+    EngineAnswerError,
+    InferenceArtifact,
+    InferenceStream,
+    parse_full_weight_name,
+)
+from reef.protocol.base import JsonValue
 
 logger = logging.getLogger(__name__)
 
@@ -44,22 +55,25 @@ ANTHROPIC_COUNT_TOKENS_PATH = "/v1/messages/count_tokens"
 class CapturedGeneration:
     """One request's exact engine output.
 
-    ``output_ids`` and ``rollout_log_probs`` have one entry per sampled token.
+    Values: ``output_ids`` holds the sampled token IDs. ``rollout_log_probs`` holds one finite log probability per
+    sampled token, or None when the request did not ask for log probabilities or the engine did not return them.
     ``text`` is the engine's own decoding when it provides one; ``None`` makes
     the handler decode the ids with its tokenizer. ``public_meta`` is the
     engine metadata exposed to clients as ``choice["meta_info"]``; it must not
     carry tensors.
+    Purpose: a ``NativeGenerateClient.parse`` or streaming capture returns it for ``TokenNativeChatHandler`` to build
+    the provider response.
     """
 
     output_ids: list[int]
-    rollout_log_probs: list[float]
+    rollout_log_probs: list[float] | None
     finish_reason: str
     text: str | None
     public_meta: dict[str, Any]
 
     def __post_init__(self) -> None:
         count = len(self.output_ids)
-        if len(self.rollout_log_probs) != count:
+        if self.rollout_log_probs is not None and len(self.rollout_log_probs) != count:
             raise ValueError("captured response tensors have inconsistent lengths")
         if not count and self.finish_reason != "abort":
             raise ValueError("captured response has no sampled tokens")
@@ -67,14 +81,46 @@ class CapturedGeneration:
             raise ValueError(f"captured finish reason must be stop, length or abort, got {self.finish_reason!r}")
 
 
-class EngineAnswerError(ReefError, ValueError):
-    """The engine's answer is not usable: it lacks the sample or another field that the handler reads from it.
+def requests_logprobs(request: Mapping[str, Any]) -> bool:
+    """Whether a chat ``request`` asks the engine for sampled token log probabilities.
 
-    Values: the message names the field that the answer lacks or that has the wrong form.
-    Purpose: a ``NativeGenerateClient.parse`` raises it for data that the engine supplied; the handler turns
-    it into an ``UpstreamStatusError`` of 502. A ``ValueError`` from other code is a defect in that code, not
-    an answer of the engine, and keeps its own meaning.
+    Returns True when ``logprobs`` is True, False when ``logprobs`` is False, and otherwise True only when
+    ``top_logprobs`` is a positive integer (excluding booleans).
     """
+    logprobs = request.get("logprobs")
+    if logprobs is True:
+        return True
+    if logprobs is False:
+        return False
+    top_logprobs = request.get("top_logprobs")
+    return isinstance(top_logprobs, int) and not isinstance(top_logprobs, bool) and top_logprobs > 0
+
+
+def response_json_schema(request: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The JSON schema that ``request``'s ``response_format`` asks the engine to hold the reply to, or None.
+
+    Returns None when the request sets no response format or asks for plain text. ``json_object`` asks for any object. Raises ``ValueError`` naming
+    ``response_format`` for an unsupported or malformed format.
+    """
+    response_format = request.get("response_format")
+    if response_format is None:
+        return None
+    if not isinstance(response_format, Mapping):
+        raise ValueError("response_format must be an object")
+    kind = response_format.get("type")
+    if kind == "text":
+        return None
+    if kind == "json_object":
+        return {"type": "object"}
+    if kind != "json_schema":
+        raise ValueError(f"response_format type {kind!r} is not supported; json_object and json_schema are")
+    shape = response_format.get("json_schema")
+    if not isinstance(shape, Mapping):
+        raise ValueError("response_format.json_schema must be an object")
+    schema = shape.get("schema")
+    if not isinstance(schema, Mapping):
+        raise ValueError("response_format.json_schema.schema must be an object")
+    return schema
 
 
 def engine_request_id(meta: Mapping[str, Any]) -> str | None:
@@ -105,7 +151,8 @@ class NativeGenerateClient(ABC):
         *,
         stream: bool,
     ) -> dict[str, Any]:
-        """The native request body for ``prompt_ids``, asking for the sampled tokens' log-probs."""
+        """The native request body for ``prompt_ids``, asking for the sampled tokens' log-probs only when the request
+        asks for them."""
 
     @abstractmethod
     def parse(self, response: Mapping[str, Any]) -> CapturedGeneration:
@@ -200,19 +247,30 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         request_headers: UpstreamRequestHeaders | None = None,
     ) -> None:
         super().__init__(
-            upstream_url, request_headers=request_headers, timeout_s=timeout_s, error_label=client.error_label
+            upstream_url,
+            request_headers=request_headers,
+            timeout_s=timeout_s,
+            error_label=client.error_label,
+            native_apis=("openai", "anthropic"),
         )
-        # A handler without a model answers its serving fields; it tokenizes nothing (``_require_tokenizer``).
+        # A handler without a model answers its serving fields; it tokenizes nothing (``load_tokenizers``).
         self._client = client
         self._model_path = model_path
         self._tokenizer = tokenizer
-        # Guards lazy tokenizer loading and shared fast-tokenizer calls (apply_chat_template mutates backend
-        # truncation/padding state before encoding, which is not thread-safe on Rust tokenizers).
+        # Guards the load of the tokenizers and the calls of the one that renders prompts (apply_chat_template
+        # mutates backend truncation/padding state before encoding, which is not thread-safe on Rust tokenizers).
         self.tokenizer_lock = threading.Lock()
+        # A second tokenizer with a lock of its own, so that a long prompt render does not stop the live streams.
+        # Nothing changes its state after the load, so the prompt encoder shares its backend without a lock.
+        # A supplied tokenizer does both under one lock: not every tokenizer can be copied, and a copy can lose state
+        # that changes the IDs, such as how added tokens match.
+        self.decoding_tokenizer = tokenizer
+        self.decoding_lock = threading.Lock() if tokenizer is None else self.tokenizer_lock
+        self.prompt_encoder: PromptEncoder | None = None
         self._tool_call_parser = tool_call_parser.strip() if tool_call_parser else None
         # Sampling values applied when the client omits a parameter. Native
         # generate routes have engine defaults (temperature 1.0), NOT the
-        # model generation_config the chat endpoint would use — a recipe
+        # model generation_config the chat endpoint would use — a deployment
         # that reproduces a reference run pins its effective temperature
         # here (e.g. OpenClaw-RL: 0.6/0.95/20).
         self._sampling_defaults = dict(sampling_defaults or {})
@@ -222,6 +280,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         # {"enable_thinking": false}. A request's own chat_template_kwargs win key by key.
         self._chat_template_kwargs = template_kwargs_of(chat_template_kwargs, "chat_template_kwargs")
         self.closing_tag_warning = ClosingTagWarning()
+        self._token_text_cache: dict[int, tuple[str, list[int]]] = {}
 
     @property
     def client(self) -> NativeGenerateClient:
@@ -267,6 +326,17 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                 body[name] = serving_config[name]
         return body
 
+    def post_arguments(self, artifact: InferenceArtifact | None, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Forward ``REQUEST_SESSION_KEY`` to token-native engines for session-aware routing."""
+        arguments = super().post_arguments(artifact, path, payload)
+        session_key = REQUEST_SESSION_KEY.get()
+        if session_key:
+            headers = dict(arguments["headers"])
+            headers.setdefault("x-session-id", session_key)
+            headers.setdefault("x-reef-session-key", session_key)
+            arguments["headers"] = headers
+        return arguments
+
     def address_model(self, payload: Mapping[str, Any], model_name: str) -> dict[str, Any]:
         """The engine serves the base model under its path and each adapter under its own name, which a native
         request names in ``lora_path``."""
@@ -282,13 +352,13 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         if path == ANTHROPIC_COUNT_TOKENS_PATH:
-            return self._anthropic_count_tokens(artifact, payload)
+            return await asyncio.to_thread(self._anthropic_count_tokens, artifact, payload)
         if path not in {CHAT_COMPLETIONS_PATH, ANTHROPIC_MESSAGES_PATH}:
             raise ValueError(
                 "chat training inference supports only "
                 f"{CHAT_COMPLETIONS_PATH}, {ANTHROPIC_MESSAGES_PATH}, and {ANTHROPIC_COUNT_TOKENS_PATH}"
             )
-        call = self._chat_call(path, payload)
+        call = await asyncio.to_thread(self._chat_call, path, payload)
         response, provider_response = await self._complete(artifact, call)
         return provider_response if call.anthropic else response
 
@@ -301,16 +371,22 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         )
         try:
             captured = self._client.parse(native)
+            if requests_logprobs(call.request) and captured.rollout_log_probs is None:
+                raise EngineAnswerError("response lacks log probabilities")
+            response = await asyncio.to_thread(self._response_from_capture, call, captured, call.tool_parser)
+            if not call.anthropic:
+                return response, response
+            return response, anthropic_response(call.payload, response)
         except EngineAnswerError as exc:
             # The engine answered without a usable sample or another field that the handler reads: its
             # failure, which a 400 would lay on the caller's request.
             raise UpstreamStatusError(
                 f"the engine's answer is not usable: {exc}", status=502, is_unusable_answer=True
             ) from exc
-        response = self._response_from_capture(call, captured, call.tool_parser)
-        if not call.anthropic:
-            return response, response
-        return response, anthropic_response(call.payload, response)
+
+    def build_stream_response(self, call: ChatCall, captured: CapturedGeneration) -> dict[str, Any]:
+        """Parse the completed stream sample with a fresh tool parser; run off the event loop."""
+        return self._response_from_capture(call, captured, self._configured_tool_parser(call.request))
 
     def _chat_call(self, path: str, payload: dict[str, Any]) -> ChatCall:
         """Normalize the provider request and render the prompt once for either endpoint."""
@@ -318,6 +394,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         request = anthropic_request(payload) if anthropic else dict(payload)
         if request.get("n", 1) != 1:
             raise ValueError("token-native chat requires n=1")
+        refused_choice = refused_tool_choice(request)
+        if refused_choice is not None:
+            raise ValueError(refused_choice)
         return ChatCall(
             anthropic=anthropic,
             payload=payload,
@@ -331,8 +410,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         """The OpenAI-shaped response of one exact sample."""
         text = captured.text
         if text is None:
-            tokenizer = self._require_tokenizer()
-            with self.tokenizer_lock:
+            self.load_tokenizers()
+            tokenizer = self.decoding_tokenizer
+            with self.decoding_lock:
                 text = tokenizer.decode(captured.output_ids, skip_special_tokens=True)
         pre_opened = self.reasoning_is_pre_opened(call.prompt_ids)
         message, parsed_tool_calls = self._assistant_message(text, tool_parser, force_reasoning=pre_opened)
@@ -341,8 +421,11 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             self.closing_tag_warning.check(
                 text, pre_opened=pre_opened, request_id=engine_request_id(captured.public_meta) or response_id
             )
-        # Tool parsing must not hide an engine abort from the service's abort check.
-        if parsed_tool_calls and captured.finish_reason != "abort":
+        # ``tool_calls`` replaces ``stop`` only: a tool parser also reads a call that the token limit cut short,
+        # and the client must see ``length`` for that reply instead of running half of a call. As the serving
+        # engines do (SGLang's ``serving_chat``, vLLM's ``resolve_finish_reason``), an engine abort keeps its own
+        # reason too, so tool parsing does not hide it from the service's abort check.
+        if parsed_tool_calls and captured.finish_reason == "stop":
             finish_reason = "tool_calls"
         else:
             finish_reason = captured.finish_reason
@@ -353,6 +436,12 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             "meta_info": dict(captured.public_meta),
         }
         if call.request.get("logprobs") is True:
+            if captured.rollout_log_probs is None:
+                raise UpstreamStatusError(
+                    "the engine's answer is not usable: response lacks log probabilities",
+                    status=502,
+                    is_unusable_answer=True,
+                )
             choice["logprobs"] = {"content": self._openai_logprobs(captured.output_ids, captured.rollout_log_probs)}
         # vLLM's ``return_token_ids`` extension: the rendered prompt's ids and the sampled ids, as the client asked.
         return_token_ids = call.request.get("return_token_ids") is True
@@ -408,6 +497,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         chat_id: str,
         message_id: str,
         created: int,
+        *,
+        engine_finish_reason: str | None = None,
     ) -> tuple[dict[str, Any], list[bytes]]:
         """Reconcile the canonical response with what streamed; return the record and closing frames.
 
@@ -415,8 +506,15 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         then raised: the stream ends without its terminal event."""
         response["id"] = chat_id
         response["created"] = created
+        choice = response["choices"][0]
         try:
-            frames = relay.reconcile(response["choices"][0]["message"])
+            # A reply the engine cut inside its output may have announced a tool call its whole-text parse
+            # keeps no closed call for, even after an earlier closed call rewrote the public finish_reason
+            # to ``tool_calls``. Prefer the engine's original finish reason when deciding whether that is an error.
+            frames = relay.reconcile(
+                choice["message"],
+                finish_reason=engine_finish_reason or choice.get("finish_reason") or "stop",
+            )
         except ValueError as exc:
             logger.warning(
                 "the stream %s (engine request %s) does not reconcile with its completed response: %s",
@@ -427,7 +525,12 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             raise
         output_tokens = response["usage"]["completion_tokens"]
         if call.anthropic:
-            provider_response = anthropic_response(call.payload, response)
+            try:
+                provider_response = anthropic_response(call.payload, response)
+            except EngineAnswerError as exc:
+                raise UpstreamStatusError(
+                    f"the engine's answer is not usable: {exc}", status=502, is_unusable_answer=True
+                ) from exc
             provider_response["id"] = message_id
         else:
             provider_response = response
@@ -444,7 +547,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         in the stream format it asked for.
         """
         self._validate_stream_path(path)
-        call = self._chat_call(path, payload)
+        call = await asyncio.to_thread(self._chat_call, path, payload)
         response, _ = await self._complete(artifact, call)
         chat_id, message_id, created = stream_ids()
         relay = ChatStreamRelay(self._stream_writer(call, chat_id, message_id, created), None)
@@ -476,42 +579,67 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     # -- Prompt rendering and tool parsing -------------------------------------
 
-    def _require_tokenizer(self):
-        if self._tokenizer is None:
-            with self.tokenizer_lock:
-                if self._tokenizer is None:
-                    if not self._model_path:
-                        raise ValueError("token-native chat needs a model_path or a tokenizer to render a request")
-                    from transformers import AutoTokenizer
+    def load_tokenizers(self) -> None:
+        """Load the two tokenizers of the model and make the prompt encoder at the first call. A handler with a
+        supplied tokenizer loads nothing and has no prompt encoder. After this call, ``_tokenizer`` renders prompts
+        under ``tokenizer_lock`` and a tool parser gets it, and ``decoding_tokenizer`` decodes under
+        ``decoding_lock``."""
+        if self.decoding_tokenizer is not None:
+            return
+        with self.tokenizer_lock:
+            if self.decoding_tokenizer is not None:
+                return
+            if not self._model_path:
+                raise ValueError("token-native chat needs a model_path or a tokenizer to render a request")
+            from transformers import AutoTokenizer
 
-                    self._tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
-        return self._tokenizer
+            tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+            # A second load costs less than a copy, and gives the state that the first load gave.
+            decoding_tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+            self.prompt_encoder = prompt_encoder(decoding_tokenizer)
+            self._tokenizer = tokenizer
+            # Set last: the check without the lock reads it.
+            self.decoding_tokenizer = decoding_tokenizer
 
     def _render_prompt(self, payload: Mapping[str, Any]) -> list[int]:
         messages = payload.get("messages")
         if not isinstance(messages, list) or not messages:
             raise ValueError("chat training requests require a non-empty messages list")
-        if any(
-            not isinstance(message, Mapping)
-            or not isinstance(message.get("role"), str)
-            or (message.get("content") is not None and not isinstance(message.get("content"), str))
-            for message in messages
-        ):
-            raise ValueError("exact chat capture currently requires text-only message content")
         template_kwargs = template_kwargs_of(payload.get("chat_template_kwargs"), "chat_template_kwargs")
         template_messages = self._template_messages(messages)
         tools = self._request_tools(payload)
         render_kwargs = {**self._chat_template_kwargs, **template_kwargs}
+        if payload.get("reasoning_effort") == "none" and "enable_thinking" not in template_kwargs:
+            # Messages thinking disabled and Chat Completions/Responses reasoning effort none turn thinking off
+            # for a hybrid reasoning template that does not open an empty think block itself.
+            render_kwargs["enable_thinking"] = False
         if tools is not None and payload.get("tool_choice") != "none":
             render_kwargs["tools"] = tools
-        tokenizer = self._require_tokenizer()
+        self.load_tokenizers()
+        tokenizer = self._tokenizer
+        encoder = self.prompt_encoder
+        if encoder is not None and not shapes_only_text(tokenizer.apply_chat_template, render_kwargs):
+            encoder = None
         with self.tokenizer_lock:
-            rendered = tokenizer.apply_chat_template(
-                template_messages,
-                tokenize=True,
-                add_generation_prompt=True,
-                **render_kwargs,
-            )
+            try:
+                rendered = tokenizer.apply_chat_template(
+                    template_messages,
+                    tokenize=encoder is None,
+                    add_generation_prompt=True,
+                    **render_kwargs,
+                )
+            except jinja2.TemplateSyntaxError:
+                raise  # The deployed template is broken, which no change of the messages repairs.
+            except jinja2.TemplateError as exc:
+                # A template that refuses the messages raises, as the transformers one does: the caller's messages are
+                # the fault, so the reason of the template goes to the caller as a 400.
+                raise ValueError(f"the model's chat template refuses these messages: {exc}") from exc
+        if encoder is not None:
+            # The encoder gives a list of ints, so the checks below, which read each ID of a long prompt, are not needed.
+            prompt_ids = encoder.encode(rendered)
+            if not prompt_ids:
+                raise ValueError("chat template input_ids must be a non-empty integer list")
+            return prompt_ids
         if isinstance(rendered, Mapping):
             rendered = rendered.get("input_ids")
         if hasattr(rendered, "tolist"):
@@ -530,7 +658,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             raise ValueError(
                 "tool calls require inference_handler_config.tool_call_parser to match the engine's configuration"
             )
-        return self._client.tool_parser(tools, self._tool_call_parser, self._require_tokenizer())
+        self.load_tokenizers()
+        return self._client.tool_parser(tools, self._tool_call_parser, self._tokenizer)
 
     @staticmethod
     def _request_tools(request: Mapping[str, Any]) -> list[dict[str, Any]] | None:
@@ -543,9 +672,19 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     @staticmethod
     def _template_messages(messages: list[Any]) -> list[dict[str, Any]]:
+        """The request's messages as the chat template takes them: ``content`` of text parts as one string, and
+        tool-call arguments as objects. ``ValueError``: a message is not an object with a string role, or its
+        content holds anything but text."""
         normalized: list[dict[str, Any]] = []
         for message in messages:
+            if not isinstance(message, Mapping) or not isinstance(message.get("role"), str):
+                raise ValueError("each message must be an object with a string role")
             entry = dict(message)
+            if "content" in entry:
+                entry["content"] = text_only_content(entry["content"])
+            if entry.get("role") == "developer":
+                # Chat templates know system, not developer; training renders developer as system too.
+                entry["role"] = "system"
             tool_calls = entry.get("tool_calls")
             if isinstance(tool_calls, list):
                 normalized_calls = []
@@ -564,7 +703,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                     normalized_calls.append(normalized_call)
                 entry["tool_calls"] = normalized_calls
             normalized.append(entry)
-        return normalized
+        # The same fold that training's normalizer applies, so a served prompt and its sample's prompt agree.
+        return merge_leading_system(normalized)
 
     def reasoning_is_pre_opened(self, prompt_ids: list[int]) -> bool:
         """Whether the reply to the rendered prompt ``prompt_ids`` starts in reasoning.
@@ -582,8 +722,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         """
         if self.force_reasoning is not None:
             return self.force_reasoning
-        tokenizer = self._require_tokenizer()
-        with self.tokenizer_lock:
+        self.load_tokenizers()
+        tokenizer = self.decoding_tokenizer
+        with self.decoding_lock:
             tail = tokenizer.decode(prompt_ids[-PROMPT_TAIL_TOKEN_COUNT:], skip_special_tokens=False)
         return is_reasoning_pre_opened(tail)
 
@@ -626,15 +767,26 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         message["tool_calls"] = tool_calls
         return message, True
 
+    def _token_logprob_cache_ready(self, token_ids: list[int]) -> bool:
+        return all(token_id in self._token_text_cache for token_id in token_ids)
+
     def _openai_logprobs(self, token_ids: list[int], log_probs: list[float]) -> list[dict[str, Any]]:
-        tokenizer = self._require_tokenizer()
-        with self.tokenizer_lock:
-            decoded_tokens = [tokenizer.decode([token_id], skip_special_tokens=False) for token_id in token_ids]
+        self.load_tokenizers()
+        tokenizer = self.decoding_tokenizer
+        cache = self._token_text_cache
+        missing = [token_id for token_id in dict.fromkeys(token_ids) if token_id not in cache]
+        if missing:
+            with self.decoding_lock:
+                for token_id in missing:
+                    if token_id not in cache:
+                        token = tokenizer.decode([token_id], skip_special_tokens=False)
+                        cache[token_id] = (token, list(token.encode("utf-8")))
         values = []
-        for token, log_prob in zip(decoded_tokens, log_probs, strict=True):
+        for token_id, log_prob in zip(token_ids, log_probs, strict=True):
+            token, token_bytes = cache[token_id]
             selected = {
                 "token": token,
-                "bytes": list(token.encode("utf-8")),
+                "bytes": list(token_bytes),
                 "logprob": log_prob,
             }
             values.append(
@@ -646,12 +798,48 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         return values
 
 
+def refused_tool_choice(request: Mapping[str, Any]) -> str | None:
+    """Why a request's ``tool_choice`` cannot be served by a token-native engine, or None when it can.
+
+    The engine's own generate route takes no tool choice, so nothing holds its reply to the tool that ``tool_choice``
+    requires: a request would reach the engine as if the choice were ``auto`` and the client would get text with a
+    200. ``"auto"``, ``"none"`` and an absent choice leave the model free and are served; ``"required"``, a named
+    function and any other shape of the field are refused, with a message that names the field.
+    """
+    choice = request.get("tool_choice")
+    if choice is None or choice in ("auto", "none"):
+        return None
+    return (
+        "token-native chat serves tool_choice 'auto' or 'none' only: this engine's generate route takes no tool "
+        f"choice, so {choice!r} would be dropped. Send 'auto' and let the model choose, or omit tool_choice"
+    )
+
+
+def text_only_content(content: JsonValue) -> str | None:
+    """``content`` of a message as one string, when it is text alone.
+
+    A string stays as it is and None stays None. A non-empty list of text parts becomes one string, with the parts
+    joined by a line break as ``chat_messages`` joins them. Anything else, such as a part that holds an image, is
+    refused because the sample could not be captured exactly."""
+    if content is None or isinstance(content, str):
+        return content
+    if isinstance(content, list) and content:
+        texts = [
+            part.get("text") if isinstance(part, Mapping) and part.get("type") == "text" else None for part in content
+        ]
+        kept = [text for text in texts if isinstance(text, str)]
+        if len(kept) == len(content):
+            return "\n".join(kept)
+    raise ValueError("exact chat capture currently requires text-only message content")
+
+
 def integer_tokens(value: Any, label: str) -> list[int]:
     """Validate a non-empty list of token ids."""
     if (
         not isinstance(value, list)
         or not value
-        or any(not isinstance(token, int) or isinstance(token, bool) for token in value)
+        # A prompt has many tokens and one type of token, so check each type once.
+        or any(not issubclass(token_type, int) or token_type is bool for token_type in set(map(type, value)))
     ):
         raise ValueError(f"{label} must be a non-empty integer list")
     return list(value)
@@ -691,12 +879,15 @@ __all__ = [
     "CHAT_COMPLETIONS_PATH",
     "CapturedGeneration",
     "ChatCall",
-    "EngineAnswerError",
     "NativeGenerateClient",
     "TokenNativeChatHandler",
     "finite_log_prob",
     "integer_tokens",
     "normalize_finish_reason",
     "positive_max_tokens",
+    "refused_tool_choice",
+    "requests_logprobs",
+    "response_json_schema",
     "stream_ids",
+    "text_only_content",
 ]

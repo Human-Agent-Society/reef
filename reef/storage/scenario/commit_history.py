@@ -11,24 +11,32 @@ from __future__ import annotations
 
 import itertools
 from abc import ABC, abstractmethod
+from bisect import bisect_left
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from threading import RLock
 
 from reef.protocol.base import ReefError
-from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore
+from reef.storage.scenario.observer import CommitObserver, notify_committed
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import TrainingState
+from reef.storage.scenario.state_documents import StateStorage
 from reef.storage.scenario.store import ScenarioStore, ScenarioStoreConflictError
+
+
+def commit_at(records: tuple[CommitRecord, ...], number: int) -> CommitRecord | None:
+    """Find a retry in increasing commit order, allowing gaps before a recovered checkpoint."""
+    if not records or number > records[-1].commit_number:
+        return None
+    record = records[bisect_left(records, number, key=lambda row: row.commit_number)]
+    return record if record.commit_number == number else None
 
 
 def same_commit(left: CommitRecord, right: CommitRecord) -> bool:
     """Whether two commits are identical apart from ``recorded_at``, the identical-retry rule."""
-    return {key: value for key, value in left.to_dict().items() if key != "recorded_at"} == {
-        key: value for key, value in right.to_dict().items() if key != "recorded_at"
-    }
+    return left.same_fields(right, include_recorded_at=False)
 
 
 class CommitHistory(ABC):
@@ -101,7 +109,7 @@ class Closeable(ABC):
 
 
 class CommitHistoryScenarioStore(ScenarioStore):
-    """One open session of a scenario: its records, task stores, training state, evaluations and commits.
+    """One open session of a scenario: its records, state documents, training state, evaluations and commits.
 
     Values: ``scenario`` is a non-empty name. ``records``, ``tasks``,
     ``training_state``, ``evaluations`` and ``commit_history`` hold that
@@ -124,11 +132,12 @@ class CommitHistoryScenarioStore(ScenarioStore):
         records: RecordStore,
         commit_history: CommitHistory,
         *,
-        tasks: TaskStorage,
+        states: StateStorage,
         training_state: TrainingState,
         evaluations: EvaluationStore,
         database: Closeable | None = None,
         initial_commit_number: int = 0,
+        observers: tuple[CommitObserver, ...] = (),
     ) -> None:
         if not isinstance(scenario, str) or not scenario:
             raise ValueError("scenario must be a non-empty string")
@@ -141,15 +150,15 @@ class CommitHistoryScenarioStore(ScenarioStore):
         self._scenario = scenario
         self._records = records
         self._database = database
-        self._tasks = tasks
+        self._states = states
         self._training_state = training_state
         self._evaluations = evaluations
         self._commit_history = commit_history
         self._initial_commit_number = initial_commit_number
+        self.observers = observers
         self._read_history: tuple[CommitRecord, ...] = ()
         self._cached_history: tuple[CommitRecord, ...] = ()
         self._snapshots: CommitSnapshots | None = None
-        self._commits_by_number: dict[int, CommitRecord] = {}
         self._lock = RLock()
         self._closed = False
 
@@ -164,10 +173,10 @@ class CommitHistoryScenarioStore(ScenarioStore):
         return self._commit_history.durable
 
     @property
-    def tasks(self) -> TaskStorage:
+    def states(self) -> StateStorage:
         with self._lock:
             self._ensure_open()
-            return self._tasks
+            return self._states
 
     @property
     def training_state(self) -> TrainingState:
@@ -194,7 +203,6 @@ class CommitHistoryScenarioStore(ScenarioStore):
             self._snapshots = snapshots
             self._read_history = ()
             self._cached_history = ()
-            self._commits_by_number.clear()
 
     def history(self) -> tuple[CommitRecord, ...]:
         # Commits are append-only, so a read needs no lock against other writers.
@@ -208,6 +216,13 @@ class CommitHistoryScenarioStore(ScenarioStore):
             return self._commit_history.training_run_position()
 
     def append_commit(self, *, expected_commit_number: int, commit: CommitRecord) -> CommitRecord:
+        recorded = self.append_checked_commit(expected_commit_number, commit)
+        # Outside the lock, as the commit landed: an identical retry is reported again, so observers tolerate repeats.
+        notify_committed(self.observers, recorded)
+        return recorded
+
+    def append_checked_commit(self, expected_commit_number: int, commit: CommitRecord) -> CommitRecord:
+        """``append_commit`` without the notification: the commit that landed, or the identical one stored before."""
         with self._locked():
             if (
                 not isinstance(expected_commit_number, int)
@@ -224,7 +239,7 @@ class CommitHistoryScenarioStore(ScenarioStore):
                     f"commit number must be {expected_commit_number + 1}, got {commit.commit_number}"
                 )
             history = self._history()
-            existing = self._commits_by_number.get(commit.commit_number)
+            existing = commit_at(history, commit.commit_number)
             if existing is not None:
                 if not same_commit(existing, commit):
                     raise ScenarioStoreConflictError(
@@ -238,6 +253,11 @@ class CommitHistoryScenarioStore(ScenarioStore):
                 )
             self._commit_history.append(commit)
             return commit
+
+    def observe(self, observer: CommitObserver) -> None:
+        with self._lock:
+            self._ensure_open()
+            self.observers = (*self.observers, observer)
 
     def recover(self, *, checkpoint: CommitRecord | None) -> CommitRecord | None:
         with self._locked():
@@ -301,19 +321,22 @@ class CommitHistoryScenarioStore(ScenarioStore):
             return self._cached_history
         previous = self._read_history
         appended = len(previous) <= len(records) and (not previous or records[len(previous) - 1] is previous[-1])
-        if not appended:
-            self._commits_by_number.clear()
         for record in records[len(previous) if appended else 0 :]:
             if record.scenario != self._scenario:
                 raise ReefError(
                     f"commit history {self._commit_history.label} holds records for {record.scenario!r}, "
                     f"not {self._scenario!r}"
                 )
-        located = records if self._snapshots is None else self._snapshots.locate(records)
-        self._commits_by_number.update({record.commit_number: record for record in located})
+        if self._snapshots is None:
+            located = records
+        elif appended and len(self._cached_history) == len(previous):
+            # Preserve already-located prefix entries so appends only locate the new suffix.
+            located = self._snapshots.locate((*self._cached_history, *records[len(previous) :]))
+        else:
+            located = self._snapshots.locate(records)
         self._read_history = records
         self._cached_history = located
         return located
 
 
-__all__ = ["CommitHistory", "CommitHistoryScenarioStore", "same_commit"]
+__all__ = ["CommitHistory", "CommitHistoryScenarioStore", "commit_at", "same_commit"]

@@ -12,6 +12,7 @@ from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.harness.adapters.descriptor import (
     _INSTALL_COMMAND_PATH_PATTERN,
     _INSTALL_COMMAND_PATTERN,
+    _INSTALL_EXTRA_PATTERN,
     _INSTALL_PACKAGE_PATTERN,
     _INSTALL_PACKAGE_SPEC_PATTERN,
     _INSTALL_REPOSITORY_PATTERN,
@@ -19,6 +20,7 @@ from reef.harness.adapters.descriptor import (
     ADAPTER_KEYS,
     ENTRY_POINT_GROUP,
     INSTALL_KINDS,
+    INSTALL_OVERRIDE_PATTERN,
     WHOLE_FILE_KEY,
     AdapterDescriptor,
     AdapterLayer,
@@ -32,6 +34,11 @@ from reef.harness.adapters.descriptor import (
 )
 from reef.harness.adapters.matchers import KeyDefault, parse_matcher, select
 from reef.harness.adapters.parts import TreeLayoutError, layout_from_evolve
+from reef.harness.deps import dependency_names
+
+
+#: The changes to a relayed model stream that ``run.stream_rewrites`` can name (``reef.inference.api.streaming``).
+STREAM_REWRITES = frozenset({"openrouter_web_search"})
 
 
 def require_str(data: Mapping[str, Any], key: str, where: str) -> str:
@@ -99,21 +106,30 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         raise DescriptorError(f"{where} 'dirs' must map directories to the variable that moves each, or null")
     state = relative_paths([str(directory) for directory in dirs], f"{where} 'dirs'")
     run = data.get("run")
-    if not isinstance(run, Mapping) or not set(run) <= {"task", "layer"}:
-        raise DescriptorError(f"{where} requires 'run': its task command, and optionally its layer")
+    if not isinstance(run, Mapping) or not set(run) <= {"task", "layer", "stream_rewrites"}:
+        raise DescriptorError(
+            f"{where} requires 'run': its task command, and optionally its layer and stream_rewrites"
+        )
     task_run = run.get("task")
-    task_keys = {"argv", "resume_argv", "env", "stdin", "skills", "mcp"}
+    task_keys = {"argv", "resume_argv", "container_argv", "env", "container_env", "stdin", "skills", "mcp"}
     if not isinstance(task_run, Mapping) or not set(task_run) <= task_keys:
-        raise DescriptorError(f"{where} run 'task' must be an object of argv, resume_argv, env, stdin, skills and mcp")
+        raise DescriptorError(
+            f"{where} run 'task' must be an object of argv, resume_argv, container_argv, env, container_env, stdin, "
+            "skills and mcp"
+        )
     task_skills_path = None
     if task_run.get("skills") is not None:
         (task_skills_path,) = relative_paths([task_run["skills"]], f"{where} run task 'skills'")
     env = parse_task_env(task_run.get("env", {}), dirs, where)
+    container_env = task_run.get("container_env", {})
+    if not isinstance(container_env, Mapping) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in container_env.items()
+    ):
+        raise DescriptorError(f"{where} run task 'container_env' must map strings to strings")
     host_env = parse_host_env(data.get("host_env", {}), env, where)
     self_isolating = require_bool(data, "self_isolating", where)
     takes_task_directory = require_bool(data, "takes_task_directory", where)
     is_root_bind_mounted = require_bool(data, "is_root_bind_mounted", where)
-    argv, resume_argv, task_on_stdin = parse_task_argv(task_run, takes_task_directory, where)
     renderer = AdapterRenderer
     if data.get("renderer") is not None:
         renderer = AdapterRenderer.referenced_class(
@@ -128,10 +144,16 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         execution_validator = validator_class()
     model_binding = parse_model_binding(data.get("model"), config_targets, where)
     layer = parse_layer(run.get("layer"), where)
+    stream_rewrites = parse_stream_rewrites(run.get("stream_rewrites"), where)
+    try:
+        deps = dependency_names(data.get("deps", []))
+    except ValueError as exc:
+        raise DescriptorError(f"{where} {exc}") from exc
     return AdapterDescriptor(
+        deps=deps,
         name=name,
         binary=require_str(data, "binary", where),
-        argv=argv,
+        argv=str_list(task_run.get("argv"), f"{where} run task 'argv'"),
         env=env,
         config_targets=config_targets,
         layout=layout,
@@ -143,15 +165,18 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         install=parse_install(data.get("install"), where),
         self_isolating=self_isolating,
         takes_task_directory=takes_task_directory,
-        resume_argv=resume_argv,
-        task_on_stdin=task_on_stdin,
+        resume_argv=str_list(task_run.get("resume_argv", []), f"{where} run task 'resume_argv'"),
+        container_argv=str_list(task_run.get("container_argv", []), f"{where} run task 'container_argv'"),
+        task_on_stdin=require_bool(task_run, "stdin", f"{where} run task"),
         task_skills_path=task_skills_path,
         task_mcp=parse_task_mcp(task_run.get("mcp"), config_targets, where),
+        container_env=dict(container_env),
         host_env=host_env,
         is_root_bind_mounted=is_root_bind_mounted,
         model_binding=model_binding,
         execution_validator=execution_validator,
         layer=layer,
+        stream_rewrites=stream_rewrites,
     )
 
 
@@ -187,30 +212,6 @@ def parse_host_env(raw: Any, env: Mapping[str, str], where: str) -> dict[str, st
     if overlap:
         raise DescriptorError(f"{where} 'host_env' names variables the run 'env' already sets: {', '.join(overlap)}")
     return dict(raw)
-
-
-def parse_task_argv(
-    task_run: Mapping[str, Any], takes_task_directory: bool, where: str
-) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
-    """The ``argv``, ``resume_argv`` and ``stdin`` of the ``run.task`` object ``task_run``.
-
-    Output: the two argument lists (``resume_argv`` empty without one) and whether the task's instruction goes on
-    stdin. DescriptorError when an argument list is not a list of non-empty strings, when ``stdin`` is not a boolean,
-    or when ``stdin`` is true and the instruction would also go in the arguments: in the task directory
-    (``takes_task_directory``), or in a token that holds ``{task}`` with other text.
-    """
-    argv = str_list(task_run.get("argv"), f"{where} run task 'argv'")
-    task_on_stdin = require_bool(task_run, "stdin", f"{where} run task")
-    if task_on_stdin and (takes_task_directory or any("{task}" in token and token != "{task}" for token in argv)):
-        raise DescriptorError(
-            f"{where} run task 'stdin' needs an instruction in argv tokens that are '{{task}}' alone"
-        )
-    resume_argv = str_list(task_run.get("resume_argv", []), f"{where} run task 'resume_argv'")
-    if task_on_stdin and any("{task}" in token and token != "{task}" for token in resume_argv):
-        raise DescriptorError(
-            f"{where} run task 'stdin' needs an instruction in resume_argv tokens that are '{{task}}' alone"
-        )
-    return argv, resume_argv, task_on_stdin
 
 
 def parse_task_mcp(raw: Any, config_targets: Mapping[str, ConfigTarget], where: str) -> TaskMcpServers | None:
@@ -251,6 +252,18 @@ def parse_layer(raw: Any, where: str) -> AdapterLayer | None:
         )
     except DescriptorError as exc:
         raise DescriptorError(f"{where}: {exc}") from exc
+
+
+def parse_stream_rewrites(raw: object, where: str) -> tuple[str, ...]:
+    """``run.stream_rewrites`` without repeats, or none without one; DescriptorError for a name that Reef does not
+    know."""
+    if raw is None:
+        return ()
+    names = str_list(raw, f"{where} run 'stream_rewrites'")
+    unknown = [name for name in names if name not in STREAM_REWRITES]
+    if unknown:
+        raise DescriptorError(f"{where} run 'stream_rewrites' has unknown rewrites: {', '.join(unknown)}")
+    return tuple(dict.fromkeys(names))
 
 
 def parse_config_targets(raw: Any, where: str) -> dict[str, ConfigTarget]:
@@ -366,6 +379,20 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         ref = require_str(raw, "ref", f"{where} install")
         if not _INSTALL_VERSION_PATTERN.fullmatch(ref):
             raise DescriptorError(f"{where} install 'ref' {ref!r} must match {_INSTALL_VERSION_PATTERN.pattern}")
+    extras = raw.get("extras", [])
+    if extras and kind != "git":
+        raise DescriptorError(f"{where} install 'extras' is only for the git kind")
+    if not isinstance(extras, list) or not all(
+        isinstance(extra, str) and _INSTALL_EXTRA_PATTERN.fullmatch(extra) for extra in extras
+    ):
+        raise DescriptorError(f"{where} install 'extras' must be a list of names of optional dependency groups")
+    overrides = raw.get("overrides", [])
+    if overrides and kind != "git":
+        raise DescriptorError(f"{where} install 'overrides' is only for the git kind")
+    if not isinstance(overrides, list) or not all(
+        isinstance(spec, str) and INSTALL_OVERRIDE_PATTERN.fullmatch(spec) for spec in overrides
+    ):
+        raise DescriptorError(f"{where} install 'overrides' must be a list of versioned package requirements")
     packages = raw.get("packages", [])
     commands = raw.get("commands", {})
     if (packages or commands) and kind != "npm":
@@ -394,6 +421,8 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         ref=ref,
         packages=tuple(packages),
         commands=dict(commands),
+        extras=tuple(extras),
+        overrides=tuple(overrides),
     )
 
 

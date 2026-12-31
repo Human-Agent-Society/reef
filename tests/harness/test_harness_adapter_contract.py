@@ -38,8 +38,9 @@ from reef.harness.adapters.descriptor import AdapterDescriptor, RenderError
 from reef.harness.adapters.parts import KINDS
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.sync import TOKEN_PLACEHOLDER, layer_install
-from reef.harness.tree import HarnessTree, render_tree, validate_tree
-from reef.harness.tree.render import binding_leaves
+from reef.harness.tree.render import binding_leaves, render_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 
 OTHER_URL = "http://127.0.0.1:9/v1"
 BOUND_KEY = "k-contract-bound"
@@ -295,3 +296,9 @@ def test_a_layer_stays_below_the_install_and_keeps_the_token_out_of_synced_files
         if TOKEN_PLACEHOLDER in text:
             assert path in config_paths and descriptor.layout.locate_render(path) is None, path
     assert all(TOKEN_PLACEHOLDER not in argument for argument in install.args)
+
+
+@pytest.mark.parametrize("adapter", BUILTIN_ADAPTERS)
+def test_each_adapter_declares_only_its_own_stream_rewrites(adapter: str) -> None:
+    expected = ("openrouter_web_search",) if adapter == "codex" else ()
+    assert get_adapter(adapter).stream_rewrites == expected

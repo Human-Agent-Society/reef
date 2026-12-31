@@ -1,0 +1,28 @@
+{
+  "job_samples": 1,
+  "max_artifact_lag": 18,
+  "job_parameters": {
+    "algorithm_options": {
+      "length-adaptive-lambda": true,
+      "lambda-alpha": "1.5"
+    },
+    "options": {
+      "num-rollout": "100000000",
+      "rollout-batch-size": "1",
+      "global-batch-size": "1",
+      "n-samples-per-prompt": "1",
+      "rollout-max-response-len": "2048",
+      "optimizer": "adam",
+      "lr": "1e-6",
+      "lr-decay-style": "constant",
+      "eps-clip": "0.3",
+      "eps-clip-high": "5.0",
+      "critic-steps-per-actor": "2",
+      "critic-lr": "5e-6",
+      "num-critic-only-steps": "10",
+      "gamma": "1.0",
+      "lambd": "1.0",
+      "entropy-coef": "0.0"
+    }
+  }
+}

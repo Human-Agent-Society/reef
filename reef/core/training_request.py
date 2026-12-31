@@ -52,9 +52,10 @@ def parse_client(value: object) -> ClientReport:
 
 
 def request_parameter(request: LearningRequest) -> dict[str, Any]:
-    """``request`` as the ``request`` job parameter of a stage that reads training requests: its ID and its fields
-    without the sample IDs or their source positions."""
-    fields = {key: value for key, value in request.to_json().items() if key not in ("samples", "sources")}
+    """``request`` as the ``request`` job parameter of a job that reads its request: its ID and its fields
+    without the sample IDs, their source positions, and the component, which the job itself names."""
+    left_out = ("samples", "sources", "extra_positions", "component")
+    fields = {key: value for key, value in request.to_json().items() if key not in left_out}
     return {"id": request.id, **fields}
 
 
@@ -71,13 +72,6 @@ def request_from_parameters(parameters: Mapping[str, Any]) -> TrainingRequest | 
 
 # Positions point into the request's distinct sample IDs. Overlapping sources share positions.
 SourceMembers = tuple[tuple[TrainingSource, tuple[int, ...]], ...]
-
-
-def read_members(value: object, size: int) -> SourceMembers:
-    """Read a stored selection. Each source is non-empty and their union covers every sample."""
-    members = decode_members(value)
-    validate_members(members, size)
-    return members
 
 
 def decode_members(value: object) -> SourceMembers:
@@ -147,16 +141,21 @@ class TrainingRequest(LearningRequest, Message):
     - ``client`` (object): the requesting client's report of its machine (``parse_client``): ``platform``, ``arch``
       and ``release`` (strings) and ``commands`` (an object of booleans). Left out when empty. A reader keeps only the
       entries that fit this shape.
-    - ``parameters`` (object): the parameters of the request's training job, merged into the recipe's; at most
+    - ``parameters`` (object): the parameters of the request's training job, merged into the scenario's defaults; at most
       ``MAX_PARAMETERS_BYTES`` bytes of JSON. Left out when empty; missing reads as ``{}``.
     - ``samples`` (list of string): the distinct non-empty IDs of the samples that the request's job trains; not empty
       when present. Left out when empty; missing reads as none.
     - ``sources`` (list of object): control's snapshot. Each entry gives the source ``kind`` (set or
-      benchmark), its ``name``, optional set ``scenario`` and non-empty
-      ``positions`` (distinct zero-based indices in ``samples``). Sources can overlap. Missing on old requests.
+      benchmark), its ``name``, optional set ``scenario`` and ``repeat`` (``TrainingSource``, left out when 1) and
+      non-empty ``positions`` (distinct zero-based indices in ``samples``). ``positions`` holds only the members that
+      train, so a source with a ``repeat`` below 1 lists that share. Sources can overlap. Missing on old requests.
+    - ``extra_positions`` (list of integer): the distinct zero-based indices in ``samples`` of the members that train one time
+      more than the integer part of their source's ``repeat``. Left out when empty.
     - ``train_from`` (string): the non-empty ID of the artifact that the request's job starts from. Left out when
       null; when it is missing, the job starts from the scenario's training start.
-    - ``isolated`` (boolean): true for a recipe's candidate job. Requires ``train_from``. Its checkpoints
+    - ``component`` (string): the scenario component that the request's job trains, a non-empty name such as ``weights``
+      or ``harness``. Left out when null: the scenario's one trainer takes the request.
+    - ``isolated`` (boolean): true for a job that leaves the training start as it is. Requires ``train_from``. Its checkpoints
       never activate automatically. Left out when false, the default.
 
     Purpose: control makes it in ``POST /reef/train`` (``reef.control.ingest.file_request``) and in the training
@@ -167,9 +166,13 @@ class TrainingRequest(LearningRequest, Message):
     client: Mapping[str, str | dict[str, bool]] = field(default_factory=dict, hash=False)
     samples: tuple[str, ...] = ()
     sources: SourceMembers = ()
+    extra_positions: tuple[int, ...] = ()
+    component: str | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.component is not None and (not isinstance(self.component, str) or not self.component):
+            raise MessageError("component must be a non-empty component name")
         object.__setattr__(self, "client", parse_client(self.client))
         if (
             not isinstance(self.samples, tuple)
@@ -179,14 +182,50 @@ class TrainingRequest(LearningRequest, Message):
             raise MessageError("samples must be a non-empty list of distinct non-empty sample IDs")
         if self.sources:
             validate_members(self.sources, len(self.samples))
+        fractional = {
+            position
+            for source, positions in self.sources
+            if source.repeat > 1 and isinstance(source.repeat, float)
+            for position in positions
+        }
+        if (
+            not isinstance(self.extra_positions, tuple)
+            or any(type(position) is not int for position in self.extra_positions)
+            or len(set(self.extra_positions)) != len(self.extra_positions)
+            or not fractional.issuperset(self.extra_positions)
+        ):
+            raise MessageError(
+                "extra_positions must hold distinct positions of sources with a fractional repeat above 1"
+            )
 
     @property
     def source_counts(self) -> SourceCounts:
         return tuple((source, len(positions)) for source, positions in self.sources)
 
+    @property
+    def repeated_samples(self) -> dict[str, int]:
+        """The number of times that the job trains each sample, by ID, for the samples that train more than once."""
+        extra = frozenset(self.extra_positions)
+        counts = {
+            self.samples[position]: int(source.repeat) + (position in extra)
+            for source, positions in self.sources
+            if source.repeat > 1
+            for position in positions
+        }
+        return {sample_id: count for sample_id, count in counts.items() if count > 1}
+
+    @property
+    def trained_count(self) -> int:
+        """The number of rows of a job that trains every named sample, each as often as the request asks."""
+        repeats = self.repeated_samples
+        return sum(repeats.get(sample_id, 1) for sample_id in self.samples)
+
     @classmethod
     def from_command(cls, body: Mapping[str, Any], *, request_id: str = "") -> tuple[Self, tuple[TrainingSource, ...]]:
-        """Parse a public or recipe command. Only persisted messages can contain resolved input IDs."""
+        """Parse the training request of a client or of a recipe round.
+
+        Only persisted messages can contain resolved input IDs.
+        """
         sets = command_sets(body)
         return cls.from_json(body, request_id=request_id), sets
 
@@ -196,11 +235,16 @@ class TrainingRequest(LearningRequest, Message):
         samples = value.get("samples", ())
         if "samples" in value and (not isinstance(samples, list) or not samples):
             raise MessageError("samples must be a non-empty list of distinct non-empty sample IDs")
+        extra = value.get("extra_positions", [])
+        if not isinstance(extra, list):
+            raise MessageError("extra_positions must be a list of positions")
         return replace(
             super().from_json(value, request_id=request_id),
             client=value.get("client", {}),
             samples=tuple(samples),
             sources=decode_members(value["sources"]) if "sources" in value else (),
+            extra_positions=tuple(extra),
+            component=value.get("component"),
         )
 
     def to_json(self) -> dict[str, JsonValue]:
@@ -216,6 +260,8 @@ class TrainingRequest(LearningRequest, Message):
                 if self.sources
                 else {}
             ),
+            **({"extra_positions": list(self.extra_positions)} if self.extra_positions else {}),
+            **({"component": self.component} if self.component is not None else {}),
         }
 
 
@@ -228,7 +274,6 @@ __all__ = [
     "SourceMembers",
     "TrainingRequest",
     "parse_client",
-    "read_members",
     "request_from_parameters",
     "request_parameter",
     "source_fields",

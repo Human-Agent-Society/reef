@@ -1,0 +1,23 @@
+{
+  "job_parameters": {
+    "options": {
+      "num-rollout": 100000000,
+      "rollout-batch-size": 256,
+      "global-batch-size": 256,
+      "rollout-max-response-len": 8192,
+      "rollout-max-context-len": 18944,
+      "attention-dropout": 0.0,
+      "hidden-dropout": 0.0,
+      "optimizer": "adam",
+      "lr": 1e-05,
+      "lr-decay-style": "constant",
+      "lr-warmup-iters": 10,
+      "weight-decay": 0.01,
+      "clip-grad": 1.0,
+      "disable-compute-advantages-and-returns": true,
+      "num-steps-per-rollout": 1,
+      "n-samples-per-prompt": 1,
+      "rollout-temperature": 1.0
+    }
+  }
+}

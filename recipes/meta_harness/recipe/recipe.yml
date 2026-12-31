@@ -1,0 +1,38 @@
+# The Meta-Harness recipe (arXiv:2603.28052): a search over complete harness trees, code included, for a fixed model.
+# In each iteration, a proposer model reads the whole search so far and writes one new tree. Reef runs the tree on a
+# benchmark, and it serves when its mean score is above that of the harness that serves. A round ends while tasks run.
+# See ../README.md.
+schema: reef.recipe/1
+name: meta_harness
+version: "1"
+target: harness
+src:
+  entry: src/run.py
+  # A round starts no model call after its first hour, and one call takes at most 3000 seconds.
+  timeout_sec: 7200
+config:
+  # Required. The benchmark that every tree runs on, of at most 1000 tasks. The scenario must use it for training only:
+  # the script reads its tasks and what the runs left, and Reef keeps held-out tasks from it.
+  benchmark: ""
+  # The rollouts of each task, at most 64. One tree runs at most 10000 rollouts.
+  rollouts_per_task: 1
+  # The run ends after this many proposals, also counting the refused ones. 0 sets no limit.
+  iterations: 4
+  # full_history: a proposal branches from any tree of the search. incumbent_only: from the one that serves.
+  mode: full_history
+  # The parts of the harness that a proposal may change, such as [extension]. Empty means every part.
+  components: []
+  # The most files of one proposed tree.
+  max_files: 32
+  # The most runs that one prompt shows, and the most characters of what each one left.
+  max_runs: 16
+  run_chars: 4000
+  # What you ask of the search, in your own words. The proposer reads it in each iteration.
+  instruction: ""
+  # Required. The proposer: a name of inference.models in the deployment file. The model that the scenario serves, active,
+  # never proposes its own harness.
+  model: ""
+  # The seconds that one proposal may take, at most 3000.
+  model_timeout_s: 1800
+permissions:
+  actions: [import_artifact, evaluate]

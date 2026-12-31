@@ -7,6 +7,7 @@ import io
 import json
 import math
 import tarfile
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -17,16 +18,17 @@ from typing import Any, cast
 from urllib.parse import urlencode
 
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.task_service_stubs import task_for
+from tests.support.harbor_tasks import task_for
+from tests.support.polling import async_wait_for_value
 
 from reef.artifact.artifact import Artifact
-from reef.control.api.app import create_app
+from reef.artifact.sources import DirectorySource
+from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.operations.data import DataAccess
-from reef.core.evaluation import PolicyModel
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.core.evaluation.policy import PolicyModel
 from reef.core.serving import ServedArtifact
-from reef.core.tasks import write_harbor_task
+from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE
 from reef.core.work.queue import WorkItem
 from reef.evaluation.activation import EvaluatedActivation
@@ -35,7 +37,7 @@ from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.agent import TreeAgent
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.startup import serving_evaluation
 from reef.storage.coordination.work_queue import WorkQueue
@@ -115,6 +117,48 @@ class ArtifactRuntime(InferenceRuntime):
         return ServedArtifact(artifact_id, self.base_url, self.served_model_name(scenario))
 
 
+class LoadingRuntime(ArtifactRuntime):
+    """An ``ArtifactRuntime`` that answers for the artifacts that it loaded, whose loads a test holds and fails.
+
+    A load waits while ``loads`` is not set, and then raises ``load_error``, unless that is None."""
+
+    def __init__(self) -> None:
+        super().__init__(any_artifact=False)
+        self.loads = threading.Event()
+        self.loads.set()
+        self.load_error: Exception | None = None
+
+    @property
+    def served_artifact_capacity(self) -> int | None:
+        return None
+
+    def activate_checkpoint(self, artifact, *, scenario=None):
+        assert self.loads.wait(30)
+        if self.load_error is not None:
+            raise self.load_error
+        return super().activate_checkpoint(artifact, scenario=scenario)
+
+    def serve_artifact(self, artifact: Artifact, *, scenario: str, serving_config) -> ServedArtifact:
+        assert self.loads.wait(30)
+        return super().serve_artifact(artifact, scenario=scenario, serving_config=serving_config)
+
+
+def imported_weights(dispatcher: Dispatcher, root: Path, text: str) -> str:
+    """Import weights that hold ``text`` into ``s``, serving nothing new, and return their artifact ID."""
+    files, staged = root / "files", root / "staged"
+    files.mkdir(parents=True)
+    staged.mkdir()
+    (files / "config.json").write_text("{}")
+    (files / "model.safetensors").write_text(text)
+    return dispatcher.artifacts.import_artifact(
+        "s",
+        DirectorySource(files, source_version="", link=False),
+        "weights",
+        source={"uri": files.as_uri(), "version": ""},
+        directory=staged,
+    ).artifact_id
+
+
 class ModelCallingLab(TaskLab):
     """Calls the model once through the agent's api_base, then scores the rollout with the task's reward."""
 
@@ -151,11 +195,11 @@ def archive(root: Path, *names: str) -> bytes:
 def evaluating_server(dispatcher: Dispatcher, lab: TaskLab, **options: Any) -> tuple[TestServer, ArtifactEvaluations]:
     """The service and its evaluations. As in one process, the evaluation workers serve each candidate themselves;
     ``options`` go to ``ArtifactEvaluations``."""
-    evaluations = ArtifactEvaluations(dispatcher, **options)
+    evaluations = assemble_evaluations(dispatcher, **options)
     dispatcher.workers.add(
         EvaluationRolloutWorker(
-            dispatcher.queue,
-            LocalCandidateEndpoints(dispatcher.candidates, sources=options.get("sources")),
+            dispatcher.coordination.work_queue,
+            LocalCandidateEndpoints(dispatcher.lifecycle.candidates, sources=options.get("sources")),
             worker_id="evaluation-test",
             lab=lab,
         )
@@ -192,17 +236,28 @@ async def created(
 
 async def taken(queue: WorkQueue, worker_id: str = "w", kind: str = EVALUATION_ROLLOUT_KIND) -> WorkItem:
     """The next item of ``kind`` that ``worker_id`` takes from the evaluations queue. A rollout enters the queue when
-    the results thread settles its evaluation, so the take waits up to 10 seconds."""
-    for _ in range(200):
-        item = queue.take(EVALUATIONS_QUEUE, worker_id, [kind])
-        if item is not None:
-            return item
-        await asyncio.sleep(0.05)
-    raise AssertionError(f"no {kind} item entered the queue")
+    the results thread settles its evaluation, so the take waits for it."""
+
+    async def take() -> WorkItem | None:
+        return queue.take(EVALUATIONS_QUEUE, worker_id, [kind])
+
+    return await async_wait_for_value(take, message=f"no {kind} item entered the queue")
+
+
+async def open_items(queue: WorkQueue, count: int, kind: str | None = None) -> list[WorkItem]:
+    """The items of the scenario ``s`` in the evaluations queue that are not final, by ID, once there are ``count``.
+    ``kind`` limits them to one kind."""
+
+    async def read() -> list[WorkItem] | None:
+        items = [item for item in queue.items(EVALUATIONS_QUEUE, scenario="s", kind=kind) if not item.final]
+        return sorted(items, key=lambda item: item.id) if len(items) == count else None
+
+    return await async_wait_for_value(read, message=f"the queue did not hold {count} items that are not final")
 
 
 class JudgingLab(ModelCallingLab):
-    """As ``ModelCallingLab``, and the verifier of each trial writes two judge calls, a bad line and a trajectory."""
+    """As ``ModelCallingLab``, and the verifier of each trial writes two judge calls, a trajectory, and four
+    lines that are no call: one is no JSON, and three have a label that is no string of 1 to 200 characters."""
 
     def __init__(self, rewards: dict[str, float], trials: Path) -> None:
         super().__init__(rewards)
@@ -224,7 +279,8 @@ class JudgingLab(ModelCallingLab):
             {"request": {"model": "judge", "messages": asked}, "response": {"error": "busy"}, "status": 429,
              "started_at": 6.0, "duration_s": 0.1},
         ]  # fmt: skip
-        (judge / "calls.jsonl").write_text("\n".join([*map(json.dumps, lines), "not json"]) + "\n")
+        refused = [{**lines[0], "label": label} for label in ("", "x" * 201, 7)]
+        (judge / "calls.jsonl").write_text("\n".join([*map(json.dumps, [*lines, *refused]), "not json"]) + "\n")
         document = {"schema_version": "ATIF-v1.4", "agent": {"name": "judge"}, "steps": [{"source": "user"}]}
         (judge / "trajectory.json").write_text(json.dumps(document))
         rewards = {**row.rewards, "rule": 1.0, "judge": 0.5, "unbounded": math.inf}
@@ -258,16 +314,19 @@ class EnvironmentCallingLab(ModelCallingLab):
 
 
 class PayloadReads:
-    """The ``payload`` flag of each ``items`` read of ``queue`` since the wrap, in ``flags``. Each rollout's payload
-    repeats the evaluation's harness, so a read of all the rollouts with payloads grows with the harness size."""
+    """The ``payload`` flag of each ``items`` read of the evaluations in ``queue`` since the wrap, in ``flags``. Each
+    rollout's payload repeats the evaluation's harness, so a read of all the rollouts with payloads grows with the
+    harness size. The other queues do not count: a training worker of the same process can read its requests at any
+    time."""
 
     def __init__(self, queue: Any) -> None:
         self.flags: list[bool] = []
         read = queue.items
 
-        def items(*args: Any, payload: bool = True, **kwargs: Any) -> Any:
-            self.flags.append(payload)
-            return read(*args, payload=payload, **kwargs)
+        def items(queue_name: str, *args: Any, payload: bool = True, **kwargs: Any) -> Any:
+            if queue_name == EVALUATIONS_QUEUE:
+                self.flags.append(payload)
+            return read(queue_name, *args, payload=payload, **kwargs)
 
         queue.items = items
 
@@ -286,12 +345,14 @@ class TreeCallingLab(TaskLab):
         self.agent: TreeAgent | None = None
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
-        import_path = str(agent["import_path"])
-        assert import_path == "reef.harness.harbor.agent:TreeAgent"
+        from harbor.agents.factory import AgentFactory
+        from harbor.models.trial.config import AgentConfig
+
         kwargs = cast(dict[str, Any], agent["kwargs"])
         self.overrides = overrides
-        # Harbor gives the agent the config's env as extra_env.
-        self.agent = TreeAgent(self.logs, extra_env=cast(dict[str, str], agent.get("env") or {}), **kwargs)
+        built = AgentFactory.create_agent_from_config(AgentConfig.model_validate(agent), self.logs)
+        assert isinstance(built, TreeAgent)
+        self.agent = built
         files = Path(kwargs["files_dir"])
         self.rendered = {str(path.relative_to(files)): path.read_text() for path in files.rglob("*") if path.is_file()}
         body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "solve"}]}).encode()
@@ -316,8 +377,15 @@ def harness_tree(root: Path) -> str:
     return f"file://{root}/"
 
 
-def tree_item(dispatcher: Dispatcher, uri: str | None, *, kind: str = "harness", adapter: str | None = "pi") -> str:
-    """Store an artifact item of a harness in another scenario of the owner of ``s``, and return its ID."""
+def tree_item(
+    dispatcher: Dispatcher,
+    uri: str | None,
+    *,
+    kind: str = "harness",
+    adapter: str | None = "pi",
+    owner: str | None = None,
+) -> str:
+    """Store an artifact item of a harness in the data of ``owner`` (None: the owner of ``s``), and return its ID."""
     item_id = f"other/artifact:{uuid.uuid4().hex}"
     metadata = {
         "kind": "artifact",
@@ -325,8 +393,8 @@ def tree_item(dispatcher: Dispatcher, uri: str | None, *, kind: str = "harness",
         **({"adapter": adapter} if adapter else {}),
     }
     content = {"source_uri": uri, "kind": kind, "component": "harness"}
-    owner = cast(str, dispatcher.scenario_owner("s"))
-    DataAccess.of(dispatcher).require_store().create(owner, [NewItem(item_id, content, metadata)])
+    owner = owner or cast(str, dispatcher.settings.scenario_owner("s"))
+    dispatcher.data.require_store().create(owner, [NewItem(item_id, content, metadata)])
     return item_id
 
 

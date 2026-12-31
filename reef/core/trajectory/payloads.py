@@ -23,19 +23,16 @@ original value exactly, so ``provider_payload(atif_call(P))`` equals ``P``.
 from __future__ import annotations
 
 import json
-import mimetypes
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from reef.protocol.base import canonical_json
+from reef.protocol.base import JsonValue, canonical_json
+from reef.protocol.training.images import image_path
 
 #: The providers whose payload shapes this module knows.
 OPENAI_CHAT = "openai-chat"
 ANTHROPIC = "anthropic"
 OPENAI_RESPONSES = "openai-responses"
-
-#: The media types that an ATIF image part can name.
-ATIF_IMAGE_TYPES = ("image/jpeg", "image/png", "image/gif", "image/webp")
 
 
 def patch_of(original: Any, rendered: Any) -> dict[str, Any] | None:
@@ -121,24 +118,6 @@ def without_patch(element: Mapping[str, Any]) -> dict[str, Any]:
 # --- Content ---------------------------------------------------------------------------------------------------
 
 
-def image_path(part: Mapping[str, Any]) -> tuple[str, str] | None:
-    """The ``(media_type, path)`` of a provider image part that ATIF can name, or ``None``."""
-    source = part.get("source")
-    image_url = part.get("image_url")
-    path = image_url.get("url") if isinstance(image_url, Mapping) else image_url
-    if isinstance(source, Mapping):
-        if source.get("type") == "base64":
-            path = f"data:{source.get('media_type')};base64,{source.get('data')}"
-        else:
-            path = path or source.get("url") or source.get("path")
-    if not isinstance(path, str):
-        return None
-    media_type = (source.get("media_type") if isinstance(source, Mapping) else None) or (
-        path[5:].split(";", 1)[0] if path.startswith("data:") else mimetypes.guess_type(path.split("?", 1)[0])[0]
-    )
-    return (media_type, path) if media_type in ATIF_IMAGE_TYPES else None
-
-
 def atif_message(content: Any) -> str | list[dict[str, Any]]:
     """The ATIF message of a provider message's content: a string, or a list of ATIF content parts.
 
@@ -205,12 +184,24 @@ def atif_tool_call(call_id: Any, name: Any, arguments: Any) -> dict[str, Any]:
     """The ATIF tool call of a provider call; a JSON-string ``arguments`` is parsed into an object."""
     if isinstance(arguments, str):
         try:
-            arguments = json.loads(arguments)
-        except json.JSONDecodeError:
+            arguments = arguments_value(arguments)
+        except ValueError:
             arguments = {"raw_arguments": arguments}
     if not isinstance(arguments, Mapping):
         arguments = {"raw_arguments": arguments}
     return {"tool_call_id": str(call_id), "function_name": str(name), "arguments": dict(arguments)}
+
+
+def arguments_value(text: str) -> JsonValue:
+    """The JSON value of a tool call's ``arguments`` string. ``ValueError`` for text that is not JSON, that has a
+    number too long or brackets too deep for Python to read, or whose value has no UTF-8 form, such as half of an
+    escaped emoji."""
+    try:
+        value: JsonValue = json.loads(text)
+        json.dumps(value, ensure_ascii=False).encode()
+    except RecursionError as error:
+        raise ValueError("the tool arguments are nested too deep") from error
+    return value
 
 
 def arguments_json(arguments: Mapping[str, Any]) -> str:
@@ -563,6 +554,7 @@ __all__ = [
     "ANTHROPIC",
     "OPENAI_CHAT",
     "OPENAI_RESPONSES",
+    "arguments_value",
     "atif_agent",
     "atif_message",
     "message_entry",

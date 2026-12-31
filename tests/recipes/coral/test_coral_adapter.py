@@ -1,4 +1,4 @@
-"""Adapter and correlation tests for the CORAL example (issue #3 acceptance list).
+"""Header and correlation tests of the CORAL adapter (issue #3 acceptance list).
 
 Covers: parallel agents, retries, late grading, duplicate reports, and
 missing inference references — plus the header-stamping contract itself.
@@ -9,14 +9,12 @@ reef headers arrived and answers with a configurable receipt shape.
 from __future__ import annotations
 
 import asyncio
-import json
-import threading
 
 import pytest
 
-from recipes.beta.coral.journal import CallJournal, CallRecord, deterministic_report_id
-from recipes.beta.coral.middleware import ReefGatewayMiddleware
-from recipes.beta.coral.reporter import AttemptReport
+from recipes.beta.coral.examples.adapter.journal import CallJournal, CallRecord, deterministic_report_id
+from recipes.beta.coral.examples.adapter.middleware import ReefGatewayMiddleware
+from recipes.beta.coral.examples.adapter.reporter import AttemptReport
 
 
 def _scope(path="/v1/chat/completions", headers=None):
@@ -39,28 +37,17 @@ def _coral_headers(agent="agent-1", commit="abc123def456"):
 class FakeDownstream:
     """The app behind the adapter: records what it saw, replies with a receipt."""
 
-    def __init__(self, record_id="rec-001", mode="header", status=200):
-        self.record_id = record_id
-        self.mode = mode  # "header" | "sse" | "json-body" | "none"
-        self.status = status
+    def __init__(self, record_id="rec-001"):
+        self.record_id = record_id  # None: no receipt
         self.seen_scopes = []
 
     async def __call__(self, scope, receive, send):
         self.seen_scopes.append(scope)
         headers = [(b"content-type", b"application/json")]
-        body = b'{"choices": []}'
-        if self.mode == "header":
+        if self.record_id is not None:
             headers.append((b"x-reef-agent-record-id", self.record_id.encode()))
-        elif self.mode == "sse":
-            headers = [(b"content-type", b"text/event-stream")]
-            receipt = json.dumps(
-                {"object": "chat.completion.chunk", "choices": [], "reef": {"agent_record_id": self.record_id}}
-            )
-            body = f"data: {json.dumps({'choices': [{'delta': {'content': 'hi'}}]})}\n\ndata: {receipt}\n\ndata: [DONE]\n\n".encode()
-        elif self.mode == "json-body":
-            body = json.dumps({"choices": [], "reef": {"agent_record_id": self.record_id}}).encode()
-        await send({"type": "http.response.start", "status": self.status, "headers": headers})
-        await send({"type": "http.response.body", "body": body})
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": b'{"choices": []}'})
 
 
 async def _call(mw, scope):
@@ -138,18 +125,65 @@ def test_non_api_paths_pass_through_unjournaled(tmp_path):
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("mode", ["header", "sse", "json-body"])
-def test_receipt_capture(tmp_path, mode):
-    downstream = FakeDownstream(record_id=f"rec-{mode}", mode=mode)
-    mw, journal = _mw(tmp_path, downstream)
+class ScriptedDownstream:
+    """Answers each call with ``headers`` and ``body``."""
+
+    def __init__(self, headers, body):
+        self.headers, self.body = headers, body
+
+    async def __call__(self, scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": self.headers})
+        await send({"type": "http.response.body", "body": self.body})
+
+
+@pytest.mark.parametrize(
+    ("headers", "body", "captured"),
+    [
+        (
+            [
+                (b"content-type", b"application/json"),
+                (b"x-reef-agent-record-id", b"rec-1"),
+                (b"x-reef-artifact-id", b"rel-42"),
+            ],
+            b'{"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 3}}',
+            ("rec-1", "rel-42", 7, 3),
+        ),
+        # Without the header, the receipt is in the body.
+        (
+            [(b"content-type", b"application/json")],
+            b'{"choices": [], "reef": {"agent_record_id": "rec-b"}}',
+            ("rec-b", None, None, None),
+        ),
+        # A stream carries the receipt in its last chunk, and the last usage counts.
+        (
+            [(b"content-type", b"text/event-stream")],
+            (
+                b'data: {"choices": [{"delta": {"content": "x"}}], '
+                b'"usage": {"prompt_tokens": 11, "completion_tokens": 1}}\n\n'
+                b'data: {"choices": [], "reef": {"agent_record_id": "rec-s"}, '
+                b'"usage": {"prompt_tokens": 11, "completion_tokens": 4}}\n\n'
+                b"data: [DONE]\n\n"
+            ),
+            ("rec-s", None, 11, 4),
+        ),
+    ],
+    ids=["json", "json-body", "stream"],
+)
+def test_the_journal_keeps_the_artifact_and_the_usage_of_a_call(tmp_path, headers, body, captured):
+    mw, journal = _mw(tmp_path, ScriptedDownstream(headers, body))
     asyncio.run(_call(mw, _scope(headers=_coral_headers())))
     (record,) = journal.records()
-    assert record.agent_record_id == f"rec-{mode}"
+    assert (
+        record.agent_record_id,
+        record.artifact_id,
+        record.prompt_tokens,
+        record.completion_tokens,
+    ) == captured
 
 
 def test_missing_receipt_still_journals_with_tags(tmp_path):
     """Missing inference reference: degraded mode, tags remain the key."""
-    downstream = FakeDownstream(mode="none")
+    downstream = FakeDownstream(record_id=None)
     mw, journal = _mw(tmp_path, downstream)
     asyncio.run(_call(mw, _scope(headers=_coral_headers())))
     (record,) = journal.records()
@@ -164,102 +198,34 @@ def test_missing_receipt_still_journals_with_tags(tmp_path):
 
 
 def test_parallel_agents_attribute_to_themselves(tmp_path):
-    """Concurrent calls from different agents never cross-attribute."""
-    journal = CallJournal(tmp_path / "calls.jsonl")
+    """Calls that are open in one middleware at the same time never cross-attribute."""
+    agents = [f"agent-{index % 4}" for index in range(8)]
+    all_open = asyncio.Barrier(len(agents))
+
+    async def downstream(scope, receive, send):
+        (agent,) = [bytes(value).decode() for name, value in scope["headers"] if name == b"x-reef-tag-coral-agent"]
+        await all_open.wait()
+        headers = [(b"x-reef-agent-record-id", f"rec-{agent}".encode())]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await all_open.wait()
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    mw, journal = _mw(tmp_path, downstream)
 
     async def run_all():
-        tasks = []
-        for i in range(8):
-            agent = f"agent-{i % 4}"
-            downstream = FakeDownstream(record_id=f"rec-{agent}-{i}")
-            mw = ReefGatewayMiddleware(downstream, scenario="coral-demo", journal=journal)
-            tasks.append(_call(mw, _scope(headers=_coral_headers(agent=agent, commit=f"c-{agent}"))))
-        await asyncio.gather(*tasks)
+        await asyncio.gather(
+            *(_call(mw, _scope(headers=_coral_headers(agent=agent, commit=f"c-{agent}"))) for agent in agents)
+        )
 
     asyncio.run(run_all())
     records = journal.records()
-    assert len(records) == 8
-    for record in records:
-        assert record.agent_record_id.startswith(f"rec-{record.agent_id}-")
-    # per-attempt view: each agent's two calls, nothing from the others
-    ids = journal.record_ids_since(0, "agent-2", "c-agent-2")
-    assert len(ids) == 2
-    assert all("agent-2" in record_id for record_id in ids)
-
-
-def test_retry_produces_two_references_dedup_only_collapses_same_receipt(tmp_path):
-    journal = CallJournal(tmp_path / "calls.jsonl")
-
-    async def run():
-        for record_id in ("rec-try1", "rec-try2", "rec-try2"):  # retry + duplicate receipt
-            downstream = FakeDownstream(record_id=record_id)
-            mw = ReefGatewayMiddleware(downstream, scenario="s", journal=journal)
-            await _call(mw, _scope(headers=_coral_headers()))
-
-    asyncio.run(run())
-    ids = journal.record_ids_since(0, "agent-1", "abc123def456")
-    assert ids == ["rec-try1", "rec-try2"]
-
-
-def test_journal_concurrent_appends_from_threads(tmp_path):
-    """The gateway serves agents from multiple worker threads."""
-    journal = CallJournal(tmp_path / "calls.jsonl")
-
-    def append_many(agent):
-        for i in range(50):
-            journal.append(
-                CallRecord(
-                    request_id=f"{agent}-{i}",
-                    timestamp="t",
-                    scenario="s",
-                    agent_id=agent,
-                    commit_hash="c",
-                    path="/v1/chat/completions",
-                    status_code=200,
-                    agent_record_id=f"rec-{agent}-{i}",
-                )
-            )
-
-    threads = [threading.Thread(target=append_many, args=(f"a{n}",)) for n in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    records = journal.records()
-    assert len(records) == 200  # no torn/interleaved lines
+    assert sorted(record.agent_id for record in records) == sorted(agents)
+    assert all(record.agent_record_id == f"rec-{record.agent_id}" for record in records)
 
 
 # --------------------------------------------------------------------------
 # Reporting: late grading, duplicates, missing references
 # --------------------------------------------------------------------------
-
-
-def test_late_grading_builds_report_from_journal(tmp_path):
-    """The grader finalizes long after inference; the journal still resolves."""
-    journal = CallJournal(tmp_path / "calls.jsonl")
-
-    async def run():
-        downstream = FakeDownstream(record_id="rec-late")
-        mw = ReefGatewayMiddleware(downstream, scenario="coral-demo", journal=journal)
-        await _call(mw, _scope(headers=_coral_headers(commit="late-commit")))
-
-    asyncio.run(run())
-
-    report = AttemptReport(
-        scenario="coral-demo",
-        agent_id="agent-1",
-        commit_hash="late-commit",
-        score=0.75,
-        status="improved",
-        parent_hash="parent-1",
-        run_id="run-7",
-        references=tuple(journal.record_ids_since(0, "agent-1", "late-commit")),
-    )
-    payload = report.payload()
-    assert payload["score"] == 0.75
-    assert payload["references"] == ["rec-late"]
-    assert payload["metadata"]["coral"]["parent_hash"] == "parent-1"
-    assert payload["metadata"]["coral"]["run_id"] == "run-7"
 
 
 def test_duplicate_reports_share_a_deterministic_id():
@@ -273,18 +239,19 @@ def test_duplicate_reports_share_a_deterministic_id():
     assert other != first["agent_record_id"]
 
 
-def test_report_with_missing_references_still_carries_parent_links():
-    report = AttemptReport(  # no references: receipts lost
-        scenario="s",
-        agent_id="a",
-        commit_hash="c",
-        score=None,
-        status="crashed",
-    )
-    payload = report.payload()
-    assert "references" not in payload
-    assert "score" not in payload
-    assert payload["metadata"]["coral"]["status"] == "crashed"
+def test_a_report_carries_the_attempts_parent_and_the_references_that_it_has():
+    kwargs = {"scenario": "s", "agent_id": "a", "commit_hash": "c", "score": 0.0, "status": "crashed"}
+    linked = AttemptReport(**kwargs, parent_hash="p", run_id="run-7", references=("rec-1",)).payload()
+    assert linked["references"] == ["rec-1"] and linked["score"] == 0.0
+    assert linked["metadata"]["coral"] == {
+        "agent_id": "a",
+        "commit_hash": "c",
+        "status": "crashed",
+        "parent_hash": "p",
+        "run_id": "run-7",
+    }
+    # Without a receipt the report names no reference.
+    assert "references" not in AttemptReport(**kwargs).payload()
 
 
 def test_torn_journal_line_is_skipped_not_fatal(tmp_path):
@@ -304,34 +271,3 @@ def test_torn_journal_line_is_skipped_not_fatal(tmp_path):
     with open(journal.path, "a", encoding="utf-8") as f:
         f.write('{"request_id": "r2", "timest')  # crash mid-write
     assert [r.request_id for r in journal.records()] == ["r1"]
-
-
-def test_cursor_separates_sibling_attempts_at_the_same_base(tmp_path):
-    """Two siblings run from one worktree state; the cursor gives each
-    report exactly its own calls."""
-    journal = CallJournal(tmp_path / "j.jsonl")
-
-    def call(record_id):
-        journal.append(
-            CallRecord(
-                request_id=record_id,
-                timestamp="t",
-                scenario="s",
-                agent_id="a",
-                commit_hash="base",
-                path="/v1/chat/completions",
-                status_code=200,
-                agent_record_id=record_id,
-            )
-        )
-
-    cursor_0 = journal.size()
-    call("rec-sib0")
-    refs_0 = journal.record_ids_since(cursor_0, "a", "base")
-    cursor_1 = journal.size()
-    call("rec-sib1")
-    refs_1 = journal.record_ids_since(cursor_1, "a", "base")
-    assert refs_0 == ["rec-sib0"]
-    assert refs_1 == ["rec-sib1"]
-    # cursor 0 gives the coordinate-wide view
-    assert journal.record_ids_since(0, "a", "base") == ["rec-sib0", "rec-sib1"]

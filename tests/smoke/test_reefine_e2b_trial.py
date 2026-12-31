@@ -8,7 +8,7 @@ import os
 import pytest
 
 from reef.execution.sandbox.config import build_executor
-from reef.execution.sandbox.e2b import E2BExecutor
+from reef.execution.sandbox.e2b.executor import E2BExecutor
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.vendor_install import AdapterProgram
 from reef.train.harness_backend.methods.reefine.agent import launch_pi

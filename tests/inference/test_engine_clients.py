@@ -47,3 +47,12 @@ def test_by_default_only_the_base_url_uses_the_runtime_handler() -> None:
     runtime = InferenceProxyRuntime(base_url="https://engine.example/base", inference_timeout_s=5)
     assert runtime.handler_for("https://engine.example/base") is not None
     assert runtime.handler_for("https://engine.example/other") is None
+
+
+def test_only_engines_with_converted_calls_load_the_converter():
+    def clients(runtime):
+        return DeploymentEngineClients(runtime, provider_key=None, timeout_seconds=1.0)
+
+    assert clients(InferenceProxyRuntime(base_url="http://engine", apis=("openai",))).converts_calls
+    assert not clients(InferenceProxyRuntime(base_url="http://provider")).converts_calls
+    assert not clients(None).converts_calls

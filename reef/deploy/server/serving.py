@@ -42,6 +42,9 @@ INFERENCE_RESERVED_OPTIONS = MANAGED_ENGINE_OPTIONS | {
     "lora-target-modules",
 }
 
+#: The adapters that an engine keeps loaded without ``inference.max-loaded-adapters``: the served one and its successor.
+DEFAULT_LOADED_ADAPTERS = 2
+
 #: The settings that configure Reef's engines, with their public names.
 ENGINE_SETTINGS = (
     ("inference_backend", "inference.backend"),
@@ -52,7 +55,6 @@ ENGINE_SETTINGS = (
     ("inference_remote", "inference.remote"),
     ("inference_handler_factory", "inference.handler-factory"),
     ("inference_handler_config", "inference.handler-config"),
-    ("inference_prefix_sharing", "inference.prefix-sharing"),
 )
 
 
@@ -70,8 +72,11 @@ def configured_engine_settings(settings: ServiceSettings) -> list[str]:
     """The public names of the engine settings that ``settings`` sets."""
     values = asdict(settings)
     configured = [name for key, name in ENGINE_SETTINGS if values[key] not in (None, {}, False)]
-    if settings.inference_max_loaded_adapters != 1:
+    # One adapter asks nothing of the engines, so a deployment that pins it keeps its serving.
+    if settings.inference_max_loaded_adapters not in (None, 1):
         configured.append("inference.max-loaded-adapters")
+    if settings.inference_prefix_sharing is not None:
+        configured.append("inference.prefix-sharing")
     return configured
 
 
@@ -293,8 +298,8 @@ def serving_runtime_config(
         "num_gpus": profile.num_gpus,
         "tensor_parallel_size": profile.tensor_parallel_size,
         "options": dict(profile.options),
-        "adapter_capacity": settings.inference_max_loaded_adapters,
-        "prefix_sharing": settings.inference_prefix_sharing,
+        "adapter_capacity": settings.inference_max_loaded_adapters or DEFAULT_LOADED_ADAPTERS,
+        "prefix_sharing": True if settings.inference_prefix_sharing is None else settings.inference_prefix_sharing,
         "executor": rollout.backend,
         "executor_options": dict(rollout.options),
         "inference_timeout_s": settings.inference_timeout_s,

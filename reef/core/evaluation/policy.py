@@ -100,18 +100,19 @@ class PolicyModel:
 class PolicyEvaluation:
     """One evaluation of a policy: the policy, and the score of each of its rollouts.
 
-    Values: ``harness`` and ``model`` are the policy that every rollout ran. ``scores`` holds the score of each
+    Values: ``harness`` and ``model`` are the policy that every rollout ran; ``model`` is None for a harness that calls
+    no model, such as Harbor's ``oracle`` agent. ``scores`` holds the score of each
     rollout, by task, in run order. ``mean_score`` is ``mean_score(scores.rollouts())``.
     Purpose: an evaluation of an artifact gives it; ``to_json`` and ``from_json`` keep it with the evaluation.
     """
 
     harness: PolicyHarness
-    model: PolicyModel
+    model: PolicyModel | None
     scores: RolloutScores
 
     def __post_init__(self) -> None:
-        if not isinstance(self.harness, PolicyHarness) or not isinstance(self.model, PolicyModel):
-            raise TypeError("a policy evaluation holds a PolicyHarness and a PolicyModel")
+        if not isinstance(self.harness, PolicyHarness) or not isinstance(self.model, PolicyModel | None):
+            raise TypeError("a policy evaluation holds a PolicyHarness, and a PolicyModel or None")
         if not isinstance(self.scores, RolloutScores):
             raise TypeError("a policy evaluation holds RolloutScores")
 
@@ -120,7 +121,11 @@ class PolicyEvaluation:
         return mean_score(self.scores.rollouts())
 
     def to_json(self) -> dict[str, Any]:
-        return {"harness": self.harness.to_json(), "model": self.model.to_json(), "scores": self.scores.to_json()}
+        return {
+            "harness": self.harness.to_json(),
+            "model": None if self.model is None else self.model.to_json(),
+            "scores": self.scores.to_json(),
+        }
 
     @classmethod
     def from_json(cls, value: object) -> PolicyEvaluation:
@@ -129,7 +134,7 @@ class PolicyEvaluation:
             raise ValueError("a policy evaluation is an object of harness, model and scores")
         return cls(
             PolicyHarness.from_json(value["harness"]),
-            PolicyModel.from_json(value["model"]),
+            None if value["model"] is None else PolicyModel.from_json(value["model"]),
             RolloutScores.from_json(value["scores"]),
         )
 
@@ -138,20 +143,21 @@ class PolicyEvaluation:
 class RolloutRequest:
     """One rollout to run: a task, under a harness and a model.
 
-    Values: ``harness`` and ``model`` are the policy of the rollout. ``task`` is a non-empty task: a task prompt,
+    Values: ``harness`` and ``model`` are the policy of the rollout; ``model`` is None for a harness that calls no
+    model. ``task`` is a non-empty task: a task prompt,
     or the path of a Harbor task directory. ``record_dir`` is None, or a directory that does not exist yet, where
     the runner keeps the rollout's trajectory.
     Purpose: a caller gives requests to ``RolloutRunner.run_rollouts``, which runs one rollout for each.
     """
 
     harness: PolicyHarness
-    model: PolicyModel
+    model: PolicyModel | None
     task: str
     record_dir: Path | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.harness, PolicyHarness) or not isinstance(self.model, PolicyModel):
-            raise TypeError("a rollout request holds a PolicyHarness and a PolicyModel")
+        if not isinstance(self.harness, PolicyHarness) or not isinstance(self.model, PolicyModel | None):
+            raise TypeError("a rollout request holds a PolicyHarness, and a PolicyModel or None")
         if not isinstance(self.task, str) or not self.task:
             raise ValueError("a rollout request names a non-empty task")
         if self.record_dir is not None and not isinstance(self.record_dir, Path):

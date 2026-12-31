@@ -31,7 +31,8 @@ from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.gateway import AgentGateway, AgentTool
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import headless_argv, headless_env, launch_agent, read_session
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 from reef.protocol.base import ReefError
 from reef.train.harness_backend.contract import AgentExecution, AgentOutcome, Services
 from reef.train.harness_backend.workspace import Workspace
@@ -126,12 +127,12 @@ class CheckTool(AgentTool):
 
 
 class EvaluateTool(AgentTool):
-    """``evaluate``: score a tree of the workspace on tasks, through the score cache and the job's budget."""
+    """``evaluate``: score a tree of the workspace on tasks, through the score cache."""
 
     name = "evaluate"
     description = (
         "Score a tree of the job's workspace on tasks, repeats runs each. A scored run in the history is "
-        "reused; new runs spend the job's run budget. Answers tree (its checksum) and runs: one "
+        "reused. Answers tree (its checksum) and runs: one "
         "record per run with its task, repeat, score (null when it could not run), failure, reply, and "
         "directory (its files, from the workspace)."
     )

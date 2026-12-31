@@ -18,11 +18,15 @@ declares four things and, optionally, the checks of the agent's config files:
   model endpoint (``model_binding``).
 - ``run``: ``task``, the headless invocation (``{task}`` substituted
   per run), the variables beside the relocation ones, and optionally
+  ``container_argv``, the invocation in a task's container in place of
+  ``argv``, ``container_env``, the variables that a run there adds,
   ``stdin``, true when the agent reads the task from stdin once its
   ``{task}`` arguments are left out (``task_on_stdin``), ``skills``, the directory under the root where the agent reads the skills
   that a Harbor task gives it, and ``mcp``, how the agent reads the MCP
-  servers that a Harbor task gives it (``TaskMcpServers``); and ``layer``,
-  how a person's machine runs the agent (``AdapterLayer``).
+  servers that a Harbor task gives it (``TaskMcpServers``); ``layer``,
+  how a person's machine runs the agent (``AdapterLayer``); and
+  ``stream_rewrites``, the changes that Reef makes to the model streams it
+  relays to this agent (``STREAM_REWRITES`` lists the names).
 - ``config`` (optional checks): named JSON config files with their enforced
   defaults (a ``primary`` target is required) and their checks (a key of the
   merged config and the matcher every value there must match; see
@@ -33,6 +37,7 @@ declares four things and, optionally, the checks of the agent's config files:
   pinned version, which Reef installs on the host that runs the runs,
   and a client installs on a person's machine that lacks the agent; Reef
   never hosts or proxies binary bytes.
+- ``deps`` (optional) lists the commands Reef puts on the agent's PATH in Harbor trials.
 - ``self_isolating`` (optional): the adapter runs tasks inside its own
   container, so nesting in Reef's jail is refused unless its
   ``execution_validator`` accepts the configuration (such as a remote task
@@ -191,6 +196,7 @@ ADAPTER_KEYS = frozenset(
         "name",
         "binary",
         "install",
+        "deps",
         "renderer",
         "execution_validator",
         "evolve",
@@ -257,6 +263,12 @@ INSTALL_KINDS = ("npm", "git", "uv")
 _INSTALL_PACKAGE_PATTERN = re.compile(r"^[@A-Za-z0-9._/-]+$")
 _INSTALL_VERSION_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 _INSTALL_REPOSITORY_PATTERN = re.compile(r"^https://[A-Za-z0-9._/-]+$")
+#: An optional dependency group of a git install's Python package.
+_INSTALL_EXTRA_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+#: A PEP 440 version override for a git install (``uv pip install --override``), such as ``pillow>=12.2.0,<13``.
+INSTALL_OVERRIDE_PATTERN = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:===|==|!=|<=|>=|~=|<|>)[A-Za-z0-9._*+-]+(?:,(?:===|==|!=|<=|>=|~=|<|>)[A-Za-z0-9._*+-]+)*$"
+)
 #: One more npm package of an npm install, as ``name@version``.
 _INSTALL_PACKAGE_SPEC_PATTERN = re.compile(r"^@?[A-Za-z0-9._/-]+@[A-Za-z0-9._-]+$")
 #: An npm install's command name, and the path of its file under the npm prefix once ``{cpu}`` is filled in.
@@ -273,9 +285,13 @@ class InstallSpec:
     pinned ``version`` (what ``--version`` must report), and where the
     installed binary lands relative to the install prefix (``binary_path``).
     The ``git`` kind adds the ``repository`` to clone and the ``ref`` to
-    check out. The ``npm`` kind can add ``packages``, more npm packages as
+    check out, and can add ``extras``, the optional dependency groups of the
+    Python package to install with it, and ``overrides``, PEP 440 dependency
+    overrides passed to ``uv pip install --override`` when building a container
+    bundle (for example to allow a wheel-bearing version on older ``manylinux``
+    platforms). The ``npm`` kind can add ``packages``, more npm packages as
     ``name@version`` that the agent's npm bundle for a task container holds,
-    such as a tool that the agent runs. ``commands`` maps a command name to
+    such as pi's MCP SDK. ``commands`` maps a command name to
     a file under the bundle's npm prefix, where ``{cpu}`` is the container's
     CPU as npm names it: the bundle links the command into its ``bin``, which
     comes first on the agent's PATH (``reef.harness.harbor.agent_bundle``).
@@ -290,6 +306,13 @@ class InstallSpec:
     ref: str = ""
     packages: tuple[str, ...] = ()
     commands: Mapping[str, str] = field(default_factory=dict)
+    extras: tuple[str, ...] = ()
+    overrides: tuple[str, ...] = ()
+
+
+def with_extras(requirement: str, extras: Sequence[str]) -> str:
+    """``requirement``, a path or a URL of a Python package, with ``extras`` as pip and uv read them."""
+    return f"{requirement}[{','.join(extras)}]" if extras else requirement
 
 
 @dataclass(frozen=True)
@@ -398,6 +421,9 @@ class AdapterDescriptor:
     #: The arguments of a headless run that continues the agent's last session in the same run root, with the same
     #: slots as ``argv``; empty when the agent cannot continue a session.
     resume_argv: tuple[str, ...] = ()
+    #: The arguments of a headless run in a Harbor task's container, with the same slots as ``argv``; empty when the
+    #: run there takes ``argv``. For an agent that sets its own sandbox by an argument (see ``container_env``).
+    container_argv: tuple[str, ...] = ()
     #: The directory under the run root where the agent reads the skills that a Harbor task gives it
     #: (``environment.skills_dir``), each as ``<name>/SKILL.md``; ``None`` when the agent reads no such directory.
     task_skills_path: str | None = None
@@ -411,6 +437,9 @@ class AdapterDescriptor:
     #: the matching set when it runs evaluation runs, so the served tree
     #: never carries a provider binding.
     model_binding: Mapping[str, tuple[Mapping[str, Any], ...]] = field(default_factory=dict)
+    #: Variables that only a run in a Harbor task's container gets, over ``env``. The container is the boundary there,
+    #: so an agent whose own sandbox cannot start in a container turns it off here and keeps it on the Reef host.
+    container_env: Mapping[str, str] = field(default_factory=dict)
     #: Service environment variables a run under the local executor keeps: the service's own value, else
     #: the default, where ``{home}`` is the service's home directory; an empty default leaves the variable
     #: unset. For a host tool the relocated ``HOME`` would otherwise hide, such as a docker CLI.
@@ -425,6 +454,32 @@ class AdapterDescriptor:
     #: How a person's machine runs the agent with a snapshot over its own configuration; ``None`` when the adapter
     #: does not run on a person's machine.
     layer: AdapterLayer | None = None
+    #: The names of the changes that Reef makes to the model streams it relays to this agent (``STREAM_REWRITES``).
+    stream_rewrites: tuple[str, ...] = ()
+    #: Commands the agent needs on its PATH in a Harbor trial, regardless of how the agent installs.
+    deps: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        # The instruction goes on stdin or in the arguments, never in both.
+        if self.task_on_stdin and self.takes_task_directory:
+            raise DescriptorError(f"adapter {self.name!r} run task 'stdin' needs an instruction, not a task directory")
+        commands = {"argv": self.argv, "resume_argv": self.resume_argv, "container_argv": self.container_argv}
+        for name, arguments in commands.items():
+            if self.task_on_stdin and any("{task}" in token and token != "{task}" for token in arguments):
+                raise DescriptorError(
+                    f"adapter {self.name!r} run task 'stdin' needs an instruction in {name} tokens that are "
+                    "'{task}' alone"
+                )
+
+    def tree_facts(self) -> dict[str, Any]:
+        """What code that edits a tree of the adapter needs to know, as JSON: ``adapter``, the adapter's name;
+        ``parts``, each part of the tree by its name (``Part.to_json``); and ``config_targets``, the names that the
+        config part's ``{name}`` takes, sorted."""
+        return {
+            "adapter": self.name,
+            "parts": {name: part.to_json() for name, part in self.layout.parts.items()},
+            "config_targets": sorted(self.config_targets),
+        }
 
     def place_root(self, files: Mapping[str, str], root: str) -> dict[str, str]:
         """``files`` with ``{root}`` in each config file replaced by ``root``, the directory that holds the render

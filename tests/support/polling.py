@@ -8,6 +8,9 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+#: The limit of a wait whose end a test expects. It only ends a test that hangs, so a slow machine has time enough.
+WAIT_SECONDS = 30.0
+
 
 def became_true(
     condition: Callable[[], bool], *, timeout_seconds: float = 10.0, interval_seconds: float = 0.01
@@ -28,7 +31,7 @@ def became_true(
 def wait_until(
     condition: Callable[[], bool],
     *,
-    timeout_seconds: float = 10.0,
+    timeout_seconds: float = WAIT_SECONDS,
     interval_seconds: float = 0.01,
     message: str = "the condition did not become true",
 ) -> None:
@@ -42,7 +45,7 @@ def wait_for_value[
 ](
     read: Callable[[], T | None],
     *,
-    timeout_seconds: float = 10.0,
+    timeout_seconds: float = WAIT_SECONDS,
     interval_seconds: float = 0.01,
     message: str = "the value did not appear",
 ) -> T:
@@ -58,7 +61,7 @@ def wait_for_value[
 async def async_became_true(
     condition: Callable[[], bool | Awaitable[bool]],
     *,
-    timeout_seconds: float = 10.0,
+    timeout_seconds: float = WAIT_SECONDS,
     interval_seconds: float = 0.01,
 ) -> bool:
     """Whether ``condition`` returned true within ``timeout_seconds``.
@@ -91,7 +94,7 @@ async def async_became_true(
 async def async_wait_until(
     condition: Callable[[], bool | Awaitable[bool]],
     *,
-    timeout_seconds: float = 10.0,
+    timeout_seconds: float = WAIT_SECONDS,
     interval_seconds: float = 0.01,
     message: str = "the condition did not become true",
 ) -> None:
@@ -105,7 +108,7 @@ async def async_wait_for_value[
 ](
     read: Callable[[], Awaitable[T | None]],
     *,
-    timeout_seconds: float = 10.0,
+    timeout_seconds: float = WAIT_SECONDS,
     interval_seconds: float = 0.01,
     message: str = "the value did not appear",
 ) -> T:
@@ -132,7 +135,7 @@ async def async_wait_for_value[
         raise AssertionError(f"{message} within {timeout_seconds} s") from None
 
 
-def written_pid(path: Path, *, timeout_seconds: float = 10.0) -> int:
+def written_pid(path: Path, *, timeout_seconds: float = WAIT_SECONDS) -> int:
     """The process ID that another process writes to ``path``.
 
     ``Path.write_text`` and ``open(..., "w")`` make the file before they write the text, so the file can

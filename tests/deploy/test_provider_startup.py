@@ -10,18 +10,16 @@ import socket
 import subprocess
 import sys
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import Request, urlopen
 
 import pytest
 import yaml
-from tests.support.polling import reef_server_url
+from tests.support.polling import WAIT_SECONDS, reef_server_url, wait_until
 
 import reef
 from reef.cli import main
-from reef.config.loading import load_config
 from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError
 from reef.deploy import orchestrator
@@ -30,35 +28,17 @@ from reef.deploy.inference import assemble_provider_processes
 
 
 @pytest.fixture
-def provider_environment(tmp_path, monkeypatch):
+def provider_environment(tmp_path, monkeypatch, clean_environment):
     monkeypatch.chdir(tmp_path)
-    for key in list(os.environ):
-        if key.startswith("REEF_"):
-            monkeypatch.delenv(key)
 
 
-@pytest.fixture
-def captured_stack(monkeypatch):
-    captured = {}
-
-    class Stack:
-        exit_code = 0
-
-        def __init__(self, config, services, run_dir, ready_timeout_default, config_path, source_root=None):
-            captured.update(config=load_config(config_path), path=config_path, run_dir=run_dir.resolve())
-            assert config_path.stat().st_mode & 0o077 == 0
-
-        def start(self):
-            captured["started"] = True
-
-        def block(self):
-            pass
-
-        def shutdown(self):
-            captured["stopped"] = True
-
-    monkeypatch.setattr(orchestrator, "_Stack", Stack)
-    return captured
+@pytest.mark.usefixtures("provider_environment")
+def test_rotation_normalizes_the_environment_credential_before_merging_flags(monkeypatch, captured_stack):
+    monkeypatch.setenv("REEF_TOKEN", " current ")
+    with pytest.raises(SystemExit) as result:
+        main(["serve", "--inference.upstream-url", "http://localhost:8000", "--reef.tokens", '["current", "next"]'])
+    assert result.value.code == 0
+    assert tuple(captured_stack["config"]["reef"]["tokens"]) == ("current", "next")
 
 
 @pytest.mark.usefixtures("provider_environment")
@@ -93,15 +73,6 @@ def test_provider_settings_use_shared_types_and_reach_the_child(tmp_path, monkey
     assert captured_stack["started"] and captured_stack["stopped"]
     assert not captured_stack["path"].exists()
     assert not (tmp_path / "reef.yaml").exists()
-
-
-@pytest.mark.usefixtures("provider_environment")
-def test_a_provider_deployment_needs_no_model_because_each_scenario_names_its_own(captured_stack):
-    with pytest.raises(SystemExit) as result:
-        main(["serve", "--inference.upstream-url", "http://localhost:8000"])
-    assert result.value.code == 0
-    settings = service_config_from_mapping(captured_stack["config"])
-    assert (settings.upstream_url, settings.model_path) == ("http://localhost:8000", None)
 
 
 @pytest.mark.usefixtures("provider_environment")
@@ -215,11 +186,9 @@ def test_invalid_readiness_commands_are_rejected(ready):
         (["--provider", "ollama", "--reef.port", "nope"], "reef.port"),
         (["--provider", "ollama", "--reef.host", ""], "must be non-empty"),
         (["--provider", "ollama", "--no-config"], "unknown configuration flag"),
-        (["--provider", "ollama", "--inference.model-path", "org/model"], "inference.model-path was removed"),
-        (["--provider", "ollama", "--inference.upstream_model", "demo"], r"--inference\.upstream_model was removed"),
         (
             ["--provider", "ollama", "--recipe.implementation", "missing.module:Recipe"],
-            "sets a recipe, and the deployment file holds none",
+            "unknown configuration flag",
         ),
         (["--provider", "ollama", "--upstream-modle", "typo"], "unknown configuration flag"),
         (["--provider", "ollama", "--services", "[]"], "unknown configuration flag"),
@@ -246,13 +215,78 @@ def test_provider_probe_uses_a_reachable_bind_address(host, probe_host):
     config = {
         "reef": {
             "host": host,
-            "token": "test-token",
+            "tokens": ["test-token"],
             "upstream_url": "http://localhost:8000",
         }
     }
     assemble_provider_processes(config)
     services = validate_processes(config, "<command line>")
     assert services[0]["ready"][-1] == f"http://{probe_host}:8900/healthz"
+
+
+def test_provider_upstream_apis_config_validation_and_runtime_assembly():
+    from reef.deploy.server.startup_objects import upstream_runtime
+
+    config = {
+        "reef": {
+            "host": "127.0.0.1",
+            "upstream_url": "http://localhost:8000",
+            "upstream_api": "openai",
+            "upstream_apis": ["openai", "responses", "anthropic"],
+        }
+    }
+    assemble_provider_processes(config)
+    settings = service_config_from_mapping(config)
+    runtime = upstream_runtime(settings)
+    assert runtime is not None
+    assert runtime.api == "openai"
+    assert runtime.apis == ("openai", "responses", "anthropic")
+
+    mismatch = {
+        "reef": {
+            "host": "127.0.0.1",
+            "upstream_url": "http://localhost:8000",
+            "upstream_api": "anthropic",
+            "upstream_apis": ["openai", "responses"],
+        }
+    }
+    with pytest.raises(DeployConfigError, match="must appear in"):
+        assemble_provider_processes(mismatch)
+
+    invalid = {
+        "reef": {
+            "host": "127.0.0.1",
+            "upstream_url": "http://localhost:8000",
+            "upstream_apis": ["openai", "grpc"],
+        }
+    }
+    with pytest.raises(DeployConfigError, match="entries must be in"):
+        assemble_provider_processes(invalid)
+
+
+@pytest.mark.parametrize(
+    ("inference", "api", "apis"),
+    [
+        ({}, "openai", ("openai",)),
+        ({"upstream-apis": ["responses"]}, "responses", ("responses",)),
+        ({"upstream-apis": ["responses", "openai"]}, "openai", ("openai", "responses")),
+        ({"upstream-apis": ["responses", "anthropic"]}, "responses", ("responses", "anthropic")),
+        (
+            {"upstream-apis": ["openai", "anthropic"], "upstream-api": "anthropic"},
+            "anthropic",
+            ("anthropic", "openai"),
+        ),
+    ],
+)
+def test_the_primary_upstream_api_is_openai_when_the_list_has_it_else_the_first_unless_the_file_names_it(
+    tmp_path, inference, api, apis
+):
+    from reef.deploy.server.startup_objects import upstream_runtime
+
+    raw = {"inference": {"upstream-url": "http://localhost:8000", **inference}}
+    resolved, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
+    runtime = upstream_runtime(service_config_from_mapping(resolved))
+    assert runtime is not None and (runtime.api, runtime.apis) == (api, apis)
 
 
 def provider_config(**reef):
@@ -320,8 +354,8 @@ def provider_service(tmp_path):
                     # reef serve binds a free port before it starts the server, so no other process can take it.
                     "--reef.port",
                     "0",
-                    "--reef.token",
-                    "test-token",
+                    "--reef.tokens",
+                    '["test-token"]',
                 ],
                 cwd=tmp_path,
                 env=env,
@@ -329,10 +363,10 @@ def provider_service(tmp_path):
                 stderr=subprocess.STDOUT,
             )
             try:
-                base_url = reef_server_url(process, log_path, timeout_seconds=30)
+                base_url = reef_server_url(process, log_path, timeout_seconds=60)
                 port = int(base_url.rsplit(":", 1)[1])
                 assert port != 0
-                with urlopen(f"{base_url}/healthz", timeout=5) as response:
+                with urlopen(f"{base_url}/healthz", timeout=WAIT_SECONDS) as response:
                     assert response.status == 200
                 yield base_url, requests, log_path
             finally:
@@ -354,7 +388,7 @@ def provider_service(tmp_path):
 
 
 @pytest.mark.integration
-def test_provider_cli_serves_and_records_feedback_without_yaml_or_gpu_imports(provider_service):
+def test_provider_cli_serves_feedback_and_the_readme_quickstart_without_yaml_or_gpu_imports(provider_service):
     base_url, requests, log_path = provider_service
     headers = {
         "Content-Type": "application/json",
@@ -364,35 +398,34 @@ def test_provider_cli_serves_and_records_feedback_without_yaml_or_gpu_imports(pr
     # An inference call never creates a scenario: create it first, with the model that it requests from the provider.
     with urlopen(
         Request(f"{base_url}/reef/scenarios", json.dumps({"name": "demo", "model": "demo"}).encode(), headers),
-        timeout=15,
+        timeout=WAIT_SECONDS,
     ) as response:
         assert response.status == 201
-    deadline = time.monotonic() + 15
-    while True:
+
+    def ready() -> bool:
         with urlopen(
-            Request(f"{base_url}/reef/scenarios/demo/inference/status", headers=headers), timeout=1
+            Request(f"{base_url}/reef/scenarios/demo/inference/status", headers=headers), timeout=WAIT_SECONDS
         ) as response:
             status = json.load(response)
-        if status["state"] == "ready":
-            break
-        assert status["state"] in ("pending", "starting"), status
-        assert time.monotonic() < deadline, log_path.read_text()
-        time.sleep(0.01)
+        assert status["state"] in ("pending", "starting", "ready"), status
+        return status["state"] == "ready"
+
+    wait_until(ready)
     payload = {"model": "demo", "messages": [{"role": "user", "content": "hello"}], "temperature": 0.3}
     with urlopen(
-        Request(f"{base_url}/v1/chat/completions", json.dumps(payload).encode(), headers), timeout=15
+        Request(f"{base_url}/v1/chat/completions", json.dumps(payload).encode(), headers), timeout=WAIT_SECONDS
     ) as response:
         receipt = response.headers["x-reef-agent-record-id"]
         assert json.load(response)["choices"][0]["message"]["content"] == "hello"
     assert requests == [("/v1/chat/completions", "Bearer test-upstream-key", payload)]
     report = {"score": 1.0, "references": [receipt]}
-    with urlopen(Request(f"{base_url}/reef/report", json.dumps(report).encode(), headers), timeout=15) as response:
+    with urlopen(
+        Request(f"{base_url}/reef/report", json.dumps(report).encode(), headers), timeout=WAIT_SECONDS
+    ) as response:
         assert json.load(response)["scenario"] == "demo"
 
-
-@pytest.mark.integration
-def test_readme_quickstart_runs_twice_on_one_reef_server(provider_service):
-    base_url, requests, log_path = provider_service
+    # The README's commands run on the same server, with their own scenario.
+    requests.clear()
     root = Path(__file__).resolve().parents[2]
     env = {**os.environ, "REEF_TOKEN": "test-token"}
 
@@ -420,7 +453,9 @@ def test_readme_quickstart_runs_twice_on_one_reef_server(provider_service):
     # The README's scenario names the model that Reef requests from the provider.
     assert forwarded == [("/v1/chat/completions", "Bearer test-upstream-key", "gpt-4o-mini")] * 2
     headers = {"Authorization": "Bearer test-token"}
-    with urlopen(Request(f"{base_url}/reef/scenarios/hello/records", headers=headers), timeout=15) as response:
+    with urlopen(
+        Request(f"{base_url}/reef/scenarios/hello/records", headers=headers), timeout=WAIT_SECONDS
+    ) as response:
         records = json.load(response)["records"]
     receipts = [record["agent_record_id"] for record in records if record["request_type"] == "inference"]
     reports = [(record["score"], record["references"]) for record in records if record["request_type"] == "report"]

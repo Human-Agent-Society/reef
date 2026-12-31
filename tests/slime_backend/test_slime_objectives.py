@@ -11,10 +11,10 @@ from tests.support.grouped_pg import PgAlgorithm
 from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.trajectories import policy_trajectory
 
-from reef.core.plugins import PluginConfigError
+from reef.core.plugins import PluginConfigError, class_reference
 from reef.protocol.training.job_data import JobData
 from reef.train.entropic_advantages import adaptive_entropic_advantages
-from reef.train.objectives import TrainingSignal, class_reference
+from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import (
@@ -23,11 +23,11 @@ from reef.train.slime_backend.objectives.loss_families import (
     resolve_loss_family,
 )
 from reef.train.slime_backend.objectives.native import SlimeNativeAlgorithm
-from reef.train.slime_backend.objectives.opd import OpdAlgorithm
-from reef.train.slime_backend.objectives.opsd import OpsdAlgorithm
+from reef.train.slime_backend.objectives.opd.algorithm import OpdAlgorithm
+from reef.train.slime_backend.objectives.opsd.algorithm import OpsdAlgorithm
 from reef.train.slime_backend.objectives.sao.algorithm import SaoAlgorithm
-from reef.train.slime_backend.objectives.sdft import SdftAlgorithm
-from reef.train.slime_backend.objectives.sdpo import SdpoAlgorithm
+from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm
+from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
 from reef.train.slime_backend.preparation import prepare_slime_job
@@ -52,6 +52,10 @@ class NamelessObjective(SlimeAlgorithm):
 
 class TextEpochsObjective(ExampleObjective):
     supports_multiple_epochs = "yes"  # type: ignore[assignment]
+
+
+class LaggedObjective(ExampleObjective):
+    max_artifact_lag = 2
 
 
 def plain_preparation(batch, state):
@@ -112,6 +116,7 @@ def test_a_class_reference_resolves_without_any_table():
         ("SlimeAlgorithm", "names an abstract class"),
         ("NamelessObjective", "non-empty name"),
         ("TextEpochsObjective", "supports_multiple_epochs as a bool"),
+        ("LaggedObjective", "declares max_artifact_lag"),
     ],
 )
 def test_a_reference_to_no_valid_objective_is_refused(reference, message):
@@ -165,9 +170,8 @@ def test_a_distillation_algorithm_is_a_built_in_name(objective, algorithm_class)
     assert loss_family_reference(algorithm) == objective
     assert resolve_loss_family(objective) is resolve_loss_family(BUILTIN_ALGORITHMS[objective])
     assert algorithm.worker_function_problems() == []
-    # A distillation teacher scores the weights that a job starts with: one pass over the data, and on-policy data.
+    # A distillation teacher scores the weights that a job starts with: one pass over the data.
     assert not algorithm.supports_multiple_epochs
-    assert algorithm_class.max_artifact_lag == 0
 
 
 @pytest.mark.parametrize("objective", ["sft", "slime_dataset", "sdft", "opd", "opsd", "sdpo", "tttd", "openclawrl"])
@@ -186,11 +190,6 @@ def test_a_job_checks_its_schedule_against_its_objective():
     with pytest.raises(ValueError, match="'tttd' does not support 2 epochs per job"):
         resolve_objective("tttd").validate_scheduling(StepScheduling(epochs=2))
     TttdAlgorithm().validate_scheduling(StepScheduling(shuffle=True))
-
-
-def test_algorithms_keep_each_sample_its_own_rollout_by_default():
-    assert SlimeAlgorithm.rollout_unit == "sample"
-    assert SaoAlgorithm.rollout_unit == TttdAlgorithm.rollout_unit == "sample"
 
 
 def test_a_skipped_job_keeps_the_proposed_state_without_resolving_a_loss():
@@ -232,24 +231,19 @@ def test_group_advantages_are_computed_before_optimizer_partitioning():
     assert len(prepared.metrics["adaptive_betas"]) == 2
 
 
-def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_class():
-    # The process imports the recipe class that the config names, and nothing that registers an objective. A recipe
-    # names its algorithm classes or a built-in name, and the backend imports the class. No torch, Ray or Slime loads.
+def test_a_built_in_objective_resolves_in_a_process_without_torch_ray_and_slime():
+    # The process imports nothing that registers an objective: a job names a built-in algorithm, and the backend
+    # imports its class. No torch, Ray or Slime loads.
     subprocess.run(
         [
             sys.executable,
             "-c",
             (
                 "import sys\n"
-                "from reef.control.recipe.registry import recipe_class_for\n"
-                "coral = recipe_class_for('recipes.beta.coral.recipe:CoralRecipe')\n"
-                "recipes = [coral] + [recipe_class_for(f'recipes.{name}.recipe:{cls}') for name, cls in (\n"
-                "    ('tttd', 'TTTDRecipe'), ('openclawrl', 'OpenClawRLRecipe'))]\n"
                 "from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family\n"
                 "from reef.train.slime_backend.objectives import resolve_objective\n"
                 "from reef.train.step_scheduling import StepScheduling\n"
-                "names = [recipe.default_parameters('slime')['trajectory']['objective'] for recipe in recipes]\n"
-                "for name in [*names, 'sao']:\n"
+                "for name in ('tttd', 'openclawrl', 'sao'):\n"
                 "    objective = resolve_objective(name)\n"
                 "    objective.validate_scheduling(StepScheduling())\n"
                 "    family = resolve_loss_family(loss_family_reference(objective))\n"

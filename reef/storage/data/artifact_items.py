@@ -3,7 +3,7 @@
 An artifact item is a reference: its content says what the artifact is and where its files are, and the files stay
 where they are. There are two kinds of artifact item of an owner ``o``.
 
-* The item of an artifact that a scenario ``s`` of ``o`` lists (``Scenario.artifacts``). Let ``a`` be that row. Its
+* The item of an artifact that a scenario ``s`` of ``o`` lists (``ScenarioArtifactCatalog.artifacts``). Let ``a`` be that row. Its
   item has the ID ``<s>/<a.artifact_id>``, unique within ``o`` because a scenario name has no ``/`` and an artifact
   ID is unique within its scenario. Its metadata is ``kind: artifact`` and ``origin: {scenario: s, artifact_id}``
   of ``a``. Its content is ``{source_uri, kind, component}``: ``component`` of ``a``, ``kind`` the ``ArtifactKind`` of the component (null when the scenario declares none), and

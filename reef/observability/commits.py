@@ -25,7 +25,7 @@ from reef.observability.base import (
     TrainingExperimentEvent,
 )
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.observer import CommitObserver, ObservedScenarioStore
+from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.store import ScenarioStore
 
 logger = logging.getLogger(__name__)
@@ -127,7 +127,8 @@ def training_starts(source: ArtifactSelection, commit: CommitRecord) -> Artifact
 
 
 class CommitExperimentObserver(CommitObserver):
-    """Observe serialized commits for one recovered scenario storage session."""
+    """Observe serialized commits for one recovered scenario storage session: it adds itself to ``store``'s
+    observers (``ScenarioStore.observe``)."""
 
     def __init__(
         self,
@@ -156,7 +157,7 @@ class CommitExperimentObserver(CommitObserver):
         self.last_reported_commit_number = commit_number
         self.run_segment, self.run_step = store.training_run_position() if store.durable else (0, 0)
         self.durable = store.durable
-        self.store: ScenarioStore = ObservedScenarioStore(store, self)
+        store.observe(self)
         self.prepared: PreparedExperiment | None = None
         self.reports = reports if reports is not None else ExperimentReportQueue(tracker)
 
@@ -192,7 +193,7 @@ class CommitExperimentObserver(CommitObserver):
                 self.run_segment, self.run_step = commit.commit_number, 0
             elif commit.operation == "training":
                 self.run_step += 1
-        if commit.operation in ("activate", "import", "sync", "serve", "stop_serving"):
+        if commit.operation in ("activate", "restore", "import", "sync", "serve", "stop_serving"):
             # These change what serves or what exists, not the training run: no tracker event.
             return
         if commit.operation == "train_from":

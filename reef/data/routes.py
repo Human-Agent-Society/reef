@@ -7,7 +7,6 @@ import hashlib
 import hmac
 import logging
 import time
-import uuid
 from collections.abc import Mapping
 from functools import partial
 from typing import cast
@@ -18,6 +17,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.auth import QUEUE_ROUTES
 from reef.core.http.data import log_line, task_incarnation, task_response, utc_time, work_item
+from reef.core.http.errors import error_response
 from reef.core.http.resources import (
     DATA_ROUTES,
     READS,
@@ -33,8 +33,7 @@ from reef.core.messages import read_int, read_text, read_texts
 from reef.core.values import strict_json_object
 from reef.core.work.catalog import CONTRACTS
 from reef.core.work.evaluation import EVALUATIONS_QUEUE
-from reef.core.work.samples import RECORD_SELECTION_KIND, SAMPLES_QUEUE
-from reef.data.assignments import worker_operation
+from reef.data.assignments import parse_claim_request, worker_operation
 from reef.data.records import record_operation
 from reef.data.serving import serving_operation
 from reef.data.tasks import (
@@ -54,7 +53,14 @@ from reef.protocol.base import JsonValue, ReefError, canonical_json, require_tex
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue, check_log_page
 from reef.storage.scenario.records import RecordConflictError
-from reef.storage.sql.coordination.work_queue import SQLWorkQueue, WorkRequestConflictError
+from reef.storage.sql.coordination.request_receipts import (
+    WorkRequestConflictError,
+    has_active_receipt,
+    request_receipt_id,
+    request_transaction,
+    signing_key,
+)
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 logger = logging.getLogger(__name__)
 
@@ -112,11 +118,13 @@ def read_task(
     }
 
 
-def attach_lease(value: dict[str, JsonValue], secret: str, *, replay_queue: WorkQueue | None) -> None:
-    """Reconstruct a private credential from the token-free receipt only for its original principal."""
+def attach_lease(value: dict[str, JsonValue], secret: str, queue: WorkQueue, *, replayed: bool) -> None:
+    """Reconstruct a private credential from the token-free receipt only for its original principal. For a
+    ``replayed`` receipt, the lease that ``queue`` stores now must hold at the time of ``queue``. Any other lease is new:
+    its transaction just gave it, so a later sample of the time does not refuse a claim that is already stored."""
     item = work_item(value)
-    if replay_queue is not None:
-        current = replay_queue.read(item.queue, item.id)
+    if replayed:
+        current = queue.read(item.queue, item.id)
         if current is None or (current.created_sequence, current.attempt_count, current.worker_id) != (
             item.created_sequence,
             item.attempt_count,
@@ -124,7 +132,7 @@ def attach_lease(value: dict[str, JsonValue], secret: str, *, replay_queue: Work
         ):
             raise WorkLeaseLostError("the original assignment no longer exists")
         item = current
-    if item.lease_expires_at is None or item.lease_expires_at <= time.time():
+    if item.lease_expires_at is None or (replayed and item.lease_expires_at <= queue.current_time()):
         raise WorkLeaseLostError("the original lease expired")
     value["lease"] = {**claim_for(item, secret), "expires_at": utc_time(item.lease_expires_at)}
 
@@ -137,44 +145,37 @@ def encode_response(value: dict[str, JsonValue]) -> bytes:
 
 
 def with_leases(
-    reply: dict[str, JsonValue], action: str, secret: str, *, replay_queue: WorkQueue | None
+    reply: dict[str, JsonValue], action: str, secret: str, queue: WorkQueue, *, replayed: bool
 ) -> dict[str, JsonValue]:
     """A copy of ``reply`` with the private lease of each assignment of a claim, or of a heartbeat.
 
-    Input: the token-free reply of ``action``, the caller's ``secret`` and, for a replayed receipt, the queue that
-    ``attach_lease`` checks the original assignment against. Output: a copy of ``reply``; for ``claims`` each
-    assignment, and for ``heartbeat`` the reply itself, carries its ``lease``. Other actions give an unchanged copy.
+    Input: the token-free reply of ``action``, the caller's ``secret``, the ``queue`` that holds the
+    assignments, and whether the reply is of a replayed receipt, whose assignments ``attach_lease`` checks again.
+    Output: a copy of ``reply``; for ``claims`` each assignment, and for ``heartbeat`` the reply itself, carries its ``lease``. Other actions give an unchanged copy.
     Failure: ``WorkLeaseLostError`` from ``attach_lease`` when an assignment or its lease is no longer current.
     """
     result = dict(reply)
     if action == "claims":
         assignments = [dict(entry) for entry in cast(list[dict[str, JsonValue]], reply["assignments"])]
         for assignment in assignments:
-            attach_lease(assignment, secret, replay_queue=replay_queue)
+            attach_lease(assignment, secret, queue, replayed=replayed)
         result["assignments"] = cast(list[JsonValue], assignments)
     elif action == "heartbeat":
-        attach_lease(result, secret, replay_queue=replay_queue)
+        attach_lease(result, secret, queue, replayed=replayed)
     return result
 
 
-def with_default_operations(name: str, role: str, action: str, body: dict[str, JsonValue]) -> dict[str, JsonValue]:
+def with_default_operations(name: str, action: str, body: dict[str, JsonValue]) -> dict[str, JsonValue]:
     """``body`` with the default ``operations`` of a claim, when the claim names none.
 
-    Input: the queue ``name``, the caller's ``role``, the ``action`` and the request body. Output: for a ``claims``
-    request without ``operations`` on a queue with a fixed set of operations, a copy of ``body`` that lists those
-    operations; else ``body`` itself. On the samples queue, only control takes the record selection, and only the
-    samples service takes the other operations. It raises nothing.
+    Input: the queue ``name``, the ``action`` and the request body. Output: for a ``claims`` request without
+    ``operations`` on a queue with a fixed set of operations, a copy of ``body`` that lists those operations, or the
+    ``default`` one of the queue's resource; else ``body`` itself. It raises nothing.
     """
     if action != "claims" or "operations" in body or not RESOURCES[name].operations:
         return body
-    # A fixed family has an enumerable default. Samples and Control share a
-    # collection but can never take each other's operations.
-    operations: list[JsonValue] = [
-        operation
-        for operation in RESOURCES[name].operations
-        if name != SAMPLES_QUEUE or (operation == RECORD_SELECTION_KIND) == (role == "control")
-    ]
-    return {**body, "operations": operations}
+    default = RESOURCES[name].default
+    return {**body, "operations": [default] if default else list(RESOURCES[name].operations)}
 
 
 def requeue_expired_reply(
@@ -260,7 +261,7 @@ def mutation_receipt(
         reply = producer_operation(bound, name, item_id, action, role, body)
     # Budget the actual wire body, including private lease fields, while rollback is still possible.
     try:
-        encode_response(with_leases(reply, action, secret, replay_queue=None))
+        encode_response(with_leases(reply, action, secret, bound, replayed=False))
     except QueueResponseTooLargeError:
         assignments = cast(list[dict[str, JsonValue]], reply["assignments"]) if action == "claims" else []
         if len(assignments) == 1:
@@ -296,14 +297,13 @@ def queue_request(
     one item; ``WorkRequestConflictError`` when ``key`` names a different request; and the errors of each operation.
     """
     original = body
-    body = with_default_operations(name, role, action, body)
+    body = with_default_operations(name, action, body)
     authorize(role, name, action, body)
     if action == "read-results" and name == EVALUATIONS_QUEUE:
         return 200, encode_response(evaluation_results(queue, item_id, query))
     if action == "read-logs":
-        # Retention and allocation take the same counter lock. Keep both log queries
-        # on the validated allocation until the page and its continuation are known.
-        with queue.transaction() as bound:
+        # Read both the work item and its log lines from one snapshot without taking WORK_SEQUENCE.
+        with queue.read_transaction() as bound:
             page = read_task(bound, name, item_id, action, query)
         return 200, encode_response(page)
     if action in RESOURCE_READS:
@@ -312,15 +312,34 @@ def queue_request(
         return 200, encode_response(read_tasks(queue, name, action, body))
     if action == "current-request":
         return 200, encode_response(serving_operation(queue, action, body, secret))
+    if action == "logs" or (action == "heartbeat" and "expected_revision" not in body):
+        # Lease extensions and log appends are idempotent without WORK_SEQUENCE or 7-day receipts. A heartbeat that
+        # names a revision runs in the request transaction below, which keeps its check and its write together.
+        reply = worker_operation(queue, name, item_id, action, body, secret)
+        result = with_leases(reply, action, secret, queue, replayed=False)
+        return 200, encode_response(result)
 
     fingerprint = hashlib.sha256(canonical_json(original).encode()).hexdigest()
     # Keep receipt identities distinct from any earlier, differently shaped transport.
     path = ROOT + canonical_json([name, item_id, action])
+    request_id = request_receipt_id(principal, "POST", path, key)
     recovery_limit = 16
     excluded_item_ids: set[str] = set()
     # An oversized reply rolls back. Try again with one item: a claim skips each oversized assignment, and a
     # recovery of one oversized item commits without it.
     while True:
+        if action == "claims":
+            _, claim_kinds, *_ = parse_claim_request(queue, CONTRACTS[name], body)
+            # Look for work first and for a receipt after it: a request of the same key that commits between the two
+            # looks has its receipt seen, so this one replays it instead of answering that nothing came.
+            if not queue.has_claimable(
+                name, claim_kinds, exclude_item_ids=excluded_item_ids
+            ) and not has_active_receipt(queue, request_id):
+                raise EmptyPollError
+        elif action == "requeue-expired":
+            check_fields(body)
+            if not queue.maintenance.has_expired() and not has_active_receipt(queue, request_id):
+                raise EmptyPollError
         previous_excluded = len(excluded_item_ids)
         operation = partial(
             mutation_receipt,
@@ -334,7 +353,7 @@ def queue_request(
             excluded_item_ids=excluded_item_ids,
         )
         try:
-            receipt, replayed = queue.request_transaction(principal, "POST", path, key, fingerprint, operation)
+            receipt, replayed = request_transaction(queue, principal, "POST", path, key, fingerprint, operation)
             break
         except QueueResponseTooLargeError:
             if action == "claims" and (len(excluded_item_ids) > previous_excluded or body.get("limit", 1) != 1):
@@ -344,18 +363,13 @@ def queue_request(
             else:
                 raise
     reply = cast(dict[str, JsonValue], receipt["body"])
-    result = with_leases(reply, action, secret, replay_queue=queue if replayed else None)
+    result = with_leases(reply, action, secret, queue, replayed=replayed)
     return cast(int, receipt["status"]), encode_response(result)
 
 
 def problem(status: int, code: str, message: str) -> web.Response:
-    return web.json_response(
-        {
-            "error": {"code": code, "message": message, "retryable": status == 503},
-            "request_id": uuid.uuid4().hex,
-        },
-        status=status,
-    )
+    """The JSON error answer (``error_response``) of a queue route; only an unavailable store (503) is retryable."""
+    return error_response(status, code, message, retryable=status == 503)
 
 
 def records_request(
@@ -400,7 +414,7 @@ def register_internal_routes(
     credentials = {
         role: hashlib.sha256(require_text(token, "queue token").encode()).digest() for role, token in tokens.items()
     }
-    signing_key = queue.signing_key().encode()
+    claim_key = signing_key(queue).encode()
     routes: set[web.AbstractRoute] = set()
     app[QUEUE_ROUTES] = routes
     operations: dict[web.AbstractRoute, tuple[str, str]] = {}
@@ -414,7 +428,7 @@ def register_internal_routes(
         if request.headers.get("X-Reef-Deployment") != deployment:
             return problem(403, "forbidden", "deployment is outside the credential's scope")
         principal = canonical_json([deployment, role, presented.hex()])
-        secret = hmac.new(signing_key, principal.encode(), hashlib.sha256).hexdigest()
+        secret = hmac.new(claim_key, principal.encode(), hashlib.sha256).hexdigest()
         name, action = operations[request.match_info.route]
         item_id = next(iter(request.match_info.values()), "")
         key = request.headers.get("Idempotency-Key", "")
@@ -462,8 +476,14 @@ def register_internal_routes(
                     # seven days of receipts for every idle 200 ms worker tick.
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
+                        # The read can sample the time of the database, so it must not block the event loop.
+                        server_time = await asyncio.to_thread(queue.current_time)
                         return web.json_response(
-                            {"assignments": [], "server_time": utc_time(time.time()), "poll_after_seconds": 0.2}
+                            {
+                                "assignments": [],
+                                "server_time": utc_time(server_time),
+                                "poll_after_seconds": 0.2,
+                            }
                         )
                     await asyncio.sleep(min(0.2, remaining))
         except PermissionError:

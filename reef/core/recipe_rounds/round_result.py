@@ -15,6 +15,7 @@ from pathlib import Path
 from harbor.models.trial.result import TrialResult
 from pydantic import ValidationError
 
+from reef.core.plain_files import read_plain_text
 from reef.core.recipe_rounds.round_values import RoundCheckResult
 from reef.core.tasks.harbor import primary_reward
 from reef.protocol.base import ReefError, object_copy
@@ -49,11 +50,11 @@ def read_round_check(trial_directory: Path) -> RoundCheckResult:
     if trial.verifier_result is None:
         return RoundCheckResult(None, "the tests wrote no reward.json", None, reward, metrics)
 
-    decision_path = trial_directory / "verifier" / DECISION_FILE
-    if not decision_path.is_file():
-        return RoundCheckResult(None, f"the tests wrote no {DECISION_FILE}", None, reward, metrics)
     try:
-        decision = json.loads(decision_path.read_text(encoding="utf-8"))
+        text = read_plain_text(trial_directory / "verifier" / DECISION_FILE)
+        if text is None:
+            return RoundCheckResult(None, f"the tests wrote no {DECISION_FILE}", None, reward, metrics)
+        decision = json.loads(text)
     except (OSError, ValueError):
         return RoundCheckResult(None, f"{DECISION_FILE} is not JSON", None, reward, metrics)
     if not isinstance(decision, dict) or set(decision) - DECISION_KEYS or not {"activate", "reason"} <= set(decision):

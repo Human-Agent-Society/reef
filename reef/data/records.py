@@ -16,9 +16,9 @@ from reef.protocol.records import AgentRecord, RequestType
 
 def record_scenario(dispatcher: Dispatcher, scenario: str) -> Scenario:
     """Resolve an existing scenario under its caller-held lock, rejecting a cached but deleted instance."""
-    if dispatcher.registry.was_deleted(scenario):
+    if dispatcher.lifecycle.registry.was_deleted(scenario):
         raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-    return dispatcher.registry.require(scenario)
+    return dispatcher.lifecycle.registry.require(scenario)
 
 
 def record_operation(dispatcher: Dispatcher, action: str, body: dict[str, JsonValue]) -> dict[str, JsonValue] | None:
@@ -42,7 +42,7 @@ def record_operation(dispatcher: Dispatcher, action: str, body: dict[str, JsonVa
         if any(item.scenario != scenario for item in items):
             raise ValueError("a record batch must contain records from one scenario")
         dispatcher.records.check_record_images(items)
-        with dispatcher.registry.lock_for(scenario):
+        with dispatcher.lifecycle.registry.lock_for(scenario):
             current = record_scenario(dispatcher, scenario)
             if action == "append":
                 stored, inserted = ingest.append_record(current, items[0])
@@ -53,7 +53,7 @@ def record_operation(dispatcher: Dispatcher, action: str, body: dict[str, JsonVa
         closed_fields(body, {"scenario", "record_id"})
         scenario = require_text(body["scenario"], "scenario")
         record_id = read_text(body, "record_id")
-        with dispatcher.registry.lock_for(scenario):
+        with dispatcher.lifecycle.registry.lock_for(scenario):
             detail = read_record(record_scenario(dispatcher, scenario), record_id)
         return None if detail is None else {"record": object_value(detail, "record detail")}
     if action == "list":
@@ -63,7 +63,7 @@ def record_operation(dispatcher: Dispatcher, action: str, body: dict[str, JsonVa
         limit = integer_value(body.get("limit", 50), "limit", minimum=1)
         request_type = body.get("request_type")
         selected_type = None if request_type is None else RequestType(require_text(request_type, "request_type"))
-        with dispatcher.registry.lock_for(scenario):
+        with dispatcher.lifecycle.registry.lock_for(scenario):
             page = object_value(
                 read_records(
                     record_scenario(dispatcher, scenario),

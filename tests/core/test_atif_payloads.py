@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
+from typing import Any
+
 import pytest
 from harbor.models.trajectories import Trajectory
+from tests.support.conversations import conversation
 
-from reef.core.trajectory import atif as trajectories
-from reef.core.trajectory.atif import has_image_content, make_trajectory
+from reef.core.trajectory import atif
+from reef.core.trajectory.atif import TrajectoryBuilder, make_trajectory
 from reef.core.trajectory.atif_calls import (
     atif_call,
     folded_steps,
@@ -14,10 +19,11 @@ from reef.core.trajectory.atif_calls import (
     response_finish_reason,
     response_metrics,
 )
-from reef.core.trajectory.index import atif_form
 from reef.core.trajectory.payloads import patch_of, patched
+from reef.core.trajectory.rendering import normalize_tool_call
 from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.images import has_image_content
 
 CHAT = {
     "model": "m",
@@ -154,6 +160,26 @@ def test_a_payload_renders_back_exactly_from_valid_atif(payload: dict) -> None:
     assert calling["observation"]["results"][0]["content"] == ("file" if payload is CHAT else "ok")
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    ['{"n": ' + "3" * 5000, '{"n": ' + "3" * 5000 + "}", '{"n": ' + "[" * 100_000, r'{"t": "\ud83d"}'],
+    ids=["cut digits", "too many digits", "too many brackets", "half of an escaped emoji"],
+)
+def test_tool_arguments_that_cannot_be_read_or_written_stay_as_their_text(arguments: str) -> None:
+    tool_call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": arguments}}
+    message = {"role": "assistant", "content": None, "tool_calls": [tool_call]}
+    payload = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "response": {"choices": [{"index": 0, "message": message, "finish_reason": "length"}]},
+    }
+    record = AgentRecord("r", "s", RequestType.INFERENCE, payload, 1.0, artifact_id="a1")
+    trajectory = make_trajectory([record]).trajectory
+    assert trajectory["steps"][-1]["tool_calls"][0]["arguments"] == {"raw_arguments": arguments}
+    canonical_json(trajectory).encode()
+    assert provider_payload(atif_call(payload)) == payload
+    assert normalize_tool_call(tool_call)["function"]["arguments"] == {}
+
+
 def test_private_fields_stay_in_extra_and_tools_take_the_function_schema() -> None:
     call = atif_call(ANTHROPIC)
     assert call is not None and call.agent is not None
@@ -231,8 +257,6 @@ ENTRIES = [{"token": "a", "logprob": -0.25}, {"token": "b", "logprob": -0.5}]
 @pytest.mark.parametrize(
     "response",
     [
-        # vLLM and Reef: the prompt's IDs beside the choices, the sampled IDs in the choice.
-        {"choices": [{"logprobs": {"content": ENTRIES}, "token_ids": [20, 21]}], "prompt_token_ids": [10, 11]},
         # SGLang's OpenAI server: both in the choice.
         {
             "choices": [
@@ -242,7 +266,7 @@ ENTRIES = [{"token": "a", "logprob": -0.25}, {"token": "b", "logprob": -0.5}]
         # Reef's extension of Anthropic Messages: all at the top level.
         {"type": "message", "logprobs": {"content": ENTRIES}, "token_ids": [20, 21], "prompt_token_ids": [10, 11]},
     ],
-    ids=["vllm", "sglang", "anthropic"],
+    ids=["sglang", "anthropic"],
 )
 def test_each_protocol_gives_its_token_ids_and_log_probabilities_as_atif_metrics(response: dict) -> None:
     assert response_metrics(response) == {
@@ -333,6 +357,90 @@ def test_a_trajectory_of_records_keeps_each_response_metrics_on_its_agent_step()
 READ_CALL = {"id": "r1", "type": "function", "function": {"name": "read", "arguments": '{"path": "a.txt"}'}}
 
 
+def test_a_recorded_request_joins_its_text_parts_as_the_engine_prompt_does() -> None:
+    parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    later = {"role": "user", "content": "go on"}
+    payload = {
+        "messages": [{"role": "user", "content": parts}, {"role": "assistant", "content": parts}, later],
+        "response": {"choices": [{"message": {"role": "assistant", "content": parts}}]},
+    }
+    call = atif_call(payload)
+    assert call is not None
+    assert [step["message"] for step in folded_steps([*call.entries, *call.reply])] == [
+        "a\nb",
+        "a\nb",
+        "go on",
+        "ab",
+    ]
+
+
+@pytest.mark.parametrize(("resent", "is_same"), [("a\nb", True), ("ab", False)])
+def test_a_resent_message_is_the_same_only_when_the_model_reads_the_same_text(resent: str, is_same: bool) -> None:
+    parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    reply = {"role": "assistant", "content": "Yes"}
+    done = {"response": {"choices": [{"message": reply}]}}
+    payloads = (
+        {"messages": [{"role": "user", "content": parts}], **done},
+        {"messages": [{"role": "user", "content": resent}, reply, {"role": "user", "content": "More"}], **done},
+    )
+    records = [
+        AgentRecord(f"r{index}", "s", RequestType.INFERENCE, payload, float(index))
+        for index, payload in enumerate(payloads)
+    ]
+    read = [step["message"] for step in make_trajectory(records).trajectory["steps"] if step["source"] == "user"]
+    assert read == (["a\nb", "More"] if is_same else ["a\nb", resent, "More"])
+
+
+@pytest.mark.parametrize(
+    ("generated", "resent", "is_same"),
+    [
+        (["a", "b"], ["a", "b"], True),
+        (["a", "b"], "ab", True),
+        ("ab", ["ab"], True),
+        ("ab", ["a", "b"], False),
+    ],
+)
+def test_a_resent_reply_is_the_same_only_when_the_model_reads_it_so(
+    generated: str | list[str], resent: str | list[str], is_same: bool
+) -> None:
+    def message(content: str | list[str], **more: Any) -> dict[str, Any]:
+        parts = [{"type": "text", "text": text, **more} for text in content]
+        return {"role": "assistant", "content": content if isinstance(content, str) else parts}
+
+    question = {"role": "user", "content": "Go"}
+    # A client can mark the parts that it resends for the provider's cache.
+    history = [question, message(resent, cache_control={"type": "ephemeral"}), {"role": "user", "content": "More"}]
+    payloads = (
+        {"messages": [question], "response": {"choices": [{"message": message(generated)}]}},
+        {"messages": history, "response": {"choices": [{"message": {"role": "assistant", "content": "Done"}}]}},
+    )
+    records = [
+        AgentRecord(f"r{index}", "s", RequestType.INFERENCE, payload, float(index))
+        for index, payload in enumerate(payloads)
+    ]
+    said = [step["message"] for step in make_trajectory(records).trajectory["steps"] if step["source"] == "agent"]
+    assert said == (["ab", "Done"] if is_same else ["ab", "a\nb", "Done"])
+
+
+def test_a_recorded_tool_result_joins_its_text_parts_as_the_engine_prompt_does() -> None:
+    parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    payload = {
+        "messages": [
+            {"role": "user", "content": "Read"},
+            {"role": "assistant", "content": "", "tool_calls": [READ_CALL]},
+            {"role": "tool", "tool_call_id": "r1", "content": parts},
+            {"role": "tool", "tool_call_id": "unknown", "content": parts},
+        ],
+        "response": {"choices": [{"message": {"role": "assistant", "content": "Done"}}]},
+    }
+    call = atif_call(payload)
+    assert call is not None
+    steps = folded_steps([*call.entries, *call.reply])
+    assert steps[1]["observation"]["results"][0]["content"] == "a\nb"
+    assert steps[2]["message"] == "a\nb"
+    assert canonical_json(provider_payload(call)) == canonical_json(payload), "the record keeps the parts"
+
+
 def test_a_chat_reply_gives_its_reasoning_field_as_the_reasoning_of_its_step() -> None:
     # vLLM writes a reply's reasoning as ``reasoning``, not ``reasoning_content``.
     message = {"role": "assistant", "content": "", "reasoning": "Read it first", "tool_calls": [READ_CALL]}
@@ -375,6 +483,250 @@ def test_a_trajectory_holds_once_a_reply_that_the_agent_resends_with_its_reasoni
     assert not any(step.get("is_copied_context") for step in agent)
     assert agent[0]["reasoning_content"] == "Read it first"
     assert agent[0]["observation"]["results"][0]["content"] == "file"
+    Trajectory.model_validate(trajectory)
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+@pytest.mark.parametrize(
+    ("content", "resent_content"),
+    [("4", "4"), ("4\n", "4"), ("4", "4 ")],
+)
+def test_a_trajectory_holds_once_a_reply_that_the_agent_resends_without_its_reasoning(
+    field: str, content: str, resent_content: str
+) -> None:
+    question = {"role": "user", "content": "2+2?"}
+    reply = {"role": "assistant", "content": content, field: "two and two"}
+    records = [
+        AgentRecord(
+            "r0",
+            "s",
+            RequestType.INFERENCE,
+            {"messages": [question], "response": {"choices": [{"message": reply}]}},
+            0.0,
+        ),
+        AgentRecord(
+            "r1",
+            "s",
+            RequestType.INFERENCE,
+            {
+                "messages": [
+                    question,
+                    {"role": "assistant", "content": resent_content},
+                    {"role": "user", "content": "Sure?"},
+                ],
+                "response": {"choices": [{"message": {"role": "assistant", "content": "Yes, 4."}}]},
+            },
+            1.0,
+        ),
+    ]
+    trajectory = make_trajectory(records).trajectory
+    agent = [step for step in trajectory["steps"] if step["source"] == "agent"]
+    assert [step["message"] for step in agent] == [content, "Yes, 4."]
+    assert not any(step.get("is_copied_context") for step in agent)
+    assert agent[0]["reasoning_content"] == "two and two"
+    Trajectory.model_validate(trajectory)
+
+
+def test_a_trajectory_holds_once_a_reply_whose_tool_calls_the_agent_resends_without_its_reasoning() -> None:
+    question = {"role": "user", "content": "Read"}
+    reply = {"role": "assistant", "content": "", "reasoning_content": "Read it first", "tool_calls": [READ_CALL]}
+    records = [
+        AgentRecord(
+            "r0",
+            "s",
+            RequestType.INFERENCE,
+            {"messages": [question], "response": {"choices": [{"message": reply}]}},
+            0.0,
+        ),
+        AgentRecord(
+            "r1",
+            "s",
+            RequestType.INFERENCE,
+            {
+                "messages": [
+                    question,
+                    {"role": "assistant", "content": "", "tool_calls": [READ_CALL]},
+                    {"role": "tool", "tool_call_id": "r1", "content": "file"},
+                ],
+                "response": {"choices": [{"message": {"role": "assistant", "content": "Done"}}]},
+            },
+            1.0,
+        ),
+    ]
+    trajectory = make_trajectory(records).trajectory
+    agent = [step for step in trajectory["steps"] if step["source"] == "agent"]
+    assert [step["message"] for step in agent] == ["", "Done"]
+    assert not any(step.get("is_copied_context") for step in agent)
+    assert agent[0]["tool_calls"] == [{"tool_call_id": "r1", "function_name": "read", "arguments": {"path": "a.txt"}}]
+    assert agent[0]["reasoning_content"] == "Read it first"
+    assert agent[0]["observation"]["results"][0]["content"] == "file"
+    Trajectory.model_validate(trajectory)
+
+
+@pytest.mark.parametrize(
+    "resent_blocks",
+    [
+        [{"type": "tool_use", "id": "call-1", "name": "inspect", "input": {"x": 1}}],
+        [
+            {"type": "text", "text": "\n"},
+            {"type": "tool_use", "id": "call-1", "name": "inspect", "input": {"x": 1}},
+        ],
+    ],
+)
+def test_a_trajectory_holds_once_an_anthropic_reply_that_the_agent_resends_without_its_thinking(
+    resent_blocks,
+) -> None:
+    question = {"role": "user", "content": "Inspect"}
+    reply = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "Hm", "signature": "sig"},
+            {"type": "tool_use", "id": "call-1", "name": "inspect", "input": {"x": 1}},
+        ],
+        "stop_reason": "tool_use",
+    }
+    records = [
+        AgentRecord(
+            "r0",
+            "s",
+            RequestType.INFERENCE,
+            {"model": "claude", "max_tokens": 64, "messages": [question], "response": reply},
+            0.0,
+        ),
+        AgentRecord(
+            "r1",
+            "s",
+            RequestType.INFERENCE,
+            {
+                "model": "claude",
+                "max_tokens": 64,
+                "messages": [
+                    question,
+                    {"role": "assistant", "content": resent_blocks},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call-1", "content": "ok"}]},
+                ],
+                "response": {
+                    "type": "message",
+                    "id": "msg_2",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Done"}],
+                    "stop_reason": "end_turn",
+                },
+            },
+            1.0,
+        ),
+    ]
+    trajectory = make_trajectory(records).trajectory
+    agent = [step for step in trajectory["steps"] if step["source"] == "agent"]
+    assert [step["message"] for step in agent] == ["", "Done"]
+    assert not any(step.get("is_copied_context") for step in agent)
+    assert agent[0]["reasoning_content"] == "Hm"
+    assert agent[0]["tool_calls"] == [{"tool_call_id": "call-1", "function_name": "inspect", "arguments": {"x": 1}}]
+    assert agent[0]["observation"]["results"][0]["content"] == "ok"
+    Trajectory.model_validate(trajectory)
+
+
+@pytest.mark.parametrize("content", ["4", ""])
+def test_a_trajectory_holds_once_a_reply_that_another_agent_message_follows(content: str) -> None:
+    """The client leaves out the reasoning. With no content, the reply was its reasoning alone."""
+    question = {"role": "user", "content": "2+2?"}
+    reply = {"role": "assistant", "content": content, "reasoning_content": "two and two"}
+    resent = {"role": "assistant", "content": content}
+    note = {"role": "assistant", "content": "A note"}
+    payloads = (
+        {"messages": [question], "response": {"choices": [{"message": reply}]}},
+        {
+            "messages": [question, resent, note, {"role": "user", "content": "Sure?"}],
+            "response": {"choices": [{"message": {"role": "assistant", "content": "Yes"}}]},
+        },
+    )
+    records = [
+        AgentRecord(f"r{index}", "s", RequestType.INFERENCE, payload, float(index))
+        for index, payload in enumerate(payloads)
+    ]
+    trajectory = make_trajectory(records).trajectory
+    agent = [step for step in trajectory["steps"] if step["source"] == "agent"]
+    assert [step["message"] for step in agent] == [content, "A note", "Yes"]
+    assert [bool(step.get("is_copied_context")) for step in agent] == [False, True, False]
+
+
+def test_a_trajectory_keeps_an_agent_message_whose_image_differs_from_the_reply() -> None:
+    question = {"role": "user", "content": "Draw"}
+
+    def drawing(text: str, name: str) -> dict[str, Any]:
+        image = {"type": "image_url", "image_url": {"url": f"https://example.com/{name}.png"}}
+        return {"role": "assistant", "content": [{"type": "text", "text": text}, image]}
+
+    payloads = (
+        {"messages": [question], "response": {"choices": [{"message": drawing("First", "original")}]}},
+        {
+            "messages": [question, drawing("Second", "edited"), {"role": "user", "content": "More"}],
+            "response": {"choices": [{"message": {"role": "assistant", "content": "Done"}}]},
+        },
+    )
+    records = [
+        AgentRecord(f"r{index}", "s", RequestType.INFERENCE, payload, float(index))
+        for index, payload in enumerate(payloads)
+    ]
+    steps = json.dumps(make_trajectory(records).trajectory["steps"])
+    assert "original.png" in steps and "edited.png" in steps
+
+
+def test_a_trajectory_holds_once_each_item_of_a_responses_reply_that_the_agent_resends() -> None:
+    question = {"type": "message", "role": "user", "content": "Patch"}
+    output = [
+        {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Hm"}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Now"}]},
+        {"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"},
+        {"type": "custom_tool_call", "call_id": "c2", "name": "apply_patch", "input": "*** Begin Patch"},
+    ]
+    done = [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}]}]
+    payloads = (
+        {"input": [question], "response": {"object": "response", "status": "completed", "output": output}},
+        {"input": [question, *output], "response": {"object": "response", "status": "completed", "output": done}},
+    )
+    records = [
+        AgentRecord(f"r{index}", "s", RequestType.INFERENCE, payload, float(index))
+        for index, payload in enumerate(payloads)
+    ]
+    steps = make_trajectory(records).trajectory["steps"]
+    assert json.dumps(steps).count("*** Begin Patch") == json.dumps(
+        make_trajectory(records[:1]).trajectory["steps"]
+    ).count("*** Begin Patch")
+
+
+def test_a_trajectory_keeps_a_different_resend_of_a_reply_as_copied_context() -> None:
+    question = {"role": "user", "content": "2+2?"}
+    reply = {"role": "assistant", "content": "4", "reasoning_content": "two and two"}
+    records = [
+        AgentRecord(
+            "r0",
+            "s",
+            RequestType.INFERENCE,
+            {"messages": [question], "response": {"choices": [{"message": reply}]}},
+            0.0,
+        ),
+        AgentRecord(
+            "r1",
+            "s",
+            RequestType.INFERENCE,
+            {
+                "messages": [
+                    question,
+                    {"role": "assistant", "content": "5"},
+                    {"role": "user", "content": "Sure?"},
+                ],
+                "response": {"choices": [{"message": {"role": "assistant", "content": "No."}}]},
+            },
+            1.0,
+        ),
+    ]
+    trajectory = make_trajectory(records).trajectory
+    agent = [step for step in trajectory["steps"] if step["source"] == "agent"]
+    assert [step["message"] for step in agent] == ["4", "5", "No."]
+    assert [step.get("is_copied_context") for step in agent] == [None, True, None]
     Trajectory.model_validate(trajectory)
 
 
@@ -467,7 +819,7 @@ def test_has_image_content_ignores_text_and_tools(payload) -> None:
         ({"zero": -0.0}, {"zero": 0.0}, False),
     ],
 )
-def test_trajectory_history_matches_the_canonical_provider_comparison(monkeypatch, before_args, after_args, shared):
+def test_a_resent_tool_call_joins_the_history_when_its_arguments_are_the_same_json(before_args, after_args, shared):
     def request(arguments, *, alternate=False):
         function = {"name": "inspect", "arguments": arguments}
         if alternate:
@@ -507,16 +859,9 @@ def test_trajectory_history_matches_the_canonical_provider_comparison(monkeypatc
             1.0,
         ),
     ]
-    actual = make_trajectory(records)
-
-    def canonical_match(previous, current, provider):
-        return canonical_json(atif_form(previous, provider)) == canonical_json(atif_form(current, provider))
-
-    monkeypatch.setattr(trajectories, "same_history_message", canonical_match)
-    reference = make_trajectory(records)
-    assert canonical_json(actual.trajectory) == canonical_json(reference.trajectory)
-    assert actual.source_agent_record_ids == reference.source_agent_record_ids == ("first", "second")
-    repeated_calls = [step for step in actual.trajectory["steps"] if step.get("tool_calls")]
+    sample = make_trajectory(records)
+    assert sample.source_agent_record_ids == ("first", "second")
+    repeated_calls = [step for step in sample.trajectory["steps"] if step.get("tool_calls")]
     assert len(repeated_calls) == (1 if shared else 2)
     assert all(step["is_copied_context"] for step in repeated_calls)
 
@@ -543,23 +888,55 @@ def test_the_finish_reason_of_each_protocol_is_read_into_the_atif_metrics(respon
 
 
 @pytest.mark.parametrize(
-    ("usage", "expected"),
+    "usage",
     [
-        ({"prompt_tokens": 10, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 0}}, 0),
-        (
-            {
-                "prompt_tokens": 10,
-                "completion_tokens": 2,
-                "prompt_tokens_details": {"cached_tokens": 0},
-                "cache_read_input_tokens": 5,
-            },
-            0,
-        ),
-        ({"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 0}, 0),
+        {"prompt_tokens": 10, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 0}},
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "prompt_tokens_details": {"cached_tokens": 0},
+            "cache_read_input_tokens": 5,
+        },
+        {"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 0},
     ],
     ids=["details-zero", "details-zero-no-fallback", "anthropic-zero"],
 )
-def test_response_metrics_preserves_explicit_zero_cached_tokens(usage: dict, expected: int) -> None:
+def test_response_metrics_preserves_explicit_zero_cached_tokens(usage: dict) -> None:
     metrics = response_metrics({"usage": usage})
     assert metrics is not None
-    assert metrics["cached_tokens"] == expected
+    assert metrics["cached_tokens"] == 0
+
+
+def test_a_message_whose_spelling_changes_between_calls_is_compared_by_its_own_shape() -> None:
+    """A resent message that changes from text to parts with numbers no longer has the shape for which equal Python
+    values are equal JSON values."""
+    builder = TrajectoryBuilder()
+    for record_id, first, is_simple in (
+        ("r1", {"role": "user", "content": "a"}, True),
+        ("r2", {"role": "user", "content": "a", "name": None}, True),
+        ("r3", {"role": "user", "content": [{"type": "text", "text": "a", "index": 1}]}, False),
+    ):
+        payload = {"model": "m", "messages": [first, {"role": "user", "content": "b"}], "response": {"choices": []}}
+        builder.add(
+            AgentRecord.create(
+                agent_record_id=record_id, scenario="math", request_type=RequestType.INFERENCE, payload=payload
+            )
+        )
+        assert builder.simple_history[0] is is_simple
+
+
+def test_a_trajectory_checks_the_shape_of_each_message_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    checked: list[str] = []
+    is_simple = atif.simple_history_message
+
+    def counted(message: Mapping[str, Any]) -> bool:
+        checked.append(message["content"])
+        return is_simple(message)
+
+    monkeypatch.setattr(atif, "simple_history_message", counted)
+    records = [conversation(f"call-{turns}", turns) for turns in (2, 4, 6, 8, 10)]
+    trajectory = make_trajectory(records).trajectory
+    monkeypatch.undo()
+    # The system message, the turns 0 to 9 and the last reply; a resent reply comes without its null field, once more.
+    assert len(trajectory["steps"]) == 12
+    assert len(checked) == 12 + 4

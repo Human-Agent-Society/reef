@@ -12,14 +12,24 @@ from tests.support.slime_image_patches import apply_image_patches, copy_installe
 
 
 @pytest.fixture
-def patched_slime(tmp_path) -> Path:
-    """A copy of the installed Slime source with every patch of the training image, in the Dockerfile order."""
+def without_torch_compile():
+    """Run the functions under ``torch.compile`` as plain Python: compiling them takes longer than every test of their
+    values, and the compiler is not under test."""
+    torch = pytest.importorskip("torch")
+    with torch.compiler.set_stance("force_eager"):
+        yield
+
+
+@pytest.fixture(scope="module")
+def patched_slime(tmp_path_factory) -> Path:
+    """A read-only copy of the installed Slime source with every patch of the training image, in Dockerfile order."""
     spec = importlib.util.find_spec("slime")
     if spec is None:
         pytest.skip("Slime is not installed")
-    copy_installed_slime(Path(spec.origin).parents[1], tmp_path)
-    apply_image_patches(tmp_path, image_patches())
-    return tmp_path
+    root = tmp_path_factory.mktemp("patched-slime")
+    copy_installed_slime(Path(spec.origin).parents[1], root)
+    apply_image_patches(root, image_patches())
+    return root
 
 
 @pytest.fixture

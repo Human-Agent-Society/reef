@@ -47,6 +47,7 @@ def test_without_settings_each_backend_serves_in_its_default_mode():
         {"inference_handler_factory": "reef.inference.engines.sglang.chat:SGLangInferenceHandler"},
         {"inference_handler_config": {"tool_call_parser": "qwen25"}},
         {"inference_prefix_sharing": True},
+        {"inference_max_loaded_adapters": 2},
         {"inference_max_loaded_adapters": 4},
     ],
 )
@@ -54,12 +55,29 @@ def test_any_engine_setting_selects_reefs_engines(setting):
     assert serving_mode(tinker(**setting), TinkerDeployment()) == ENGINES
 
 
+@pytest.mark.parametrize("mode", [None, TRAINER])
+def test_one_loaded_adapter_leaves_the_serving_as_it_is(mode):
+    settings = tinker(inference_serving=mode, inference_max_loaded_adapters=1)
+    assert serving_mode(settings, TinkerDeployment()) == TRAINER
+
+
+@pytest.mark.parametrize(("setting", "capacity"), [(None, 2), (1, 1), (2, 2)])
+def test_the_engines_keep_two_adapters_loaded_unless_the_deployment_sets_another_number(setting, capacity):
+    settings = slime(inference_backend="sglang", inference_max_loaded_adapters=setting)
+    assert serving_runtime_config(settings, SlimeDeployment(), ADAPTER)["adapter_capacity"] == capacity
+
+
 @pytest.mark.parametrize(
     ("settings", "backend", "message"),
     [
         (tinker(inference_serving=TRAINER, inference_num_gpus=2), TinkerDeployment(), "remove inference.num-gpus"),
         (
-            tinker(inference_serving=NONE, inference_max_loaded_adapters=2),
+            tinker(inference_serving=TRAINER, inference_max_loaded_adapters=2),
+            TinkerDeployment(),
+            "remove inference.max-loaded-adapters",
+        ),
+        (
+            tinker(inference_serving=NONE, inference_max_loaded_adapters=3),
             TinkerDeployment(),
             "remove inference.max-loaded-adapters",
         ),
@@ -226,3 +244,24 @@ def test_a_module_factory_gets_its_serving_config_and_the_artifact_format(artifa
         "type": "my.serving:Factory",
         "artifact_format": None if artifact_format is None else artifact_format.to_dict(),
     }
+
+
+def test_prefix_sharing_defaults_true_for_engines_and_accepts_explicit_false():
+    default_config = serving_runtime_config(
+        slime(inference_backend="sglang", inference_num_gpus=1, tensor_parallel_size=1),
+        SlimeDeployment(),
+        ArtifactFormat("full"),
+    )
+    assert default_config["prefix_sharing"] is True
+    disabled = slime(inference_prefix_sharing=False)
+    disabled_config = serving_runtime_config(
+        slime(
+            inference_backend="sglang", inference_num_gpus=1, tensor_parallel_size=1, inference_prefix_sharing=False
+        ),
+        SlimeDeployment(),
+        ArtifactFormat("full"),
+    )
+    assert disabled_config["prefix_sharing"] is False
+    with pytest.raises(DeployConfigError, match=r"remove inference\.prefix-sharing"):
+        serving_mode(tinker(inference_serving=NONE, inference_prefix_sharing=False), TinkerDeployment())
+    assert serving_mode(disabled, SlimeDeployment()) == ENGINES

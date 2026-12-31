@@ -3,6 +3,7 @@ the strings that start with a prefix."""
 
 from __future__ import annotations
 
+import hashlib
 import re
 import time
 
@@ -71,6 +72,23 @@ def enable_wal(connection: Connection, database: str, *, timeout_seconds: float,
         time.sleep(retry_seconds)
 
 
+def configure_sqlite_wal(
+    connection: Connection, database: str, *, timeout_seconds: float, retry_seconds: float
+) -> None:
+    """Enable WAL mode and low-latency SQLite pragmas on ``connection``. ``synchronous`` stays ``FULL``: with
+    ``NORMAL``, WAL can lose a committed transaction to an OS crash or a power loss, and the stores promise durable
+    writes."""
+    enable_wal(connection, database, timeout_seconds=timeout_seconds, retry_seconds=retry_seconds)
+    for pragma in (
+        "PRAGMA synchronous = FULL",
+        "PRAGMA busy_timeout = 30000",
+        "PRAGMA temp_store = MEMORY",
+        "PRAGMA cache_size = -16384",
+        "PRAGMA mmap_size = 67108864",
+    ):
+        connection.exec_driver_sql(pragma)
+
+
 #: The libpq parameters that end a connection to a server that stopped answering, as when the server restarts. Without
 #: them, a call waits for its answer forever and holds what its thread holds. A connect waits up to 10 s. A connection
 #: that waits for an answer sends a keepalive after 30 s idle, and fails after 3 probes 10 s apart. Data that the server
@@ -109,3 +127,22 @@ def validate_postgres_schema(schema: str, setting: str = "record_database_schema
         raise ValueError(f"{setting} must be a lowercase SQL identifier of at most 63 characters")
     if schema == "public" or schema == "information_schema" or schema.startswith("pg_"):
         raise ValueError(f"{setting} must be a dedicated Reef schema")
+
+
+def advisory_lock_namespace_of(schema: str, advisory_lock_namespace: str | None) -> str:
+    """The namespace of a store's advisory lock keys: ``advisory_lock_namespace``, or ``schema`` when it is None. An
+    empty name raises ``ValueError``.
+
+    An advisory lock belongs to the whole database, not to a schema. Every process that shares ``schema`` must use the
+    same namespace. Otherwise their locks do not exclude each other."""
+    if advisory_lock_namespace is None:
+        return schema
+    if not isinstance(advisory_lock_namespace, str) or not advisory_lock_namespace.strip():
+        raise ValueError("advisory_lock_namespace must be a non-empty string")
+    return advisory_lock_namespace
+
+
+def advisory_lock_key(prefix: str, *parts: str, namespace: str) -> int:
+    """The signed 64-bit key of the PostgreSQL advisory lock ``prefix`` of ``parts`` in ``namespace``."""
+    name = ":".join((prefix, namespace, *parts))
+    return int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big", signed=True)

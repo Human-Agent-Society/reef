@@ -24,6 +24,7 @@ from reef.core.messages import EmptyMessage, Message, message_field_specs
 from reef.core.work.catalog import QUEUES
 from reef.core.work.queue import AnyWorkKind, QueueContract
 from reef.deploy.server.service_contracts import SERVICES, ServiceContract
+from reef.execution.workers import SERVICE_NAMES
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "docs" / "reference" / "services.rst"
@@ -80,11 +81,16 @@ def kind_section(kind: AnyWorkKind) -> list[str]:
     return lines
 
 
+def service_links(names: tuple[str, ...]) -> str:
+    """Links to the sections of the services among ``names``, the names of a queue contract."""
+    return ", ".join(f"`{name}`_" for name in names if name in SERVICE_NAMES)
+
+
 def queue_section(queue: QueueContract) -> list[str]:
     """The section of one queue."""
     lines = [f"``{queue.name}``", "~" * (len(queue.name) + 4), "", queue.summary, ""]
-    lines.append(f"- **Added by:** {', '.join(f'`{name}`_' for name in queue.producers)}")
-    lines.append(f"- **Run by:** {', '.join(f'`{name}`_' for name in queue.consumers)}")
+    lines.append(f"- **Added by:** {service_links(queue.producers)}")
+    lines.append(f"- **Run by:** {service_links(queue.consumers)}")
     lines.append("")
     for kind in queue.kinds:
         lines.extend(kind_section(kind))
@@ -125,21 +131,27 @@ def render() -> str:
         "Services",
         "========",
         "",
-        "A Reef deployment runs seven services. ``reef serve`` runs all of them in one process, and "
-        "``reef serve --service NAME`` runs one (`Split the services "
-        "<../user-guide/production.rst#split-the-services>`__). A service asks another for work by adding an item "
-        "to a queue. The other service runs the item and stores a result. Services use SQL directly by default. "
-        "Split deployments can try the `internal domain APIs "
-        "<data-service-rest/overview.rst#running-the-domain-apis>`__ on the data service.",
+        (
+            "A Reef deployment runs six services. ``reef serve`` runs all of them in one process, and "
+            "``reef serve --service NAME`` runs one (`Split the services "
+            "<../user-guide/production.rst#split-the-services>`__). A service asks another for work by adding an item "
+            "to a queue. The other service runs the item and stores a result. Services use SQL directly by default. "
+            "Split deployments can try the `internal domain APIs "
+            "<data-service-rest/overview.rst#running-the-domain-apis>`__ on the data service."
+        ),
         "",
         ".. figure:: ../assets/services-light.svg",
-        "   :alt: The seven services around the shared store and the queues between them. Clients call inference, "
-        "which forwards each call to the engine and appends its record. Control runs the trainers, commits versions "
-        "and adds the work of the other services to their queues. Samples, training and evaluation take work from "
-        "their queues. Data and harness answer their routes and ask control to commit.",
+        (
+            "   :alt: The six services around the shared store and the queues between them. Clients call inference, "
+            "which forwards each call to the engine and appends its record. Control runs the recipe rounds, commits "
+            "versions and adds the work of the other services to their queues. Training and evaluation take work from "
+            "their queues. Data and harness answer their routes and ask control to commit."
+        ),
         "",
-        "``reef serve`` also starts processes that are not services: a local inference engine, the processes of a "
-        "training backend, and the generator of a ``generator`` section. They have no contract here.",
+        (
+            "``reef serve`` also starts processes that are not services: a local inference engine and the processes "
+            "of a training backend. They have no contract here."
+        ),
         "",
         "This page is generated from ``reef/deploy/server/service_contracts.py`` and ``reef/core/work/catalog.py`` (``"
         + COMMAND
@@ -188,9 +200,16 @@ def undocumented() -> list[str]:
 
 
 def http_routes() -> str:
-    """List every Reef-owned operation in the notation used by the HTTP documentation."""
+    """List every Reef-owned operation in the notation used by the HTTP documentation, with who may call it and the
+    credentials other than a service token that open it."""
     endpoints = [
-        {"operation": name, "method": route.method, "path": path}
+        {
+            "operation": name,
+            "method": route.method,
+            "path": path,
+            "access": route.access,
+            "credentials": sorted(route.credentials),
+        }
         for name, route in ROUTES.items()
         for path in route.paths()
     ]

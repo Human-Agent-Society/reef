@@ -2,14 +2,13 @@
 
 A recipe directory holds ``recipe.yml``, ``environment/Dockerfile``, the ``src/`` script that each round runs and,
 optionally, the ``tests/`` script that checks each round's candidates. ``read_recipe_manifest`` reads and checks
-the manifest and the files it names. Control reads the manifest when a scenario mounts the recipe, and the round
+the manifest and the files it names. Control reads the manifest when a recipe run starts, and the round
 writer (``reef.core.recipe_rounds.round_task``) reads it for each round.
 """
 
 from __future__ import annotations
 
 import json
-import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -20,6 +19,8 @@ import yaml
 from harbor.models.task.config import NetworkMode, PhaseNetworkPolicyConfig
 from pydantic import ValidationError
 
+from reef.core.recipe_rounds.round_values import finite_number
+from reef.core.yaml_loading import MarkedSafeLoader
 from reef.protocol.base import JsonValue, ReefError, object_copy
 
 #: The value of ``schema`` that this module reads.
@@ -31,6 +32,8 @@ RECIPE_ACTIONS = frozenset(
     (
         "make_samples",
         "register_set",
+        "register_tasks",
+        "import_artifact",
         "generate_tasks",
         "process",
         "train",
@@ -41,6 +44,8 @@ RECIPE_ACTIONS = frozenset(
     )
 )
 NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}(/[a-z0-9][a-z0-9._-]{0,99})?$")
+#: The ``target`` of a recipe that changes no component: its scripts only read, and end the run with what they found.
+NO_TARGET = "none"
 TARGET_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 SECRET_NAME_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
 RESERVED_VARIABLE_PREFIX = "REEF_"
@@ -100,9 +105,9 @@ class SrcLimits(ScriptLimits):
     """The ``src`` script of a round: a ``ScriptLimits`` below ``src/`` that may also reach more hosts and secrets.
 
     Values: ``egress`` holds distinct hostnames, IP addresses or CIDR ranges that Harbor's allowlist accepts, beyond
-    the recipe API and the model gateway. ``secrets`` holds distinct names of workspace secrets, each in upper case
-    letters, digits and ``_``, none starting with ``REEF_``; the round gives each as an environment variable of the same
-    name.
+    the recipe API and the scenario's served model. ``secrets`` holds distinct names of workspace secrets, each in
+    upper case letters, digits and ``_``, none starting with ``REEF_``; the round gives each as an environment variable
+    of the same name.
     """
 
     egress: tuple[str, ...] = ()
@@ -128,7 +133,7 @@ class SrcLimits(ScriptLimits):
 
 @dataclass(frozen=True)
 class RecipePermissions:
-    """What the ``src`` token of a round may do through the recipe API.
+    """What the tokens of a round may do through the recipe API: the actions of ``src``, and ``evaluate`` of the tests.
 
     Values: ``actions`` is a subset of ``RECIPE_ACTIONS``. ``objectives`` and ``models`` hold distinct non-empty
     names: the training objectives that ``train`` may name, and the models that ``agent`` and ``call_model`` may
@@ -179,12 +184,13 @@ class RecipeManifest:
     """One ``recipe.yml`` in the format ``reef.recipe/1``, checked against the directory that holds it.
 
     Values: ``name`` matches ``NAME_PATTERN`` (``name`` or ``owner/name``), and ``version`` is a non-empty string.
-    ``target`` matches ``TARGET_PATTERN``: ``weights``, ``harness`` or another component of the deployment.
+    ``target`` matches ``TARGET_PATTERN``: ``weights``, ``harness`` or another component of the deployment, or
+    is ``NO_TARGET`` for a recipe that only reads, whose ``permissions`` name no action and no objective.
     ``src`` is below ``src/``; ``tests`` is below ``tests/``, or None for a recipe whose candidates serve without
     a check. ``carry`` holds distinct absolute container paths other than ``/``, with no ``..`` part. ``config`` is
     a JSON object that both scripts read. ``report_schema`` is the relative path of a JSON Schema file of client
     reports, or None for reports that only need the base fields.
-    Purpose: ``read_recipe_manifest`` makes it; control's mount and the round writer read it.
+    Purpose: ``read_recipe_manifest`` makes it; control's start of a run and the round writer read it.
     """
 
     name: str
@@ -206,6 +212,8 @@ class RecipeManifest:
             raise RecipeManifestError("version is a non-empty string")
         if not TARGET_PATTERN.fullmatch(self.target):
             raise RecipeManifestError("target is a lower case component name, such as weights or harness")
+        if self.target == NO_TARGET and (self.permissions.actions or self.permissions.objectives):
+            raise RecipeManifestError("a recipe with target none only reads: permissions names no action or objective")
         check_entry(self.src.entry, "src")
         if self.tests is not None:
             check_entry(self.tests.entry, "tests")
@@ -279,14 +287,15 @@ def read_recipe_manifest(directory: Path) -> RecipeManifest:
     """Read and check ``recipe.yml`` of ``directory`` and the files it names.
 
     The directory must hold ``environment/Dockerfile`` and each script's entry file. It holds ``tests/`` exactly
-    when the manifest has ``tests``. A ``report`` file must hold one JSON object. ``RecipeManifestError`` names the
-    first rule that the directory breaks.
+    when the manifest has ``tests``. A ``report`` file must hold one JSON object; the start of a run checks the schema
+    in it (``reef.core.recipe_rounds.report_schema``), and a run that started keeps it. ``RecipeManifestError`` names
+    the first rule that the directory breaks.
     """
     manifest_path = directory / MANIFEST_FILE
     if not manifest_path.is_file():
         raise RecipeManifestError(f"the recipe directory {directory} has no {MANIFEST_FILE}")
     try:
-        document = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+        document = yaml.load(manifest_path.read_text(encoding="utf-8"), Loader=MarkedSafeLoader)
     except yaml.MarkedYAMLError as exc:
         # The position and the problem only: PyYAML's own text quotes the source line, which can hold a secret.
         mark = exc.problem_mark
@@ -294,6 +303,8 @@ def read_recipe_manifest(directory: Path) -> RecipeManifest:
         raise RecipeManifestError(f"{MANIFEST_FILE} is not valid YAML{where}: {exc.problem}") from exc
     except (yaml.YAMLError, RecursionError) as exc:
         raise RecipeManifestError(f"{MANIFEST_FILE} is not valid YAML, or is nested too deeply") from exc
+    except UnicodeDecodeError as exc:
+        raise RecipeManifestError(f"{MANIFEST_FILE} is not a text file in UTF-8") from exc
     manifest = RecipeManifest.parse(document)
     for relative, label in ((DOCKERFILE, "the image"), (manifest.src.entry, "src.entry")):
         if not (directory / relative).is_file():
@@ -309,21 +320,16 @@ def read_recipe_manifest(directory: Path) -> RecipeManifest:
         schema_path = directory / manifest.report_schema
         try:
             schema = json.loads(schema_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise RecipeManifestError(f"report names {manifest.report_schema}, which is not a JSON file") from exc
         if not isinstance(schema, dict):
             raise RecipeManifestError(f"report names {manifest.report_schema}, which is not a JSON object")
     return manifest
 
 
-def finite_number(value: object) -> bool:
-    """Whether ``value`` is an int or a float, not a bool, and finite."""
-    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
-
-
 def number(value: object, label: str) -> float:
     """``value`` when it is a finite int or float, not a bool; else ``RecipeManifestError`` naming ``label``."""
-    if not isinstance(value, int | float) or not finite_number(value):
+    if not finite_number(value):
         raise RecipeManifestError(f"{label} is a number")
     return value
 

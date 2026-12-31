@@ -8,12 +8,12 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from reef.deploy.execution import process_executor_config, process_executor_selection
-from reef.execution.executor import Executor
 from reef.execution.executor.config import ExecutorSettings, WorkerResources, executor_settings, select_executor
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.execution.executor.uniproc import UniProcExecutor
-from reef.train.slime_backend.reef_adapters.executors.config import DEFAULT_EXECUTOR_BACKEND, slime_executor_class
+from reef.train.slime_backend.reef_adapters.executors.config import slime_executor_class
+from reef.train.slime_backend.reef_adapters.executors.ray import SlimeRayExecutor
 
 
 @pytest.mark.parametrize(
@@ -80,10 +80,8 @@ def test_service_resources_auto_select_ray_without_starting_it(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("backend", [None, "auto", "ray"])
-def test_slime_auto_maps_to_specialized_backend_before_launch(monkeypatch, backend):
-    # Only test class resolution: it must not allocate any GPU resources.
-    monkeypatch.setattr(Executor, "get_class", staticmethod(lambda value: value))
-    assert slime_executor_class(backend) == DEFAULT_EXECUTOR_BACKEND
+def test_slime_auto_maps_to_specialized_backend_before_launch(backend):
+    assert slime_executor_class(backend) is SlimeRayExecutor
 
 
 @pytest.mark.parametrize("backend", ["mp", "uni"])
@@ -93,7 +91,6 @@ def test_slime_rejects_unsupported_builtin_gpu_launchers(backend):
 
 
 def test_slime_component_auto_and_cli_auto_override_yaml(caplog):
-    pytest.importorskip("ray")
     from reef.train.slime_backend.reef_adapters.startup import configure_executors
 
     args = SimpleNamespace(reef_executor_backend="auto")
@@ -103,13 +100,12 @@ def test_slime_component_auto_and_cli_auto_override_yaml(caplog):
     assert "training: executor=ray" in caplog.text
     assert "Slime model workers" in caplog.text
     args.reef_executor_backend = "auto"
-    configure_executors(args, {"training": "custom:Training"}, ["--reef-executor-backend", "auto"])
+    configure_executors(args, {"execution": {"training": "custom:Training"}}, ["--reef-executor-backend", "auto"])
     assert args.reef_executor_backend == "ray"
 
 
 @pytest.mark.parametrize("gpus", [1, 8])
 def test_train_group_auto_resolves_before_create(gpus):
-    from reef.train.slime_backend.reef_adapters.executors.ray import SlimeRayExecutor
     from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup
 
     group = SlimeTrainGroup(
@@ -146,7 +142,8 @@ def test_unsupported_component_launcher_is_rejected():
 
 
 def test_scorer_can_declare_gpu_needs_without_yaml(monkeypatch):
-    from reef.evaluation.harness import TaskScorer, evaluation_selection
+    from reef.evaluation.harness.runner import evaluation_selection
+    from reef.evaluation.harness.scoring import TaskScorer
 
     class GPUScorer(TaskScorer):
         def execution_requirements(self):
@@ -206,8 +203,3 @@ def test_worker_topology_honors_existing_ray_placement_group(monkeypatch, worker
 def test_fractional_gpu_reservations_require_ray():
     with pytest.raises(ValueError, match="fractional reservations"):
         select_executor(ExecutorSettings(), role="evolution", requirements=ExecutionRequirements(gpus_per_worker=0.5))
-
-
-def test_removed_backend_uses_normal_unknown_backend_resolution():
-    with pytest.raises(ValueError, match="unknown executor backend 'local'"):
-        Executor.get_class("local")

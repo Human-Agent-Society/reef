@@ -21,7 +21,8 @@ import pytest
 import torch
 from tests.support.distill_cpu import FakeActor, student_and_teacher_rows
 
-from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings, teacher
+from reef.train.slime_backend.objectives.distill import teacher
+from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithm, DistillAlgorithmSettings
 from reef.train.slime_backend.vocab_parallel import native_topk_ids
 
 RESPONSE_LENGTHS = [3, 2]
@@ -175,7 +176,7 @@ def two_step_teacher_passes(
     monkeypatch.setitem(sys.modules, "slime.observability.timer", SimpleNamespace(timer=timer))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
     # A fresh worker process has built no teacher.
-    monkeypatch.setattr(teacher, "_TEACHER", None)
+    monkeypatch.setattr(teacher, "TEACHER_CACHE", [])
 
     actor = FakeActor()
     actor.args = Namespace(
@@ -190,6 +191,7 @@ def two_step_teacher_passes(
         save=None,
         # The worker loaded the startup weights, not the checkpoint of a rollout.
         ckpt_step=None,
+        moe_router_enable_expert_bias=False,
     )
     algorithm.apply_driver_options(actor.args, settings)
 

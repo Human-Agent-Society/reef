@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import logging
-import os
 import random
+from functools import partial
 from typing import Any
 
 import ray
@@ -24,33 +24,9 @@ from reef.inference.engines.process import (
 )
 from reef.inference.engines.sglang.config import SGLangSettings
 from reef.inference.engines.sglang.engine import ReefSGLangEngine
-from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
-from reef.inference.engines.sglang.process import launch_router
+from reef.inference.engines.sglang.process import launch_router, typed_options
 
 logger = logging.getLogger(__name__)
-
-SGLANG_PLUGIN_NAME = "reef"
-
-
-def engine_environment(config: SGLangSettings) -> dict[str, str]:
-    configured = config.env_vars.get("SGLANG_PLUGINS", os.environ.get("SGLANG_PLUGINS", ""))
-    plugins = [name.strip() for name in configured.split(",") if name.strip()]
-    return {
-        "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
-        "RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES": "1",
-        "RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES": "1",
-        "RAY_USE_UVLOOP": "0",
-        "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
-        "SGLANG_JIT_DEEPGEMM_FAST_WARMUP": "true",
-        "SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK": "true",
-        "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "true",
-        "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
-        "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
-        "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
-        **config.env_vars,
-        REEF_SGLANG_PLUGIN_ENV: "1",
-        "SGLANG_PLUGINS": ",".join(dict.fromkeys((*plugins, SGLANG_PLUGIN_NAME))),
-    }
 
 
 class SGLangEngineGroup(EngineGroup):
@@ -113,7 +89,7 @@ class SGLangEngineGroup(EngineGroup):
             .options(
                 num_cpus=0.2,
                 num_gpus=0.2,
-                runtime_env={"env_vars": engine_environment(self.config)},
+                runtime_env={"env_vars": self.config.engine_environment()},
                 scheduling_strategy=strategy,
             )
             .remote(self.config, rank=index, base_gpu_id=base_gpu)
@@ -133,6 +109,29 @@ class SGLangCluster:
         self.routers: list[Any] = []
         self.endpoint: str | None = None
 
+    def router_defaults(self) -> dict[str, Any]:
+        """The router options that place requests on more than one engine, by their ``RouterArgs`` names. The
+        deployment's ``router_options`` replace them.
+
+        The router sends a request to the engine that holds its prompt prefix. It takes the engine with the fewest
+        requests instead when the busiest one has more than ``balance_abs_threshold`` requests above it, and more than
+        ``balance_rel_threshold`` times its number. The router's own values, 64 and 1.5, leave the other engines idle
+        while agent sessions with one system prompt run up to 65 requests. Engines that share prefixes get the values
+        that Slime sets for this router. Engines without a prefix cache gain nothing from the prefix, so each request
+        goes to the engine with the fewest requests. The router's ``power_of_two`` policy does not start before the
+        engines register.
+        """
+        if self.config.engine_count == 1:
+            return {}
+        if self.config.options["disable_radix_cache"]:
+            return {"policy": "cache_aware", "balance_abs_threshold": 0, "balance_rel_threshold": 1.0}
+        return {
+            "policy": "cache_aware",
+            "model_path": self.config.model_path,
+            "balance_abs_threshold": 10,
+            "balance_rel_threshold": 1.2,
+        }
+
     def _router(self) -> tuple[str, int]:
         from dataclasses import fields
 
@@ -140,16 +139,26 @@ class SGLangCluster:
 
         configured_port = self.config.router_port
         names = {item.name for item in fields(RouterArgs)}
-        options = {key: value for key, value in self.config.router_options.items() if key in names}
+        # A router version without one of these options does not get it.
+        options = typed_options(
+            RouterArgs,
+            {
+                key: value
+                for key, value in {**self.router_defaults(), **self.config.router_options}.items()
+                if key in names
+            },
+        )
+        # Probe, bind and connect on the same address, including when the deployment selects loopback.
+        probe_port = partial(node_address_and_port, host=self.config.router_options.get("host"))
         start_port, metrics_start_port, attempt = 3000, 4000, 1
         while True:
-            host, probed_port = node_address_and_port(start_port=start_port)
+            host, probed_port = probe_port(start_port=start_port)
             port = probed_port if configured_port is None else configured_port
             # Metrics stay near 4000: the port above a configured router port can be another stack's router port.
-            _, probed_metrics_port = node_address_and_port(start_port=metrics_start_port)
+            _, probed_metrics_port = probe_port(start_port=metrics_start_port)
             if probed_metrics_port == port:
                 # The router has not bound its HTTP port yet, so the probe cannot see it.
-                _, metrics_port = node_address_and_port(start_port=port + 1)
+                _, metrics_port = probe_port(start_port=port + 1)
             else:
                 metrics_port = probed_metrics_port
             options.update(

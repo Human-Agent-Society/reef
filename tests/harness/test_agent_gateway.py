@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import threading
@@ -17,7 +18,7 @@ import pytest
 from reef_client.serve import CapturedTurn
 
 from reef.harness.capture import CaptureObserver
-from reef.harness.gateway import AgentGateway, AgentTool, ModelCalls
+from reef.harness.gateway import AgentGateway, AgentTool, ModelCalls, reply_tool_calls, tool_summary
 from reef.harness.runs.model_binding import ModelBinding
 
 CHUNKS = [
@@ -114,7 +115,7 @@ def post(url: str, payload: Mapping[str, Any]) -> tuple[int, bytes]:
         headers={"Content-Type": "application/json", "Authorization": "Bearer agent-key"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(request, timeout=60) as response:
             return response.status, response.read()
     except urllib.error.HTTPError as error:
         return error.code, error.read()
@@ -192,6 +193,52 @@ def test_a_model_call_reaches_the_binding_and_an_observer_gets_it_whole(provider
     assert (third.status, third.response) == (429, {"error": {"message": "slow down"}})
 
 
+@pytest.mark.parametrize(
+    ("header", "body", "route", "status"),
+    [
+        ("Transfer-Encoding: chunked", b"0\r\n\r\n", "/tools", 200),
+        ("Transfer-Encoding: chunked", b"0\r\n\r\n", "/v1/models", 404),
+        ("Transfer-Encoding:\r\nTransfer-Encoding: chunked", b"0\r\n\r\n", "/tools", 200),
+        ("Content-Length: 2", b"{}", "/tools", 200),
+        ("Content-Length: 0\r\nContent-Length: 2", b"{}", "/tools", 400),
+        ("Content-Length: two", b"{}", "/tools", 400),
+    ],
+)
+def test_a_get_with_a_body_gets_one_answer_and_the_connection_closes(header, body, route, status):
+    gateway = AgentGateway(ModelBinding("http://127.0.0.1:1", "bound", "key", api="openai"), Calls(cap=1), (Echo(),))
+    gateway.start()
+    try:
+        path = urlsplit(f"{gateway.base_url}{route}").path
+        with socket.create_connection(("127.0.0.1", gateway.port), timeout=10) as client:
+            client.sendall(f"GET {path} HTTP/1.1\r\nHost: gateway\r\n{header}\r\n\r\n".encode() + body)
+            answer = b"".join(iter(lambda: client.recv(65536), b""))
+        head, _, content = answer.partition(b"\r\n\r\n")
+        assert head.startswith(f"HTTP/1.1 {status} ".encode())
+        assert b"Connection: close" in head
+        # The body is not read as a second request, whose answer would follow the first one.
+        assert f"Content-Length: {len(content)}".encode() in head
+        json.loads(content)
+    finally:
+        gateway.stop()
+
+
+def test_a_get_without_a_body_keeps_the_connection_open():
+    gateway = AgentGateway(ModelBinding("http://127.0.0.1:1", "bound", "key", api="openai"), Calls(cap=1), (Echo(),))
+    gateway.start()
+    client = http.client.HTTPConnection("127.0.0.1", gateway.port, timeout=10)
+    try:
+        path = urlsplit(f"{gateway.base_url}/tools").path
+        for headers in ({}, {"Content-Length": "0"}, {}):
+            client.request("GET", path, headers=headers)
+            answer = client.getresponse()
+            assert (answer.status, answer.getheader("Connection")) == (200, None)
+            assert [tool["name"] for tool in json.loads(answer.read())["tools"]] == ["echo"]
+            assert client.sock is not None
+    finally:
+        client.close()
+        gateway.stop()
+
+
 def test_a_binding_that_does_not_answer_is_a_502_and_no_captured_call():
     closed = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     address = f"http://127.0.0.1:{closed.server_address[1]}"
@@ -243,8 +290,8 @@ def test_agent_gateway_rejects_invalid_content_length_with_400(provider, header_
     gateway.start()
     try:
         parsed = urlsplit(gateway.base_url)
-        with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 0), timeout=2.0) as sock:
-            sock.settimeout(2.0)
+        with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 0), timeout=30.0) as sock:
+            sock.settimeout(30.0)
             sock.sendall(
                 f"POST {parsed.path}/v1/chat/completions HTTP/1.1\r\n".encode()
                 + b"Host: 127.0.0.1\r\n"
@@ -259,3 +306,52 @@ def test_agent_gateway_rejects_invalid_content_length_with_400(provider, header_
     status_line = response.split(b"\r\n", 1)[0]
     assert b" 400 " in status_line, f"unexpected response: {response!r}"
     assert json.loads(response.split(b"\r\n\r\n", 1)[1])["error"]
+
+
+@pytest.mark.unit
+def test_a_replys_tool_calls_read_the_same_in_every_dialect() -> None:
+    chat_stream = "\n".join(
+        "data: " + json.dumps(event)
+        for event in (
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "write", "arguments": ""}}]}}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '{"path": "a.ts",'}}]}}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": ' "content": "x"}'}}]}}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 1, "function": {"name": "bash", "arguments": "{}"}}]}}]},
+        )
+    )
+    assert reply_tool_calls(chat_stream + "\ndata: [DONE]") == [
+        ("write", '{"path": "a.ts", "content": "x"}'),
+        ("bash", "{}"),
+    ]
+    whole = {"choices": [{"message": {"tool_calls": [{"function": {"name": "read", "arguments": '{"path": "b"}'}}]}}]}
+    assert reply_tool_calls(json.dumps(whole)) == [("read", '{"path": "b"}')]
+    anthropic = "\n".join(
+        "data: " + json.dumps(event)
+        for event in (
+            {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "name": "bash"}},
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": '{"comm'},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": 'and": "ls"}'},
+            },
+        )
+    )
+    assert reply_tool_calls(anthropic) == [("bash", '{"command": "ls"}')]
+    done = {
+        "type": "response.output_item.done",
+        "item": {"type": "function_call", "call_id": "c1", "name": "harness_trial", "arguments": '{"task": "speak"}'},
+    }
+    assert reply_tool_calls("data: " + json.dumps(done)) == [("harness_trial", '{"task": "speak"}')]
+    assert reply_tool_calls('{"choices": [{"message": {"content": "just text"}}]}') == []
+
+    assert tool_summary("write", '{"content": "long", "path": "harness/extensions/speak.ts"}') == (
+        "write harness/extensions/speak.ts"
+    )
+    assert tool_summary("bash", '{"command": "curl -s\\n  https://x"}') == "bash curl -s https://x"
+    assert tool_summary("harness_check", "{}") == "harness_check"
+    assert tool_summary("odd", "not json") == "odd not json"

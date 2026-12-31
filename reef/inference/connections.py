@@ -6,17 +6,22 @@ The runtime and backend contracts are in ``reef.inference.contracts``; this modu
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from types import SimpleNamespace
 
 import aiohttp
 
-#: The outbound HTTP session pool of the call running in this context, or None. ``ArtifactEndpoint`` sets it on its
-#: shared event loop so concurrent calls reuse connections without mutating a shared handler's ``connections`` field.
+#: The outbound HTTP session pool of the call running in this context, or None. ``ProviderConnections.while_call_runs``
+#: sets it for a call of the inference service. ``ArtifactEndpoint`` sets it on its shared event loop so concurrent
+#: calls reuse connections without mutating a shared handler's ``connections`` field.
 REQUEST_PROVIDER_CONNECTIONS: ContextVar[ProviderConnections | None] = ContextVar(
     "REQUEST_PROVIDER_CONNECTIONS", default=None
 )
+#: True while a call runs that must reach the provider at most once (``ProviderConnections.while_call_runs``): an HTTP
+#: handler then does not send it again after a lost idle connection (``HttpInferenceHandler.send``).
+REQUEST_SENDS_ONCE: ContextVar[bool] = ContextVar("REQUEST_SENDS_ONCE", default=False)
 
 
 #: How long an idle provider connection stays open for reuse. Many HTTP servers close an idle connection after 5
@@ -78,15 +83,21 @@ class ProviderConnections:
     takes an idle connection from the pool.
 
     Purpose: an inference service (``InferenceReplica``) makes one, opens it on its event loop at startup and closes
-    it at shutdown. It gives it to each handler before a call (``InferenceHandler.use_connections``). An HTTP handler
-    sends the call through ``session_on_running_loop``, or through a session of its own for that call when this is
-    None, such as outside the service or on another event loop.
+    it at shutdown. It gives it to each handler before a call (``InferenceHandler.use_connections``), and also to the
+    handlers that this handler gives the call to (``while_call_runs``). An HTTP handler sends the call through
+    ``session_on_running_loop``, or through a session of its own for that call when this is None, such as outside the
+    service or on another event loop.
 
     Operations: ``open`` makes the session on the running loop, and raises ``RuntimeError`` when it is open.
     ``close`` closes the session and its connections and sets both values to None; it does nothing when the session is
     not open. ``while_app_runs`` is an aiohttp cleanup context (``app.cleanup_ctx``): it opens the session when the app
-    starts and closes it after the app's requests end. ``session_on_running_loop`` is the session when it is open and
-    the running loop is ``loop``, else None.
+    starts and closes it after the app's requests end. ``while_call_runs`` is a context manager for one call and the
+    read of its stream: inside it ``REQUEST_PROVIDER_CONNECTIONS`` is this value and ``REQUEST_SENDS_ONCE`` is
+    ``sends_once``, and after it, also after an error or a cancellation, both have their earlier values. With
+    ``sends_once`` True, each HTTP handler of the call sends it at most once. A task that starts inside it keeps both
+    values, so its later calls also use the session until ``close``. ``close`` does not wait for such a task: it ends
+    a call of the task that still uses the session, and a later call of the task makes a session of its own.
+    ``session_on_running_loop`` is the session when it is open and the running loop is ``loop``, else None.
     """
 
     def __init__(self, connection_limit: int | None = None) -> None:
@@ -125,6 +136,16 @@ class ProviderConnections:
             yield
         finally:
             await self.close()
+
+    @contextmanager
+    def while_call_runs(self, *, sends_once: bool = False) -> Iterator[None]:
+        token = REQUEST_PROVIDER_CONNECTIONS.set(self)
+        sends_once_token = REQUEST_SENDS_ONCE.set(sends_once)
+        try:
+            yield
+        finally:
+            REQUEST_SENDS_ONCE.reset(sends_once_token)
+            REQUEST_PROVIDER_CONNECTIONS.reset(token)
 
     def session_on_running_loop(self) -> aiohttp.ClientSession | None:
         if self.session is None or self.loop is not asyncio.get_running_loop():

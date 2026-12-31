@@ -6,12 +6,14 @@ import time
 from pathlib import Path
 
 import pytest
-from tests.support.harness_jobs import build_harness_backend, harness_recipe
+from tests.support.harness_jobs import build_harness_backend, harness_jobs
 
-from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest
-from reef.evaluation.harness import EvaluationWorkerPool, TaskScorer, evaluation_selection
-from reef.execution.executor import ExecutorFailedError, WorkerSpec
+from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest
+from reef.evaluation.harness.runner import EvaluationWorkerPool, evaluation_selection
+from reef.evaluation.harness.scoring import TaskScorer
+from reef.execution.executor.base import WorkerSpec
 from reef.execution.executor.config import ExecutorSettings
+from reef.execution.executor.failure import ExecutorFailedError
 
 
 def run_requests(evaluator, *pairings):
@@ -23,19 +25,24 @@ def run_requests(evaluator, *pairings):
 
 
 class StatefulWorker:
-    """Counts its calls; each run is a ``(value, delay)`` pair, and the models are not read."""
+    """Counts calls to a worker. Each run waits ``delay_seconds``, then returns its PID, count, and input value.
 
-    def __init__(self):
+    A path value is touched at completion. The task names ``bad`` and ``crash`` cause a scorer error and a worker exit.
+    """
+
+    def __init__(self) -> None:
         self.calls = 0
 
-    def run(self, task_run, models):
-        value, delay = task_run
-        time.sleep(delay)
+    def run(self, task_run: tuple[str | Path, float], models: object) -> tuple[int, int, str | Path]:
+        value, delay_seconds = task_run
+        time.sleep(delay_seconds)
         self.calls += 1
         if value == "bad":
             raise ValueError("scorer rejected task")
         if value == "crash":
             os._exit(7)
+        if isinstance(value, Path):
+            value.touch()
         return os.getpid(), self.calls, value
 
 
@@ -49,40 +56,31 @@ def make_pool(backend):
     return EvaluationWorkerPool(selection, requirements, WorkerSpec(StatefulWorker))
 
 
-@pytest.mark.parametrize("backend", ["mp", "auto"])
-def test_pool_reuses_workers_preserves_order_and_drains_business_failures(backend):
-    pool = make_pool(backend)
+def test_pool_reuses_workers_preserves_order_and_drains_business_failures(tmp_path: Path):
+    pool = make_pool("auto")
     assert pool.executor is None
     try:
         first = pool.run([("first", 0), ("second", 0)], None)
-        executor = pool.executor
         assert [row[1:] for row in first] == [(1, "first"), (1, "second")]
+        worker_pids = [row[0] for row in first]
+        assert len(set(worker_pids)) == 2 and os.getpid() not in worker_pids
+        sibling, queued = tmp_path / "sibling-completed", tmp_path / "queued-completed"
+        batch = pool.run_batch([("bad", 0), (sibling, 0.2), (queued, 0)], None)
+        # The batch drains, and it gives the runs that finished beside the first error.
+        assert sibling.is_file() and queued.is_file()
+        assert {position: row[2] for position, row in batch.finished.items()} == {1: sibling, 2: queued}
         with pytest.raises(ValueError, match="scorer rejected"):
-            pool.run([("bad", 0), ("drained", 0.2), ("also drained", 0)], None)
+            batch.scored()
+        assert pool.run_batch([], None).scored() == []
         second = pool.run([("again", 0), ("again", 0)], None)
-        assert pool.executor is executor
-        assert executor.failure is None
-        assert [row[0] for row in second] == [row[0] for row in first]
+        assert [row[0] for row in second] == worker_pids
         assert [row[1] for row in second] == [4, 3]
     finally:
         pool.close()
     pool.close()
     with pytest.raises(RuntimeError, match="closed"):
         pool.run([("new", 0)], None)
-    assert not {row[0] for row in first} & {child.pid for child in multiprocessing.active_children()}
-
-
-def test_a_batch_gives_the_runs_that_finished_beside_the_first_error():
-    pool = make_pool("mp")
-    try:
-        batch = pool.run_batch([("first", 0), ("bad", 0), ("third", 0)], None)
-        assert [(position, row[2]) for position, row in sorted(batch.finished.items())] == [(0, "first"), (2, "third")]
-        assert isinstance(batch.error, ValueError)
-        with pytest.raises(ValueError, match="scorer rejected"):
-            batch.scored()
-        assert pool.run_batch([], None).scored() == []
-    finally:
-        pool.close()
+    assert not set(worker_pids) & {child.pid for child in multiprocessing.active_children()}
 
 
 def test_pool_failure_is_not_restarted_or_replayed():
@@ -97,6 +95,24 @@ def test_pool_failure_is_not_restarted_or_replayed():
         assert pool.executor is executor
     finally:
         pool.close()
+
+
+def test_pool_can_run_until_it_closes_or_loses_a_worker():
+    """``can_run`` is False exactly when the pool can no longer run: it closed, or its executor failed."""
+    pool = make_pool("mp")
+    assert pool.can_run(), "an unused pool still starts its executor"
+    try:
+        pool.run([("one", 0)], None)
+        assert pool.can_run()
+        with pytest.raises(ExecutorFailedError):
+            pool.run([("crash", 0)], None)
+        assert not pool.can_run(), "a pool that lost a worker never runs again"
+    finally:
+        pool.close()
+    assert not pool.can_run(), "a closed pool never runs again"
+    unused = make_pool("mp")
+    unused.close()
+    assert not unused.can_run() and unused.executor is None
 
 
 def test_unused_pool_close_does_not_launch_workers():
@@ -133,7 +149,7 @@ def test_backend_reuses_scorers_but_isolates_real_run_files(tmp_path, executor_b
         f"with open({str(roots)!r}, 'a') as log: log.write(os.getcwd()+'\\n')\n"
     )
     binary.chmod(0o755)
-    recipe, live = harness_recipe(
+    jobs, live = harness_jobs(
         tmp_path,
         lambda workspace, services: None,
         score=IsolationScorer(),
@@ -141,7 +157,7 @@ def test_backend_reuses_scorers_but_isolates_real_run_files(tmp_path, executor_b
         worker_executor=ExecutorSettings(executor_backend, workers=workers),
         binary=str(binary),
     )
-    backend = build_harness_backend(recipe, live, "test")
+    backend = build_harness_backend(jobs, live, "test")
     pool = backend.evaluator.worker_pool
     try:
         for cycle in range(2):

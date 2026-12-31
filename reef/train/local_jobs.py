@@ -10,6 +10,7 @@ job that has not ended. A subclass trains one job in :meth:`run`.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import tempfile
@@ -29,6 +30,9 @@ from reef.storage.durable_files import fsync_dir, read_json, write_json
 from reef.train.component import JobFailedWithMetricsError, TrainingBackendFacts, TrainingComponent
 
 logger = logging.getLogger(__name__)
+
+#: How long the job thread waits before it runs a job again whose result could not be written.
+RETRY_SECONDS = 5.0
 
 #: The submitted job, which a restarted component resumes from.
 JOB_FILE = "job.json"
@@ -96,6 +100,8 @@ class LocalJobComponent(TrainingComponent):
         self.job_thread: threading.Thread | None = None
         #: The threads of the jobs that a component with ``concurrent_jobs`` runs beside its job thread.
         self.concurrent_threads: list[threading.Thread] = []
+        #: The results of ended jobs, by job ID, whose write failed. The retry writes them; the job does not run again.
+        self.unwritten_results: dict[str, dict[str, Any]] = {}
 
     @property
     def run_scope(self) -> str:
@@ -199,6 +205,7 @@ class LocalJobComponent(TrainingComponent):
                 raise RuntimeError(f"the {self.facts.name} training component is closed")
             if (directory / JOB_FILE).exists():
                 return
+            self.check_modalities(job)
             self.check_job(job)
             write_json(
                 directory / JOB_FILE,
@@ -208,7 +215,7 @@ class LocalJobComponent(TrainingComponent):
                     # The job's process has no data store, so the file names the local copies.
                     "data": {
                         **job.data.to_dict(),
-                        "path": str(job.data_dir),
+                        "path": str(job.data.path),
                         "task_paths": [str(path) for path in job.data.task_paths],
                     },
                     "parameters": dict(job.parameters),
@@ -239,7 +246,14 @@ class LocalJobComponent(TrainingComponent):
         with self.jobs_lock:
             if not (directory / JOB_FILE).exists() or (directory / RESULT_FILE).exists():
                 return
-            write_json(directory / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"})
+            # A second service can finish the job while we write. Keep whichever result was published first.
+            with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="utf-8") as result:
+                json.dump({"state": "failed", "metrics": {}, "error": "cancelled"}, result)
+                result.flush()
+                os.fsync(result.fileno())
+                with suppress(FileExistsError):
+                    os.link(result.name, directory / RESULT_FILE)
+            fsync_dir(directory)
             if job_id in self.queue:
                 self.queue.remove(job_id)
 
@@ -269,7 +283,7 @@ class LocalJobComponent(TrainingComponent):
                 job_id = self.queue.popleft()
                 if self.facts.concurrent_jobs:
                     thread = threading.Thread(
-                        target=self.run_job,
+                        target=self.run_job_with_retry,
                         args=(job_id,),
                         name=f"reef-{self.facts.name}-job-{job_id[:8]}",
                         daemon=True,
@@ -277,15 +291,47 @@ class LocalJobComponent(TrainingComponent):
                     self.concurrent_threads = [*(live for live in self.concurrent_threads if live.is_alive()), thread]
                     thread.start()
                     continue
+            try:
+                self.run_job(job_id)
+            except OSError as exc:
+                self.retry_job(job_id, exc)
+
+    def retry_job(self, job_id: str, exc: OSError, *, wait_first: bool = False) -> None:
+        """Put a job whose result could not be written back in the queue, after a short delay.
+
+        The retry writes the result that the run gave (``unwritten_results``), and the other jobs wait no longer than
+        this retry. The thread lives on, so the worker keeps its lease and the queue never stalls.
+        """
+        logger.error(
+            "%s could not write the result of training job %s; it tries again", self.facts.name, job_id, exc_info=exc
+        )
+        with self.jobs_lock:
+            if self.closed:
+                return
+            if wait_first:
+                self.jobs_lock.wait_for(lambda: self.closed, timeout=RETRY_SECONDS)
+                if not self.closed:
+                    self.queue.appendleft(job_id)
+                    self.jobs_lock.notify_all()
+            else:
+                self.queue.appendleft(job_id)
+                self.jobs_lock.notify_all()
+                self.jobs_lock.wait_for(lambda: self.closed, timeout=RETRY_SECONDS)
+
+    def run_job_with_retry(self, job_id: str) -> None:
+        """Run a job of a component with ``concurrent_jobs``; a failed result write is tried again after a delay."""
+        try:
             self.run_job(job_id)
+        except OSError as exc:
+            self.retry_job(job_id, exc, wait_first=True)
 
     def run_job(self, job_id: str) -> None:
         """Run the job ``job_id`` to its end and write its result; a job that a cancel ended never starts."""
         directory = self.job_directory(job_id)
         with self.jobs_lock:
             cancelled = (directory / RESULT_FILE).exists()
-        result: dict[str, Any] | None = None
-        if not cancelled:
+        result = self.unwritten_results.get(job_id)
+        if result is None and not cancelled:
             try:
                 submitted = read_json(directory / JOB_FILE)
                 if submitted is None:
@@ -297,6 +343,9 @@ class LocalJobComponent(TrainingComponent):
                 metrics = exc.metrics if isinstance(exc, JobFailedWithMetricsError) else {}
                 result = {"state": "failed", "metrics": metrics, "error": f"{type(exc).__name__}: {exc}"}
         with self.jobs_lock:
+            if result is not None:
+                self.unwritten_results[job_id] = result
             # A job of a closed component did not end: a restart resumes it.
             if not self.closed and result is not None and not (directory / RESULT_FILE).exists():
                 write_json(directory / RESULT_FILE, result)
+            self.unwritten_results.pop(job_id, None)

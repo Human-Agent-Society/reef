@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 from tests.support.objectives import SLIME_ALGORITHMS
-from tests.support.samples import made_task
 from tests.support.trajectories import policy_trajectory, recorded_trajectory
 
 from reef.core.training_request import TrainingRequest
@@ -19,8 +18,9 @@ from reef.core.trajectory.atif import (
     source_record_id,
     trajectory_reward,
 )
+from reef.core.trajectory.rendering import trained_turns
 from reef.inference.api.streaming import stream_record
-from reef.inference.contracts import InferenceStream
+from reef.inference.types import InferenceStream
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import TaskSample, TrajectorySample
 from reef.protocol.training.job_data import JobData, trajectories, trajectory_groups
@@ -249,66 +249,6 @@ def test_request_only_batch_preserves_manual_training_contract():
     assert replace(batch, data_id="next").request is request
 
 
-def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job():
-    from reef.control.trainers.pipeline import TrainingPipeline
-    from reef.samples import ReportSamples
-    from reef.samples.context import PipelineContext
-    from reef.train.jobs import Jobs
-
-    class MixedTasks(ReportSamples):
-        exclusive_sources = True
-
-        def make_sample(self, context):
-            source = context.inferences[0]
-            return (
-                made_task(source.payload["task_path"])
-                if "task_path" in source.payload
-                else make_trajectory(context.inferences)
-            )
-
-    class MixedJobData(Jobs):
-        def make_job_data(self, samples, data_id):
-            return JobData(data_id, samples)
-
-    context = PipelineContext("mixed")
-    processor = TrainingPipeline(
-        context,
-        samples=MixedTasks(context),
-        jobs=MixedJobData(context, None, None),
-    )
-    for index, payload in enumerate(
-        ({"messages": [{"role": "user", "content": "hi"}]}, {"task_path": "tasks/example"})
-    ):
-        processor.push(
-            AgentRecord.create(
-                scenario="mixed",
-                request_type=RequestType.INFERENCE,
-                agent_record_id=f"inference-{index}",
-                payload=payload,
-            )
-        )
-        processor.push(
-            AgentRecord.create(
-                scenario="mixed",
-                request_type=RequestType.REPORT,
-                agent_record_id=f"report-{index}",
-                payload={"references": [f"inference-{index}"], "score": 1.0},
-            )
-        )
-    ids = frozenset({"inference-0", "report-0", "inference-1", "report-1"})
-    assert ids <= processor.stage.releasable_record_ids()
-    # One job's data holds samples of one kind, in store order: the trajectory first, then the task.
-    assert not processor.ready(2)
-    batch = processor.build_job_data(1)
-    assert processor.build_job_data(1) is batch
-    assert [type(sample) for sample in batch.samples] == [TrajectorySample]
-    assert processor.acknowledge(batch.data_id) == {"sample:mixed.report-0:0"}
-    batch = processor.build_job_data(1)
-    assert [type(sample) for sample in batch.samples] == [TaskSample]
-    assert processor.acknowledge(batch.data_id) == {"sample:mixed.report-1:0"}
-    assert not processor.ready(1)
-
-
 @pytest.mark.parametrize("algorithm", ["sao", "openclawrl"])
 def test_independent_algorithms_ignore_group_metadata(algorithm):
     batch = JobData("grouped", tuple(replace(captured_trajectory(str(index)), group_id="a") for index in range(2)))
@@ -487,3 +427,48 @@ def test_external_atif_projection_refuses_an_observation_that_is_not_an_object(o
     ]
     with pytest.raises(ValueError, match="observation must be an object"):
         recorded_payload(TrajectorySample(document))
+
+
+PNG = "data:image/png;base64,AAAA"
+
+
+def image_document(path: str = PNG, source: str = "user", media_type: str = "image/png") -> dict:
+    image = {"type": "image", "source": {"media_type": media_type, "path": path}}
+    content = [{"type": "text", "text": "Inspect"}, image]
+    steps = [
+        {"step_id": 1, "source": "user", "message": "Hi"},
+        {"step_id": 2, "source": source, "message": content},
+        {"step_id": 3, "source": "agent", "message": "Done"},
+    ]
+    return {**atif_item().trajectory, "steps": steps}
+
+
+def test_a_reader_of_text_refuses_an_image_and_does_not_train_on_the_text_alone():
+    with pytest.raises(ValueError, match="reads text only"):
+        trained_turns(image_document())
+
+
+def test_a_reader_of_images_gets_the_parts_of_the_message():
+    conversation, trained = trained_turns(image_document(), keep_images=True)
+    assert conversation[1]["content"] == [
+        {"type": "text", "text": "Inspect"},
+        {"type": "image_url", "image_url": {"url": PNG}},
+    ]
+    assert conversation[0]["content"] == "Hi" and trained == [2]
+
+
+@pytest.mark.parametrize(
+    ("document", "reason"),
+    [
+        (image_document("https://example.com/a.png"), "not an address or a path"),
+        (image_document("images/a.png"), "not an address or a path"),
+        (image_document("data:image/png;base64,A"), "valid base64"),
+        (image_document("data:image/png;base64,"), "not empty"),
+        (image_document("data:image/bmp;base64,AAAA", media_type="image/bmp"), "one of image/jpeg"),
+        (image_document(source="agent"), "role assistant"),
+        (image_document(source="system"), "role system"),
+    ],
+)
+def test_a_reader_of_images_refuses_an_image_that_cannot_train(document, reason):
+    with pytest.raises(ValueError, match=reason):
+        trained_turns(document, keep_images=True)

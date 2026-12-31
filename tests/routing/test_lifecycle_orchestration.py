@@ -24,7 +24,7 @@ pytestmark = pytest.mark.unit
 
 #: A managed owner run in its own process: the real ``_run_orchestrator`` and ``_Stack`` signal handling,
 #: run loop and shutdown, with a fake routing controller and no service start, so nothing touches Docker.
-#: It raises one real SIGHUP when it reaches ``phase``; a default SIGHUP there would kill the owner.
+#: It raises one real SIGHUP at each of ``phases``; a default SIGHUP there would kill the owner.
 MANAGED_OWNER_PROGRAM = textwrap.dedent(
     """
     import json
@@ -35,13 +35,13 @@ MANAGED_OWNER_PROGRAM = textwrap.dedent(
     from reef.deploy import orchestrator
     from reef.deploy.stack import _Stack
 
-    phase, config, previous_handler = sys.argv[1], sys.argv[2], sys.argv[3]
+    phases, config, previous_handler = sys.argv[1].split(","), sys.argv[2], sys.argv[3]
     root = Path(config).parent
     events, reloads, previous_calls, ticks = [], [], [], []
 
     def reach(name):
         events.append(name)
-        if name == phase:
+        if name in phases:
             signal.raise_signal(signal.SIGHUP)
 
     def previous(signum, frame):
@@ -127,11 +127,18 @@ def write_managed_config(tmp_path: Path) -> Path:
     return path
 
 
-def run_managed_owner(tmp_path: Path, phase: str, previous_handler: str) -> dict[str, object]:
+def run_managed_owner(tmp_path: Path, phases: list[str], previous_handler: str) -> dict[str, object]:
     # The child imports the same Reef as this test: this checkout or the installed wheel.
     environment = {**os.environ, "PYTHONPATH": str(Path(orchestrator.__file__).resolve().parents[2])}
     result = subprocess.run(
-        [sys.executable, "-c", MANAGED_OWNER_PROGRAM, phase, str(write_managed_config(tmp_path)), previous_handler],
+        [
+            sys.executable,
+            "-c",
+            MANAGED_OWNER_PROGRAM,
+            ",".join(phases),
+            str(write_managed_config(tmp_path)),
+            previous_handler,
+        ],
         cwd=tmp_path,
         env=environment,
         capture_output=True,
@@ -149,18 +156,21 @@ LIFECYCLE_EVENTS = ["prepare", "start", "steady", "stopping", "shutdown", "clean
 
 
 @pytest.mark.parametrize(
-    ("phase", "previous_handler", "previous_calls"),
-    [pytest.param(phase, "default", [], id=phase) for phase in LIFECYCLE_EVENTS]
-    + [pytest.param("prepare", "custom", [signal.SIGHUP], id="prepare-custom-handler")],
+    ("phases", "previous_handler", "previous_calls"),
+    [
+        pytest.param(LIFECYCLE_EVENTS, "default", [], id="every-phase"),
+        # The first and only SIGHUP arrives in the last phase, so no earlier signal can hide its loss.
+        pytest.param(["release"], "custom", [signal.SIGHUP], id="release-custom-handler"),
+    ],
 )
 def test_sighup_anywhere_in_a_managed_lifecycle_only_records_a_reload(
-    tmp_path: Path, phase: str, previous_handler: str, previous_calls: list[signal.Signals]
+    tmp_path: Path, phases: list[str], previous_handler: str, previous_calls: list[signal.Signals]
 ) -> None:
-    owner = run_managed_owner(tmp_path, phase, previous_handler)
-    # The owner survives and completes every cleanup step; the signal became one reload request.
+    owner = run_managed_owner(tmp_path, phases, previous_handler)
+    # The owner survives and completes every cleanup step; each signal became one reload request.
     assert owner["code"] == 0
     assert owner["events"] == LIFECYCLE_EVENTS
-    assert owner["reloads"] == [phase]
+    assert owner["reloads"] == phases
     # A stop takes precedence: the run loop never ticks the controller again, so no reload can start.
     assert owner["ticks"] == 2
     # After the last cleanup the handler that was installed before reef serve is back.
@@ -169,11 +179,21 @@ def test_sighup_anywhere_in_a_managed_lifecycle_only_records_a_reload(
     assert owner["previous_calls"] == previous_calls
 
 
-def test_an_ordinary_deployment_never_installs_a_sighup_handler(
+def test_an_ordinary_deployment_stops_on_sighup_and_makes_no_routing_controller(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    def forbidden(*args: object, **kwargs: object) -> NoReturn:
+        pytest.fail("a deployment without routing reached Docker or the routing controller")
+
+    monkeypatch.setattr(orchestrator, "DockerComposeRuntime", forbidden)
+    monkeypatch.setattr(orchestrator, "RoutingDeploymentController", forbidden)
     installed = []
-    monkeypatch.setattr(orchestrator.signal, "signal", lambda signum, handler: installed.append(signum))
+
+    def install(signum, handler):
+        installed.append((signum, handler))
+        return ("before reef serve", signum)
+
+    monkeypatch.setattr(orchestrator.signal, "signal", install)
 
     class Stack(_Stack):
         """The real stack with no services: it starts and runs nothing, so only its signal setup is observed."""
@@ -195,8 +215,11 @@ def test_an_ordinary_deployment_never_installs_a_sighup_handler(
         )
     )
     assert orchestrator._run_orchestrator(str(path)) == 0
-    assert signal.SIGTERM in installed and signal.SIGINT in installed
-    assert signal.SIGHUP not in installed
+    signums = [signum for signum, _ in installed]
+    assert signal.SIGTERM in signums and signal.SIGINT in signums
+    # No reload handler: one hangup handler stops the stack, then the handler from before reef serve comes back.
+    stop, restored = (handler for signum, handler in installed if signum == signal.SIGHUP)
+    assert stop.__name__ == "stop_on_hangup" and restored == ("before reef serve", signal.SIGHUP)
 
 
 @pytest.mark.parametrize("service", ["control", "inference"])
@@ -303,7 +326,7 @@ def test_managed_object_config_prepares_controller_and_private_child(
     ("invalid", "message"),
     [
         ({"gateway_port": 8899}, "unknown config fields: gateway_port"),
-        ({"restart_policy": "always"}, "restart_policy must be fail_stop or bounded"),
+        ({"restart_policy": "always"}, "restart-policy must be fail_stop or bounded"),
     ],
 )
 def test_invalid_routing_settings_stop_before_any_process_starts(

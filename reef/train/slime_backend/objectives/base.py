@@ -1,8 +1,8 @@
 """Common contract for algorithms exposed by the Slime training backend.
 
 Subclass :class:`SlimeAlgorithm`, set the class attributes, implement the
-abstract method, and name the class in the recipe's
-``WeightTrainingRecipe.algorithm``::
+abstract method, and name the class in a training request's
+``parameters.objective``::
 
     class MyMethodAlgorithm(SlimeAlgorithm):
         name = "my_method"
@@ -82,11 +82,10 @@ module, which imports torch. The class checks the form of each reference when
 Python defines it. The training service checks, without importing it, that the
 module's source file defines each function, when it resolves the algorithm
 (:meth:`SlimeAlgorithm.worker_function_problems`), so a misspelt reference
-fails at ``reef serve`` and not on a GPU. Each worker imports the functions
-when it starts.
+refuses the job when it is submitted, and does not fail on a GPU. Each worker
+imports the functions when it starts.
 
-The recipe names the class in ``WeightTrainingRecipe.algorithm``. The recipe's
-module therefore imports the algorithm's module, which imports no torch, Ray or
+The algorithm's module imports no torch, Ray or
 Slime; only the workers import the worker module.
 Naming conventions, enforced by
 ``tests/slime_backend/test_slime_algorithm_contract.py``: the spec class is
@@ -285,8 +284,8 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
 
     # --- the algorithm's options ---
     settings_type: ClassVar[type | None] = None
-    """The algorithm's options: a frozen dataclass, or None for an algorithm without options. A deployment sets them
-    under ``recipe.algorithm``. Each field ``name`` is the Slime flag ``--<loss_family>-<name>`` (hyphens for
+    """The algorithm's options: a frozen dataclass, or None for an algorithm without options. A job sets them
+    in its parameter ``algorithm_options``. Each field ``name`` is the Slime flag ``--<loss_family>-<name>`` (hyphens for
     underscores): a ``bool`` field is a switch, a field of another type takes one value of its type (``int``,
     ``float`` or ``str``). The dataclass checks
     the values in ``__post_init__``. ``parse_specific_options``, ``apply_driver_options`` and ``bind`` read it, so an
@@ -562,6 +561,10 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
     def prepare_rollout(self, rollout_data: dict[str, Any]) -> dict[str, Any]:
         """Pre-training work in the training component (teacher scoring, etc.). Default: no-op."""
         return {}
+
+    def close(self) -> None:
+        """Release resources held by a bound algorithm instance. Default: no-op."""
+        return
 
     def configure_critic_args(self, critic_args: Namespace) -> None:
         """Adjust the critic role's args (lambda, freeze patterns, etc.). Default: no-op."""

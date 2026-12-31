@@ -18,7 +18,7 @@ What only the component can answer, control asks through the ``training_checks``
   an ``ArchiveCheckPayload`` for ``TrainingComponent.archive_scenario`` of the item's scenario, which control adds
   when it deletes the scenario and whose answer nobody reads;
 - ``result`` is a ``CheckResult``: the message of the component's ``ValueError``, or null;
-- ``id`` is ``job:<job ID>`` for a job check, so control finds the check of a job in the queue,
+- ``id`` is ``JobCheckPayload.item_id`` for a job check, so control finds the check of a job in the queue,
   ``artifact:<random>`` for an artifact check, and ``archive_item_id`` for an archive;
 - ``metadata["asked_at"]`` is the time in seconds when control last asked for the answer, and
   ``metadata["answer_read"]`` is true once control read it.
@@ -75,18 +75,18 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+from reef.artifact.artifact import ArtifactError
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ComponentChecks
 from reef.core.errors import InternalError
 from reef.core.work.jobs import ArchiveCheckPayload, CheckResult, JobCheckPayload, JobResult, StoredCheckpoint
-from reef.core.work.queue import WorkItem
+from reef.core.work.queue import FINAL_STATES, WorkItem
 from reef.core.work.training import (
     CHECK_KIND_CONTRACT,
     CHECKS_QUEUE,
@@ -164,7 +164,8 @@ class TrainingJobWorker(QueueWorker):
         )
         self.component = component
         self.run_scope = component.run_scope
-        self.lost_runs: set[tuple[str, int, int]] = set()
+        self.lost_runs: set[str] = set()
+        self.releasing_runs: set[str] = set()
         self.lost_runs_lock = threading.Lock()
         self.data_store = data_store
         self.backends = backends
@@ -188,42 +189,62 @@ class TrainingJobWorker(QueueWorker):
         return super().run_once()
 
     def check_lost_runs(self, lost: WorkItem | None = None) -> None:
-        """Stop the local runs of lost attempts that no attempt continues.
+        """Stop the local runs of lost or failed attempts that no attempt continues, and release their resources.
 
-        ``lost_runs`` holds ``(job ID, created_sequence, attempt_count)`` of each lost attempt to check. The worker
-        cancels the local run when the item is gone, when the item of the same creation is final, or when a
-        replacement attempt has a different known run scope. It checks the entry again while the item of the same
-        creation is not final and is queued, held by the lost attempt, or held by an attempt of this run scope. It
-        forgets the entry in every other case. The queue row stays locked through cancellation, so another attempt
-        cannot adopt this run in between. The worker's idle rounds and the polls of its active jobs both check.
+        ``lost_runs`` holds the job ID of each run to check. The worker's idle rounds and the polls of its active jobs
+        both check. The release can take long, so the worker holds neither ``lost_runs_lock`` nor the queue row then.
+        ``releasing_runs`` holds the job ID meanwhile, so no other slot releases the same run. The worker logs an
+        error of the cleanup, and a later check tries again.
         """
         with self.lost_runs_lock:
             if lost is not None:
-                self.lost_runs.add((lost.id, lost.created_sequence, lost.attempt_count))
-            for job_id, creation, attempt in tuple(self.lost_runs):
-                with self.queue.locked_item(JOBS_QUEUE, job_id) as current:
-                    same_creation = current is not None and current.created_sequence == creation
-                    if (
-                        current is None
-                        or (same_creation and current.final)
-                        or (
-                            self.run_scope is not None
-                            and current.run_scope is not None
-                            and self.run_scope != current.run_scope
-                        )
-                    ):
-                        self.component.cancel(job_id)
-                    elif (
-                        self.run_scope is not None
-                        and same_creation
-                        and (
-                            current.state == "queued"
-                            or current.attempt_count == attempt
-                            or current.run_scope == self.run_scope
-                        )
-                    ):
-                        continue
-                self.lost_runs.remove((job_id, creation, attempt))
+                self.lost_runs.add(lost.id)
+            job_ids = tuple(self.lost_runs)
+        for job_id in job_ids:
+            try:
+                resources = self.take_abandoned_run(job_id)
+                if resources is not None:
+                    try:
+                        self.component.release_job_resources(resources)
+                    finally:
+                        with self.lost_runs_lock:
+                            self.releasing_runs.remove(job_id)
+            except Exception:
+                logger.exception("worker %s could not clean up the run of job %s", self.worker_id, job_id)
+                with self.lost_runs_lock:
+                    self.lost_runs.add(job_id)
+
+    def take_abandoned_run(self, job_id: str) -> object | None:
+        """Cancel the local run of ``job_id`` if no attempt can continue it. Return its resources to release, or None.
+
+        No attempt can continue the run when the item is gone or final, or has a different known run scope. In every
+        other case an attempt can still adopt it, also one of a new item with the same ID, so the run stays in
+        ``lost_runs``. The queue row stays locked while the worker cancels the run and reads its resources
+        (``job_resources``). So no attempt adopts the run in between, and the release cannot reach the resources of a
+        later attempt. The resources stay when the item finished and no other known run scope finished it: the next
+        job can continue on them. The caller releases the returned resources and then clears ``releasing_runs``.
+        """
+        with self.lost_runs_lock:
+            if job_id not in self.lost_runs or job_id in self.releasing_runs:
+                # Another slot of this worker has checked the run, or releases it now.
+                return None
+            resources: object | None = None
+            with self.queue.locked_item(JOBS_QUEUE, job_id) as current:
+                other_scope = (
+                    self.run_scope is not None
+                    and current is not None
+                    and current.run_scope is not None
+                    and self.run_scope != current.run_scope
+                )
+                if current is not None and not current.final and not other_scope:
+                    return None
+                self.component.cancel(job_id)
+                if current is None or current.state == "failed" or other_scope:
+                    resources = self.component.job_resources(job_id)
+            self.lost_runs.remove(job_id)
+            if resources is not None:
+                self.releasing_runs.add(job_id)
+        return resources
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
         """Run the job of ``item`` on the component, and store and record its checkpoints, by step.
@@ -231,14 +252,14 @@ class TrainingJobWorker(QueueWorker):
         The component gets the job with its own start (``resolved_job``). For each checkpoint that the item does
         not hold yet, the worker first runs the admission check of the job's component on the checkpoint's
         ``artifact_path`` (``ComponentChecks.validate``). A refusal (``ValueError`` or ``ReefError``) cancels the
-        component's run, the worker stores the job's record files, and the job fails for good with the refusal's
-        message. Earlier checkpoints stay recorded. The worker tracks each content name in metadata before
-        storing the files. Each attempt uses its own name. The worker then appends the checkpoint reference and
-        changed parts under the same lease. If it loses the lease, it discards only the content it staged. A
-        worker that stops between the store and the append leaves the name for the sweep. The worker also copies
-        the component's ``job_progress`` into the item's metadata when it changed, and it stores the job's record files
-        (``job_records``) under ``job_records_content`` when the job ends. At each poll the worker
-        reads the item. When control cancels this attempt, the component cancels its local run.
+        component's run. The worker stores the job's record files, fails the job with the refusal's message, and then
+        releases the run's resources (``fail_attempt``). Earlier checkpoints stay recorded. The worker tracks each
+        content name in metadata before storing the files. Each attempt uses its own name. The worker then appends
+        the checkpoint reference and changed parts under the same lease. If it loses the lease, it discards only the
+        content it staged. A worker that stops between the store and the append leaves the name for the sweep. The
+        worker also copies the component's ``job_progress`` into the item's metadata when it changed, and it stores
+        the job's record files (``job_records``) under ``job_records_content`` when the job ends. At each poll the
+        worker reads the item. When control cancels this attempt, the component cancels its local run.
         After takeover, the worker cancels its local run if the replacement has a distinct run scope. A worker
         that continues a job reports only the steps absent from the item. When the worker stops, the job goes back to the queue, so another
         worker continues it at once: the component keeps running it, and that worker's ``submit`` continues from
@@ -299,9 +320,7 @@ class TrainingJobWorker(QueueWorker):
                         lease=item,
                     )
                     backend = self.backends(job.scenario)
-                    backend.contents.store(content, Path(checkpoint.artifact_path))
-                    if self.refuses_deleted_scenario(item):
-                        raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted")
+                    self.store_content(item, content, Path(checkpoint.artifact_path))
                     stored = replace(
                         checkpoint,
                         artifact_path=None,
@@ -340,6 +359,24 @@ class TrainingJobWorker(QueueWorker):
             self.check_lost_runs(item)
             raise
 
+    def finish_item(self, item: WorkItem, result: Mapping[str, JsonValue]) -> None:
+        """Record the job's success. If the attempt is lost first, check its local run (``check_lost_runs``)."""
+        try:
+            super().finish_item(item, result)
+        except WorkLeaseLostError:
+            self.check_lost_runs(item)
+            raise
+
+    def fail_attempt(self, item: WorkItem, error: Exception, metadata: Mapping[str, JsonValue]) -> None:
+        """Fail the attempt, then check its local run (``check_lost_runs``), even if the queue call raises.
+
+        The local run can outlive the worker's error, and the run of a refused checkpoint can still hold resources.
+        """
+        try:
+            super().fail_attempt(item, error, metadata)
+        finally:
+            self.check_lost_runs(item)
+
     def check_job_claim(self, item: WorkItem, current: WorkItem | None) -> None:
         """Raise WorkLeaseLostError unless the queue still assigns this attempt to this worker."""
         if (
@@ -347,7 +384,7 @@ class TrainingJobWorker(QueueWorker):
             or current.worker_id != self.worker_id
             or (current.created_sequence, current.attempt_count) != (item.created_sequence, item.attempt_count)
             or current.lease_expires_at is None
-            or current.lease_expires_at < time.time()
+            or current.lease_expires_at < self.queue.current_time()
         ):
             raise WorkLeaseLostError(f"job {item.id} is no longer held by {self.worker_id}")
 
@@ -361,9 +398,7 @@ class TrainingJobWorker(QueueWorker):
             return
         self.check_job_claim(item, self.queue.read(JOBS_QUEUE, item.id))
         backend = self.backends(job.scenario)
-        backend.contents.store(job_records_content(item.id), records)
-        if self.refuses_deleted_scenario(item):
-            raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted")
+        self.store_content(item, job_records_content(item.id), records)
         current = self.queue.read(JOBS_QUEUE, item.id)
         if (
             current is not None
@@ -375,6 +410,27 @@ class TrainingJobWorker(QueueWorker):
             # lock: it can be a slow push, and only a retry of the final item could reuse the name meanwhile.
             backend.contents.discard(job_records_content(item.id))
         self.check_job_claim(item, current)
+
+    def store_content(self, item: WorkItem, name: str, directory: Path) -> None:
+        """Store ``directory`` as the content ``name`` of the scenario of the job ``item``. Raise
+        ``WorkLeaseLostError`` when the scenario was deleted, whose content does not stay
+        (``refuses_deleted_scenario``)."""
+        try:
+            self.backends(item.scenario).contents.store(name, directory)
+        except (ArtifactError, OSError) as exc:
+            # A delete can remove the clone under a store, which then fails, also after its push.
+            is_deleted = False
+            try:
+                # The cached backend cannot answer without its clone: a deleted scenario's is dropped first.
+                self.backends.forget_scenario(item.scenario)
+                is_deleted = self.refuses_deleted_scenario(item)
+            except (ArtifactError, OSError):
+                logger.exception("cannot tell whether the scenario %s was deleted under a store", item.scenario)
+            if is_deleted:
+                raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted") from exc
+            raise
+        if self.refuses_deleted_scenario(item):
+            raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted")
 
     def refuses_deleted_scenario(self, item: WorkItem) -> bool:
         """Whether the scenario of the job ``item`` has no registration in the artifact store
@@ -396,8 +452,11 @@ class TrainingJobWorker(QueueWorker):
         )
         with suppress(WorkLeaseLostError):
             self.queue.fail(JOBS_QUEUE, item.id, self.worker_id, SCENARIO_DELETED_ERROR, retryable=False, claim=item)
-        self.backends(item.scenario).contents.discard_all()
-        self.backends.forget_scenario(item.scenario)
+        try:
+            self.backends.open_deleted(item.scenario).contents.discard_all()
+        finally:
+            # Control's sweep discards what stays after an error.
+            self.backends.forget_scenario(item.scenario)
         return True
 
 
@@ -450,11 +509,12 @@ class TrainingCheckWorker(QueueWorker):
                 self.backends.forget_scenario(item.scenario)
             return CheckResult(None).to_json()
         asked_at = CheckMetadata.of(item).asked_at
-        if time.time() - (item.created_at if asked_at is None else asked_at) > UNASKED_CHECK_SECONDS:
+        if self.queue.current_time() - (item.created_at if asked_at is None else asked_at) > UNASKED_CHECK_SECONDS:
             raise ItemFailedError(UNASKED_CHECK_ERROR)
         if isinstance(check, JobCheckPayload):
             job = check.job.training_job(check.job_id, item.scenario, self.data_store.job_directories)
             try:
+                self.component.check_modalities(job)
                 self.component.check_job(resolved_job(self.component, job, self.backends, self.local_artifact_dir))
             except ValueError as exc:
                 return CheckResult(str(exc)).to_json()
@@ -467,10 +527,16 @@ class TrainingCheckWorker(QueueWorker):
 
 
 def discard_ended_content(
-    queue: WorkQueue, backends: ArtifactBackend, *, ended_before: float, give_up_before: float
+    queue: WorkQueue,
+    backends: ArtifactBackend,
+    *,
+    ended_before: float,
+    give_up_before: float,
+    held: Collection[str] = (),
 ) -> tuple[str, ...]:
     """Discard the stored content of every checkpoint of the job items that ended before ``ended_before``
     (seconds), and return the IDs of those items that must stay because their content could not be discarded.
+    ``held`` names the items that stay with their content; the result does not name them.
 
     These are the items that ``WorkMaintenance.delete_final`` deletes next. The names are those that the training worker
     wrote into the item before it stored each checkpoint (``STORED_CONTENT_KEY``), so the content of a checkpoint
@@ -480,8 +546,8 @@ def discard_ended_content(
     and the log names the content that stays in the artifact store.
     """
     kept: list[str] = []
-    for item in queue.items(JOBS_QUEUE):
-        if not item.final or item.ended_at is None or item.ended_at >= ended_before:
+    for item in queue.items(JOBS_QUEUE, states=FINAL_STATES, payload=False):
+        if not item.final or item.ended_at is None or item.ended_at >= ended_before or item.id in held:
             continue
         names: tuple[str, ...] = ()
         try:

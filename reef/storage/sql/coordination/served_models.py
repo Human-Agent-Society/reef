@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import cast
 
 from sqlalchemy import ColumnElement, and_, delete, exists, insert, not_, select
 from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.exc import SQLAlchemyError
 
 from reef.core.messages import EmptyMessage
 from reef.core.serving import ServedArtifact
@@ -30,31 +32,36 @@ from reef.core.work.inference import (
 )
 from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue, canonical_json, require_text
-from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModelsWriter
-from reef.storage.coordination.work_queue import clock
+from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModelsWriter, ServingRequests
 from reef.storage.sql.coordination.control_lease import SQLControlLease
-from reef.storage.sql.coordination.database import (
-    SERVED_SEQUENCE,
-    WORK_SEQUENCE,
-    CoordinationDatabase,
-    SequenceCounter,
-)
+from reef.storage.sql.coordination.database import SERVED_SEQUENCE, SequenceCounter
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.coordination.work_queue_rows import item_from_row
+from reef.storage.sql.tables import IN_LIST_SIZE, batches
+
+logger = logging.getLogger(__name__)
 
 
 def served_from_row(row: RowMapping) -> ServedArtifact:
     return ServedArtifact(row["artifact_id"], row["url"], row["model_name"])
 
 
-class SQLServedModels(ServedModelsWriter):
-    """Serving work and routes in one database. Each write checks its control or work lease in its transaction."""
+class SQLServedModels(ServedModelsWriter, ServingRequests):
+    """Read and change serving work and routes in one coordination database.
 
-    def __init__(self, database: CoordinationDatabase, lease: SQLControlLease) -> None:
-        self.database = database
-        self.tables = database.tables
+    Values: ``work`` and the control ``lease`` share the same ``database`` and its ``tables``.
+    Control selects requests under its lease. The inference worker completes each request
+    or stop under both its work claim and its inference lease. The checks and writes use
+    one transaction so a route change and its work result commit together.
+    """
+
+    def __init__(self, work: SQLWorkQueue, lease: SQLControlLease) -> None:
+        if work.database is not lease.database:
+            raise ValueError("serving work and the control lease must share a coordination database")
+        self.work = work
         self.lease = lease
-        self.work = SQLWorkQueue(database)
+        self.database = work.database
+        self.tables = self.database.tables
 
     def request_in(self, connection: Connection, scenario: str) -> WorkItem | None:
         table = self.tables.work_item
@@ -74,6 +81,51 @@ class SQLServedModels(ServedModelsWriter):
         with self.database.read() as connection:
             return self.request_in(connection, scenario)
 
+    def current_requests(self, scenarios: Sequence[str]) -> dict[str, WorkItem]:
+        table = self.tables.work_item
+        requests: dict[str, WorkItem] = {}
+        try:
+            with self.database.read() as connection:
+                # Each newest sequence is the first row of one scenario in the index by queue, scenario and sequence,
+                # as in ``request_in``: older requests, which a scenario keeps for days, are not read. A lookup binds
+                # five values with its limit, so a statement takes a fifth of the values of a list of ``IN_LIST_SIZE``.
+                for batch in batches(scenarios, IN_LIST_SIZE // 5):
+                    newest = [
+                        select(table.c.created_sequence)
+                        .where(
+                            table.c.queue == SERVING_QUEUE, table.c.kind == SERVING_KIND, table.c.scenario == scenario
+                        )
+                        .order_by(table.c.created_sequence.desc())
+                        .limit(1)
+                        .scalar_subquery()
+                        for scenario in batch
+                    ]
+                    sequences = {
+                        scenario: sequence
+                        for scenario, sequence in zip(batch, connection.execute(select(*newest)).one(), strict=True)
+                        if sequence is not None
+                    }
+                    if not sequences:
+                        continue
+                    rows = connection.execute(
+                        select(table).where(
+                            table.c.queue == SERVING_QUEUE, table.c.created_sequence.in_(sorted(sequences.values()))
+                        )
+                    ).mappings()
+                    for row in rows.all():
+                        if sequences.get(row["scenario"]) != row["created_sequence"]:
+                            continue
+                        try:
+                            requests[row["scenario"]] = item_from_row(row)
+                        except (ValueError, TypeError):
+                            # Left out: the publish of that scenario reads its request alone, and fails alone.
+                            logger.exception("could not read the serving request of scenario %s", row["scenario"])
+        except SQLAlchemyError:
+            # As from a store that cannot read them all at once: the caller reads the request of each scenario alone.
+            logger.exception("could not read the serving requests of %d scenarios at once", len(scenarios))
+            return {}
+        return requests
+
     def request(
         self,
         scenario: str,
@@ -90,10 +142,21 @@ class SQLServedModels(ServedModelsWriter):
             raise ValueError("stop_delay_seconds must be finite and non-negative")
         if isinstance(automatic_retries, bool) or not isinstance(automatic_retries, int) or automatic_retries < 0:
             raise ValueError("automatic_retries must be a non-negative integer")
-        moment = clock(now)
+        moment = self.database.moment(now)
+        payload_json = canonical_json(payload.to_json())
+        if payload.redeploy is None and not retry_failed:
+            with self.database.read() as connection:
+                current = self.request_in(connection, scenario)
+                if (
+                    current is not None
+                    and canonical_json(SERVE_KIND_CONTRACT.payload_of(current).without_redeploy().to_json())
+                    == payload_json
+                ):
+                    self.checked(connection, control_lease_number)
+                    return current
         table = self.tables.work_item
         with (
-            self.database.write(WORK_SEQUENCE) as (connection, counter),
+            self.work.changes(SERVING_QUEUE) as (connection, counter),
             self.database.counter(connection, SERVED_SEQUENCE) as served_counter,
         ):
             self.checked(connection, control_lease_number)
@@ -104,7 +167,7 @@ class SQLServedModels(ServedModelsWriter):
                 current is not None
                 and payload.redeploy is None
                 and canonical_json(SERVE_KIND_CONTRACT.payload_of(current).without_redeploy().to_json())
-                == canonical_json(payload.to_json())
+                == payload_json
             ):
                 if not (retry_failed and current.state == "failed"):
                     return current
@@ -150,9 +213,7 @@ class SQLServedModels(ServedModelsWriter):
             self.write_serving_config(connection, served_counter, scenario, {})
             traffic = self.tables.traffic_weights
             connection.execute(delete(traffic).where(traffic.c.scenario == scenario))
-            return self.work.write_item(
-                connection, counter, item, moment, state="finished", result=ServeResult({}).to_json(), ended_at=moment
-            )
+            return self.work.finish_item(connection, counter, item, moment, ServeResult({}).to_json())
 
     def write_routes(
         self,
@@ -222,17 +283,16 @@ class SQLServedModels(ServedModelsWriter):
         *,
         serving_config: Mapping[str, JsonValue],
         stop_delay_seconds: float,
-        owner: WorkItem | None = None,
+        owner: WorkItem,
         now: float | None = None,
     ) -> WorkItem:
         if item.queue != SERVING_QUEUE or item.kind != SERVING_KIND:
             raise ValueError("only serving work can publish routes")
         if not math.isfinite(stop_delay_seconds) or stop_delay_seconds < 0:
             raise ValueError("stop_delay_seconds must be finite and non-negative")
-        moment = clock(now)
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            if owner is not None:
-                self.checked_owner(connection, owner, worker_id, moment)
+        moment = self.database.moment(now)
+        with self.work.changes(SERVING_QUEUE) as (connection, counter):
+            self.checked_owner(connection, owner, worker_id, moment)
             held = self.work.held(connection, item.queue, item.id, worker_id, moment, claim=item)
             current = self.request_in(connection, item.scenario)
             result = ServeResult({})
@@ -245,17 +305,7 @@ class SQLServedModels(ServedModelsWriter):
                     self.schedule_unreferenced(
                         connection, served_counter, set(models.values()), moment + stop_delay_seconds
                     )
-            return self.work.write_item(
-                connection,
-                counter,
-                held,
-                moment,
-                state="finished",
-                result=result.to_json(),
-                worker_id=None,
-                lease_expires_at=None,
-                ended_at=moment,
-            )
+            return self.work.finish_item(connection, counter, held, moment, result.to_json())
 
     def complete_stop(
         self,
@@ -263,15 +313,14 @@ class SQLServedModels(ServedModelsWriter):
         worker_id: str,
         stop: ScheduledStop,
         *,
-        owner: WorkItem | None = None,
+        owner: WorkItem,
         now: float | None = None,
     ) -> WorkItem:
         if item.queue != SERVING_QUEUE or item.kind != STOP_SERVING_KIND:
             raise ValueError("only serving cleanup work can complete a stop")
-        moment = clock(now)
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            if owner is not None:
-                self.checked_owner(connection, owner, worker_id, moment)
+        moment = self.database.moment(now)
+        with self.work.changes(SERVING_QUEUE) as (connection, counter):
+            self.checked_owner(connection, owner, worker_id, moment)
             held = self.work.held(connection, item.queue, item.id, worker_id, moment, claim=item)
             with self.database.counter(connection, SERVED_SEQUENCE) as served_counter:
                 deleted = connection.execute(
@@ -281,17 +330,7 @@ class SQLServedModels(ServedModelsWriter):
                 ).rowcount
                 if deleted:
                     served_counter.next()
-                return self.work.write_item(
-                    connection,
-                    counter,
-                    held,
-                    moment,
-                    state="finished",
-                    result=EmptyMessage().to_json(),
-                    worker_id=None,
-                    lease_expires_at=None,
-                    ended_at=moment,
-                )
+                return self.work.finish_item(connection, counter, held, moment, EmptyMessage().to_json())
 
     def checked_owner(self, connection: Connection, owner: WorkItem, worker_id: str, now: float) -> None:
         """Check the inference owner's lease and attempt inside the serving transaction."""
@@ -310,7 +349,7 @@ class SQLServedModels(ServedModelsWriter):
     ) -> None:
         if not math.isfinite(stop_delay_seconds) or stop_delay_seconds < 0:
             raise ValueError("stop_delay_seconds must be finite and non-negative")
-        moment = clock(now)
+        moment = self.database.moment(now)
         table = self.tables.work_item
         newer = table.alias("newer_serving")
         latest = select(table).where(
@@ -328,7 +367,7 @@ class SQLServedModels(ServedModelsWriter):
             ),
         )
         with (
-            self.database.write(WORK_SEQUENCE) as (connection, counter),
+            self.work.changes(SERVING_QUEUE) as (connection, counter),
             self.database.counter(connection, SERVED_SEQUENCE) as served_counter,
         ):
             self.checked_owner(connection, owner, worker_id, moment)
@@ -459,12 +498,6 @@ class SQLServedModels(ServedModelsWriter):
                 .all()
             )
         return tuple(ScheduledStop(served_from_row(row), float(row["stop_after"])) for row in rows)
-
-    def delete_stop(self, served: ServedArtifact, *, control_lease_number: int) -> None:
-        with self.database.write(SERVED_SEQUENCE) as (connection, counter):
-            self.checked(connection, control_lease_number)
-            if connection.execute(delete(self.tables.scheduled_stop).where(*self.stop_condition(served))).rowcount:
-                counter.next()
 
     def all_served(self) -> frozenset[ServedArtifact]:
         with self.database.read() as connection:

@@ -1,5 +1,5 @@
-"""Run four short rollouts and one TTTD update against tutorials/tinker/serve.yaml, on a new scenario that mounts
-the TTTD recipe of tutorials/tinker/recipe.yaml.
+"""Run four short rollouts and one TTTD update against tutorials/tinker/serve.yaml, on a new scenario that runs the
+TTTD recipe directory, recipes/tttd/recipe.
 
 Rewards are synthetic so the update has a nonzero signal. This verifies the
 mechanism; it is not a quality evaluation. Running it consumes Tinker credits.
@@ -13,10 +13,14 @@ from pathlib import Path
 
 from reef_client import ReefClient
 
-from reef.deploy.scenario_cli import read_recipe_file
+from reef.deploy.recipe_cli import ReefServer, run_recipe
 
-#: The recipe file that the smoke's scenario mounts.
-RECIPE_FILE = Path(__file__).resolve().parent / "recipe.yaml"
+#: The recipe directory that the smoke's scenario runs.
+RECIPE = Path(__file__).resolve().parents[2] / "recipes" / "tttd" / "recipe"
+#: The model that the scenario serves and Tinker trains a LoRA of.
+MODEL = "Qwen/Qwen3-8B"
+#: TTTD's step grid: one group of four rollouts.
+GRID = {"groups_per_step": 1, "rollouts_per_group": 4}
 
 
 def main() -> None:
@@ -26,12 +30,9 @@ def main() -> None:
     args = parser.parse_args()
     client = ReefClient(args.url, token=os.environ["REEF_TOKEN"], timeout_s=args.timeout)
     scenario = f"tinker-smoke-{uuid.uuid4().hex[:8]}"
-    # The inference routes serve only a scenario that exists: create it first, with the recipe mounted and the
-    # recipe file's model.
-    recipe_file = read_recipe_file(RECIPE_FILE)
-    client.post(
-        "/reef/scenarios", scenario, {"name": scenario, "recipe": recipe_file.recipe, "model": recipe_file.model}
-    )
+    # Create the scenario with its model, and run the recipe directory on it, as reef recipe run does.
+    server = ReefServer(args.url, os.environ["REEF_TOKEN"])
+    run_id = run_recipe(server, scenario, RECIPE, model=MODEL, config=GRID)["run_id"]
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
         startup = client.get(f"/reef/scenarios/{scenario}/inference/status")
@@ -48,7 +49,7 @@ def main() -> None:
             scenario,
             "/v1/chat/completions",
             {
-                "model": recipe_file.model,
+                "model": MODEL,
                 "messages": [{"role": "user", "content": "Say hello in one sentence."}],
                 "max_tokens": 32,
                 "temperature": 1,
@@ -65,22 +66,24 @@ def main() -> None:
                     "step": 0,
                     "group": 0,
                     "rollout": rollout,
-                    "groups_per_step": 1,
-                    "rollouts_per_group": 4,
-                    "comparison_set": "tttd-step-0-group-0",
+                    **GRID,
                 },
             },
             references=[record],
         )
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
+        run = client.get(f"/reef/scenarios/{scenario}/recipe-runs/{run_id}")
+        if run["state"] != "running":
+            raise RuntimeError(f"The recipe run ended ({run['state']}): {run['reason']}")
+        # The round after the job serves the job's artifact.
         status = client.get("/reef/status")
         block = status.get("scenarios", {}).get(scenario) or {}
         if block.get("commit_number", 0) >= 1 and block.get("served_artifact_id") not in (None, base_artifact_id):
             print(f"Committed one Tinker update for {scenario}; it serves as {block['served_artifact_id']}")
             return
         time.sleep(2)
-    raise TimeoutError("Reef did not commit the Tinker update; inspect service training status and logs")
+    raise TimeoutError("Reef did not serve the Tinker update; inspect the service logs and reef recipe status")
 
 
 if __name__ == "__main__":

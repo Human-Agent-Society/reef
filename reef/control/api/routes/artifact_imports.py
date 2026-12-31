@@ -19,7 +19,7 @@ def register_artifact_import_routes(
         try:
             key, value = artifact_import(payload)
         except ValueError as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
+            raise ValueError(str(exc)) from exc
         scenario, component = request.match_info["scenario"], request.query.get("component")
         if key == "source":
             receipt = await asyncio.to_thread(

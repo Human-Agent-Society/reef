@@ -18,9 +18,9 @@ from reef.config.layout import translate_layout
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import get_dispatcher
-from reef.control.scenario.factory import ModelStart
-from reef.deploy import build_app
+from reef.control.scenario.registration import ModelStart
 from reef.deploy.server import startup as assembly
+from reef.deploy.server.services import build_app
 from reef.inference.contracts import InferenceHandler
 from reef.storage.scenario.observer import RecordObserver
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -69,10 +69,10 @@ def test_build_app_serves_through_an_injected_handler_and_exposes_its_dispatcher
     app = build_app(settings, inference_handler=handler)
     dispatcher = get_dispatcher(app)
     # An inference call never creates a scenario.
-    dispatcher.create_scenario("math", ModelStart("reef"))
+    dispatcher.lifecycle.create_scenario("math", ModelStart("reef"))
 
     async def scenario_names(request: web.Request) -> web.Response:
-        return web.json_response(get_dispatcher(request.app).list_scenarios())
+        return web.json_response(get_dispatcher(request.app).scenarios.list())
 
     app.router.add_get("/extension/scenarios", scenario_names)
 
@@ -95,18 +95,18 @@ def test_build_app_serves_through_an_injected_handler_and_exposes_its_dispatcher
     asyncio.run(run())
     assert handler.paths == ["/v1/chat/completions"]
     # The app owns the dispatcher it built and closed it on cleanup.
-    assert dispatcher.local_workers.closed.is_set()
+    assert dispatcher.lifecycle.local_workers.closed.is_set()
 
 
 @pytest.mark.unit
 def test_a_plugin_artifact_backend_gets_its_config_and_the_deployment_context(tmp_path, no_git_lfs) -> None:
     dispatcher = assembly.build_dispatcher(_settings(tmp_path), environ={})
     try:
-        factory = dispatcher.registry._backend_factory
+        factory = dispatcher.backend_factory
         assert isinstance(factory, MemoryArtifactBackend)
         assert factory.label == "memory"
         assert factory.context == RepositoryBackendContext(work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
-        scenario = dispatcher.get_or_create_scenario("math")
+        scenario = dispatcher.lifecycle.registry.get_or_create("math")
         assert scenario.repository.current_artifact is not None
         assert factory.list_registrations() == ("math",)
     finally:
@@ -153,7 +153,7 @@ def test_a_failed_artifact_backend_names_itself_and_releases_the_storage(tmp_pat
     with pytest.raises(ConnectionError, match="unreachable") as raised:
         assembly.build_app(_settings(tmp_path, artifact_backend=UNREACHABLE_BACKEND), inference_handler=EchoHandler())
 
-    assert raised.value.__notes__ == ["while building storage.artifact_backend UnreachableArtifactBackend"]
+    assert raised.value.__notes__ == ["while building storage.artifact-backend UnreachableArtifactBackend"]
     assert closed == [True]
 
 
@@ -161,8 +161,10 @@ def test_a_failed_artifact_backend_names_itself_and_releases_the_storage(tmp_pat
 def test_a_failed_app_closes_the_dispatcher_and_keeps_the_original_error(tmp_path, monkeypatch, no_git_lfs) -> None:
     dispatcher = assembly.build_dispatcher(_settings(tmp_path), environ={})
     closed = []
+    close_dispatcher = dispatcher.close
 
     def close() -> None:
+        close_dispatcher()
         closed.append(True)
         raise RuntimeError("close failed")
 
@@ -224,9 +226,9 @@ def test_embedded_service_owns_its_dispatcher_until_extensions_stop(tmp_path, se
     try:
         asyncio.run(run())
         assert events == ["start", "stop", "dispatcher"]
-        assert dispatcher.local_workers.closed.is_set()
+        assert dispatcher.lifecycle.local_workers.closed.is_set()
     finally:
-        if not dispatcher.local_workers.closed.is_set():
+        if not dispatcher.lifecycle.local_workers.closed.is_set():
             close()
 
 
@@ -242,6 +244,25 @@ def test_split_app_rejects_combined_options_before_opening_storage(tmp_path):
 
 
 @pytest.mark.unit
+def test_scenario_storage_closes_its_observers_when_it_cannot_open(tmp_path, monkeypatch):
+    closed = []
+
+    class Observer(RecordObserver):
+        def close(self):
+            closed.append(self)
+
+    def fail_data_store(settings, task_files):
+        raise RuntimeError("data store failed")
+
+    observer = Observer()
+    monkeypatch.setattr(assembly, "build_data_store", fail_data_store)
+
+    with pytest.raises(RuntimeError, match="data store failed"):
+        assembly.open_scenario_storage(_settings(tmp_path), (observer,))
+    assert closed == [observer]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("failure", ["routes", "startup"])
 def test_inference_releases_stores_when_an_extension_fails(tmp_path, monkeypatch, failure):
     from reef.deploy.server import services
@@ -253,8 +274,8 @@ def test_inference_releases_stores_when_an_extension_fails(tmp_path, monkeypatch
         def close(self):
             events.append("observer")
 
-    def track_stores(settings):
-        storage, data = open_stores(settings)
+    def track_stores(settings, observers=()):
+        storage, data = open_stores(settings, observers)
         close_storage, close_data = storage.close, data.close
 
         def close_scenarios():

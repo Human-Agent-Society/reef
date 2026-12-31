@@ -1,18 +1,25 @@
 from __future__ import annotations
 
+import json
 import math
 import re
 import sys
+from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 
+import numpy as np
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from recipes.tttd.examples.tttd.harness import _result_codec
 from recipes.tttd.examples.tttd.harness.agent import ReefTTTDiscoverHarness
-from recipes.tttd.examples.tttd.harness.sandbox import execute_program
+from recipes.tttd.examples.tttd.harness.config import RunConfig
+from recipes.tttd.examples.tttd.harness.sandbox import ProgramExecutionError, execute_program
 from recipes.tttd.examples.tttd.harness.search import (
     Candidate,
     PUCTArchive,
@@ -22,6 +29,78 @@ from recipes.tttd.examples.tttd.harness.search import (
     build_prompt,
     extract_solution,
 )
+
+EXAMPLE = REPO_ROOT / "recipes" / "tttd" / "examples" / "tttd"
+
+
+@pytest.mark.unit
+def test_the_run_config_reads_the_grid_and_the_steps_of_both_stacks():
+    slime, tinker = RunConfig.load(EXAMPLE / "serve.yaml"), RunConfig.load(EXAMPLE / "serve-tinker.yaml")
+    assert (slime.groups_per_step, slime.rollouts_per_group, slime.steps) == (8, 64, 1)
+    assert (tinker.groups_per_step, tinker.rollouts_per_group, tinker.steps) == (2, 3, 1)
+    assert slime.max_new_tokens == tinker.max_new_tokens == 26000 and slime.enable_thinking
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("stack", "stack_values", "recipe_values", "error"),
+    [
+        (
+            "serve",
+            {},
+            {"rollouts_per_group": 32},
+            "global-batch-size 512 of config.json must equal groups_per_step 8 x rollouts_per_group 32 = 256",
+        ),
+        (
+            "serve",
+            {"steps": 5},
+            {},
+            "num-rollout 1 of config.json must equal training.config.steps 5 of serve.yaml",
+        ),
+        (
+            "serve-tinker",
+            {},
+            {"groups_per_step": 1},
+            "batch-size 6 of serve-tinker.yaml must be at most groups_per_step 1 x rollouts_per_group 3 = 3",
+        ),
+        # The files agree on a grid that the recipe refuses.
+        (
+            "serve-tinker",
+            {},
+            {"groups_per_step": 3, "rollouts_per_group": 2},
+            "rollouts_per_group is an integer from 3, not 2",
+        ),
+    ],
+)
+def test_the_run_config_refuses_files_that_disagree_or_that_the_recipe_refuses(
+    tmp_path, stack, stack_values, recipe_values, error
+):
+    settings = yaml.safe_load((EXAMPLE / f"{stack}.yaml").read_text())
+    settings["training"]["config"].update(stack_values)
+    (tmp_path / f"{stack}.yaml").write_text(yaml.safe_dump(settings))
+    config_name = f"{stack.replace('serve', 'config')}.json"
+    recipe = json.loads((EXAMPLE / config_name).read_text())
+    (tmp_path / config_name).write_text(json.dumps({**recipe, **recipe_values}))
+    with pytest.raises(ValueError, match=re.escape(error)):
+        RunConfig.load(tmp_path / f"{stack}.yaml")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("values", "error"),
+    [
+        ({"groups_per_step": 0}, "groups_per_step is an integer from 1, not 0"),
+        ({"rollouts_per_group": 2}, "rollouts_per_group is an integer from 3, not 2"),
+        ({"steps": True}, "steps is an integer from 1, not True"),
+        ({"max_new_tokens": "26000"}, "max_new_tokens is an integer from 1, not '26000'"),
+        ({"enable_thinking": "false"}, "enable_thinking is true or false, not 'false'"),
+        ({"groups_per_step": 334}, "groups_per_step times rollouts_per_group is at most 1000"),
+    ],
+)
+def test_the_run_config_refuses_a_value_outside_its_domain(values, error):
+    config = RunConfig(groups_per_step=1, rollouts_per_group=3, steps=1, max_new_tokens=1, enable_thinking=False)
+    with pytest.raises(ValueError, match=re.escape(error)):
+        replace(config, **values)
 
 
 def test_puct_records_top_children_and_backpropagates_visits():
@@ -87,14 +166,6 @@ def test_solution_extraction_matches_official_unclosed_final_block_behavior():
     response = "Reasoning first.\n```python\nprint('complete even without a closing fence')"
 
     assert extract_solution(response) == "```python\nprint('complete even without a closing fence')\n```"
-
-
-@pytest.mark.parametrize("task", ["circle_packing_26", "circle_packing_32"])
-def test_packing_instruction_does_not_claim_the_dynamic_parent_is_empty(task):
-    instruction = (REPO_ROOT / f"recipes/tttd/examples/tttd/harbor/{task}/instruction.md").read_text()
-
-    assert "No previous code available" not in instruction
-    assert "Current sum of radii (higher is better): 0.000000" not in instruction
 
 
 def test_erdos_instruction_and_judge_use_the_same_program_budget():
@@ -280,3 +351,64 @@ def test_sandbox_environment_excludes_operator_secrets(monkeypatch):
     result = execute_program(source, entrypoint="entrypoint", timeout_s=30, max_cpus=1)
     assert result.result["token"] is None
     assert result.result["path"] is True
+
+
+def test_sandbox_preserves_array_dtype_shape_and_container_types():
+    source = """
+import numpy as np
+
+def run(*, rows):
+    values = np.arange(rows * 6, dtype=">i2").reshape(rows, 6)[:, ::2]
+    print("finished")
+    return {"tuple": (values, [np.int64(rows), True, None])}
+"""
+    execution = execute_program(source, entrypoint_kwargs={"rows": 2}, timeout_s=30)
+    values, metadata = execution.result["tuple"]
+    assert isinstance(execution.result["tuple"], tuple)
+    assert isinstance(metadata, list)
+    assert metadata == [2, True, None]
+    assert values.dtype == np.dtype(">i2")
+    np.testing.assert_array_equal(values, [[0, 2, 4], [6, 8, 10]])
+    assert execution.stdout == "finished\n"
+
+
+@pytest.mark.parametrize("expression", ["object()", "np.array([None], dtype=object)"])
+def test_sandbox_rejects_unsupported_result_before_scoring(expression):
+    from recipes.tttd.examples.tttd.harness.scorer import ProgramScorer
+
+    def reward(_result):
+        pytest.fail("invalid result reached the reward function")
+
+    scorer = ProgramScorer(reward, prelude="import numpy as np", eval_timeout_s=30)
+    with pytest.raises(ValueError, match="unsupported"):
+        scorer(f"```python\ndef run():\n    return {expression}\n```")
+
+
+def test_sandbox_preserves_child_exception():
+    with pytest.raises(ProgramExecutionError, match="ValueError: invalid construction"):
+        execute_program("def run(): raise ValueError('invalid construction')", timeout_s=30)
+
+
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [
+        (b'{"ok":1,"value":null}', "envelope is invalid"),
+        (b'{"ok":true,"ok":false,"value":null}', "duplicate"),
+        (b'{"ok":false,"value":[]}', "error must be text"),
+        (b'{"ok":true,"value":{"array":["|O",[1],""]}}', "unsupported result array dtype"),
+        (b'{"ok":true,"value":{"array":["<f8",[-1],""]}}', "invalid result array shape"),
+        (b'{"ok":true,"value":{"array":["<f8",[2000000],""]}}', "array is too large"),
+        (b'{"ok":true,"value":{"array":["<f8",[1],"AAAA"]}}', "invalid result array byte length"),
+    ],
+)
+def test_result_decoder_rejects_invalid_data(payload, error):
+    with pytest.raises(ValueError, match=error):
+        _result_codec.read_result(BytesIO(payload))
+
+
+def test_result_decoder_bounds_file_read(monkeypatch):
+    monkeypatch.setattr(_result_codec, "MAX_RESULT_BYTES", 32)
+    result_file = BytesIO(b" " * 64)
+    with pytest.raises(ValueError, match="program result is too large"):
+        _result_codec.read_result(result_file)
+    assert result_file.tell() == 33

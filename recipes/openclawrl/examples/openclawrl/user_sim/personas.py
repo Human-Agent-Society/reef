@@ -125,7 +125,9 @@ def reply_dictates_solution(reply: str, answer: str | int | float) -> bool:
     normalized_answer = str(answer).replace(",", "").strip()
     if not normalized_answer:
         return False
-    return re.search(rf"(?<![\d.]){re.escape(normalized_answer)}(?![\d.])", reply.replace(",", "")) is not None
+    return (
+        re.search(rf"(?<![\d.]){re.escape(normalized_answer)}(?:\.0+)?(?!\d|\.\d)", reply.replace(",", "")) is not None
+    )
 
 
 @dataclass(frozen=True)

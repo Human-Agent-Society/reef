@@ -13,9 +13,9 @@ from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
 from reef.storage.data.item_uses import ItemUses
 from reef.storage.data.items import ItemUse, StoredItem
 from reef.storage.data.metadata import record_link_scope
-from reef.storage.data.queries import check_query
+from reef.storage.data.queries import check_page
 from reef.storage.data.sets import held_sets
-from reef.storage.sql.data.database import SQLDataDatabase
+from reef.storage.sql.data.database import SQLDataDatabase, stored_items
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
 from reef.storage.sql.tables import batches
 
@@ -78,16 +78,22 @@ class SQLItemUses(ItemUses):
         after: int = 0,
         limit: int = MAX_QUERY_LIMIT,
         content: bool = True,
-        excluding_origin: str | None = None,
     ) -> tuple[ItemUse, ...]:
-        check_query(owner, None, scenario, after, limit)
+        check_page(owner, after, limit)
+        check_owner(scenario)
         items, uses = self.database.items_table, self.database.uses_table
         # The join reads each item by ``item_sequence``, the primary key of ``data_item``, as ``filtered`` does.
         # A join on (``owner``, ``item_id``) made the database read every use of the scenario, of any kind, and
         # discard the uses of the other kinds after the join.
+        # Without ``content``, the database reads and sends no content that ``stored_items`` would drop.
+        columns = (
+            tuple(items.c)
+            if content
+            else (items.c.sequence, items.c.owner, items.c.item_id, items.c.metadata_json, items.c.digest)
+        )
         statement = (
             select(
-                items,
+                *columns,
                 uses.c.sequence.label("use_sequence"),
                 uses.c.split.label("use_split"),
                 uses.c.held_set.label("use_held_set"),
@@ -103,14 +109,12 @@ class SQLItemUses(ItemUses):
             .order_by(uses.c.sequence)
             .limit(limit)
         )
-        if excluding_origin is not None:
-            statement = statement.where(~uses.c.item_id.startswith(f"{excluding_origin}/", autoescape=True))
-        with self.database.transaction(read_only=True, segment_access="read" if content else None) as connection:
-            found = connection.execute(statement).mappings().all()
-            stored = self.database.stored_items(connection, owner, found, content=content)
+        found, texts = self.database.read_rows(
+            owner, lambda connection: connection.execute(statement).mappings().all(), content=content
+        )
         return tuple(
             ItemUse(int(row["use_sequence"]), item, row["use_split"], row["use_held_set"] or None)
-            for row, item in zip(found, stored, strict=True)
+            for row, item in zip(found, stored_items(found, texts), strict=True)
         )
 
     def splits(self, owner: str, scenario: str, item_ids: Sequence[str]) -> dict[str, frozenset[str]]:
@@ -139,13 +143,6 @@ class SQLItemUses(ItemUses):
         )
         with self.database.transaction(read_only=True) as connection:
             return {scenario: int(sequence) for scenario, sequence in connection.execute(statement)}
-
-    def last_sequence(self, owner: str, scenario: str) -> int:
-        check_owner(owner)
-        uses = self.database.uses_table
-        statement = select(func.max(uses.c.sequence)).where(uses.c.owner == owner, uses.c.scenario == scenario)
-        with self.database.transaction(read_only=True) as connection:
-            return int(connection.execute(statement).scalar() or 0)
 
     def write_uses(
         self,

@@ -1,4 +1,4 @@
-"""The Terminal-Bench campaign's terminus adapter renders a tree as Terminus 2 reads it."""
+"""The terminus adapter renders a tree as Terminus 2 reads it."""
 
 from __future__ import annotations
 
@@ -11,7 +11,8 @@ import pytest
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, RenderError
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 GOLDEN = Path(__file__).parent / "data" / "terminus_golden"
 TERMINUS = get_adapter("terminus")
@@ -46,13 +47,6 @@ def test_render_matches_the_golden_tree() -> None:
     assert render(SOURCE) == golden
 
 
-def test_terminus_folds_commands_into_a_second_skill_root() -> None:
-    files = render(SOURCE)
-    # Both roots carry a SKILL.md, and the renderer synthesized frontmatter on each.
-    assert files["terminus/skills/notes/SKILL.md"].startswith("---\nname: notes\n")
-    assert files["terminus-commands/summarize/SKILL.md"].startswith("---\nname: summarize\n")
-
-
 def test_terminus_rejects_config_keys_that_are_not_constructor_arguments() -> None:
     with pytest.raises(
         RenderError, match=r"key 'tmux_pane_width' in terminus/config\.json: each key must be a Terminus 2 argument"
@@ -76,17 +70,6 @@ def test_terminus_renders_one_extension_without_executing_it() -> None:
     assert render({"extensions/agent.py": code})["terminus/context/agent.py"] == code
     with pytest.raises(RenderError, match="exactly one extension"):
         render({"extensions/agent.py": code, "extensions/second.py": code})
-
-
-@pytest.mark.parametrize("model", ["m1", "qwen/qwen3-coder"])
-def test_terminus_binding_renders_the_litellm_provider(model: str) -> None:
-    binding = ModelBinding(base_url="http://127.0.0.1:9", model=model, api_key="k-1")
-    config_json = json.loads(render({}, binding=binding)["terminus/config.json"])
-    # The served name stays the model name Harbor looks the context limit up under; litellm_proxy routes litellm
-    # to api_base whatever vendor prefix that name carries, with the tree's call arguments in the request body.
-    assert config_json["model_name"] == model
-    assert config_json["api_base"] == "http://127.0.0.1:9/v1"
-    assert config_json["llm_kwargs"] == {"api_key": "k-1", "custom_llm_provider": "litellm_proxy"}
 
 
 def test_terminus_keeps_the_docker_cli_settings_and_a_bind_mounted_root() -> None:

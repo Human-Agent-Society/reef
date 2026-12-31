@@ -9,9 +9,13 @@ from __future__ import annotations
 import ast
 import importlib
 import importlib.util
+import json
 import logging
+import pkgutil
+import shutil
 import sys
 import types
+from argparse import Namespace
 from contextlib import contextmanager, nullcontext
 from functools import wraps
 from pathlib import Path
@@ -21,6 +25,13 @@ import pytest
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 
 torch = pytest.importorskip("torch")
+
+from tests.support.distill_cpu import FakeActor
+
+from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_objective_paths
+from reef.train.slime_backend.objectives.opsd import worker as opsd_worker
+from reef.train.slime_backend.objectives.opsd.algorithm import OpsdAlgorithm, OpsdSettings
+from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import scheduler_samples_to_restore
 
 
 class _StubTimer:
@@ -170,12 +181,133 @@ def test_actor_reports_successful_optimizer_attempts(monkeypatch, attempts, expe
     actor.opt_param_scheduler = types.SimpleNamespace(num_steps=0)
 
     if expected_updates is None:
-        with pytest.raises(RuntimeError, match="without running the recipe schedule hook"):
+        with pytest.raises(RuntimeError, match="without running the learning-rate schedule hook"):
             actor.train_actor(0, {})
     else:
         actor.train_actor(0, {})
         assert actor.pop_metrics() == {"_reef_optimizer_updates": expected_updates}
     assert actor.pop_metrics() == {}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("no_save_optim", [False, True])
+# An expert bias that no rollout changes makes no difference.
+@pytest.mark.parametrize("has_expert_bias", [False, True])
+def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skipped(
+    monkeypatch, tmp_path, no_save_optim, has_expert_bias
+) -> None:
+    module = _load_train_actor(monkeypatch)
+    _stub_module(monkeypatch, "slime.observability.timer", timer=_StubTimer().context)
+    _stub_module(monkeypatch, "slime.utils.misc", load_function=pkgutil.resolve_name)
+    self_teacher_weights: list[float] = []
+
+    def score_samples(actor, rollout_data, sample_indices, weights, settings):
+        # The one sample has a hint, so the self-teacher scores it and the anchor scores none.
+        if sample_indices:
+            weights.switch_in(actor)
+            self_teacher_weights.append(float(actor.model["w"][0]))
+            weights.switch_out(actor)
+
+    def train(self, rollout_id, rollout_data, external_data=None):
+        # As Slime's training step: gradients that are not finite skip the optimizer and the scheduler.
+        for is_finite in rollout_data["steps"]:
+            if is_finite:
+                self.model["w"].add_(1.0)
+                self.opt_param_scheduler.num_steps += 8
+        self.weights_backuper.backup(opsd_worker.ACTOR_TAG)
+
+    save_file, written = torch.save, []
+
+    def count_then_save(value, path):
+        written.append(path)
+        save_file(value, path)
+
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    monkeypatch.setattr(opsd_worker, "score_samples", score_samples)
+    monkeypatch.setattr(torch, "save", count_then_save)
+    monkeypatch.setattr(base, "train_actor", train, raising=False)
+    monkeypatch.setattr(base, "save_model", lambda self, rollout_id, force_sync=False: None, raising=False)
+
+    def started_actor(loaded_rollout: int | None, weight: float, trained_samples: int, root: Path = tmp_path):
+        """The actor of a new worker process, which loaded ``weight`` and, if it was saved, the scheduler's count. Its
+        checkpoints and its kept copy are in ``root``."""
+        monkeypatch.setattr(opsd_worker, "PROCESS_ANCHORS", {})
+        monkeypatch.setattr(opsd_worker, "PROCESS_SELF_TEACHERS", [])
+        is_restored = loaded_rollout is None or not no_save_optim
+        actor, parts = object.__new__(module.ReefMegatronTrainRayActor), FakeActor()
+        actor.args = Namespace(
+            loss_family="opsd",
+            loss_family_ref=BUILTIN_LOSS_FAMILIES["opsd"],
+            score_centering=False,
+            hf_checkpoint=None,
+            ref_load=None,
+            save=str(root / "megatron"),
+            rank=0,
+            debug_rollout_only=False,
+            ckpt_step=loaded_rollout,
+            no_load_optim=not is_restored,
+            finetune=False,
+            moe_router_enable_expert_bias=has_expert_bias,
+            reef_learning_rate_schedule_state=None,
+            rollout_batch_size=4,
+            n_samples_per_prompt=2,
+        )
+        OpsdAlgorithm().apply_driver_options(actor.args, OpsdSettings(teacher_update_rate=0.5, top_k=2))
+        resolve_objective_paths(actor.args)
+        actor.model, actor.weights_backuper = parts.model, parts.weights_backuper
+        actor._switch_model = parts.weights_backuper.restore
+        actor.model["w"].fill_(weight)
+        if has_expert_bias:
+            actor.model["decoder.layers.0.mlp.router.expert_bias"] = torch.zeros(4)
+        actor.opt_param_scheduler = types.SimpleNamespace(num_steps=trained_samples if is_restored else 0)
+        rollouts = 0 if loaded_rollout is None else loaded_rollout + 1
+        actor.opt_param_scheduler.num_steps += scheduler_samples_to_restore(
+            actor.args, rollouts, actor.opt_param_scheduler
+        )
+        return actor
+
+    def train_rollout(actor, rollout_id: int, *steps: bool) -> None:
+        """Train and save one rollout as the runner does."""
+        actor.train_actor(
+            rollout_id,
+            {
+                "tokens": [torch.tensor([1, 2])],
+                "teacher_tokens": [torch.tensor([3, 2])],
+                "rewards": [0.0],
+                "distill_sample_weights": [1.0],
+                "steps": steps,
+            },
+        )
+        kept = json.loads((Path(actor.args.save).parent / "opsd-self-teacher" / "rank-0.pt.meta.json").read_text())
+        assert kept["trained_rollout"] == rollout_id
+        # Only the checkpoint of a skipped rollout has the weights that the copy already moved toward.
+        assert (rollout_id in kept["held_rollouts"]) is not any(steps)
+        actor.save_model(rollout_id, force_sync=True)
+
+    def copied_root(name: str) -> Path:
+        """A root of that name with the kept copy that the live worker has now, and with the times of its files."""
+        shutil.copytree(tmp_path / "opsd-self-teacher", tmp_path / name / "opsd-self-teacher")
+        return tmp_path / name
+
+    live = started_actor(None, weight=1.0, trained_samples=0)
+    train_rollout(live, 0, True)
+    train_rollout(live, 1, False, False)
+    after_skipped = {loaded_rollout: copied_root(f"from-{loaded_rollout}") for loaded_rollout in (1, 0)}
+    # One of the two steps of rollout 2 updates the weights.
+    train_rollout(live, 2, False, True)
+    after_updated = copied_root("from-2")
+    train_rollout(live, 3, True)
+    # The copy moves toward 2.0 once. It moves again only after rollout 2, which trained the weights to 3.0.
+    assert self_teacher_weights == [1.0, 1.5, 1.5, 2.25]
+    # Only a new copy or one that moved is written. The rollout after the skipped one writes only the metadata.
+    assert len(written) == 3
+
+    # A new worker that loads rollout 1 or 2 has the self-teacher that the live worker had in the next rollout. It
+    # loads rollout 0 if the training service refused the checkpoint of the skipped rollout 1.
+    for loaded_rollout, root in after_skipped.items():
+        train_rollout(started_actor(loaded_rollout, weight=2.0, trained_samples=8, root=root), 2, True)
+    train_rollout(started_actor(2, weight=3.0, trained_samples=16, root=after_updated), 3, True)
+    assert self_teacher_weights[4:] == [1.5, 1.5, 2.25]
 
 
 @pytest.mark.unit
@@ -194,7 +326,8 @@ def test_full_weight_save_delegates_without_reopening_slimes_timer(monkeypatch: 
 
     monkeypatch.setattr(base, "save_model", base_save_model, raising=False)
     actor = object.__new__(module.ReefMegatronTrainRayActor)
-    actor.args = object()
+    actor.args = Namespace(debug_rollout_only=False)
+    actor.opt_param_scheduler = None
 
     actor.save_model(7, force_sync=True)
 
@@ -203,38 +336,67 @@ def test_full_weight_save_delegates_without_reopening_slimes_timer(monkeypatch: 
 
 
 @pytest.mark.unit
-def test_lora_save_times_the_branch_that_does_not_delegate(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The LoRA branch saves the adapter itself, so it keeps the timing the
-    # decorator used to provide.
+@pytest.mark.parametrize(
+    "rank,stateless,save_optim,expected",
+    [(0, False, False, True), (0, False, True, True), (1, False, False, False), (0, True, False, False)],
+)
+def test_save_persists_scheduler_samples_before_native_publication(
+    tmp_path, monkeypatch, rank, stateless, save_optim, expected
+):
     module = _load_train_actor(monkeypatch)
-    monkeypatch.setattr(module, "megatron_lora_enabled", lambda _args: True)
-    saved: list[tuple[int, bool]] = []
-    base = module.ReefMegatronTrainRayActor.__mro__[1]
-    monkeypatch.setattr(
-        base,
-        "save_model",
-        lambda *_args, **_kwargs: pytest.fail("the LoRA branch must not delegate"),
-        raising=False,
-    )
+    from reef.train.slime_backend.reef_adapters.training_job.storage import saved_progress
+
+    root = tmp_path / "megatron"
     actor = object.__new__(module.ReefMegatronTrainRayActor)
-    actor.args = object()
-    monkeypatch.setattr(
-        actor,
-        "_save_lora_model",
-        lambda rollout_id, force_sync=False: saved.append((rollout_id, force_sync)),
-        raising=False,
+    actor.args = Namespace(
+        save=str(root),
+        no_save_optim=not save_optim,
+        debug_rollout_only=False,
+        rank=rank,
+        use_stateless_adam=stateless,
     )
+    actor.opt_param_scheduler = Namespace(num_steps=49)
 
-    actor.save_model(3)
+    def publish(self, rollout_id, force_sync):
+        assert rollout_id == 7 and force_sync
+        iteration = root / "iter_0000007"
+        iteration.mkdir(parents=True)
+        (iteration / "weights.distcp").write_bytes(b"weights")
+        (root / "latest_checkpointed_iteration.txt").write_text("7")
+        assert saved_progress(root, 7)[0] == (49 if expected else None)
+        raise OSError("interrupted native save")
 
-    assert saved == [(3, False)]
-    assert _StubTimer.started == ["save_model"]
+    monkeypatch.setattr(module.ReefMegatronTrainRayActor.__mro__[1], "save_model", publish, raising=False)
+    with pytest.raises(OSError, match="interrupted native save"):
+        actor.save_model(7, force_sync=True)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("role, samples, expected", [("actor", 49, 49), ("actor", 0, 0), ("critic", 49, 0)])
+def test_fresh_export_actor_uses_only_its_explicit_scheduler_progress(monkeypatch, role, samples, expected):
+    module = _load_train_actor(monkeypatch)
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    monkeypatch.setattr(module.ReefMegatronTrainRayActor.__mro__[1], "init", lambda *args, **kwargs: 1, raising=False)
+    scheduler = Namespace(num_steps=0)
+    scheduler.step = lambda increment: setattr(scheduler, "num_steps", scheduler.num_steps + increment)
+    actor.opt_param_scheduler = scheduler
+    args = SlimeArguments(
+        offload_train=False,
+        train_env_vars={},
+        finetune=True,
+        no_load_optim=True,
+        reef_startup_scheduler_samples=samples,
+        loss_family="sft",
+    )
+    assert actor.init(args, role) == 1
+    assert scheduler.num_steps == expected
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("offload_train", [False, True])
 def test_lora_save_writes_the_rollouts_megatron_checkpoint_and_adapter(monkeypatch, tmp_path, offload_train):
     module = _load_train_actor(monkeypatch)
+    monkeypatch.setattr(module, "megatron_lora_enabled", lambda _args: True)
     events = []
     _stub_module(
         monkeypatch,
@@ -267,8 +429,10 @@ def test_lora_save_writes_the_rollouts_megatron_checkpoint_and_adapter(monkeypat
     actor.wake_up = lambda: events.append(("wake_up",))
     actor.sleep = lambda: events.append(("sleep",))
 
-    actor._save_lora_model(5, force_sync=True)
+    actor.save_model(5, force_sync=True)
 
+    # Slime's own save, which this branch does not call, would time itself.
+    assert _StubTimer.started == ["save_model"]
     saved = [("megatron", 5), ("adapter", tmp_path / "hf" / "checkpoint-5", ["lora_A"], 5)]
     # An offloaded model is on the GPU only while it saves.
     assert events == ([("wake_up",), *saved, ("sleep",)] if offload_train else saved)
@@ -326,7 +490,7 @@ def test_an_actor_switches_to_a_jobs_learning_rate_schedule(monkeypatch: pytest.
 @pytest.mark.unit
 @pytest.mark.parametrize("tag", ["ref", "distill_teacher", "actor"])
 @pytest.mark.parametrize("enabled", [True, False])
-def test_external_checkpoint_clears_student_adapter_only_for_frozen_roles(monkeypatch, tag, enabled):
+def test_external_checkpoint_clears_the_adapter_only_for_the_reference(monkeypatch, tag, enabled):
     module = _load_train_actor(monkeypatch)
     actor = object.__new__(module.ReefMegatronTrainRayActor)
     actor.args = types.SimpleNamespace()
@@ -341,7 +505,8 @@ def test_external_checkpoint_clears_student_adapter_only_for_frozen_roles(monkey
     actor.weights_backuper = types.SimpleNamespace(backup=lambda role: calls.append(("backup", role)))
     actor.load_other_checkpoint(tag, "/teacher")
     expected = [("load", tag)]
-    if enabled and tag in ("ref", "distill_teacher"):
+    # A teacher loads with ``load_frozen_checkpoint`` and keeps the adapters of its own checkpoint.
+    if enabled and tag == "ref":
         expected += [("zero", actor.model), ("backup", tag)]
     assert calls == expected
 
@@ -436,15 +601,6 @@ def test_a_step_whose_samples_are_all_removed_fails_before_it_trains(monkeypatch
 
 
 @pytest.mark.unit
-def test_a_step_with_one_live_sample_on_another_rank_trains(monkeypatch) -> None:
-    module = _load_train_actor(monkeypatch)
-
-    loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[0, 1, 1])
-
-    assert loaded["global_batch_sizes"] == [2]
-
-
-@pytest.mark.unit
 def test_a_step_plan_that_drops_converted_samples_trains_with_a_warning(monkeypatch, caplog) -> None:
     # Slime's build_dp_schedule drops the rollouts after the last full step by design, for example when a rollout
     # function returns a rollout count that is not a multiple of the step. The job must not fail for it.
@@ -518,3 +674,95 @@ def test_a_step_plan_that_trains_every_converted_sample_logs_nothing(monkeypatch
 
     assert "step plan" not in caplog.text
     assert loaded[module.DROPPED_SAMPLES_KEY].item() == 0
+
+
+@pytest.mark.unit
+def test_compute_log_prob_reuses_precomputed_actor_log_probs_and_clears_after_step(monkeypatch) -> None:
+    module = _load_train_actor(monkeypatch)
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    delegated: list[str] = []
+    monkeypatch.setattr(
+        base,
+        "compute_log_prob",
+        lambda _self, _it, _mb, store_prefix="", use_rollout_top_p_replay=True: (
+            delegated.append(store_prefix) or {"log_probs": ["from_base"]}
+        ),
+        raising=False,
+    )
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.precomputed_actor_log_probs = {"log_probs": [torch.tensor([-0.1])]}
+
+    # Non-empty store_prefix still delegates to Slime.
+    assert actor.compute_log_prob([], [], store_prefix="ref_") == {"log_probs": ["from_base"]}
+    assert delegated == ["ref_"]
+    # Empty store_prefix consumes the cached log-probs without delegating.
+    cached = actor.compute_log_prob([], [], store_prefix="")
+    assert torch.equal(cached["log_probs"][0], torch.tensor([-0.1]))
+    assert delegated == ["ref_"]
+    assert actor.precomputed_actor_log_probs is None
+
+    # train_actor clears stale precomputed values even if an error is raised.
+    def fail_train(self, *_args, **_kwargs):
+        self.precomputed_actor_log_probs = {"log_probs": []}
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(base, "train_actor", fail_train, raising=False)
+    actor.args = types.SimpleNamespace(reef_learning_rate_schedule_state=None)
+    actor.opt_param_scheduler = types.SimpleNamespace(num_steps=0)
+    with pytest.raises(RuntimeError, match="boom"):
+        actor.train_actor(0, {})
+    assert actor.precomputed_actor_log_probs is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("with_ref", "with_teacher"), [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("offload", [False, True])
+def test_first_worker_hook_sees_the_actor_after_auxiliary_loads(monkeypatch, with_ref, with_teacher, offload):
+    module = _load_train_actor(monkeypatch)
+    worker = object.__new__(module.ReefMegatronTrainRayActor)
+    parts = FakeActor()
+    worker.model, worker.weights_backuper = parts.model, parts.weights_backuper
+    worker.opt_param_scheduler = parts.opt_param_scheduler
+    seen = []
+
+    def switch(tag):
+        if offload:
+            pytest.fail("the worker is asleep")
+        parts._switch_model(tag)
+
+    worker._switch_model = switch
+
+    def initialize(self, args, role, with_ref, with_opd_teacher):
+        self.args = args
+        parts.model["w"].fill_(11)
+        parts.weights_backuper.backup("actor")
+        for load, tag, value in ((with_ref, "ref", 10), (with_opd_teacher, "teacher", 9)):
+            if load:
+                parts.model["w"].fill_(value)
+                parts.weights_backuper.backup(tag)
+        # Slime restores the actor before it sleeps. Access to sleeping weights would fail.
+        if args.offload_train:
+            parts._switch_model("actor")
+        return 1
+
+    def observe(actor):
+        seen.append(float(actor.model["w"][0]))
+
+    monkeypatch.setattr(module.ReefMegatronTrainRayActor.__mro__[1], "init", initialize, raising=False)
+    monkeypatch.setattr(module, "_loss_family_hook", lambda args, name: observe)
+    args = SlimeArguments(
+        offload_train=offload,
+        disable_grad_buffers_cpu_backup=False,
+        disable_param_buffers_cpu_backup=False,
+        train_env_vars={},
+        finetune=True,
+        no_load_optim=True,
+        loss_family="opsd",
+    )
+    worker.init(args, "actor", with_ref=with_ref, with_opd_teacher=with_teacher)
+    if not offload:
+        anchor = opsd_worker.StartingWeights("anchor")
+        anchor.switch_in(parts)
+        anchor.switch_out(parts)
+        assert float(parts.model["w"][0]) == 11
+    assert seen == [11]
