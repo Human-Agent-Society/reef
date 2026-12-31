@@ -5,6 +5,8 @@ from collections.abc import Set as AbstractSet
 from ipaddress import ip_address
 from urllib.parse import urlsplit
 
+import idna
+
 #: Characters never valid inside an HTTP Host header value.
 DISALLOWED_HOST_CHARS = frozenset("/\\?#@%*\t\r\n ")
 
@@ -18,17 +20,25 @@ def valid_port(port_text: str) -> bool:
 
 
 def normalize_dns_hostname(host: str) -> str | None:
-    """Return the lowercased IDNA ASCII form of a DNS hostname without a single trailing dot, else ``None``.
+    """Return the lowercased IDNA2008 (non-transitional UTS 46) ASCII form of a DNS hostname without a single trailing
+    dot, else ``None``.
 
-    Rejects empty names, leading or repeated dots, multiple trailing dots, names longer than 253 ASCII characters,
-    trailing-dot or IDNA-mapped IP literals, and labels that fail IDNA encoding or map to disallowed Host header
-    characters.
+    Rejects names longer than 254 characters before IDNA encoding to avoid quadratic encoding work. ASCII names keep
+    their lowercased form (preserving underscores). Non-ASCII names use non-transitional UTS 46 encoding so ``ß``
+    encodes to ``xn--`` rather than ``ss``. Also rejects empty names, labels longer than 63 characters, leading or
+    repeated dots, multiple trailing dots, encoded names longer than 253 ASCII characters, trailing-dot or
+    IDNA-mapped IP literals, and labels that fail IDNA encoding or map to disallowed Host header characters.
     """
-    try:
-        encoded = host.encode("idna").decode("ascii").lower()
-    except UnicodeError:
+    if len(host) > 254:
         return None
-    # IDNA2003 maps fullwidth punctuation and ideographic dots (e.g. U+3002 -> "."), so check the ASCII form too.
+    if host.isascii():
+        encoded = host.lower()
+    else:
+        try:
+            encoded = idna.encode(host, uts46=True, transitional=False).decode("ascii").lower()
+        except (idna.IDNAError, UnicodeError):
+            return None
+    # UTS 46 maps fullwidth punctuation and ideographic dots (e.g. U+3002 -> "."), so check the ASCII form too.
     if any(
         character in DISALLOWED_HOST_CHARS or character in ":[]" or ord(character) < 32 or ord(character) == 127
         for character in encoded
@@ -41,6 +51,7 @@ def normalize_dns_hostname(host: str) -> str | None:
         or normalized.startswith(".")
         or normalized.endswith(".")
         or ".." in normalized
+        or any(len(label) > 63 for label in normalized.split("."))
     ):
         return None
     try:

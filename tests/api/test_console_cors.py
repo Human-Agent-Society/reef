@@ -427,6 +427,9 @@ def test_host_header_allows_loopback_and_ip_literals(host):
         "[fe80::1%eth0]",
         "a" * 64 + ".example",
         "a" * 63 + "." + "b" * 63 + "." + "c" * 63 + "." + "d" * 62,
+        "ü" * 255,
+        "ü" * 300,
+        "bücher.example..",
         "127.0.0.1\u3002",
         "127\u30020\u30020\u30021",
         "a.example\u3002.",
@@ -487,10 +490,15 @@ def test_config_defaults_and_normalizes_allowed_hosts():
     ).allowed_hosts == ("reef.internal", "xn--bcher-kva.example", "my_service.internal", "10.0.0.5", "::1")
 
 
-def test_host_header_normalizes_idna_and_accepts_leading_zero_ports():
-    from reef.core.http.origins import allowed_request_hostnames, host_header_allowed
+def test_host_header_normalizes_idna_and_accepts_leading_zero_ports(monkeypatch):
+    import idna
+
+    from reef.core.http.origins import allowed_request_hostnames, host_header_allowed, normalize_dns_hostname
 
     assert host_header_allowed("localhost:080", frozenset())
+    assert normalize_dns_hostname("bücher.example.") == "xn--bcher-kva.example"
+    assert normalize_dns_hostname("bücher.example..") is None
+    assert normalize_dns_hostname("my_service.internal") == "my_service.internal"
     for allowed in (
         allowed_request_hostnames((), extra_hosts=("bücher.example",)),
         allowed_request_hostnames(("https://bücher.example",)),
@@ -505,6 +513,25 @@ def test_host_header_normalizes_idna_and_accepts_leading_zero_ports():
         ):
             assert host_header_allowed(host, allowed), host
         assert not host_header_allowed("evil.example", allowed)
+
+    # Non-transitional UTS 46 / IDNA2008 keeps ß distinct from ss across all allowlist sources.
+    for allowed in (
+        allowed_request_hostnames((), extra_hosts=("faß.example",)),
+        allowed_request_hostnames(("https://faß.example",)),
+        allowed_request_hostnames((), bind_host="faß.example"),
+    ):
+        assert allowed == frozenset({"xn--fa-hia.example"})
+        assert host_header_allowed("xn--fa-hia.example", allowed)
+        assert host_header_allowed("faß.example", allowed)
+        assert not host_header_allowed("fass.example", allowed)
+
+    # Overlong non-ASCII hostnames are rejected before calling idna.encode.
+    def fail_encode(*args, **kwargs):
+        raise AssertionError("idna.encode must not be called for hostnames longer than 254 characters")
+
+    monkeypatch.setattr(idna, "encode", fail_encode)
+    assert normalize_dns_hostname("ü" * 255) is None
+    assert not host_header_allowed("ü" * 300, frozenset())
 
 
 def test_unauthenticated_services_enforce_host_header_protection(tmp_path):
@@ -590,7 +617,7 @@ def test_unauthenticated_services_enforce_host_header_protection(tmp_path):
         configured = replace(
             base,
             console_origins=("https://console.example",),
-            allowed_hosts=("internal.example", "bücher.example"),
+            allowed_hosts=("internal.example", "bücher.example", "faß.example"),
             host="bound.example",
         )
         configured_app = build_service_app("evaluation", configured, environ={})
@@ -602,10 +629,11 @@ def test_unauthenticated_services_enforce_host_header_protection(tmp_path):
                 "internal.example.",
                 "xn--bcher-kva.example:8900",
                 "XN--BCHER-KVA.EXAMPLE",
+                "xn--fa-hia.example:8900",
             ):
                 ok = await client.get("/healthz", headers={"Host": host})
                 assert ok.status == 200, host
-            for host in ("evil.example", "localhost:" + "9" * 4301):
+            for host in ("evil.example", "fass.example", "localhost:" + "9" * 4301):
                 denied = await client.get("/healthz", headers={"Host": host})
                 assert denied.status == 403, host
                 assert (await denied.json())["error"]["code"] == "forbidden"
