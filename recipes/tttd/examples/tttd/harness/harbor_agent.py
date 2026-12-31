@@ -189,12 +189,28 @@ class HarborAgent(BaseAgent):
                     )
                     await asyncio.sleep(delay)
                 except ValueError as exc:
-                    self.logger.warning(
-                        "Final resubmission of archived best solution was rejected by the judge; "
-                        "preserving existing judge result: %s",
-                        exc,
-                    )
-                    break
+                    # JudgeScorer does not distinguish a timeout from a permanent rejection, so retry within the
+                    # attempt limit and only swallow a final rejection when this trial has an accepted rollout.
+                    if attempt < FINAL_RESUBMIT_ATTEMPTS:
+                        delay = FINAL_RESUBMIT_BACKOFF_S * (2 ** (attempt - 1))
+                        self.logger.warning(
+                            "Final resubmission of archived best solution was rejected by the judge "
+                            "(%s, attempt %s/%s); retrying in %.1fs",
+                            exc,
+                            attempt,
+                            FINAL_RESUBMIT_ATTEMPTS,
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    if any(rollout.search_value is not None for rollout in outcome.results):
+                        self.logger.warning(
+                            "Final resubmission of archived best solution was rejected by the judge; "
+                            "preserving existing judge result: %s",
+                            exc,
+                        )
+                        break
+                    raise
 
         valid_receipts = [r.agent_record_id for r in outcome.results if r.agent_record_id and r.solution]
         metadata = dict(context.metadata or {})
