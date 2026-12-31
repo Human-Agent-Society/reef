@@ -25,6 +25,7 @@ from reef.control.operations.data_transfer import (
     FileWriter,
     add_bytes,
     export_archive_info,
+    export_staging_path,
     run_export,
     start_transfer,
     transfer_status,
@@ -605,4 +606,89 @@ def test_fallback_keeps_complete_target_when_fsync_dir_fails(tmp_path: Path, mon
         writer.write_export(target.as_uri(), archive)
     assert exc_info.value.errno == errno.EIO
     assert target.read_bytes() == archive.read_bytes()
+    assert leftover_temp_files(out_dir) == []
+
+
+def test_retry_reclaims_abandoned_staging_file_before_publication(tmp_path: Path) -> None:
+    writer = FileWriter()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    export_id = "data_export:killed-before-link"
+    archive = tmp_path / "export.tar.gz"
+    write_sample_archive(archive, export_id=export_id)
+    target = out_dir / "export.tar.gz"
+    stale = export_staging_path(out_dir, export_id)
+    assert len(stale.name.encode("utf-8")) == 49
+    stale.write_bytes(b"partial bytes from killed worker")
+
+    assert writer.write_export(target.as_uri(), archive) is None
+    assert target.read_bytes() == archive.read_bytes()
+    assert not stale.exists()
+    assert leftover_temp_files(out_dir) == []
+
+
+def test_retry_unlinks_stale_hard_linked_staging_file_without_truncating_target(tmp_path: Path) -> None:
+    writer = FileWriter()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    export_id = "data_export:killed-after-link"
+    archive = tmp_path / "export.tar.gz"
+    write_sample_archive(archive, export_id=export_id, payload=b'{"id":"t1"}\n{"id":"t2"}\n')
+    target = out_dir / "export.tar.gz"
+    write_sample_archive(target, export_id=export_id, payload=b'{"id":"t1"}\n')
+    original_inode = target.stat().st_ino
+    original_bytes = target.read_bytes()
+    stale = export_staging_path(out_dir, export_id)
+    os.link(target, stale)
+    assert target.stat().st_nlink == 2
+
+    retained = writer.write_export(target.as_uri(), archive)
+    assert retained is not None
+    assert retained.items == 1
+    assert retained.size_bytes == len(original_bytes)
+    assert target.stat().st_ino == original_inode
+    assert target.stat().st_nlink == 1
+    assert target.read_bytes() == original_bytes
+    assert not stale.exists()
+    assert leftover_temp_files(out_dir) == []
+
+
+def test_retry_does_not_touch_active_locked_staging_file_and_cleans_unlocked_on_retained(tmp_path: Path) -> None:
+    import fcntl
+
+    writer = FileWriter()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    export_id = "data_export:concurrent"
+    archive = tmp_path / "export.tar.gz"
+    write_sample_archive(archive, export_id=export_id)
+    target = out_dir / "export.tar.gz"
+    active = export_staging_path(out_dir, export_id)
+    active_bytes = b"in-flight bytes owned by active worker"
+    active.write_bytes(active_bytes)
+
+    fd = os.open(active, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        active_inode = os.fstat(fd).st_ino
+        assert writer.write_export(target.as_uri(), archive) is None
+        assert target.read_bytes() == archive.read_bytes()
+        assert active.exists()
+        assert active.stat().st_ino == active_inode
+        assert active.read_bytes() == active_bytes
+        assert leftover_temp_files(out_dir) == [active]
+
+        # Even on a retained-export retry, the locked staging file stays untouched.
+        retained = writer.write_export(target.as_uri(), archive)
+        assert retained is not None
+        assert active.exists()
+        assert active.read_bytes() == active_bytes
+        assert leftover_temp_files(out_dir) == [active]
+    finally:
+        os.close(fd)
+
+    # Once the lock is released, a retry reclaims the abandoned staging file.
+    retained = writer.write_export(target.as_uri(), archive)
+    assert retained is not None
+    assert not active.exists()
     assert leftover_temp_files(out_dir) == []

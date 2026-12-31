@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import errno
 import gzip
+import hashlib
 import json
 import os
 import stat
@@ -90,6 +91,8 @@ HARD_LINK_UNSUPPORTED = frozenset(
         errno.EINVAL,
     }
 )
+#: ``fcntl.flock`` error codes indicating advisory file locks are unavailable on this filesystem.
+FLOCK_UNSUPPORTED = frozenset({errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EINVAL})
 
 
 def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
@@ -417,6 +420,35 @@ def export_archive_info(path: Path) -> tuple[str, int, int] | None:
     return export_id, item_count, byte_size
 
 
+def export_archive_header_id(path: Path) -> str | None:
+    """Return the non-empty ``REEF.export`` global PAX header of ``path`` without draining its body, or None."""
+    try:
+        handle = open_regular_file(path)
+        if handle is None:
+            return None
+        with handle, gzip.GzipFile(fileobj=handle, mode="rb") as raw, tarfile.open(fileobj=raw, mode="r:") as tar:
+            export_id = tar.pax_headers.get(EXPORT_HEADER)
+            return export_id or None
+    except (OSError, EOFError, zlib.error, tarfile.TarError):
+        return None
+
+
+def export_staging_path(directory: Path, export_id: str) -> Path:
+    """Return the deterministic 49-byte ASCII staging path for ``export_id`` inside ``directory``."""
+    digest = hashlib.sha256(export_id.encode("utf-8")).hexdigest()[:32]
+    return directory / f".reef-export-{digest}.tmp"
+
+
+def unlink_if_same_file(path: Path, fd_stat: os.stat_result) -> None:
+    """Unlink ``path`` only if it still names the same regular inode as ``fd_stat``."""
+    try:
+        path_stat = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISREG(path_stat.st_mode) and (path_stat.st_dev, path_stat.st_ino) == (fd_stat.st_dev, fd_stat.st_ino):
+        path.unlink(missing_ok=True)
+
+
 def create_staging_file(directory: Path) -> tuple[Path, int]:
     """Create a uniquely named staging file in ``directory`` respecting process umask and directory default ACLs."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -431,6 +463,99 @@ def create_staging_file(directory: Path) -> tuple[Path, int]:
         except FileExistsError:
             continue
     raise FileExistsError(f"could not create a unique staging file in {directory}")
+
+
+def open_staging_file(directory: Path, export_id: str | None) -> tuple[Path, int, bool]:
+    """Open a staging file in ``directory``, reclaiming an abandoned deterministic file for ``export_id`` if safe.
+
+    Returns ``(path, fd, locked_deterministic)``. On POSIX, when ``export_id`` is non-empty, locks the deterministic
+    staging path with a non-blocking exclusive ``fcntl.flock`` and unlinks (never truncates) an inode with
+    ``st_nlink != 1`` so a stale hard link to a published target cannot wipe the target. Falls back to a unique
+    UUID staging file when ``export_id`` is absent, on Windows, or when locking is contended or unsupported.
+    """
+    if not export_id or sys.platform == "win32":
+        path, fd = create_staging_file(directory)
+        return path, fd, False
+    import fcntl
+
+    staging = export_staging_path(directory, export_id)
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    for _ in range(16):
+        try:
+            fd = os.open(staging, flags, 0o666)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR, errno.ENXIO):
+                path, fallback_fd = create_staging_file(directory)
+                return path, fallback_fd, False
+            raise
+        keep_open = False
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                path, fallback_fd = create_staging_file(directory)
+                return path, fallback_fd, False
+            except OSError as exc:
+                if exc.errno in FLOCK_UNSUPPORTED:
+                    path, fallback_fd = create_staging_file(directory)
+                    return path, fallback_fd, False
+                raise
+            fd_stat = os.fstat(fd)
+            if not stat.S_ISREG(fd_stat.st_mode):
+                path, fallback_fd = create_staging_file(directory)
+                return path, fallback_fd, False
+            try:
+                path_stat = os.lstat(staging)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(path_stat.st_mode) or (path_stat.st_dev, path_stat.st_ino) != (
+                fd_stat.st_dev,
+                fd_stat.st_ino,
+            ):
+                continue
+            if fd_stat.st_nlink != 1:
+                # Stale staging path is still hard-linked (for example to a published target); never truncate it.
+                staging.unlink(missing_ok=True)
+                continue
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            keep_open = True
+            return staging, fd, True
+        finally:
+            if not keep_open:
+                os.close(fd)
+    path, fallback_fd = create_staging_file(directory)
+    return path, fallback_fd, False
+
+
+def cleanup_deterministic_staging(directory: Path, export_id: str) -> None:
+    """Remove an abandoned unlocked deterministic staging file for ``export_id`` if still a regular file."""
+    if sys.platform == "win32":
+        return
+    import fcntl
+
+    staging = export_staging_path(directory, export_id)
+    try:
+        fd = os.open(staging, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.ENXIO, errno.EOPNOTSUPP):
+            return
+        raise
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            if exc.errno in FLOCK_UNSUPPORTED:
+                return
+            raise
+        fd_stat = os.fstat(fd)
+        if not stat.S_ISREG(fd_stat.st_mode):
+            return
+        unlink_if_same_file(staging, fd_stat)
+    finally:
+        os.close(fd)
 
 
 def copy_and_sync(source: IO[bytes], destination: IO[bytes]) -> None:
@@ -498,13 +623,19 @@ class FileWriter(ArchiveWriter):
 
     Stages the archive under a short fixed ASCII name in ``target.parent`` opened with mode ``0o666`` (respecting
     the process umask and directory default ACLs), fsyncs it, and publishes it with ``os.link`` so a failed write
-    leaves no partial target behind. If ``os.link`` reports that hard links are unsupported (``EOPNOTSUPP``,
-    ``ENOTSUP``, ``EPERM``, ``EXDEV``, ``EMLINK``, ``ENOSYS``, or ``EINVAL``), it falls back to exclusive creation
-    (``open("xb")``), copying, fsyncing the target, unlinking the newly created target if the copy or target
-    ``fsync`` fails, and then syncing ``target.parent`` without removing a complete target if the directory sync
-    fails. This fallback is not atomic: a worker killed or losing power mid-copy can leave a partial target that a
-    retry will refuse, and a narrow window remains if a stale attempt's file ``fsync`` fails and unlinks the target
-    after a retry has already accepted it.
+    leaves no partial target behind. When ``archive`` carries a non-empty ``REEF.export`` PAX header on POSIX, it
+    uses a deterministic name guarded by a non-blocking exclusive ``fcntl.flock`` so retries reclaim staging files
+    left by killed attempts without touching an active attempt's file (and unlink rather than truncate an inode
+    with ``st_nlink != 1`` so a stale hard link cannot wipe a published target). Otherwise, or when locking is
+    contended or unsupported, it uses a unique UUID staging name.
+
+    If ``os.link`` reports that hard links are unsupported (``EOPNOTSUPP``, ``ENOTSUP``, ``EPERM``, ``EXDEV``,
+    ``EMLINK``, ``ENOSYS``, or ``EINVAL``), it falls back to exclusive creation (``open("xb")``), copying, fsyncing
+    the target, unlinking the newly created target if the copy or target ``fsync`` fails, and then syncing
+    ``target.parent`` without removing a complete target if the directory sync fails. This fallback is not atomic:
+    a worker killed or losing power mid-copy can leave a partial target that a retry will refuse, and a narrow
+    window remains if a stale attempt's file ``fsync`` fails and unlinks the target after a retry has already
+    accepted it.
 
     If ``target`` already exists (via either ``os.link`` or the fallback), it succeeds only when both archives are
     complete regular tar.gz files carrying the same non-empty ``REEF.export`` PAX header and a single regular
@@ -525,18 +656,16 @@ class FileWriter(ArchiveWriter):
         target = Path(unquote(uri.removeprefix("file://"), errors="surrogateescape"))
         if not target.is_absolute() or not target.parent.is_dir():
             raise ValueError(f"{uri} does not name a file in an existing absolute directory")
+        export_id = export_archive_header_id(archive)
         temporary: Path | None = None
+        staging_fd: int | None = None
+        locked_deterministic = False
         try:
             with archive.open("rb") as source:
-                temp_path, fd = create_staging_file(target.parent)
-                temporary = temp_path
-                try:
-                    written = os.fdopen(fd, "wb")
-                except BaseException:
-                    os.close(fd)
-                    raise
-                with written:
+                temporary, staging_fd, locked_deterministic = open_staging_file(target.parent, export_id)
+                with os.fdopen(staging_fd, "wb", closefd=False) as written:
                     copy_and_sync(source, written)
+            result: ExportResult | None = None
             try:
                 os.link(temporary, target)
             except FileExistsError:
@@ -544,17 +673,25 @@ class FileWriter(ArchiveWriter):
                 if retained is not None:
                     sync_regular_file(target)
                     fsync_dir(target.parent)
-                    return retained
-                raise
+                    result = retained
+                else:
+                    raise
             except OSError as exc:
                 if exc.errno not in HARD_LINK_UNSUPPORTED:
                     raise
-                return publish_exclusive_copy(temporary, target)
-            fsync_dir(target.parent)
-            return None
+                result = publish_exclusive_copy(temporary, target)
+            else:
+                fsync_dir(target.parent)
+            if export_id and not locked_deterministic:
+                cleanup_deterministic_staging(target.parent, export_id)
+            return result
         finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+            if staging_fd is not None:
+                try:
+                    if temporary is not None:
+                        unlink_if_same_file(temporary, os.fstat(staging_fd))
+                finally:
+                    os.close(staging_fd)
 
 
 class S3Writer(ArchiveWriter):
