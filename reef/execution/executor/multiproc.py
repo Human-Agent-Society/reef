@@ -211,7 +211,8 @@ class MultiprocExecutor(SubmittingExecutor):
                 try:
                     rank.receive()
                 except BaseException as exc:
-                    if cancellation is not None and cancellation.is_cancelled():
+                    # Only a dead worker is attributable to the stop; a decoded error is a real startup failure.
+                    if self.failure is not None and cancellation is not None and cancellation.is_cancelled():
                         raise InterruptedError("executor launch cancelled") from exc
                     raise
             if self._ranks:

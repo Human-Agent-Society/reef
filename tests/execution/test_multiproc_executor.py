@@ -325,6 +325,34 @@ def test_mp_launch_cancellation_converts_worker_death_to_interrupted_error(tmp_p
     assert {child.pid for child in multiprocessing.active_children()} == before
 
 
+def test_mp_launch_preserves_constructor_error_when_cancellation_arrives(tmp_path, monkeypatch):
+    from reef.execution.executor import multiproc as multiproc_module
+
+    marker = tmp_path / "cancel"
+    original_receive = multiproc_module._Rank.receive
+
+    def receive_then_cancel(self):
+        try:
+            return original_receive(self)
+        except Exception:
+            marker.write_text("cancelled")
+            raise
+
+    monkeypatch.setattr(multiproc_module._Rank, "receive", receive_then_cancel)
+    before = {child.pid for child in multiprocessing.active_children()}
+    with pytest.raises(ValueError, match="constructor failed"):
+        Executor.create(
+            ExecutorLaunch(
+                backend="mp",
+                workers=(WorkerSpec(Counter, kwargs={"fail": True}),),
+                launch_timeout_s=60,
+                cancellation=MarkerCancellation(marker),
+            )
+        )
+    assert marker.exists()
+    assert {child.pid for child in multiprocessing.active_children()} == before
+
+
 def test_mp_worker_uses_python_sigint_handler_not_sig_ign():
     executor = Executor.create(ExecutorLaunch(backend="mp", workers=(WorkerSpec(Counter),)))
     try:
