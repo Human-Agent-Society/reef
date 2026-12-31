@@ -155,7 +155,15 @@ class CallState(threading.local):
 class ModelBinding:
     """One model endpoint plus the model name to request from it.
 
-    ``base_url`` carries no ``/v1`` suffix; the request paths add it.
+    Values: ``base_url`` carries no ``/v1`` suffix; the request paths add it. ``model`` is the model name sent in
+    requests. ``api_key`` is the bearer credential or None. ``api`` is one of ``MODEL_APIS``. ``timeout_s`` is the
+    per-request timeout in seconds. ``max_output_tokens`` and ``context_window`` are positive token limits or None.
+    ``metadata`` is the model's capabilities or None. ``converted`` is ``True`` when the binding reaches ``api``
+    through Reef's dialect conversion (``through_reef=True`` and ``api`` not in the runtime's native ``apis``), or
+    ``False`` when the upstream speaks ``api`` natively or calls do not go through Reef. ``call_state`` holds
+    per-thread response and usage state from the latest ``complete`` call.
+    Purpose: methods call :meth:`ModelBinding.chat` and ``render_tree`` merges :meth:`ModelBinding.config_overlays`;
+    ``layer_install`` uses ``converted`` to append an adapter's ``converted_args``.
     """
 
     base_url: str
@@ -172,6 +180,8 @@ class ModelBinding:
     #: The context window a harness bound to this endpoint assumes, in tokens: a positive int, or None for the
     #: metadata's window, else ``DEFAULT_CONTEXT_WINDOW`` (``context_window_tokens``).
     context_window: int | None = None
+    #: True when Reef converts calls in ``api`` to another dialect served by the runtime.
+    converted: bool = False
     call_state: CallState = field(default_factory=CallState, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -211,6 +221,7 @@ class ModelBinding:
 
         The dialects of the runtime are ``runtime.client_apis`` when the caller then points the binding at a model
         route of Reef (``through_reef``), which converts calls, else ``runtime.apis``.
+        ``converted`` is ``True`` when ``through_reef`` is set and the selected dialect is not in ``runtime.apis``.
         When ``api`` is given, it must be one of them (and supported by ``descriptor`` when provided).
         When ``api`` is omitted and ``descriptor`` is given, picks the first of them that
         ``descriptor`` supports (:func:`select_runtime_api`). Otherwise uses ``runtime.api``.
@@ -242,6 +253,7 @@ class ModelBinding:
             api_key=runtime.provider_key,
             api=selected_api,
             timeout_s=float(runtime.inference_timeout_s),
+            converted=through_reef and selected_api not in runtime.apis,
         )
 
     @classmethod

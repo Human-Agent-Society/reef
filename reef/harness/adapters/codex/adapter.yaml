@@ -98,8 +98,9 @@ run:
   # installs the plugin reef from the local marketplace reef at the install root, and again for
   # each snapshot, because Codex reads a copy in its plugin cache; the plugin then loads in every
   # Codex session of the person. A session that Reef starts also takes -c arguments that bind the
-  # model, with the key in an environment variable rather than on the command line, and turn
-  # plugins on.
+  # model, with the key in an environment variable rather than on the command line, pass its context
+  # window, and turn plugins on. On a converted model, Reef also disables web_search because Chat
+  # Completions cannot run Codex's built-in web_search tool.
   layer:
     env:
       REEF_LAYER_TOKEN: "{token}"
@@ -108,6 +109,9 @@ run:
       - ["-c", 'model="{model}"']
       - ["-c", 'model_providers.reef={name="Reef", base_url="{base_url}/v1", wire_api="responses", env_key="REEF_LAYER_TOKEN", supports_websockets=false}']
       - ["-c", "features.plugins=true"]
+      - ["-c", "model_context_window={context_window}"]
+    converted_args:
+      - ["-c", 'web_search="disabled"']
     register:
       - ["plugin", "marketplace", "add", "{root}"]
       - ["plugin", "add", "reef@reef"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import closing
+from dataclasses import replace
 from urllib.parse import quote
 
 import pytest
@@ -15,12 +16,14 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.operations.harness import harness_manifest
 from reef.control.scenario.live_objects import LiveObjects
+from reef.core.model_metadata import ModelMetadata
 from reef.harness.adapters import available_adapters, get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.sync import TOKEN_PLACEHOLDER, TreeMerge, import_files, layer_install, merge_lines, merge_trees
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
+from reef.inference.local_engine import LocalEngineRuntime
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 SKILL = "---\nname: fix\ndescription: Fix the failing test first.\n---\n\nRun the tests, then fix.\n"
@@ -138,6 +141,8 @@ def test_a_layer_installs_the_artifact_as_the_agents_plugin_with_the_token_off_t
         assert (
             json.loads(layer.files[".agents/plugins/marketplace.json"])["plugins"][0]["source"]["path"] == "./plugin"
         )
+        assert layer.args[-2:] == ("-c", "model_context_window=128000")
+        assert 'web_search="disabled"' not in layer.args
     if adapter == "opencode":
         assert layer.env["OPENCODE_CONFIG"] == "/home/a/install/opencode/opencode.json"
         # A session skips npm's audit of the install opencode makes before it loads the plugin, as a run does.
@@ -146,6 +151,62 @@ def test_a_layer_installs_the_artifact_as_the_agents_plugin_with_the_token_off_t
         assert "plugin/extensions/reef-provider/index.ts" in layer.files
     # The run defaults stay in runs: a layer never opens every permission of the person's agent.
     assert "permission" not in "".join(layer.files.values())
+
+
+def test_codex_layer_passes_context_window_and_disables_web_search_only_when_converted() -> None:
+    codex = get_adapter("codex")
+    tree = HarnessTree({"skills/fix/SKILL.md": SKILL})
+    native = ModelBinding(
+        base_url="http://upstream.invalid",
+        model="m1",
+        api="responses",
+        context_window=65536,
+    )
+    native_layer = layer_install(tree, codex, native, "http://reef.invalid/reef/scenarios/s", "/home/a/install")
+    assert list(native_layer.args[-2:]) == ["-c", "model_context_window=65536"]
+    assert 'web_search="disabled"' not in native_layer.args
+
+    converted_layer = layer_install(
+        tree, codex, replace(native, converted=True), "http://reef.invalid/reef/scenarios/s", "/home/a/install"
+    )
+    assert list(converted_layer.args[-4:]) == ["-c", "model_context_window=65536", "-c", 'web_search="disabled"']
+
+    from_metadata = ModelBinding(
+        base_url="http://upstream.invalid",
+        model="m1",
+        api="responses",
+        metadata=ModelMetadata(context_window=200_000, reasoning=False),
+    )
+    metadata_layer = layer_install(
+        tree, codex, from_metadata, "http://reef.invalid/reef/scenarios/s", "/home/a/install"
+    )
+    assert list(metadata_layer.args[-2:]) == ["-c", "model_context_window=200000"]
+
+
+def test_model_binding_from_runtime_marks_converted_only_for_translated_reef_routes() -> None:
+    codex = get_adapter("codex")
+    engine = LocalEngineRuntime(
+        command=["serve", "{model_path}", "{served_model_name}"],
+        base_url="http://127.0.0.1:1",
+        health_path="/health",
+        ready_timeout_seconds=1,
+    )
+    converted = ModelBinding.from_runtime(engine, model="m1", descriptor=codex, through_reef=True)
+    assert converted.api == "responses" and converted.converted is True
+    assert replace(converted, base_url="http://reef.invalid/evaluation", api_key="k").converted is True
+
+    direct = ModelBinding.from_runtime(engine, model="m1", through_reef=False)
+    assert direct.api == "openai" and direct.converted is False
+
+    responses_proxy = InferenceProxyRuntime(model_path="m1", base_url="http://upstream.invalid", apis=("responses",))
+    native = ModelBinding.from_runtime(responses_proxy, descriptor=codex, through_reef=True)
+    assert native.api == "responses" and native.converted is False
+
+    multi_proxy = InferenceProxyRuntime(
+        model_path="m1", base_url="http://upstream.invalid", apis=("openai", "responses")
+    )
+    multi = ModelBinding.from_runtime(multi_proxy, descriptor=codex, through_reef=True)
+    assert multi.api == "responses" and multi.converted is False
 
 
 def layer_base_url(adapter: str, files: dict[str, str], args: list[str]) -> str:
