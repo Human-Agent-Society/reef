@@ -51,12 +51,14 @@ from reef.artifact.git_lfs_workspace import (
     RefLayout,
     RefUpdate,
     encoded_scenario,
-    fsync_file,
+    file_state,
     fsync_local_refs,
+    fsync_tree,
     git_fsync_config,
     local_directory,
     removal,
     remove_workspace,
+    same_file,
     text_change,
     tree_change,
 )
@@ -594,15 +596,17 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             with tempfile.TemporaryDirectory(prefix=f".{revision}-", dir=self._workspace.cache_dir) as temporary:
                 tree = Path(temporary) / "artifact"
                 tree.mkdir()
+                linked_unreadable: list[Path] = []
                 for path in paths:
-                    (tree / path).parent.mkdir(parents=True, exist_ok=True)
-                    link_or_copy(str(source / path), str(tree / path))
-                for path, text in files.items():
+                    source_path = source / path
                     target = tree / path
-                    target.write_text(text, encoding="utf-8")
-                    fsync_file(target)
-                for directory, _, _ in os.walk(tree, topdown=False):
-                    durable_files.fsync_dir(Path(directory))
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    link_or_copy(str(source_path), str(target))
+                    if same_file(source_path, target) and not os.access(target, os.R_OK):
+                        linked_unreadable.append(target)
+                for path, text in files.items():
+                    (tree / path).write_text(text, encoding="utf-8")
+                fsync_tree(tree, skip_files=linked_unreadable)
                 tree.rename(destination)
                 durable_files.fsync_dir(destination.parent)
         except OSError:
@@ -749,13 +753,19 @@ class GitLFSArtifactBackend(ArtifactBackend):
             if sha:
                 stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
                 archived_ref = self._refs.archived(encoded, stamp)
+                before_packed_refs = file_state(self._repository / "packed-refs")
                 # One transaction makes both changes, so the commits always have a ref.
                 client.run(
                     (*git_dir, "update-ref", "--stdin"),
                     source_error=True,
                     input_text=f"update {archived_ref} {sha}\ndelete {ref_name} {sha}\n",
                 )
-                fsync_local_refs(self._repository, (archived_ref, ref_name))
+                after_packed_refs = file_state(self._repository / "packed-refs")
+                fsync_local_refs(
+                    self._repository,
+                    (archived_ref, ref_name),
+                    fsync_packed_refs=after_packed_refs != before_packed_refs,
+                )
                 archived.append(archived_ref)
         work_dir = self._work_dir / encoded
         if remove_workspace(work_dir):

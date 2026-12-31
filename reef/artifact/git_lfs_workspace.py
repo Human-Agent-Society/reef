@@ -77,6 +77,8 @@ UNFINISHED_OBJECTS_DIRECTORY = ".tmp"
 OBJECTS_WRITES_FILE = "reef-objects.writes"
 #: The lock file of a local repository that its checkouts hold while they link LFS objects (``ObjectLinking``).
 LINKS_LOCK_FILE = "reef-links.lock"
+#: The lock file of a local repository that serializes upgrades to its local Git config.
+CONFIG_LOCK_FILE = "reef-config.lock"
 # Backend instances in one process can share a working directory.
 WORKSPACE_LOCKS: dict[Path, RLock] = {}
 FETCH_LOCKS: dict[Path, Lock] = {}
@@ -245,6 +247,24 @@ class LocalLFSObjects:
         return tuple(sorted(stored.name for stored in unreferenced))
 
 
+@contextmanager
+def exclusive_file_lock(lock_file: Path) -> Iterator[None]:
+    """Hold an exclusive ``fcntl.flock`` on ``lock_file`` until the block ends (no-op on Windows)."""
+    if os.name == "nt":
+        yield
+        return
+    # Reef imports on platforms without fcntl; a local repository needs it.
+    import fcntl
+
+    # On NFS, an exclusive flock needs a descriptor open for writing.
+    descriptor = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o666)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 @dataclass(frozen=True)
 class ObjectLinking:
     """The lock that a checkout holds while it changes the mode of an LFS object and links it (``link_lfs_object``).
@@ -269,17 +289,8 @@ class ObjectLinking:
             if self.lock_file is None:
                 yield
                 return
-            # Reef imports on platforms without fcntl; a local repository needs it.
-            import fcntl
-
-            # On NFS, an exclusive flock needs a descriptor open for writing. A checkout from a local repository
-            # writes to it anyway: it changes the mode of the objects that it links.
-            descriptor = os.open(self.lock_file, os.O_RDWR | os.O_CREAT, 0o666)
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX)
+            with exclusive_file_lock(self.lock_file):
                 yield
-            finally:
-                os.close(descriptor)
 
 
 @dataclass(frozen=True)
@@ -359,58 +370,127 @@ def fsync_file(path: Path) -> None:
         os.close(descriptor)
 
 
-def fsync_tree(root: Path) -> None:
+def fsync_tree(root: Path, *, skip_files: Collection[Path] = ()) -> None:
     """Flush every regular file and directory under ``root``, bottom-up, before renaming it into place."""
     if os.name == "nt":
         return
+    skipped = set(skip_files)
     for directory, _, files in os.walk(root, topdown=False):
         directory_path = Path(directory)
         for name in files:
             file_path = directory_path / name
-            if not file_path.is_symlink():
+            if file_path not in skipped and not file_path.is_symlink():
                 fsync_file(file_path)
         durable_files.fsync_dir(directory_path)
 
 
+def file_state(path: Path) -> tuple[int, int, int, int] | None:
+    """Snapshot inode, timestamps, and byte size for ``path``, or None when it does not exist."""
+    try:
+        status = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return (status.st_ino, status.st_mtime_ns, status.st_ctime_ns, status.st_size)
+
+
+def read_local_git_config(git: GitClient, git_dir: Sequence[str], key: str) -> str:
+    """Return the local value of ``key`` in ``git_dir``, or an empty string when unset."""
+    try:
+        return git.run((*git_dir, "config", "--local", "--get", key))
+    except ArtifactPublicationError as exc:
+        if isinstance(exc.__cause__, subprocess.CalledProcessError) and exc.__cause__.returncode == 1:
+            return ""
+        raise
+
+
 def configure_local_repository_fsync(repository: Path, git: GitClient) -> None:
-    """Persist durable ``core.fsync`` settings in ``repository``'s local config when missing or different."""
+    """Persist durable ``core.fsync`` settings in ``repository``'s local config when missing or different.
+
+    A repository-wide thread and cross-process file lock serializes upgrades across concurrent scenario opens
+    so multiple callers do not race on Git's config lock file.
+    """
     config_settings = git_fsync_config()
     if not config_settings:
         return
-    git_dir = ("git", "--git-dir", str(repository))
-    changed = False
-    for key, value in config_settings:
-        try:
-            current = git.run((*git_dir, "config", "--local", "--get", key))
-        except ArtifactPublicationError as exc:
-            if isinstance(exc.__cause__, subprocess.CalledProcessError) and exc.__cause__.returncode == 1:
-                current = ""
-            else:
-                raise
-        if current != value:
-            git.run((*git_dir, "config", "--local", key, value))
-            changed = True
-    if changed:
-        fsync_file(repository / "config")
-        durable_files.fsync_dir(repository)
+    resolved = repository.resolve()
+    git_dir = ("git", "--git-dir", str(resolved))
+    if all(read_local_git_config(git, git_dir, key) == value for key, value in config_settings):
+        return
+    lock_file = resolved / CONFIG_LOCK_FILE
+    with checkout_lock(lock_file), exclusive_file_lock(lock_file):
+        changed = False
+        for key, value in config_settings:
+            if read_local_git_config(git, git_dir, key) != value:
+                git.run((*git_dir, "config", "--local", key, value))
+                changed = True
+        if changed:
+            fsync_file(resolved / "config")
+            durable_files.fsync_dir(resolved)
 
 
-def fsync_local_refs(repository: Path, ref_names: Sequence[str]) -> None:
-    """Flush each existing ancestor directory of ``ref_names`` up to ``repository`` (inclusive)."""
+def fsync_local_refs(
+    repository: Path,
+    ref_names: Sequence[str],
+    *,
+    fsync_packed_refs: bool = True,
+) -> None:
+    """Flush surviving ref files, changed ``packed-refs``, and ancestor directories up to ``repository``."""
     if os.name == "nt":
         return
     directories: set[Path] = set()
     root = repository.resolve()
     for name in ref_names:
-        current = (root / name).parent
+        ref_path = root / name
+        if not ref_path.is_symlink() and ref_path.is_file():
+            with suppress(FileNotFoundError):
+                fsync_file(ref_path)
+        current = ref_path.parent
         while current != root.parent:
             directories.add(current)
             if current == root:
                 break
             current = current.parent
+    if fsync_packed_refs:
+        packed_refs = root / "packed-refs"
+        if not packed_refs.is_symlink() and packed_refs.is_file():
+            with suppress(FileNotFoundError):
+                fsync_file(packed_refs)
+            directories.add(root)
     for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
         if os.path.isdir(directory):
             durable_files.fsync_dir(directory)
+
+
+def hash_object_batches(
+    root: Path,
+    entries: Sequence[tuple[str, str]],
+    fixed_args: Sequence[str],
+    extra_env_bytes: int,
+) -> Iterator[list[tuple[str, str]]]:
+    """Yield batches of ``entries`` bounded by ``COMMAND_BATCH_SIZE`` and the OS argument-byte budget."""
+    if os.name == "nt":
+        budget = 16 * 1024
+    else:
+        try:
+            arg_max = os.sysconf("SC_ARG_MAX")
+        except (AttributeError, OSError, ValueError):
+            arg_max = 128 * 1024
+        env_bytes = sum(len(os.fsencode(key)) + len(os.fsencode(value)) + 10 for key, value in os.environ.items())
+        headroom = max(16 * 1024, arg_max // 8)
+        budget = max(1, min(128 * 1024, arg_max - env_bytes - extra_env_bytes - headroom))
+    fixed_bytes = sum(len(os.fsencode(arg)) + 9 for arg in fixed_args)
+    batch: list[tuple[str, str]] = []
+    batch_bytes = fixed_bytes
+    for entry in entries:
+        arg_bytes = len(os.fsencode(str(root / entry[0]))) + 9
+        if batch and (len(batch) >= COMMAND_BATCH_SIZE or batch_bytes + arg_bytes > budget):
+            yield batch
+            batch = []
+            batch_bytes = fixed_bytes
+        batch.append(entry)
+        batch_bytes += arg_bytes
+    if batch:
+        yield batch
 
 
 def object_directory_states(repository: Path) -> dict[str, tuple[int, int, int]]:
@@ -431,11 +511,14 @@ def fsync_local_push(
     repository: Path,
     updates: Sequence[RefUpdate],
     before_objects: Mapping[str, tuple[int, int, int]],
+    *,
+    before_packed_refs: tuple[int, int, int, int] | None = None,
 ) -> None:
-    """Flush ref directories, pack directory, and touched loose-object fanout directories after a local push."""
+    """Flush ref files, ref directories, pack directory, and touched loose-object fanout directories."""
     if os.name == "nt":
         return
-    fsync_local_refs(repository, [update.name for update in updates])
+    packed_refs_changed = before_packed_refs is None or file_state(repository / "packed-refs") != before_packed_refs
+    fsync_local_refs(repository, [update.name for update in updates], fsync_packed_refs=packed_refs_changed)
     objects = repository / "objects"
     if not os.path.isdir(objects):
         return
@@ -834,10 +917,15 @@ class GitWorkspace:
                         regular_plain.append((path, git_mode))
             except OSError as exc:
                 raise ArtifactPublicationError(f"failed to read the files of {root}: {exc}") from exc
-            for start in range(0, len(regular_plain), COMMAND_BATCH_SIZE):
-                batch = regular_plain[start : start + COMMAND_BATCH_SIZE]
+            fixed_args = ("git", "hash-object", "--no-filters", "-w", "--")
+            env_config = self.client.merged_config_environment(os.environ)
+            extra_env_bytes = sum(
+                len(os.fsencode(key)) + len(os.fsencode(value)) + 10 for key, value in env_config.items()
+            )
+            extra_env_bytes += len(os.fsencode(str(self.clone_dir.parent))) + 128
+            for batch in hash_object_batches(root, regular_plain, fixed_args, extra_env_bytes):
                 oids = self.client.run(
-                    ("git", "hash-object", "--no-filters", "-w", "--", *(str(root / path) for path, _ in batch)),
+                    (*fixed_args, *(str(root / path) for path, _ in batch)),
                     cwd=self.clone_dir,
                 ).splitlines()
                 for (path, git_mode), oid in zip(batch, oids, strict=True):
@@ -906,8 +994,9 @@ class GitWorkspace:
                     if self.local_repository is not None:
                         fsync_file(written)
                     os.replace(written, stored)
-                    if self.local_repository is not None:
-                        durable_files.fsync_dir(stored.parent)
+                if self.local_repository is not None:
+                    fsync_file(stored)
+                    durable_files.fsync_dir(stored.parent)
             finally:
                 written.unlink(missing_ok=True)
             return object_id, status.st_size, status.st_mode
@@ -994,6 +1083,9 @@ class GitWorkspace:
             f"--force-with-lease={update.name}:{update.expected}" for update in updates if update.expected is not None
         ]
         before_objects = object_directory_states(self.local_repository) if self.local_repository is not None else {}
+        before_packed_refs = (
+            file_state(self.local_repository / "packed-refs") if self.local_repository is not None else None
+        )
         try:
             self.client.git("push", *options, "origin", *(update.refspec for update in updates))
         except ArtifactPublicationError as exc:
@@ -1004,12 +1096,25 @@ class GitWorkspace:
                 or not isinstance(cause, subprocess.CalledProcessError)
                 or "--atomic" not in cause.stderr
             ):
+                if self.local_repository is not None:
+                    with suppress(OSError):
+                        fsync_local_push(
+                            self.local_repository,
+                            updates,
+                            before_objects,
+                            before_packed_refs=before_packed_refs,
+                        )
                 raise
             self.refuses_atomic_push = True
             self.push(*updates)
         else:
             if self.local_repository is not None:
-                fsync_local_push(self.local_repository, updates, before_objects)
+                fsync_local_push(
+                    self.local_repository,
+                    updates,
+                    before_objects,
+                    before_packed_refs=before_packed_refs,
+                )
 
     def ls_remote(self, *names: str) -> dict[str, str]:
         """The object ID of each remote ref that one of the full names or patterns ``names`` names, by ref name; a
