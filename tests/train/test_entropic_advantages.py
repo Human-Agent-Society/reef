@@ -9,8 +9,10 @@ from dataclasses import replace
 import pytest
 from tests.support.trajectories import recorded_trajectory
 
+from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.train.entropic_advantages import adaptive_entropic_advantages, comparison_set_advantages
+from reef.train.objectives import attempt_reward, group_attempts
 
 
 @pytest.mark.unit
@@ -111,3 +113,125 @@ def test_a_change_of_reward_units_preserves_the_kl_and_each_advantage(scores: tu
     probabilities = [weight / math.fsum(weights) for weight in weights]
     kl = math.fsum(p * math.log(len(values) * p) for p in probabilities if p)
     assert kl == pytest.approx(math.log(2), abs=1e-12)
+
+
+def segmented_attempt(
+    name: str, reward: float | None, count: int, *, group: str = "group"
+) -> tuple[TrajectorySample, ...]:
+    """One attempt split into ``count`` consecutive segment samples (unsegmented when ``count == 1``)."""
+    base = replace(recorded_trajectory(name, {}, reward), group_id=group)
+    if count == 1:
+        return (base,)
+    return tuple(base.with_training(segment={"index": index, "count": count}) for index in range(count))
+
+
+@pytest.mark.unit
+def test_group_attempts_groups_consecutive_segments_and_keeps_unsegmented_samples() -> None:
+    first = segmented_attempt("a", 1.0, 3)
+    second = segmented_attempt("b", 0.0, 1)
+    third = segmented_attempt("c", 0.5, 2)
+    assert group_attempts(()) == ()
+    assert group_attempts((*first, *second, *third)) == (first, second, third)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("segments", "message"),
+    [
+        ([{"index": 1, "count": 2}], "start at segment index 0"),
+        ([{"index": 0, "count": 3}, {"index": 1, "count": 3}], "declares 3 segments"),
+        ([{"index": 0, "count": 2}, {"index": 0, "count": 2}], "expected segment 1 of 2"),
+        ([{"index": 0, "count": 2}, None], "expected segment 1 of 2"),
+        ([{"index": 0, "count": 2}, {"index": 1, "count": 3}], "expected segment 1 of 2"),
+        ([{"index": 0, "count": 1}], "count >= 2"),
+        ([{"index": False, "count": 2}], "integer index and count"),
+        ([{"index": 0, "count": 2, "extra": 1}], "keys 'index' and 'count'"),
+        (["bad"], "must be a mapping"),
+    ],
+)
+def test_group_attempts_refuses_malformed_segment_runs(segments, message: str) -> None:
+    samples = []
+    for idx, segment in enumerate(segments):
+        sample = replace(recorded_trajectory(f"s{idx}", {}, 1.0), group_id="g")
+        if segment is not None:
+            sample = sample.with_training(segment=segment)
+        samples.append(sample)
+    with pytest.raises(ValueError, match=message):
+        group_attempts(samples)
+
+
+@pytest.mark.unit
+def test_attempt_reward_checks_every_segment() -> None:
+    int_seg = recorded_trajectory("a", {}, 1).with_training(segment={"index": 0, "count": 2})
+    float_seg = recorded_trajectory("a", {}, 1.0).with_training(segment={"index": 1, "count": 2})
+    assert attempt_reward((int_seg, float_seg)) == 1.0
+    mismatched = recorded_trajectory("a", {}, 0.0).with_training(segment={"index": 1, "count": 2})
+    with pytest.raises(ValueError, match="share the same reward"):
+        attempt_reward((int_seg, mismatched))
+    missing = recorded_trajectory("a", {}, None).with_training(segment={"index": 1, "count": 2})
+    with pytest.raises(ValueError, match="finite reward"):
+        attempt_reward((int_seg, missing))
+    with pytest.raises(ValueError, match="at least one sample"):
+        attempt_reward(())
+
+
+@pytest.mark.unit
+def test_group_attempts_refuses_segments_crossing_group_id() -> None:
+    first = replace(recorded_trajectory("a", {}, 1.0), group_id="g1").with_training(segment={"index": 0, "count": 2})
+    second = replace(recorded_trajectory("a", {}, 1.0), group_id="g2").with_training(segment={"index": 1, "count": 2})
+    with pytest.raises(ValueError, match="same group_id"):
+        group_attempts((first, second))
+
+
+@pytest.mark.unit
+def test_comparison_set_advantages_counts_multi_segment_attempt_once() -> None:
+    samples = (
+        *segmented_attempt("a", 1.0, 4, group="main"),
+        *segmented_attempt("b", 0.5, 1, group="main"),
+        *segmented_attempt("c", 0.0, 1, group="main"),
+        *segmented_attempt("d", 0.0, 1, group="main"),
+    )
+    expected, expected_beta = adaptive_entropic_advantages([1.0, 0.5, 0.0, 0.0])
+    advantages, metrics = comparison_set_advantages(JobData("segmented", samples))
+    assert advantages == pytest.approx((expected[0],) * 4 + expected[1:])
+    assert metrics["adaptive_betas"] == pytest.approx((expected_beta,))
+    assert metrics["small_groups"] == 0
+    assert metrics["constant_groups_retained"] == 0
+
+    # A 3-segment attempt and a 1-segment attempt form only 2 attempts (< MIN_COMPARED_ROLLOUTS).
+    pair = (*segmented_attempt("p0", 1.0, 3, group="pair"), *segmented_attempt("p1", 0.0, 1, group="pair"))
+    with pytest.raises(ValueError, match=r"the sets have \[2\]"):
+        comparison_set_advantages(JobData("pair-only", pair))
+    advantages, metrics = comparison_set_advantages(JobData("pair-and-main", (*pair, *samples)))
+    assert advantages == pytest.approx(
+        (0.0, 0.0, 0.0, 0.0, expected[0], expected[0], expected[0], expected[0], *expected[1:])
+    )
+    assert metrics["adaptive_betas"] == pytest.approx((0.0, expected_beta))
+    assert metrics["small_groups"] == 1
+
+
+@pytest.mark.unit
+def test_comparison_set_advantages_handles_single_and_constant_multi_segment_groups() -> None:
+    single = segmented_attempt("solo", 1.0, 3, group="solo")
+    with pytest.raises(ValueError, match=r"the sets have \[1\]"):
+        comparison_set_advantages(JobData("solo-only", single))
+
+    constant = (
+        *segmented_attempt("c0", 1.0, 3, group="constant"),
+        *segmented_attempt("c1", 1.0, 1, group="constant"),
+        *segmented_attempt("c2", 1.0, 1, group="constant"),
+    )
+    expected_constant, expected_beta = adaptive_entropic_advantages([1.0, 1.0, 1.0])
+    advantages, metrics = comparison_set_advantages(JobData("solo-and-constant", (*single, *constant)))
+    assert advantages == (
+        0.0,
+        0.0,
+        0.0,
+        expected_constant[0],
+        expected_constant[0],
+        expected_constant[0],
+        *expected_constant[1:],
+    )
+    assert metrics["adaptive_betas"] == (0.0, expected_beta)
+    assert metrics["small_groups"] == 1
+    assert metrics["constant_groups_retained"] == 1
