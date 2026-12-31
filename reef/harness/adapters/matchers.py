@@ -19,6 +19,8 @@ import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
+from reef.protocol.base import json_equal
+
 
 class Absent:
     """The value of a key the config does not set."""
@@ -52,17 +54,6 @@ def text_of(value: object) -> str | None:
     if isinstance(value, bool | int | float) or value is None:
         return json.dumps(value)
     return None
-
-
-def json_equal(left: object, right: object) -> bool:
-    """Whether two config values are equal with their types: a boolean equals only a boolean."""
-    if isinstance(left, bool) or isinstance(right, bool):
-        return type(left) is type(right) and left == right
-    if isinstance(left, dict) and isinstance(right, dict):
-        return left.keys() == right.keys() and all(json_equal(left[key], right[key]) for key in left)
-    if isinstance(left, list) and isinstance(right, list):
-        return len(left) == len(right) and all(json_equal(a, b) for a, b in zip(left, right, strict=True))
-    return left == right
 
 
 def elements_of(value: object) -> list[object] | None:

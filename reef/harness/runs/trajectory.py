@@ -252,8 +252,8 @@ def block_text(blocks: Any, kind: str = "text") -> str:
     """The text of the ``kind`` blocks of a dsh content list, or the value itself when it is text."""
     if isinstance(blocks, str):
         return blocks
-    texts = [block.get("text", "") for block in blocks or () if isinstance(block, dict) and block.get("type") == kind]
-    return "\n".join(text for text in texts if text)
+    texts = [block.get("text") for block in blocks or () if isinstance(block, dict) and block.get("type") == kind]
+    return "\n".join(text for text in texts if isinstance(text, str))
 
 
 def dsh_items(event: Mapping[str, Any]) -> list[LogItem]:

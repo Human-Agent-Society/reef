@@ -22,6 +22,8 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_live
@@ -314,6 +316,22 @@ def test_a_refusal_without_a_limit_keeps_its_plain_message(upstream_status: int)
     assert translated.status == upstream_status
     assert translated.content_type == "text/plain"
     assert translated.text == "refused"
+
+
+# Fixes: 12487c007
+@pytest.mark.unit
+@given(st.sampled_from([401, 402, 403, 429]), st.sampled_from(tuple(UpstreamLimit)), st.floats(0, 86400))
+@example(403, UpstreamLimit.PAYMENT, 2.2)
+@example(429, UpstreamLimit.RATE, 0)
+def test_both_error_translators_keep_the_provider_limit_and_never_shorten_the_wait(status, limit, delay):
+    error = UpstreamStatusError("denied", status=status, limit=limit, retry_after_seconds=delay)
+    for translated in (translate_error(error), translate_model_error(error)):
+        assert translated.status == status
+        wait = int(translated.headers["Retry-After"])
+        assert wait - 1 < delay <= wait
+        body = json.loads(translated.text)
+        assert body["error"]["code"] == limit.value
+        assert refusal_limit(status, body) is limit
 
 
 @pytest.mark.unit
@@ -782,5 +800,59 @@ def test_translate_errors_aborts_started_stream_without_second_response(
                 assert answer.status == 200
                 with pytest.raises(aiohttp.ClientError):
                     await answer.read()
+
+    asyncio.run(run())
+
+
+# Fixes: c09af02c5
+@pytest.mark.unit
+@settings(max_examples=12, deadline=None)
+@given(
+    st.booleans(),
+    st.integers(0, 6),
+    st.sampled_from([web.HTTPBadRequest, web.HTTPTooManyRequests, web.HTTPBadGateway]),
+)
+@example(False, 0, web.HTTPTooManyRequests)
+@example(True, 3, web.HTTPBadGateway)
+def test_only_an_unstarted_stream_can_be_replaced_by_an_http_error(model_route, written, failure):
+    async def run():
+        app = service_application("test")
+
+        async def stream(request):
+            if written:
+                response = web.StreamResponse()
+                await response.prepare(request)
+                for index in range(written):
+                    await response.write(f"frame-{index}\n".encode())
+            raise failure(text="interrupted")
+
+        route = app.router.add_get("/stream", stream)
+        if model_route:
+            app[MODEL_ROUTES] = {route}
+        async with TestClient(TestServer(app)) as client:
+            reader, writer = await asyncio.open_connection("127.0.0.1", client.port)
+            raw = bytearray()
+            try:
+                writer.write(
+                    b"GET /stream HTTP/1.1\r\nHost: reef\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n"
+                )
+                await writer.drain()
+                async with asyncio.timeout(5):
+                    try:
+                        while chunk := await reader.read(1024):
+                            raw.extend(chunk)
+                    except ConnectionResetError:
+                        assert written
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            expected = 200 if written else failure.status_code
+            assert re.findall(rb"HTTP/1\.[01] (\d{3})", raw) == [str(expected).encode()]
+            if written:
+                assert b"interrupted" not in raw
+                assert not raw.endswith(b"0\r\n\r\n")
+                assert re.findall(rb"frame-(\d+)\n", raw) == [str(i).encode() for i in range(written)]
+            else:
+                assert b"interrupted" in raw
 
     asyncio.run(run())

@@ -1290,7 +1290,9 @@ def test_a_reply_without_an_opening_tag_has_the_same_split_buffered_and_streamed
                     "text": piece,
                     "output_ids": [20 + index],
                     "meta_info": (
-                        {**meta, "completion_tokens": index + 1} if index else {**meta, "finish_reason": None}
+                        {**meta, "completion_tokens": index + 1, "output_token_logprobs": [[-0.5, 20 + index]]}
+                        if index
+                        else {**meta, "finish_reason": None}
                     ),
                 }
                 await response.write(f"data: {json.dumps(event)}\n\n".encode())

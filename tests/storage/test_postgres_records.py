@@ -1,6 +1,7 @@
 """Real PostgreSQL coverage for the dialect and deployment lifecycle boundaries."""
 
 import hashlib
+import itertools
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
@@ -8,6 +9,8 @@ from threading import Barrier, Event
 from time import monotonic, sleep
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from sqlalchemy import Connection, create_engine, func, select, text
 
 from reef.config.layout import translate_layout
@@ -30,7 +33,6 @@ from reef.storage.sql.scenario.postgres import (
     PostgresScenarioStorage,
 )
 from reef.storage.sql.setup import advisory_lock_key, advisory_lock_namespace_of, postgres_url
-
 
 MEMORY_ARTIFACTS = {
     "module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend",
@@ -200,39 +202,59 @@ def wait_for_blocked_session(connection: Connection, blocker: int) -> int:
         sleep(0.01)
 
 
+# Fixes: 988dae42e
 def test_open_waiting_for_archive_cannot_recreate_a_deleted_scenario(postgres_config, tmp_path):
-    url, schema = postgres_config
-    with (
-        closing(PostgresRecordDatabase(url, schema=schema)) as database,
-        closing(PostgresRecordDatabase(url, schema=f"{schema}_data")) as independent,
-        closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as factory,
-        closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as reader,
-        ThreadPoolExecutor(3) as pool,
-    ):
-        storage_id = database.storage_id("math")
-        factory.write_settings("math", ScenarioSettings(owner="acme"))
-        with database.transaction() as connection:
-            # Hold the generation so archive cannot finish before the opener arrives.
-            database.check_store(connection, storage_id, write=True)
-            blocker = connection.scalar(select(func.pg_backend_pid()))
-            archive = pool.submit(database.archive, "math")
-            archiver = wait_for_blocked_session(connection, blocker)
-            opening = pool.submit(factory.open, "math")
-            wait_for_blocked_session(connection, archiver)
-            other = pool.submit(independent.storage_id, "math")
-            assert other.result(timeout=60) == independent.storage_id("math")
-            # A same-name wait in one factory must not block its other scenarios.
-            unrelated = pool.submit(factory.open, "science")
-            with closing(unrelated.result(timeout=60)):
-                assert factory.read_settings("science") == ScenarioSettings()
-            # A read sees the committed owner without trying to open the generation behind the archive.
-            assert pool.submit(reader.read_settings, "math").result(timeout=60).owner == "acme"
-        assert archive.result(timeout=60) == storage_id
-        with pytest.raises(ScenarioDeletedError):
-            opening.result(timeout=60)
-        assert reader.read_settings("math") == ScenarioSettings()
-        with pytest.raises(ScenarioDeletedError):
-            database.storage_id("math")
+    cases = itertools.count()
+
+    @settings(max_examples=3, deadline=None)
+    @given(st.text("abcdef", min_size=1, max_size=8), st.text("abcd", min_size=1, max_size=8))
+    @example("math", "acme")
+    def check(name, owner):
+        # Each race needs an unarchived name, including while shrinking.
+        scenario = f"{name}-{next(cases)}"
+        url, schema = postgres_config
+        with (
+            closing(PostgresRecordDatabase(url, schema=schema)) as database,
+            closing(PostgresRecordDatabase(url, schema=f"{schema}_data")) as independent,
+            closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as factory,
+            closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as reader,
+            ThreadPoolExecutor(3) as pool,
+        ):
+            storage_id = database.storage_id(scenario)
+            factory.write_settings(scenario, ScenarioSettings(owner=owner))
+            with database.transaction() as connection:
+                # Hold the generation so archive cannot finish before the opener arrives.
+                database.check_store(connection, storage_id, write=True)
+                blocker = connection.scalar(select(func.pg_backend_pid()))
+                archive = pool.submit(database.archive, scenario)
+                archiver = wait_for_blocked_session(connection, blocker)
+                opening = pool.submit(factory.open, scenario)
+                wait_for_blocked_session(connection, archiver)
+                other = pool.submit(independent.storage_id, scenario)
+                assert other.result(timeout=60) == independent.storage_id(scenario)
+                # A same-name wait in one factory must not block its other scenarios.
+                unrelated = pool.submit(factory.open, "science")
+                with closing(unrelated.result(timeout=60)):
+                    assert factory.read_settings("science") == ScenarioSettings()
+                # A read sees the committed owner without trying to open the generation behind the archive.
+                assert pool.submit(reader.read_settings, scenario).result(timeout=60).owner == owner
+            assert archive.result(timeout=60) == storage_id
+            with pytest.raises(ScenarioDeletedError):
+                opening.result(timeout=60)
+            assert reader.read_settings(scenario) == ScenarioSettings()
+            with pytest.raises(ScenarioDeletedError):
+                database.storage_id(scenario)
+            with pytest.raises(ScenarioDeletedError):
+                reader.open(scenario)
+            # The original generation survives as an archive and there is no replacement generation.
+            stores = database.settings_table.metadata.tables[f"{schema}.record_store"]
+            with database.transaction() as connection:
+                archived = connection.execute(
+                    select(stores.c.storage_id, stores.c.active_key).where(stores.c.name == scenario)
+                )
+                assert archived.all() == [(storage_id, None)]
+
+    check()
 
 
 def test_first_open_reuses_generation_inserted_without_an_advisory_lock(postgres_config):

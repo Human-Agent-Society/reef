@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
@@ -622,3 +623,46 @@ def test_slimes_refusal_of_the_arguments_is_a_value_error_with_its_message(monke
     with pytest.raises(ValueError, match=r"Slime refused the arguments: please set --num-rollout"):
         startup.parse_slime_args(["--rollout-batch-size=1"])
     assert sys.argv == argv
+
+
+# Fixes: 8e1391df9
+@pytest.mark.unit
+def test_preflight_and_actor_overrides_require_transport_for_effective_weight_mode(tmp_path):
+    """A partial actor override can invalidate a previously valid pair in either direction."""
+    import yaml
+    from tests.support.slime_component import install_slime_parser_stubs
+
+    from reef.train.slime_backend.reef_adapters.preflight import validate_slime_args
+    from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
+
+    install_slime_parser_stubs()
+    pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
+    path = tmp_path / "megatron.yaml"
+    supported = {("full", "nccl"), ("delta", "disk")}
+    for base, mode, transport, gpus in product(
+        sorted(supported), (None, "full", "delta"), (None, "disk", "nccl", "gloo"), (0, 2)
+    ):
+        overrides = {}
+        if mode is not None:
+            overrides["update_weight_mode"] = mode
+        if transport is not None:
+            overrides["update_weight_transport"] = transport
+        path.write_text(yaml.safe_dump({"megatron": [{"name": "actor", "role": "actor", "overrides": overrides}]}))
+        args = component_args(megatron_config_path=str(path), rollout_num_gpus=gpus)
+        if base[0] == "delta":
+            args.update_weight_mode, args.update_weight_transport = base
+        validate_slime_args(args, None)
+        effective = mode or base[0], transport or base[1]
+        direct = component_args(
+            update_weight_mode=effective[0], update_weight_transport=effective[1], rollout_num_gpus=gpus
+        )
+        if effective in supported:
+            validate_slime_args(direct, None)
+            actor = role_arguments(args, "actor")
+            assert (actor.update_weight_mode, actor.update_weight_transport) == effective
+        else:
+            with pytest.raises(ValueError, match="update_weight_transport"):
+                validate_slime_args(direct, None)
+            with pytest.raises(ValueError, match="actor overrides"):
+                role_arguments(args, "actor")
+        assert (args.update_weight_mode, args.update_weight_transport) == base

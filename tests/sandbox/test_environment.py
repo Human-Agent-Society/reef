@@ -8,10 +8,13 @@ import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
 from harbor.environments.base import BaseEnvironment, ExecResult
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.cancellation import cancel_twice
 
 from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession
@@ -345,3 +348,33 @@ def test_a_cancelled_launch_that_fails_does_not_hide_a_failed_close(tmp_path: Pa
             await running
 
     asyncio.run(_run())
+
+
+# Fixes: 4552c57de
+@settings(max_examples=24, deadline=None)
+@given(st.sampled_from(["preflight", "open", "launch", "close"]), st.integers(2, 8))
+def test_repeated_cancellation_cannot_short_circuit_resource_release(held, count):
+    from reef.execution.sandbox.environment import ProgramExecution
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        session = HeldSession(held)
+        environment = ExecutorEnvironment(HeldExecutor(session=session), root=root, workspace=root)
+        program = ProgramExecution(environment, ["true"])
+
+        async def run():
+            task = asyncio.create_task(program.run_async())
+            try:
+                assert await asyncio.to_thread(session.entered.wait, 5)
+                for _ in range(count):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    assert not task.done()
+            finally:
+                session.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(run())
+        assert program.wait_closed(0)
+        assert session.close_calls == int(held != "preflight")

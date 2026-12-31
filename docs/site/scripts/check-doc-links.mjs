@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { linesOf, obsoleteGuide } from "./check-input.mjs";
 import GithubSlugger from "github-slugger";
 import { marked, Parser } from "marked";
 import { RstToHtmlCompiler } from "rst-compiler";
@@ -43,7 +44,7 @@ function compileForHeadings(source) {
       generatorState.writeLine("");
     },
   });
-  return compiler.compile(source.replace(/\r\n/g, "\n")).body;
+  return compiler.compile(linesOf(source)).body;
 }
 
 const headingCache = new Map();
@@ -104,6 +105,7 @@ function markdownLinks(file) {
 
 const failures = [];
 function validateLink(file, href) {
+  if (obsoleteGuide(href)) failures.push(`Obsolete SGLang guide in ${relative(repoRoot, file)}: ${href}`);
   if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith("/")) return;
 
   const hashIndex = href.indexOf("#");
