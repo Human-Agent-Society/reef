@@ -27,6 +27,7 @@ from reef.control.recipe.rounds.models import fingerprint_of
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import round_request_id
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.report_context import ReportContext
 from reef.storage.data.queries import ItemFilter
@@ -518,6 +519,57 @@ def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_pat
         # r2 gives no trajectory without i1, so its other call is not read. No read holds the scenario's lock.
         assert "i0" in read_ids and "i2" not in read_ids
         assert lock_was_free and all(lock_was_free)
+
+    in_round(dispatcher, check)
+
+
+def test_register_set_skips_unbuildable_record_and_keeps_valid_and_fallback_records(
+    tmp_path: Path, monkeypatch
+) -> None:
+    dispatcher = dispatcher_for(tmp_path)
+
+    async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
+        dispatcher.records.accept_record(call("good", "2+2?"))
+        dispatcher.records.accept_record(
+            AgentRecord.create(
+                agent_record_id="bad",
+                scenario="s",
+                request_type=RequestType.INFERENCE,
+                payload={
+                    "messages": [{"role": "user", "content": "x"}],
+                    "response": {"choices": [{"message": {"role": "assistant", "content": "y"}}]},
+                },
+            )
+        )
+        dispatcher.records.accept_record(
+            AgentRecord.create(
+                agent_record_id="fb",
+                scenario="s",
+                request_type=RequestType.INFERENCE,
+                payload={
+                    "raw_record": {
+                        "encoding": "ascii_json",
+                        "reason": "UnicodeEncodeError: surrogates not allowed",
+                        "request_json": "{}",
+                        "response_json": "{}",
+                    },
+                    "response": {},
+                },
+            )
+        )
+        real_make_trajectory = recipe_sets.make_trajectory
+
+        def flaky(records, reward=None, feedback=None, *, include_records=True):
+            items = list(records)
+            if any(item.agent_record_id == "bad" for item in items):
+                raise ValueError("trajectory cannot hold this record")
+            return real_make_trajectory(items, reward, feedback, include_records=include_records)
+
+        monkeypatch.setattr(recipe_sets, "make_trajectory", flaky)
+        made = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["good", "bad", "fb"]})
+        assert made.status == 200, await made.text()
+        result = await made.json()
+        assert (result["trajectory_count"], result["skipped"]) == (2, ["bad"])
 
     in_round(dispatcher, check)
 

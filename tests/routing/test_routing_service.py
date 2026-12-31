@@ -1075,3 +1075,66 @@ def test_routed_stream_aborted_records_abort_error_and_writes_terminal(
                 dispatcher.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_routed_unencodable_response_and_bad_references_return_answer_with_fallback_record(
+    tmp_path: Path, stream: bool
+) -> None:
+    async def run() -> None:
+        async def upstream(request: web.Request) -> web.StreamResponse:
+            if not (await request.json()).get("stream"):
+                body = {
+                    "id": "r1",
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok\ud83d"}}],
+                }
+                return web.Response(text=json.dumps(body), content_type="application/json")
+            chunk = {
+                "id": "r1",
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {"content": "ok\ud83d"}, "finish_reason": "stop"}],
+            }
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+            return response
+
+        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
+            url = str(provider.make_url("")).rstrip("/")
+            adapter = routing_adapter(tmp_path, url)
+            dispatcher = routing_dispatcher(tmp_path)
+            try:
+                async with running_router(adapter.snapshot) as router:
+                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
+                    async with TestClient(TestServer(app)) as client:
+                        response = await client.post(
+                            "/v1/chat/completions",
+                            headers=routing_headers(),
+                            json={
+                                "model": "auto",
+                                "messages": [{"role": "user", "content": "x"}],
+                                "references": "bad",
+                                "stream": stream,
+                            },
+                        )
+                        body = await response.read()
+                        assert response.status == 200, body
+                        if stream:
+                            assert b"data: [DONE]" in body and b"agent_record_id" in body
+                        else:
+                            assert response.headers.get("x-reef-agent-record-id")
+                            assert json.loads(body)["choices"][0]["message"]["content"] == "ok\ud83d"
+                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
+                        assert scenario is not None
+                        [record] = scenario.records.replay("coding")
+                        assert record.references == ()
+                        assert record.payload["raw_record"]["encoding"] == "ascii_json"
+                        assert r"\ud83d" in record.payload["raw_record"]["response_json"]
+                        assert record.payload["response"] == {}
+                        assert "routing" in record.payload["metadata"]
+            finally:
+                dispatcher.close()
+
+    asyncio.run(run())

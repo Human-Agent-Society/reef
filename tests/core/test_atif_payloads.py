@@ -180,6 +180,48 @@ def test_tool_arguments_that_cannot_be_read_or_written_stay_as_their_text(argume
     assert normalize_tool_call(tool_call)["function"]["arguments"] == {}
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"role": "assistant", "content": None, "tool_calls": "bad"},
+        {"role": "assistant", "content": None, "tool_calls": 42},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": "bad"}]},
+    ],
+    ids=["tool-calls-str", "tool-calls-int", "function-str"],
+)
+def test_openai_chat_elements_tolerates_malformed_tool_calls_and_function(message: dict) -> None:
+    payload = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "response": {"choices": [{"index": 0, "message": message, "finish_reason": "stop"}]},
+    }
+    record = AgentRecord("r", "s", RequestType.INFERENCE, payload, 1.0, artifact_id="a1")
+    trajectory = make_trajectory([record]).trajectory
+    canonical_json(trajectory).encode()
+    assert provider_payload(atif_call(payload)) == payload
+
+
+def test_fallback_record_is_distinguishable_from_an_empty_reply() -> None:
+    raw = {
+        "encoding": "ascii_json",
+        "reason": "UnicodeEncodeError: surrogates not allowed",
+        "request_json": '{"messages":[{"content":"a\\ud83d","role":"user"}]}',
+        "response_json": '{"choices":[{"message":{"content":"b\\ud83d","role":"assistant"}}]}',
+    }
+    fallback = AgentRecord(
+        "fb", "s", RequestType.INFERENCE, {"raw_record": raw, "response": {}}, 1.0, artifact_id="a1"
+    )
+    trajectory = make_trajectory([fallback]).trajectory
+    assert trajectory["steps"] == [
+        {
+            "step_id": 1,
+            "source": "agent",
+            "message": "",
+            "extra": {"reef": {"patch": {"~": {"text_available": {"=": False}}}}},
+        }
+    ]
+    assert trajectory["extra"]["reef"]["records"][0]["payload"]["raw_record"] == raw
+
+
 def test_private_fields_stay_in_extra_and_tools_take_the_function_schema() -> None:
     call = atif_call(ANTHROPIC)
     assert call is not None and call.agent is not None

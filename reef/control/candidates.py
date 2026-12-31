@@ -7,22 +7,27 @@ verifier trajectory of a rollout as an item of the scenario owner's data store.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from threading import Lock
 
 from reef.artifact.artifact import Artifact
 from reef.control.scenario.access import ScenarioAccess
 from reef.core.evaluation.calls import EvaluationCall, EvaluationTrajectory
+from reef.core.records_types import FALLBACK_RECORD_KEY, UNENCODABLE_RECORD_ERRORS, fallback_record_payload
 from reef.core.serving import ServedArtifact
 from reef.evaluation.service.endpoints import CandidateArtifacts
 from reef.inference.contracts import InferenceRuntime
 from reef.protocol.base import ReefError
 from reef.storage.coordination.served_models import ServedModels
-from reef.storage.data.items import ScenarioArchivedError
+from reef.storage.data.items import NewItem, ScenarioArchivedError
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.record_items import evaluation_call_item, evaluation_trajectory_item
+
+logger = logging.getLogger(__name__)
 
 
 class ScenarioCandidates(CandidateArtifacts):
@@ -165,12 +170,50 @@ class ScenarioCandidates(CandidateArtifacts):
             return None
         return self.access.registry.storage.read_settings(scenario).owner
 
+    def write_evaluation_call(
+        self,
+        data: DataStore,
+        owner: str,
+        generation: str,
+        item: NewItem,
+        scenario: str,
+        artifact_id: str | None,
+        evaluation_id: str,
+        call: EvaluationCall,
+    ) -> None:
+        """Persist ``item``, falling back to an ASCII-JSON payload if the call body cannot be linked or encoded."""
+        try:
+            data.create(owner, [item], generation=generation)
+        except UNENCODABLE_RECORD_ERRORS as exc:
+            fallback_payload = fallback_record_payload(
+                call.request or {},
+                call.response,
+                exc,
+                artifact_id=artifact_id,
+                include_response=False,
+            )
+            fallback = evaluation_call_item(
+                scenario,
+                artifact_id,
+                evaluation_id,
+                replace(call, request=fallback_payload, response={}),
+            )
+            data.create(owner, [fallback], generation=generation)
+            logger.warning(
+                "stored fallback record %s for evaluation %s in %s: %s",
+                fallback.item_id,
+                evaluation_id,
+                scenario,
+                fallback_payload[FALLBACK_RECORD_KEY]["reason"],
+            )
+
     def add_evaluation_call(
         self, scenario: str, evaluation_id: str, artifact_id: str | None, call: EvaluationCall
     ) -> None:
         """Keep ``call`` of evaluation ``evaluation_id`` as a record item of the owner of ``scenario``, for the current
         generation of the scenario (``CandidateArtifacts``). ``ReefError`` without a data store;
-        ``ScenarioArchivedError`` when the scenario was archived meanwhile.
+        ``ScenarioArchivedError`` when the scenario was archived meanwhile. An unencodable or unlinkable request or
+        response body is stored as a fallback record.
 
         The create checks the generation under the data store's lock, so a generation that ``evaluation_data``
         remembered and that ended meanwhile refuses the call. Then the call is written once more, with the
@@ -178,13 +221,13 @@ class ScenarioCandidates(CandidateArtifacts):
         item = evaluation_call_item(scenario, artifact_id, evaluation_id, call)
         data, owner, generation = self.evaluation_data(scenario)
         try:
-            data.create(owner, [item], generation=generation)
+            self.write_evaluation_call(data, owner, generation, item, scenario, artifact_id, evaluation_id, call)
         except ScenarioArchivedError:
             with self.lock:
                 if self.evaluation_data_known.get(scenario) == (data, owner, generation):
                     self.evaluation_data_known.pop(scenario)
             data, owner, generation = self.evaluation_data(scenario)
-            data.create(owner, [item], generation=generation)
+            self.write_evaluation_call(data, owner, generation, item, scenario, artifact_id, evaluation_id, call)
 
     def add_evaluation_trajectory(self, scenario: str, evaluation_id: str, trajectory: EvaluationTrajectory) -> None:
         """Keep ``trajectory``, which a verifier of evaluation ``evaluation_id`` wrote, as a trajectory item of the

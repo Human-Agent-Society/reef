@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -1525,3 +1526,424 @@ def test_a_complete_stream_that_no_relay_reads_keeps_its_text_in_the_record(tmp_
     (item,) = inference_records(records)
     assert item.payload["response"]["message"] == {"role": "assistant", "content": "The answer."}
     assert item.payload["metadata"]["session_key_sha256"] == hashlib.sha256(b"stream-key").hexdigest()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_answered_calls_are_recorded_for_every_malformed_or_unencodable_body(tmp_path: Path, stream: bool) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    user = {"role": "user", "content": "hi"}
+    ok = {"role": "assistant", "content": "ok"}
+
+    def tool_call(arguments: str) -> dict[str, Any]:
+        return {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": arguments}}],
+        }
+
+    digit_loop = tool_call('{"n": ' + "3" * 5000)
+    bracket_loop = tool_call('{"n": ' + "[" * 12000)
+    cases: list[tuple[str, str, str, dict[str, Any], dict[str, str], dict[str, Any], bool, bool]] = [
+        ("digit-loop", "plain", "/v1/chat/completions", {"messages": [user]}, {}, digit_loop, False, False),
+        (
+            "digit-loop-history",
+            "plain",
+            "/v1/chat/completions",
+            {"messages": [user, digit_loop, user]},
+            {},
+            ok,
+            False,
+            False,
+        ),
+        ("bracket-loop", "plain", "/v1/chat/completions", {"messages": [user]}, {}, bracket_loop, False, False),
+        (
+            "half-emoji-reply",
+            "plain",
+            "/v1/chat/completions",
+            {"messages": [user]},
+            {},
+            {"role": "assistant", "content": "a\ud83d"},
+            False,
+            True,
+        ),
+        (
+            "half-emoji-request",
+            "split",
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "a\ud83d"}]},
+            {},
+            ok,
+            False,
+            True,
+        ),
+        (
+            "metadata-str-split",
+            "split",
+            "/v1/chat/completions",
+            {"messages": [user], "metadata": "x"},
+            {},
+            ok,
+            False,
+            False,
+        ),
+        (
+            "metadata-str-tag",
+            "plain",
+            "/v1/chat/completions",
+            {"messages": [user], "metadata": "x"},
+            {"x-reef-tag-k": "v"},
+            ok,
+            False,
+            False,
+        ),
+        (
+            "metadata-list-pairs-tag",
+            "plain",
+            "/v1/chat/completions",
+            {"messages": [user], "metadata": ["ab", "cd"]},
+            {"x-reef-tag-k": "v"},
+            ok,
+            False,
+            False,
+        ),
+        (
+            "metadata-tags-list",
+            "plain",
+            "/v1/chat/completions",
+            {"messages": [user], "metadata": {"tags": ["x"]}},
+            {"x-reef-tag-k": "v"},
+            ok,
+            False,
+            False,
+        ),
+        (
+            "metadata-tags-str",
+            "plain",
+            "/v1/chat/completions",
+            {"messages": [user], "metadata": {"tags": "prod"}},
+            {"x-reef-tag-k": "v"},
+            ok,
+            False,
+            False,
+        ),
+        (
+            "references-str",
+            "plain",
+            "/v1/chat/completions",
+            {"messages": [user], "references": "x"},
+            {},
+            ok,
+            False,
+            False,
+        ),
+        (
+            "references-non-str",
+            "plain",
+            "/v1/chat/completions",
+            {"messages": [user], "references": [1, 2]},
+            {},
+            ok,
+            False,
+            False,
+        ),
+        (
+            "tool-calls-str",
+            "plain",
+            "/v1/chat/completions",
+            {"messages": [user]},
+            {},
+            {"role": "assistant", "content": None, "tool_calls": "bad"},
+            False,
+            False,
+        ),
+        (
+            "function-str",
+            "plain",
+            "/v1/chat/completions",
+            {"messages": [user]},
+            {},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c", "type": "function", "function": "bad"}]},
+            False,
+            False,
+        ),
+        (
+            "latin1-provider-header",
+            "plain",
+            "/v1/chat/completions",
+            {"messages": [user]},
+            {},
+            ok,
+            True,
+            False,
+        ),
+    ]
+
+    class ToggleStorage(SQLiteScenarioStorage):
+        is_down = False
+
+        def append_record(self, record):
+            if self.is_down:
+                raise OperationalError("INSERT", {}, Exception("database is locked"))
+            return super().append_record(record)
+
+    async def run() -> None:
+        now: dict[str, Any] = {"calls": 0, "message": ok, "latin": False, "anthropic_body": None}
+
+        async def chat_engine(request: web.Request) -> web.StreamResponse:
+            now["calls"] += 1
+            if not (await request.json()).get("stream"):
+                answer = {
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": now["message"], "finish_reason": "stop"}],
+                }
+                return web.Response(text=json.dumps(answer), content_type="application/json")
+            chunk = {
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": now["message"], "finish_reason": "stop"}],
+            }
+            region = b"x-region: S\xe3o Paulo\r\n" if now["latin"] else b""
+            head = b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: text/event-stream\r\n" + region + b"\r\n"
+            assert request.transport is not None
+            request.transport.write(head + f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+            request.transport.close()
+            return web.Response()
+
+        async def messages_engine(request: web.Request) -> web.StreamResponse:
+            now["calls"] += 1
+            body = now["anthropic_body"]
+            if not (await request.json()).get("stream"):
+                return web.Response(text=json.dumps(body), content_type="application/json")
+            block = body["content"][0]
+            if block["type"] == "text":
+                events = (
+                    (
+                        "content_block_start",
+                        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                    ),
+                    (
+                        "content_block_delta",
+                        {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "text_delta", "text": block["text"]},
+                        },
+                    ),
+                    ("message_stop", {"type": "message_stop"}),
+                )
+            else:
+                events = (
+                    ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": block}),
+                    ("message_stop", {"type": "message_stop"}),
+                )
+            raw = "".join(f"event: {name}\ndata: {json.dumps(payload)}\n\n" for name, payload in events).encode()
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(raw)
+            return response
+
+        engine = web.Application()
+        engine.router.add_post("/v1/chat/completions", chat_engine)
+        engine.router.add_post("/v1/messages", messages_engine)
+        storage = ToggleStorage(tmp_path / "records")
+        coordination = memory_coordination()
+        lease = coordination.control_lease.acquire("control").number
+        try:
+            async with TestServer(engine) as server:
+                stores = {}
+                for scenario in ("plain", "split"):
+                    stores[scenario] = storage.open(scenario)
+                    for row in (ACTIVE, "a1", "a2"):
+                        served = ServedArtifact("a2" if row == "a2" else "a1", str(server.make_url("/")), "m")
+                        coordination.served_models.write(
+                            ScenarioModel(scenario, row), served, control_lease_number=lease
+                        )
+                coordination.served_models.write_traffic_weights(
+                    "split", {"a1": 50, "a2": 50}, control_lease_number=lease
+                )
+                app = build_inference_app(coordination, storage, Engines(), tokens=TOKEN)
+                async with TestClient(TestServer(app)) as client:
+                    for name, scenario, path, fields, extra_headers, message, latin, expect_fallback in cases:
+                        now.update(message=message, latin=latin)
+                        before_calls = now["calls"]
+                        before_records = tuple(
+                            item
+                            for item in stores[scenario].records.replay(scenario)
+                            if item.request_type is RequestType.INFERENCE
+                        )
+                        headers = {"Authorization": f"Bearer {TOKEN}", "x-reef-scenario": scenario, **extra_headers}
+                        response = await client.post(
+                            path, headers=headers, json={"model": "m", **fields, "stream": stream}
+                        )
+                        raw_response = await response.read()
+                        assert now["calls"] == before_calls + 1, name
+                        assert response.status == 200, (name, raw_response)
+                        if stream:
+                            assert b"data: [DONE]" in raw_response and b"agent_record_id" in raw_response, name
+                        after_records = tuple(
+                            item
+                            for item in stores[scenario].records.replay(scenario)
+                            if item.request_type is RequestType.INFERENCE
+                        )
+                        assert len(after_records) == len(before_records) + 1, name
+                        stored = after_records[-1]
+                        if expect_fallback:
+                            assert stored.payload["raw_record"]["encoding"] == "ascii_json", name
+                            assert stored.payload["response"] == {}, name
+                            assert r"\ud83d" in (
+                                stored.payload["raw_record"]["request_json"]
+                                + stored.payload["raw_record"]["response_json"]
+                            ), name
+                        else:
+                            assert "raw_record" not in stored.payload, name
+                        if "x-reef-tag-k" in extra_headers:
+                            assert stored.payload["metadata"]["tags"] == {"k": "v"}, name
+                        if latin and stream:
+                            assert stored.payload["response"]["headers"]["x-region"] == "S\u00e3o Paulo"
+
+                    # /v1/messages with lone surrogate in tool_use.input and response text.
+                    for name, content in (
+                        (
+                            "messages-tool-use-surrogate",
+                            [{"type": "tool_use", "id": "t1", "name": "f", "input": {"x": "a\ud83d"}}],
+                        ),
+                        ("messages-text-surrogate", [{"type": "text", "text": "a\ud83d"}]),
+                    ):
+                        now["anthropic_body"] = {
+                            "id": "msg_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": content,
+                            "stop_reason": "end_turn",
+                        }
+                        before_records = tuple(
+                            item
+                            for item in stores["plain"].records.replay("plain")
+                            if item.request_type is RequestType.INFERENCE
+                        )
+                        response = await client.post(
+                            "/v1/messages",
+                            headers={"Authorization": f"Bearer {TOKEN}", "x-reef-scenario": "plain"},
+                            json={"model": "m", "max_tokens": 32, "messages": [user], "stream": stream},
+                        )
+                        raw_response = await response.read()
+                        assert response.status == 200, (name, raw_response)
+                        after_records = tuple(
+                            item
+                            for item in stores["plain"].records.replay("plain")
+                            if item.request_type is RequestType.INFERENCE
+                        )
+                        assert len(after_records) == len(before_records) + 1, name
+                        stored = after_records[-1]
+                        if stream and name == "messages-tool-use-surrogate":
+                            # Raw SSE bytes escape the surrogate as ASCII ``\ud83d``, so the stream stores directly.
+                            assert stored.payload["response"]["complete"] is True, name
+                            assert r"\ud83d" in stored.payload["response"]["body"], name
+                        else:
+                            assert stored.payload["raw_record"]["encoding"] == "ascii_json", name
+                            assert stored.payload["response"] == {}, name
+                            assert r"\ud83d" in stored.payload["raw_record"]["response_json"], name
+
+                    # A genuine store outage must still fail with 503 and persist no record.
+                    if not stream:
+                        storage.is_down = True
+                        before_records = tuple(
+                            item
+                            for item in stores["plain"].records.replay("plain")
+                            if item.request_type is RequestType.INFERENCE
+                        )
+                        response = await client.post(
+                            "/v1/chat/completions",
+                            headers={"Authorization": f"Bearer {TOKEN}", "x-reef-scenario": "plain"},
+                            json={"model": "m", "messages": [user]},
+                        )
+                        assert response.status == 503
+                        assert len(
+                            tuple(
+                                item
+                                for item in stores["plain"].records.replay("plain")
+                                if item.request_type is RequestType.INFERENCE
+                            )
+                        ) == len(before_records)
+        finally:
+            storage.close()
+            coordination.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_latin1_scenario_tag_and_parent_headers_decode_cleanly(tmp_path: Path, stream: bool) -> None:
+    async def engine(request: web.Request) -> web.StreamResponse:
+        if not (await request.json()).get("stream"):
+            return web.json_response({"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]})
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        await response.write(
+            b'data: {"id":"1","object":"chat.completion.chunk","choices":[{"index":0,'
+            b'"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+        )
+        return response
+
+    async def run() -> None:
+        upstream = web.Application()
+        upstream.router.add_post("/v1/chat/completions", engine)
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        coordination = memory_coordination()
+        lease = coordination.control_lease.acquire("control").number
+        scenario = "\u00e9quipe"
+        jose = "Jos\u00e9"
+        try:
+            store = storage.open(scenario)
+            async with TestServer(upstream) as engine_server:
+                served = ServedArtifact("artifact-1", str(engine_server.make_url("/")), "m")
+                coordination.served_models.write(ScenarioModel(scenario, ACTIVE), served, control_lease_number=lease)
+                app = build_inference_app(coordination, storage, Engines(), tokens=TOKEN)
+                async with TestServer(app) as app_server:
+                    payload = json.dumps(
+                        {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": stream}
+                    ).encode("utf-8")
+                    for encoding in ("latin-1", "utf-8"):
+                        before = len(
+                            [
+                                item
+                                for item in store.records.replay(scenario)
+                                if item.request_type is RequestType.INFERENCE
+                            ]
+                        )
+                        reader, writer = await asyncio.open_connection(app_server.host, app_server.port)
+                        raw_request = (
+                            b"POST /v1/chat/completions HTTP/1.1\r\n"
+                            b"Host: localhost\r\n"
+                            b"Authorization: Bearer " + TOKEN.encode("ascii") + b"\r\n"
+                            b"Content-Type: application/json\r\n"
+                            b"x-reef-scenario: " + scenario.encode(encoding) + b"\r\n"
+                            b"x-reef-tag-user: " + jose.encode(encoding) + b"\r\n"
+                            b"x-reef-parent: " + jose.encode(encoding) + b"\r\n"
+                            b"Content-Length: " + str(len(payload)).encode("ascii") + b"\r\n"
+                            b"Connection: close\r\n\r\n" + payload
+                        )
+                        writer.write(raw_request)
+                        await writer.drain()
+                        reply = await reader.read()
+                        writer.close()
+                        await writer.wait_closed()
+                        assert reply.startswith(b"HTTP/1.1 200 OK"), reply[:200]
+                        if stream:
+                            assert b"data: [DONE]" in reply and b"agent_record_id" in reply
+                        after = tuple(
+                            item
+                            for item in store.records.replay(scenario)
+                            if item.request_type is RequestType.INFERENCE
+                        )
+                        assert len(after) == before + 1
+                        metadata = after[-1].payload["metadata"]
+                        assert metadata["tags"] == {"user": jose}
+                        assert metadata["parent"] == jose
+        finally:
+            storage.close()
+            coordination.close()
+
+    asyncio.run(run())

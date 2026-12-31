@@ -258,6 +258,23 @@ def test_the_calls_of_a_runs_session_are_record_items_that_the_scenario_never_re
         )
 
 
+def test_run_call_store_falls_back_for_unencodable_bodies(item_records):
+    data = item_records.data
+    session = RunCallStore(data, "acme", "math", "generation", "r2", "s1", artifact_id="a1")
+    payload = {
+        "messages": [{"role": "user", "content": "hi\ud83d"}],
+        "response": {"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok\ud83d"}}]},
+    }
+    session.append(CallSummary(0, "/v1/chat/completions", 200, 10.0, 0.5), payload)
+    stored = data.read("acme", session.item_id(0))
+    assert stored is not None and stored.content is not None
+    raw_record = stored.content["payload"]["raw_record"]
+    assert raw_record["encoding"] == "ascii_json"
+    assert r"\ud83d" in raw_record["request_json"]
+    assert r"\ud83d" in raw_record["response_json"]
+    assert stored.content["payload"]["response"] == {}
+
+
 def test_a_session_of_a_run_reads_as_one_trajectory_for_each_conversation(item_records):
     data = item_records.data
     session = RunCallStore(data, "acme", "math", "generation", "r1", "s1")

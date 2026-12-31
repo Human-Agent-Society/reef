@@ -115,3 +115,25 @@ def test_the_calls_of_an_evaluation_read_the_scenarios_generation_once_and_again
         assert reads == ["t", "t", "s", "s"]
     finally:
         dispatcher.close()
+
+
+def test_add_evaluation_call_stores_fallback_for_unencodable_body(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    try:
+        dispatcher.lifecycle.registry.get_or_create("s")
+        bad = EvaluationCall(
+            evaluation_call(0).summary,
+            {"messages": [{"role": "user", "content": "hi\ud83d"}]},
+            {"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok\ud83d"}}]},
+        )
+        dispatcher.lifecycle.candidates.add_evaluation_call("s", "e1", "a1", bad)
+        data = dispatcher.data.store
+        [stored] = data.query("s", ItemFilter(kind="record"))
+        assert stored.content is not None
+        raw_record = stored.content["payload"]["raw_record"]
+        assert raw_record["encoding"] == "ascii_json"
+        assert r"\ud83d" in raw_record["request_json"]
+        assert r"\ud83d" in raw_record["response_json"]
+        assert stored.content["payload"]["response"] == {}
+    finally:
+        dispatcher.close()

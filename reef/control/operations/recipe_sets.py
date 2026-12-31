@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import uuid
 from collections.abc import Mapping, Sequence
@@ -20,18 +21,23 @@ from reef.control.recipe.rounds.models import SetPlan, fingerprint_of
 from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.core.errors import MissingResourceError
 from reef.core.http.auth import RoundCredential
+from reef.core.records_types import UNENCODABLE_RECORD_ERRORS, safe_reason
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import TeacherRequest
+from reef.core.values import check_finite_numbers
 from reef.protocol.base import JsonValue, canonical_json, require_text
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import TrajectorySample
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.report_context import ReportContext, report_score
+from reef.storage.data.item_kinds import json_digest
 from reef.storage.data.items import NewItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import RECIPE_ROUND_SOURCE_KEY_PREFIX, StoredSet, check_set_attributes
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.records import RecordStore
+
+logger = logging.getLogger(__name__)
 
 #: The most records that one ``register_set`` names.
 MAX_SET_RECORDS = 1000
@@ -410,28 +416,6 @@ def set_records(listed: JsonValue) -> tuple[list[str], dict[str, RecordChoice]]:
     return record_ids, chosen
 
 
-def called_trajectory(
-    available: Mapping[str, AgentRecord], report: AgentRecord, calls: tuple[str, ...]
-) -> Mapping[str, Any] | None:
-    """The one trajectory of ``calls`` that ``report``, a report of ``scenario``, gives: the calls in this order, each
-    reply of which trains, with the report's score as the reward, or no reward without one. Its metadata is that of a
-    scored rollout's sample, with ``calls`` as its ``references``. None when the
-    scenario no longer keeps each call; ``ValueError`` for a record that is no call, and for calls with different
-    tools."""
-    if not all(call in available for call in calls):
-        return None
-    inferences = tuple(available[call] for call in calls)
-    for record in inferences:
-        if record.request_type is not RequestType.INFERENCE:
-            raise ValueError(f"record {record.agent_record_id!r} is no call: a record's calls are inference records")
-    if len({canonical_json(record.payload.get("tools") or None) for record in inferences}) > 1:
-        # A trajectory has one list of tools, with which the trainer renders each reply.
-        raise ValueError(
-            f"the calls of record {report.agent_record_id!r} have different tools: one sample has one list"
-        )
-    return reported_trajectory(report, inferences)
-
-
 def reported_trajectory(report: AgentRecord, inferences: tuple[AgentRecord, ...]) -> Mapping[str, Any]:
     """The trajectory of the calls ``inferences`` with the score of ``report`` as its reward, or no reward without one,
     and the report's feedback, ID and task, and the calls' IDs as ``references``, in its metadata."""
@@ -462,11 +446,22 @@ def set_trajectories(
     return trajectories, skipped
 
 
+def valid_trajectory(trajectory: Mapping[str, Any]) -> bool:
+    """Whether ``trajectory`` satisfies the data store's trajectory checks and strict UTF-8 JSON encoding."""
+    try:
+        check_finite_numbers(trajectory, "trajectory")
+        TrajectorySample(trajectory)
+        json_digest(trajectory)
+    except UNENCODABLE_RECORD_ERRORS:
+        return False
+    return True
+
+
 def group_trajectories(
     dispatcher: Dispatcher, scenario: str, group: Sequence[str], chosen: Mapping[str, RecordChoice]
 ) -> tuple[list[tuple[str, Mapping[str, Any], str | None]], list[str]]:
     """``set_trajectories`` for the records ``group``, in their order. It reads without the scenario's lock, so
-    that new records do not wait for it."""
+    that new records do not wait for it. A record whose trajectory cannot be built or stored is skipped."""
     trajectories: list[tuple[str, Mapping[str, Any], str | None]] = []
     skipped: list[str] = []
     with dispatcher.lifecycle.access.locked(scenario) as current:
@@ -481,23 +476,52 @@ def group_trajectories(
         choice = chosen.get(record_id, RecordChoice())
         given: list[Mapping[str, Any]] = []
         if choice.calls is not None:
-            called = called_trajectory(available, record, choice.calls)
-            if called is not None:
-                given.append(called)
+            if all(call in available for call in choice.calls):
+                inferences = tuple(available[call] for call in choice.calls)
+                for call_record in inferences:
+                    if call_record.request_type is not RequestType.INFERENCE:
+                        raise ValueError(
+                            f"record {call_record.agent_record_id!r} is no call: a record's calls are inference records"
+                        )
+                if len({canonical_json(call_record.payload.get("tools") or None) for call_record in inferences}) > 1:
+                    # A trajectory has one list of tools, with which the trainer renders each reply.
+                    raise ValueError(
+                        f"the calls of record {record.agent_record_id!r} have different tools: one sample has one list"
+                    )
+                try:
+                    built = choice.applied(reported_trajectory(record, inferences))
+                    if valid_trajectory(built):
+                        given.append(built)
+                    else:
+                        logger.warning("skipping record %s in %s: trajectory cannot be stored", record_id, scenario)
+                except UNENCODABLE_RECORD_ERRORS as exc:
+                    logger.warning("skipping record %s in %s: %s", record_id, scenario, safe_reason(exc))
         # A call of the record that is gone leaves the record without a trajectory, rather than with a part of one.
         elif all(calls and all(call in available for call in calls) for calls in paths[record_id]):
-            for calls in paths[record_id]:
-                inferences = tuple(available[call] for call in calls)
-                if record.request_type is RequestType.REPORT:
-                    given.append(reported_trajectory(record, inferences))
-                    continue
-                sample = make_trajectory(inferences, None)
-                given.append(sample.with_training(rollout_created_at=inferences[-1].created_at).trajectory)
+            try:
+                built_list: list[Mapping[str, Any]] = []
+                for calls in paths[record_id]:
+                    inferences = tuple(available[call] for call in calls)
+                    if record.request_type is RequestType.REPORT:
+                        candidate = choice.applied(reported_trajectory(record, inferences))
+                    else:
+                        sample = make_trajectory(inferences, None)
+                        candidate = choice.applied(
+                            sample.with_training(rollout_created_at=inferences[-1].created_at).trajectory
+                        )
+                    if not valid_trajectory(candidate):
+                        logger.warning("skipping record %s in %s: trajectory cannot be stored", record_id, scenario)
+                        built_list = []
+                        break
+                    built_list.append(candidate)
+                given.extend(built_list)
+            except UNENCODABLE_RECORD_ERRORS as exc:
+                logger.warning("skipping record %s in %s: %s", record_id, scenario, safe_reason(exc))
         if not given:
             skipped.append(record_id)
             continue
         for index, trajectory in enumerate(given):
-            trajectories.append((f"{record_id}.{index}", choice.applied(trajectory), choice.group))
+            trajectories.append((f"{record_id}.{index}", trajectory, choice.group))
     return trajectories, skipped
 
 
