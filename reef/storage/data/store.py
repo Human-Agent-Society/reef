@@ -267,8 +267,8 @@ class DataStore(ABC):
         *,
         expected_revisions: Mapping[str, int] | None = None,
     ) -> tuple[StoredItem, ...]:
-        """Apply ``patch`` to the metadata of ``item_ids`` in one transaction, incrementing each item's
-        ``metadata_revision`` by 1.
+        """Apply ``patch`` to the metadata of ``item_ids`` in one transaction. Each item whose encoded metadata changes
+        has its ``metadata_revision`` incremented by 1; a no-op update preserves it.
 
         ``expected_revisions`` is None, or a mapping from item IDs in ``item_ids`` to their expected positive integer
         ``metadata_revision`` (RFC #3475), validated by ``check_expected_revisions``. With it, the store checks each
@@ -284,8 +284,9 @@ class DataStore(ABC):
         *,
         expected_revisions: Mapping[str, int] | None = None,
     ) -> tuple[StoredItem, ...]:
-        """Apply ``changes`` to the lists of the metadata of the items ``item_ids`` of ``owner``, in one transaction,
-        incrementing each item's ``metadata_revision`` by 1.
+        """Apply ``changes`` to the lists of the metadata of the items ``item_ids`` of ``owner``, in one transaction.
+        Each item whose encoded metadata changes has its ``metadata_revision`` incremented by 1; a no-op update
+        preserves it.
 
         An update with a patch replaces a whole list, so a caller that adds one value to it would lose a value that
         another caller adds meanwhile. This call reads each list and writes it in the transaction.

@@ -4037,6 +4037,67 @@ def test_item_metadata_revision_advances_on_changes_and_guards_updates(store, tm
             store.update("acme", ["t1"], {"note": "bad"}, expected_revisions=bad)
 
 
+def test_restore_returns_locked_reread_metadata_revision(store, monkeypatch):
+    store.create("acme", [trajectory("t1", note="same")])
+    assert store.delete("acme", "t1")
+    original_deleted_rows = store.deleted_items.deleted_rows
+    lock_calls: list[bool] = []
+
+    def deleted_rows_with_concurrent_revision_bump(connection, owner, item_ids, *, lock=False):
+        lock_calls.append(lock)
+        if lock:
+            deleted = store.deleted_table
+            connection.execute(
+                sqlalchemy.update(deleted)
+                .where(deleted.c.owner == owner, deleted.c.item_id == "t1")
+                .values(metadata_revision=3)
+            )
+        return original_deleted_rows(connection, owner, item_ids, lock=lock)
+
+    monkeypatch.setattr(store.deleted_items, "deleted_rows", deleted_rows_with_concurrent_revision_bump)
+    (restored,) = store.deleted_items.restore("acme", ["t1"])
+    monkeypatch.undo()
+    assert lock_calls == [False, True]
+    assert restored.metadata_revision == 3
+    assert store.read("acme", "t1").metadata_revision == 3
+    (updated,) = store.update("acme", ["t1"], {"note": "after"}, expected_revisions={"t1": restored.metadata_revision})
+    assert updated.metadata_revision == 4
+
+
+def test_replace_task_returns_metadata_and_revision_from_locked_reread(store, tmp_path, monkeypatch):
+    first, second = tmp_path / "first" / "fix-bug", tmp_path / "second" / "fix-bug"
+    for directory, text in ((first, "Fix the bug.\n"), (second, "Fix the bug in parse.\n")):
+        directory.mkdir(parents=True)
+        (directory / "instruction.md").write_text(text)
+    (created,) = store.create(
+        "acme", [NewItem("fix-bug", first, {"kind": "task", "note": "v1", "scenarios": {"coding": "train"}})]
+    )
+    patched_metadata = {**created.metadata, "note": "v2"}
+    original_rows = store.rows
+    lock_calls: list[bool] = []
+
+    def rows_with_concurrent_note_patch(connection, owner, item_ids, *, lock=False, content=True):
+        lock_calls.append(lock)
+        if lock:
+            items = store.items_table
+            connection.execute(
+                sqlalchemy.update(items)
+                .where(items.c.owner == owner, items.c.item_id == "fix-bug")
+                .values(metadata_json=canonical_json(patched_metadata), metadata_revision=2)
+            )
+        return original_rows(connection, owner, item_ids, lock=lock, content=content)
+
+    monkeypatch.setattr(store, "rows", rows_with_concurrent_note_patch)
+    replaced = store.replace_task("acme", "fix-bug", second)
+    monkeypatch.undo()
+    assert lock_calls == [False, True]
+    assert replaced.metadata["note"] == "v2"
+    assert replaced.metadata_revision == 2
+    current = store.read("acme", "fix-bug")
+    assert current.metadata["note"] == "v2"
+    assert current.metadata_revision == 2
+
+
 def test_a_store_upgrades_data_preconditions_from_version_12(open_durable_store, tmp_path):
     with closing(open_durable_store()) as store:
         store.create("acme", [benchmark_task(tmp_path, "add", "math"), benchmark_task(tmp_path, "gone", "math")])

@@ -612,14 +612,17 @@ class ItemWrites:
             metadata = json.loads(row["metadata_json"])
             # The locks order this write with the other writes of the item's scenarios, as an update does.
             self.item_uses.lock_uses(connection, owner, [metadata])
-            row = self.database.rows(connection, owner, [item_id], lock=True, content=False)[item_id]
+            locked = self.database.rows(connection, owner, [item_id], lock=True, content=False).get(item_id)
+            if locked is None:
+                raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
+            metadata = json.loads(locked["metadata_json"])
             stored = StoredItem(
-                row["sequence"],
+                locked["sequence"],
                 owner,
                 item_id,
                 metadata,
-                row["digest"],
-                metadata_revision=int(row["metadata_revision"]),
+                locked["digest"],
+                metadata_revision=int(locked["metadata_revision"]),
             )
             digest = replaced_task_digest(owner, stored, files, self.database.task_files)
             if digest == stored.digest:

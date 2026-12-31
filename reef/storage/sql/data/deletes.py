@@ -7,7 +7,8 @@ import time
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 
-from sqlalchemy import Float, bindparam, delete, exists, insert, literal, select, update
+from sqlalchemy import Float, Text, any_, bindparam, delete, exists, insert, literal, select, update
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import Connection, RowMapping
 
 from reef.core.work.data import MAX_QUERY_LIMIT, ItemKind, check_owner
@@ -216,11 +217,26 @@ class ItemDeletes(DeletedItems):
             self.call_totals.add_call_totals(connection, owner, counted, sign=-1)
         return kept
 
-    def deleted_rows(self, connection: Connection, owner: str, item_ids: Sequence[str]) -> dict[str, RowMapping]:
-        """The rows of ``data_deleted_item`` of ``item_ids`` by item ID."""
+    def deleted_rows(
+        self, connection: Connection, owner: str, item_ids: Sequence[str], *, lock: bool = False
+    ) -> dict[str, RowMapping]:
+        """The rows of ``data_deleted_item`` of ``item_ids`` by item ID. With ``lock``, the transaction holds them
+        until it ends, in item ID order, so that two transactions that lock the same rows do not deadlock."""
         deleted = self.database.deleted_table
+        unique_ids = list(dict.fromkeys(item_ids))
+        if lock and connection.dialect.name != "sqlite":
+            statement = (
+                select(deleted)
+                .where(
+                    deleted.c.owner == owner,
+                    deleted.c.item_id == any_(bindparam("lock_deleted_ids", type_=ARRAY(Text), value=unique_ids)),
+                )
+                .order_by(deleted.c.item_id)
+                .with_for_update()
+            )
+            return {row["item_id"]: row for row in connection.execute(statement).mappings()}
         found: dict[str, RowMapping] = {}
-        for batch in batches(list(dict.fromkeys(item_ids))):
+        for batch in batches(unique_ids):
             statement = select(deleted).where(deleted.c.owner == owner, deleted.c.item_id.in_(batch))
             found.update({row["item_id"]: row for row in connection.execute(statement).mappings()})
         return found
@@ -277,10 +293,11 @@ class ItemDeletes(DeletedItems):
             metadata = {item_id: json.loads(rows[item_id]["metadata_json"]) for item_id in wanted}
             holds = self.item_uses.lock_uses(connection, owner, metadata.values())
             # The archive of a scenario rewrites the metadata of deleted items under the scenario's lock.
-            if {
-                item_id: json.loads(row["metadata_json"])
-                for item_id, row in self.deleted_rows(connection, owner, wanted).items()
-            } != metadata:
+            locked_rows = self.deleted_rows(connection, owner, wanted, lock=True)
+            if (
+                set(locked_rows) != set(wanted)
+                or {item_id: json.loads(row["metadata_json"]) for item_id, row in locked_rows.items()} != metadata
+            ):
                 raise ItemConflictError("a deleted item changed while it was being restored; try again")
             taken = [
                 item_id
@@ -296,13 +313,13 @@ class ItemDeletes(DeletedItems):
                     insert(items).from_select(names, select(*(deleted.c[name] for name in names)).where(*chosen))
                 )
                 connection.execute(delete(deleted).where(*chosen))
-            restored = {item_id: (int(rows[item_id]["sequence"]), metadata[item_id]) for item_id in wanted}
+            restored = {item_id: (int(locked_rows[item_id]["sequence"]), metadata[item_id]) for item_id in wanted}
             self.item_uses.write_uses(connection, owner, restored, holds)
             self.item_sets.insert_sets(connection, owner, restored)
             records = [(sequence, value) for sequence, value in restored.values() if value["kind"] == "record"]
             counted = self.call_totals.counted_metadata(connection, records)
             self.call_totals.add_call_totals(connection, owner, counted)
-        return tuple(deleted_item(rows[item_id]).item for item_id in wanted)
+        return tuple(deleted_item(locked_rows[item_id]).item for item_id in wanted)
 
     def purge(self, owner: str, item_id: str) -> bool:
         check_owner(owner)

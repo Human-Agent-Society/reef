@@ -346,7 +346,8 @@ Changes the metadata of items with a JSON merge patch (RFC 7386), for all items 
        The owner.
 
    ``items`` : list
-       The changed items, without content. Each item includes its incremented ``metadata_revision``.
+       The changed items, without content. Each item whose metadata changed includes its incremented
+       ``metadata_revision``. A no-op update preserves it.
 
    ``synced`` : boolean
        Whether every sync ended. False when one is still pending.
@@ -419,7 +420,7 @@ keep both changes.
 
    ``expected_revisions`` : object : none
        Optional map from item IDs in ``ids`` to their expected positive integer ``metadata_revision``, checked
-       atomically as in `Change metadata`_.
+       atomically as in `Change item metadata`_.
 
 **Response:** 200:
 
@@ -429,7 +430,8 @@ keep both changes.
        The owner.
 
    ``items`` : list
-       The items, without content. Each item includes its incremented ``metadata_revision``.
+       The items, without content. Each item whose metadata changed includes its incremented ``metadata_revision``.
+       A no-op update preserves it.
 
    ``synced`` : boolean
        Whether every sync ended. False when one is still pending.
