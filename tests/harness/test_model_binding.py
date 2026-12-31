@@ -728,6 +728,8 @@ def test_recorded_binding_keeps_model_metadata() -> None:
 
 
 def test_recorded_binding_stops_new_calls_after_scope_closes() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
     from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
     from reef.train.harness_backend.calls import JobCalls, RecordedBinding
 
@@ -754,9 +756,9 @@ def test_recorded_binding_stops_new_calls_after_scope_closes() -> None:
     chat_record: list[dict] = []
     chat_inner = CancellingBinding(scope)
     chat_calls = JobCalls(chat_record)
-    chat_recorded = RecordedBinding(chat_inner, chat_calls)
     token = CURRENT_PROCESS_SCOPE.set(scope)
     try:
+        chat_recorded = RecordedBinding(chat_inner, chat_calls)
         # An in-flight call finishes normally when the scope stops during it.
         assert chat_recorded.chat([{"role": "user", "content": "one"}]) == "first-reply"
         with pytest.raises(RuntimeError, match="the job was stopped"):
@@ -765,6 +767,11 @@ def test_recorded_binding_stops_new_calls_after_scope_closes() -> None:
             chat_recorded.complete({"prompt": "two"})
     finally:
         CURRENT_PROCESS_SCOPE.reset(token)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with pytest.raises(RuntimeError, match="the job was stopped"):
+            pool.submit(chat_recorded.chat, [{"role": "user", "content": "thread"}]).result()
+        with pytest.raises(RuntimeError, match="the job was stopped"):
+            pool.submit(chat_recorded.complete, {"prompt": "thread"}).result()
     assert chat_inner.chat_calls == 1
     assert chat_inner.complete_calls == 0
     assert len(chat_record) == 1
@@ -773,14 +780,16 @@ def test_recorded_binding_stops_new_calls_after_scope_closes() -> None:
     complete_scope = ProcessScope()
     complete_record: list[dict] = []
     complete_inner = CancellingBinding(complete_scope)
-    complete_recorded = RecordedBinding(complete_inner, JobCalls(complete_record))
     token = CURRENT_PROCESS_SCOPE.set(complete_scope)
     try:
+        complete_recorded = RecordedBinding(complete_inner, JobCalls(complete_record))
         assert complete_recorded.complete({"prompt": "one"}) == {"ok": True}
         with pytest.raises(RuntimeError, match="the job was stopped"):
             complete_recorded.complete({"prompt": "two"})
     finally:
         CURRENT_PROCESS_SCOPE.reset(token)
+    with ThreadPoolExecutor(max_workers=1) as pool, pytest.raises(RuntimeError, match="the job was stopped"):
+        pool.submit(complete_recorded.complete, {"prompt": "thread"}).result()
     assert complete_inner.complete_calls == 1
     assert len(complete_record) == 1
 
