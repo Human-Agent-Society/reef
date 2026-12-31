@@ -1,6 +1,8 @@
 """Backend-independent inference pause, recovery and termination contracts."""
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from reef.inference.engines.recovery import InferenceControl, InferenceEngineGroup
 
@@ -182,3 +184,27 @@ def test_recovery_skips_redundant_pause_only_when_confirmed_and_none_replaced(co
     assert controller.recover() == 0
     assert events == ["recover_engines", "pause_engines"]
     assert controller.pause_confirmed
+
+
+# Fixes: 830c203ab
+@given(st.lists(st.tuples(st.integers(0, 8), st.booleans()), min_size=1, max_size=12))
+def test_paused_recovery_cannot_reuse_confirmation_after_a_missing_slot(attempts):
+    events = []
+    engines = MemoryEngines(events)
+    engines.record_slot_checks = True
+    controller = InferenceControl(engines)
+    controller.pause()
+    confirmed = True
+    for replaced, missing in attempts:
+        events.clear()
+        engines.dead_engines = replaced
+        engines.failure = "require_live_slots" if missing else None
+        if missing:
+            with pytest.raises(RuntimeError, match="require_live_slots"):
+                controller.recover()
+        else:
+            assert controller.recover() == replaced
+        pauses = ["pause_engines"] if replaced or not confirmed else []
+        assert events == ["recover_engines", *pauses, "require_live_slots"]
+        confirmed = not missing
+        assert controller.paused and controller.pause_confirmed == confirmed

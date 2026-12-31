@@ -84,5 +84,5 @@ def test_required_module_cannot_be_missing_shadowed_or_partially_skipped(outcome
         if outcomes and all(status == "pass" for status in outcomes):
             history.check_required_modules(report, modules)
         else:
-            with pytest.raises(ValueError, match="tests.test_sdk"):
+            with pytest.raises(ValueError, match=r"tests\.test_sdk"):
                 history.check_required_modules(report, modules)

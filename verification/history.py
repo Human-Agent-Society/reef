@@ -91,7 +91,7 @@ def test_changes(ref: str) -> dict[str, set[str]]:
     return names
 
 
-BASELINE = "a0a9c5d977a7e0640076b700ce0c6a82fe64feaa"
+BASELINE = "830c203ab429d891e127ab0a6b916b786534c2aa"
 
 
 def linked_properties() -> dict[str, list[str]]:
@@ -176,9 +176,11 @@ def invariant_nodes() -> list[str]:
     result = []
     for path in sorted(Path("tests").rglob("test_*.py")):
         if path.stem.endswith(("_invariants", "_proofs")) and "data" not in path.parts:
-            for test in ast.parse(path.read_text(encoding="utf-8")).body:
-                if isinstance(test, ast.FunctionDef | ast.AsyncFunctionDef) and test.name.startswith("test_"):
-                    result.append(f"{path}::{test.name}")
+            result.extend(
+                f"{path}::{test.name}"
+                for test in ast.parse(path.read_text(encoding="utf-8")).body
+                if isinstance(test, ast.FunctionDef | ast.AsyncFunctionDef) and test.name.startswith("test_")
+            )
     if not result:
         raise ValueError("No invariant checks found")
     return result
