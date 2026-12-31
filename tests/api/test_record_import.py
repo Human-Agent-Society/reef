@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.inference import wait_for_inference
 from tests.support.record_import import dispatcher_for, imported, inference_payload
 from tests.support.runtime_stubs import RecordedJob, RecordingComponent, StubInferenceRuntime
@@ -159,7 +163,17 @@ def test_import_admission_authentication_and_scenario_isolation(tmp_path):
         dispatcher.close()
 
 
-def test_batch_admission_is_atomic_and_ordered(tmp_path):
+# Fixes: ce4735ac8
+@settings(max_examples=5, deadline=None)
+@given(st.integers(0, 8), st.integers(0, 8))
+@example(1, 0)
+@example(0, 1)
+def test_batch_admission_is_atomic_and_ordered(before, after):
+    with TemporaryDirectory() as root:
+        check_atomic_batch(Path(root), before, after)
+
+
+def check_atomic_batch(tmp_path, before, after):
     batches: list[RecordedJob] = []
     dispatcher = dispatcher_for(tmp_path, live=trained_live(batches))
 
@@ -186,7 +200,19 @@ def test_batch_admission_is_atomic_and_ordered(tmp_path):
                 assert response.status == 400, await response.text()
             # A scenario that trains weights refuses an image.
             image = imported_image()
-            for path, body in (("/reef/records", image), (endpoint, {"records": [imported("text"), image]})):
+            for path, body in (
+                ("/reef/records", image),
+                (
+                    endpoint,
+                    {
+                        "records": [
+                            *[imported(f"before-{i}") for i in range(before)],
+                            image,
+                            *[imported(f"after-{i}") for i in range(after)],
+                        ]
+                    },
+                ),
+            ):
                 response = await client.post(path, headers=HEADERS, json=body)
                 assert response.status == 400, path
                 assert "record 'image' holds an image" in await response.text()

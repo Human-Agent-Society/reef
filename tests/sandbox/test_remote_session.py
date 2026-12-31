@@ -11,8 +11,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.local_session import LocalSession
 
 from reef.execution.sandbox import remote
@@ -209,6 +213,30 @@ def test_a_tree_goes_in_and_an_untrusted_one_comes_back(tmp_path: Path, session:
         session.read_tree(str(place), copy, max_bytes=100_000, max_files=10)
 
 
+# Fixes: b4881694c
+@settings(deadline=None, max_examples=12)
+@given(
+    st.sampled_from([0o022, 0o027, 0o077]),
+    st.lists(st.sampled_from([0o600, 0o640, 0o644, 0o700, 0o750, 0o755]), min_size=1, max_size=6),
+)
+@example(0o077, [0o755, 0o600])
+def test_copying_a_task_keeps_its_file_modes_under_the_session_mask(mask, modes):
+    class MaskedSession(LocalSession):
+        def execute(self, command, *, env, timeout):
+            return super().execute(f"umask {mask:o}; {command}", env=env, timeout=timeout)
+
+    with TemporaryDirectory() as directory, closing(MaskedSession(Path(directory))) as local:
+        source = Path(directory) / "source"
+        source.mkdir()
+        for index, mode in enumerate(modes):
+            path = source / str(index)
+            path.write_bytes(b"task")
+            path.chmod(mode)
+        target = Path(directory) / "task"
+        local.write_tree(source, str(target))
+        assert [(target / str(i)).stat().st_mode & 0o777 for i in range(len(modes))] == modes
+
+
 def test_a_tree_over_a_limit_is_refused_without_reading_on(tmp_path: Path, monkeypatch, session: LocalSession) -> None:
     place = tmp_path / "tree"
     place.mkdir()
@@ -303,7 +331,13 @@ def test_a_session_closes_while_its_tunnel_starts_and_keeps_no_tunnel(monkeypatc
         assert go_on.wait(10)
 
     monkeypatch.setattr(TunnelPump, "start", start)
-    monkeypatch.setattr(TunnelPump, "stop", lambda pump: stopped.append(pump))
+    original_stop = TunnelPump.stop
+
+    def stop(pump):
+        stopped.append(pump)
+        original_stop(pump)
+
+    monkeypatch.setattr(TunnelPump, "stop", stop)
     monkeypatch.setattr(session, "start", lambda command, as_root: None)
     with ThreadPoolExecutor(1) as pool:
         forward = pool.submit(session.forward, 80, 21080)
@@ -338,3 +372,20 @@ def test_the_url_of_a_target_with_characters_no_request_line_holds_is_encoded(
     session.forward_to(Injected(), port, tunnel_port)
     assert ask("127.0.0.1", port, "GET", "/")[0] == 200
     assert [seen[1] for seen in service.seen] == ["/a%20b%0D%0AX:%20%C3%A9"]
+
+
+# Fixes: c8a361d37
+@given(st.booleans(), st.integers(1, 4))
+def test_a_pump_creates_its_coroutine_only_if_its_thread_starts(started, stops):
+    with patch.object(TunnelPump, "main", autospec=True) as main:
+        main.side_effect = lambda pump: pump.ready.set()
+        pump = TunnelPump("http://relay.invalid", "local", LoopbackPort(8000))
+        try:
+            main.assert_not_called()
+            if started:
+                pump.start(timeout=5)
+        finally:
+            for _ in range(stops):
+                pump.stop()
+        assert main.call_count == main.await_count == int(started)
+        assert pump.loop.is_closed() and not pump.thread.is_alive()

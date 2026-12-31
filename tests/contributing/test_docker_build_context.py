@@ -13,6 +13,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 #: A pattern of a ``.dockerignore`` file that Docker compiled, and whether it excludes its matches.
@@ -141,3 +143,11 @@ def test_the_context_leaves_out_only_these_tracked_paths() -> None:
     tracked = [path for path in listed.stdout.decode(encoding="utf-8").split("\0") if path]
     assert tracked, "the checkout lists no tracked file"
     assert {path.split("/")[0] for path in tracked if not in_context(CONTEXT, path)} <= UNSENT_TRACKED
+
+
+# Fixes: a3fabe02d
+@given(st.lists(st.from_regex("[a-z][a-z0-9_]{0,9}", fullmatch=True), max_size=8))
+def test_nested_runtime_files_are_excluded_without_hiding_source(parts):
+    for leaf in (".reef/run/runtime.yaml", ".reef/records.sqlite3", ".env"):
+        assert not in_context(CONTEXT, "/".join([*parts, leaf]))
+    assert in_context(CONTEXT, "/".join(["reef", *parts, "module.py"]))

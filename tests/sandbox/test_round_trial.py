@@ -6,8 +6,11 @@ import json
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.round_trials import trial_result
 
 from reef.core.recipe_rounds.manifest import RecipeManifest, read_recipe_manifest
@@ -210,3 +213,24 @@ def test_a_harbor_that_cannot_start_is_a_round_trial_error(tmp_path):
     task, manifest = round_task(tmp_path)
     with pytest.raises(RoundTrialError, match="Harbor did not start"):
         run_round(tmp_path, str(tmp_path / "no-harbor"), task, manifest)
+
+
+# Fixes: f4017b050
+@pytest.mark.unit
+@settings(max_examples=15, deadline=None)
+@given(st.integers(1, 125), st.lists(st.text("abc xyz", min_size=1, max_size=15), max_size=8))
+def test_exit_diagnostic_preserves_the_last_nonblank_script_line(code, lines):
+    from reef.execution.sandbox.round_trial import read_round_trial
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        _, manifest = round_task(root, tests=False)
+        trial = root / "jobs/job/trial"
+        (trial / "agent").mkdir(parents=True)
+        (trial / "agent/exit-code.txt").write_text(f"{code}\n")
+        (trial / "agent/oracle.txt").write_text("\n".join([*lines, "  ", ""]))
+        (trial / "result.json").write_text(
+            trial_result(error=f"Oracle solution exited with code {code}", error_type="NonZeroAgentExitCodeError")
+        )
+        last = next((line.strip() for line in reversed(lines) if line.strip()), "no output")
+        assert read_round_trial(root / "jobs", manifest, runs_tests=False).src_error == f"src exited {code}: {last}"
