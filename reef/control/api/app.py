@@ -22,6 +22,7 @@ from reef.control.api.routes import register_routes
 from reef.control.api.routes.harness import register_harness_routes
 from reef.control.api.routes.records import register_record_routes
 from reef.control.dispatcher import Dispatcher
+from reef.control.dispatcher_lifecycle import DispatcherLifecycle
 from reef.control.evaluations.admission import EvaluationAdmission
 from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.control.evaluations.automatic import NewArtifacts
@@ -39,6 +40,7 @@ from reef.harness.adapters import adapter_stream_rewrites
 from reef.inference.api.app import deployment_replica
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy
+from reef.inference.api.row_selection import StartingScenarioListener
 from reef.inference.api.startup_status import KnownScenarios
 from reef.inference.contracts import InferenceHandler
 from reef.inference.named_models import NamedModels
@@ -444,6 +446,16 @@ def assemble_evaluations(
     return ArtifactEvaluations(admission, dispatcher.settings, new_artifacts)
 
 
+class PreloadPriorityListener(StartingScenarioListener):
+    """Forward starting model requests to an embedded control dispatcher's preload queue."""
+
+    def __init__(self, lifecycle: DispatcherLifecycle) -> None:
+        self.lifecycle = lifecycle
+
+    def scenario_starting(self, scenario: str) -> None:
+        self.lifecycle.prioritize_preload(scenario)
+
+
 def create_app(
     dispatcher: Dispatcher,
     *,
@@ -555,6 +567,9 @@ def create_app(
                 connection_limit=inference_connection_limit,
                 scenarios=DirectoryScenarios(dispatcher.scenarios),
                 named_models=named_models,
+                on_starting=(
+                    PreloadPriorityListener(dispatcher.lifecycle) if dispatcher.services.runs_control else None
+                ),
             )
         else:
             replica = None

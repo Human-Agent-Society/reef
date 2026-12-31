@@ -671,11 +671,11 @@ def test_a_delete_ends_while_git_runs_in_the_clone(
     tmp_path: Path, fake_git_lfs: None, command: str, delete: str
 ) -> None:
     remote, cache = tmp_path / "artifacts.git", tmp_path / "cache"
-    # Another process made the head, so the first read of it here runs a fetch.
+    # Open the clone before the head exists so reading the head runs git fetch against remote.origin.uploadpack.
     writer = GitLFSRepositoryBackend("demo", remote, work_dir=tmp_path / "writer", cache_dir=cache)
-    head = writer.register(root_tree(tmp_path / "root", {"rules.md": "old\n"}), metadata={})
     factory = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "work", cache_dir=cache)
     backend = factory("demo")
+    head = writer.register(root_tree(tmp_path / "root", {"rules.md": "old\n"}), metadata={})
     trained = root_tree(tmp_path / "trained", {"rules.md": "new\n"})
     clone = tmp_path / "work" / encoded_scenario("demo") / "repository"
     setting, service = ("uploadpack", "upload-pack") if command == "fetch" else ("receivepack", "receive-pack")
@@ -2280,6 +2280,16 @@ class GitCommands:
     def named(self, name: str) -> list[tuple[str, ...]]:
         return [command for command in self.commands if command[0] == name]
 
+    def ref_reads(self, repository: Path) -> list[tuple[str, ...]]:
+        return [
+            command
+            for command in self.commands
+            if len(command) >= 3
+            and command[0] == "--git-dir"
+            and command[1] == str(repository)
+            and command[2] == "for-each-ref"
+        ]
+
 
 def two_components(first: str, second: str) -> dict[str, object]:
     """The storage metadata of a snapshot of the components ``weights`` and ``harness`` with these artifact IDs."""
@@ -2304,7 +2314,8 @@ def test_a_publication_reads_all_refs_once_and_moves_them_in_one_push(
     root = control.register(
         root_tree(tmp_path / "root", {"weights/w.txt": "0", "harness/h.txt": "0"}), metadata=two_components("w0", "h0")
     )
-    assert len(commands.named("ls-remote")) == len(commands.named("push")) == 1
+    assert len(commands.ref_reads(remote)) == len(commands.named("push")) == 1
+    assert commands.named("ls-remote") == []
 
     for name in ("w", "h"):
         training.contents.store(f"job:{name}", root_tree(tmp_path / name, {f"{name}.txt": "1"}).local_path or tmp_path)
@@ -2316,7 +2327,8 @@ def test_a_publication_reads_all_refs_once_and_moves_them_in_one_push(
         advance_head=False,
     )
     # The head, two contents and two bindings in one read; two commits in one fetch; three refs in one push.
-    assert len(commands.named("ls-remote")) == len(commands.named("fetch")) == len(commands.named("push")) == 1
+    assert len(commands.ref_reads(remote)) == len(commands.named("fetch")) == len(commands.named("push")) == 1
+    assert commands.named("ls-remote") == []
     (push,) = commands.named("push")
     assert "--atomic" in push and sum(option.startswith("--force-with-lease=") for option in push) == 2
 
@@ -2330,7 +2342,8 @@ def test_a_publication_reads_all_refs_once_and_moves_them_in_one_push(
     assert control.artifact_snapshot("w1") == control.artifact_snapshot("h1") == staged
     assert commands.commands == []
     assert reader.artifact_snapshots({"w1", "h1", "h0"}) == {"w1": staged, "h1": staged, "h0": root}
-    assert len(commands.named("ls-remote")) == len(commands.named("fetch")) == 1
+    assert len(commands.ref_reads(remote)) == len(commands.named("fetch")) == 1
+    assert commands.named("ls-remote") == []
     assert reader.current() == staged
 
 
@@ -2678,10 +2691,16 @@ def test_a_snapshot_of_several_components_uploads_once_and_a_carried_component_i
     snapshot = compose_snapshot({"weights": weights, "harness": harness}, directory=tmp_path / "composed")
     published = backend.publish(snapshot, expected_parent=root, advance_head=False)
     artifact_refs = {backend.artifact_ref_name(part.artifact_id) for part in (weights, harness)}
-    # One command looks up both bindings, and one push makes both.
-    assert [
-        artifact_refs.intersection(command) for command in recorded("ls-remote") if artifact_refs & {*command}
-    ] == [artifact_refs]
+    # One command looks up both bindings via local for-each-ref, and one push makes both.
+    ref_reads = [
+        command
+        for command in commands
+        if len(command) >= 4 and command[1] == "--git-dir" and command[3] == "for-each-ref"
+    ]
+    assert recorded("ls-remote") == []
+    assert [artifact_refs.intersection(command) for command in ref_reads if artifact_refs & {*command}] == [
+        artifact_refs
+    ]
     pushed_refs = [{part.split(":")[-1] for part in command} for command in recorded("push")]
     assert [artifact_refs.intersection(refs) for refs in pushed_refs if artifact_refs & refs] == [artifact_refs]
 
@@ -3808,3 +3827,181 @@ def test_remote_git_lfs_ensure_durable_is_a_noop(
     backend.ensure_durable(root)
     assert calls == []
     assert backend._workspace.pending_fsync is None
+
+
+@pytest.mark.integration
+def test_local_ref_reads_use_for_each_ref_with_ls_remote_semantics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Local bare repositories answer exact and ``refs/.../*`` reads via ``for-each-ref``, matching ``ls-remote``
+    semantics, falling back to ``ls-remote`` for arbitrary globs and remote repositories, and raising
+    ``ArtifactSourceError`` when a local repository is unreadable."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    remote = tmp_path / "artifacts.git"
+    factory = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
+    backend = factory.build_backend("agent")
+    root = backend.register(root_tree(tmp_path / "root", {"seed.txt": "seed\n"}), metadata={})
+    run_git("--git-dir", str(remote), "update-ref", "refs/reef/nested/foo/bar", root.revision)
+    run_git("--git-dir", str(remote), "update-ref", "refs/reef/contents/demo/item", root.revision)
+    run_git("--git-dir", str(remote), "update-ref", "refs/heads/reef/scenarios/other", root.revision)
+    run_git("--git-dir", str(remote), "update-ref", f"refs/tags/reef/releases/{root.revision}", root.revision)
+
+    commands = GitCommands(monkeypatch)
+    # Exact name does not match child refs under the same path prefix.
+    assert backend._workspace.ls_remote("refs/reef/nested/foo") == {}
+    # Trailing /* descends recursively across slashes, matching ls-remote.
+    assert backend._workspace.ls_remote("refs/reef/contents/*") == {"refs/reef/contents/demo/item": root.revision}
+    expected_reef_refs = {
+        backend.ref_name: root.revision,
+        **dict.fromkeys(backend.binding_refs(backend.stored_snapshot(root.revision).storage_metadata), root.revision),
+        "refs/reef/nested/foo/bar": root.revision,
+        "refs/reef/contents/demo/item": root.revision,
+    }
+    assert backend._workspace.ls_remote("refs/reef/*") == expected_reef_refs
+    assert backend._workspace.ls_remote("refs/heads/reef/*", "refs/tags/reef/*") == {
+        "refs/heads/reef/scenarios/other": root.revision,
+        f"refs/tags/reef/releases/{root.revision}": root.revision,
+    }
+    assert commands.named("ls-remote") == []
+    assert len(commands.ref_reads(remote)) == 4
+
+    # Factory registration/archive/content reads also use for-each-ref locally.
+    commands.clear()
+    assert factory.has_persisted_registration("agent") is True
+    assert factory.persisted_registrations() == ("agent",)
+    assert factory.has_archived_registration("agent") is False
+    assert commands.named("ls-remote") == []
+    assert len(commands.ref_reads(remote)) == 3
+
+    # Non-prefix glob falls back to ls-remote for exact Git wildmatch semantics.
+    commands.clear()
+    assert backend._workspace.ls_remote("refs/reef/nested/f*") == {"refs/reef/nested/foo/bar": root.revision}
+    assert len(commands.named("ls-remote")) == 1
+    assert commands.ref_reads(remote) == []
+
+    # Repository init layout check rejects foreign refs via for-each-ref.
+    commands.clear()
+    with pytest.raises(ArtifactSourceError, match="keeps its refs under"):
+        factory.build_backend("second")
+    assert commands.named("ls-remote") == []
+    assert commands.ref_reads(remote)
+
+    # Corrupt/missing local repo still surfaces ArtifactSourceError on factory ref reads.
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    broken_factory = GitLFSRepositoryBackend.factory(
+        broken, work_dir=tmp_path / "broken-work", cache_dir=tmp_path / "broken-cache"
+    )
+    with pytest.raises(ArtifactSourceError):
+        broken_factory.has_persisted_registration("agent")
+
+
+@pytest.mark.integration
+def test_remote_ref_reads_still_use_ls_remote(
+    tmp_path: Path, git_lfs_server: GitLFSServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Remote HTTP repositories continue to read refs with ``git ls-remote``."""
+    backend = GitLFSRepositoryBackend(
+        "agent", git_lfs_server.url, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    root = backend.register(root_tree(tmp_path / "root", {"notes.txt": "hi"}), metadata={})
+    commands = GitCommands(monkeypatch)
+    assert backend._workspace.ls_remote(backend.ref_name) == {backend.ref_name: root.revision}
+    assert len(commands.named("ls-remote")) == 1
+    assert not any("for-each-ref" in command for command in commands.commands)
+
+
+def test_check_tools_caches_success_per_path_and_skips_caching_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``check_tools`` runs version checks once per ``(PATH, PATHEXT)`` and retries after failures."""
+    from reef.artifact import git_lfs_contents
+
+    monkeypatch.setattr(git_lfs_contents, "VERIFIED_TOOL_PATHS", set())
+    first_bin = tmp_path / "bin-a"
+    second_bin = tmp_path / "bin-b"
+    first_bin.mkdir()
+    second_bin.mkdir()
+    monkeypatch.setenv("PATH", str(first_bin))
+    calls: list[tuple[str, ...]] = []
+    fail_lfs = True
+
+    def fake_run(client: GitClient, command: Sequence[str], **options: Any) -> str:
+        cmd = tuple(command)
+        calls.append(cmd)
+        if cmd == ("git", "lfs", "version") and fail_lfs:
+            raise ArtifactSourceError("missing git-lfs")
+        return "ok"
+
+    monkeypatch.setattr(GitClient, "run", fake_run)
+    with pytest.raises(ArtifactSourceError, match="install the Git LFS"):
+        git_lfs_contents.check_tools()
+    assert calls == [("git", "--version"), ("git", "lfs", "version")]
+
+    # Failure is not cached: retrying on the same PATH succeeds and caches it.
+    calls.clear()
+    fail_lfs = False
+    git_lfs_contents.check_tools()
+    assert calls == [("git", "--version"), ("git", "lfs", "version")]
+
+    # Second call on the same PATH skips both subprocesses.
+    calls.clear()
+    git_lfs_contents.check_tools()
+    assert calls == []
+
+    # Switching PATH checks again.
+    monkeypatch.setenv("PATH", str(second_bin))
+    git_lfs_contents.check_tools()
+    assert calls == [("git", "--version"), ("git", "lfs", "version")]
+
+
+@pytest.mark.integration
+def test_open_repository_uses_single_config_read_fast_path_for_configured_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reopening an already-configured clone checks LFS and clone fsync settings with one ``config --local -z --list``
+    instead of rerunning ``git lfs install`` or setting ``core.hooksPath``, and reinstalls if a hook or filter is
+    removed."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    remote = tmp_path / "artifacts.git"
+    factory = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
+    backend = factory.build_backend("agent")
+    assert backend._workspace.lfs_clean_configured is True
+
+    # Reopen an already-configured clone: one config --list read, no lfs install or filter --get or clone fsync write.
+    commands = GitCommands(monkeypatch)
+    reopened = factory.build_backend("agent")
+    assert reopened._workspace.lfs_clean_configured is True
+    assert commands.named("lfs") == []
+    assert [cmd for cmd in commands.commands if cmd[:3] == ("config", "--local", "-z")] == [
+        ("config", "--local", "-z", "--list")
+    ]
+    assert not any(cmd[:3] == ("config", "--local", "core.hooksPath") for cmd in commands.commands)
+    assert not any(
+        cmd[:2] == ("--git-dir", str(reopened._workspace.clone_dir / ".git")) and "config" in cmd
+        for cmd in commands.commands
+    )
+
+    # Removing a hook file triggers reinstall on the next open.
+    hook = reopened._workspace.clone_dir / ".git" / "reef-hooks" / "pre-push"
+    hook.unlink()
+    commands.clear()
+    factory.build_backend("agent")
+    assert any(cmd[:2] == ("lfs", "install") for cmd in commands.commands)
+    assert hook.is_file()
+
+    # Clearing a required LFS filter triggers reinstall on the next open.
+    run_git(
+        "--git-dir", str(reopened._workspace.clone_dir / ".git"), "config", "--local", "--unset", "filter.lfs.clean"
+    )
+    commands.clear()
+    factory.build_backend("agent")
+    assert any(cmd[:2] == ("lfs", "install") for cmd in commands.commands)
+    assert (
+        run_git(
+            "--git-dir", str(reopened._workspace.clone_dir / ".git"), "config", "--local", "--get", "filter.lfs.clean"
+        )
+        == "git-lfs clean -- %f"
+    )

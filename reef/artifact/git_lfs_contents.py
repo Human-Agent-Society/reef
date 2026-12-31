@@ -4,8 +4,10 @@ import base64
 import hashlib
 import json
 import logging
+import os
 from collections.abc import Collection, Mapping
 from pathlib import Path
+from threading import Lock
 from urllib.parse import urlsplit
 
 from reef.artifact.artifact import (
@@ -38,13 +40,24 @@ CONTENT_DIRECTORY = "content"
 DISCARDED_SUFFIX = ".discarded"
 
 
+#: ``(PATH, PATHEXT)`` environments where ``check_tools`` already verified ``git`` and ``git lfs``.
+VERIFIED_TOOL_PATHS: set[tuple[str | None, str | None]] = set()
+TOOL_CHECK_LOCK = Lock()
+
+
 def check_tools() -> None:
-    git = GitClient(Path())
-    git.run(("git", "--version"), source_error=True)
-    try:
-        git.run(("git", "lfs", "version"), source_error=True)
-    except ArtifactSourceError as exc:
-        raise ArtifactSourceError(f"{exc}; install the Git LFS system package before starting Reef") from exc
+    """Verify that ``git`` and ``git lfs`` run on the current ``PATH``, caching successes per ``PATH``."""
+    key = (os.environ.get("PATH"), os.environ.get("PATHEXT"))
+    with TOOL_CHECK_LOCK:
+        if key in VERIFIED_TOOL_PATHS:
+            return
+        git = GitClient(Path())
+        git.run(("git", "--version"), source_error=True)
+        try:
+            git.run(("git", "lfs", "version"), source_error=True)
+        except ArtifactSourceError as exc:
+            raise ArtifactSourceError(f"{exc}; install the Git LFS system package before starting Reef") from exc
+        VERIFIED_TOOL_PATHS.add(key)
 
 
 def token_config(repository: str, token: str) -> dict[str, str]:

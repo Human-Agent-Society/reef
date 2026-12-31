@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Lock, Thread, current_thread, main_thread
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, two_trainer_live
@@ -565,3 +566,112 @@ def test_a_deleted_scenario_is_found_after_its_cleanup_item_left_the_queue(
         elif asleep_in == "no read":
             delete_and_wait_for_the_retention()
         assert registry.was_deleted("math")
+
+
+@pytest.mark.unit
+def test_preload_scenarios_prioritizes_requested_scenario_and_stops_when_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``prioritize_preload`` moves a queued scenario ahead of untouched scenarios without double-loading it, and
+    preload exits promptly once ``local_workers.closed`` is set."""
+    from threading import Event
+
+    with make_dispatcher(tmp_path) as dispatcher:
+        loaded_order: list[str] = []
+        entered_first = Event()
+        release_first = Event()
+        real_get_or_create = dispatcher.lifecycle.registry.get_or_create
+
+        def tracked_get_or_create(scenario: str, *args: Any, **kwargs: Any) -> Scenario | None:
+            loaded_order.append(scenario)
+            if scenario == "s0":
+                entered_first.set()
+                assert release_first.wait(timeout=10)
+            return real_get_or_create(scenario, *args, **kwargs)
+
+        monkeypatch.setattr(dispatcher.lifecycle.registry, "get_or_create", tracked_get_or_create)
+        preload = Thread(
+            target=dispatcher.lifecycle.preload_scenarios,
+            args=(("s0", "s1", "s2", "s3"),),
+            daemon=True,
+        )
+        preload.start()
+        assert entered_first.wait(timeout=10)
+        dispatcher.lifecycle.prioritize_preload("s3")
+        dispatcher.lifecycle.prioritize_preload("s3")
+        dispatcher.lifecycle.prioritize_preload("unknown")
+        release_first.set()
+        preload.join(timeout=10)
+        assert not preload.is_alive()
+        assert loaded_order == ["s0", "s3", "s1", "s2"]
+
+        # Closing stops preload before loading the remaining queued scenarios.
+        loaded_order.clear()
+
+        def closing_get_or_create(scenario: str, *args: Any, **kwargs: Any) -> Scenario | None:
+            loaded_order.append(scenario)
+            if scenario == "s0":
+                dispatcher.lifecycle.local_workers.closed.set()
+            return real_get_or_create(scenario, *args, **kwargs)
+
+        monkeypatch.setattr(dispatcher.lifecycle.registry, "get_or_create", closing_get_or_create)
+        dispatcher.lifecycle.preload_scenarios(("s0", "s4", "s5"))
+        assert loaded_order == ["s0"]
+
+
+@pytest.mark.unit
+def test_row_selection_notifies_on_starting_only_for_pending_or_starting_states() -> None:
+    """``RowSelection.resolve`` invokes ``on_starting`` for ``pending`` and ``starting`` 503 responses while keeping
+    ``Retry-After: 30``, and skips it for ``not_serving`` and ``failed``."""
+    import asyncio
+    from typing import cast
+
+    from aiohttp import web
+
+    from reef.core.errors import MissingResourceError
+    from reef.inference.api.row_selection import RowSelection, StartingScenarioListener
+    from reef.inference.api.served_models import NotServedError, ServedModelsCache
+    from reef.inference.api.startup_status import StartupStatus
+
+    class EmptyCache:
+        def serving(self, scenario: str, *, refresh: bool = False) -> None:
+            raise NotServedError(f"scenario {scenario!r} serves nothing")
+
+    state_value = "starting"
+
+    class StubStatus:
+        def read(self, scenario: str, name: str, *, check_scenario: bool = True) -> dict[str, str]:
+            return {"state": state_value, "error": "boom"}
+
+    class RecordingListener(StartingScenarioListener):
+        def __init__(self) -> None:
+            self.scenarios: list[str] = []
+
+        def scenario_starting(self, scenario: str) -> None:
+            self.scenarios.append(scenario)
+
+    listener = RecordingListener()
+    selection = RowSelection(
+        cast(ServedModelsCache, EmptyCache()),
+        cast(StartupStatus, StubStatus()),
+        on_starting=listener,
+    )
+
+    async def exercise() -> None:
+        nonlocal state_value
+        for next_state in ("pending", "starting"):
+            state_value = next_state
+            with pytest.raises(web.HTTPServiceUnavailable) as exc_info:
+                await selection.resolve("late-scenario", {"model": "reef"}, name=None, refresh=False)
+            assert exc_info.value.headers["Retry-After"] == "30"
+        assert listener.scenarios == ["late-scenario", "late-scenario"]
+
+        state_value = "not_serving"
+        with pytest.raises(MissingResourceError):
+            await selection.resolve("late-scenario", {"model": "reef"}, name=None, refresh=False)
+        state_value = "failed"
+        with pytest.raises(web.HTTPServiceUnavailable):
+            await selection.resolve("late-scenario", {"model": "reef"}, name=None, refresh=False)
+        assert listener.scenarios == ["late-scenario", "late-scenario"]
+
+    asyncio.run(exercise())
