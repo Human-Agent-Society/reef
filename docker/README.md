@@ -163,3 +163,39 @@ Qwen2.5-1.5B-Instruct reported 0.005 to 0.019. Each value was about 0.02 to
 0.04 times `train/entropy_loss`. So this value alone does not show whether an
 engine has the FlashInfer bug. Check the FlashInfer version instead. The image
 build fails if the installed FlashInfer lacks the fix.
+
+### Attention backend on SM 8.x GPUs
+
+The base image ships `flash-attn-4` (`4.0.0b19`), which has no backward pass
+for compute capability 8.x GPUs (such as A40, A100, A10, and RTX 30 series;
+only 9.x-12.x are supported) and fails MLIR compilation on grouped-query
+attention forward passes on SM 8.x. Each Slime worker checks the capability of
+its `LOCAL_RANK` CUDA device (matching Slime's `set_device`, falling back to
+`torch.cuda.current_device()` if unset or invalid) before model initialization:
+
+* When both FlashAttention-2 (`2.x`) and `flash-attn-4` are installed,
+  Transformer Engine 2.18 prefers `flash-attn-4` over FlashAttention-2 unless
+  `NVTE_FLASH_ATTN_V4=0` is set. With `attention-backend: auto` or `flash` (and
+  `flash_attention_version` unset or `2`, and `NVTE_FLASH_ATTN_V2` not `0`):
+  if `NVTE_FLASH_ATTN_V4` is already `0`, Reef leaves the backend unchanged with
+  no warning; if `NVTE_FLASH_ATTN_V4` is unset, Reef sets
+  `NVTE_FLASH_ATTN_V4=0` in the worker environment so Transformer Engine selects
+  FlashAttention-2, and logs a warning. Set `NVTE_FLASH_ATTN_V4=0` explicitly or
+  uninstall `flash-attn-4` to avoid the warning.
+* When `flash-attn-4` cannot be bypassed (no FlashAttention-2 package,
+  `NVTE_FLASH_ATTN_V4=1`, `NVTE_FLASH_ATTN_V2=0`, or
+  `flash_attention_version=4`):
+  * With Megatron's default `attention-backend: auto`, Reef switches the worker
+    to `unfused` (preserving Megatron's `AttnBackend` enum type when parsed) and
+    logs a warning. Set `training.options.attention-backend: unfused`
+    explicitly, or uninstall `flash-attn-4` and install an sm8x FlashAttention-2
+    build (or set `NVTE_FLASH_ATTN_V4=0` alongside FlashAttention-2), to avoid
+    the warning.
+  * With an explicit `attention-backend: flash`, the worker fails before model
+    initialization with a message naming the GPU compute capability and the same
+    remediation steps.
+
+On SM 8.x, `attention-backend: fused` fails for packed/THD bfloat16 inputs on
+SM 8.6, and Megatron rejects `NVTE_FLASH_ATTN=0` with `auto`. SM 9.x GPUs (for
+example H100) are unaffected: Transformer Engine prefers cuDNN fused attention
+on Hopper, and `flash-attn-4` also supports backward passes on 9.x-12.x.
