@@ -71,6 +71,8 @@ from reef.routing.preview import RESPONSE_WRITE_ALLOWANCE_SECONDS
 logger = logging.getLogger(__name__)
 #: Consecutive failed router readiness checks before the router counts as failed.
 READINESS_FAILURE_LIMIT = 3
+#: Consecutive failed periodic Docker inspections before the container counts as failed.
+INSPECT_FAILURE_LIMIT = 3
 #: aiohttp moves a deadline of five seconds or more up to the next whole second of loop time.
 AIOHTTP_DEADLINE_ROUNDING_SECONDS = 1.0
 #: Time for the child's reply to an ``open`` after its last readiness check.
@@ -102,13 +104,16 @@ class RoutingDeploymentController(DeploymentPolicyHost):
     recovery replace it, and shutdown closes it.
 
     ``state`` is ``"new"`` or the last state given to ``event``, except the diagnostics ``policy_rejected``,
-    ``policy_unchanged`` and ``status_timeout``, which leave it unchanged. The other states are ``prepared``,
+    ``policy_unchanged``, ``status_timeout`` and ``inspect_failed``, which leave it unchanged. The other states are ``prepared``,
     ``starting``, ``runtime_published``, ``ready``, ``observation_lost``, ``draining``, ``finalizing``, the
     ``policy_*`` update and rollback states, ``pending_policy_recovered``, ``unready``, ``recovering``,
     ``recovery_failed``, ``stopping``, ``stopped``, or a shutdown failure such as ``forced_shutdown`` or
     ``cleanup_incomplete``. ``tick`` acts only in ``ready``. A timed-out periodic status read only records
     ``status_timeout``. A reply that arrives is still checked. Status reads in startup, policy updates,
-    drains and recovery keep their deadlines. ``stop_requested`` and ``force_stop_requested`` only become
+    drains and recovery keep their deadlines. Fewer than ``INSPECT_FAILURE_LIMIT`` consecutive
+    ``ContainerCommandError`` or ``OSError`` failures on periodic inspection only record ``inspect_failed``
+    and retry after one second; reaching the limit starts recovery, and ``RoutingOwnershipError`` stays
+    fatal immediately. ``stop_requested`` and ``force_stop_requested`` only become
     true. ``closed`` means shutdown has begun and makes it run once. ``failed`` means some step failed.
     ``restart_count`` (≥ 0) never resets and is bounded by ``policy.max_restarts``. ``reload_requested`` is
     intent that ``tick`` consumes.
@@ -119,7 +124,8 @@ class RoutingDeploymentController(DeploymentPolicyHost):
     until allocation, then the private socket directory until the owner releases it after child exit.
     ``start_pool`` and ``start_future`` track the initial start until joined, otherwise both
     are None. ``ready_deadline``, ``next_probe`` and ``next_inspect`` are monotonic times in
-    seconds, initially zero. ``probe_failures`` counts consecutive failed readiness probes.
+    seconds, initially zero. ``probe_failures`` counts consecutive failed readiness probes, and
+    ``inspect_failures`` counts consecutive failed periodic Docker inspections.
     ``policy_updates`` uses this controller and its registry's ``policy_store`` for changes.
     ``policy_count`` counts staging attempts. ``cleanup_complete`` starts false and becomes
     true only after container removal succeeds during shutdown.
@@ -166,6 +172,7 @@ class RoutingDeploymentController(DeploymentPolicyHost):
         self.next_probe = 0.0
         self.next_inspect = 0.0
         self.probe_failures = 0
+        self.inspect_failures = 0
         self.cleanup_complete = False
         self.ready_deadline = 0.0
         self.reload_requested = False
@@ -185,7 +192,7 @@ class RoutingDeploymentController(DeploymentPolicyHost):
     def event(self, state: str, **details: str | int | float | bool) -> None:
         # These outcomes leave the committed policy serving. Keep monitoring it
         # and accepting later reloads instead of treating the diagnostic as a phase.
-        if state not in {"policy_rejected", "policy_unchanged", "status_timeout"}:
+        if state not in {"policy_rejected", "policy_unchanged", "status_timeout", "inspect_failed"}:
             self.state = state
         data = {"monotonic_seconds": time.monotonic(), "state": state, "restarts": self.restart_count, **details}
         line = json.dumps(data, sort_keys=True)
@@ -492,6 +499,7 @@ class RoutingDeploymentController(DeploymentPolicyHost):
             self.next_probe = time.monotonic() + 1
             self.next_inspect = time.monotonic() + 5
             self.probe_failures = 0
+            self.inspect_failures = 0
             return
         if self.stop_requested:
             raise InterruptedError("routing startup stopped")
@@ -615,9 +623,20 @@ class RoutingDeploymentController(DeploymentPolicyHost):
         if now >= self.next_inspect and failure is None:
             self.next_inspect = now + 5
             try:
-                self.inspect_ready(self.runtime.inspect(ownership))
-            except RoutingControlError:
-                failure = "container_health"
+                inventory = self.runtime.inspect(ownership)
+            except (ContainerCommandError, OSError) as exc:
+                self.inspect_failures += 1
+                self.event("inspect_failed", reason=str(exc)[:300], failures=self.inspect_failures)
+                if self.inspect_failures >= INSPECT_FAILURE_LIMIT:
+                    failure = "container_health"
+                else:
+                    self.next_inspect = now + 1
+            else:
+                self.inspect_failures = 0
+                try:
+                    self.inspect_ready(inventory)
+                except RoutingControlError:
+                    failure = "container_health"
         if failure is not None:
             self.recover(failure)
 
@@ -771,6 +790,7 @@ class RoutingDeploymentController(DeploymentPolicyHost):
                     raise RoutingDeploymentError("REEF lifecycle unavailable during recovery") from exc
                 self.ready_deadline = time.monotonic() + self.policy.ready_timeout_seconds
                 self.probe_failures = 0
+                self.inspect_failures = 0
                 self.event_stream = self.runtime.events(ownership)
                 self.runtime.start(self.directory / "compose.yaml", ownership, self.policy.ready_timeout_seconds)
                 self.wait_ready(initial=False)
