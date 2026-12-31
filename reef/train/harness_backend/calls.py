@@ -15,6 +15,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from reef.execution.processes import CURRENT_PROCESS_SCOPE
 from reef.harness.gateway import ModelCalls
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.tree.checks import clip_record_value, redact_secret_shaped
@@ -66,6 +67,13 @@ class JobCalls(ModelCalls):
             return tuple(dict(line) for line in self.lines)
 
 
+def ensure_scope_open() -> None:
+    """Refuse a new model call after the job's process scope has been stopped."""
+    scope = CURRENT_PROCESS_SCOPE.get()
+    if scope is not None and scope.closed:
+        raise RuntimeError("the job was stopped")
+
+
 class RecordedBinding(ModelBinding):
     """A ModelBinding that delegates ``chat`` and ``complete`` to a wrapped binding and records each call.
 
@@ -97,6 +105,7 @@ class RecordedBinding(ModelBinding):
         object.__setattr__(self, "job_calls", calls)
 
     def chat(self, messages: Sequence[Mapping[str, Any]], *, timeout_s: float | None = None, **params: Any) -> str:
+        ensure_scope_open()
         self.job_calls.note("model", f"asking {self.model}")
         kwargs: dict[str, Any] = dict(params)
         if timeout_s is not None:
@@ -148,6 +157,7 @@ class RecordedBinding(ModelBinding):
 
     def complete(self, body: Mapping[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
         """A method's raw request goes to the same record as ``chat``: ``body`` in, ``response`` out."""
+        ensure_scope_open()
         self.job_calls.note("model", f"asking {self.model}")
         kwargs: dict[str, Any] = {} if timeout_s is None else {"timeout_s": timeout_s}
         entry: dict[str, Any] = {"model": self.model, "body": body, "params": kwargs}
