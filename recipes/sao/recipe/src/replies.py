@@ -11,14 +11,15 @@ from typing import Any
 
 from reef_client.provider_protocol import fold_stream, stream_events
 
-#: The finish reasons of a reply that did not end as the model chose: at a token limit, by an abort of the engine, by a
-#: filter or a refusal of the provider, or by an error.
+#: The finish reasons of a reply that did not end as the model chose: at a token limit, on a stop string, by an abort
+#: of the engine, by a filter or a refusal of the provider, or by an error.
 ABNORMAL_FINISH_REASONS = frozenset(
     {
         "length",
         "max_output_tokens",
         "max_tokens",
         "model_context_window_exceeded",
+        "stop_sequence",
         "abort",
         "content_filter",
         "refusal",
@@ -77,12 +78,44 @@ def streamed_reply(response: Mapping[str, Any]) -> Mapping[str, Any]:
     return reply
 
 
+def matched_stop_string(choice: Mapping[str, object]) -> str | None:
+    """The stop string that ended a chat completion ``choice``, or ``None``.
+
+    Mirrors ``matched_stop_string`` in ``reef/core/trajectory/atif_calls.py``: reads SGLang's
+    ``meta_info.finish_reason.matched`` (when ``meta_info.finish_reason`` is a mapping with ``type == "stop"``),
+    vLLM's ``meta_info.stop_reason`` (when ``meta_info.finish_reason`` is ``None`` or ``"stop"``), or a direct
+    ``choice["stop_reason"]``, only when ``choice["finish_reason"] == "stop"`` and the value is a non-empty string.
+    """
+    if choice.get("finish_reason") != "stop":
+        return None
+    meta = choice.get("meta_info")
+    if isinstance(meta, Mapping):
+        engine_finish = meta.get("finish_reason")
+        if isinstance(engine_finish, Mapping):
+            if engine_finish.get("type") != "stop":
+                return None
+            matched: object = engine_finish.get("matched")
+        elif engine_finish in (None, "stop"):
+            matched = meta.get("stop_reason")
+        else:
+            return None
+        if isinstance(matched, str) and matched:
+            return matched
+    stop_reason = choice.get("stop_reason")
+    return stop_reason if isinstance(stop_reason, str) and stop_reason else None
+
+
 def finish_reason(reply: Mapping[str, Any]) -> str | None:
-    """The finish reason that ``reply`` gives: that of a chat completion's first choice, an Anthropic ``stop_reason``,
-    or the reason in an OpenAI response's ``incomplete_details``, else its ``status``."""
+    """The finish reason that ``reply`` gives: that of a chat completion's first choice (mapped to ``"stop_sequence"``
+    when a stop string ended it), an Anthropic ``stop_reason``, or the reason in an OpenAI response's
+    ``incomplete_details``, else its ``status``."""
     choices = reply.get("choices")
+    choice = mapping(choices[0]) if isinstance(choices, list) and choices else {}
+    choice_reason = choice.get("finish_reason")
+    if choice_reason == "stop" and matched_stop_string(choice) is not None:
+        return "stop_sequence"
     reasons = (
-        mapping(choices[0]).get("finish_reason") if isinstance(choices, list) and choices else None,
+        choice_reason,
         reply.get("stop_reason"),
         mapping(reply.get("incomplete_details")).get("reason"),
         reply.get("status") if isinstance(reply.get("output"), list) else None,

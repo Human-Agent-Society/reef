@@ -78,12 +78,33 @@ def message_events(reason: str) -> tuple[dict, ...]:
 
 CASES = {
     "chat stop": (chat("stop"), True),
+    "chat sglang eos token id": (chat("stop", meta_info={"finish_reason": {"type": "stop", "matched": 151645}}), True),
+    "chat sglang stop string": (
+        chat("stop", meta_info={"finish_reason": {"type": "stop", "matched": "\nObservation:"}}),
+        False,
+    ),
+    "chat vllm eos none": (chat("stop", meta_info={"finish_reason": "stop", "stop_reason": None}), True),
+    "chat vllm stop token id": (chat("stop", meta_info={"finish_reason": "stop", "stop_reason": 151645}), True),
+    "chat vllm meta stop string": (
+        chat("stop", meta_info={"finish_reason": "stop", "stop_reason": "\nObservation:"}),
+        False,
+    ),
+    "chat vllm direct stop string": (chat("stop", stop_reason="\nObservation:"), False),
     "chat tool calls": (chat("tool_calls"), True),
+    "chat tool calls with matched stop": (
+        chat("tool_calls", meta_info={"finish_reason": {"type": "stop", "matched": "END"}}),
+        True,
+    ),
     "chat without a reason": (chat(None), True),
     "chat length": (chat("length"), False),
     "chat filter": (chat("content_filter"), False),
     "chat abort": (chat("stop", meta_info={"finish_reason": {"type": "abort"}}), False),
+    "chat abort with stop reason": (
+        chat("stop", meta_info={"finish_reason": {"type": "abort", "matched": "END"}}, stop_reason="END"),
+        False,
+    ),
     "message end": (message("end_turn"), True),
+    "message stop sequence": (message("stop_sequence"), False),
     "message limit": (message("max_tokens"), False),
     "message window": (message("model_context_window_exceeded"), False),
     "message refusal": (message("refusal"), False),
@@ -99,6 +120,7 @@ CASES = {
     "relayed bytes at the limit": (relayed(*chat_events("length"), binary=True), False),
     "relayed chat that broke off": (relayed(*chat_events(None), complete=False), False),
     "relayed message": (relayed(*message_events("end_turn")), True),
+    "relayed message stop sequence": (relayed(*message_events("stop_sequence")), False),
     "relayed message at the limit": (relayed(*message_events("max_tokens")), False),
     "relayed response": (relayed({"type": "response.completed", "response": answer("completed")}), True),
     "relayed response at the limit": (

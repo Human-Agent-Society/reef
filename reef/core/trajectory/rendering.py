@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
-from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, TRUNCATED_FINISH_REASONS
+from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, SAMPLED_PREFIX_FINISH_REASONS
 from reef.core.trajectory.payloads import arguments_value
 from reef.protocol.base import ReefError
 from reef.protocol.samples import Sample, TrajectorySample
@@ -212,8 +212,8 @@ def trained_turns(
     turns: the agent steps that are not copied context and whose call did not end abnormally (``render_trajectory``).
 
     A call ended abnormally when its step's ``metrics.extra.finish_reason`` is in ``ABNORMAL_FINISH_REASONS``: a
-    truncated reply, for example, would train as a complete turn with the template's end of turn after it. A step
-    without a finish reason trains, as in an uploaded trajectory.
+    truncated or stop-string-ended reply, for example, would train as a complete turn with the template's end of turn
+    after it. A step without a finish reason trains, as in an uploaded trajectory.
 
     A caller that trains on images sets ``keep_images``, and gets a message with an image as a list of parts
     (``normalize_messages_for_template``).
@@ -476,8 +476,8 @@ def render_job_data(data: JobData, template: ChatTemplate) -> RenderedJobData:
 def sampled_student_sequence(trajectory: Mapping[str, Any]) -> RenderedTrajectory:
     """One recorded call's prompt and reply, by the token IDs that the engine returned.
 
-    A token limit leaves a genuine sampled prefix. Using its IDs avoids adding a closing tag or a stop token.
-    ``SampleLeftOutError``: the call failed, or its record is ambiguous or incomplete.
+    A token limit or stop string leaves a genuine sampled prefix. Using its IDs avoids adding a closing tag or a stop
+    token. ``SampleLeftOutError``: the call failed, or its record is ambiguous or incomplete.
     """
     steps = trajectory.get("steps")
     if (
@@ -491,7 +491,7 @@ def sampled_student_sequence(trajectory: Mapping[str, Any]) -> RenderedTrajector
         raise SampleLeftOutError("the call asked for token IDs, and its trajectory does not end in its one reply")
     reply = steps[-1]
     reason = step_finish_reason(reply)
-    if reason in ABNORMAL_FINISH_REASONS and reason not in TRUNCATED_FINISH_REASONS:
+    if reason in ABNORMAL_FINISH_REASONS and reason not in SAMPLED_PREFIX_FINISH_REASONS:
         raise SampleLeftOutError(f"the sampled reply ended abnormally (finish reason: {reason})")
     metrics = reply.get("metrics")
     prompt, completion = (

@@ -35,9 +35,10 @@ from reef.core.trajectory.payloads import (
 #: context window is an error, not a reply.
 TRUNCATED_FINISH_REASONS = frozenset({"length", "max_output_tokens", "max_tokens", "model_context_window_exceeded"})
 #: The finish reasons of a reply that did not end as the model chose: a truncated reply (``TRUNCATED_FINISH_REASONS``),
-#: an engine abort, a provider filter or refusal, or a response that failed or was cancelled. Any other reason, and
-#: a reply without one, ended normally.
+#: a stop-string match (``"stop_sequence"``), an engine abort, a provider filter or refusal, or a response that failed
+#: or was cancelled. Any other reason, and a reply without one, ended normally.
 ABNORMAL_FINISH_REASONS = TRUNCATED_FINISH_REASONS | {
+    "stop_sequence",
     "abort",
     "content_filter",
     "refusal",
@@ -45,20 +46,54 @@ ABNORMAL_FINISH_REASONS = TRUNCATED_FINISH_REASONS | {
     "failed",
     "cancelled",
 }
+#: The abnormal finish reasons whose recorded ``prompt_token_ids`` and ``completion_token_ids`` still form a genuine
+#: sampled prefix: a truncated reply (``TRUNCATED_FINISH_REASONS``) or a stop-string match (``"stop_sequence"``).
+SAMPLED_PREFIX_FINISH_REASONS = TRUNCATED_FINISH_REASONS | {"stop_sequence"}
+
+
+def matched_stop_string(choice: Mapping[str, object]) -> str | None:
+    """The stop string that ended a chat completion ``choice``, or ``None``.
+
+    Reads SGLang's ``meta_info.finish_reason.matched`` (when ``meta_info.finish_reason`` is a mapping with
+    ``type == "stop"``), vLLM's ``meta_info.stop_reason`` (when ``meta_info.finish_reason`` is ``None`` or
+    ``"stop"``), or a direct ``choice["stop_reason"]``, only when ``choice["finish_reason"] == "stop"`` and the
+    matched value is a non-empty string. EOS and stop-token-ID stops carry an integer or ``None``, not a string.
+    """
+    if choice.get("finish_reason") != "stop":
+        return None
+    meta = choice.get("meta_info")
+    if isinstance(meta, Mapping):
+        engine_finish = meta.get("finish_reason")
+        if isinstance(engine_finish, Mapping):
+            if engine_finish.get("type") != "stop":
+                return None
+            matched: object = engine_finish.get("matched")
+        elif engine_finish in (None, "stop"):
+            matched = meta.get("stop_reason")
+        else:
+            return None
+        if isinstance(matched, str) and matched:
+            return matched
+    stop_reason = choice.get("stop_reason")
+    return stop_reason if isinstance(stop_reason, str) and stop_reason else None
 
 
 def response_finish_reason(response: Mapping[str, Any]) -> str | None:
     """Why the model stopped its reply in ``response``, or ``None`` when the response does not tell.
 
-    It is the ``finish_reason`` of a chat completion's first choice, the ``stop_reason`` of an Anthropic message, or
-    the ``incomplete_details.reason`` of an OpenAI response, else that response's ``status``: the first of these
-    that is a non-empty string.
+    It is the ``finish_reason`` of a chat completion's first choice (mapped to ``"stop_sequence"`` when
+    ``finish_reason`` is ``"stop"`` and ``matched_stop_string`` finds a stop string), the ``stop_reason`` of an
+    Anthropic message, or the ``incomplete_details.reason`` of an OpenAI response, else that response's ``status``:
+    the first of these that is a non-empty string.
     """
     choices = response.get("choices")
     choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], Mapping) else {}
+    choice_reason = choice.get("finish_reason")
+    if choice_reason == "stop" and matched_stop_string(choice) is not None:
+        return "stop_sequence"
     details = response.get("incomplete_details")
     candidates = (
-        choice.get("finish_reason"),
+        choice_reason,
         response.get("stop_reason"),
         details.get("reason") if isinstance(details, Mapping) else None,
         response.get("status") if isinstance(response.get("output"), list) else None,
@@ -360,6 +395,7 @@ def folded_steps(entries: Sequence[Sequence[Mapping[str, Any]]]) -> list[dict[st
 
 __all__ = [
     "ABNORMAL_FINISH_REASONS",
+    "SAMPLED_PREFIX_FINISH_REASONS",
     "TRUNCATED_FINISH_REASONS",
     "AtifCall",
     "CallShape",
@@ -368,6 +404,7 @@ __all__ = [
     "atif_reply",
     "call_shape",
     "folded_steps",
+    "matched_stop_string",
     "plain_message",
     "provider_payload",
     "response_finish_reason",
