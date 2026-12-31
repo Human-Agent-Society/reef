@@ -826,3 +826,86 @@ def test_foreign_files_at_staging_path_are_preserved(tmp_path: Path, foreign_cas
     assert staging_a.stat().st_ino == foreign_inode
     assert staging_a.read_bytes() == foreign_bytes
     assert leftover_temp_files(out_dir) == [staging_a]
+
+
+def test_write_export_preserves_archive_and_target_at_deterministic_staging_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = FileWriter()
+    export_id = "data_export:same-as-staging"
+
+    # Case 1: input archive itself sits at the deterministic staging path (and via a hard-link alias).
+    input_dir = tmp_path / "input-case"
+    input_dir.mkdir()
+    archive_at_staging = export_staging_path(input_dir, export_id)
+    write_sample_archive(archive_at_staging, export_id=export_id, payload=b'{"id":"t1"}\n')
+    archive_inode = archive_at_staging.stat().st_ino
+    archive_bytes = archive_at_staging.read_bytes()
+    target = input_dir / "export.tar.gz"
+
+    assert writer.write_export(target.as_uri(), archive_at_staging) is None
+    assert target.read_bytes() == archive_bytes
+    assert archive_at_staging.exists()
+    assert archive_at_staging.stat().st_ino == archive_inode
+    assert archive_at_staging.read_bytes() == archive_bytes
+
+    alias_archive = tmp_path / "alias.tar.gz"
+    os.link(archive_at_staging, alias_archive)
+    alias_target = input_dir / "alias-export.tar.gz"
+    assert writer.write_export(alias_target.as_uri(), alias_archive) is None
+    assert alias_target.read_bytes() == archive_bytes
+    assert archive_at_staging.exists()
+    assert archive_at_staging.read_bytes() == archive_bytes
+
+    # Case 2: destination target equals the deterministic staging path (fresh, retry, and fallback copy).
+    dest_dir = tmp_path / "dest-case"
+    dest_dir.mkdir()
+    source = tmp_path / "source.tar.gz"
+    write_sample_archive(source, export_id=export_id, payload=b'{"id":"t1"}\n')
+    source_bytes = source.read_bytes()
+    target_at_staging = export_staging_path(dest_dir, export_id)
+
+    assert writer.write_export(target_at_staging.as_uri(), source) is None
+    assert target_at_staging.read_bytes() == source_bytes
+    dest_inode = target_at_staging.stat().st_ino
+    assert leftover_temp_files(dest_dir) == [target_at_staging]
+
+    retained = writer.write_export(target_at_staging.as_uri(), source)
+    assert retained is not None
+    assert retained.items == 1
+    assert retained.size_bytes == len(source_bytes)
+    assert target_at_staging.stat().st_ino == dest_inode
+    assert target_at_staging.read_bytes() == source_bytes
+    assert leftover_temp_files(dest_dir) == [target_at_staging]
+
+    fallback_dir = tmp_path / "fallback-case"
+    fallback_dir.mkdir()
+    fallback_target = export_staging_path(fallback_dir, export_id)
+
+    def no_hard_links(src: object, dst: object) -> None:
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    monkeypatch.setattr(os, "link", no_hard_links)
+    assert writer.write_export(fallback_target.as_uri(), source) is None
+    assert fallback_target.read_bytes() == source_bytes
+    assert leftover_temp_files(fallback_dir) == [fallback_target]
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX non-root directory permission check")
+def test_write_export_requires_directory_read_permission_before_publishing(tmp_path: Path) -> None:
+    writer = FileWriter()
+    out_dir = tmp_path / "write-only"
+    out_dir.mkdir()
+    archive = tmp_path / "export.tar.gz"
+    write_sample_archive(archive, export_id="data_export:dir-perm")
+    target = out_dir / "export.tar.gz"
+
+    out_dir.chmod(0o333)
+    try:
+        with pytest.raises(PermissionError):
+            writer.write_export(target.as_uri(), archive)
+    finally:
+        out_dir.chmod(0o755)
+
+    assert not target.exists()
+    assert leftover_temp_files(out_dir) == []

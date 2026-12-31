@@ -476,6 +476,34 @@ def export_staging_path(directory: Path, export_id: str) -> Path:
     return directory / f".reef-export-{digest}.tmp"
 
 
+def same_path(candidate: Path, protected: Path) -> bool:
+    """Whether ``candidate`` and ``protected`` resolve to the same path (including via symlinks)."""
+    if os.path.normpath(candidate) == os.path.normpath(protected):
+        return True
+    try:
+        return candidate.resolve(strict=False) == protected.resolve(strict=False)
+    except OSError:
+        return False
+
+
+def same_or_aliased_path(candidate: Path, protected: Path) -> bool:
+    """Whether ``candidate`` and ``protected`` name or alias the same file (via path, symlink, or hard link)."""
+    if same_path(candidate, protected):
+        return True
+    try:
+        return os.path.samefile(candidate, protected)
+    except OSError:
+        return False
+
+
+def check_dir_syncable(path: Path) -> None:
+    """Verify ``path`` can be opened with ``fsync_dir``'s flags before staging or publishing an archive."""
+    if os.name == "nt":
+        return
+    descriptor = os.open(path, os.O_DIRECTORY)
+    os.close(descriptor)
+
+
 def unlink_if_same_file(path: Path, fd_stat: os.stat_result) -> None:
     """Unlink ``path`` only if it still names the same regular inode as ``fd_stat``."""
     try:
@@ -706,11 +734,13 @@ def publish_exclusive_copy(staging_fd: int, target: Path) -> ExportResult | None
 class FileWriter(ArchiveWriter):
     """Writes ``file:///path``: a new file on the service's file system. It never replaces an existing file.
 
-    Stages the archive under a short fixed ASCII name in ``target.parent`` opened with mode ``0o666`` (respecting
-    the process umask and directory default ACLs), fsyncs it, and publishes it with ``os.link`` so a failed write
-    leaves no partial target behind. When ``archive`` carries a non-empty ``REEF.export`` PAX header on POSIX, it
-    uses a deterministic name guarded by a non-blocking exclusive ``fcntl.flock`` so retries reclaim staging files
-    left by killed attempts only after establishing matching ``REEF.export`` ownership (unlinking rather than
+    Requires ``target.parent`` to be an existing absolute directory with read permission so ``fsync_dir`` can open
+    it before publication. Stages the archive under a short fixed ASCII name in ``target.parent`` opened with mode
+    ``0o666`` (respecting the process umask and directory default ACLs), fsyncs it, and publishes it with
+    ``os.link`` so a failed write leaves no partial target behind. When ``archive`` carries a non-empty
+    ``REEF.export`` PAX header on POSIX and neither ``archive`` nor ``target`` names or aliases that staging path,
+    it uses a deterministic name guarded by a non-blocking exclusive ``fcntl.flock`` so retries reclaim staging
+    files left by killed attempts only after establishing matching ``REEF.export`` ownership (unlinking rather than
     truncating an inode with ``st_nlink != 1`` so a stale hard link cannot wipe a published target, and leaving
     unowned or locked files untouched). Reads of the staged bytes go through the locked descriptor itself rather
     than reopening the path, so mandatory ``flock`` locks (such as CIFS SMB locks) do not block retries or the
@@ -743,13 +773,22 @@ class FileWriter(ArchiveWriter):
         target = Path(unquote(uri.removeprefix("file://"), errors="surrogateescape"))
         if not target.is_absolute() or not target.parent.is_dir():
             raise ValueError(f"{uri} does not name a file in an existing absolute directory")
+        check_dir_syncable(target.parent)
         export_id = export_archive_header_id(archive)
+        allow_deterministic = False
+        if export_id:
+            staging_candidate = export_staging_path(target.parent, export_id)
+            allow_deterministic = not same_or_aliased_path(staging_candidate, archive) and not same_path(
+                staging_candidate, target
+            )
         temporary: Path | None = None
         staging_fd: int | None = None
         locked_deterministic = False
         try:
             with archive.open("rb") as source:
-                temporary, staging_fd, locked_deterministic = open_staging_file(target.parent, export_id)
+                temporary, staging_fd, locked_deterministic = open_staging_file(
+                    target.parent, export_id if allow_deterministic else None
+                )
                 with os.fdopen(staging_fd, "wb", closefd=False) as written:
                     copy_and_sync(source, written)
             result: ExportResult | None = None
@@ -769,7 +808,7 @@ class FileWriter(ArchiveWriter):
                 result = publish_exclusive_copy(staging_fd, target)
             else:
                 fsync_dir(target.parent)
-            if export_id and not locked_deterministic:
+            if export_id and allow_deterministic and not locked_deterministic:
                 cleanup_deterministic_staging(target.parent, export_id)
             return result
         finally:
