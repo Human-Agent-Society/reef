@@ -4064,6 +4064,87 @@ def test_restore_returns_locked_reread_metadata_revision(store, monkeypatch):
     assert updated.metadata_revision == 4
 
 
+def test_purge_locks_deleted_rows_after_scenarios_and_counts_locked_rows(store, monkeypatch):
+    first, second = calls(1, 2)
+    store.create("acme", [first, second, trajectory("t1", scenarios={"s1": "train"})])
+    created = {item_id: store.read("acme", item_id) for item_id in (first.item_id, second.item_id, "t1")}
+    for item_id in (first.item_id, second.item_id, "t1"):
+        assert store.delete("acme", item_id)
+
+    original_lock_scenarios = store.deleted_items.database.lock_scenarios
+    original_deleted_rows = store.deleted_items.deleted_rows
+    original_release = TrajectoryNodes.release
+    events: list[tuple] = []
+    released_sequences: list[list[int]] = []
+    vanish_ids: set[str] = set()
+    simulating_vanish = False
+
+    def record_lock_scenarios(connection, owner, scenarios, *, shared=()):
+        events.append(("lock_scenarios", sorted(scenarios)))
+        return original_lock_scenarios(connection, owner, scenarios, shared=shared)
+
+    def record_deleted_rows(connection, owner, item_ids, *, lock=False):
+        nonlocal simulating_vanish
+        events.append(("deleted_rows", lock, sorted(item_ids)))
+        if lock and vanish_ids:
+            deleted = store.deleted_table
+            simulating_vanish = True
+            try:
+                connection.execute(
+                    sqlalchemy.delete(deleted).where(deleted.c.owner == owner, deleted.c.item_id.in_(vanish_ids))
+                )
+            finally:
+                simulating_vanish = False
+        return original_deleted_rows(connection, owner, item_ids, lock=lock)
+
+    def record_release(self, connection, node_sequences):
+        released_sequences.append(list(node_sequences))
+        return original_release(self, connection, node_sequences)
+
+    def record_delete(conn, cursor, statement, parameters, context, executemany):
+        if (
+            not simulating_vanish
+            and statement.lstrip().upper().startswith("DELETE ")
+            and "data_deleted_item" in statement
+        ):
+            events.append(("delete",))
+
+    monkeypatch.setattr(store.deleted_items.database, "lock_scenarios", record_lock_scenarios)
+    monkeypatch.setattr(store.deleted_items, "deleted_rows", record_deleted_rows)
+    monkeypatch.setattr(TrajectoryNodes, "release", record_release)
+    sqlalchemy.event.listen(store.engine, "before_cursor_execute", record_delete)
+    try:
+        # purge_before locks scenarios, then locks deleted rows, deletes only locked rows, and returns locked count.
+        vanish_ids.add(second.item_id)
+        purged = store.deleted_items.purge_before(time.time() + 60)
+        assert purged == 2
+        assert events == [
+            ("deleted_rows", False, sorted((first.item_id, second.item_id, "t1"))),
+            ("lock_scenarios", ["coding", "s1"]),
+            ("deleted_rows", True, sorted((first.item_id, second.item_id, "t1"))),
+            ("delete",),
+        ]
+        assert released_sequences == [[created[first.item_id].sequence]]
+        assert store.deleted_items.page("acme") == ()
+
+        # purge also acquires scenarios then locks the row, and returns False if the row vanished before the lock.
+        store.create("acme", [trajectory("gone", scenarios={"s1": "train"})])
+        assert store.delete("acme", "gone")
+        events.clear()
+        released_sequences.clear()
+        vanish_ids.clear()
+        vanish_ids.add("gone")
+        assert store.deleted_items.purge("acme", "gone") is False
+        assert events == [
+            ("deleted_rows", False, ["gone"]),
+            ("lock_scenarios", ["s1"]),
+            ("deleted_rows", True, ["gone"]),
+        ]
+        assert released_sequences == []
+    finally:
+        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_delete)
+
+
 def test_replace_task_returns_metadata_and_revision_from_locked_reread(store, tmp_path, monkeypatch):
     first, second = tmp_path / "first" / "fix-bug", tmp_path / "second" / "fix-bug"
     for directory, text in ((first, "Fix the bug.\n"), (second, "Fix the bug in parse.\n")):

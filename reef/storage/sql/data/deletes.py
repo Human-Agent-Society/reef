@@ -241,15 +241,24 @@ class ItemDeletes(DeletedItems):
             found.update({row["item_id"]: row for row in connection.execute(statement).mappings()})
         return found
 
-    def purge_rows(self, connection: Connection, owner: str, rows: Sequence[RowMapping]) -> None:
-        """Delete the rows ``rows`` of ``data_deleted_item`` of ``owner`` and release their trajectory nodes. The
-        caller holds the locks of the scenarios of their metadata (``scenarios_of``)."""
+    def purge_rows(self, connection: Connection, owner: str, rows: Sequence[RowMapping]) -> int:
+        """Delete the rows ``rows`` of ``data_deleted_item`` of ``owner`` and release their trajectory nodes.
+
+        The caller holds the locks of the scenarios of their metadata (``scenarios_of``). This method then locks the
+        still-present deleted rows in item ID order (matching ``restore``), deletes those locked rows in item ID
+        order, releases only their trajectory nodes, and returns the number of deleted rows."""
+        if not rows:
+            return 0
+        locked = self.deleted_rows(connection, owner, [row["item_id"] for row in rows], lock=True)
+        if not locked:
+            return 0
         deleted = self.database.deleted_table
-        for batch in batches([row["item_id"] for row in rows]):
+        for batch in batches(sorted(locked)):
             connection.execute(delete(deleted).where(deleted.c.owner == owner, deleted.c.item_id.in_(batch)))
         self.database.trajectory_nodes(owner).release(
-            connection, [int(row["sequence"]) for row in rows if row["message_field"] is not None]
+            connection, [int(row["sequence"]) for row in locked.values() if row["message_field"] is not None]
         )
+        return len(locked)
 
     def page(
         self, owner: str, *, kind: ItemKind | None = None, before: int | None = None, limit: int = MAX_QUERY_LIMIT
@@ -328,8 +337,7 @@ class ItemDeletes(DeletedItems):
             if row is None:
                 return False
             self.database.lock_scenarios(connection, owner, scenarios_of([json.loads(row["metadata_json"])]))
-            self.purge_rows(connection, owner, [row])
-        return True
+            return bool(self.purge_rows(connection, owner, [row]))
 
     def purge_before(self, time: float) -> int:
         deleted = self.database.deleted_table
@@ -351,6 +359,5 @@ class ItemDeletes(DeletedItems):
                     self.database.lock_scenarios(
                         connection, owner, scenarios_of(json.loads(row["metadata_json"]) for row in rows)
                     )
-                    self.purge_rows(connection, owner, rows)
-                    purged += len(rows)
+                    purged += self.purge_rows(connection, owner, rows)
         return purged
