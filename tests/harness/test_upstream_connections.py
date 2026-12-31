@@ -65,9 +65,10 @@ class Upstream(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def upstream(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    # keeps("http") is False on macOS without TCP_QUICKACK to avoid delayed-ACK stalls against two-write http.server
-    # stubs; enable it here so these tests still exercise UpstreamPool wiring without changing production behavior.
-    monkeypatch.setattr(reef_client.upstream, "keeps", lambda scheme: True)
+    # keeps("http") is False without TCP_QUICKACK (e.g. macOS) to avoid delayed-ACK stalls against two-write
+    # http.server stubs; enable it only there so Linux still exercises the production keeps() decision.
+    if reef_client.upstream.QUICK_ACK is None:
+        monkeypatch.setattr(reef_client.upstream, "keeps", lambda scheme: True)
     server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     Upstream.connections = 0
