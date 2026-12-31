@@ -11,7 +11,7 @@ import threading
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from typing import Any
 
 from aiohttp import web
@@ -217,6 +217,24 @@ class EndpointRegistration:
         self.inflight_tasks: set[asyncio.Task[Any]] = set()
         self.abort_event: asyncio.Event | None = None
 
+        self.deferred: ExitStack | None = None
+
+    def hold_until_idle(self, stack: ExitStack) -> None:
+        """After unregister, keep a published route while cancelled calls finish their cleanup."""
+        with self.inflight_lock:
+            if self.inflight_tasks:
+                self.deferred = stack.pop_all()
+
+    def call_finished(self, task: asyncio.Task[Any]) -> None:
+        """An HTTP handler can return 503 while its model call is still running."""
+        with self.inflight_lock:
+            self.inflight_tasks.discard(task)
+            if self.inflight_tasks or self.deferred is None:
+                return
+            held, self.deferred = self.deferred, None
+        # Releasing the route can block on the store. Keep the shared loop free for sibling calls.
+        threading.Thread(target=held.close, daemon=True).start()
+
     def signal_abort(self) -> None:
         """Wake waiting HTTP handlers after a drain timeout so shutdown finishes without hanging."""
         if self.abort_event is not None:
@@ -264,6 +282,7 @@ class EndpointRegistration:
 
             task = loop.create_task(run_call(), context=ctx)
             self.inflight_tasks.add(task)
+            task.add_done_callback(self.call_finished)
         abort_waiter = loop.create_task(abort_event.wait())
         try:
             done, _ = await asyncio.wait({task, abort_waiter}, return_when=asyncio.FIRST_COMPLETED)
@@ -275,8 +294,6 @@ class EndpointRegistration:
             abort_waiter.cancel()
             with suppress(asyncio.CancelledError):
                 await abort_waiter
-            with self.inflight_lock:
-                self.inflight_tasks.discard(task)
         if task in done:
             if task.cancelled():
                 return json_error_response(503, CLOSED_ERROR)
@@ -498,9 +515,12 @@ class SharedArtifactEndpointHost:
 
     def register(self, responder: ArtifactCallResponder) -> tuple[str, str]:
         """Register ``responder`` under a unique URL prefix and return ``(endpoint_id, base_url)``."""
-        responder.closed.clear()
+        return self.register_entry(EndpointRegistration(responder))
+
+    def register_entry(self, registration: EndpointRegistration) -> tuple[str, str]:
+        """Register a rollout whose owner needs to observe its calls after unregister."""
+        registration.responder.closed.clear()
         endpoint_id = uuid.uuid4().hex
-        registration = EndpointRegistration(responder)
         with self.lock:
             if self.runtime.loop is None:
                 raise RuntimeError("shared artifact endpoint host is not running")
