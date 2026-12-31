@@ -1491,6 +1491,146 @@ def test_unchanged_serving_request_skips_write_lock_and_checks_lease(open_coordi
 
 
 @pytest.mark.unit
+def test_registered_calls_survive_withdrawal_and_block_stale_cache_hits(open_coordination):
+    stores = open_coordination()
+    lease = stores.lease.acquire("control", now=0)
+    table = stores.served
+    served = ServedArtifact("a", "http://engine", "model")
+    other = ServedArtifact("b", served.url, served.model_name)
+    table.write(ScenarioModel("s"), served, control_lease_number=lease.number)
+    table.write(ScenarioModel("t"), other, control_lease_number=lease.number)
+    sequence = table.changed_sequence()
+    first = table.begin_request("s", served)
+    second = table.begin_request("t", other)
+    assert first and second and first != second
+    assert table.begin_request("s", other) is None and table.changed_sequence() == sequence
+    harness = table.begin_request("s", other, require_artifact=False)
+    assert harness
+    table.end_request(harness)
+    assert not table.has_requests(ServedArtifact("a", served.url, "another-model"))
+    table.delete(ScenarioModel("s"), control_lease_number=lease.number)
+    assert table.begin_request("s", served) is None
+    table.end_request(second)
+    table.end_request(second)
+    assert table.has_requests(other)
+    table.end_request(first)
+    assert not table.has_requests(other)
+
+
+@pytest.mark.unit
+def test_one_statement_finds_the_due_stops_and_the_idle_ones(open_coordination):
+    stores = open_coordination()
+    lease = stores.lease.acquire("control", now=0)
+    table = stores.served
+    assert table.due_or_idle_stops(10) == ()
+    due = ScheduledStop(ServedArtifact("due", "http://one", "m1"), 10)
+    busy = ScheduledStop(ServedArtifact("busy", "http://two", "m2"), 20)
+    # Each idle endpoint has the URL of one busy endpoint and the model of the other.
+    idle = ScheduledStop(ServedArtifact("idle", "http://one", "m2"), 30)
+    busy_alias = ScheduledStop(ServedArtifact("alias", "http://two", "m2"), 40)
+    other_idle = ScheduledStop(ServedArtifact("other", "http://two", "m1"), 50)
+    for stop in (other_idle, busy_alias, idle, busy, due):
+        table.schedule_stop(stop, control_lease_number=lease.number)
+    calls = []
+    for stop in (due, due, busy, busy):
+        table.write(ScenarioModel("s"), stop.served, control_lease_number=lease.number)
+        calls.append(table.begin_request("s", stop.served))
+        table.delete(ScenarioModel("s"), control_lease_number=lease.number)
+    assert all(calls)
+    statements = []
+
+    def record_statement(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    engine = table.database.engine
+    sqlalchemy.event.listen(engine, "before_cursor_execute", record_statement)
+    try:
+        found = table.due_or_idle_stops(10)
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", record_statement)
+    assert len(statements) == 1
+    assert found == (due, idle, other_idle)
+    table.end_request(calls.pop())
+    assert table.due_or_idle_stops(10) == found
+    table.end_request(calls.pop())
+    assert table.due_or_idle_stops(10) == (due, busy, idle, busy_alias, other_idle)
+
+
+@pytest.mark.unit
+def test_admission_rechecks_a_binding_republished_while_waiting_for_the_row(open_coordination, monkeypatch):
+    stores = open_coordination()
+    table = stores.served
+    lease = stores.lease.acquire("control", now=0)
+    served = ServedArtifact("a", "http://engine", "model")
+    table.write(ScenarioModel("s"), served, control_lease_number=lease.number)
+    # Simulate the old row disappearing under PostgreSQL's locking SELECT. Only the next
+    # statement sees the identical binding in the new publication.
+    monkeypatch.setattr(type(table.database), "locks_rows", True)
+
+    def miss_old_row(conn, clause, multiparams, params, execution_options, result):
+        assert result.fetchone() is not None
+
+    engine = table.database.engine
+    sqlalchemy.event.listen(engine, "after_execute", miss_old_row, once=True)
+    try:
+        assert table.begin_request("s", served)
+    finally:
+        sqlalchemy.event.remove(engine, "after_execute", miss_old_row)
+    assert table.has_requests(served)
+
+
+@pytest.mark.unit
+def test_withdrawal_waits_for_an_admission_that_already_read_the_binding(open_coordination):
+    stores = open_coordination()
+    lease = stores.lease.acquire("control", now=0)
+    table = stores.served
+    served = ServedArtifact("a", "http://engine", "model")
+    table.write(ScenarioModel("s"), served, control_lease_number=lease.number)
+    inserting, release, withdrawing, withdrawn = (threading.Event() for _ in range(4))
+
+    def before_insert(conn, cursor, statement, params, context, many):
+        if context.isinsert and context.compiled.statement.table.name == "serving_request":
+            inserting.set()
+            assert release.wait(10)
+
+    def withdraw():
+        withdrawing.set()
+        table.request("s", WITHDRAWAL, control_lease_number=lease.number, stop_delay_seconds=10, now=1)
+        withdrawn.set()
+
+    engine = table.database.engine
+    sqlalchemy.event.listen(engine, "before_cursor_execute", before_insert)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            admission = executor.submit(table.begin_request, "s", served)
+            try:
+                assert inserting.wait(5)
+                retirement = executor.submit(withdraw)
+                assert withdrawing.wait(5)
+                assert not withdrawn.wait(0.05)
+            finally:
+                release.set()
+            assert admission.result(5)
+            retirement.result(5)
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", before_insert)
+    assert table.due_stops(11) == (ScheduledStop(served, 11),)
+    assert table.has_requests(served) and table.begin_request("s", served) is None
+
+
+@pytest.mark.unit
+def test_a_failed_request_cleanup_does_not_fail_the_answer(open_coordination, monkeypatch, caplog):
+    table = open_coordination().served
+
+    def unavailable(*, write):
+        raise OSError("offline")
+
+    monkeypatch.setattr(table.database, "connection", unavailable)
+    table.end_request("request")
+    assert "stop deadline still applies" in caplog.text
+
+
+@pytest.mark.unit
 def test_replaced_routes_stop_only_when_unreferenced_and_cleanup_keeps_a_newer_stop(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)

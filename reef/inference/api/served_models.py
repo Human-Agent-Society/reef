@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
 from aiohttp import web
 from sqlalchemy.exc import SQLAlchemyError
 
+from reef.core.errors import ServiceUnavailableError
 from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, CACHE_SECONDS
 from reef.inference.anthropic import strip_billing_header_blocks
+from reef.inference.types import RuntimeLoadMismatchError
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.coordination.served_models import ServedModels
 
@@ -142,6 +146,34 @@ class ServedModelsCache:
     reads: dict[str, ScenarioServing] = field(default_factory=dict)
     locks_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     scenario_locks: dict[str, threading.Lock] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    @asynccontextmanager
+    async def hold(self, scenario: str, served: ServedArtifact, *, tracked: bool) -> AsyncIterator[None]:
+        """Hold the selected endpoint through the upstream call, even when another replica owns retirement."""
+        if not tracked:
+            yield
+            return
+        admission = asyncio.create_task(asyncio.to_thread(self.table.begin_request, scenario, served))
+
+        async def release() -> None:
+            # Cancellation can't stop the database thread. Wait for its commit before removing the call.
+            try:
+                registered = await admission
+            except (SQLAlchemyError, ReefError, OSError):
+                return  # The admission error is reported to the caller.
+            if registered is not None:
+                await asyncio.to_thread(self.table.end_request, registered)
+
+        try:
+            try:
+                request_id = await asyncio.shield(admission)
+            except (SQLAlchemyError, ReefError, OSError) as exc:
+                raise ServiceUnavailableError("Cannot register the inference request.") from exc
+            if request_id is None:
+                raise RuntimeLoadMismatchError("The selected route was withdrawn.")
+            yield
+        finally:
+            await asyncio.shield(release())
 
     def lock_for(self, scenario: str) -> threading.Lock:
         with self.locks_lock:

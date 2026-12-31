@@ -396,6 +396,15 @@ of the serving itself.
      - Reef asks which model APIs it can accept
      - The APIs that a client can call: ``openai``, ``responses``, ``anthropic``. When the handler lists ``openai`` in
        its ``native_apis``, Reef converts the calls of the other APIs.
+   * - ``retire_when_idle(url)``
+     - No
+     - The last route to an endpoint was withdrawn
+     - Return true to release it after the last tracked call closes or at the stop deadline, whichever comes first.
+       The deadline applies even if calls remain registered. The default waits for the deadline.
+       Before enabling early release, upgrade every evaluation worker, deploy handlers with
+       ``tracks_requests = True`` on every replica and let all calls and entire rollouts started by older versions finish.
+       A rollout between calls can still issue another untracked request.
+       To roll back, disable early release first and drain queued stops before restoring older versions.
    * - ``open``, ``adopt``, ``handler_for``, ``stop_serving``, ``release_unreferenced_artifacts``, ``shutdown``
      - No
      - The engine owner starts, takes over after a restart, releases what no route uses, and stops

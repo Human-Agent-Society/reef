@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -296,6 +297,10 @@ def test_a_layer_stays_below_the_install_and_keeps_the_token_out_of_synced_files
         if TOKEN_PLACEHOLDER in text:
             assert path in config_paths and descriptor.layout.locate_render(path) is None, path
     assert all(TOKEN_PLACEHOLDER not in argument for argument in install.args)
+    converted_install = layer_install(
+        tree, descriptor, replace(served, converted=True), "http://reef.invalid/reef/scenarios/s", "/home/me/install"
+    )
+    assert all(TOKEN_PLACEHOLDER not in argument for argument in converted_install.args)
 
 
 @pytest.mark.parametrize("adapter", BUILTIN_ADAPTERS)

@@ -43,6 +43,7 @@ from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingArtifactLayout
+from reef.train.entropic_advantages import adaptive_entropic_advantages
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE, RESULT_FILE
 from reef.train.objectives import TrainingSignal
@@ -687,6 +688,104 @@ def test_a_sample_longer_than_the_models_context_window_is_left_out_before_the_s
     )
     assert status.state == "finished" and status.metrics["unrenderable_samples"] == 2, status.error
     assert len(client.calls) == 1, "a job whose every sample is too long trains nothing"
+
+
+def rewarded_sample(
+    group: str, reward: float, *, token: int = 20, oversized: bool = False, segment: dict[str, int] | None = None
+) -> TrajectorySample:
+    """A trajectory sample with a finite reward, optional segment mark, and optional over-window tokens."""
+    sample = item(group=group, token=token)
+    sample.trajectory["extra"]["reef"]["reward"] = reward
+    if oversized:
+        sample.trajectory["extra"]["reef"]["training"].update(
+            tokens=[10, 11, token, 21, 22, 23],
+            loss_mask=[1, 0, 1, 0],
+            rollout_log_probs=[-0.2, -0.4, -0.1, -0.3],
+        )
+    return sample if segment is None else sample.with_training(segment=segment)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("oversized_index", [0, 1])
+def test_a_partially_fitting_multi_segment_attempt_is_left_out_atomically(component, client, oversized_index):
+    partial_attempt = tuple(
+        rewarded_sample(
+            "partial",
+            1.0,
+            token=20 + index,
+            oversized=index == oversized_index,
+            segment={"index": index, "count": 2},
+        )
+        for index in range(2)
+    )
+    client.window = 4
+    data = JobData(
+        "partial-gmb",
+        (
+            *partial_attempt,
+            rewarded_sample("partial", 1.0, token=22),
+            rewarded_sample("valid", 1.0, token=23),
+            rewarded_sample("valid", 0.0, token=24),
+        ),
+    )
+    status = train(component, data, "group_mean_baseline", batch_size=3)
+    assert status.state == "finished" and len(status.checkpoints) == 1, status.error
+    assert status.metrics["unrenderable_samples"] == 2
+    assert status.metrics["constant_groups"] == 1
+    ((_, steps, _),) = client.calls
+    assert [(row.tokens, row.advantage) for rows in steps for row in rows] == [
+        ((10, 11, 22, 21), 0.0),
+        ((10, 11, 23, 21), 0.5),
+        ((10, 11, 24, 21), -0.5),
+    ]
+
+    only_partial = train(component, JobData("only-partial", partial_attempt), "group_mean_baseline", batch_size=2)
+    assert only_partial.state == "finished" and only_partial.metrics["unrenderable_samples"] == 2
+    assert len(client.calls) == 1, "a job whose only multi-segment attempt overflows trains nothing"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("oversized_index", [0, 1])
+def test_a_partially_fitting_multi_segment_attempt_drops_before_tttd_comparison_sets(
+    component, client, oversized_index
+):
+    partial_attempt = tuple(
+        rewarded_sample(
+            "partial",
+            1.0,
+            token=20 + index,
+            oversized=index == oversized_index,
+            segment={"index": index, "count": 2},
+        )
+        for index in range(2)
+    )
+    client.window = 4
+    data = JobData(
+        "partial-tttd",
+        (
+            *partial_attempt,
+            rewarded_sample("partial", 1.0, token=22),
+            rewarded_sample("partial", 0.0, token=23),
+            rewarded_sample("valid", 0.0, token=24),
+            rewarded_sample("valid", 0.5, token=25),
+            rewarded_sample("valid", 1.0, token=26),
+        ),
+    )
+    status = train(component, data, "tttd", batch_size=3)
+    assert status.state == "finished" and len(status.checkpoints) == 1, status.error
+    assert status.metrics["unrenderable_samples"] == 2
+    assert status.metrics["small_groups"] == 1
+    expected_valid, _ = adaptive_entropic_advantages([0.0, 0.5, 1.0])
+    ((_, steps, _),) = client.calls
+    rows = [row for step in steps for row in step]
+    assert [row.tokens for row in rows] == [
+        (10, 11, 22, 21),
+        (10, 11, 23, 21),
+        (10, 11, 24, 21),
+        (10, 11, 25, 21),
+        (10, 11, 26, 21),
+    ]
+    assert [row.advantage for row in rows] == pytest.approx([0.0, 0.0, *expected_valid])
 
 
 def test_loss_alignment_mask_and_ttdd_centered_kl():

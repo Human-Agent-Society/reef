@@ -207,6 +207,7 @@ class InferenceReplica:
 
     async def forward(
         self,
+        scenario: str,
         served: ServedArtifact,
         call: ModelCall,
         *,
@@ -220,14 +221,15 @@ class InferenceReplica:
         ``RuntimeLoadMismatchError`` when the engine refuses the row's model name (421); ``answer`` then retries
         once."""
         try:
-            return await asyncio.wait_for(
-                call.send(
-                    InferenceArtifact(
-                        served.artifact_id, served_model=served.model_name, serving_config=serving_config
-                    )
-                ),
-                timeout=self.timeout_seconds,
-            )
+            async with self.rows.cache.hold(scenario, served, tracked=call.handler.tracks_requests):
+                return await asyncio.wait_for(
+                    call.send(
+                        InferenceArtifact(
+                            served.artifact_id, served_model=served.model_name, serving_config=serving_config
+                        )
+                    ),
+                    timeout=self.timeout_seconds,
+                )
         except UpstreamStatusError as exc:
             if exc.status == 421:
                 raise RuntimeLoadMismatchError("the engine refused the selected binding") from exc
@@ -319,20 +321,25 @@ class InferenceReplica:
                     # A bound attempt runs at most once, so no handler sends it again after a lost connection.
                     with self.connections.while_call_runs(sends_once=strict):
                         if streaming:
-                            return await self.streams.relay_stream(
-                                request,
-                                path,
-                                parsed,
-                                call,
-                                served,
-                                record=record,
-                                traffic=traffic,
-                                serving_config=serving_config,
-                                client_records_cut=request.headers.get(CLIENT_RECORDS_CUT_HEADER, "").strip().lower()
-                                in ("1", "true"),
-                            )
+                            async with self.rows.cache.hold(
+                                parsed.scenario, served, tracked=call.handler.tracks_requests
+                            ):
+                                return await self.streams.relay_stream(
+                                    request,
+                                    path,
+                                    parsed,
+                                    call,
+                                    served,
+                                    record=record,
+                                    traffic=traffic,
+                                    serving_config=serving_config,
+                                    client_records_cut=request.headers.get(CLIENT_RECORDS_CUT_HEADER, "")
+                                    .strip()
+                                    .lower()
+                                    in ("1", "true"),
+                                )
                         answered = await answer_while_connected(
-                            request, self.forward(served, call, serving_config=serving_config)
+                            request, self.forward(parsed.scenario, served, call, serving_config=serving_config)
                         )
                     if answered is None:
                         return web.Response(status=CLIENT_CLOSED_REQUEST_STATUS, reason="Client Closed Request")

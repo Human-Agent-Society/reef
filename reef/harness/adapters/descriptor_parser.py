@@ -235,10 +235,12 @@ def parse_layer(raw: Any, where: str) -> AdapterLayer | None:
     """``run.layer``, or ``None`` without one; DescriptorError names the first malformed field."""
     if raw is None:
         return None
-    if not isinstance(raw, Mapping) or not set(raw) <= {"args", "env", "register", "unregister"}:
-        raise DescriptorError(f"{where} run 'layer' must be an object of args, env, register and unregister")
+    if not isinstance(raw, Mapping) or not set(raw) <= {"args", "converted_args", "env", "register", "unregister"}:
+        raise DescriptorError(
+            f"{where} run 'layer' must be an object of args, converted_args, env, register and unregister"
+        )
     groups: dict[str, tuple[tuple[str, ...], ...]] = {}
-    for name in ("args", "register", "unregister"):
+    for name in ("args", "converted_args", "register", "unregister"):
         value = raw.get(name, [])
         if not isinstance(value, list) or not all(isinstance(group, list) for group in value):
             raise DescriptorError(f"{where} run layer {name!r} must be a list of argument groups")
@@ -248,7 +250,11 @@ def parse_layer(raw: Any, where: str) -> AdapterLayer | None:
         raise DescriptorError(f"{where} run layer 'env' must map strings to strings")
     try:
         return AdapterLayer(
-            args=groups["args"], env=dict(env), register=groups["register"], unregister=groups["unregister"]
+            args=groups["args"],
+            converted_args=groups["converted_args"],
+            env=dict(env),
+            register=groups["register"],
+            unregister=groups["unregister"],
         )
     except DescriptorError as exc:
         raise DescriptorError(f"{where}: {exc}") from exc

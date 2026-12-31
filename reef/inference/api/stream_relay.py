@@ -100,6 +100,7 @@ class StreamRelay:
         error: str | None = None
         recorded = False
         client_cut = False
+        unhandled = False
         response: web.StreamResponse | None = None
         relay: SSERelay | None = None
         captured_stream = upstream.record_response_pending or upstream.record_response is not None
@@ -170,12 +171,14 @@ class StreamRelay:
             # The engine's stream can reset too: only a reset of the client's connection is a client cut.
             client_cut = request.transport is None or request.transport.is_closing()
             if response is None:
+                unhandled = True
                 raise
             complete = False
             error = CLIENT_DISCONNECT_ERROR
         except (aiohttp.ClientError, ValueError, RuntimeLoadMismatchError, TimeoutError) as exc:
             if response is None or not response.prepared:
                 # Setup failed before the client response started: the error is the answer.
+                unhandled = True
                 raise
             complete = False
             error = "the engine's stream timed out" if isinstance(exc, TimeoutError) else str(exc)
@@ -183,34 +186,53 @@ class StreamRelay:
             client_cut = True
             complete = False
             error = STREAM_CANCELLED_ERROR
+            unhandled = True
+            raise
+        except Exception as exc:
+            complete = False
+            if error is None:
+                error = type(exc).__name__
+            unhandled = True
+            raise
+        except BaseException:
+            complete = False
+            unhandled = True
             raise
         finally:
-            await upstream.close()
-            if error is not None:
-                logger.warning("stream of %s for %s ended early: %s", path, parsed.scenario, error)
-            # A stream that the engine failed keeps its record, also when the client cut it afterwards.
-            engine_failed = (relay is not None and relay.error is not None) or (
-                upstream.record_response is not None and inference_aborted(upstream.record_response)
-            )
-            if record and not recorded and not (client_cut and client_records_cut and not engine_failed):
-                raw_body = b"" if upstream.record_response is not None else bytes(body)
-                try:
-                    await asyncio.to_thread(
-                        self.records.record_stream,
-                        parsed,
-                        call.recorded,
-                        upstream,
-                        raw_body,
-                        served.artifact_id,
-                        traffic,
-                        complete=complete,
-                        error=error,
-                        # A complete stream that no relay read, such as SSE sent as text/plain, keeps the text
-                        # that ``stream_record`` reads from its body.
-                        aggregated_text=UNSET_AGGREGATED_TEXT if complete and relay is None else None,
-                    )
-                except Exception:
-                    logger.exception("could not append the record of a stream of %s", parsed.scenario)
+            try:
+                await upstream.close()
+                if error is not None:
+                    logger.warning("stream of %s for %s ended early: %s", path, parsed.scenario, error)
+                # A stream that the engine failed keeps its record, also when the client cut it afterwards.
+                engine_failed = (relay is not None and relay.error is not None) or (
+                    upstream.record_response is not None and inference_aborted(upstream.record_response)
+                )
+                if record and not recorded and not (client_cut and client_records_cut and not engine_failed):
+                    raw_body = b"" if upstream.record_response is not None else bytes(body)
+                    try:
+                        await asyncio.to_thread(
+                            self.records.record_stream,
+                            parsed,
+                            call.recorded,
+                            upstream,
+                            raw_body,
+                            served.artifact_id,
+                            traffic,
+                            complete=complete,
+                            error=error,
+                            # A complete stream that no relay read, such as SSE sent as text/plain, keeps the text
+                            # that ``stream_record`` reads from its body.
+                            aggregated_text=UNSET_AGGREGATED_TEXT if complete and relay is None else None,
+                        )
+                    except Exception:
+                        logger.exception("could not append the record of a stream of %s", parsed.scenario)
+            except BaseException:
+                unhandled = True
+                raise
+            finally:
+                if unhandled and response is not None and response.prepared and request.transport is not None:
+                    # Standard SDKs accept a clean HTTP EOF even without an SSE terminal event.
+                    request.transport.abort()
         if response.prepared and 200 <= upstream.status < 300 and not complete and error != INFERENCE_ABORT_ERROR:
             # Standard SDKs accept a clean HTTP EOF even without an SSE terminal event.
             transport = request.transport
