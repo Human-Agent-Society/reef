@@ -2504,34 +2504,88 @@ def test_a_job_loads_the_checkpoint_it_continues_and_its_optimizer_state_as_it_c
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("record", "load_optimizer_state", "use_checkpoint_scheduler", "expected_override"),
+    ("record", "load_optimizer_state", "use_checkpoint_scheduler", "disabled", "expected_auto", "expected_override"),
     [
-        ({"has_optimizer_state": True}, None, False, True),
-        ({"has_optimizer_state": True}, True, False, True),
-        ({"has_optimizer_state": True}, None, True, False),
-        ({"has_optimizer_state": True}, False, False, False),
-        ({"has_optimizer_state": False}, None, False, False),
+        ({"has_optimizer_state": True}, None, False, False, True, True),
+        ({"has_optimizer_state": True}, True, False, False, True, True),
+        ({"has_optimizer_state": True}, None, True, False, True, False),
+        ({"has_optimizer_state": True}, None, False, True, False, False),
+        ({"has_optimizer_state": True}, False, False, False, False, False),
+        ({"has_optimizer_state": False}, None, False, False, False, False),
     ],
 )
-def test_load_start_checkpoint_overrides_scheduler_unless_checkpoint_scheduler_kept(
+def test_load_start_checkpoint_defers_scheduler_override_until_role_resolution(
     tmp_path: Path,
     record: dict[str, bool],
     load_optimizer_state: bool | None,
     use_checkpoint_scheduler: bool,
+    disabled: bool,
+    expected_auto: bool,
     expected_override: bool,
 ) -> None:
+    from reef.train.slime_backend.reef_adapters.train_groups import resolve_default_scheduler_override
+
     saved_rollout(tmp_path, 5, record)
     args = start_args(
         tmp_path,
         override_opt_param_scheduler=False,
         use_checkpoint_opt_param_scheduler=use_checkpoint_scheduler,
+        reef_override_opt_param_scheduler_disabled=disabled,
     )
     startup.load_start_checkpoint(args, 5, load_optimizer_state)
-    assert args.override_opt_param_scheduler is expected_override
+    assert args.override_opt_param_scheduler is False
+    assert args.reef_auto_override_opt_param_scheduler is expected_auto
+    resolved = resolve_default_scheduler_override(args, base_args=args)
+    assert resolved.override_opt_param_scheduler is expected_override
+    if expected_override:
+        assert args.override_opt_param_scheduler is False
 
     first = start_args(tmp_path / "empty", load="/models/test", override_opt_param_scheduler=False)
     startup.load_start_checkpoint(first, None, None)
     assert first.override_opt_param_scheduler is False
+    assert not getattr(first, "reef_auto_override_opt_param_scheduler", False)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("options", "expected_disabled", "expected_use_checkpoint", "expected_override"),
+    [
+        ({}, False, False, True),
+        ({"override-opt-param-scheduler": False}, True, False, False),
+        ({"use-checkpoint-opt-param-scheduler": True}, False, True, False),
+    ],
+)
+def test_job_options_control_scheduler_override_opt_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, object],
+    expected_disabled: bool,
+    expected_use_checkpoint: bool,
+    expected_override: bool,
+) -> None:
+    from reef.train.slime_backend.reef_adapters.train_groups import resolve_default_scheduler_override
+
+    def fake_prepare(arguments: list[str], *, execution: object) -> tuple[SimpleNamespace, object]:
+        parsed = start_args(
+            tmp_path,
+            override_opt_param_scheduler="--override-opt-param-scheduler" in arguments,
+            use_checkpoint_opt_param_scheduler="--use-checkpoint-opt-param-scheduler" in arguments,
+            reef_auto_override_opt_param_scheduler=False,
+            reef_override_opt_param_scheduler_disabled=False,
+        )
+        return parsed, None
+
+    monkeypatch.setattr(argument_module, "prepare_slime_arguments", fake_prepare)
+    monkeypatch.setattr(argument_module, "loss_family_arguments", lambda args, family, arguments: (args, None))
+    saved_rollout(tmp_path, 5, {"has_optimizer_state": True})
+    parameters = SlimeJobParameters.from_parameters({"objective": REWARD_OBJECTIVE, "options": options})
+    args, _, _ = argument_module.job_slime_arguments(settings(), resolve_loss_family(REWARD_OBJECTIVE), parameters)
+    assert args.reef_override_opt_param_scheduler_disabled is expected_disabled
+    assert args.use_checkpoint_opt_param_scheduler is expected_use_checkpoint
+    startup.load_start_checkpoint(args, 5, None)
+    resolved = resolve_default_scheduler_override(args, base_args=args)
+    assert resolved.override_opt_param_scheduler is expected_override
+    assert not (resolved.override_opt_param_scheduler and resolved.use_checkpoint_opt_param_scheduler)
 
 
 @pytest.mark.unit

@@ -207,6 +207,29 @@ def role_arguments(args: SlimeArguments, role: str) -> SlimeArguments:
     return role_args
 
 
+def resolve_default_scheduler_override(
+    role_args: SlimeArguments, *, base_args: SlimeArguments | None = None
+) -> SlimeArguments:
+    """Apply the deferred automatic ``override_opt_param_scheduler`` default to ``role_args``.
+
+    Leaves ``role_args`` untouched unless ``reef_auto_override_opt_param_scheduler`` is set, the role loads
+    optimizer state without ``finetune``, and neither ``use_checkpoint_opt_param_scheduler`` nor the explicit
+    per-job opt-out ``reef_override_opt_param_scheduler_disabled`` is enabled. When ``role_args`` is ``base_args``,
+    mutates a shallow copy so sibling roles derive from the unmodified base namespace.
+    """
+    if (
+        not getattr(role_args, "reef_auto_override_opt_param_scheduler", False)
+        or getattr(role_args, "no_load_optim", False)
+        or getattr(role_args, "finetune", False)
+        or getattr(role_args, "use_checkpoint_opt_param_scheduler", False)
+        or getattr(role_args, "reef_override_opt_param_scheduler_disabled", False)
+    ):
+        return role_args
+    resolved = copy.copy(role_args) if base_args is not None and role_args is base_args else role_args
+    resolved.override_opt_param_scheduler = True
+    return resolved
+
+
 def prepare_critic_args(args: SlimeArguments) -> SlimeArguments:
     """Derive a critic namespace and apply Reef's role-specific policy."""
     if args.megatron_config_path is not None:
@@ -237,7 +260,7 @@ def prepare_critic_args(args: SlimeArguments) -> SlimeArguments:
         if critic_args.custom_model_provider_path == REEF_MODEL_PROVIDER_PATH:
             critic_args.custom_model_provider_path = critic_args.reef_chained_model_provider_path
     apply_critic_checkpoint_roots(critic_args)
-    return critic_args
+    return resolve_default_scheduler_override(critic_args)
 
 
 def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
@@ -253,9 +276,9 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
         is_loaded = is_optimizer_state_loaded(
             Path(critic_save).expanduser(), critic_rollout_id, critic_args.reef_load_optimizer_state
         )
-        if is_loaded and not getattr(critic_args, "use_checkpoint_opt_param_scheduler", False):
-            # Allow follow-up jobs to change critic lr, batch size, or schedule options unless explicitly kept.
-            critic_args.override_opt_param_scheduler = True
+        critic_args.reef_auto_override_opt_param_scheduler = is_loaded and not getattr(
+            critic_args, "reef_override_opt_param_scheduler_disabled", False
+        )
         if not is_loaded:
             logger.warning(
                 "the critic loads rollout %d's checkpoint without its optimizer state: it rebuilds the fp32 master "
@@ -269,7 +292,9 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
         # run's, not the checkpoint's: the earlier run may have used another
         # batch size, and Megatron otherwise refuses a schedule whose total
         # iteration count differs.
-        if not getattr(critic_args, "use_checkpoint_opt_param_scheduler", False):
+        is_disabled = getattr(critic_args, "reef_override_opt_param_scheduler_disabled", False)
+        critic_args.reef_auto_override_opt_param_scheduler = not is_disabled
+        if not is_disabled and not getattr(critic_args, "use_checkpoint_opt_param_scheduler", False):
             critic_args.override_opt_param_scheduler = True
         load, reason = critic_init, "starts from the checkpoint in --critic-init"
         is_loaded = critic_args.reef_load_optimizer_state is not False
@@ -289,6 +314,7 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
     critic_args.no_load_rng = False
     critic_args.finetune = False
     critic_args.ckpt_step = None
+    resolve_default_scheduler_override(critic_args)
     logger.info("critic %s %s", reason, load)
 
 
@@ -306,7 +332,7 @@ def create_train_groups(
     ``args.start_rollout_id`` when that is unset. A failure releases every
     started group.
     """
-    actor_args = role_arguments(args, "actor")
+    actor_args = resolve_default_scheduler_override(role_arguments(args, "actor"), base_args=args)
     actor_group = SlimeTrainGroup(
         args=actor_args,
         num_nodes=args.actor_num_nodes,
@@ -350,4 +376,11 @@ def create_train_groups(
         raise
 
 
-__all__ = ["SlimeTrainGroup", "create_train_groups", "merge_rank_metrics", "prepare_critic_args", "role_arguments"]
+__all__ = [
+    "SlimeTrainGroup",
+    "create_train_groups",
+    "merge_rank_metrics",
+    "prepare_critic_args",
+    "resolve_default_scheduler_override",
+    "role_arguments",
+]

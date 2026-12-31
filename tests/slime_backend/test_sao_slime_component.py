@@ -463,13 +463,15 @@ def test_prepare_critic_args_starts_the_critic_from_an_init_checkpoint_until_it_
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("source", "has_optimizer", "load_optimizer_state", "use_checkpoint_scheduler", "expected_override"),
+    ("source", "has_optimizer", "load_optimizer_state", "use_checkpoint_scheduler", "disabled", "expected_override"),
     [
-        ("save", True, None, False, True),
-        ("save", True, None, True, False),
-        ("save", True, False, False, False),
-        ("init", True, None, False, True),
-        ("init", True, None, True, False),
+        ("save", True, None, False, False, True),
+        ("save", True, None, True, False, False),
+        ("save", True, None, False, True, False),
+        ("save", True, False, False, False, False),
+        ("init", True, None, False, False, True),
+        ("init", True, None, True, False, False),
+        ("init", True, None, False, True, False),
     ],
 )
 def test_apply_critic_checkpoint_roots_overrides_scheduler_unless_checkpoint_scheduler_kept(
@@ -478,6 +480,7 @@ def test_apply_critic_checkpoint_roots_overrides_scheduler_unless_checkpoint_sch
     has_optimizer: bool,
     load_optimizer_state: bool | None,
     use_checkpoint_scheduler: bool,
+    disabled: bool,
     expected_override: bool,
 ) -> None:
     from reef.storage.durable_files import write_json
@@ -511,6 +514,7 @@ def test_apply_critic_checkpoint_roots_overrides_scheduler_unless_checkpoint_sch
         reef_load_optimizer_state=load_optimizer_state,
         override_opt_param_scheduler=False,
         use_checkpoint_opt_param_scheduler=use_checkpoint_scheduler,
+        reef_override_opt_param_scheduler_disabled=disabled,
     )
     apply_critic_checkpoint_roots(critic_args)
     assert critic_args.override_opt_param_scheduler is expected_override
