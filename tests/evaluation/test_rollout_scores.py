@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import math
+from fractions import Fraction
+from itertools import permutations
+from sys import float_info
 
 import pytest
 
 from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest
-from reef.protocol.evaluation.scores import RolloutScore, RolloutScores, mean_score
+from reef.protocol.evaluation.scores import PairedMeans, RolloutScore, RolloutScores, mean_benchmark_score, mean_score
 
 FAILED = RolloutScore.failed()
 
@@ -56,6 +59,40 @@ def test_rollout_scores_hold_the_same_number_of_rollouts_for_every_task() -> Non
 def test_the_mean_leaves_out_a_failed_rollout() -> None:
     assert mean_score((RolloutScore.scored(1.0), RolloutScore.scored(0.0), FAILED)) == 0.5
     assert mean_score((FAILED,)) is None
+    assert mean_benchmark_score([]) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("large", [float_info.max, -float_info.max])
+def test_finite_rollouts_have_a_mean_in_every_order(large: float) -> None:
+    for values in ((large, large), (large, large, -large, -large), (large, large, -large, -large, 0.5)):
+        expected = float(sum(map(Fraction, values), Fraction()) / len(values))
+        for order in set(permutations(values)):
+            rollouts = tuple(map(RolloutScore.scored, order))
+            assert mean_score(iter((*rollouts, FAILED))) == expected
+            assert mean_benchmark_score(iter(order)) == expected
+            assert mean_benchmark_score((*order, None)) is None
+
+
+@pytest.mark.unit
+def test_cancelling_scores_keep_the_rounding_of_an_ordinary_total() -> None:
+    limit = 1e308
+    alternating = (limit, -limit, limit, -limit, 0.1, 0.2)
+    grouped = (limit, limit, -limit, -limit, 0.1, 0.2)
+    # Dividing the exact sum before rounding would put just one order below this threshold.
+    expected = math.fsum(alternating) / len(alternating)
+    for values in (alternating, grouped):
+        assert mean_score(map(RolloutScore.scored, values)) == expected
+        assert mean_benchmark_score(values) == expected
+
+
+@pytest.mark.unit
+def test_paired_means_keep_only_complete_pairs_when_the_sum_overflows() -> None:
+    large = RolloutScore.scored(1e308)
+    zero = RolloutScore.scored(0.0)
+    candidate = scores((large, large, zero))
+    current = scores((zero, zero, FAILED))
+    assert PairedMeans.of(candidate, current) == PairedMeans(1e308, 0.0, paired=2, dropped=1)
 
 
 @pytest.mark.unit
