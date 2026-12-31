@@ -17,8 +17,8 @@ class SlimeArguments(Namespace):
 
     update_weight_transport is a str naming Slime's --update-weight-transport
     carrier ("nccl" or "disk" in Slime's parser). A partial namespace defaults
-    it to "nccl". Reef's validate_slime_args accepts only "nccl" because
-    SlimeTrainGroup.update_weights does not run RayTrainGroup's engine reload
+    it to "nccl". Reef's validate_slime_args and actor role_arguments accept
+    only "nccl" because SlimeTrainGroup.update_weights does not run RayTrainGroup's engine reload
     after UpdateWeightFromDisk writes checkpoints.
     """
 

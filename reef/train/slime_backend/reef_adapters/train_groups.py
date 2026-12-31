@@ -18,6 +18,7 @@ from reef.execution.executor.base import Executor, ExecutorLaunch
 from reef.execution.executor.failure import ExecutorFailureListener
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.executors.config import slime_executor_class
+from reef.train.slime_backend.reef_adapters.preflight import validate_update_weight_transport
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     MEGATRON_TRACKER,
     is_optimizer_state_loaded,
@@ -193,12 +194,16 @@ class SlimeTrainGroup:
 
 def role_arguments(args: SlimeArguments, role: str) -> SlimeArguments:
     """The arguments of the ``role`` workers, ``actor`` or ``critic``: ``args`` with the overrides that the file of
-    ``--megatron-config-path`` gives the role, or ``args`` itself without the file. Each call reads the file."""
+    ``--megatron-config-path`` gives the role, or ``args`` itself without the file. Each call reads the file and
+    refuses an actor override of ``update_weight_transport`` other than ``"nccl"``."""
     if args.megatron_config_path is None:
         return args
     from slime.utils.arguments import parse_megatron_role_args
 
-    return SlimeArguments(**vars(parse_megatron_role_args(args, args.megatron_config_path, role=role)))
+    role_args = SlimeArguments(**vars(parse_megatron_role_args(args, args.megatron_config_path, role=role)))
+    if role == "actor":
+        validate_update_weight_transport(role_args, source="the actor overrides of --megatron-config-path")
+    return role_args
 
 
 def prepare_critic_args(args: SlimeArguments) -> SlimeArguments:

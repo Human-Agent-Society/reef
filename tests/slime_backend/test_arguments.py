@@ -234,6 +234,73 @@ def test_prepare_slime_arguments_refuses_disk_weight_transport_before_worker_sta
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("overrides", [{}, {"update_weight_transport": "nccl"}])
+def test_role_arguments_accept_nccl_or_omitted_actor_weight_transport(tmp_path, overrides) -> None:
+    import yaml
+    from tests.support.slime_component import install_slime_parser_stubs
+
+    from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
+
+    install_slime_parser_stubs()
+    pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
+    config_path = tmp_path / "megatron.yaml"
+    config_path.write_text(
+        yaml.safe_dump({"megatron": [{"name": "actor", "role": "actor", "overrides": overrides}]}),
+        encoding="utf-8",
+    )
+    args = component_args(megatron_config_path=str(config_path))
+    assert role_arguments(args, "actor").update_weight_transport == "nccl"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("transport", ["disk", "gloo"])
+def test_role_arguments_refuse_non_nccl_actor_weight_transport_override(tmp_path, transport: str) -> None:
+    import yaml
+    from tests.support.slime_component import install_slime_parser_stubs
+
+    from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
+
+    install_slime_parser_stubs()
+    pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
+    config_path = tmp_path / "megatron.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {"megatron": [{"name": "actor", "role": "actor", "overrides": {"update_weight_transport": transport}}]}
+        ),
+        encoding="utf-8",
+    )
+    args = component_args(megatron_config_path=str(config_path))
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            f"update_weight_transport='nccl' (got {transport!r}) in the actor overrides of --megatron-config-path"
+        ),
+    ):
+        role_arguments(args, "actor")
+
+
+@pytest.mark.unit
+def test_role_arguments_leave_critic_weight_transport_override_unchecked(tmp_path) -> None:
+    import yaml
+    from tests.support.slime_component import install_slime_parser_stubs
+
+    from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
+
+    install_slime_parser_stubs()
+    pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
+    config_path = tmp_path / "megatron.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {"megatron": [{"name": "critic", "role": "critic", "overrides": {"update_weight_transport": "disk"}}]}
+        ),
+        encoding="utf-8",
+    )
+    args = component_args(megatron_config_path=str(config_path))
+    assert role_arguments(args, "critic").update_weight_transport == "disk"
+    assert role_arguments(args, "actor").update_weight_transport == "nccl"
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("allocator_settings", "enabled"),
     [

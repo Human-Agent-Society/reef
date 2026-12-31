@@ -47,11 +47,26 @@ def validate_slime_args(args: SlimeArguments, spec: SlimeAlgorithm | None) -> No
         )
     if args.release_train:
         raise ValueError("the training workers keep running through a job; remove --release-train")
+    validate_update_weight_transport(args)
+
+
+def validate_update_weight_transport(args: SlimeArguments, *, source: str | None = None) -> None:
+    """Refuse any ``update_weight_transport`` other than ``"nccl"``.
+
+    When ``source`` names where the value came from (such as the actor overrides
+    in ``--megatron-config-path``), the error directs the operator to remove
+    that override instead of the CLI flag.
+    """
     if args.update_weight_transport != "nccl":
-        raise ValueError(
-            f"Reef supports only update_weight_transport='nccl' (got {args.update_weight_transport!r}); "
-            "disk weight sync does not reload Slime's rollout engines; "
+        where = "" if source is None else f" in {source}"
+        fix = (
             "remove --update-weight-transport or set it to nccl"
+            if source is None
+            else "remove the override or set it to nccl"
+        )
+        raise ValueError(
+            f"Reef supports only update_weight_transport='nccl' (got {args.update_weight_transport!r}){where}; "
+            f"disk weight sync does not reload Slime's rollout engines; {fix}"
         )
 
 

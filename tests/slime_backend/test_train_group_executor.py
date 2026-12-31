@@ -266,6 +266,35 @@ def test_create_train_groups_releases_actor_when_critic_setup_fails(
             launched.shutdown()
 
 
+def test_create_train_groups_refuses_disk_actor_override_before_launching_workers(make_group, tmp_path) -> None:
+    import yaml
+    from tests.support.slime_component import install_slime_parser_stubs
+
+    install_slime_parser_stubs()
+    pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
+    config_path = tmp_path / "megatron.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {"megatron": [{"name": "actor", "role": "actor", "overrides": {"update_weight_transport": "disk"}}]}
+        ),
+        encoding="utf-8",
+    )
+    args = make_group(
+        megatron_config_path=str(config_path),
+        actor_num_nodes=1,
+        actor_num_gpus_per_node=2,
+        kl_coef=0,
+        use_kl_loss=False,
+        use_opd=False,
+        use_critic=False,
+        start_rollout_id=None,
+    ).args
+
+    with pytest.raises(ValueError, match=r"update_weight_transport='nccl' \(got 'disk'\)"):
+        train_groups.create_train_groups(args, {"actor": "actor-pg"}, actor_cls=_Worker)
+    assert args.launches == []
+
+
 @pytest.mark.parametrize("invalid", [None, {"dp_size": 99}])
 def test_a_start_refuses_a_missing_or_inconsistent_parallel_layout(make_group, monkeypatch, invalid):
     group = make_group()
