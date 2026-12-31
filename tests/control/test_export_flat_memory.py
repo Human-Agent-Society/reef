@@ -22,7 +22,7 @@ from reef.control.operations.data_transfer import ArchiveWriters, run_export
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.tasks.harbor import write_harbor_task
-from reef.core.work.data import DataExportRequest, ExportSet
+from reef.core.work.data import MAX_QUERY_LIMIT, DataExportRequest, ExportSet
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, EvaluationRollout
 from reef.core.work.queue import NewWork
 from reef.storage.data.items import NewItem, StoredItem
@@ -85,10 +85,6 @@ class ArchiveCapture:
         ("trajectory_set", ["t0", "t1", "t2", "t3", "t4"]),
         ("benchmark", ["task-0", "task-1", "task-2", "task-3", "task-4"]),
         ("kind", ["t0", "t1", "t2", "t3", "t4", "t-other"]),
-        (
-            "all",
-            ["t0", "t1", "t2", "t3", "t4", "t-other", "task-0", "task-1", "task-2", "task-3", "task-4", "task-other"],
-        ),
     ],
 )
 def test_run_export_by_set_and_filter_pages_with_export_read_items_and_drops_each_page(
@@ -178,6 +174,156 @@ def test_run_export_by_set_and_filter_pages_with_export_read_items_and_drops_eac
     assert held == [0] + [1] * (len(queries) - 1)
 
     with tarfile.open(target) as tar:
+        manifest = [json.loads(line) for line in tar.extractfile("manifest.jsonl").read().splitlines()]
+        assert [entry["id"] for entry in manifest] == expected_ids
+        for entry in manifest:
+            if entry["kind"] == "task":
+                assert f"{entry['path']}/task.toml" in tar.getnames()
+            else:
+                expected_marker = "other" if entry["id"] == "t-other" else f"m-{entry['id'][1:]}"
+                assert json.loads(tar.extractfile(entry["path"]).read()) == trajectory_doc(
+                    entry["id"], expected_marker
+                )
+
+
+@pytest.mark.unit
+def test_run_export_unfiltered_lists_without_content_and_reads_many_in_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(data_transfer, "EXPORT_READ_ITEMS", 2)
+    task_root = tmp_path / "tasks"
+    default_target = tmp_path / "export-default.tar.gz"
+    paged_target = tmp_path / "export-paged.tar.gz"
+    all_ids = ["t0", "t1", "t2", "t3", "t4", "t-other", "task-0", "task-1", "task-2", "task-3", "task-4", "task-other"]
+    with closing(
+        SQLiteDataStore(tmp_path / "data", LocalTaskFileStore(tmp_path / "t"), LocalSegmentStore(tmp_path / "s"))
+    ) as store:
+        store.create(
+            "acme",
+            [
+                NewItem(
+                    f"t{n}", trajectory_doc(f"t{n}", f"m-{n}"), {"kind": "trajectory", "trajectory_sets": ["day-1"]}
+                )
+                for n in range(5)
+            ]
+            + [
+                NewItem(
+                    "t-other",
+                    trajectory_doc("t-other", "other"),
+                    {"kind": "trajectory", "trajectory_sets": ["day-2"]},
+                )
+            ],
+        )
+        store.create(
+            "acme",
+            [
+                NewItem(
+                    f"task-{n}",
+                    write_harbor_task(task_for(f"task-{n}", "r1", 9000 + n), task_root),
+                    {"kind": "task", "benchmarks": ["bench-1"]},
+                )
+                for n in range(5)
+            ]
+            + [
+                NewItem(
+                    "task-other",
+                    write_harbor_task(task_for("task-other", "r1", 9010), task_root),
+                    {"kind": "task", "benchmarks": ["bench-2"]},
+                )
+            ],
+        )
+        store.create(
+            "globex",
+            [NewItem("g0", trajectory_doc("g0", "g"), {"kind": "trajectory", "trajectory_sets": ["day-1"]})],
+        )
+
+        # Default limit is MAX_QUERY_LIMIT, content=False, and read_many loads in EXPORT_READ_ITEMS chunks.
+        default_queries: list[tuple[int, int, bool]] = []
+        default_batches: list[list[str]] = []
+        original_query = store.query
+        original_read_many = store.read_many
+
+        def spy_default_query(owner, item_filter, *, after=0, limit=MAX_QUERY_LIMIT, content=True, before=None):
+            default_queries.append((after, limit, content))
+            return original_query(owner, item_filter, after=after, limit=limit, content=content, before=before)
+
+        def spy_default_read_many(owner, item_ids, *, content=True):
+            default_batches.append(list(item_ids))
+            return original_read_many(owner, item_ids, content=content)
+
+        with monkeypatch.context() as default_patch:
+            default_patch.setattr(store, "query", spy_default_query)
+            default_patch.setattr(store, "read_many", spy_default_read_many)
+            default_result = run_export(
+                cast(DataAccess, RecordingAccess(store)),
+                cast(ArchiveWriters, ArchiveCapture(default_target)),
+                DataExportRequest("acme", default_target.as_uri()),
+            )
+
+        assert default_result.items == len(all_ids)
+        assert default_queries and all(
+            limit == MAX_QUERY_LIMIT and not content for _, limit, content in default_queries
+        )
+        assert default_batches == [all_ids[i : i + 2] for i in range(0, len(all_ids), 2)]
+
+        # Exercise multiple MAX_QUERY_LIMIT listing pages, reversed read_many order, memory lifetime, and a deletion
+        # between listing and loading.
+        monkeypatch.setattr(data_transfer, "MAX_QUERY_LIMIT", 5)
+        queries: list[tuple[int, int, bool]] = []
+        read_batches: list[list[str]] = []
+        listed_refs: list[weakref.ref[StoredItem]] = []
+        full_refs: list[weakref.ref[StoredItem]] = []
+        held_listed: list[int] = []
+        held_full: list[int] = []
+        deleted = False
+
+        def spy_query(owner, item_filter, *, after=0, limit=MAX_QUERY_LIMIT, content=True, before=None):
+            nonlocal deleted
+            queries.append((after, limit, content))
+            found = original_query(owner, item_filter, after=after, limit=limit, content=content, before=before)
+            listed_refs.extend(weakref.ref(item) for item in found)
+            if not deleted and any(item.item_id == "t3" for item in found):
+                deleted = True
+                assert store.delete("acme", "t3")
+            return found
+
+        def spy_read_many(owner, item_ids, *, content=True):
+            gc.collect()
+            held_listed.append(sum(reference() is not None for reference in listed_refs))
+            held_full.append(sum(reference() is not None for reference in full_refs))
+            read_batches.append(list(item_ids))
+            found = original_read_many(owner, item_ids, content=content)
+            full_refs.extend(weakref.ref(item) for item in found)
+            # Return out of order to confirm run_export preserves listed order.
+            return tuple(reversed(found))
+
+        monkeypatch.setattr(store, "query", spy_query)
+        monkeypatch.setattr(store, "read_many", spy_read_many)
+        result = run_export(
+            cast(DataAccess, RecordingAccess(store)),
+            cast(ArchiveWriters, ArchiveCapture(paged_target)),
+            DataExportRequest("acme", paged_target.as_uri()),
+        )
+
+    expected_ids = [item_id for item_id in all_ids if item_id != "t3"]
+    assert result.items == len(expected_ids)
+    assert all(limit == 5 and not content for _, limit, content in queries)
+    assert [after for after, _, _ in queries] == sorted(after for after, _, _ in queries)
+    assert len({after for after, _, _ in queries}) == len(queries)
+    # 12 listed items split across pages of 5, 5, 2, each loaded in chunks of EXPORT_READ_ITEMS (2).
+    assert read_batches == [
+        all_ids[0:2],
+        all_ids[2:4],
+        all_ids[4:5],
+        all_ids[5:7],
+        all_ids[7:9],
+        all_ids[9:10],
+        all_ids[10:12],
+    ]
+    assert held_listed == [0] * len(read_batches)
+    assert held_full == [0] + [1] * (len(read_batches) - 1)
+
+    with tarfile.open(paged_target) as tar:
         manifest = [json.loads(line) for line in tar.extractfile("manifest.jsonl").read().splitlines()]
         assert [entry["id"] for entry in manifest] == expected_ids
         for entry in manifest:
