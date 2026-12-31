@@ -193,7 +193,8 @@ def _split(messages: list[dict[str, Any]], keep_tokens: float) -> tuple[list, li
     """Head (the system prompt and the task), the older span to summarize, and the tail that stays verbatim.
 
     The tail is the last messages that fit ``keep_tokens``, grown backwards so
-    it never opens on a tool result whose call was dropped."""
+    it never drops an unanswered pending tool-call message and never opens on a
+    tool result whose call was dropped."""
     head, rest = messages[:2], messages[2:]
     cut = len(rest)
     used = 0
@@ -203,6 +204,19 @@ def _split(messages: list[dict[str, Any]], keep_tokens: float) -> tuple[list, li
             break
         used += size
         cut -= 1
+    for idx in range(len(rest) - 1, -1, -1):
+        message = rest[idx]
+        if message.get("role") != "assistant":
+            continue
+        calls = message.get("tool_calls") or []
+        if calls:
+            pending_ids = {str(call.get("id") or (call.get("function") or {}).get("name", "")) for call in calls}
+            answered_ids = {
+                str(later.get("tool_call_id") or "") for later in rest[idx + 1 :] if later.get("role") == "tool"
+            }
+            if pending_ids - answered_ids:
+                cut = min(cut, idx)
+        break
     while cut > 0 and cut < len(rest) and rest[cut].get("role") == "tool":
         cut -= 1
     return head, rest[:cut], rest[cut:]
@@ -296,6 +310,9 @@ class Run:
         return self.host.context_window
 
     def say(self, content: str, source: Mapping[str, Any]) -> None:
+        from reef.harness.runners.native import clean_utf8  # late: __init__.py imports graph via loader
+
+        content = clean_utf8(content)
         self.session.write("user/message", {"step": self.step, "source": dict(source), "content": content})
         self.messages.append({"role": "user", "content": content})
 
@@ -349,6 +366,11 @@ class Run:
         message, usage = loop._request(self.session, self.binding, self.hooks["request_error"], body, step)
         if message is None:
             raise _Stop(1)
+        from reef.harness.runners.native import clean_utf8  # late: __init__.py imports graph via loader
+
+        for key in ("content", "reasoning", "reasoning_content", "thinking"):
+            if isinstance(message.get(key), str):
+                message[key] = clean_utf8(message[key])
         calls = list(message.get("tool_calls") or [])
         self.messages.append(message)
         self.last = message
