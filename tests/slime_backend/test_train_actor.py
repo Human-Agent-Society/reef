@@ -766,3 +766,32 @@ def test_first_worker_hook_sees_the_actor_after_auxiliary_loads(monkeypatch, wit
         anchor.switch_out(parts)
         assert float(parts.model["w"][0]) == 11
     assert seen == [11]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("backend", "raises"), [("auto", False), ("flash", True)])
+def test_actor_init_resolves_attention_backend_before_super_init(monkeypatch, backend, raises) -> None:
+    module = _load_train_actor(monkeypatch)
+    worker = object.__new__(module.ReefMegatronTrainRayActor)
+    seen_backends: list[str] = []
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    monkeypatch.setattr(
+        base,
+        "init",
+        lambda self, args, role, **_kwargs: seen_backends.append(args.attention_backend),
+        raising=False,
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 6))
+    monkeypatch.setattr(module, "installed_flash_attn_version", lambda: "4.0.0b19")
+    args = SlimeArguments(offload_train=False, train_env_vars={}, attention_backend=backend)
+
+    if raises:
+        with pytest.raises(RuntimeError, match=r"8\.6"):
+            worker.init(args, "actor")
+        assert seen_backends == []
+        assert args.attention_backend == "flash"
+    else:
+        worker.init(args, "actor")
+        assert seen_backends == ["unfused"]
+        assert args.attention_backend == "unfused"

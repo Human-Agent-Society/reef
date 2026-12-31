@@ -29,6 +29,10 @@ from torch_memory_saver import torch_memory_saver
 
 from reef.train.slime_backend.objectives.distill.teacher import TeacherWeights
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, check_step_counts, rank_step_counts
+from reef.train.slime_backend.reef_adapters.megatron.attention_backend import (
+    installed_flash_attn_version,
+    resolve_attention_backend_for_device,
+)
 from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
 from reef.train.slime_backend.reef_adapters.megatron.lora import (
     collect_lora_train_metrics,
@@ -99,6 +103,8 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
     def init(self, args, role, with_ref=False, with_opd_teacher=False):
         # Ray can give the worker variables that the service never saw, such as an external cluster's.
         validate_training_worker_environment(args, os.environ)
+        compute_capability = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+        resolve_attention_backend_for_device(args, compute_capability, installed_flash_attn_version())
         result = super().init(args, role, with_ref=with_ref, with_opd_teacher=with_opd_teacher)
         # Slime leaves the last reference or teacher in the live model unless it offloads the actor.
         # A worker hook can copy these weights over the actor backup before Slime switches back.

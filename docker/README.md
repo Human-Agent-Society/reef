@@ -163,3 +163,23 @@ Qwen2.5-1.5B-Instruct reported 0.005 to 0.019. Each value was about 0.02 to
 0.04 times `train/entropy_loss`. So this value alone does not show whether an
 engine has the FlashInfer bug. Check the FlashInfer version instead. The image
 build fails if the installed FlashInfer lacks the fix.
+
+### Attention backend on SM 8.x GPUs
+
+The base image ships `flash-attn-4` (`4.0.0b19`), which has no backward pass
+for compute capability 8.x GPUs (such as A40, A100, A10, and RTX 30 series;
+only 9.x-12.x are supported) and fails MLIR compilation on grouped-query
+attention forward passes on SM 8.x. When a Slime worker starts on an SM 8.x GPU
+with `flash-attn-4` and no FlashAttention-2 (`2.x`) package:
+
+* With Megatron's default `attention-backend: auto`, Reef switches the worker to
+  `unfused` and logs a warning. Set `training.options.attention-backend: unfused`
+  explicitly (or install an sm8x FlashAttention-2 build) to avoid the warning.
+* With an explicit `attention-backend: flash`, the worker fails before model
+  initialization with a message naming the GPU compute capability and the
+  `training.options.attention-backend: unfused` override.
+
+On SM 8.x, `attention-backend: fused` fails for packed/THD bfloat16 inputs on
+SM 8.6, and Megatron rejects `NVTE_FLASH_ATTN=0` with `auto`. SM 9.x GPUs (for
+example H100) are unaffected: Transformer Engine prefers cuDNN fused attention
+on Hopper, and `flash-attn-4` also supports backward passes on 9.x-12.x.
