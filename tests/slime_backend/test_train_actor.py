@@ -887,3 +887,40 @@ def test_actor_init_disables_fa4_when_fa2_is_also_installed_on_sm8x(monkeypatch)
 
     assert args.attention_backend is StubAttnBackend.auto
     assert os.environ.get("NVTE_FLASH_ATTN_V4") == "0"
+
+
+@pytest.mark.unit
+def test_actor_init_installs_response_only_logits_only_for_actor(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_train_actor(monkeypatch)
+    seen: list[tuple[object, object]] = []
+    monkeypatch.setattr(
+        module,
+        "install_response_only_logits",
+        lambda model, args: seen.append((model, args)) or 1,
+    )
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    fake_model = [object()]
+
+    def fake_init(self, args, role, **_kwargs):
+        self.args = args
+        self.model = fake_model
+        self.opt_param_scheduler = None
+        return
+
+    monkeypatch.setattr(base, "init", fake_init, raising=False)
+    monkeypatch.setattr(module, "_loss_family_hook", lambda _args, _name: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    args = types.SimpleNamespace(
+        offload_train=False,
+        train_env_vars={},
+        attention_backend="auto",
+        megatron_lora_rank=0,
+    )
+
+    critic = object.__new__(module.ReefMegatronTrainRayActor)
+    critic.init(args, "critic")
+    assert seen == []
+
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.init(args, "actor")
+    assert seen == [(fake_model, args)]
