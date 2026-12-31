@@ -9,16 +9,58 @@ Ray is imported inside the calls, so importing this module loads no Ray.
 
 from __future__ import annotations
 
+import logging
+import time
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from typing import Any
 
 from reef.inference.engines.process import retire_engines
 from reef.inference.engines.recovery import InferenceControl, InferenceEngineGroup
 
+logger = logging.getLogger(__name__)
+
 #: The longest wait, in seconds, for each live engine actor to answer a health check.
 HEALTH_CHECK_SECONDS = 30.0
+
+
+def failed_engine_slots(all_engines: Sequence[Any], *, timeout_seconds: float = HEALTH_CHECK_SECONDS) -> list[int]:
+    """Return slot indices whose non-None engine actor fails ``check_health`` or times out."""
+    import ray
+
+    probe_errors = (ray.exceptions.RayError, RuntimeError, TimeoutError, OSError)
+    pending: dict[Any, int] = {}
+    failed: list[int] = []
+    for index, engine in enumerate(all_engines):
+        if engine is None:
+            continue
+        try:
+            ref = engine.check_health.remote()
+        except probe_errors as error:
+            logger.warning("engine slot %d failed health check submission; retiring for recovery: %s", index, error)
+            failed.append(index)
+            continue
+        pending[ref] = index
+    if not pending:
+        return sorted(failed)
+    deadline = time.monotonic() + timeout_seconds
+    while pending:
+        remaining = max(0.0, deadline - time.monotonic())
+        ready, _ = ray.wait(list(pending), num_returns=len(pending), timeout=remaining)
+        if not ready:
+            for index in pending.values():
+                logger.warning("engine slot %d timed out during health check; retiring for recovery", index)
+                failed.append(index)
+            break
+        for ref in ready:
+            index = pending.pop(ref)
+            try:
+                ray.get([ref])
+            except probe_errors as error:
+                logger.warning("engine slot %d failed health check; retiring for recovery: %s", index, error)
+                failed.append(index)
+    return sorted(failed)
 
 
 def gathered(calls: Iterable[Any], *, timeout_seconds: float | None = None) -> list[Any]:
@@ -154,7 +196,7 @@ class EngineWorker(ABC):
         return self.control.recover()
 
     def check_health(self) -> None:
-        """Raise if a live engine actor is unreachable.
+        """Raise if a live engine actor is unreachable or its server process stopped.
 
         Only live engines are probed. A None slot is an engine the worker already retired (an aborted weight
         update) and will replace through recovery; reporting it here again would turn an in-progress, recoverable
@@ -162,7 +204,7 @@ class EngineWorker(ABC):
         """
         engines = self.engines
         if engines:
-            gathered((engine.__ray_ready__.remote() for engine in engines), timeout_seconds=HEALTH_CHECK_SECONDS)
+            gathered((engine.check_health.remote() for engine in engines), timeout_seconds=HEALTH_CHECK_SECONDS)
 
     def shutdown(self) -> None:
         """Retire every engine and stop the router. A second call does nothing."""
@@ -191,6 +233,12 @@ class EngineSlots(InferenceEngineGroup):
         return gathered(engine.continue_generation.remote() for engine in self.worker.engines)
 
     def recover(self) -> int:
+        all_engines = self.worker.all_engines
+        failed = failed_engine_slots(all_engines)
+        if failed:
+            retire_engines([all_engines[index] for index in failed])
+            for index in failed:
+                all_engines[index] = None
         dead = sum(engine is None for engine in self.worker.all_engines)
         if dead:
             self.worker.relaunch_dead_engines()

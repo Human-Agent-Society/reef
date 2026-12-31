@@ -24,7 +24,7 @@ from reef.core.config import config_option
 from reef.inference.contracts import InferenceRuntime
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.registry import RuntimeFactory, config_string
-from reef.inference.startup import StartupFailedError
+from reef.inference.startup import StartupFailedError, redeploying
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +44,7 @@ class LocalEngineRuntime(InferenceProxyRuntime):
     ``{served_model_name}`` are replaced with a model's local directory and with the model as the scenario names it;
     ``base_url`` is the engine's HTTP address, and ``base_url + health_path`` answers 200 when the engine is ready;
     ``ready_timeout_seconds`` bounds the start. Before the start, ``serving_model`` is None; after it, it is the one
-    model that the engine serves until ``shutdown``.
+    model that the engine serves; ``endpoint_model_name`` starts it again if its process exited or on a redeploy.
 
     Purpose: the inference worker calls ``endpoint_model_name`` for each record-only snapshot that serves. The first
     call starts the engine. Other service processes build the same runtime, never start it, and proxy to
@@ -74,10 +74,10 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         self.start_lock = threading.Lock()
 
     def endpoint_model_name(self, scenario: str, model: str | None = None) -> str | None:
-        """Start the engine with ``model`` when it serves nothing yet, and return ``model``: the engine answers under
-        that name. ``StartupFailedError``, whose message the startup status shows: ``model`` is None or names no
-        model on this host, the engine serves another model, or it does not start. A failed start leaves the engine
-        stopped, so the next call starts it again."""
+        """Start the engine with ``model`` when it serves nothing yet, when its process stopped, or on a redeploy,
+        and return ``model``: the engine answers under that name. ``StartupFailedError``, whose message the startup
+        status shows: ``model`` is None or names no model on this host, the engine serves another model, or it does
+        not start. A failed start leaves the engine stopped, so the next call starts it again."""
         if model is None:
             raise StartupFailedError(
                 f"scenario {scenario!r} names no model, and this deployment's local engine starts with the model of "
@@ -85,14 +85,21 @@ class LocalEngineRuntime(InferenceProxyRuntime):
                 "of POST /reef/scenarios)"
             )
         with self.start_lock:
-            if self.serving_model is None:
-                self.start(model)
-            if model != self.serving_model:
+            if self.serving_model is not None and model != self.serving_model:
                 raise StartupFailedError(
                     f"scenario {scenario!r} names the model {model!r}, but this deployment's local engine serves "
                     f"{self.serving_model!r}: a local engine serves one base model. Serve the scenario from another "
                     "deployment"
                 )
+            redeploy = redeploying()
+            dead = self.process is None or self.process.poll() is not None
+            if dead:
+                self.process = None
+            elif redeploy and self.process is not None:
+                stop_process(self.process)
+                self.process = None
+            if dead or redeploy or self.serving_model is None:
+                self.start(model)
         return model
 
     def start(self, model: str) -> None:

@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import socket
 import sys
+import threading
+import urllib.request
 from pathlib import Path
 
 import pytest
 
 from reef.inference.local_engine import LocalEngineRuntime, LocalEngineSettings
-from reef.inference.startup import StartupFailedError
+from reef.inference.startup import StartupFailedError, serving_work
 
 #: A stand-in engine: it writes its arguments to a file, then answers 200 on every path.
 ENGINE = """
@@ -76,6 +78,76 @@ def test_an_engine_that_exits_fails_the_start_and_the_next_scenario_starts_it_ag
     assert runtime.serving_model is None and runtime.process is None
     with pytest.raises(StartupFailedError, match="no directory on this host"):
         runtime.endpoint_model_name("second", str(tmp_path / "missing"))
+
+
+@pytest.mark.unit
+def health_ok(runtime: LocalEngineRuntime) -> bool:
+    try:
+        with urllib.request.urlopen(runtime.health_url, timeout=5) as response:
+            return response.status == 200
+    except OSError:
+        return False
+
+
+@pytest.mark.unit
+def test_a_dead_local_engine_starts_again_and_redeploy_replaces_it(tmp_path: Path) -> None:
+    model = tmp_path / "model-a"
+    model.mkdir()
+    other = tmp_path / "model-b"
+    other.mkdir()
+    runtime, _ = engine_runtime(tmp_path)
+    try:
+        assert runtime.endpoint_model_name("math", str(model)) == str(model)
+        first = runtime.process
+        assert first is not None and health_ok(runtime)
+
+        first.kill()
+        first.wait(timeout=10)
+        assert not health_ok(runtime)
+
+        with pytest.raises(StartupFailedError, match="local engine serves one base model"):
+            runtime.endpoint_model_name("other", str(other))
+
+        assert runtime.endpoint_model_name("math", str(model)) == str(model)
+        second = runtime.process
+        assert second is not None and second.pid != first.pid and health_ok(runtime)
+
+        second.kill()
+        second.wait(timeout=10)
+        with serving_work(threading.Event(), redeploy=True):
+            assert runtime.endpoint_model_name("math", str(model)) == str(model)
+        third = runtime.process
+        assert third is not None and third.pid != second.pid and health_ok(runtime)
+
+        with serving_work(threading.Event(), redeploy=True):
+            assert runtime.endpoint_model_name("math", str(model)) == str(model)
+        fourth = runtime.process
+        assert third.poll() is not None
+        assert fourth is not None and fourth.pid != third.pid and health_ok(runtime)
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.unit
+def test_a_failed_redeploy_of_a_dead_local_engine_clears_process_and_raises(tmp_path: Path) -> None:
+    model = tmp_path / "model-a"
+    model.mkdir()
+    runtime, _ = engine_runtime(tmp_path)
+    try:
+        assert runtime.endpoint_model_name("math", str(model)) == str(model)
+        first = runtime.process
+        assert first is not None
+        first.kill()
+        first.wait(timeout=10)
+        (tmp_path / "engine.py").write_text("raise SystemExit(4)")
+        with (
+            serving_work(threading.Event(), redeploy=True),
+            pytest.raises(StartupFailedError, match="exited with code 4"),
+        ):
+            runtime.endpoint_model_name("math", str(model))
+        assert runtime.process is None
+    finally:
+        runtime.shutdown()
 
 
 @pytest.mark.unit

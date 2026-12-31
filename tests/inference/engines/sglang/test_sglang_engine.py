@@ -55,6 +55,18 @@ def test_engine_extension_preserves_version_and_adapter_unload_requests(engine) 
 
 
 @pytest.mark.unit
+@pytest.mark.unit
+def test_check_health_reflects_server_process_liveness(engine) -> None:
+    with pytest.raises(RuntimeError, match="not running"):
+        engine.check_health()
+    engine.process = SimpleNamespace(is_alive=lambda: True)
+    engine.check_health()
+    engine.process = SimpleNamespace(is_alive=lambda: False)
+    with pytest.raises(RuntimeError, match="not running"):
+        engine.check_health()
+
+
+@pytest.mark.unit
 def test_the_engine_reads_through_one_session_that_shutdown_closes(engine) -> None:
     class Session:
         def __init__(self) -> None:

@@ -196,6 +196,10 @@ class InferenceEngine(ABC):
     def get_url(self) -> str: ...
 
     @abstractmethod
+    def check_health(self) -> None:
+        """Raise when the engine's server process is not running."""
+
+    @abstractmethod
     def shutdown(self) -> None: ...
 
     @abstractmethod

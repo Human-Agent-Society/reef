@@ -33,7 +33,7 @@ from reef.inference.deployment import InferenceConnection, InferenceService
 from reef.inference.engine_contracts import FixedEngineClients, InferenceBackend
 from reef.inference.engine_groups import AdapterGroupsRuntime, EngineGroupsRuntime, engine_group_name
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
-from reef.inference.engines.vllm.chat import VLLMInferenceHandler
+from reef.inference.engines.vllm.chat import VLLMInferenceHandler, VLLMStreamCapture
 from reef.inference.http import ProviderRequestHeaders
 from reef.inference.registry import RuntimeRegistry
 from reef.inference.remote import engine_group as engine_group_module
@@ -41,7 +41,7 @@ from reef.inference.remote import server_weights
 from reef.inference.remote import service as service_module
 from reef.inference.remote.config import RemoteComponent, RemoteInferenceSettings
 from reef.inference.remote.engine_group import EngineGroup
-from reef.inference.remote.pins import RequestPins, StreamCompletionVerifier, generation_stopped
+from reef.inference.remote.pins import RequestPins, StreamCompletionVerifier, generation_stopped, is_vllm_usage_chunk
 from reef.inference.remote.runtime import ComponentEngines
 from reef.inference.remote.server import RemoteInferenceServer
 from reef.inference.remote.server_control import control_call
@@ -3221,6 +3221,92 @@ def test_pinned_server_streams_sse_incrementally_and_quarantines_invalid_sse(
                 assert default_group(server).pins.uncertain is True
                 with pytest.raises(RuntimeError, match="binding recovery"):
                     service.check_health()
+
+
+def test_vllm_usage_chunk_preserves_prior_finish_reason_without_proving_completion():
+    usage = {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+    done = b"data: [DONE]\n\n"
+    finish = b"data: " + final_frame_bytes("vllm", finish_reason="stop") + b"\n\n"
+    partial = b"data: " + final_frame_bytes("vllm", finish_reason=None) + b"\n\n"
+    usage_frame = b"data: " + json.dumps({"choices": [], "usage": usage}).encode() + b"\n\n"
+    error_usage = b"data: " + json.dumps({"choices": [], "usage": usage, "error": "boom"}).encode() + b"\n\n"
+    empty_error_usage = b"data: " + json.dumps({"choices": [], "usage": usage, "error": ""}).encode() + b"\n\n"
+    empty_choices = b'data: {"choices": []}\n\n'
+
+    assert is_vllm_usage_chunk({"choices": [], "usage": usage}) is True
+    assert is_vllm_usage_chunk({"choices": [], "usage": usage, "error": None}) is True
+    assert is_vllm_usage_chunk({"choices": [], "usage": usage, "error": ""}) is False
+    assert is_vllm_usage_chunk({"choices": [], "usage": usage, "error": "boom"}) is False
+    assert is_vllm_usage_chunk({"choices": []}) is False
+    assert is_vllm_usage_chunk({"choices": [{"finish_reason": "stop"}], "usage": usage}) is False
+
+    cases = [
+        ("vllm", finish + usage_frame + done, True),
+        ("vllm", partial + finish + usage_frame + done, True),
+        ("vllm", usage_frame + done, False),
+        ("vllm", partial + usage_frame + done, False),
+        ("vllm", finish + error_usage + done, False),
+        ("vllm", finish + empty_error_usage + done, False),
+        ("vllm", finish + usage_frame + partial + done, False),
+        ("vllm", finish + empty_choices + done, False),
+        ("sglang", b"data: " + final_frame_bytes("sglang") + b"\n\n" + usage_frame + done, False),
+    ]
+    for engine_name, body, expected in cases:
+        verifier = StreamCompletionVerifier(engine_name)
+        verifier.feed(body)
+        assert verifier.finish() is expected, (engine_name, body)
+
+
+@pytest.mark.parametrize("engine_name", ["vllm"])
+def test_a_final_usage_chunk_keeps_the_engines_trusted(server, tmp_path, monkeypatch, engine_name):
+    usage = {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+    choice = {
+        "index": 0,
+        "token_ids": [7],
+        "logprobs": {"content": [{"token_id": 7, "logprob": -0.1}]},
+        "finish_reason": "stop",
+    }
+    events = [
+        {"request_id": "r", "output_mode": "tokens", "choices": [choice], "usage": usage},
+        {"request_id": "r", "output_mode": "tokens", "choices": [], "usage": usage},
+    ]
+    body = b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events) + b"data: [DONE]\n\n"
+
+    capture = VLLMStreamCapture()
+    for event in events:
+        capture.accept(event)
+    assert capture.response()["choices"][0]["finish_reason"] == "stop"
+
+    async def generate(request: web.Request) -> web.Response:
+        return web.Response(body=body, content_type="text/event-stream")
+
+    app = web.Application()
+    app.router.add_post("/inference/v1/generate", generate)
+    recorded, services = [], []
+
+    def service_for(name, config):
+        services.append(FakeService({"backend": name, **config}, recorded, engine_url))
+        return services[-1]
+
+    with serving(app) as engine_url, serving(server.application()) as url:
+        monkeypatch.setattr(engine_group_module, "inference_service_for", service_for)
+        monkeypatch.setattr(deployment_module, "reserve_model_gpus", lambda layout: FakeReservation(layout, recorded))
+        service, backend = pinned_service((url, recorded, tmp_path / "work", services), server)
+        load_marker(backend, tmp_path, "A", "owner:6")
+        backend.resume()
+        request = urllib.request.Request(
+            group_url(url) + "/inference/v1/generate",
+            data=json.dumps({"stream": True}).encode(),
+            headers={
+                "Authorization": f"Bearer {INFERENCE_TOKEN}",
+                "Content-Type": "application/json",
+                "x-reef-served-model": full_weight_name("toy", "owner:6"),
+            },
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            assert response.read() == body
+        assert default_group(server).pins.uncertain is False
+        service.check_health()
 
 
 def test_a_closed_remote_control_keeps_no_exit_hook_for_its_pool(monkeypatch):

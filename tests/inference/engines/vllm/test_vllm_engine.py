@@ -216,6 +216,26 @@ def test_init_launches_the_server_and_waits_for_its_health_route(monkeypatch):
     assert engine.process is process
 
 
+def test_check_health_reflects_server_process_liveness(engine):
+    class FakeProcess(process_module.EngineProcess):
+        """An ``EngineProcess`` double whose ``is_alive`` returns ``alive``."""
+
+        def __init__(self, alive: bool) -> None:
+            self.alive = alive
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+    engine, _ = engine
+    with pytest.raises(RuntimeError, match="not running"):
+        engine.check_health()
+    engine.process = FakeProcess(True)
+    engine.check_health()
+    engine.process = FakeProcess(False)
+    with pytest.raises(RuntimeError, match="not running"):
+        engine.check_health()
+
+
 def test_shutdown_closes_the_http_session(engine):
     engine, http = engine
     engine.shutdown()
