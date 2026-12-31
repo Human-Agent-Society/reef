@@ -630,7 +630,9 @@ class EvictionSizes:
     def read(self, connection: Connection, rows: Iterable[RowMapping]) -> None:
         """Read the nodes on the paths of ``rows`` that are not seen yet.
 
-        Each row has the scope columns, ``sequence`` and ``message_field``.
+        Each row has the scope columns, ``sequence`` and ``message_field``. Already-seen nodes keep the
+        ``record_count`` read when they were first seen so ``counted`` stays consistent across committed pages;
+        unseen nodes below them read their current database ``record_count``, which earlier pages did not modify.
         """
         unseen: dict[tuple[str, ...], list[int]] = {}
         for row in rows:
@@ -639,12 +641,14 @@ class EvictionSizes:
                 unseen.setdefault(scope, []).append(int(row["sequence"]))
         for scope, sequences in unseen.items():
             for node in self.trajectory_nodes(scope).paths(connection, sequences, "record_count", "body_bytes"):
-                parent = node["parent_sequence"]
-                self.seen[(scope, int(node["node_sequence"]))] = (
-                    None if parent is None else int(parent),
-                    int(node["record_count"]),
-                    int(node["body_bytes"]),
-                )
+                key = (scope, int(node["node_sequence"]))
+                if key not in self.seen:
+                    parent = node["parent_sequence"]
+                    self.seen[key] = (
+                        None if parent is None else int(parent),
+                        int(node["record_count"]),
+                        int(node["body_bytes"]),
+                    )
 
     def count(self, row: RowMapping) -> int:
         """Count the record row ``row`` as evicted after the records counted before; return its size.

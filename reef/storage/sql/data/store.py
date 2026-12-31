@@ -155,7 +155,7 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         self.item_reads = ItemReads(self)
         self.deleted_items: ItemDeletes = ItemDeletes(self, self.uses, self.holds, self.call_totals)
         self.item_writes = ItemWrites(self, self.uses, self.holds, self.call_totals, self.deleted_items)
-        self.record_retention: RecordRetention = RecordRetention(self)
+        self.record_retention: RecordRetention = RecordRetention(self, self.deleted_items)
         self.segment_compaction = SegmentCompaction(self)
         self.task_collections = SQLTaskCollections(self, self.holds)
         self.stored_sets: SQLStoredSets = SQLStoredSets(self, self.holds)

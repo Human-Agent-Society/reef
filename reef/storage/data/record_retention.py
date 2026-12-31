@@ -31,9 +31,11 @@ class RecordRetentionStore(ABC):
         """By default, delete the oldest record items of the source ``inference``, across owners, until those items hold at most
         ``max_bytes``, and return their number.
 
-        Each deleted item adds to the ``RecordLoss`` of its origin scenario. Do not delete an evaluation call, and do
-        not count its bytes. A retry of a deleted record stores it again. A pruned item is gone for good: it does not
-        become a deleted item.
+        Soft-deleted inference records are purged before live records are evicted, except when an ``ItemLifecycle``
+        owns inactive items, in which case those inactive records are neither purged nor counted against live
+        retention. Each deleted live item adds to the ``RecordLoss`` of its origin scenario. Do not delete an
+        evaluation call, and do not count its bytes. A retry of a deleted record stores it again. A pruned item is
+        gone for good: it does not become a deleted item.
         """
 
     @abstractmethod
