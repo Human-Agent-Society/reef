@@ -68,8 +68,19 @@ async def one(
         started = time.time()
         try:
             async with session.post(args.url, json=payload, timeout=aiohttp.ClientTimeout(total=args.timeout_s)) as r:
+                if r.status >= 400:
+                    raise ValueError(f"HTTP {r.status}: {(await r.text(errors='replace'))[:300]}")
                 body = await r.json()
-        except (TimeoutError, aiohttp.ClientError, json.JSONDecodeError) as error:
+                choices = body.get("choices") if isinstance(body, dict) else None
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                    raise ValueError("missing or malformed choices")
+                choice = choices[0]
+                message = choice.get("message")
+                if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+                    raise ValueError("missing or malformed answer content")
+                usage = body.get("usage")
+                tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+        except (TimeoutError, aiohttp.ClientError, ValueError) as error:
             # A failed or malformed request is recorded, not retried; a rerun skips only scored rows.
             async with lock:
                 out.write(
@@ -85,8 +96,7 @@ async def one(
                 )
                 out.flush()
             return
-    choice = body["choices"][0]
-    predicted = extract_answer(choice["message"]["content"] or "")
+    predicted = extract_answer(message["content"])
     score = 1.0 if answers_equal(str(problem["gold"]), predicted) else 0.0
     row = {
         "arm": args.label,
@@ -95,7 +105,7 @@ async def one(
         "score": score,
         "predicted": predicted,
         "gold": str(problem["gold"]),
-        "completion_tokens": body.get("usage", {}).get("completion_tokens"),
+        "completion_tokens": tokens,
         "finish_reason": choice.get("finish_reason"),
         "seconds": round(time.time() - started, 1),
     }

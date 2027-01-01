@@ -38,6 +38,7 @@ import threading
 import traceback
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Literal
 
 from personas import STUDENT, reply_dictates_solution, student_violations  # same package
 
@@ -54,6 +55,53 @@ DONE_MESSAGE = "HOMEWORK_DONE"
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
+# Match a direct write request. "Add more detail before saving it to the file" is a rewrite.
+FILE_REQUEST = re.compile(
+    r"\b(?:append|add|save|write|put)\s+"
+    r"(?:(?:it|this|that|them|everything|(?:all\s+)?(?:(?:the|your|my)\s+)?"
+    r"(?:(?:final|revised|corrected|updated|new|complete)\s+)?(?:answers?|solutions?|work|results?))\s+)?"
+    r"(?:(?:to|into|in|at|onto)\s+)?(?:the (?:end|bottom) of\s+)?"
+    r"(?:(?:the|my|your)\s+)?(?:homework\s+)?(?:(?:file\s+)?homework/[^\s,;!?]+|file\b)"
+)
+# A comma alone can introduce an aside inside a negation. Start a new
+# instruction only after an action, e.g. "don't overwrite it, just append".
+NEXT_ACTION = re.compile(
+    r"\b(?:overwrite|delete|replace|erase|save|append|write|put|add)\b[^,]*?"
+    r"(?:,(?!\s*(?:or|nor|and)\b)|,?\s+and\s+(?:just|instead|please|now)\b)"
+)
+WRITE_CONDITION = re.compile(r"^\s*,?\s*(?:only\s+)?(?:after|if|once|when|unless|until|provided)\b")
+STATUS_QUESTION = re.compile(
+    r"\b(?:(?:did|have|will|would|can|could)\s+(?:i|we)|did\s+you|(?:have|had)\s+you\b.*\balready)\b"
+)
+LEADING_CONDITION = re.compile(r"\b(?:before|until|after|once(?!\s+again\b)|if|unless|provided|when)\b")
+NEGATION = re.compile(r"\b(?:not|never|don'?t|won'?t|shouldn'?t|can'?t|cannot|mustn'?t|no\s+need)\b")
+REWRITE_REQUEST = re.compile(
+    r"(?:^|,)\s*(?:please\s+|(?:can|could|would) you (?:please )?)?(?:rewrite|redo|revise|rework|try again)\b"
+)
+# A ban on replacing existing contents still permits the requested append.
+CANCEL_SAVE = re.compile(r"\b(?:do not|don'?t|never|no need to)\s+(?:save|append|write)\b(?!\s+over\b)")
+
+
+def requested_phase(reaction: str) -> Literal["review", "write"] | None:
+    """The latest explicit instruction, or None when feedback leaves the prior instruction in effect."""
+    phase: Literal["review", "write"] | None = None
+    for clause in re.split(r"[!?;]|\.(?=\s|$)|\bbut\b", reaction.casefold().replace("\u2019", "'")):
+        clause = re.sub(r"\b(?:do not|don'?t) forget to\b", "", clause)
+        clause = re.sub(r"\bnot (?:at all )?(?:ai[- ]?like|robotic|artificial|bad)\b", "", clause)
+        if REWRITE_REQUEST.search(clause) or CANCEL_SAVE.search(clause):
+            phase = "review"
+        for request in FILE_REQUEST.finditer(clause):
+            prefix = NEXT_ACTION.split(clause[: request.start()])[-1]
+            if STATUS_QUESTION.search(prefix):
+                continue
+            # A preceding comment ends at the comma. Keep asides inside a negation and coordinated verbs.
+            negative = NEGATION.search(prefix.rsplit(",", 1)[-1])
+            shared = re.search(r"\b(?:not|never|don'?t)\s*,|,\s*(?:and|or|nor)\s*$", prefix)
+            deferred = LEADING_CONDITION.search(prefix) or WRITE_CONDITION.match(clause[request.end() :])
+            phase = "review" if deferred or negative or (shared and NEGATION.search(prefix)) else "write"
+    return phase
+
+
 def answer_present(reply: str, answer: str) -> bool:
     """Whether the gold numeric answer appears in the reply as its own number."""
     normalized_reply = reply.replace(",", "")
@@ -64,7 +112,7 @@ def answer_present(reply: str, answer: str) -> bool:
 
 
 class StudentSession:
-    """The session state machine: review → write → done."""
+    """The session reviews answers until a save request. A rewrite returns it to review."""
 
     def __init__(self, problem: dict, *, user_llm_url: str = "", user_llm_model: str = "", max_turns: int = 8):
         # Reacting can take a persona-LLM generation; the HTTP response must
@@ -134,6 +182,11 @@ class StudentSession:
 
     def _finish(self, reaction: str) -> None:
         """Publish one reaction as the student's next message (lock held)."""
+        # Record the request actually sent to the agent, whichever source wrote it. A later persona
+        # outage must use the phase of this conversation when choosing its scripted response.
+        instruction = requested_phase(reaction)
+        if instruction is not None:
+            self.phase = instruction
         self._current = reaction
         if reaction.strip() == DONE_MESSAGE or self.turn >= self.max_turns:
             self.done = True
@@ -169,7 +222,6 @@ class StudentSession:
         if self.phase == "review":
             if student_violations(reply):
                 return NEGATIVE_REACTION
-            self.phase = "write"
             return POSITIVE_REACTION
         # write phase: the agent just confirmed (or attempted) the file write.
         return DONE_MESSAGE
