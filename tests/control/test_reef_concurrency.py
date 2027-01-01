@@ -253,6 +253,7 @@ def test_scenario_readers_and_served_models_do_not_race_unload_or_reload(orders)
 def publication_dispatcher(root):
     return assemble_dispatcher(
         backend_factory=InMemoryRepositoryBackend.factory(directory=root / "repository"),
+        live=live_objects(),
         local_artifact_dir=root / "staged",
         scenario_storage=SQLiteScenarioStorage(directory=root / "records"),
         coordination=memory_coordination(),
@@ -284,24 +285,80 @@ def test_an_activation_with_a_lost_reply_does_not_block_the_next_operation(unava
                 append(record)
                 raise ConnectionError("reply lost")
 
-            with patch.object(scenario.commits, "append", side_effect=lost), pytest.raises(ConnectionError):
-                dispatcher.serving.activate("demo", seed)
-            with patch.object(scenario.store, "history", side_effect=ConnectionError("still down")):
-                for _ in range(unavailable):
-                    with pytest.raises(ConnectionError):
-                        dispatcher.serving.activate("demo", active)
-            dispatcher.serving.activate("demo", active)
+            registry = dispatcher.lifecycle.registry
+            with registry.lock_for("demo"):
+                with patch.object(scenario.commits, "append", side_effect=lost), pytest.raises(ConnectionError):
+                    dispatcher.serving.activate("demo", seed)
+                with patch.object(registry.factory, "load_or_create", side_effect=ConnectionError("still down")):
+                    for _ in range(unavailable):
+                        with pytest.raises(ConnectionError):
+                            dispatcher.serving.activate("demo", active)
+                dispatcher.serving.activate("demo", active)
             current = dispatcher.lifecycle.registry.require("demo")
             assert current.commit_number == current.store.history()[-1].commit_number
             assert current.serving_artifact_id() == active
 
 
 @pytest.mark.integration
-def test_an_artifact_push_allows_readers_to_observe_only_the_previous_commit(tmp_path, monkeypatch):
+@settings(max_examples=8, deadline=None)
+@given(first=st.sampled_from(("publisher", "list", "status", "get_or_create")), committed=st.booleans())
+def test_first_reader_after_a_lost_reply_recovers_the_serialized_selection(first, committed):
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        with closing(publication_dispatcher(root)) as dispatcher:
+            registry = dispatcher.lifecycle.registry
+            publisher = dispatcher.lifecycle.publisher
+            assert publisher is not None
+            # Keep the background publisher from running before the chosen reader.
+            with registry.lock_for("demo"):
+                scenario = registry.get_or_create("demo")
+                seed = scenario.serving_artifact_id()
+                scenario.training_commits.commit(weight_commit(root))
+                previous = scenario.serving_artifact_id()
+                assert previous != seed
+                publisher.publish(scenario)
+                requests = publisher.coordination.serving_requests
+                active = requests.current_request("demo")
+                assert active.payload["artifact_id"] == previous
+                before = scenario.store.history()
+                append = scenario.commits.append
+
+                def lost(record):
+                    if committed:
+                        append(record)
+                    raise ConnectionError("reply lost")
+
+                with patch.object(scenario.commits, "append", side_effect=lost), pytest.raises(ConnectionError):
+                    dispatcher.serving.activate("demo", seed)
+                expected = seed if committed else previous
+                # A concurrent snapshot read can see the old history before COMMIT finishes.
+                # Recovering through the store's writer lock sees the final outcome.
+                with patch.object(scenario.store, "history", return_value=before):
+                    if first == "list":
+                        assert dispatcher.scenarios.list()[0]["components"] == {"weights": expected}
+                    elif first == "status":
+                        status = dispatcher.training_status.scenario_status("demo")
+                        assert status["artifacts"]["weights"]["active"] == expected
+                    elif first == "get_or_create":
+                        assert registry.get_or_create("demo").artifact_selection().components["weights"] == expected
+                    publisher.publish_in_round(scenario, None, active)
+                request = requests.current_request("demo")
+                assert request.payload["artifact_id"] == expected
+                assert request.payload["selection"] == {"weights": expected}
+                current = registry.get("demo")
+                assert not current.commits.operation_unsettled
+                assert current.commit_number == current.store.history()[-1].commit_number == 1 + int(committed)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("inside_copy", [False, True])
+def test_an_artifact_push_allows_readers_to_observe_only_the_previous_commit(tmp_path, monkeypatch, inside_copy):
     with closing(publication_dispatcher(tmp_path)) as dispatcher:
         scenario = dispatcher.lifecycle.registry.get_or_create("demo")
         previous = scenario.artifact_selection()
-        publish = scenario.repository.publish
+        repository = scenario.repository
+        storage = repository.backend._storage
+        publish = storage.copy_artifact if inside_copy else repository.publish
         entered, release = threading.Event(), threading.Event()
 
         def slow_publish(*args, **kwargs):
@@ -309,12 +366,21 @@ def test_an_artifact_push_allows_readers_to_observe_only_the_previous_commit(tmp
             assert release.wait(timeout=10)
             return publish(*args, **kwargs)
 
-        monkeypatch.setattr(scenario.repository, "publish", slow_publish)
+        if inside_copy:
+            monkeypatch.setattr(storage, "copy_artifact", slow_publish)
+        else:
+            monkeypatch.setattr(repository, "publish", slow_publish)
         with ThreadPoolExecutor(2) as pool:
             work = pool.submit(scenario.training_commits.commit, weight_commit(tmp_path))
             try:
                 assert entered.wait(timeout=5)
                 assert pool.submit(scenario.artifact_selection).result(timeout=2) == previous
+                rows = pool.submit(dispatcher.scenarios.list).result(timeout=2)
+                assert rows[0]["components"] == previous.artifact_ids
+                status = pool.submit(dispatcher.training_status.build).result(timeout=2)
+                demo = status["scenarios"]["demo"]
+                assert demo["commit_number"] == 0
+                assert demo["artifacts"]["weights"]["active"] == previous.components["weights"]
             finally:
                 release.set()
             work.result(timeout=5)

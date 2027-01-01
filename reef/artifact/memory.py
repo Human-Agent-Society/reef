@@ -259,8 +259,10 @@ class InMemoryRepositoryBackend(RepositoryBackend):
             return ref
 
     def snapshot_metadata(self, ref: SnapshotRef) -> Mapping[str, object]:
-        with self._storage.lock:
-            metadata = self._storage.metadata.get(ref.revision)
+        # Like materialize(), read the immutable entry directly. Each revision is new,
+        # and its metadata is installed before the snapshot is published. Copying the
+        # next revision holds the writer lock but never changes an existing entry.
+        metadata = self._storage.metadata.get(ref.revision)
         if metadata is None:
             raise ArtifactMaterializationError(f"snapshot does not exist: {ref.revision}")
         return dict(metadata)

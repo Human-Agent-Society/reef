@@ -65,8 +65,8 @@ class CommitSequence:
         self.repository = repository
         self.store = store
         self.lock = RLock()
-        # Training has its own recorded-retry path. An interrupted artifact operation
-        # needs a history check on the next access, even if storage is still offline.
+        # A durable artifact operation whose reply was lost needs recovery before
+        # the next publication. Training has its own recorded-retry path.
         self.operation_unsettled = False
         # A lone trainer's preparation holds the operation lock across proposer
         # calls and evaluation rollouts, neither of which changes committed

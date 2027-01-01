@@ -130,6 +130,8 @@ class ScenarioDirectory:
             if owner is not None and scenario_owner != owner:
                 continue
             current = loaded.get(name)
+            if current is not None and current.commits.operation_unsettled:
+                current = self.registry.get_settled(name)
             row: dict[str, Any] = {"scenario": name, "owner": scenario_owner, "loaded": current is not None}
             if current is not None:
                 row["components"] = current.active_artifact_ids()
@@ -240,6 +242,23 @@ class ScenarioRegistry:
         with self._lock:
             return self._scenarios.get(scenario)
 
+    def get_settled(self, scenario: str) -> Scenario | None:
+        """Read a loaded instance. Only recovery of an interrupted artifact operation resets its idle time.
+
+        Only the interrupted case waits for the scenario lock. A plain history read can miss a PostgreSQL write
+        whose connection failed during COMMIT. Reload uses the store's serialized recovery, which waits for that
+        writer to commit or roll back. If recovery fails the old instance stays marked for the next attempt.
+        """
+        current = self.get_optional(scenario)
+        if current is None or not current.commits.operation_unsettled:
+            return current
+        with self.lock_for(scenario):
+            current = self.get_optional(scenario)
+            if current is None:
+                return None
+            with current.commits.lock:
+                return self.reload(scenario) if current.commits.operation_unsettled else current
+
     def instance_state(self, instance: Scenario) -> InstanceState:
         """Whether ``instance`` is still the loaded instance of its scenario.
 
@@ -340,14 +359,7 @@ class ScenarioRegistry:
         with self.lock_for(scenario):
             if not self.directory.has(scenario):
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            current = self._resolve(scenario, None, True, known_existing=True)
-            if current.commits.operation_unsettled:
-                with current.commits.lock:
-                    records = current.store.history()
-                    if records and records[-1].commit_number > current.commit_number:
-                        return self.reload(scenario)
-                    current.commits.operation_unsettled = False
-            return current
+            return self._resolve(scenario, None, True, known_existing=True)
 
     @contextmanager
     def lock_for(self, scenario: str, *, blocking: bool = True) -> Iterator[bool]:
@@ -652,8 +664,7 @@ class ScenarioRegistry:
         *,
         known_existing: bool = False,
     ) -> Scenario:
-        with self._lock:
-            current = self._scenarios.get(scenario)
+        current = self.get_settled(scenario)
         if current is not None:
             self.touch(scenario)
             return current

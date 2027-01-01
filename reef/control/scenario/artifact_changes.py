@@ -479,7 +479,7 @@ class ArtifactChanges:
             components=components,
             selection=selection or self.artifacts.recorded_selection(snapshot),
         )
-        self.commits.operation_unsettled = True
+        self.commits.operation_unsettled = self.commits.store.durable
         try:
             return self.commits.append(record)
         except OSError:
