@@ -264,6 +264,11 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrite
             # denotes its entry definition, even if the replacement has unknown effects.
             for callee in info.calls:
                 calls.add(None if callee in hidden or callee in replaced else callee)
+            # Class locals shadow the module only after their binding executes.
+            if not conditional and isinstance(
+                statement, (ast.Assign, ast.Import, ast.ImportFrom, ast.FunctionDef, ast.ClassDef)
+            ):
+                hidden = hidden | (info.bound - declared)
             if overwritten and any(
                 isinstance(part, ast.expr) and not isinstance(part, (ast.Name, ast.Constant))
                 for part in ast.walk(statement)
@@ -275,7 +280,7 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrite
                 break
             if isinstance(statement, ast.ClassDef):
                 child = lexical_bindings(statement.body)
-                visit(statement.body, child.declared, (local | child.bound) - child.declared, conditional)
+                visit(statement.body, child.declared, local - child.declared, conditional)
                 if statement.name in declared and not conditional:
                     write(statement.name, None)
                 continue
@@ -305,7 +310,7 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrite
             aliases.update(binding for name, binding in info.imports if name in declared)
             for cls in info.classes:
                 child = lexical_bindings(cls.body)
-                visit(cls.body, child.declared, (local | child.bound) - child.declared, True)
+                visit(cls.body, child.declared, local - child.declared, True)
 
     visit(function.body, scope.declared, local, False)
     return GlobalWrites(possible, overwritten, aliases, calls)
@@ -546,6 +551,37 @@ def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | No
             escaping.update(names)
             names.clear()
 
+    def comprehension(
+        generators: list[ast.comprehension], elements: list[ast.expr], index: int, body: set[str]
+    ) -> Iterator[ast.Call]:
+        """Join loop entries until no new bindings reach a later iteration."""
+        generator = generators[index]
+        iterable = generator.iter
+        if index:
+            yield from scan([iterable], body, None)
+        literal = isinstance(iterable, (ast.Tuple, ast.List, ast.Set))
+        if literal and not iterable.elts:
+            return
+        starred = literal and any(isinstance(item, ast.Starred) for item in iterable.elts)
+        exits = body.copy() if not literal or starred else set()
+        header = body.copy()
+        while True:
+            entry = header.copy()
+            yield from scan([generator.target], entry, None)
+            for condition in generator.ifs:
+                yield from scan([condition], entry, None)
+                exits.update(entry)
+            if index + 1 < len(generators):
+                yield from comprehension(generators, elements, index + 1, entry)
+            else:
+                yield from scan(elements, entry, None)
+            exits.update(entry)
+            if (literal and not starred and len(iterable.elts) == 1) or entry <= header:
+                break
+            header.update(entry)
+        body.clear()
+        body.update(exits)
+
     def scan(nodes: Iterable[ast.AST], names: set[str], local_imports: set[str] | None) -> Iterator[ast.Call]:
         for node in nodes:
             # Expression evaluation may fail before any successful call effects or target bindings.
@@ -735,9 +771,15 @@ def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | No
                             body.add(key)
                 body.update(f"@fallback:{name}" for name in declared)
                 class_globals.append(declared - shadowed)
-                yield from scan(node.body, body, None)
+                escaping: set[str] = set()
+                yield from scan_exit_suite(node.body, body, None, escaping)
                 updated = enclosing(body)
+                escaped_outer = enclosing(escaping)
                 class_globals.pop()
+                if escaping and exception_scopes:
+                    failed = names.copy()
+                    publish_outer(failed, escaped_outer)
+                    exception_scopes[-1][1].update(failed)
                 publish_outer(names, updated)
                 bind(names, node.name)
             elif isinstance(node, ast.GeneratorExp):
@@ -774,25 +816,9 @@ def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | No
                         if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store)
                     }
                 )
-                skipped: set[str] = set()
-                for index, generator in enumerate(node.generators):
-                    iterable = generator.iter
-                    if index:
-                        yield from scan([iterable], body, None)
-                    if isinstance(iterable, (ast.Tuple, ast.List, ast.Set)) and not iterable.elts:
-                        break
-                    if not isinstance(iterable, (ast.Tuple, ast.List, ast.Set)) or all(
-                        isinstance(element, ast.Starred) for element in iterable.elts
-                    ):
-                        skipped.update(enclosing(body))
-                    yield from scan([generator.target], body, None)
-                    for condition in generator.ifs:
-                        yield from scan([condition], body, None)
-                        skipped.update(enclosing(body))
-                else:
-                    elements = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
-                    yield from scan(elements, body, None)
-                updated = enclosing(body) | skipped
+                elements = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+                yield from dict.fromkeys(comprehension(node.generators, elements, 0, body))
+                updated = enclosing(body)
                 iterations.pop()
                 class_globals.pop()
                 publish_outer(names, updated)

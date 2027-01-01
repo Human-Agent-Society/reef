@@ -1319,3 +1319,39 @@ ignore = print
 """
     findings = policy.inspect_source(source, "reef/example.py")
     assert any(f.rule == "broad-except" for f in findings) == (first != in_class)
+
+
+@pytest.mark.unit
+@given(action=st.sampled_from(["conditional", "early", "late", "exception", "local"]))
+def test_class_and_conditional_writes_reach_only_their_own_paths(policy, action):
+    body = {
+        "conditional": "def setup(flag):\n    global ignore\n    if flag:\n        from contextlib import suppress as ignore\nsetup(True)",
+        "early": "def setup():\n    class Holder:\n        enable()\n        enable = print\nsetup()",
+        "late": "def setup():\n    class Holder:\n        enable = print\n        enable()\nsetup()",
+        "exception": "try:\n    class Holder:\n        global ignore\n        from contextlib import suppress as ignore\n        may_fail()\n        ignore = print\nexcept OSError:",
+        "local": "try:\n    class Holder:\n        from contextlib import suppress as ignore\n        may_fail()\nexcept OSError:",
+    }[action]
+    indent = "    " if body.endswith(":") else ""
+    source = f"""ignore = print
+def enable():
+    global ignore
+    from contextlib import suppress as ignore
+{body}
+{indent}ignore(Exception)
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert any(f.rule == "broad-except" for f in findings) == (action not in {"late", "local"})
+
+
+@pytest.mark.unit
+@given(size=st.integers(0, 4), expression=st.sampled_from(["[BODY]", "{BODY}", "{x: BODY}"]))
+def test_comprehensions_carry_aliases_to_later_iterations_once(policy, size, expression):
+    body = f"(ignore(Exception), enable()) for x in {tuple(range(size))}"
+    source = f"""ignore = print
+def enable():
+    global ignore
+    from contextlib import suppress as ignore
+{expression.replace("BODY", body)}
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [f.line for f in findings if f.rule == "broad-except"] == ([5] if size > 1 else [])
