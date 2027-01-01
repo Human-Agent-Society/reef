@@ -4369,3 +4369,40 @@ def test_scenario_cleanup_honors_a_second_services_checkout(tmp_path, fake_git_l
     del weights
     assert not (cache / ref.revision).exists()
     assert not (cache / ".checkouts" / ref.revision).exists()
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
+@settings(max_examples=5, deadline=None)
+@given(replacements=st.integers(1, 5))
+def test_forget_marks_the_current_checkout_when_trim_replaces_the_open_marker(replacements):
+    import fcntl
+    from reef.artifact.git_lfs_cache import forget_checkout, pin_checkout
+
+    with TemporaryDirectory() as root, pytest.MonkeyPatch.context() as patch:
+        entry = Path(root) / ("d" * 40)
+        entry.mkdir()
+        marker = entry.parent / ".checkouts" / entry.name
+        marker.parent.mkdir()
+        marker.touch()
+        flock = fcntl.flock
+        readers = []
+        remaining = replacements
+
+        def competing_trim(fd, operation):
+            nonlocal remaining
+            if operation == fcntl.LOCK_SH and remaining:
+                remaining -= 1
+                marker.unlink()
+                entry.rmdir()
+                entry.mkdir()
+                marker.touch()
+                if not remaining:
+                    readers.append(pin_checkout(entry))
+            return flock(fd, operation)
+
+        patch.setattr(fcntl, "flock", competing_trim)
+        forget_checkout(entry)
+        assert len(readers) == 1 and readers[0].is_dir() and marker.stat().st_size
+        readers.clear()
+        assert not marker.exists() and not entry.exists()

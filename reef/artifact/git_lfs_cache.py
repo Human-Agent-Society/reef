@@ -38,6 +38,24 @@ class CheckoutPath(Path):
         return child
 
 
+def lock_marker(marker: Path) -> int:
+    """Pin the current marker inode, retrying if a concurrent eviction detached it before flock."""
+    import fcntl
+
+    while True:
+        descriptor = os.open(marker, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
+            if os.path.samestat(marker.stat(), os.fstat(descriptor)):
+                return descriptor
+        except FileNotFoundError:
+            pass
+        except OSError:
+            os.close(descriptor)
+            raise
+        os.close(descriptor)
+
+
 def forget_checkout(entry: Path) -> None:
     """Mark a deleted scenario's checkout for removal as soon as the last reader lets go."""
     if os.name == "nt":
@@ -45,8 +63,11 @@ def forget_checkout(entry: Path) -> None:
         return
     marker = entry.parent / ".checkouts" / entry.name
     marker.parent.mkdir(exist_ok=True)
-    with marker.open("ab") as lock:
-        lock.truncate(1)
+    descriptor = lock_marker(marker)
+    try:
+        os.ftruncate(descriptor, 1)
+    finally:
+        os.close(descriptor)
     retire_checkout(marker)
 
 
@@ -104,23 +125,10 @@ def pin_checkout(destination: Path) -> Path | None:
     """
     if os.name == "nt":
         return destination
-    import fcntl
-
     markers = destination.parent / ".checkouts"
     markers.mkdir(exist_ok=True)
     marker = markers / destination.name
-    while True:
-        descriptor = os.open(marker, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_SH)
-            if os.path.samestat(marker.stat(), os.fstat(descriptor)):
-                break
-        except FileNotFoundError:
-            pass
-        except OSError:
-            os.close(descriptor)
-            raise
-        os.close(descriptor)
+    descriptor = lock_marker(marker)
     result = CheckoutPath(destination)
     result.pin = CheckoutPin(descriptor, marker)
     if not destination.is_dir():
