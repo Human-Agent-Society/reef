@@ -50,7 +50,7 @@ from tests.support.artifact_evaluations import (
     imported_weights,
 )
 from tests.support.coordination import memory_coordination
-from tests.support.polling import wait_until
+from tests.support.polling import async_wait_until, wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects, served_weights_live
 from tests.support.serving import wait_for_serving
 from tests.support.trajectory_uploads import dispatcher_for
@@ -168,10 +168,12 @@ def test_a_harness_artifact_runs_in_the_task_container_on_the_model_that_the_sce
             assert (runtime.handler.artifact_ids, runtime.handler.models) == ([active], ["base"])
             assert runtime.handler.routes == [("base", {})]
             assert dispatcher.coordination.work_queue.items(SERVING_QUEUE, scenario="s", kind="serve_artifact") == ()
+            with dispatcher.lifecycle.access.locked("s") as current:
+                assert not current.store.evaluations.pending_activations()
             assert activated == []
             await evaluated({})
-            # The result becomes readable before the worker delivers the activation.
-            await asyncio.to_thread(wait_until, lambda: bool(activated))
+            # The worker commits the score before calling the activation handler outside the scenario lock.
+            await async_wait_until(lambda: bool(activated), message="the candidate activation was never requested")
             assert activated == [candidate]
             [item, *_] = dispatcher.coordination.work_queue.items(
                 EVALUATIONS_QUEUE, scenario="s", kind=EVALUATION_ROLLOUT_KIND
