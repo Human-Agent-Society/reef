@@ -29,7 +29,7 @@ from reef.artifact.artifact import (
 from reef.artifact.backend import ArtifactBackend, RepositoryBackend, RepositoryBackendContext, StoredFiles, StoredTree
 from reef.artifact.composite import link_or_copy
 from reef.artifact.git_client import GitClient
-from reef.artifact.git_lfs_cache import pin_checkout
+from reef.artifact.git_lfs_cache import forget_checkout, pin_checkout, trim_checkouts
 from reef.artifact.git_lfs_contents import (
     CONTENT_DIRECTORY,
     DISCARDED_SUFFIX,
@@ -858,13 +858,14 @@ class GitLFSArtifactBackend(ArtifactBackend):
             if entry.name.split(".", 1)[0] not in snapshots:
                 continue
             if entry.is_dir():
-                shutil.rmtree(entry, ignore_errors=True)
+                forget_checkout(entry)
             else:
                 entry.unlink(missing_ok=True)
 
     def reclaim_discarded(self) -> None:
-        """Free what discarded content holds on this host, in two steps.
+        """Reclaim cold checkouts and free what discarded content holds on this host.
 
+        - Retry checkout retirements left by interrupted readers or scenario cleanup.
         - Remove each cache entry whose marker (``GitLFSContents.mark_discarded``) is older than the start
           of the previous call of this factory, unless a content ref names the entry's commit again. So an entry
           that a discard marked before one sweep goes in the next sweep, and a process that reads the entry has at
@@ -875,6 +876,9 @@ class GitLFSArtifactBackend(ArtifactBackend):
         sweep, and a cache entry stays until the sweep after the one that follows its discard. A remote
         repository keeps its objects: its server decides when an object with no ref goes.
         """
+        markers = self._cache_dir / ".checkouts"
+        if os.name != "nt" and markers.is_dir():
+            trim_checkouts(markers)
         previous, self.reclaimed_at = self.reclaimed_at, time.time()
         client = GitClient(self._work_dir / ".registration-check", self._git_config)
         repository_exists = not (isinstance(self._repository, Path) and not self._repository.exists())

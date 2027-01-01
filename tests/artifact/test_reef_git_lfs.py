@@ -4311,3 +4311,61 @@ def test_cache_reclamation_never_removes_a_live_view_or_stored_content(retain):
         assert content.is_dir()
         assert all(path.parent.is_dir() for path in live)
         assert sum(path.is_dir() for path in cache.iterdir()) <= 2 + len(live) + git_lfs_workspace.KEPT_UPLOADS
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
+@settings(max_examples=24, deadline=None)
+@given(readers=st.lists(st.booleans(), min_size=1, max_size=10), release_first=st.integers(min_value=0, max_value=10))
+def test_forgetting_a_checkout_waits_for_every_live_reader(readers, release_first):
+    from reef.artifact.git_lfs_cache import forget_checkout, pin_checkout
+
+    with TemporaryDirectory() as root:
+        entry = Path(root) / ("a" * 40 + ".component")
+        entry.mkdir()
+        (entry / "weights").write_text("model")
+        paths = [pin_checkout(entry) / "weights" if file else pin_checkout(entry) for file in readers]
+        del paths[:release_first]
+        forget_checkout(entry)
+        while paths:
+            assert (entry / "weights").read_text() == "model"
+            paths.pop()
+        assert not entry.exists()
+        assert not (Path(root) / ".checkouts" / entry.name).exists()
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
+def test_trim_retries_retirement_interrupted_after_rename(tmp_path, monkeypatch):
+    from reef.artifact.git_lfs_cache import forget_checkout, trim_checkouts
+
+    entry = tmp_path / ("c" * 40)
+    entry.mkdir()
+    (entry / "weights").write_text("model")
+
+    def interrupted(path):
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", interrupted)
+        forget_checkout(entry)
+    assert not entry.exists() and list(tmp_path.rglob("weights"))
+    trim_checkouts(tmp_path / ".checkouts")
+    assert not list(tmp_path.rglob("weights"))
+    assert not (tmp_path / ".checkouts" / entry.name).exists()
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
+def test_scenario_cleanup_honors_a_second_services_checkout(tmp_path, fake_git_lfs):
+    remote, cache = tmp_path / "artifacts.git", tmp_path / "cache"
+    control = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "control", cache_dir=cache)
+    reader = GitLFSRepositoryBackend("demo", remote, work_dir=tmp_path / "reader", cache_dir=cache)
+    ref = control("demo").register(root_tree(tmp_path / "root", {"adapter/weights": "model"}), metadata={})
+    weights = reader.materialize(ref).local_path / "adapter" / "weights"
+    control.archive_registration("demo")
+    control.forget_local_state("demo")
+    assert weights.read_text() == "model"
+    del weights
+    assert not (cache / ref.revision).exists()
+    assert not (cache / ".checkouts" / ref.revision).exists()
