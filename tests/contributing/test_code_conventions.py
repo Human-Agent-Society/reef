@@ -414,3 +414,50 @@ ignore(Exception)
     assert [finding.line for finding in findings if finding.rule == "broad-except"] == (
         [5] if target == "ignore" else [5, 7]
     )
+
+
+@pytest.mark.unit
+@given(alias=st.sampled_from(["ignore", "__ignore"]), module_import=st.booleans())
+def test_method_parameters_shadow_both_import_forms_before_name_mangling(policy, alias, module_import):
+    statement = f"from contextlib import suppress as {alias}"
+    if module_import:
+        statement = f"import contextlib as {alias}"
+    call = f"{alias}.suppress" if module_import else alias
+    source = f"""{statement}
+class Holder:
+    def run(self, {alias}):
+        {call}(Exception)
+"""
+    assert not [
+        finding for finding in policy.inspect_source(source, "reef/example.py") if finding.rule == "broad-except"
+    ]
+
+
+@pytest.mark.unit
+@given(
+    module_import=st.booleans(),
+    body=st.sampled_from(
+        [
+            "global ignore",
+            "ignore = print\ntry: run()\nexcept OSError as ignore: pass",
+            "ignore = print\ndel ignore",
+        ]
+    ),
+)
+def test_class_global_lookup_and_deleted_class_names_see_the_current_module_alias(policy, module_import, body):
+    initial, current = "ignore = print", "from contextlib import suppress as ignore"
+    if not module_import:
+        initial, current = current, initial
+    suite = indent(body, " " * 8)
+    source = f"""{initial}
+def outer():
+    global ignore
+    {current}
+    class Holder:
+{suite}
+        ignore(Exception)
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [finding.subject for finding in findings if finding.rule == "broad-except"] == (
+        ["ignore(Exception)"] if module_import else []
+    )
