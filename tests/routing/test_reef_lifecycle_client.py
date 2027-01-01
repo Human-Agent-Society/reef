@@ -419,7 +419,7 @@ def test_candidate_confirmation_spends_one_budget_for_exchange_and_decode(exchan
 
 
 @pytest.mark.integration
-def test_the_client_never_connects_over_tcp(tmp_path: Path) -> None:
+def test_the_client_never_connects_over_tcp() -> None:
     """A socket path that names a TCP listener's address is never dialed as TCP."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))

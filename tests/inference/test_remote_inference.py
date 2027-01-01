@@ -3488,7 +3488,7 @@ def test_an_empty_weight_stream_is_refused_without_waiting(tmp_path):
         loop.close()
 
 
-def test_streaming_weight_upload_accepts_trailing_tar_padding_across_chunks(component, tmp_path):
+def test_streaming_weight_upload_accepts_trailing_tar_padding_across_chunks(component):
     url, events, work_dir, _ = component
     started_service(url)
     archive = io.BytesIO()

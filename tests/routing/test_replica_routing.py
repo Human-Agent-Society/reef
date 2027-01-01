@@ -251,7 +251,7 @@ def test_each_client_token_request_observes_registration_and_store_recovery(acti
 
 
 @pytest.mark.integration
-def test_verified_runtime_hash_calls_hashes_and_ready_concurrently(tmp_path: Path) -> None:
+def test_verified_runtime_hash_calls_hashes_and_ready_concurrently() -> None:
     import threading
     from itertools import product
 

@@ -133,7 +133,7 @@ def test_group_places_each_engine_on_its_reserved_gpus_and_its_own_ports(monkeyp
     assert len(group.engines) == 2
 
 
-def test_group_rejects_noncontiguous_gpu_reservations_before_launch(monkeypatch):
+def test_group_rejects_noncontiguous_gpu_reservations_before_launch():
     config = SGLangSettings("model", 2, 2, 4)
     group = SGLangEngineGroup(config, GpuBundles(object(), [0, 1], [0, 2]), ("router", 3000))
     with pytest.raises(ValueError, match="contiguous"):
