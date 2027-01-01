@@ -64,6 +64,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     is_optimizer_state_loaded,
     latest_megatron_iteration,
     publication_step,
+    same_checkpoint_state,
 )
 from reef.train.slime_backend.reef_adapters.worker_hooks import OPTIMIZER_UPDATES_METRIC
 from reef.train.slime_backend.resources import SlimeDeploymentResources, retire_lease
@@ -90,7 +91,12 @@ from reef.train.slime_backend.rollout_state import (
 )
 from reef.train.slime_backend.rollouts import has_group_baseline
 from reef.train.slime_backend.settings import SlimeSettings
-from reef.train.slime_backend.single_job import JOBS_DIRECTORY, CheckpointPublisher, publish_saved_checkpoint
+from reef.train.slime_backend.single_job import (
+    JOBS_DIRECTORY,
+    CheckpointPublisher,
+    check_publication_start,
+    publish_saved_checkpoint,
+)
 from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError, task_name
 
 logger = logging.getLogger(__name__)
@@ -626,8 +632,20 @@ class SlimeJobRunner(SlimeJobs):
         )
         metrics = fallback_metrics
         if publication is not None:
-            if publication["step"] != rollout.step or not isinstance(publication["metrics"], Mapping):
+            if (
+                publication["step"] != rollout.step
+                or not isinstance(publication["metrics"], Mapping)
+                or publication["objective"] != rollout.objective
+                or not same_checkpoint_state(publication["algorithm_state"], rollout.algorithm_state)
+            ):
                 raise ValueError("the recovered rollout disagrees with the checkpoint publication")
+            # A worker must not overwrite evidence that a transfer-only retry would reject.
+            check_publication_start(
+                self.starts_root / f"rollout_{rollout.rollout_id}",
+                self.storage.pair_paths(rollout.rollout_id)[0],
+                SlimeStart(rollout.rollout_id, rollout.objective, rollout.algorithm_state, schedule_state),
+                allow_missing=True,
+            )
             metrics = publication["metrics"]
         self.record_rollout(directory, rollout, schedule_state, metrics)
         self.publish_rollout(job_id, rollout.rollout_id, rollout.step)
@@ -655,6 +673,8 @@ class SlimeJobRunner(SlimeJobs):
                         f"rollout {pending['rollout_id']} of job {pending['job_id']} has an incomplete save; "
                         f"cannot finish rollout {rollout_id} of job {job_id}"
                     )
+                if "publication" in pending and not same_checkpoint_state(pending["schedule_state"], schedule_state):
+                    raise ValueError("the recovered schedule differs from the pending save")
                 if not self.storage.is_hf_export_complete(rollout_id):
                     protected = (
                         {rollout_id} if self.loaded_rollout_id is None else {self.loaded_rollout_id, rollout_id}
@@ -671,8 +691,9 @@ class SlimeJobRunner(SlimeJobs):
                 return pending.get("publication")
         record = self.storage.completed_record(job_id, rollout_id)
         if record is not None:
-            if "scheduler_samples" in record and (
-                "schedule_state" not in record or record["schedule_state"] != schedule_state
+            if ("scheduler_samples" in record and "schedule_state" not in record) or (
+                ("scheduler_samples" in record or "publication" in record)
+                and not same_checkpoint_state(record.get("schedule_state"), schedule_state)
             ):
                 raise ValueError("the job or recipe schedule differs from the published checkpoint")
             return record.get("publication")

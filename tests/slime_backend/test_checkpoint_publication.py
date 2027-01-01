@@ -432,3 +432,91 @@ def test_direct_abandonment_only_reconciles_the_matching_save(tmp_path, monkeypa
     save.abandon_publication("job-0", 0, 3)
     assert storage.completed_record("job-0", 0)["publication_result"] == "abandoned"
     assert not storage.intent_path.exists() and not storage.receipt_path.exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("change", ["state", "link", "record", "marker", "samples"])
+def test_a_change_during_transfer_keeps_the_export_pending(tmp_path, monkeypatch, change):
+    stack, save, job, status = interrupted_retry(tmp_path, monkeypatch, True, None)
+    start = save.rollout_start(0)
+    export = Path(status.checkpoints[0].artifact_path)
+    record = save.checkpoint_record(0)
+    target = {
+        "state": start / START_STATE,
+        "link": export / "reef-slime-start.json",
+        "record": record,
+        "marker": export / ".reef-complete",
+        "samples": save.megatron_checkpoint(0) / "reef_scheduler_samples.txt",
+    }[change]
+    original = target.read_bytes() if target.exists() else None
+
+    def publish(owner, checkpoint):
+        if change == "state":
+            replace(SlimeStart.read(start), algorithm_state={"steps": True}).write(start)
+        elif change == "link":
+            write_published_start(export, save.rollout_start(1))
+        elif change == "record":
+            changed = read_json(record)
+            changed["publication"]["algorithm_state"]["steps"] = 1.0
+            write_json(record, changed)
+        elif change == "marker":
+            target.unlink()
+        else:
+            target.write_text("99")
+
+    with pytest.raises((ValueError, CheckpointStorageError)):
+        save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
+    assert "publication_result" not in read_json(record)
+    if original is None:
+        target.unlink()
+    else:
+        target.write_bytes(original)
+    save.retry_publication(job.job_id, 0, 2, publish_checkpoint=lambda *_: None)
+    assert read_json(record)["publication_result"] == "acknowledged"
+    assert stack.component.status(job.job_id) == status
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("change", ["state", "link", "journal"])
+def test_worker_recovery_cannot_overwrite_evidence_that_failed_a_transfer_retry(tmp_path, monkeypatch, change):
+    offered = []
+
+    def publish(owner, checkpoint):
+        offered.append(checkpoint.step)
+
+    # Interrupt the worker directly. A submitted job would already have a terminal result and stop on restart.
+    stack = Stack(tmp_path)
+    save = SaveRoot.of_options(stack.args.save_hf, str(stack.storage.megatron_root))
+    job = TrainingJob("job-0", "slime", stack.start, job_data_ref(batch_for(0)), parameters("sft"), scenario="s")
+    stack.component.publish_checkpoint = publish
+    try:
+        interrupt_save(monkeypatch, stack, "after catalog")
+        with pytest.raises(InterruptedError, match="after catalog"):
+            stack.component.run(job, save.job_directory(job.job_id))
+    finally:
+        stack.component.close()
+    start = save.rollout_start(0)
+    export = stack.storage.pair_paths(0)[0]
+    record = save.checkpoint_record(0)
+    if change == "state":
+        replace(SlimeStart.read(start), algorithm_state={"steps": True}).write(start)
+    elif change == "link":
+        write_published_start(export, save.rollout_start(1))
+    else:
+        changed = read_json(record)
+        changed["publication"]["algorithm_state"]["steps"] = 1.0
+        write_json(record, changed)
+    paths = (start / START_STATE, export / "reef-slime-start.json", record)
+    before = [path.read_bytes() for path in paths]
+    with pytest.raises(ValueError):
+        save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
+    resumed = Stack(tmp_path, start_rollout_id=1)
+    try:
+        resumed.component.publish_checkpoint = publish
+        with pytest.raises(ValueError):
+            resumed.component.run(job, save.job_directory(job.job_id))
+        assert [path.read_bytes() for path in paths] == before
+        assert not resumed.component.saved(save.job_directory(job.job_id))
+        assert not resumed.group.train_calls and not offered
+    finally:
+        resumed.component.close()

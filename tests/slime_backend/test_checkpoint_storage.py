@@ -1737,3 +1737,100 @@ def test_publish_saved_checkpoint_rejects_mutated_or_type_confused_start_before_
         )
         assert offered == ["job-0"]
         assert storage.completed_record("job-0", 0)["publication_result"] == "acknowledged"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cataloged", [False, True])
+@settings(max_examples=18, deadline=None)
+@given(
+    samples=st.integers(0, 1),
+    change=st.sampled_from(["optimizer", "schedule", "reward", "algorithm", "metric", "count", "critic"]),
+)
+def test_only_a_receipt_that_matches_the_save_can_release_the_publication(cataloged, samples, change):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        storage = _storage(Path(directory), critic=True)
+        save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
+        complete = storage.complete
+
+        def interrupt(*args, **kwargs):
+            if cataloged:
+                complete(*args, **kwargs)
+            raise InterruptedError("before receipt cleanup")
+
+        publication = {"step": 2, "metrics": {"loss": 1}, "objective": "sft", "algorithm_state": {"steps": 1}}
+        with storage.admit(rollout_id=0):
+            storage.begin_save("job", 0, reward=0.5, schedule_state=None, publication=publication)
+            hf, actor, critic = storage.required_assets(0)
+            _write_bytes(hf, 10)
+            checkpoint_storage.write_hf_export_marker(hf, 0)
+            for path in (actor, critic):
+                _write_bytes(path, 10)
+                (path.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0")
+                (path / checkpoint_storage.SCHEDULER_SAMPLES).write_text(str(samples))
+            patch.setattr(storage, "complete", interrupt)
+            with pytest.raises(InterruptedError, match="before receipt cleanup"):
+                storage.record_saved("job", 0, reward=0.5, schedule_state=None)
+
+        receipt = storage.receipt_path.read_bytes()
+        changed = durable_io.read_json(storage.receipt_path)
+        if change == "optimizer":
+            changed["has_optimizer_state"] = False
+        elif change == "schedule":
+            changed["schedule_state"] = LearningRateScheduleState(LearningRateSchedule("other", 0.1)).to_dict()
+        elif change == "reward":
+            changed["reward"] = 0.25
+        elif change == "algorithm":
+            changed["publication"]["algorithm_state"]["steps"] = True
+        elif change == "metric":
+            changed["publication"]["metrics"]["loss"] = 1.0
+        elif change == "count":
+            changed["assets"][str(actor.relative_to(storage.root))] = bool(samples)
+        else:
+            changed["assets"].pop(str(critic.relative_to(storage.root)))
+        durable_io.write_json(storage.receipt_path, changed)
+        intent = storage.intent_path.read_bytes()
+        record = storage.completed_record("job", 0)
+        offered = []
+
+        def publish(job, checkpoint):
+            offered.append(checkpoint.step)
+
+        with pytest.raises(CheckpointStorageError, match="receipt"):
+            save.retry_publication("job", 0, 2, publish_checkpoint=publish)
+        with pytest.raises(CheckpointStorageError, match="receipt"):
+            storage.validate_capacity()
+        assert not offered and not save.rollout_start(0).exists()
+        assert storage.intent_path.read_bytes() == intent
+        assert durable_io.read_json(storage.receipt_path) == changed
+        assert storage.completed_record("job", 0) == record
+
+        storage.receipt_path.write_bytes(receipt)
+        save.retry_publication("job", 0, 2, publish_checkpoint=publish)
+        assert offered == [2]
+        assert storage.completed_record("job", 0)["publication_result"] == "acknowledged"
+        assert not storage.intent_path.exists() and not storage.receipt_path.exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("replay", ["catalog", "progress"])
+def test_only_an_integer_can_match_the_recorded_schedule_position(tmp_path, replay):
+    storage = _storage(tmp_path)
+    save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
+    schedule = LearningRateScheduleState(LearningRateSchedule("warmup", 0.1))
+    hf, actor = storage.pair_paths(0)
+    for path in (hf, actor):
+        _write_bytes(path, 10)
+    (actor / checkpoint_storage.SCHEDULER_SAMPLES).write_text("0")
+    storage.complete("job", 0, reward=None, schedule_state=schedule.to_dict())
+    SlimeStart(0, None, {}, schedule).write(save.rollout_start(0))
+    assert save.schedule_progress(0)["schedule_state"] == schedule.to_dict()
+
+    record = save.checkpoint_record(0)
+    changed = durable_io.read_json(record)
+    changed["schedule_state"]["completed_steps"] = False
+    durable_io.write_json(record, changed)
+    with pytest.raises(ValueError, match="recipe schedule"):
+        if replay == "catalog":
+            storage.complete("job", 0, reward=None, schedule_state=schedule.to_dict())
+        else:
+            save.schedule_progress(0)
