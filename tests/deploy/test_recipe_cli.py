@@ -9,12 +9,16 @@ import os
 import socket
 import tarfile
 import threading
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.artifact.backend import DefaultStart
 from reef.cli import main as cli_main
@@ -192,91 +196,114 @@ def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_pat
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_run_refuses_a_directory_without_a_readable_recipe(tmp_path: Path) -> None:
-    with pytest.raises(DeployConfigError, match=r"holds no recipe\.yml"):
-        run_recipe(ReefServer("http://127.0.0.1:9", TOKEN), "s", tmp_path)
-    directory = recipe_directory(tmp_path)
-    (directory / "recipe.yml").write_text("schema: reef.recipe/1\nname: demo\nversion: 1\n")
-    with pytest.raises(DeployConfigError, match=r"recipe\.yml"):
-        run_recipe(ReefServer("http://127.0.0.1:9", TOKEN), "s", directory)
-    # A schema that the start of a run refuses is refused before the upload.
-    directory = recipe_directory(tmp_path / "schema")
-    manifest = directory / "recipe.yml"
-    manifest.write_text(manifest.read_text() + "report: report.schema.json\n")
-    (directory / "report.schema.json").write_text('{"minProperties": 1}')
-    with pytest.raises(DeployConfigError, match="which Reef does not check"):
-        run_recipe(ReefServer("http://127.0.0.1:9", TOKEN), "s", directory)
-
-
-@pytest.mark.unit
-def test_a_path_that_is_no_recipe_directory_names_what_to_give(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_recipe_repair_uploads_only_the_corrected_directory_and_starts_its_exact_digest(
+    tmp_path: Path, capsys
+) -> None:
     server = ReefServer("http://127.0.0.1:9", TOKEN)
-    directory = recipe_directory(tmp_path)
-    with pytest.raises(DeployConfigError, match=f"manifest of a recipe directory: give the directory, {directory}$"):
-        run_recipe(server, "s", directory / "recipe.yml")
-    (directory / "recipe.yml").rename(directory / "recipe.yaml")
-    with pytest.raises(DeployConfigError, match=r"rename \S+/recipe\.yaml to recipe\.yml$"):
-        run_recipe(server, "s", directory)
-    with pytest.raises(DeployConfigError, match="absent does not exist: give the recipe directory"):
-        run_recipe(server, "s", tmp_path / "absent")
+    with patch.object(ReefServer, "call", autospec=True, side_effect=[{}, {"recipe_run": {"id": "ok"}}]) as send:
+        with pytest.raises(DeployConfigError, match=r"holds no recipe\.yml"):
+            run_recipe(server, "s", tmp_path)
+        directory = recipe_directory(tmp_path)
+        (directory / "recipe.yml").write_text("schema: reef.recipe/1\nname: demo\nversion: 1\n")
+        with pytest.raises(DeployConfigError, match=r"recipe\.yml"):
+            run_recipe(server, "s", directory)
+        # A schema that the start of a run refuses is refused before the upload.
+        manifest = directory / "recipe.yml"
+        manifest.write_text(MANIFEST + "report: report.schema.json\n")
+        (directory / "report.schema.json").write_text('{"minProperties": 1}')
+        with pytest.raises(DeployConfigError, match="which Reef does not check"):
+            run_recipe(server, "s", directory)
+        manifest.write_text(MANIFEST)
+        (directory / "report.schema.json").unlink()
+        with pytest.raises(
+            DeployConfigError, match=f"manifest of a recipe directory: give the directory, {directory}$"
+        ):
+            run_recipe(server, "s", directory / "recipe.yml")
+        (directory / "recipe.yml").rename(directory / "recipe.yaml")
+        with pytest.raises(DeployConfigError, match=r"rename \S+/recipe\.yaml to recipe\.yml$"):
+            run_recipe(server, "s", directory)
+        with pytest.raises(DeployConfigError, match="absent does not exist: give the recipe directory"):
+            run_recipe(server, "s", tmp_path / "absent")
+        (directory / "recipe.yaml").rename(manifest)
+        archive = tmp_path / "recipe.tar.gz"
+        archive.write_bytes(pack_recipe_directory(directory))
+        (directory / "recipe.yml").write_bytes(archive.read_bytes())
+        renamed = tmp_path / "recipe.yaml"
+        renamed.write_bytes(archive.read_bytes())
+        for path, message in (
+            (archive, f"{archive} is a file: give the recipe directory, which holds recipe.yml"),
+            (renamed, f"{renamed.resolve()} is not a text file"),
+            (directory, "recipe.yml is not a text file in UTF-8"),
+        ):
+            with pytest.raises(SystemExit) as exited:
+                cli_main(["recipe", "run", "s", str(path), "--url", "http://127.0.0.1:9"])
+            assert exited.value.code == 2
+            assert message in capsys.readouterr().err
+        send.assert_not_called()
+        manifest.write_text(MANIFEST)
+        assert run_recipe(server, "s", directory) == {"id": "ok"}
+        upload, start = send.call_args_list
+        digest = source_digest(archive.read_bytes())
+        assert upload.args == (
+            server,
+            "PUT",
+            f"/reef/recipe-sources/{digest}",
+            archive.read_bytes(),
+            "application/gzip",
+        )
+        assert start.args[:3] == (server, "POST", "/reef/scenarios")
+        assert json.loads(start.args[3]) == {"name": "s", "recipe_run": {"source": digest}}
 
 
-@pytest.mark.unit
-def test_a_binary_file_in_place_of_a_recipe_is_an_error(tmp_path: Path, capsys) -> None:
-    archive = tmp_path / "recipe.tar.gz"
-    directory = recipe_directory(tmp_path)
-    archive.write_bytes(pack_recipe_directory(directory))
-    (directory / "recipe.yml").write_bytes(archive.read_bytes())
-    renamed = tmp_path / "recipe.yaml"
-    renamed.write_bytes(archive.read_bytes())
-    for given, message in (
-        (archive, f"{archive} is a file: give the recipe directory, which holds recipe.yml"),
-        (renamed, f"{renamed.resolve()} is not a text file"),
-        (directory, "recipe.yml is not a text file in UTF-8"),
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(
+    st.sampled_from(["status", "output", "stop"]),
+    st.sampled_from(["", "reef.test:8900", "http://", "http://[::1", "http://reef.test:port"]),
+    st.sampled_from(["\n", "\r", "é", "\x1b"]),
+)
+@example("status", "", "\n")
+@example("status", "reef.test:8900", "\n")
+@example("status", "http://", "\n")
+@example("status", "http://[::1", "\n")
+@example("status", "http://reef.test:port", "\n")
+@example("output", "http://", "\r")
+@example("stop", "http://", "é")
+def test_recipe_help_and_connection_diagnostics_are_safe_even_when_a_token_is_invalid(
+    command: str, url: str, invalid: str
+) -> None:
+    def invoke(*args: str) -> str:
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(output), pytest.raises(SystemExit) as caught:
+            cli_main(["recipe", command, *args])
+        assert caught.value.code == (0 if "--help" in args else 2)
+        assert "secret-value" not in output.getvalue()
+        return output.getvalue()
+
+    with (
+        patch.dict(os.environ, {"REEF_URL": "", "REEF_TOKEN": "secret-value" + invalid}),
+        patch.object(ReefServer, "call", side_effect=AssertionError("unexpected request")),
     ):
-        with pytest.raises(SystemExit) as exited:
-            cli_main(["recipe", "run", "s", str(given), "--url", "http://127.0.0.1:9"])
-        assert exited.value.code == 2
-        assert message in capsys.readouterr().err
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("command", ["status", "output", "stop"])
-def test_the_help_of_each_command_says_what_it_does_and_takes(command: str, capsys) -> None:
-    with pytest.raises(SystemExit):
-        cli_main(["recipe", command, "--help"])
-    text = " ".join(capsys.readouterr().out.split())
-    assert {
-        "status": "Print the runs of a scenario",
-        "output": "Print the end of what src and the tests of one attempt of a round printed, as text.",
-        "stop": "Stop a run and cancel its current round.",
-    }[command] in text
-    assert "scenario The scenario's name." in text
-    assert {
-        "status": "run_id The run to print",
-        "output": "run_id The run of the round",
-        "stop": "run_id The run to stop",
-    }[command] in text
-
-
-@pytest.mark.unit
-def test_an_unusable_address_or_token_is_an_error_that_names_the_variable_and_no_token(monkeypatch, capsys) -> None:
-    # The shell gives an empty --url for "$REEF_URL" when the variable is not set.
-    monkeypatch.delenv("REEF_URL", raising=False)
-    for url in ("", "reef.test:8900", "http://", "http://[::1", "http://reef.test:port"):
-        with pytest.raises(SystemExit):
-            cli_main(["recipe", "status", "s", "--url", url])
-        error = capsys.readouterr().err
+        text = " ".join(invoke("--help").split())
+        assert {
+            "status": "Print the runs of a scenario",
+            "output": "Print the end of what src and the tests of one attempt of a round printed, as text.",
+            "stop": "Stop a run and cancel its current round.",
+        }[command] in text
+        assert "scenario The scenario's name." in text
+        assert {
+            "status": "run_id The run to print",
+            "output": "run_id The run of the round",
+            "stop": "run_id The run to stop",
+        }[command] in text
+        names = ["s", "run"] + (["0"] if command == "output" else [])
+        error = invoke(*names, "--url", url)
         assert f"the address of Reef is {url!r}: set --url or REEF_URL to an http or https URL" in error
-    monkeypatch.setenv("REEF_TOKEN", "secret-value\n")
-    with pytest.raises(SystemExit):
-        cli_main(["recipe", "status", "s", "--url", "http://127.0.0.1:9"])
-    text = capsys.readouterr().err
-    assert "correct --token or REEF_TOKEN" in text and "secret-value" not in text
+        assert "correct --token or REEF_TOKEN" in invoke(*names, "--url", "http://127.0.0.1:9")
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("answer", "message"),
     [
@@ -286,27 +313,37 @@ def test_an_unusable_address_or_token_is_an_error_that_names_the_variable_and_no
     ],
     ids=["silent", "breaks off", "closes"],
 )
-def test_a_server_that_does_not_answer_in_time_is_an_error(answer: bytes | None, message: str) -> None:
+def test_interrupted_response_does_not_retry_or_corrupt_the_next_request(answer: bytes | None, message: str) -> None:
     done = threading.Event()
+    requests: list[bytes] = []
 
     def serve(listener: socket.socket) -> None:
-        connection, _ = listener.accept()
-        with connection:
-            connection.recv(4096)
-            if answer:
-                connection.sendall(answer)
-            if answer != b"":
-                done.wait(10)
+        for reply in (answer, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n42"):
+            connection, _ = listener.accept()
+            with connection, connection.makefile("rb") as incoming:
+                requests.append(incoming.readline().rstrip())
+                while incoming.readline().strip():
+                    pass
+                if reply:
+                    connection.sendall(reply)
+                if len(requests) == 1 and reply != b"":
+                    done.wait(10)
 
     with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(5)
         thread = threading.Thread(target=serve, args=(listener,), daemon=True)
         thread.start()
+        server = ReefServer(f"http://127.0.0.1:{listener.getsockname()[1]}", TOKEN, timeout_s=0.5)
         try:
             with pytest.raises(DeployConfigError, match=message):
-                ReefServer(f"http://127.0.0.1:{listener.getsockname()[1]}", TOKEN, timeout_s=0.5).call("GET", "/x")
+                server.call("GET", "/x")
+            done.set()
+            assert server.call("GET", "/next") == 42
         finally:
             done.set()
-            thread.join()
+            thread.join(6)
+        assert not thread.is_alive()
+        assert requests == [b"GET /x HTTP/1.1", b"GET /next HTTP/1.1"]
 
 
 @pytest.mark.integration

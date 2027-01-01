@@ -8,7 +8,9 @@ from the config file and exports it, so example launchers no longer hand-roll
 
 from __future__ import annotations
 
+import json
 import os
+import pickle
 import sys
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from reef.deploy import orchestrator, stack
 from reef.deploy.execution import process_executor_config
 from reef.deploy.orchestrator import _run_orchestrator
 from reef.deploy.process import ProcessWorker
+from tests.support.polling import wait_until
 
 
 def _checkout(tmp_path: Path, package: str = "recipes") -> tuple[Path, Path]:
@@ -152,15 +155,43 @@ def test_a_process_imports_the_recipe_package_beside_the_config(tmp_path: Path, 
     assert str(root) in sys.path
 
 
-@pytest.mark.unit
-def test_ray_executor_passes_source_root_to_process_worker(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.integration
+def test_serialized_ray_worker_imports_the_cookbook_and_keeps_the_inherited_path_first(
+    tmp_path: Path, monkeypatch
+) -> None:
     root, config_path = _checkout(tmp_path)
     monkeypatch.setenv("PYTHONPATH", "/root/Megatron-LM")
-    service = {"name": "reef", "executor": "ray"}
+    (root / "recipes" / "marker.py").write_text("name='cookbook'")
+    probe = (
+        "import recipes.marker as marker,os,json,time;"
+        "print(json.dumps([marker.name,marker.__file__,os.environ['PYTHONPATH']]),flush=True);time.sleep(30)"
+    )
+    work = config_path.parent / "work"
+    service = {
+        "name": "reef",
+        "executor": "ray",
+        "cwd": str(work),
+        "command": [sys.executable, "-c", probe],
+    }
     config = process_executor_config({}, service, tmp_path / "stack", 60, config_path, source_root=root)
-    spec = config.workers[0]
+    spec = pickle.loads(pickle.dumps(config.workers[0]))
+    # A worker that cannot enter the requested directory must still shut down cleanly.
+    failed = spec.worker_cls(*spec.args, **spec.kwargs)
+    try:
+        with pytest.raises(OSError, match="could not start"):
+            failed.start()
+        assert failed.status() == {}
+    finally:
+        failed.shutdown(grace=0)
+    work.mkdir()
     worker = spec.worker_cls(*spec.args, **spec.kwargs)
     try:
-        assert worker._process_env(service)["PYTHONPATH"].split(os.pathsep) == ["/root/Megatron-LM", str(root)]
+        worker.start()
+        wait_until(lambda: worker.read_log("reef")[0])
+        output, _ = worker.read_log("reef")
+        assert worker.status() == {"reef": None}, output
+        name, module, pythonpath = json.loads(output)
+        assert name == "cookbook" and Path(module).resolve() == root / "recipes" / "marker.py"
+        assert pythonpath.split(os.pathsep) == ["/root/Megatron-LM", str(root)]
     finally:
         worker.shutdown(grace=0)

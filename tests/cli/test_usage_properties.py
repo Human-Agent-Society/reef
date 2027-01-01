@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 
 from reef.cli import main
 from reef.core.errors import DeployConfigError
+from reef.core.version import __version__
 from reef.deploy import orchestrator
 
 
@@ -27,63 +28,59 @@ WORDS = st.text(alphabet="abcxyz-019_", min_size=1, max_size=20)
 
 
 # Fixes: c9ea7ceb9
-@pytest.mark.unit
+@pytest.mark.property
 @given(argv=st.lists(WORDS, max_size=5))
 @example(argv=[])
-def test_missing_and_unknown_commands_only_print_to_stderr(argv):
-    """Every unknown command has the same usage status as an empty invocation."""
-    status, out, error = invoke(argv)
-    assert status == 2 and out == ""
-    assert "usage: reef" in error
-    if argv:
-        assert error.startswith(f"reef: unknown command '{argv[0]}'")
+def test_help_and_version_ignore_a_tail_that_by_itself_would_be_a_usage_error(argv):
+    usage = invoke(["--help"])
+    assert usage[0] == 0 and usage[1].startswith("usage: reef") and not usage[2]
+    assert invoke(["-h", *argv]) == invoke(["--help", *argv]) == usage
+    assert invoke(["-V", *argv]) == invoke(["--version", *argv]) == (0, f"reef {__version__}\n", "")
+    prefix = f"reef: unknown command '{argv[0]}'\n\n" if argv else ""
+    assert invoke(argv) == (2, "", prefix + usage[1])
 
 
-# Fixes: c9ea7ceb9
-@pytest.mark.unit
-@given(flag=st.sampled_from(["-h", "--help", "-V", "--version"]), tail=st.lists(WORDS, max_size=3))
-def test_explicit_help_and_version_always_use_stdout(flag, tail):
-    """An explicit informational request cannot be mistaken for a usage error."""
-    status, out, error = invoke([flag, *tail])
-    assert status == 0 and error == ""
-    assert out.startswith("usage: reef" if flag in ("-h", "--help") else "reef ")
-
-
-# Fixes: 2fae340b7
-@pytest.mark.unit
+# Fixes: 2fae340b7, 8b2a8622e
+@pytest.mark.property
 @settings(max_examples=25, deadline=None)
-@given(word=WORDS, port=st.integers(1, 65535), prefix=st.sampled_from(["bad", "-z", "--="]))
-@example(word="", port=1, prefix="--")
-def test_malformed_arguments_cannot_disappear_before_a_valid_override(word, port, prefix):
-    """Name the orphan positional, short option or nameless flag before launching."""
+@given(
+    WORDS,
+    st.integers(1, 65535),
+    st.sampled_from(["bad", "-z", "--="]),
+    st.sampled_from(["port", "host", "tokens"]),
+    st.lists(WORDS, min_size=1, max_size=3),
+)
+@example("", 1, "--", "port", ["nested"])
+def test_bad_arguments_or_invalid_sections_fail_before_a_valid_override_and_leave_the_file_usable(
+    word, port, prefix, key, suffix
+):
     token = prefix + word
-    with patch.object(orchestrator, "_run_orchestrator", side_effect=AssertionError("launch attempted")):
-        status, out, error = invoke(["serve", token, "--reef.port", str(port)])
-    assert status == 2 and out == ""
-    assert token in error
-
-
-# Fixes: 8b2a8622e
-@pytest.mark.unit
-@settings(max_examples=20, deadline=None)
-@given(key=st.sampled_from(["port", "host", "tokens"]), suffix=st.lists(WORDS, min_size=1, max_size=3))
-def test_nested_override_cannot_turn_a_scalar_or_list_into_a_section(key, suffix):
-    """Reject the first non-section prefix with its full name."""
     with TemporaryDirectory() as folder, patch.dict(os.environ):
         path = Path(folder) / "serve.yaml"
-        path.write_text("reef: {host: '127.0.0.1', port: 9000, tokens: [demo]}\n")
-        status, out, error = invoke(["serve", "--print-config", "-c", str(path), f"--reef.{key}.{'.'.join(suffix)}=1"])
-    assert status == 2 and out == ""
-    assert f"path 'reef.{key}' is not a section" in error
+        source = "reef: {host: '127.0.0.1', port: 9000, tokens: [demo]}\ninference: {upstream-url: 'http://localhost:8000'}\n"
+        path.write_text(source)
+        base = ["serve", "--print-config", "-c", str(path)]
+        override = ["--reef.port", str(port)]
+        with patch.object(orchestrator, "_run_orchestrator", side_effect=AssertionError("launch attempted")):
+            status, out, error = invoke(["serve", token, *override])
+        assert status == 2 and out == "" and token in error
+        status, out, error = invoke([*base, f"--reef.{key}.{'.'.join(suffix)}=1", *override])
+        assert status == 2 and out == "" and f"path 'reef.{key}' is not a section" in error
+        status, out, error = invoke([*base, *override])
+        assert status == 0 and f"reef.port = {port} " in out and not error
+        assert path.read_text() == source
 
 
 # Fixes: 42859f141
-@pytest.mark.unit
-@given(reason=WORDS, startup=st.booleans())
-def test_startup_and_config_failures_have_distinct_statuses(reason, startup):
-    """Typed launch failures remain distinguishable from invalid arguments for scripts."""
-    failure = orchestrator.DeployStartupError if startup else DeployConfigError
-    with patch.object(orchestrator, "main", side_effect=failure(reason)):
-        status, out, error = invoke(["serve"])
-    assert status == (1 if startup else 2)
-    assert out == "" and error == f"[reef] ERROR: {reason}\n"
+@pytest.mark.property
+@given(reason=WORDS, port=st.integers(1, 65535))
+@settings(max_examples=50, deadline=None)
+def test_typed_launch_failures_keep_distinct_statuses_and_do_not_poison_a_retry(reason, port):
+    command = ["serve", "--reef.port", str(port)]
+    errors = [orchestrator.DeployStartupError(reason), DeployConfigError(reason), 0]
+    with patch.object(orchestrator, "_run_orchestrator", side_effect=errors) as launch:
+        message = f"[reef] ERROR: {reason}\n"
+        assert invoke(command) == (1, "", message)
+        assert invoke(command) == (2, "", message)
+        assert invoke(command) == (0, "", "")
+        assert [args[1] for args, _ in launch.call_args_list] == [{"reef.port": str(port)}] * 3
