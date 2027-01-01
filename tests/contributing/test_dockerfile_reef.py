@@ -63,9 +63,9 @@ def test_editable_install_upgrades_installed_opentelemetry_packages() -> None:
     assert editable_cmds, f"no pip install -e . command found in: {step}"
     for cmd in editable_cmds:
         assert "PIP_CONSTRAINT=" not in cmd, f"editable install must keep PIP_CONSTRAINT active: {cmd}"
-    assert any(
-        "--upgrade" in cmd and f"${pkg_var}" in cmd for cmd in editable_cmds
-    ), f"expected editable install to upgrade ${pkg_var} in lockstep: {editable_cmds}"
+    assert any("--upgrade" in cmd and f"${pkg_var}" in cmd for cmd in editable_cmds), (
+        f"expected editable install to upgrade ${pkg_var} in lockstep: {editable_cmds}"
+    )
 
 
 @pytest.mark.unit
@@ -120,13 +120,9 @@ def test_telemetry_upgrade_and_ray_probe_follow_the_installed_packages_and_exit_
     steps = run_instructions(DOCKERFILE.read_text())
     [install] = [s for s in steps if "pip install" in s and " -e ." in s]
     [verify] = [s for s in steps if "ray.dashboard.agent" in s]
-    # Only awk needs a real executable. The other commands are shell functions, and PATH is empty.
+    # pip is an executable stub so `PIP_CONSTRAINT=` stays scoped to one call in POSIX /bin/sh.
+    # Only awk needs a real executable; the remaining commands are shell functions, and PATH holds only the stub.
     harness = r"""
-    pip() {
-        if [ "$1" = list ]; then printf '%s' "$FREEZE"
-        elif [ "$1" = install ]; then printf '%s|%s\n' "$PIP_CONSTRAINT" "$*"
-        fi
-    }
     awk() { "$AWK" "$@"; }
     trace() {
         n=$((n+1))
@@ -139,6 +135,14 @@ def test_telemetry_upgrade_and_ray_probe_follow_the_installed_packages_and_exit_
     n=0
     """
     with TemporaryDirectory() as directory:
+        pip_stub = Path(directory) / "pip"
+        pip_stub.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = list ]; then printf \'%s\' "$FREEZE"\n'
+            'elif [ "$1" = install ]; then printf \'%s|%s\\n\' "$PIP_CONSTRAINT" "$*"\n'
+            "fi\n"
+        )
+        pip_stub.chmod(0o755)
         run = subprocess.run(
             ["/bin/sh", "-c", harness + install + " && " + verify],
             cwd=directory,

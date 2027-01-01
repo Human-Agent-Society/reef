@@ -22,11 +22,6 @@ from typing import Any
 import pytest
 import yaml
 from reef_client.client import ReefClientError
-from tests.recipes.autoenvscaling.rounds import CLAUDE_TOKEN, E2B_KEY, RECIPE, SCENARIO, Designers, Rounds, ScoringLab
-from tests.recipes.autoenvscaling.support import result_json, seed_task, write_workspace_task
-from tests.support.harbor_tasks import DOCUMENT
-from tests.support.polling import written_pid
-from tests.support.serving import wait_for_serving
 
 from recipes.beta.autoenvscaling.recipe.src import admission, claude
 from recipes.beta.autoenvscaling.recipe.src.sandbox import task_check
@@ -35,6 +30,11 @@ from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.harness.harbor.rollouts import RolloutRow
 from reef.storage.data.queries import ItemFilter
+from tests.recipes.autoenvscaling.rounds import CLAUDE_TOKEN, E2B_KEY, RECIPE, SCENARIO, Designers, Rounds, ScoringLab
+from tests.recipes.autoenvscaling.support import result_json, seed_task, write_workspace_task
+from tests.support.harbor_tasks import DOCUMENT
+from tests.support.polling import written_pid
+from tests.support.serving import wait_for_serving
 
 SRC = RECIPE / "src"
 #: The agent that writes one task, which the script checks at its end.

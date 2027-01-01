@@ -7,9 +7,6 @@ from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
-from tests.recipes.tttd.served_training import SCENARIO, ServedTraining
-from tests.support.polling import wait_for_value
-from tests.support.round_scripts import TOKEN
 
 from recipes.tttd.examples.tttd.harness.run_controller import (
     ReefTrainingStatusClient,
@@ -22,6 +19,9 @@ from recipes.tttd.examples.tttd.harness.run_controller import (
     TTTDRunStateStore,
     TTTDTrainingTimeoutError,
 )
+from tests.recipes.tttd.served_training import SCENARIO, ServedTraining
+from tests.support.polling import wait_for_value
+from tests.support.round_scripts import TOKEN
 
 
 class _Archive:
@@ -240,7 +240,7 @@ def test_restart_refuses_newer_or_failed_training_without_advancing_the_archive(
         for pending in (True, False):
             store = TTTDRunStateStore(tmp_path / "state.json", _identity())
             if pending:
-                store.save_pending(next_step=step, previous_served_artifact_id=f"v{step-1}", archive=archive)
+                store.save_pending(next_step=step, previous_served_artifact_id=f"v{step - 1}", archive=archive)
             else:
                 store.save_committed(next_step=step, served_artifact_id=f"v{step}", archive=archive)
             before = store.path.read_bytes()

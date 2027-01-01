@@ -7,7 +7,6 @@ from itertools import product
 from typing import Any
 
 import pytest
-from tests.support.coordination import memory_coordination
 
 from reef.core.work.data import (
     ARTIFACT_COPY_KIND,
@@ -30,6 +29,7 @@ from reef.core.work.data import (
 from reef.core.work.queue import NewWork, WorkItem
 from reef.protocol.base import MessageError
 from reef.storage.data.sets import HOLD_ITEM_KINDS, SET_KEYS
+from tests.support.coordination import memory_coordination
 
 URI = "s3://bucket/prefix"
 

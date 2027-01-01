@@ -8,9 +8,6 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
 
-from tests.support.coordination import memory_coordination
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
-
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.workers.data_sync import DataSyncWorker, ItemSync
@@ -22,6 +19,8 @@ from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 
 class RecordedSyncs(ItemSync):
@@ -110,13 +109,13 @@ def test_after_commit_before_queue_or_ack_each_control_recovers_its_own_wake(tmp
 
     import pytest
     from sqlalchemy.exc import OperationalError
-    from tests.support.trajectory_uploads import atif
 
     from reef.control.data_access import DataAccess
     from reef.control.operations import data as operations
     from reef.control.operations.data_sets import restore_items
     from reef.control.workers.store_changes import ScenarioWork
     from reef.storage.data.items import NewItem
+    from tests.support.trajectory_uploads import atif
 
     with (
         closing(LocalTaskFileStore(tmp_path / "tasks")) as files,

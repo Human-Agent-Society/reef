@@ -32,7 +32,7 @@ REEF_TOKEN="$(
     trap 'rm -f -- "$tmp_token"' EXIT
     chmod 600 "$tmp_token"
     openssl rand -hex 16 > "$tmp_token"
-    ln -T -- "$tmp_token" token 2>/dev/null || [[ -e token ]] \
+    link "$tmp_token" token 2>/dev/null || [[ -e token ]] \
       || { echo "run.sh: could not publish the service token" >&2; exit 1; }
   fi
 

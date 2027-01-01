@@ -7,10 +7,6 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.request_training import queue_request
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
-from tests.support.stored_checkpoints import store_checkpoints
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -22,6 +18,10 @@ from reef.core.work.inference import ScenarioModel
 from reef.observability.base import NullExperimentTracker
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
+from tests.support.coordination import memory_coordination
+from tests.support.request_training import queue_request
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
+from tests.support.stored_checkpoints import store_checkpoints
 
 
 @pytest.fixture

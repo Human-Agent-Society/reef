@@ -14,7 +14,6 @@ from typing import Any, Literal
 
 from reef.protocol.base import is_finite_number
 
-
 LearningRateDecayStyle = Literal["constant", "linear", "cosine"]
 
 

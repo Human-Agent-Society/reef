@@ -10,11 +10,11 @@ from urllib.parse import urlsplit
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.e2b_trials import harbor_e2b_environments
 
 from reef.execution.sandbox.bwrap import TOOL_ISOLATION
 from reef.execution.sandbox.e2b.trial import dockerfile_with_copy_modes
 from reef.execution.sandbox.remote import loopback_url, probe_command, protected_command
+from tests.support.e2b_trials import harbor_e2b_environments
 
 
 # Fixes: 3606ce47d

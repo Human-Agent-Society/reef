@@ -6,11 +6,6 @@ from contextlib import closing
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.api.inference.served_artifacts import ArtifactEcho
-from tests.support.coordination import memory_coordination
-from tests.support.inference import wait_for_inference
-from tests.support.runtime_stubs import StubInferenceRuntime
-from tests.support.serving import wait_for_serving
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -27,6 +22,11 @@ from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 from reef.inference.types import InferenceArtifact
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.api.inference.served_artifacts import ArtifactEcho
+from tests.support.coordination import memory_coordination
+from tests.support.inference import wait_for_inference
+from tests.support.runtime_stubs import StubInferenceRuntime
+from tests.support.serving import wait_for_serving
 
 
 @pytest.mark.unit

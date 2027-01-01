@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-from tests.support import records, request_training
-from tests.support.coordination import memory_coordination
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
-
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.observability.base import ExperimentTracker, NullExperimentLogger
 from reef.protocol.records import AgentRecord
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support import records, request_training
+from tests.support.coordination import memory_coordination
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 
 class ImportingInference(StubInferenceRuntime):

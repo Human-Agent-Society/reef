@@ -25,10 +25,6 @@ import sqlalchemy.event
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from sqlalchemy import func, select
-from tests.support.conversations import calls, conversation
-from tests.support.job_data import FixedBatches
-from tests.support.records import item_records
-from tests.support.trajectories import policy_trajectory
 
 from reef.config.settings import ServiceSettings
 from reef.core.evaluation.calls import (
@@ -56,7 +52,14 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data import store as data_module
-from reef.storage.data.item_kinds import TaskFilesReference, json_digest, record_digest, run_call_id, task_partition
+from reef.storage.data.item_kinds import (
+    TaskFilesReference,
+    copied_record,
+    json_digest,
+    record_digest,
+    run_call_id,
+    task_partition,
+)
 from reef.storage.data.items import (
     DeletedItem,
     ItemConflictError,
@@ -95,6 +98,10 @@ from reef.storage.sql.data.schema import USES_TABLE
 from reef.storage.sql.data.store import ITEM_INSERT_ROWS, READ_CONNECTIONS, PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.data.trajectory_nodes import PROBED_PREFIXES, TrajectoryNodes
 from reef.storage.sql.tables import IN_LIST_SIZE
+from tests.support.conversations import calls, conversation
+from tests.support.job_data import FixedBatches
+from tests.support.records import item_records
+from tests.support.trajectories import policy_trajectory
 
 ATIF = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1, "message": "hi"}]}
 ORIGIN = {"scenario": "coding", "artifact_id": "a1"}
@@ -4472,7 +4479,7 @@ def test_a_hold_carries_a_generation_and_releases_only_when_expected_generation_
     assert store.holds.release("acme", "coding", "benchmark", "math", "train", expected_generation=second.generation)
 
 
-def test_item_metadata_revision_advances_on_changes_and_guards_updates(store, tmp_path):
+def test_item_metadata_revision_advances_on_changes_and_guards_updates(store):
     t1, t2 = store.create("acme", [trajectory("t1", scenarios={"s1": "train"}), trajectory("t2")])
     assert t1.metadata_revision == 1 and t2.metadata_revision == 1
     assert store.read("acme", "t1").metadata_revision == 1
@@ -5115,7 +5122,8 @@ def test_a_job_directory_whose_delete_fails_stays_and_does_not_stop_the_others(s
     assert held(f"{JOB_DATA_PREFIX}/{stuck.directory_key}") is None
 
 
-def test_external_retention_keeps_references_out_of_training(store, monkeypatch):
+def install_external_retention(store):
+    """Archive in the current store without scheduling automatic purge."""
     from reef.storage.data.deleted_items import ItemLifecycle
 
     class Policy(ItemLifecycle):
@@ -5126,6 +5134,10 @@ def test_external_retention_keeps_references_out_of_training(store, monkeypatch)
             return None
 
     store.deleted_items.lifecycle = Policy()
+
+
+def test_external_retention_keeps_references_out_of_training(store, monkeypatch):
+    install_external_retention(store)
     batch = [trajectory("t1", scenarios={"coding": "train"}, trajectory_sets=["week"]), *calls(1, 2)]
     store.create("acme", batch)
     ids = [item.item_id for item in batch]
@@ -5312,18 +5324,7 @@ def test_pruning_purges_deleted_parent_without_breaking_live_child(store):
 
 
 def test_pruning_with_external_lifecycle_keeps_inactive_and_live_records(store):
-    from reef.storage.data.deleted_items import ItemLifecycle
-
-    class Policy(ItemLifecycle):
-        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-        def archive(self, owner, item_ids):
-            return store.deactivate_many(owner, item_ids)
-
-        def purge_at(self, item):
-            return None
-
-    store.deleted_items.lifecycle = Policy()
+    install_external_retention(store)
     body = "x" * 2000
     inactive = [inference_record(f"inactive-{index}", body) for index in range(4)]
     store.create("acme", inactive)
@@ -5377,7 +5378,6 @@ def shared_parent_and_children(count: int, filler: str) -> tuple[NewItem, list[N
 
 
 def test_pruning_resets_sizes_across_pages_with_shared_parent(store):
-    from reef.storage.data.deleted_items import ItemLifecycle
     from reef.storage.sql.data.retention import PRUNE_PAGE_SIZE
 
     parent, children = shared_parent_and_children(PRUNE_PAGE_SIZE + 1, "p" * 2000)
@@ -5432,16 +5432,7 @@ def test_pruning_resets_sizes_across_pages_with_shared_parent(store):
     store.delete("acme", live.item_id)
     store.deleted_items.purge("acme", live.item_id)
 
-    class Policy(ItemLifecycle):
-        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-        def archive(self, owner, item_ids):
-            return store.deactivate_many(owner, item_ids)
-
-        def purge_at(self, item):
-            return None
-
-    store.deleted_items.lifecycle = Policy()
+    install_external_retention(store)
     parent_lc, children_lc = shared_parent_and_children(PRUNE_PAGE_SIZE + 2, "p" * 2000)
     store.create("acme", [parent_lc, *children_lc, live])
     store.deleted_items.lifecycle.archive("acme", [parent_lc.item_id])
@@ -5453,19 +5444,9 @@ def test_pruning_resets_sizes_across_pages_with_shared_parent(store):
 
 
 def test_pruning_with_lifecycle_scans_deleted_items_once_across_live_pages(store, monkeypatch):
-    from reef.storage.data.deleted_items import ItemLifecycle
     from reef.storage.sql.data import retention as retention_module
 
     monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 2)
-
-    class Policy(ItemLifecycle):
-        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-        def archive(self, owner, item_ids):
-            return store.deactivate_many(owner, item_ids)
-
-        def purge_at(self, item):
-            return None
 
     def make_record(agent_record_id: str, messages: list[dict], tools: list, reply: str) -> NewItem:
         return record_item(
@@ -5534,7 +5515,7 @@ def test_pruning_with_lifecycle_scans_deleted_items_once_across_live_pages(store
     assert parent_of[item_sequences[child_3.item_id]] == item_sequences[parent.item_id]
     assert parent_of[item_sequences[child_4.item_id]] == item_sequences[parent.item_id]
 
-    store.deleted_items.lifecycle = Policy()
+    install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [parent.item_id])
     held_before = held_record_bytes(store)
     with store.transaction(read_only=True) as connection:
@@ -5577,25 +5558,16 @@ def test_pruning_with_lifecycle_scans_deleted_items_once_across_live_pages(store
     assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [live.item_id]
 
 
-def test_pruning_with_lifecycle_handles_concurrent_delete_of_sibling(store, monkeypatch):
-    from reef.storage.data.deleted_items import ItemLifecycle
+@pytest.mark.parametrize("children", [2, 3], ids=["orphaned-parent", "remaining-sibling"])
+def test_pruning_with_lifecycle_handles_concurrent_delete_of_sibling(store, monkeypatch, children):
     from reef.storage.sql.data import retention as retention_module
 
     monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
 
-    class Policy(ItemLifecycle):
-        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-        def archive(self, owner, item_ids):
-            return store.deactivate_many(owner, item_ids)
-
-        def purge_at(self, item):
-            return None
-
-    parent, (first, second, third) = shared_parent_and_children(3, "p" * 4000)
+    parent, (first, second, *remaining) = shared_parent_and_children(children, "p" * 4000)
     unrelated = inference_record("unrelated", "u" * 100)
-    store.create("acme", [parent, first, second, third, unrelated])
-    store.deleted_items.lifecycle = Policy()
+    store.create("acme", [parent, first, second, *remaining, unrelated])
+    install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [parent.item_id])
 
     with store.transaction(read_only=True) as connection:
@@ -5617,7 +5589,10 @@ def test_pruning_with_lifecycle_handles_concurrent_delete_of_sibling(store, monk
                 ).join(nodes, nodes.c.node_sequence == items.c.sequence)
             ).mappings()
         }
-    assert parent_node_bytes > sizes_by_id[third.item_id] > 0
+    sibling_bytes = sum(sizes_by_id[item.item_id] for item in remaining)
+    assert parent_node_bytes > sibling_bytes
+    if remaining:
+        assert sibling_bytes > 0
 
     original_evict = store.record_retention.evict_records
     deleted_sibling = False
@@ -5649,132 +5624,33 @@ def test_pruning_with_lifecycle_handles_concurrent_delete_of_sibling(store, monk
 
     sqlalchemy.event.listen(store.engine, "before_cursor_execute", record_select)
     try:
-        # After ``first`` is evicted and ``second`` is permanently deleted, ``third`` releases ``parent`` down to its
-        # inactive row; a stale cached count on ``parent`` leaves ``excess`` above zero and evicts ``unrelated``.
-        evicted = store.record_retention.prune(sizes_by_id[unrelated.item_id] + sizes_by_id[third.item_id])
+        # Deleting the second child either orphans the parent immediately or leaves one
+        # sibling to evict. In both cases a stale count would cost the unrelated record.
+        evicted = store.record_retention.prune(sizes_by_id[unrelated.item_id] + sibling_bytes)
     finally:
         sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_select)
 
     assert deleted_sibling is True
-    assert evicted == 2
+    assert evicted == children - 1
     assert len(deleted_selects) <= 2
     loss = store.record_retention.loss("acme", "coding")
-    assert loss.record_count == 2
-    assert loss.body_bytes == sizes_by_id[first.item_id] + sizes_by_id[third.item_id] + parent_node_bytes
-    assert store.read("acme", unrelated.item_id).content == unrelated.content
-    assert store.read_reference("acme", parent.item_id).content == parent.content
-    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [unrelated.item_id]
-
-
-def test_pruning_with_lifecycle_credits_parent_orphaned_by_concurrent_delete(store, monkeypatch):
-    from reef.storage.data.deleted_items import ItemLifecycle
-    from reef.storage.sql.data import retention as retention_module
-
-    monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
-
-    class Policy(ItemLifecycle):
-        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-        def archive(self, owner, item_ids):
-            return store.deactivate_many(owner, item_ids)
-
-        def purge_at(self, item):
-            return None
-
-    parent, (first, second) = shared_parent_and_children(2, "p" * 4000)
-    unrelated = inference_record("unrelated", "u" * 100)
-    store.create("acme", [parent, first, second, unrelated])
-    store.deleted_items.lifecycle = Policy()
-    store.deleted_items.lifecycle.archive("acme", [parent.item_id])
-
-    with store.transaction(read_only=True) as connection:
-        items, deleted, nodes = store.items_table, store.deleted_table, store.nodes_table
-        parent_node_bytes = int(
-            connection.execute(
-                select(nodes.c.body_bytes)
-                .join(deleted, deleted.c.sequence == nodes.c.node_sequence)
-                .where(deleted.c.item_id == parent.item_id)
-            ).scalar_one()
-        )
-        sizes_by_id = {
-            row["item_id"]: int(row["row_bytes"]) + int(row["node_bytes"])
-            for row in connection.execute(
-                select(
-                    items.c.item_id,
-                    func.length(items.c.content_json).label("row_bytes"),
-                    nodes.c.body_bytes.label("node_bytes"),
-                ).join(nodes, nodes.c.node_sequence == items.c.sequence)
-            ).mappings()
-        }
-    assert parent_node_bytes > 0
-
-    original_evict = store.record_retention.evict_records
-    deleted_sibling = False
-    deleting_sibling = False
-
-    def evict_then_delete_sibling(owner, rows):
-        nonlocal deleted_sibling, deleting_sibling
-        result = original_evict(owner, rows)
-        if not deleted_sibling:
-            deleted_sibling = True
-            deleting_sibling = True
-            try:
-                assert store.delete("acme", second.item_id) is True
-            finally:
-                deleting_sibling = False
-        return result
-
-    monkeypatch.setattr(store.record_retention, "evict_records", evict_then_delete_sibling)
-    deleted_table_name = store.deleted_table.name.lower()
-    deleted_selects: list[str] = []
-
-    def record_select(_conn, _cursor, statement, _parameters, _context, _executemany):
-        if (
-            not deleting_sibling
-            and statement.lstrip().upper().startswith("SELECT")
-            and deleted_table_name in statement.lower()
-        ):
-            deleted_selects.append(statement)
-
-    sqlalchemy.event.listen(store.engine, "before_cursor_execute", record_select)
-    try:
-        # After ``first`` is evicted and ``second`` is permanently deleted, ``parent`` is held only by its inactive
-        # row and is not on ``unrelated``'s path; ``refresh_inactive_shared`` must credit it so ``unrelated`` survives.
-        evicted = store.record_retention.prune(sizes_by_id[unrelated.item_id])
-    finally:
-        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_select)
-
-    assert deleted_sibling is True
-    assert evicted == 1
-    assert len(deleted_selects) <= 2
-    loss = store.record_retention.loss("acme", "coding")
-    assert loss.record_count == 1
-    assert loss.body_bytes == sizes_by_id[first.item_id]
+    assert loss.record_count == children - 1
+    assert loss.body_bytes == sizes_by_id[first.item_id] + sibling_bytes + (parent_node_bytes if remaining else 0)
     assert store.read("acme", unrelated.item_id).content == unrelated.content
     assert store.read_reference("acme", parent.item_id).content == parent.content
     assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [unrelated.item_id]
 
 
 def test_pruning_with_lifecycle_skips_held_bytes_while_shared_parent_unchanged(store, monkeypatch):
-    from reef.storage.data.deleted_items import ItemLifecycle
     from reef.storage.sql.data import retention as retention_module
 
     monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
-
-    class Policy(ItemLifecycle):
-        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-        def archive(self, owner, item_ids):
-            return store.deactivate_many(owner, item_ids)
-
-        def purge_at(self, item):
-            return None
 
     parent, (first, second, third, fourth) = shared_parent_and_children(4, "p" * 4000)
     after_parent = inference_record("after-parent", "a" * 100)
     unrelated = inference_record("unrelated", "u" * 100)
     store.create("acme", [parent, first, second, third, fourth, after_parent, unrelated])
-    store.deleted_items.lifecycle = Policy()
+    install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [parent.item_id])
 
     with store.transaction(read_only=True) as connection:
@@ -5839,26 +5715,16 @@ def test_pruning_with_lifecycle_skips_held_bytes_while_shared_parent_unchanged(s
 
 
 def test_pruning_with_lifecycle_drops_credit_of_concurrently_purged_inactive_node(store, monkeypatch):
-    from reef.storage.data.deleted_items import ItemLifecycle
     from reef.storage.sql.data import retention as retention_module
 
     monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
-
-    class Policy(ItemLifecycle):
-        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-        def archive(self, owner, item_ids):
-            return store.deactivate_many(owner, item_ids)
-
-        def purge_at(self, item):
-            return None
 
     parent, (first, second, third) = shared_parent_and_children(3, "p" * 4000)
     large_unrelated = inference_record("large-unrelated", "l" * 2000)
     survivor = inference_record("survivor", "s" * 100)
     inactive_only = inference_record("inactive-only", "i" * 4000)
     store.create("acme", [parent, first, second, third, large_unrelated, survivor, inactive_only])
-    store.deleted_items.lifecycle = Policy()
+    install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [parent.item_id, inactive_only.item_id])
 
     with store.transaction(read_only=True) as connection:
@@ -5941,19 +5807,9 @@ def test_pruning_with_lifecycle_drops_credit_of_concurrently_purged_inactive_nod
 
 
 def test_pruning_with_lifecycle_drops_credit_of_purged_promoted_node(store, monkeypatch):
-    from reef.storage.data.deleted_items import ItemLifecycle
     from reef.storage.sql.data import retention as retention_module
 
     monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
-
-    class Policy(ItemLifecycle):
-        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-        def archive(self, owner, item_ids):
-            return store.deactivate_many(owner, item_ids)
-
-        def purge_at(self, item):
-            return None
 
     def parent_with_two_children(prefix_id: str, scenario: str, filler: str) -> tuple[NewItem, list[NewItem]]:
         parent_record = conversation(prefix_id, 1, scenario=scenario, filler=filler)
@@ -5985,7 +5841,7 @@ def test_pruning_with_lifecycle_drops_credit_of_purged_promoted_node(store, monk
     large_unrelated = inference_record("large-unrelated", "l" * 2000, scenario="s3")
     survivor = inference_record("survivor", "s" * 100, scenario="s3")
     store.create("acme", [parent_one, one_a, one_b, parent_two, two_a, two_b, large_unrelated, survivor])
-    store.deleted_items.lifecycle = Policy()
+    install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [parent_one.item_id, parent_two.item_id])
 
     with store.transaction(read_only=True) as connection:
@@ -6064,24 +5920,14 @@ def test_pruning_with_lifecycle_drops_credit_of_purged_promoted_node(store, monk
 
 
 def test_pruning_with_lifecycle_stops_after_concurrent_unrelated_delete(store, monkeypatch):
-    from reef.storage.data.deleted_items import ItemLifecycle
     from reef.storage.sql.data import retention as retention_module
 
     monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
 
-    class Policy(ItemLifecycle):
-        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-        def archive(self, owner, item_ids):
-            return store.deactivate_many(owner, item_ids)
-
-        def purge_at(self, item):
-            return None
-
     parent, (first, second, third, fourth) = shared_parent_and_children(4, "p" * 4000)
     unrelated = inference_record("unrelated", "u" * 2000)
     store.create("acme", [parent, first, second, third, fourth, unrelated])
-    store.deleted_items.lifecycle = Policy()
+    install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [parent.item_id])
 
     with store.transaction(read_only=True) as connection:
@@ -6148,7 +5994,6 @@ def test_pruning_with_lifecycle_stops_after_concurrent_unrelated_delete(store, m
 
 
 def test_pruning_with_lifecycle_stops_after_external_sqlite_delete(tmp_path, monkeypatch):
-    from reef.storage.data.deleted_items import ItemLifecycle
     from reef.storage.sql.data import retention as retention_module
 
     monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
@@ -6159,20 +6004,10 @@ def test_pruning_with_lifecycle_stops_after_external_sqlite_delete(tmp_path, mon
         closing(SQLiteDataStore(data_dir, task_files)) as store,
         closing(SQLiteDataStore(data_dir, task_files)) as other,
     ):
-
-        class Policy(ItemLifecycle):
-            """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-            def archive(self, owner, item_ids):
-                return store.deactivate_many(owner, item_ids)
-
-            def purge_at(self, item):
-                return None
-
         parent, (first, second, third, fourth) = shared_parent_and_children(4, "p" * 4000)
         unrelated = inference_record("unrelated", "u" * 2000)
         store.create("acme", [parent, first, second, third, fourth, unrelated])
-        store.deleted_items.lifecycle = Policy()
+        install_external_retention(store)
         store.deleted_items.lifecycle.archive("acme", [parent.item_id])
 
         with store.transaction(read_only=True) as connection:
@@ -6232,24 +6067,14 @@ def test_pruning_with_lifecycle_stops_after_external_sqlite_delete(tmp_path, mon
 
 
 def check_external_delete_stops_lifecycle_prune(store, other, monkeypatch):
-    from reef.storage.data.deleted_items import ItemLifecycle
     from reef.storage.sql.data import retention as retention_module
 
     monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
 
-    class Policy(ItemLifecycle):
-        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-        def archive(self, owner, item_ids):
-            return store.deactivate_many(owner, item_ids)
-
-        def purge_at(self, item):
-            return None
-
     parent, (first, second, third, fourth) = shared_parent_and_children(4, "p" * 4000)
     unrelated = inference_record("unrelated", "u" * 2000)
     store.create("acme", [parent, first, second, third, fourth, unrelated])
-    store.deleted_items.lifecycle = Policy()
+    install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [parent.item_id])
 
     with store.transaction(read_only=True) as connection:
@@ -6338,26 +6163,15 @@ def test_pruning_with_lifecycle_stops_after_external_postgres_delete(postgres_co
 
 
 def test_pruning_with_lifecycle_observes_delete_committed_during_data_version(tmp_path, monkeypatch):
-    from reef.storage.data.deleted_items import ItemLifecycle
     from reef.storage.sql.data import retention as retention_module
 
     monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
-
-        class Policy(ItemLifecycle):
-            """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-            def archive(self, owner, item_ids):
-                return store.deactivate_many(owner, item_ids)
-
-            def purge_at(self, item):
-                return None
-
         parent, (first, second, third, fourth) = shared_parent_and_children(4, "p" * 4000)
         unrelated = inference_record("unrelated", "u" * 2000)
         store.create("acme", [parent, first, second, third, fourth, unrelated])
-        store.deleted_items.lifecycle = Policy()
+        install_external_retention(store)
         store.deleted_items.lifecycle.archive("acme", [parent.item_id])
 
         with store.transaction(read_only=True) as connection:
@@ -6433,25 +6247,15 @@ def test_pruning_with_lifecycle_observes_delete_committed_during_data_version(tm
 
 
 def test_pruning_with_lifecycle_stops_after_concurrent_delete_without_shared_parent(store, monkeypatch):
-    from reef.storage.data.deleted_items import ItemLifecycle
     from reef.storage.sql.data import retention as retention_module
 
     monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
-
-    class Policy(ItemLifecycle):
-        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-        def archive(self, owner, item_ids):
-            return store.deactivate_many(owner, item_ids)
-
-        def purge_at(self, item):
-            return None
 
     first = inference_record("first", "f" * 500)
     second = inference_record("second", "s" * 500)
     unrelated = inference_record("unrelated", "u" * 2000)
     store.create("acme", [first, second, unrelated])
-    store.deleted_items.lifecycle = Policy()
+    install_external_retention(store)
 
     with store.transaction(read_only=True) as connection:
         items, nodes = store.items_table, store.nodes_table
@@ -7069,26 +6873,16 @@ def test_task_reclamation_dates_inactivity_from_the_last_reference(owner, age, t
 
 
 def test_pruning_with_lifecycle_clears_cascaded_parent_count_after_concurrent_purge(store, monkeypatch):
-    from reef.storage.data.deleted_items import ItemLifecycle
     from reef.storage.sql.data import retention as retention_module
 
     monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
-
-    class Policy(ItemLifecycle):
-        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-        def archive(self, owner, item_ids):
-            return store.deactivate_many(owner, item_ids)
-
-        def purge_at(self, item):
-            return None
 
     parent, (child_inactive, child_live) = shared_parent_and_children(2, "p" * 4000)
     first_live = inference_record("first-live", "f" * 500)
     survivor = inference_record("survivor", "s" * 100)
     # Put ``first_live`` before ``child_live`` so page 1 evicts ``first_live`` before ``child_inactive`` is purged.
     store.create("acme", [parent, child_inactive, first_live, child_live, survivor])
-    store.deleted_items.lifecycle = Policy()
+    install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [child_inactive.item_id])
 
     with store.transaction(read_only=True) as connection:
@@ -7130,26 +6924,16 @@ def test_pruning_with_lifecycle_clears_cascaded_parent_count_after_concurrent_pu
 
 
 def test_pruning_with_lifecycle_drops_credit_after_concurrent_restore(store, monkeypatch):
-    from reef.storage.data.deleted_items import ItemLifecycle
     from reef.storage.sql.data import retention as retention_module
 
     monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
-
-    class Policy(ItemLifecycle):
-        """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-        def archive(self, owner, item_ids):
-            return store.deactivate_many(owner, item_ids)
-
-        def purge_at(self, item):
-            return None
 
     restored = inference_record("restored", "r" * 4000)
     first_live = inference_record("first-live", "f" * 500)
     second_live = inference_record("second-live", "m" * 500)
     survivor = inference_record("survivor", "s" * 100)
     store.create("acme", [restored, first_live, second_live, survivor])
-    store.deleted_items.lifecycle = Policy()
+    install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [restored.item_id])
 
     with store.transaction(read_only=True) as connection:
@@ -7186,7 +6970,6 @@ def test_pruning_with_lifecycle_drops_credit_after_concurrent_restore(store, mon
 
 
 def test_pruning_with_lifecycle_reconciles_external_sqlite_restore(tmp_path, monkeypatch):
-    from reef.storage.data.deleted_items import ItemLifecycle
     from reef.storage.sql.data import retention as retention_module
 
     monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
@@ -7197,22 +6980,12 @@ def test_pruning_with_lifecycle_reconciles_external_sqlite_restore(tmp_path, mon
         closing(SQLiteDataStore(data_dir, task_files)) as store,
         closing(SQLiteDataStore(data_dir, task_files)) as other,
     ):
-
-        class Policy(ItemLifecycle):
-            """Test lifecycle policy that archives items into ``data_deleted_item`` without scheduling automatic purge."""
-
-            def archive(self, owner, item_ids):
-                return store.deactivate_many(owner, item_ids)
-
-            def purge_at(self, item):
-                return None
-
         restored = inference_record("restored", "r" * 4000)
         first_live = inference_record("first-live", "f" * 500)
         second_live = inference_record("second-live", "m" * 500)
         survivor = inference_record("survivor", "s" * 100)
         store.create("acme", [restored, first_live, second_live, survivor])
-        store.deleted_items.lifecycle = Policy()
+        install_external_retention(store)
         store.deleted_items.lifecycle.archive("acme", [restored.item_id])
 
         with store.transaction(read_only=True) as connection:
@@ -7246,3 +7019,12 @@ def test_pruning_with_lifecycle_reconciles_external_sqlite_restore(tmp_path, mon
         assert did_restore is True
         assert store.record_retention.held_bytes() <= max_bytes
         assert store.record_retention.prune(max_bytes) == 0
+
+
+@pytest.mark.parametrize("explicit", [None, "new"])
+def test_prior_record_payloads_keep_their_original_artifact_fallback_and_digest(explicit):
+    content = {**record_content("legacy"), "artifact_id": explicit, "payload": {"artifact_id": "fallback"}}
+    before = canonical_json(content)
+    record = copied_record("coding/legacy", content, "coding", "destination")
+    assert record.artifact_id == (explicit or "fallback")
+    assert canonical_json(content) == before

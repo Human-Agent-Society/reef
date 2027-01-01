@@ -18,15 +18,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from tests.support.harness_jobs import (
-    IdleMethod,
-    TreeArtifacts,
-    build_harness_backend,
-    harness_component,
-    harness_jobs,
-)
-from tests.support.harness_service import backend_step
-from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER, StandInRemoteExecutor
 
 from reef.core.plugins import PluginConfigError
 from reef.execution.sandbox.bwrap import BwrapExecutor
@@ -40,6 +31,15 @@ from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.agent.method import AgentMethod
 from reef.train.harness_backend.agent.settings import AgentSettings, agent_settings
 from reef.train.harness_backend.state import HarnessState
+from tests.support.harness_jobs import (
+    IdleMethod,
+    TreeArtifacts,
+    build_harness_backend,
+    harness_component,
+    harness_jobs,
+)
+from tests.support.harness_service import backend_step
+from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER, StandInRemoteExecutor
 
 FAKE_AGENT = textwrap.dedent(
     """\

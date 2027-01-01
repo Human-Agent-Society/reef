@@ -32,14 +32,6 @@ from typing import Any
 from urllib.parse import urlencode
 
 import pytest
-from tests.support.harness_jobs import IdleMethod, harness_jobs
-from tests.support.harness_service import harness_dispatcher
-from tests.support.polling import wait_until
-from tests.support.recipe_sources import tar_gz
-from tests.support.script_process import run_script
-from tests.support.served_app import Served
-from tests.support.serving import wait_for_serving
-from tests.support.slow_model import SLOW_PARTS, slow_model
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
@@ -63,6 +55,14 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
+from tests.support.harness_jobs import IdleMethod, harness_jobs
+from tests.support.harness_service import harness_dispatcher
+from tests.support.polling import wait_until
+from tests.support.recipe_sources import tar_gz
+from tests.support.script_process import run_script
+from tests.support.served_app import Served
+from tests.support.serving import wait_for_serving
+from tests.support.slow_model import SLOW_PARTS, slow_model
 
 GEPA_DIRECTORY = Path(__file__).resolve().parents[3] / "recipes" / "gepa"
 RECIPE = GEPA_DIRECTORY / "recipe"

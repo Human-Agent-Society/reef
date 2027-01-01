@@ -25,8 +25,7 @@ def reflect(model: Model, playbook: Playbook, sections: Sequence[str], run: Run)
     """The Reflector's analysis of ``run``: the JSON object of its reply that has a ``key_insight``, and whose
     ``bullet_tags`` is a list when present. ``ReplyError`` for a reply without such an object."""
     prompt = (
-        f"Playbook:\n{playbook.text(sections) or '(empty)'}\n\n"
-        f"Trace:\n{untrusted_text(run.text(), 'recorded trace')}"
+        f"Playbook:\n{playbook.text(sections) or '(empty)'}\n\nTrace:\n{untrusted_text(run.text(), 'recorded trace')}"
     )
     reflection = json_object(model.ask(REFLECTOR_PROMPT, prompt), "key_insight")
     if reflection is None or not isinstance(reflection.get("bullet_tags", []), list):

@@ -10,6 +10,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+
 from tests.recipes.spade.rounds import RECIPE
 
 pytestmark = pytest.mark.property
