@@ -292,69 +292,52 @@ def test_a_delete_during_the_upload_of_an_import_leaves_no_content_and_no_clone(
         assert not [path for path in (tmp_path / "control" / "work").iterdir() if not path.name.startswith(".")]
 
 
-@pytest.mark.unit
-def test_a_commit_that_fails_after_the_snapshot_is_stored_commits_once_also_after_a_restart(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.integration
+def test_only_recorded_checkpoints_survive_each_retry_and_release_their_stored_content(tmp_path, monkeypatch):
+    """Control commits by name even when its checker refuses the bytes already checked by training."""
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
     backend = backends("agent")
-    backend.contents.store("job-1:1", checkpoint(tmp_path / "one", {"weights.txt": b"w1"}))
-    backend.contents.store("job-2:1", checkpoint(tmp_path / "two", {"weights.txt": b"w2"}))
+    checked = ComponentJobs(WEIGHTS, tmp_path / "candidates", spec=ComponentSpec(validator=RefuseUnvetted()))
+    live = two_trainer_live({WEIGHTS: checked})
+    for name, data in (("job-1:1", b"unvetted"), ("job-2:1", b"w2")):
+        backend.contents.store(name, checkpoint(tmp_path / name, {"weights.txt": data}))
 
     def crash(**arguments):
         raise OSError("control stopped before the record")
 
-    # A deployment that trains weights alone: its snapshots are flat.
-    weights_only = two_trainer_live({WEIGHTS: ComponentJobs(WEIGHTS, tmp_path / "candidates")})
-    with control(tmp_path, backends, live=weights_only) as scenario:
-        commits = scenario.commit_number
-        append_commit = scenario.store.append_commit
-        # The backend stored the snapshot, and the record did not land.
+    with control(tmp_path, backends, live=live) as scenario:
+        initial = scenario.commit_number
         result = stored_commit(scenario, "job-1:1", WEIGHTS)
-        monkeypatch.setattr(scenario.store, "append_commit", crash)
-        with pytest.raises(OSError, match="before the record"):
-            scenario.training_commits.commit(result)
-        assert scenario.commit_number == commits
+        with monkeypatch.context() as patch:
+            patch.setattr(scenario.store, "append_commit", crash)
+            with pytest.raises(OSError, match="before the record"):
+                scenario.training_commits.commit(result)
+        assert scenario.commit_number == initial
         stored = backend.artifact_snapshot(result.artifact.artifact_id)
-        # The content stays until a record names its snapshot, so the same result commits that snapshot.
         assert backend.contents.materialize("job-1:1").is_dir()
-        monkeypatch.setattr(scenario.store, "append_commit", append_commit)
         scenario.training_commits.commit(result)
-        assert scenario.store.history()[-1].snapshot == stored
+        assert scenario.store.history()[-1].snapshot == stored and scenario.commit_number == initial + 1
+        assert not scenario.repository.materialized_stored
         with pytest.raises(ArtifactNotFoundError):
             backend.contents.materialize("job-1:1")
-
-        # A restart loses the pending result: the trainer polls the job again and commits the content anew.
-        monkeypatch.setattr(scenario.store, "append_commit", crash)
-        with pytest.raises(OSError, match="before the record"):
-            scenario.training_commits.commit(stored_commit(scenario, "job-2:1", WEIGHTS))
-        monkeypatch.undo()
-    with control(tmp_path, backends, live=weights_only) as restarted:
-        assert restarted.commit_number == commits + 1
-        restarted.training_commits.commit(stored_commit(restarted, "job-2:1", WEIGHTS))
-        assert restarted.commit_number == commits + 2
-        committed = restarted.repository.materialize(restarted.store.history()[-1].snapshot)
-        assert (committed.local_path / "weights.txt").read_text() == "w2"
-        with pytest.raises(ArtifactNotFoundError):
-            backend.contents.materialize("job-2:1")
-
-
-@pytest.mark.unit
-def test_control_commits_stored_content_by_name_and_reads_none_of_it_to_check_it(tmp_path: Path) -> None:
-    """The training service checks a checkpoint before it stores it (``TrainingJobWorker``), so control runs no check
-    on stored content and makes none of it local: content that the component's check would refuse commits here."""
-    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
-    backend = backends("agent")
-    backend.contents.store("job-1:0", checkpoint(tmp_path / "trained", {"weights.txt": b"unvetted"}))
-    checked = ComponentJobs(WEIGHTS, tmp_path / "candidates", spec=ComponentSpec(validator=RefuseUnvetted()))
-    with control(tmp_path, backends, live=two_trainer_live({WEIGHTS: checked})) as scenario:
-        commits = scenario.commit_number
-        scenario.training_commits.commit(stored_commit(scenario, "job-1:0", WEIGHTS))
-        assert scenario.commit_number == commits + 1
-        assert not scenario.repository.materialized_stored
-        committed = scenario.repository.materialize(scenario.store.history()[-1].snapshot)
-        assert (committed.local_path / "weights.txt").read_text() == "unvetted"
-        # A commit of content that the store does not hold fails, and the scenario stays.
         with pytest.raises(ArtifactNotFoundError):
             scenario.training_commits.commit(stored_commit(scenario, "missing:0", WEIGHTS))
-        assert scenario.commit_number == commits + 1
+        assert scenario.commit_number == initial + 1
+        with monkeypatch.context() as patch:
+            patch.setattr(scenario.store, "append_commit", crash)
+            with pytest.raises(OSError, match="before the record"):
+                scenario.training_commits.commit(stored_commit(scenario, "job-2:1", WEIGHTS))
+
+    # A restart loses the in-memory result. Poll and commit again, then verify both revisions after reopening.
+    with control(tmp_path, backends, live=live) as restarted:
+        assert restarted.commit_number == initial + 1
+        restarted.training_commits.commit(stored_commit(restarted, "job-2:1", WEIGHTS))
+        assert restarted.commit_number == initial + 2
+        with pytest.raises(ArtifactNotFoundError):
+            backend.contents.materialize("job-2:1")
+    with control(tmp_path, backends, live=live) as reopened:
+        first, second = reopened.store.history()[-2:]
+        assert first.snapshot == stored and reopened.commit_number == initial + 2
+        for record, expected in ((first, b"unvetted"), (second, b"w2")):
+            committed = reopened.repository.materialize(record.snapshot)
+            assert (committed.local_path / "weights.txt").read_bytes() == expected

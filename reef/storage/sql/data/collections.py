@@ -7,6 +7,7 @@ from sqlalchemy import delete, insert
 from reef.core.work.data import check_owner
 from reef.protocol.base import canonical_json
 from reef.storage.data.task_collections import (
+    CollectionNotFoundError,
     TaskCollection,
     TaskCollectionStore,
     collection_benchmarks,
@@ -35,6 +36,15 @@ class SQLTaskCollections(TaskCollectionStore):
         check_owner(owner)
         with self.database.transaction(read_only=True) as connection:
             return tuple(self.item_sets.collections_of(connection, owner).values())
+
+    def read_expanded(self, owner: str, name: str) -> tuple[TaskCollection, dict[str, tuple[str, ...]]]:
+        check_owner(owner)
+        with self.database.transaction(read_only=True) as connection:
+            stored = self.item_sets.collections_of(connection, owner)
+            if name not in stored:
+                raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
+            benchmarks = collection_benchmarks(stored, name)
+            return stored[name], self.item_sets.benchmark_members(connection, owner, benchmarks)
 
     def write(self, owner: str, collection: TaskCollection) -> None:
         check_owner(owner)
