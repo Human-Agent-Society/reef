@@ -345,13 +345,42 @@ jobs:
             selection=(-m sandbox -n 0)
           else
             test_paths=(tests)
-            selection=(-m "not sandbox" -n 8 --dist worksteal)
+            selection=(-m "not sandbox" -n 8 --dist worksteal --junitxml="$RUNNER_TEMP/source.xml")
           fi
           python -m pytest "${test_paths[@]}" "${selection[@]}" --cov --cov-report= --cov-fail-under=0
         env:
           SUITE: ${{ matrix.suite }}
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_SYSTEM: /dev/null
+      - name: Require passing Slime checkpoint retries
+        if: matrix.suite == 'source'
+        run: |
+          python - "$RUNNER_TEMP/source.xml" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+
+          # The module can skip at import. Check both retry paths in the completed source run.
+          module = "tests.slime_backend.test_checkpoint_publication"
+          retry = "test_retry_checks_the_saved_start_with_or_without_a_job_entry"
+          required = {
+              f"{retry}[{change}-{entry}]"
+              for entry in ("recorded", "missing")
+              for change in ("unchanged", "algorithm", "type", "objective", "schedule", "symlink")
+          }
+          passed = set()
+          for case in ElementTree.parse(sys.argv[1]).iter("testcase"):
+              if case.get("classname") != module:
+                  continue
+              name = case.attrib["name"]
+              if name not in required:
+                  continue
+              if name in passed or any(child.tag in {"skipped", "error", "failure"} for child in case):
+                  sys.exit(f"Expected one pass for {module}::{name}")
+              passed.add(name)
+          if missing := required - passed:
+              sys.exit(f"Missing Slime checkpoint retries: {sorted(missing)}")
+          print(f"Verified {len(passed)} Slime checkpoint retry cases")
+          PY
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.suite == 'source' && github.event_name == 'push' && steps.rewrite-cache.outputs.cache-hit != 'true'
         with:

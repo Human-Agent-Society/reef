@@ -86,6 +86,20 @@ Ray, Slime without its GPU dependencies, and the SDKs used by the offline tests.
 Run the Qwen3.5 vision checks in the separate environment shown there. Their Transformers version needs older
 versions of Hugging Face Hub and Tokenizers.
 
+Slime checkpoint recovery
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Run the publication and storage tests with Ray in the CPU environment from `Checks`_.
+
+.. code:: bash
+
+   python -m pytest -n 0 -rs tests/slime_backend/test_checkpoint_publication.py tests/slime_backend/test_checkpoint_storage.py
+
+Interrupt a save at a named operation. Retry it with and without a saved job entry.
+Check what the publisher received and what the journal recorded. If the saved start changed,
+check that the export stays pending and that restoring the original start lets the retry finish.
+The source CI job checks the publication results for skips and requires both retry paths to pass.
+
 Generated pages
 ---------------
 

@@ -1028,6 +1028,9 @@ Before reporting success or resuming, call ``verify_checkpoint`` on the destinat
 This checks the step and attempt against the directory, streams each file to check its size and digest, and
 checks that a ``.safetensors`` header fits in its file. It does not load tensors or validate their shapes.
 Treat a missing marker, any ``ValueError`` or any ``OSError`` as an unusable attempt.
+If the final directory sync fails, another reader may already see a valid marker. A retry at the same
+path then raises ``FileExistsError``. Keep the source files and use a fresh attempt directory.
+Seeing the marker alone cannot establish that it will survive a restart.
 
 **Setting.** In the deployment file, ``serve.yaml``, ``training.backend`` names the backend, and
 ``training.options`` holds its options (`tutorials/tinker/serve.yaml <../../tutorials/tinker/serve.yaml>`__):
