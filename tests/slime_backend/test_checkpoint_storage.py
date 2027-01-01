@@ -913,12 +913,12 @@ def test_publication_rejects_a_count_added_to_a_checkpoint_saved_without_progres
         restarted = _storage(root, critic=True)
         record = restarted.completed_record("job", 0)
         assert record["scheduler_samples"] == {} and record["schedule_state"] is None
-        sidecar = (value if critic else actor) / checkpoint_storage.SCHEDULER_SAMPLES
+        count_path = (value if critic else actor) / checkpoint_storage.SCHEDULER_SAMPLES
         offered = []
 
         def add_count(saved):
             offered.append(saved)
-            sidecar.write_text(str(count))
+            count_path.write_text(str(count))
 
         with pytest.raises(ValueError, match="scheduler"):
             restarted.finish_publication("job", 0, 2, publish=add_count)
@@ -926,7 +926,7 @@ def test_publication_rejects_a_count_added_to_a_checkpoint_saved_without_progres
             restarted.finish_publication("job", 0, 2, publish=offered.append)
         assert offered == [record]
         assert restarted.completed_record("job", 0) == record
-        sidecar.unlink()
+        count_path.unlink()
         restarted.finish_publication("job", 0, 2, publish=offered.append)
         assert offered == [record, record]
         assert restarted.completed_record("job", 0)["publication_result"] == "acknowledged"
