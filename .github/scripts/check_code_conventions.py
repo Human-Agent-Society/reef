@@ -454,7 +454,13 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                         yield from scan([*node.args, *node.keywords], names, local_imports)
                         for live in targets:
                             live.update(enclosing(names))
-                        continue
+                    else:
+                        yield from scan(ast.iter_child_nodes(node), names, local_imports)
+                    # Calls can fail inside conditions and assignment expressions,
+                    # after argument side effects but before the target is bound.
+                    if exception_scopes and exception_scopes[-1][0] == len(class_parents):
+                        exception_scopes[-1][1].update(names)
+                    continue
                 yield from scan(ast.iter_child_nodes(node), names, local_imports)
 
     names = {name for name in inherited if "@" not in name}

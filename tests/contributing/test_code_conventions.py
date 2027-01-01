@@ -578,3 +578,26 @@ except OSError:
     ignore(Exception)
 """
     assert len(policy.inspect_source(source, "reef/example.py")) == int(not cleanup)
+
+
+@pytest.mark.unit
+@given(
+    statement=st.sampled_from(
+        ["x = may_fail()", "if may_fail(): pass", "ignore = obj.may_fail()", "x = obj.run(may_fail())"]
+    )
+)
+def test_a_failing_nested_call_precedes_the_assignment_target(policy, statement):
+    source = f"""ignore = print
+try:
+    try:
+        pass
+    except KeyError:
+        pass
+    else:
+        from contextlib import suppress as ignore
+        {statement}
+        ignore = print
+except OSError:
+    ignore(Exception)
+"""
+    assert [finding.line for finding in policy.inspect_source(source, "reef/example.py")] == [12]
