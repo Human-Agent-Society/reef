@@ -30,6 +30,9 @@ class CommitObserver:
     def record_committed(self, commit: CommitRecord) -> None:
         """A training step, activation or new training start committed."""
 
+    def reconcile_commits(self, scenario: str) -> None:
+        """Check durable work after recovery or an uncertain commit. No particular commit is implied."""
+
     def close(self) -> None:
         """Release resources associated with this observer."""
 
@@ -48,6 +51,15 @@ def notify_committed(observers: Sequence[CommitObserver], commit: CommitRecord) 
             observer.record_committed(commit)
         except Exception:
             logger.exception("record observer failed on commit %s of %s", commit.commit_number, commit.scenario)
+
+
+def notify_recovery(observers: Sequence[CommitObserver], scenario: str) -> None:
+    """Ask observers with durable work to reconcile one scenario, without reporting any commit twice."""
+    for observer in observers:
+        try:
+            observer.reconcile_commits(scenario)
+        except Exception:
+            logger.exception("commit observer failed to reconcile %s", scenario)
 
 
 def notify_accepted(observers: Sequence[RecordObserver], results: Sequence[AppendResult]) -> None:
@@ -93,4 +105,5 @@ __all__ = [
     "close_observers",
     "notify_accepted",
     "notify_committed",
+    "notify_recovery",
 ]

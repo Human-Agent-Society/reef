@@ -108,6 +108,7 @@ class ArtifactEvaluations:
         """Start ``results`` and the reader of ``new_artifacts``."""
         self.results.open()
         if self.new_artifacts is not None and self.reader is None:
+            self.new_artifacts.reopen()
             self.reader = threading.Thread(
                 target=self.automatic.recover_and_read,
                 args=(self.new_artifacts,),
@@ -120,7 +121,9 @@ class ArtifactEvaluations:
         """Stop the reader and ``results``."""
         if self.new_artifacts is not None and self.reader is not None:
             self.new_artifacts.close()
-            self.reader.join(timeout=5)
+            # An in-flight admission still uses scenario storage and result processing. Do not close
+            # either dependency or lose the reader handle until that delivery has actually returned.
+            self.reader.join()
             self.reader = None
         self.results.close()
 

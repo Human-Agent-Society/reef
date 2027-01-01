@@ -36,14 +36,24 @@ class NewArtifacts(CommitObserver):
     """Reports each artifact that a committed training step published, for the automatic evaluations.
 
     Values: ``queue`` holds a ``NewArtifact`` for each training step that published a non-isolated checkpoint, in
-    commit order, and None once the observer closes. Purpose: the service gives it to its scenario storage as an observer
+    commit order, a scenario name to check its journal after an uncertain commit, and None once the observer
+    closes. Purpose: the service gives it to its scenario storage as an observer
     (``open_scenario_storage``), so a commit reports here without the committer knowing,
     and ``ArtifactEvaluations`` reads ``queue`` on its own thread.
     """
 
     def __init__(self) -> None:
         self.closed = threading.Event()
-        self.queue: queue.SimpleQueue[NewArtifact | None] = queue.SimpleQueue()
+        self.queue: queue.SimpleQueue[NewArtifact | str | None] = queue.SimpleQueue()
+
+    def reopen(self) -> None:
+        """Start a fresh reader after shutdown. Durable notifications are recovered from the journal."""
+        if self.closed.is_set():
+            self.queue = queue.SimpleQueue()
+            self.closed.clear()
+
+    def reconcile_commits(self, scenario: str) -> None:
+        self.queue.put(scenario)
 
     def record_committed(self, commit: CommitRecord) -> None:
         for new in NewArtifact.published(commit):
@@ -113,30 +123,36 @@ class AutomaticEvaluations:
                     logger.exception("could not list scenarios with pending automatic evaluations")
                     if new_artifacts.closed.wait(MODEL_RETRY_SECONDS):
                         return
-        self.read_new_artifacts(new_artifacts, scenarios)
+        self.read_new_artifacts(new_artifacts, scenarios, drain=False)
 
-    def read_new_artifacts(self, new_artifacts: NewArtifacts, scenarios: tuple[str, ...] = ()) -> None:
+    def read_new_artifacts(
+        self, new_artifacts: NewArtifacts, scenarios: tuple[str, ...] = (), *, drain: bool = True
+    ) -> None:
         """Deliver the journal before live notifications for each scenario.
 
         A failed journal read defers only its scenario. Its next read includes any live publications skipped
         meanwhile. A missing model or task defers just that component, so supersession follows commit order.
+        A service shutting down stops between deliveries. A standalone reader drains through its sentinel.
         """
         waiting: list[NewArtifact] = []
-        unread = dict.fromkeys(scenarios)
+        unread = dict.fromkeys(scenarios, 0.0)
         retry_at = 0.0
         while True:
             due: list[NewArtifact] = []
             if unread and time.monotonic() >= retry_at:
-                for scenario in tuple(unread):
+                for scenario, due_at in tuple(unread.items()):
+                    if due_at > time.monotonic():
+                        continue
                     if new_artifacts.closed.is_set():
                         return
                     try:
                         due.extend(self.pending(scenario))
                     except (SQLAlchemyError, ReefError, OSError, RuntimeError):
                         logger.exception("could not read pending automatic evaluations of %s", scenario)
+                        unread[scenario] = time.monotonic() + MODEL_RETRY_SECONDS
                     else:
                         unread.pop(scenario)
-                retry_at = time.monotonic() + MODEL_RETRY_SECONDS
+                retry_at = min(unread.values(), default=0.0)
             timeout = MODEL_RETRY_SECONDS if waiting else None
             if unread:
                 timeout = max(0.0, retry_at - time.monotonic())
@@ -153,12 +169,22 @@ class AutomaticEvaluations:
                             artifact.scenario,
                         )
                     return
-                if new.scenario not in unread:
+                if isinstance(new, str):
+                    # Only this scenario could have lost a commit notification. Its durable journal
+                    # contains every outstanding publication in commit order, including earlier retries.
+                    if new not in unread:
+                        unread[new] = 0.0
+                        retry_at = 0.0
+                        due = [item for item in due if item.scenario != new]
+                        waiting = [item for item in waiting if item.scenario != new]
+                elif new.scenario not in unread:
                     due.append(new)
             due = [*waiting, *due]
             waiting = []
             blocked: set[tuple[str, str | None]] = set()
             for artifact in due:
+                if not drain and new_artifacts.closed.is_set():
+                    return
                 key = (artifact.scenario, artifact.component)
                 if key not in blocked:
                     try:

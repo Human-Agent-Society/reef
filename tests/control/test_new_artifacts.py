@@ -2,6 +2,8 @@
 
 import contextlib
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,7 +14,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from reef.control.api.app import assemble_evaluations
-from reef.control.evaluations.automatic import NewArtifact, NewArtifacts
+from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifact, NewArtifacts
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
@@ -632,3 +634,137 @@ def test_a_missing_eval_task_keeps_later_candidates_of_the_component_waiting(idl
     observer.queue.put(None)
     evaluations.automatic.read_new_artifacts(observer)
     assert delivered == ["first", "second", "third"]
+
+
+@pytest.mark.integration
+@settings(deadline=None, max_examples=12)
+@given(outcome=st.sampled_from(["lost_reply", "rollback", "lost_notification"]), later=st.integers(0, 3))
+def test_automatic_work_after_an_uncertain_commit_follows_the_journal_in_order(outcome, later):
+    observer = NewArtifacts()
+    with (
+        TemporaryDirectory() as directory,
+        contextlib.closing(SQLiteScenarioStorage(Path(directory), observers=(observer,))) as storage,
+        contextlib.closing(storage.open("s")) as session,
+    ):
+        storage.write_settings("s", ScenarioSettings(artifact_evaluation=automatic_settings(True)))
+        first = CommitRecord(
+            scenario="s",
+            commit_number=1,
+            snapshot=SnapshotRef("first", None),
+            selection=ArtifactSelection({"model": "first"}),
+            checkpoint=True,
+            algorithm_state={},
+            high_water_sequence=0,
+            high_water_offset=0,
+        )
+        if outcome == "lost_notification":
+            # Reconciliation in a serving process can discover a commit after the startup scan.
+            session.commit_history.append(first)
+            assert observer.queue.empty()
+            session.recover(checkpoint=None)
+        else:
+            locked = session.commit_history.locked
+
+            @contextlib.contextmanager
+            def uncertain_reply():
+                with locked():
+                    yield
+                    if outcome == "rollback":
+                        raise OSError("connection closed before COMMIT")
+                raise OSError("connection closed after COMMIT")
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(session.commit_history, "locked", uncertain_reply)
+                with pytest.raises(OSError, match="COMMIT"):
+                    session.append_commit(expected_commit_number=0, commit=first)
+        assert not observer.queue.empty()
+        expected = [] if outcome == "rollback" else ["first"]
+        for index in range(later):
+            name = f"later-{index}"
+            commit = replace(
+                first,
+                commit_number=len(expected) + 1,
+                snapshot=SnapshotRef(name, None),
+                selection=ArtifactSelection({"model": name}),
+            )
+            session.append_commit(expected_commit_number=len(expected), commit=commit)
+            expected.append(name)
+        registry = SimpleNamespace(
+            storage=storage, directory=SimpleNamespace(has=lambda name: name == "s"), lock_for=contextlib.nullcontext
+        )
+        access = SimpleNamespace(
+            registry=registry, locked=lambda name: contextlib.nullcontext(SimpleNamespace(store=session))
+        )
+        reader = AutomaticEvaluations(SimpleNamespace(access=access))
+        delivered = []
+        complete = threading.Event()
+
+        def accept(new, settings, start):
+            delivered.append(new.artifact_id)
+            if len(delivered) == len(expected):
+                complete.set()
+
+        with pytest.MonkeyPatch.context() as patch, ThreadPoolExecutor(max_workers=1) as executor:
+            patch.setattr(reader, "evaluate_with_settings", accept)
+            # No startup scan. A lost reply must wake the reader even when no later publication arrives.
+            reading = executor.submit(reader.read_new_artifacts, observer)
+            try:
+                if expected:
+                    assert complete.wait(timeout=5)
+            finally:
+                observer.queue.put(None)
+            reading.result(timeout=5)
+        assert delivered == expected
+        assert not session.states.open(PENDING_EVALUATIONS).state_document_keys()
+
+
+def test_shutdown_waits_for_the_current_automatic_delivery_and_starts_no_more(idle_dispatcher, monkeypatch):
+    observer = NewArtifacts()
+    evaluations = assemble_evaluations(idle_dispatcher, new_artifacts=observer)
+    entered, release, joining, closed, restarted = (threading.Event() for _ in range(5))
+    delivered = []
+    timeouts = []
+
+    def deliver(new):
+        delivered.append(new.artifact_id)
+        if new.artifact_id == "first":
+            entered.set()
+            release.wait(timeout=10)
+        if new.artifact_id == "restarted":
+            restarted.set()
+
+    monkeypatch.setattr(evaluations.automatic, "deliver", deliver)
+    monkeypatch.setattr(evaluations.results, "open", lambda: None)
+    monkeypatch.setattr(evaluations.results, "close", closed.set)
+    evaluations.open()
+    reader = evaluations.reader
+    join = reader.join
+
+    def observed_join(timeout=None):
+        timeouts.append(timeout)
+        joining.set()
+        join(timeout)
+
+    monkeypatch.setattr(reader, "join", observed_join)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        observer.queue.put(NewArtifact("s", "first", None, "first"))
+        observer.queue.put(NewArtifact("s", "second", None, "second"))
+        try:
+            assert entered.wait(timeout=5)
+            shutdown = executor.submit(evaluations.close)
+            assert joining.wait(timeout=5)
+            assert evaluations.reader is reader and reader.is_alive()
+            assert not closed.is_set()
+            assert timeouts == [None]
+        finally:
+            release.set()
+        shutdown.result(timeout=5)
+    assert evaluations.reader is None and not reader.is_alive() and closed.is_set()
+    assert delivered == ["first"]
+    evaluations.open()
+    try:
+        observer.queue.put(NewArtifact("s", "restarted", None, "restarted"))
+        assert restarted.wait(timeout=5)
+    finally:
+        evaluations.close()
+    assert delivered == ["first", "restarted"]
