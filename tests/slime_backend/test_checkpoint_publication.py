@@ -16,6 +16,7 @@ from tests.support.slime_stack import Stack, batch_for, parameters
 from reef.plugins.training_backend import SaveRoot, TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.local_jobs import RESULT_FILE
+from reef.train.slime_backend.checkpoints import SlimeStart, published_start
 from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorageError, RetentionSettings
 
 
@@ -140,7 +141,10 @@ def test_a_lost_reply_replays_the_same_checkpoint_before_more_training_or_succes
 
 @pytest.mark.unit
 @pytest.mark.parametrize("interruption", ["before receipt", "after receipt", "after catalog"])
-def test_recovery_keeps_the_pin_until_the_job_records_and_offers_the_save(tmp_path, monkeypatch, interruption):
+@pytest.mark.parametrize("transfer_only", [False, True])
+def test_recovery_keeps_the_pin_until_the_job_records_and_offers_the_save(
+    tmp_path, monkeypatch, interruption, transfer_only
+):
     stack = Stack(tmp_path)
     job = TrainingJob("job-0", "slime", stack.start, job_data_ref(batch_for(0)), parameters("sft"), scenario="s")
     directory = stack.component.job_directory(job.job_id)
@@ -170,7 +174,21 @@ def test_recovery_keeps_the_pin_until_the_job_records_and_offers_the_save(tmp_pa
     storage.jobs_root = directory.parent
     assert not storage.validate_capacity()["blocked"]
     record = storage.completed_record("job-0", 0)
-    assert record["publication_step"] == 2 and "publication_result" not in record
+    assert record["publication"]["step"] == 2 and "publication_result" not in record
+    if transfer_only:
+        storage.config = RetentionSettings(max_storage_bytes=8, min_free_space_bytes=0)
+        assert storage.validate_capacity()["blocked"]
+        save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
+        assert not stack.component.saved(directory)
+        save.retry_publication("job-0", 0, 2, publish_checkpoint=publish)
+        [(owner, checkpoint)] = offered
+        assert (owner, checkpoint.step, checkpoint.metrics["train/loss"]) == ("job-0", 2, 0.5)
+        assert SlimeStart.read(Path(checkpoint.path)) == SlimeStart(0, "sft", {"steps": 1}, None)
+        assert published_start(Path(checkpoint.artifact_path)) == checkpoint.path
+        assert (Path(checkpoint.artifact_path) / "model.safetensors").read_text() == "weights-0"
+        assert not stack.component.saved(directory)
+        assert storage.completed_record("job-0", 0)["publication_result"] == "acknowledged"
+        return
     resumed = Stack(tmp_path, start_rollout_id=1, storage=storage)
     try:
         resumed.component.publish_checkpoint = publish
@@ -188,11 +206,67 @@ def test_a_terminal_result_cannot_abandon_a_complete_export_before_the_receipt(t
     save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
     storage.jobs_root = save.job_directory("job-0").parent
     with storage.admit(rollout_id=0):
-        storage.begin_save("job-0", 0, reward=None, schedule_state=None, publish_step=3)
+        storage.begin_save(
+            "job-0",
+            0,
+            reward=None,
+            schedule_state=None,
+            publication={"step": 3, "metrics": {}, "objective": None, "algorithm_state": {}},
+        )
         FakeTrainGroup(storage.hf_template, megatron_root=storage.megatron_root).save_model(0)
     write_json(save.job_directory("job-0") / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"})
     assert not storage.terminal_intent_clears_tracker()
     storage.validate_capacity()
-    assert storage.completed_record("job-0", 0)["publication_step"] == 3
-    save.abandon_publication("job-0", 0, 3)
-    assert storage.completed_record("job-0", 0)["publication_result"] == "abandoned"
+    assert storage.completed_record("job-0", 0)["publication"]["step"] == 3
+    received = []
+    save.retry_publication(
+        "job-0", 0, 3, publish_checkpoint=lambda owner, checkpoint: received.append((owner, checkpoint.step))
+    )
+    assert received == [("job-0", 3)]
+    assert storage.completed_record("job-0", 0)["publication_result"] == "acknowledged"
+    assert read_json(save.job_directory("job-0") / RESULT_FILE)["error"] == "cancelled"
+
+
+@pytest.mark.unit
+def test_cancel_during_the_second_save_leaves_the_export_retryable_without_changing_status(tmp_path, monkeypatch):
+    stack = Stack(tmp_path)
+    save = SaveRoot.of_options(stack.args.save_hf, str(stack.storage.megatron_root))
+    save_model = stack.group.save_model
+    cancelled = Event()
+    offered = []
+
+    def cancel_during_save(rollout_id, force_sync):
+        save_model(rollout_id, force_sync)
+        if rollout_id == 1:
+            stack.component.cancel("job-0")
+
+    def publish(job_id, checkpoint):
+        offered.append(checkpoint)
+        if stack.component.status(job_id).error == "cancelled":
+            cancelled.set()
+            raise InterruptedError("transfer cancelled")
+
+    monkeypatch.setattr(stack.group, "save_model", cancel_during_save)
+    stack.component.publish_checkpoint = publish
+    try:
+        stack.component.submit(
+            TrainingJob(
+                "job-0",
+                "slime",
+                stack.start,
+                job_data_ref(batch_for(0)),
+                {**parameters("sft"), "save_interval": 1},
+                scenario="s",
+            )
+        )
+        assert cancelled.wait(timeout=10)
+    finally:
+        stack.component.close()
+    status = stack.component.status("job-0")
+    assert status.error == "cancelled"
+    assert [checkpoint.step for checkpoint in status.checkpoints] == [1]
+    save.retry_publication("job-0", 1, 2, publish_checkpoint=lambda job_id, checkpoint: offered.append(checkpoint))
+    assert [checkpoint.step for checkpoint in offered] == [1, 2, 2]
+    assert offered[-1] == offered[-2]
+    assert stack.component.status("job-0") == status
+    assert read_json(save.checkpoint_record(1))["publication_result"] == "acknowledged"

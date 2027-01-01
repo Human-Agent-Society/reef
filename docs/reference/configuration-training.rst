@@ -259,7 +259,8 @@ A restarted job offers a pending checkpoint before continuing. To resolve a reco
 terminal failure or with no space to start workers, use the same ``SaveRoot.of_options(save_hf, save)``:
 
 - Call ``root.retry_publication(job_id, rollout_id, step, publish_checkpoint=publish)`` to retry just the transfer.
-  This leaves the job's result unchanged.
+  If a crash or cancellation prevented the job from recording the checkpoint, Reef restores its start and
+  metrics from the completed save. This leaves the job's checkpoint list and result unchanged.
 - Only if the export is no longer needed, call ``root.abandon_publication(job_id, rollout_id, step)``. This
   records abandonment before allowing eviction. Neither operation can interrupt a publisher already running.
 

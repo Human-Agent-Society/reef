@@ -25,7 +25,13 @@ from reef.storage.data.training_job import TrainingJob
 from reef.train.learning_rate import LearningRateScheduleState
 from reef.train.local_jobs import LocalJobComponent, saved_checkpoints
 from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES, OptionValue, slime_arguments
-from reef.train.slime_backend.checkpoints import SlimeStart, published_start
+from reef.train.slime_backend.checkpoints import (
+    PUBLISHED_START,
+    START_STATE,
+    SlimeStart,
+    published_start,
+    write_published_start,
+)
 from reef.train.slime_backend.dataset import save_root
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
@@ -177,18 +183,38 @@ def publish_saved_checkpoint(
         start = storage.root / STARTS_DIRECTORY / f"rollout_{rollout_id}"
         export = storage.pair_paths(rollout_id)[0]
         saved = saved_checkpoints(storage.root / JOBS_DIRECTORY / job_id)
-        if (
-            not saved
-            or saved[-1].step != step
-            or saved[-1].path != str(start)
-            or saved[-1].artifact_path != str(export)
-            or SlimeStart.read(start).rollout_id != rollout_id
-            or published_start(export) != str(start)
-        ):
+        if saved and saved[-1].step >= step:
+            checkpoint = saved[-1]
+            if checkpoint.step != step or checkpoint.path != str(start) or checkpoint.artifact_path != str(export):
+                raise ValueError(f"no matching saved checkpoint for job {job_id} step {step}")
+        else:
+            # A crash or cancellation can leave a complete pair without a job entry. Finish only the
+            # start files. A terminal job's checkpoint list and result must never change.
+            record = storage.completed_record(job_id, rollout_id)
+            if record is None:
+                raise ValueError(f"missing publication for job {job_id} step {step}")
+            metadata = record["publication"]
+            schedule = record.get("schedule_state")
+            state = SlimeStart(
+                rollout_id,
+                metadata["objective"],
+                metadata["algorithm_state"],
+                None if schedule is None else LearningRateScheduleState.from_dict(schedule),
+            )
+            checkpoint = SavedCheckpoint(step, str(start), str(export), metadata["metrics"])
+            if start.is_symlink() or (start / START_STATE).is_symlink() or (export / PUBLISHED_START).is_symlink():
+                raise ValueError("unsafe checkpoint start")
+            if (start / START_STATE).exists() and SlimeStart.read(start) != state:
+                raise ValueError("the saved start disagrees with the publication")
+            if not (export / PUBLISHED_START).exists():
+                write_published_start(export, start)
+            if not (start / START_STATE).exists():
+                state.write(start)
+        if SlimeStart.read(start).rollout_id != rollout_id or published_start(export) != str(start):
             raise ValueError(f"no matching saved checkpoint for job {job_id} step {step}")
         before = time.monotonic()
         try:
-            result = publish_checkpoint(job_id, saved[-1])
+            result = publish_checkpoint(job_id, checkpoint)
             if result is not None:
                 raise TypeError("a synchronous checkpoint publisher must return None")
         except Exception:

@@ -1473,7 +1473,7 @@ def test_checkpoint_storage_records_each_rollout_and_refuses_a_job_it_cannot_hol
 
     assert first.state == "finished"
     stored = json.loads(storage._record_path(0).read_text())
-    assert "publication_step" not in stored and "publication_result" not in stored
+    assert "publication" not in stored and "publication_result" not in stored
     assert (stored["rollout_id"], stored["job_id"], stored["reward"]) == (0, "job-0", pytest.approx(0.5))
     # The next job's start is protected, so the cap leaves no room for another pair.
     blocked = stack.run("sft", step=1)

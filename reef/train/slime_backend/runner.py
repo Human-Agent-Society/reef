@@ -683,7 +683,16 @@ class SlimeJobRunner(SlimeJobs):
             rollout.rollout_id,
             reward=reward,
             schedule_state=schedule,
-            publish_step=rollout.step if self.publish_checkpoint is not None else None,
+            publication=(
+                {
+                    "step": rollout.step,
+                    "metrics": dict(metrics),
+                    "objective": rollout.objective,
+                    "algorithm_state": dict(rollout.algorithm_state),
+                }
+                if self.publish_checkpoint is not None
+                else None
+            ),
         )
         self.group.save_model(rollout.rollout_id, force_sync=True)
         if self.critic_group is not None and critic_checkpoint_due(
