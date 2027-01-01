@@ -110,10 +110,15 @@ def test_checkpoint_publication_validates_the_tensor_header_and_every_optimizer_
         (attempt / name).write_bytes(data)
         (attempt / "state").mkdir()
         (attempt / "state/optimizer").write_bytes(b"state")
-        manifest = checkpoint(shard(name, data), shard("state/optimizer", b"state"))
+        files = (shard(name, data), shard("state/optimizer", b"state"))
         if length is not None and suffix.startswith(b"{") and 2 <= length <= len(suffix):
+            # The production interfaces guide shows this publication and identity check.
+            manifest = CheckpointManifest(1, "job-1", "run-a", 7, files, {"seed": 10})
             marker = write_checkpoint_atomic(attempt, manifest)
             verified = verify_checkpoint(attempt)
+            if verified.job_id != "job-1":
+                raise ValueError("wrong training job")
+
             assert verified == manifest
             assert marker == attempt / "manifest.json"
             assert json.loads(marker.read_bytes()) == {
@@ -133,6 +138,7 @@ def test_checkpoint_publication_validates_the_tensor_header_and_every_optimizer_
             (attempt / "state/optimizer").write_bytes(b"state")
             assert verify_checkpoint(attempt) == manifest
         else:
+            manifest = checkpoint(*files)
             with pytest.raises(ValueError, match="header"):
                 write_checkpoint_atomic(attempt, manifest)
             marker = attempt / "manifest.json"
