@@ -103,9 +103,10 @@ def _rendered(root: Path) -> dict[str, str]:
     return files
 
 
-@pytest.mark.unit
-def test_harbor_validates_the_trial_the_runner_builds(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_harbor_resolves_the_trial_instructions_and_skill_roots_after_serialization(tmp_path: Path) -> None:
     from harbor.models.trial.config import TaskConfig, TrialConfig
+    from harbor.skills import resolve_skills
 
     files = _rendered(tmp_path / "root")
     config = TrialConfig.model_validate(
@@ -126,21 +127,23 @@ def test_harbor_validates_the_trial_the_runner_builds(tmp_path: Path) -> None:
     }
     assert config.extra_instruction_paths == [tmp_path / "root" / "terminus/AGENTS.md"]
 
-
-@pytest.mark.unit
-def test_harbor_resolves_both_skill_roots_the_tree_renders(tmp_path: Path) -> None:
-    from harbor.skills import resolve_skills
-
-    files = _rendered(tmp_path / "root")
+    restored = TrialConfig.model_validate_json(config.model_dump_json())
+    assert restored.agent == config.agent
+    assert restored.extra_instruction_paths == config.extra_instruction_paths
+    for path in restored.extra_instruction_paths:
+        assert path.read_text() == files["terminus/AGENTS.md"]
     roots = skill_roots(tmp_path / "root", files)
-    resolved = resolve_skills([str(path) for path in roots])
-    # One skill and one command, each discovered as its own skill directory,
-    # so Harbor keeps progressive loading instead of pasting bodies inline.
+    assert restored.agent.skills == [str(root) for root in roots]
+    resolved = resolve_skills(restored.agent.skills)
     assert len(resolved) == 2
+    assert {item.name for item in resolved} == {"notes", "summarize"}
+    for item in resolved:
+        path = item.source / "SKILL.md"
+        assert path.read_text() == files[path.relative_to(tmp_path / "root").as_posix()]
 
 
-@pytest.mark.unit
-def test_every_admitted_knob_is_a_real_terminus_2_argument() -> None:
+@pytest.mark.property
+def test_every_admitted_knob_binds_as_a_keyword_in_the_real_constructor() -> None:
     import inspect
 
     from harbor.agents.terminus_2.terminus_2 import Terminus2
@@ -152,6 +155,11 @@ def test_every_admitted_knob_is_a_real_terminus_2_argument() -> None:
     parameters = set(inspect.signature(Terminus2.__init__).parameters)
     unknown = sorted(set(admitted.matcher.matcher.choices) - parameters)
     assert unknown == [], f"the descriptor admits arguments Terminus 2 does not take: {unknown}"
+
+    signature = inspect.signature(Terminus2.__init__)
+    for name in admitted.matcher.matcher.choices:
+        bound = signature.bind_partial(**{name: 42})
+        assert bound.arguments == {name: 42}
 
 
 #: Provider fields a tree may pass through llm_call_kwargs, for example OpenRouter's routing and sampling fields; its
@@ -167,12 +175,12 @@ CALL_KWARGS = {
 }
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "served",
     ["qwen/qwen3-coder", "deepseek/deepseek-chat", "openai/gpt-4o-mini", "gemma4:26b", "anthropic/claude-sonnet-4"],
 )
-def test_terminus_2_sends_the_served_model_and_the_trees_arguments_to_the_bound_endpoint(
+def test_reusing_the_bound_endpoint_preserves_each_served_model_context_limit_and_provider_fields(
     tmp_path: Path, endpoint, served: str
 ) -> None:
     """Terminus 2 built from the bound config posts the served name unchanged to api_base. Without the binding's
@@ -184,44 +192,42 @@ def test_terminus_2_sends_the_served_model_and_the_trees_arguments_to_the_bound_
     base_url, seen = endpoint
     knobs = {"reasoning_effort": "low", "max_thinking_tokens": 2048, "llm_call_kwargs": CALL_KWARGS}
     agent = Terminus2(logs_dir=tmp_path, **bound_config(base_url, served, knobs))
-    # Terminus 2 passes llm_call_kwargs to every call it makes.
-    asyncio.run(agent._llm.call("ping", **agent._llm_call_kwargs))
-    [(path, body, authorization)] = seen
-    assert (path, body["model"], body["reasoning_effort"]) == ("/v1/chat/completions", served, "low")
-    assert authorization == "Bearer k-1"
-    fields = {key: value for key, value in CALL_KWARGS.items() if key != "extra_body"} | CALL_KWARGS["extra_body"]
-    assert {key: body.get(key) for key in fields} == fields
-    # Harbor asks for extended thinking only for a Claude model.
-    thinking = {"type": "enabled", "budget_tokens": 2048} if "claude" in served else None
-    assert body.get("thinking") == thinking
-    assert "custom_llm_provider" not in body
 
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("served", "listed"), [("openai/gpt-4o-mini", True), ("deepseek/deepseek-chat", True), ("qwen/qwen3-coder", False)]
-)
-def test_terminus_2_reads_the_context_limit_under_the_served_name(tmp_path: Path, served: str, listed: bool) -> None:
-    """Harbor looks the context limit up under model_name, so the binding keeps the served name there. A provider
-    prefix would miss litellm's model table and fall back to Harbor's 1,000,000 tokens, and proactive summarization
-    would never start. litellm lists qwen3-coder only as openrouter/qwen/qwen3-coder, so that name gets the
-    fallback with or without a binding."""
-    from harbor.agents.terminus_2.terminus_2 import Terminus2
     from harbor.llms.lite_llm import LiteLLM
     from litellm import get_model_info
 
-    agent = Terminus2(logs_dir=tmp_path, **bound_config("http://127.0.0.1:9", served))
     limit = agent._llm.get_model_context_limit()
     assert limit == LiteLLM(model_name=served).get_model_context_limit()
-    if listed:
+    if served in {"openai/gpt-4o-mini", "deepseek/deepseek-chat"}:
         assert limit == get_model_info(served)["max_input_tokens"] < 1_000_000
-    else:
+    elif served == "qwen/qwen3-coder":
         with pytest.raises(Exception, match="isn't mapped yet"):
             get_model_info(served)
 
+    async def calls():
+        for prompt in ("ping", "different prompt"):
+            await agent._llm.call(prompt, **agent._llm_call_kwargs)
 
-@pytest.mark.unit
-def test_extension_must_remain_a_terminus_agent(monkeypatch) -> None:
+    asyncio.run(calls())
+    assert len(seen) == 2
+    for prompt, (path, body, authorization) in zip(("ping", "different prompt"), seen, strict=True):
+        content = body["messages"][-1]["content"]
+        if "claude" in served:
+            assert [part["text"] for part in content if part["type"] == "text"] == [prompt]
+        else:
+            assert content == prompt
+        assert (path, body["model"], body["reasoning_effort"]) == ("/v1/chat/completions", served, "low")
+        assert authorization == "Bearer k-1"
+        fields = {key: value for key, value in CALL_KWARGS.items() if key != "extra_body"} | CALL_KWARGS["extra_body"]
+        assert {key: body.get(key) for key in fields} == fields
+        # Harbor asks for extended thinking only for a Claude model.
+        thinking = {"type": "enabled", "budget_tokens": 2048} if "claude" in served else None
+        assert body.get("thinking") == thinking
+        assert "custom_llm_provider" not in body
+
+
+@pytest.mark.integration
+def test_an_invalid_extension_cannot_change_the_agent_built_from_the_next_tree(monkeypatch) -> None:
     from reef_terminus.tree import ENVIRONMENT_ENV, TerminusTreeError
 
     from reef.execution.sandbox.process import ISOLATION_ENV
@@ -229,5 +235,11 @@ def test_extension_must_remain_a_terminus_agent(monkeypatch) -> None:
     monkeypatch.setenv(ISOLATION_ENV, "bwrap")
     monkeypatch.setenv(ENVIRONMENT_ENV, "e2b")
     files = render({**TREE, "extensions/agent.py": "class Agent: pass\n"})
+    with pytest.raises(TerminusTreeError, match="must inherit Harbor's Terminus2"):
+        agent_spec("/root", files)
+
+    clean = agent_spec("/root", render(TREE))
+    assert clean["name"] == AGENT_NAME and clean["model_name"] == "openai/stub"
+    assert "import_path" not in clean
     with pytest.raises(TerminusTreeError, match="must inherit Harbor's Terminus2"):
         agent_spec("/root", files)
