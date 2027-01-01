@@ -38,6 +38,7 @@ from reef.storage.sql.coordination.schema import (
     coordination_tables,
 )
 from reef.storage.sql.setup import (
+    POSTGRES_POOL_SIZE,
     advisory_lock_key,
     advisory_lock_namespace_of,
     configure_sqlite_wal,
@@ -371,7 +372,11 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
         super().__init__(coordination_tables(metadata, sqlite=False))
         try:
             self.engine: Engine | None = create_engine(
-                postgres_url(database_url), pool_pre_ping=True, hide_parameters=True
+                postgres_url(database_url),
+                pool_pre_ping=True,
+                hide_parameters=True,
+                pool_size=POSTGRES_POOL_SIZE,
+                max_overflow=0,
             )
             self.clock_engine = create_engine(postgres_url(database_url), poolclass=NullPool, hide_parameters=True)
         except ModuleNotFoundError:
@@ -436,16 +441,15 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
     def connection(self, *, write: bool = False, repeatable_read: bool = False) -> Iterator[Connection]:
         if self.engine is None:
             raise ReefError("the coordination database is closed")
-        if not write and repeatable_read:
-            with (
-                self.engine.connect() as raw,
-                raw.execution_options(isolation_level="REPEATABLE READ") as conn,
-                conn.begin(),
-            ):
-                yield conn
+        if write:
+            with self.engine.begin() as connection:
+                yield connection
             return
-        with self.engine.begin() as connection:
-            yield connection
+        # Independent READ COMMITTED lookups already see one snapshot per statement. Keep explicit snapshots
+        # for read transactions that must see a consistent generation across their statements.
+        isolation = "REPEATABLE READ" if repeatable_read else "AUTOCOMMIT"
+        with self.engine.connect() as raw:
+            yield raw.execution_options(isolation_level=isolation)
 
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
         return column.collate("C")
