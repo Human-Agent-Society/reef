@@ -358,7 +358,9 @@ class CaptureProxy(BaseCaptureProxy):
         self.tags.update(tags or {})
         self.store = TaggedStore(self.tags, observer, keeps_bodies=keeps_bodies)
         #: What the requests of the handler share, with the pool of kept connections to the upstream.
-        self.serve_state: ServeState = vars(build_handler(self.config, self.store))["state"]
+        # Keep the class alive until the lookup finishes. GC can clear a temporary class's namespace.
+        upstream_handler = build_handler(self.config, self.store)
+        self.serve_state: ServeState = vars(upstream_handler)["state"]
         relay_state = self.serve_state
         api_key = self.api_key
 

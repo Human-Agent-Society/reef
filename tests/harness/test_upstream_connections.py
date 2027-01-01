@@ -7,6 +7,7 @@ it to its relays, and closes the connections that wait when it stops.
 from __future__ import annotations
 
 import contextlib
+import gc
 import http.client
 import json
 import socket
@@ -18,9 +19,12 @@ from typing import Any, ClassVar
 
 import pytest
 import reef_client.upstream
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.polling import became_true
 
 from reef.execution.sandbox.relay import Relay
+from reef.harness import capture
 from reef.harness.capture import CaptureProxy, SharedCaptureProxy
 from reef.harness.gateway import AgentGateway, ModelCalls
 from reef.harness.runs.model_binding import ModelBinding
@@ -183,6 +187,29 @@ def test_the_shared_proxy_sends_the_calls_of_every_trial_on_one_connection(upstr
         assert Upstream.connections == 2
     finally:
         proxy.stop()
+
+
+@settings(deadline=None, max_examples=5)
+@given(st.integers(1, 65535), st.lists(st.text("abc", min_size=1, max_size=5), max_size=3))
+def test_capture_keeps_its_upstream_state_through_garbage_collection(port, parts):
+    # A class namespace can outlive its class. Collect after vars returns and before the lookup,
+    # the same point at which a collection during proxy startup used to clear the handler's state.
+    class CollectBeforeRead:
+        def __init__(self, handler):
+            self.namespace = vars(handler)
+
+        def __getitem__(self, key):
+            gc.collect()
+            return self.namespace[key]
+
+    root = "/".join([f"http://127.0.0.1:{port}", *parts])
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(capture, "vars", CollectBeforeRead, raising=False)
+        proxy = CaptureProxy(root + "/", "s")
+    assert proxy.handler.state is proxy.serve_state
+    assert proxy.serve_state.upstream_root == root
+    assert proxy.serve_state.store is proxy.store
+    assert proxy.serve_state.config is proxy.config
 
 
 def test_the_proxy_of_one_rollout_closes_its_kept_connection_when_it_stops(upstream: str) -> None:
