@@ -1002,7 +1002,8 @@ one directory, ``mount``
 
 **Checkpoint files of a training image.** A backend and its image can opt into the version 1 checkpoint
 format in ``reef.plugins.training_backend``. Give each job its own root and each attempt a fresh directory
-``<root>/<step>/<attempt_id>/``. Finish writing and syncing the shards and leave them immutable. For each shard
+``<root>/<step>/<attempt_id>/``. Sync the step directory and each parent in which you created a directory.
+Finish writing and syncing the shards and leave them immutable. For each shard
 record a ``CheckpointFile(relative_path, size_bytes, sha256)`` with the lowercase SHA-256 of its bytes.
 Use slash-separated relative names. The directory path and the files must be free of symlinks.
 
@@ -1017,7 +1018,8 @@ In this example, ``attempt`` ends in ``7/run-a``, and ``files`` is the tuple of 
    if verified.job_id != "job-1":
        raise ValueError("wrong training job")
 
-The writer verifies the listed files and publishes ``manifest.json`` last. It needs a POSIX filesystem with
+The writer verifies the listed files, syncs their directories up to the attempt directory and publishes
+``manifest.json`` last. It needs a POSIX filesystem with
 hard links and directory sync. A second publication raises ``FileExistsError``. The JSON object holds
 ``schema_version``, ``job_id``, ``attempt_id``, ``step``, a nonempty list of ``files``, and a ``metadata`` object.
 The manifest may use up to 16 MiB. Only the listed files belong to the checkpoint.

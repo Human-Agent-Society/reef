@@ -148,7 +148,8 @@ def check_files(attempt_dir: Path, root: int, manifest: CheckpointManifest) -> N
 def write_checkpoint_atomic(attempt_dir: Path, manifest: CheckpointManifest) -> Path:
     """Publish an already saved attempt, returning its manifest path. A second writer gets FileExistsError.
 
-    The temporary file and the marker share a directory. As for a local training job's result, a hard link
+    The producer must sync the shard contents and any new ancestors of the attempt directory. This writer
+    syncs the shard directories before publication. As for a local training job's result, a hard link
     publishes a complete file atomically without overwriting another writer's result.
     """
     try:
@@ -166,6 +167,11 @@ def write_checkpoint_atomic(attempt_dir: Path, manifest: CheckpointManifest) -> 
                 file.flush()
                 os.fsync(file.fileno())
             check_files(attempt_dir, root, manifest)
+            # A file sync does not persist its name. Sync each directory once, children before parents.
+            parents = {parent for entry in manifest.files for parent in Path(entry.relative_path).parents}
+            for parent in sorted(parents, key=lambda path: len(path.parts), reverse=True):
+                with directory(parent, root) as parent_fd:
+                    os.fsync(parent_fd)
             os.link(temporary, MANIFEST_NAME, src_dir_fd=root, dst_dir_fd=root, follow_symlinks=False)
         finally:
             os.unlink(temporary, dir_fd=root)

@@ -238,3 +238,23 @@ def test_excessive_nesting_is_invalid(attempt: Path, operation: str) -> None:
         with pytest.raises(ValueError):
             write_checkpoint_atomic(attempt, manifest)
         assert not marker.exists()
+
+
+def test_nested_shard_directories_are_synced_before_the_marker(attempt: Path, monkeypatch) -> None:
+    rank = attempt / "state" / "rank"
+    rank.mkdir(parents=True)
+    (rank / "optimizer").write_bytes(b"state")
+    manifest = checkpoint(shard("state/rank/optimizer", b"state"))
+    marker = attempt / "manifest.json"
+    sync = os.fsync
+    synced = []
+
+    def record(fd):
+        sync(fd)
+        for path in (rank, rank.parent, attempt):
+            if os.path.samestat(os.fstat(fd), path.stat()):
+                synced.append((path, marker.exists()))
+
+    monkeypatch.setattr(os, "fsync", record)
+    write_checkpoint_atomic(attempt, manifest)
+    assert synced == [(rank, False), (rank.parent, False), (attempt, False), (attempt, True)]
