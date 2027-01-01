@@ -10,7 +10,7 @@ from hypothesis import strategies as st
 
 from reef.control.evaluation_trajectories import iter_attempt_trajectories
 from reef.control.evaluations.activations import EvaluationActivations
-from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError
+from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError, inputs_digest
 from reef.control.evaluations.retries import (
     RerunSelection,
     RetrySelectionConflictError,
@@ -18,7 +18,9 @@ from reef.control.evaluations.retries import (
     queue_keeps_rollouts,
     selected_retry_rollouts,
 )
+from reef.core.errors import RequestStatusError
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
+from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.serving import ServedArtifact
@@ -246,3 +248,34 @@ def test_the_exported_score_belongs_only_to_the_final_agent_attempt(attempts, sc
         eligible = i == attempts and caller == "agent" and score != "failed"
         assert extra["evaluation"]["scored"] is eligible
         assert extra["reward"] == (score if eligible else None)
+
+
+@pytest.mark.unit
+@given(
+    st.dictionaries(
+        st.text(min_size=1, max_size=12), st.binary(min_size=1, max_size=16).map(bytes.hex), min_size=2, max_size=8
+    )
+)
+def test_the_precondition_covers_every_collection_member_before_sampling(tasks):
+    names = tuple(tasks)
+    left, right = ("a", names), ("b", names[1:])
+    group = EvaluationCollection("c", "benchmark", (left, right))
+    expected = inputs_digest(tasks, group)
+    assert inputs_digest(dict(reversed(tuple(tasks.items()))), group) == expected
+    assert inputs_digest(tasks, EvaluationCollection("c", "task", (left, right))) != expected
+    assert inputs_digest(tasks, EvaluationCollection("c", "benchmark", (left,))) != expected
+    assert inputs_digest(tasks, EvaluationCollection("c", "benchmark", (right, left))) != expected
+    assert inputs_digest(tasks, EvaluationCollection("c", "benchmark", (left, ("b", names)))) != expected
+    admission = SimpleNamespace(held_collection=lambda *args: group)
+    settings = SimpleNamespace(benchmark=None, collection="c", sampled_task_names=lambda eligible, _: eligible[:1])
+    selected, _ = EvaluationAdmission.evaluated_tasks(admission, "s", (), settings, tasks, expected)
+    assert selected == names[:1]
+    for name in tasks:
+        changed = {**tasks, name: tasks[name] + "00"}
+        with pytest.raises(RequestStatusError) as raised:
+            EvaluationAdmission.evaluated_tasks(admission, "s", (), settings, changed, expected)
+        assert (raised.value.status, raised.value.code, raised.value.retryable) == (
+            409,
+            "evaluation_inputs_changed",
+            False,
+        )

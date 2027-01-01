@@ -107,7 +107,10 @@ def test_evaluation_start_id_replays_one_evaluation_and_rejects_a_different_requ
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             artifact_id = await created(client, tmp_path, "add")
             capability = await client.get("/reef/scenarios/s/evaluation-capabilities", headers=AUTH)
-            assert capability.status == 200 and await capability.json() == {"evaluation_start_id": True}
+            assert capability.status == 200 and await capability.json() == {
+                "evaluation_start_id": True,
+                "expected_inputs_digest": True,
+            }
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "start_id": "request-1"}
             responses = await asyncio.gather(
                 client.post(route, headers=AUTH, json=body),
@@ -239,7 +242,10 @@ def test_a_store_without_keyed_starts_keeps_unkeyed_evaluations(
             artifact_id = await created(client, tmp_path, "add")
             route = "/reef/scenarios/s/evaluations"
             capability = await client.get("/reef/scenarios/s/evaluation-capabilities", headers=AUTH)
-            assert capability.status == 200 and await capability.json() == {"evaluation_start_id": False}
+            assert capability.status == 200 and await capability.json() == {
+                "evaluation_start_id": False,
+                "expected_inputs_digest": True,
+            }
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
             unsupported = await client.post(route, headers=AUTH, json={**body, "start_id": "request-1"})
             assert unsupported.status == 501

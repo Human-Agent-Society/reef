@@ -128,6 +128,25 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
        runtime checks the values before any work starts. Each rollout and retry uses the settings that control accepted,
        also when the scenario stops serving or its settings change. The saved settings and the live routes stay.
 
+   ``expected_inputs_digest`` : string
+       Require the eligible task files and collection to match this lowercase SHA-256 hex digest before sampling.
+       A match pins the files through execution, retries and resumes, even with ``evaluation.pin_task_files`` off.
+       An identical keyed replay returns the original evaluation without checking today's files.
+
+       Hash the ASCII bytes of compact JSON ``[tasks, group]``. Each task is ``[name, digest]`` from the eval split
+       or named benchmark. Include each eligible name once, sorted by name. For a collection, ``group`` is
+       ``[name, average, benchmarks]``. Preserve the expanded benchmark order, with each benchmark represented
+       by ``[name, sorted_task_names]``. Omit empty benchmarks. Otherwise use ``null`` for ``group``. For example,
+       in Python, with a dictionary of task names to file digests and no collection:
+
+       .. code:: python
+
+          import hashlib
+          import json
+
+          manifest = json.dumps([sorted(tasks.items()), None], ensure_ascii=True, separators=(",", ":"))
+          expected_inputs_digest = hashlib.sha256(manifest.encode()).hexdigest()
+
    ``start_id`` : string
        An idempotency key of at most 256 characters. The same body returns the same evaluation, also after a restart.
        IDs that start with ``recipe:`` are reserved for recipes. The ``labels`` are part of the body.
@@ -195,7 +214,8 @@ or ``nop``, it takes no ``log_probs`` either.
        An unknown scenario or artifact.
    409
        ``model_not_ready``: the active version has not loaded yet. Send the request again later. Or a known ``start_id``
-       with another body: use a new ID.
+       with another body: use a new ID. ``evaluation_inputs_changed`` means that the eligible inputs differ from
+       ``expected_inputs_digest``. Review the change before making a new request.
    501
        ``start_id`` on a store without keyed starts (`Read evaluation capabilities`_).
 
@@ -529,6 +549,9 @@ Says what the deployment supports: ``start_id``, and on request the Harbor packa
 
 .. container:: config
 
+   ``expected_inputs_digest`` : boolean
+       Whether `Start an evaluation`_ can require the caller's input digest.
+
    ``evaluation_start_id`` : boolean
        Whether `Start an evaluation`_ takes a ``start_id``.
 
@@ -555,7 +578,7 @@ Says what the deployment supports: ``start_id``, and on request the Harbor packa
 
    .. code:: json
 
-      {"evaluation_start_id": true,
+      {"evaluation_start_id": true, "expected_inputs_digest": true,
        "harbor_packages": {"source": "catalog", "standalone": true, "services": true, "task_services": false}}
 
 This read creates no sandbox, and cannot check the version or the capacity of a worker. Each attempt checks its

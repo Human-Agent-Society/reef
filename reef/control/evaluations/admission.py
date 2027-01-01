@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import logging
@@ -55,6 +56,18 @@ from reef.storage.data.task_collections import CollectionNotFoundError
 from reef.storage.scenario.evaluations import EvaluationRecipeCall, StoredEvaluation
 
 logger = logging.getLogger(__name__)
+
+
+def inputs_digest(tasks: Mapping[str, str], collection: EvaluationCollection | None) -> str:
+    """Fingerprint all eligible tasks before sampling. Preserve benchmark order and overlaps.
+
+    A task's position in a store listing is local to the store. Task names and their digests are portable.
+    """
+    groups = None
+    if collection is not None:
+        groups = [collection.name, collection.average, [(key, sorted(names)) for key, names in collection.benchmarks]]
+    manifest = json.dumps([sorted(tasks.items()), groups], ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(manifest.encode()).hexdigest()
 
 
 class ModelNotReadyError(RequestStatusError):
@@ -477,6 +490,7 @@ class EvaluationAdmission:
         start: tuple[str, str] | None = None,
         override: Mapping[str, JsonValue] | None = None,
         labels: Mapping[str, str] | None = None,
+        expected_inputs_digest: str | None = None,
     ) -> StoredEvaluation:
         """Check and store the evaluation of ``artifact_id`` with ``settings``, started by ``recipe_call`` or not
         (None), and add its rollouts to the queue. When ``artifact_id`` is None, the evaluation runs the harness of
@@ -528,10 +542,10 @@ class EvaluationAdmission:
             for listed in () if samples is None else samples.listed_imported_tasks():
                 if listed.split == "eval":
                     held.setdefault(listed.sample_id, listed.digest)
+        names, collection = self.evaluated_tasks(scenario, request.task_names, settings, held, expected_inputs_digest)
         if pending_materialization is not None:
             checked = self.materialize_checked(checked, *pending_materialization)
             request = checked.request
-        names, collection = self.evaluated_tasks(scenario, request.task_names, settings, held)
 
         # Plan the rollouts in task and repeat order.
         evaluation_id = uuid.uuid4().hex
@@ -565,7 +579,9 @@ class EvaluationAdmission:
             task_names=names,
             collection=collection,
             task_digests=(
-                tuple(held[name] for name in names) if self.pin_task_files or settings.benchmark is not None else None
+                tuple(held[name] for name in names)
+                if self.pin_task_files or settings.benchmark is not None or expected_inputs_digest is not None
+                else None
             ),
         )
 
@@ -642,6 +658,7 @@ class EvaluationAdmission:
         requested: tuple[str, ...],
         settings: ArtifactEvaluationSettings,
         held: Mapping[str, str],
+        expected_inputs_digest: str | None = None,
     ) -> tuple[tuple[str, ...], EvaluationCollection | None]:
         """The names of the tasks that an evaluation of ``scenario`` runs, in run order, and its collection.
 
@@ -670,6 +687,15 @@ class EvaluationAdmission:
             names = tuple(name for name in held if name in collection_names)
         if not names:
             raise ValueError(f"{source} holds no task to evaluate on")
+        if expected_inputs_digest is not None:
+            actual = inputs_digest({name: held[name] for name in names}, collection)
+            if actual != expected_inputs_digest:
+                raise RequestStatusError(
+                    f"The tasks or collection of {scenario!r} differ from expected_inputs_digest.",
+                    status=409,
+                    code="evaluation_inputs_changed",
+                    retryable=False,
+                )
         sampled = settings.sampled_task_names(names, collection)
         if collection is not None and len(sampled) < len(names):
             # A stored benchmark contains only the tasks that run.
