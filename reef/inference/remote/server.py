@@ -36,12 +36,13 @@ class PinnedGeneration:
     """One native request and the matching engine abort. A peer cannot select another request's ID.
 
     Values: the engine-specific ID in ``body`` also determines ``abort_body`` and ``abort_path``.
-    Purpose: a write failure and a cancelled handler may observe the same disconnect. Only the first asks
-    for an abort. An engine that acknowledges it can still be running, so the relay always retains its pin.
+    Purpose: a write failure and a cancelled handler may observe the same disconnect. One task retries
+    the abort until the relay ends. An acknowledgement alone cannot establish that the engine has stopped.
     """
 
     def __init__(self, engine: str, payload: Mapping[str, object]) -> None:
         request_id = uuid4().hex
+        self.engine = engine
         self.abort_body: dict[str, object]
         if engine == "sglang":
             self.body = json.dumps({**payload, "rid": request_id}).encode()
@@ -51,55 +52,71 @@ class PinnedGeneration:
             self.body = json.dumps({**payload, "request_id": request_id}).encode()
             self.abort_path = "/inference/v1/abort_requests"
             self.abort_body = {"request_ids": ["generate-tokens-" + request_id]}
-        self.disconnected = False
-        self.response_started = asyncio.Event()
-        self.finished = False
+        self.abort_task: asyncio.Task[None] | None = None
+        self.ended = False
 
-    async def disconnect(self, session: ClientSession, upstream_url: str) -> None:
-        if self.disconnected:
-            return
-        self.disconnected = True
-        opening = not self.response_started.is_set()
-        await self.abort(session, upstream_url)
-        # Cancellation can overtake registration. A successful abort of an unknown ID
-        # is a no-op. Retry the same ID while the original request is still opening.
-        for delay in (0.25, 1.0):
-            if not opening or self.finished:
-                break
+    @property
+    def disconnected(self) -> bool:
+        return self.abort_task is not None
+
+    def disconnect(self, session: ClientSession, upstream_url: str) -> None:
+        if not self.ended and self.abort_task is None:
+            self.abort_task = asyncio.create_task(self.abort_until_finished(session, upstream_url))
+
+    async def abort_targets(self, session: ClientSession, upstream_url: str) -> set[str]:
+        if self.engine != "sglang":
+            return {upstream_url}
+        # SGLang's router forwards /generate but only its workers implement /abort_request.
+        async with session.get(
+            upstream_url + "/workers", headers={"Accept-Encoding": "identity"}, allow_redirects=False
+        ) as response:
+            if response.status == 404:
+                # A standalone engine has no worker registry.
+                return {upstream_url}
+            response.raise_for_status()
+            listing = await response.json()
+        workers = listing.get("workers") if isinstance(listing, dict) else None
+        if not isinstance(workers, list):
+            raise ValueError("invalid SGLang worker list")
+        urls = {
+            worker["url"].rstrip("/")
+            for worker in workers
+            if isinstance(worker, dict) and isinstance(worker.get("url"), str) and worker["url"]
+        }
+        if not urls:
+            raise ValueError("no registered SGLang workers")
+        return urls
+
+    async def abort_until_finished(self, session: ClientSession, upstream_url: str) -> None:
+        async def abort(url: str) -> None:
+            async with session.post(url + self.abort_path, json=self.abort_body, allow_redirects=False) as response:
+                response.raise_for_status()
+
+        # An engine can accept an abort for an unknown ID before it registers the generation.
+        delay = 0.1
+        warned = False
+        while not self.ended:
             try:
-                await asyncio.wait_for(self.response_started.wait(), delay)
-            except TimeoutError:
-                opening = True
-            else:
-                opening = False
-            if not self.finished:
-                await self.abort(session, upstream_url)
+                async with asyncio.timeout(2):
+                    targets = await self.abort_targets(session, upstream_url)
+                    results = await asyncio.gather(*(abort(url) for url in targets), return_exceptions=True)
+                    for result in results:
+                        if isinstance(result, BaseException):
+                            raise result
+            except (ClientError, TimeoutError, RuntimeError, ValueError) as exc:
+                if not warned:
+                    logger.warning("Engine request abort failed. Retrying until native completion: %s", exc)
+                    warned = True
+            await asyncio.sleep(delay)
+            delay = min(2.0, delay * 2)
 
-    async def abort(self, session: ClientSession, upstream_url: str) -> None:
-        """SGLang's router lists its replicas but does not forward per-request aborts."""
-
-        async def send(url: str) -> None:
-            try:
-                async with session.post(url.rstrip("/") + self.abort_path, json=self.abort_body) as response:
-                    response.raise_for_status()
-            except (ClientError, TimeoutError, RuntimeError) as exc:
-                logger.warning("Engine request abort failed. Waiting for native completion: %s", exc)
-
-        try:
-            async with asyncio.timeout(2):
-                targets = {upstream_url}
-                if self.abort_path == "/abort_request":
-                    async with session.get(upstream_url + "/workers") as response:
-                        # A standalone engine has no worker registry.
-                        if response.status != 404:
-                            response.raise_for_status()
-                            registry = await response.json()
-                            targets = {worker["url"] for worker in registry["workers"]}
-                            if not targets or not all(isinstance(url, str) for url in targets):
-                                raise ValueError("invalid worker registry")
-                await asyncio.gather(*(send(url) for url in targets))
-        except (ClientError, TimeoutError, RuntimeError, KeyError, TypeError, ValueError) as exc:
-            logger.warning("Could not dispatch engine abort. Waiting for native completion: %s", exc)
+    async def finish(self) -> None:
+        self.ended = True
+        if self.abort_task is not None:
+            self.abort_task.cancel()
+            await wait_ended(self.abort_task)
+            if not self.abort_task.cancelled() and (error := self.abort_task.exception()) is not None:
+                logger.warning("Could not abort the disconnected generation", exc_info=error)
 
 
 class RemoteInferenceServer:
@@ -437,7 +454,6 @@ class RemoteInferenceServer:
                 async with session.request(
                     request.method, upstream_url + path_qs, headers=headers, data=generation.body
                 ) as upstream:
-                    generation.response_started.set()
                     response = web.StreamResponse(
                         status=upstream.status,
                         headers={
@@ -456,7 +472,7 @@ class RemoteInferenceServer:
                         try:
                             await response.prepare(request)
                         except ConnectionResetError:
-                            await generation.disconnect(session, upstream_url)
+                            generation.disconnect(session, upstream_url)
                     async for chunk in upstream.content.iter_any():
                         if verifier is not None:
                             verifier.feed(chunk)
@@ -466,7 +482,7 @@ class RemoteInferenceServer:
                             try:
                                 await response.write(chunk)
                             except ConnectionResetError:
-                                await generation.disconnect(session, upstream_url)
+                                generation.disconnect(session, upstream_url)
                     if upstream.status >= 500:
                         raise ValueError("the upstream failed without establishing whether generation stopped")
                     if verifier is not None:
@@ -485,9 +501,10 @@ class RemoteInferenceServer:
                     request.transport.abort()
                 raise
             finally:
-                generation.finished = True
-                generation.response_started.set()
-                pins.release(relay_pin)
+                try:
+                    await generation.finish()
+                finally:
+                    pins.release(relay_pin)
 
         relay_task = asyncio.create_task(relay_pinned())
         relay_pin = pins.transfer(relay_pin, relay_task)
@@ -495,12 +512,8 @@ class RemoteInferenceServer:
         try:
             return await asyncio.shield(relay_task)
         except asyncio.CancelledError:
-            # A second cancellation must not interrupt the bounded abort request.
             if not relay_task.done():
-                abort = asyncio.create_task(generation.disconnect(session, upstream_url))
-                await wait_ended(abort)
-                if not abort.cancelled() and (error := abort.exception()) is not None:
-                    logger.warning("Could not abort the disconnected generation", exc_info=error)
+                generation.disconnect(session, upstream_url)
             await wait_ended(relay_task)
             if not relay_task.cancelled():
                 relay_task.exception()

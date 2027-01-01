@@ -150,8 +150,12 @@ def engine_app(services=None) -> web.Application:
         # The engine accepts the abort. The original response still has to prove it stopped.
         return web.Response()
 
+    async def workers(request: web.Request) -> web.StreamResponse:
+        return web.json_response({"workers": [{"url": str(request.url.origin()) + "/worker"}]})
+
     app = web.Application()
-    app.router.add_post("/abort_request", abort)
+    app.router.add_get("/workers", workers)
+    app.router.add_post("/worker/abort_request", abort)
     app.router.add_post("/inference/v1/abort_requests", abort)
     app.router.add_post("/generate", generate)
     app.router.add_post("/inference/v1/generate", generate)
@@ -613,11 +617,10 @@ def test_disconnected_client_keeps_its_pin_until_native_generation_finishes(comp
             assert await asyncio.to_thread(engine.abort_received.wait, 5)
             assert engine.request_id and engine.request_id != "caller"
             if server.engine == "sglang":
-                assert engine.aborts == [("/abort_request", {"rid": engine.request_id, "abort_all": False})]
+                expected = ("/worker/abort_request", {"rid": engine.request_id, "abort_all": False})
             else:
-                assert engine.aborts == [
-                    ("/inference/v1/abort_requests", {"request_ids": ["generate-tokens-" + engine.request_id]})
-                ]
+                expected = ("/inference/v1/abort_requests", {"request_ids": ["generate-tokens-" + engine.request_id]})
+            assert engine.aborts and all(entry == expected for entry in engine.aborts)
             pause = asyncio.create_task(asyncio.to_thread(backend.pause))
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(asyncio.shield(pause), 0.1)
@@ -2980,12 +2983,11 @@ def test_cancelled_pinned_forward_keeps_draining_and_preserves_binding(component
         entered, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         async def disconnect(generation, session, upstream_url):
-            generation.disconnected = True
             entered.set()
             await release.wait()
             completed.set()
 
-        monkeypatch.setattr(PinnedGeneration, "disconnect", disconnect)
+        monkeypatch.setattr(PinnedGeneration, "abort_until_finished", disconnect)
         async with forwarded(server, hold=True) as task:
             assert await asyncio.to_thread(engine.generation_started.wait, 5)
             assert len(pins.active) == 1
@@ -3576,32 +3578,83 @@ def test_repeated_caller_ids_cannot_abort_another_pinned_generation(engine, call
 
 
 @settings(deadline=None)
+@given(engine=st.sampled_from(["sglang", "vllm"]), ignored=st.sampled_from([1, 3]))
+def test_early_abort_acknowledgements_do_not_end_disconnect_cleanup(engine, ignored):
+    generation = PinnedGeneration(engine, {"text": "hello"})
+    calls = []
+    stopped = threading.Event()
+
+    async def workers(request):
+        origin = str(request.url.origin())
+        return web.json_response({"workers": [{"url": origin + "/idle"}, {"url": origin + "/busy/"}]})
+
+    async def abort(request):
+        calls.append((request.path, await request.json()))
+        if not request.path.startswith("/idle/") and sum(path == request.path for path, _ in calls) > ignored:
+            stopped.set()
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_get("/workers", workers)
+    app.router.add_post("/busy/abort_request", abort)
+    app.router.add_post("/idle/abort_request", abort)
+    app.router.add_post("/inference/v1/abort_requests", abort)
+
+    async def run(url):
+        async with ClientSession() as session:
+            generation.disconnect(session, url)
+            original = generation.abort_task
+            generation.disconnect(session, url)
+            try:
+                return await asyncio.to_thread(stopped.wait, 4), original
+            finally:
+                await generation.finish()
+                generation.disconnect(session, url)
+
+    with serving(app) as url:
+        aborted, task = asyncio.run(run(url))
+    assert aborted and task is generation.abort_task and task.done()
+    assert all(body == generation.abort_body for _, body in calls)
+    paths = [path for path, _ in calls]
+    if engine == "sglang":
+        assert "/idle/abort_request" in paths
+        assert paths.count("/busy/abort_request") > ignored
+    else:
+        assert paths.count("/inference/v1/abort_requests") > ignored
+
+
+@settings(deadline=None)
 @given(st.integers(1, 5), st.booleans())
 def test_router_abort_reaches_each_worker_with_the_same_generated_id(count, late):
     async def run():
         generation = PinnedGeneration("sglang", {})
         targets = [f"http://worker-{index}" for index in range(count)]
         calls = []
+        reached = asyncio.Event()
 
         async def registry():
             return {"workers": [{"url": url} for url in targets]}
 
         @asynccontextmanager
-        async def get(url):
+        async def get(url, *, headers, allow_redirects):
+            assert headers == {"Accept-Encoding": "identity"} and not allow_redirects
             assert url == "http://router/workers"
             yield SimpleNamespace(status=200, json=registry, raise_for_status=lambda: None)
 
         @asynccontextmanager
-        async def post(url, json):
+        async def post(url, json, *, allow_redirects):
+            assert not allow_redirects
             calls.append((url, json))
+            if len(calls) == count * (2 if late else 1):
+                reached.set()
             yield SimpleNamespace(raise_for_status=lambda: None)
 
         session = SimpleNamespace(get=get, post=post)
-        if late:
-            asyncio.get_running_loop().call_later(0.01, generation.response_started.set)
-        else:
-            generation.response_started.set()
-        await generation.disconnect(session, "http://router")
+        generation.disconnect(session, "http://router")
+        try:
+            await asyncio.wait_for(reached.wait(), 5)
+        finally:
+            await generation.finish()
         return targets, generation.abort_body, calls
 
     targets, body, calls = asyncio.run(run())
