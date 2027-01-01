@@ -398,6 +398,11 @@ def test_sigint_during_ray_executor_construction_cancels_and_runs_shutdown_rpcs(
             assert no_restart is True
             killed.append(worker)
 
+        def wait(self, refs, *, num_returns: int = 1, timeout: float | None = None):
+            ready = [ref for ref in refs if ref[0].name != "slow-ray"]
+            pending = [ref for ref in refs if ref[0].name == "slow-ray"]
+            return ready[:num_returns], pending + ready[num_returns:]
+
     leases: list[FakeLease] = []
     created: list[FakeActor] = []
     killed: list[FakeActor] = []

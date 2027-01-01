@@ -54,22 +54,33 @@ class RayExecutorFuture(ExecutorFuture):
         ray = _require_ray()
         budget = self._timeout if timeout is None else timeout
         deadline = None if budget is None else monotonic() + budget
+
+        def cancel_after_ready_check(cause: BaseException | None = None) -> None:
+            refs = list(self._references) if isinstance(self._references, (list, tuple)) else [self._references]
+            ready, _ = ray.wait(refs, num_returns=len(refs), timeout=0)
+            if ready:
+                ray.get(ready)
+            if cause is not None:
+                raise InterruptedError("executor launch cancelled") from cause
+            raise InterruptedError("executor launch cancelled")
+
         while True:
-            if self.cancellation is not None and self.cancellation.is_cancelled():
-                raise InterruptedError("executor launch cancelled")
-            remaining = None if deadline is None else max(0.0, deadline - monotonic())
-            if self._failure_state is not None:
-                # Wake up regularly so a failure elsewhere in the group ends the wait.
-                self._failure_state.check()
-            if self._failure_state is not None or self.cancellation is not None:
-                remaining = FAILURE_POLL_S if remaining is None else min(FAILURE_POLL_S, remaining)
             try:
-                return ray.get(self._references, timeout=remaining)
-            except ray.exceptions.GetTimeoutError as exc:
                 if self.cancellation is not None and self.cancellation.is_cancelled():
-                    raise InterruptedError("executor launch cancelled") from exc
-                if deadline is not None and monotonic() >= deadline:
-                    raise TimeoutError("executor RPC timed out; worker work may still be running") from exc
+                    cancel_after_ready_check()
+                remaining = None if deadline is None else max(0.0, deadline - monotonic())
+                if self._failure_state is not None:
+                    # Wake up regularly so a failure elsewhere in the group ends the wait.
+                    self._failure_state.check()
+                if self._failure_state is not None or self.cancellation is not None:
+                    remaining = FAILURE_POLL_S if remaining is None else min(FAILURE_POLL_S, remaining)
+                try:
+                    return ray.get(self._references, timeout=remaining)
+                except ray.exceptions.GetTimeoutError as exc:
+                    if self.cancellation is not None and self.cancellation.is_cancelled():
+                        cancel_after_ready_check(exc)
+                    if deadline is not None and monotonic() >= deadline:
+                        raise TimeoutError("executor RPC timed out; worker work may still be running") from exc
             except ray.exceptions.RayActorError as exc:
                 if self._failure_state is None:
                     raise
@@ -108,13 +119,22 @@ class RayExecutor(SubmittingExecutor):
             return
         cancellation = self.config.cancellation
         ray = _require_ray()
-        workers = []
+        workers: list[Any] = []
         try:
             if cancellation is not None and cancellation.is_cancelled():
                 raise InterruptedError("executor launch cancelled")
             self._runtime_lease = acquire_ray_runtime()
             for spec in self.config.workers:
                 if cancellation is not None and cancellation.is_cancelled():
+                    if workers:
+                        self._ensure_open()
+                        references = [worker.__ray_ready__.remote() for worker in workers]
+                        RayExecutorFuture(
+                            references,
+                            timeout=0,
+                            failure_state=self._failure_state,
+                            cancellation=cancellation,
+                        ).result()
                     raise InterruptedError("executor launch cancelled")
                 options = actor_options(self.config, spec)
                 concurrency_groups = options.pop("concurrency_groups", None)
@@ -132,8 +152,6 @@ class RayExecutor(SubmittingExecutor):
                 self.check_health(timeout=self.config.launch_timeout_s)
             else:
                 self._ensure_open()
-                if cancellation.is_cancelled():
-                    raise InterruptedError("executor launch cancelled")
                 references = [worker.__ray_ready__.remote() for worker in self._workers]
                 RayExecutorFuture(
                     references,

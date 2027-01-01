@@ -100,6 +100,10 @@ def _worker_main(connection: Connection, spec_data: bytes, cuda_visible_devices:
 # -- Owner side ------------------------------------------------------------
 
 
+class DisconnectedError(RuntimeError):
+    """Raised when a worker pipe disconnects or hits EOF before sending a reply."""
+
+
 class _Rank:
     """The owner's end of one spawned worker: its process, pipe, and RPC thread."""
 
@@ -122,9 +126,9 @@ class _Rank:
         finally:
             child.close()
 
-    def _disconnected(self, reason: str, exc: Exception) -> RuntimeError:
+    def _disconnected(self, reason: str, exc: Exception) -> DisconnectedError:
         self.failure_state.fail(ExecutorFailure("MultiprocExecutor", reason, self.index))
-        return RuntimeError(f"worker process {self.process.pid} {reason}")
+        return DisconnectedError(f"worker process {self.process.pid} {reason}")
 
     def receive(self) -> Any:
         try:
@@ -190,31 +194,46 @@ class MultiprocExecutor(SubmittingExecutor):
         context = multiprocessing.get_context("spawn")
         deadline = None if self.config.launch_timeout_s is None else monotonic() + self.config.launch_timeout_s
         cancellation = self.config.cancellation
+
+        def drain_ready(pending: list[_Rank], ready_now: list[_Rank]) -> None:
+            cancelled_disconnect: BaseException | None = None
+            for rank in ready_now:
+                pending.remove(rank)
+                try:
+                    rank.receive()
+                except DisconnectedError as exc:
+                    # Only a dead worker is attributable to the stop; a decoded error is a real startup failure.
+                    if self.failure is not None and cancellation is not None and cancellation.is_cancelled():
+                        if cancelled_disconnect is None:
+                            cancelled_disconnect = exc
+                        continue
+                    raise
+            if cancelled_disconnect is not None:
+                raise InterruptedError("executor launch cancelled") from cancelled_disconnect
+
         try:
             for index, (spec_data, devices) in enumerate(specs):
                 if cancellation is not None and cancellation.is_cancelled():
+                    ready_now = [rank for rank in self._ranks if rank.connection.poll(0)]
+                    drain_ready(list(self._ranks), ready_now)
                     raise InterruptedError("executor launch cancelled")
                 self._ranks.append(_Rank(context, spec_data, index, self._failure_state, devices))
-            for rank in self._ranks:
-                while True:
+            pending = list(self._ranks)
+            while pending:
+                ready_now = [rank for rank in pending if rank.connection.poll(0)]
+                if ready_now:
+                    drain_ready(pending, ready_now)
+                    continue
+                if cancellation is not None and cancellation.is_cancelled():
+                    raise InterruptedError("executor launch cancelled")
+                remaining = remaining_time(deadline)
+                if cancellation is not None:
+                    remaining = CANCEL_POLL_S if remaining is None else min(CANCEL_POLL_S, remaining)
+                if not pending[0].connection.poll(remaining):
                     if cancellation is not None and cancellation.is_cancelled():
-                        raise InterruptedError("executor launch cancelled")
-                    remaining = remaining_time(deadline)
-                    if cancellation is not None:
-                        remaining = CANCEL_POLL_S if remaining is None else min(CANCEL_POLL_S, remaining)
-                    if rank.connection.poll(remaining):
-                        break
-                    if cancellation is not None and cancellation.is_cancelled():
-                        raise InterruptedError("executor launch cancelled")
+                        continue
                     if deadline is not None and monotonic() >= deadline:
                         raise TimeoutError("mp worker startup timed out")
-                try:
-                    rank.receive()
-                except BaseException as exc:
-                    # Only a dead worker is attributable to the stop; a decoded error is a real startup failure.
-                    if self.failure is not None and cancellation is not None and cancellation.is_cancelled():
-                        raise InterruptedError("executor launch cancelled") from exc
-                    raise
             if self._ranks:
                 self._monitor_thread = threading.Thread(
                     target=self._monitor_workers, daemon=True, name="reef-mp-monitor"
