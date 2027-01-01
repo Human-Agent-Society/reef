@@ -250,9 +250,9 @@ def test_a_journaled_retry_blocks_previous_scores_until_recovery(startup, passes
         assert not store.pending_activations()
 
 
-def test_exhausted_activation_attempts_stay_pending_until_reconciled(
-    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def pending_activation(dispatcher_stack, tmp_path: Path):
+    """Finish a passing evaluation and leave its activation for the test to deliver."""
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
     )
@@ -264,6 +264,13 @@ def test_exhausted_activation_attempts_stay_pending_until_reconciled(
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e1", owner="u", request=req, created_at=1.0)
         assert results.end(current, "e1", req, result=_result(0.8)) is True
+    return dispatcher, results, req
+
+
+def test_exhausted_activation_attempts_stay_pending_until_reconciled(
+    pending_activation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher, results, req = pending_activation
 
     blocked = True
     calls: list[str] = []
@@ -275,10 +282,10 @@ def test_exhausted_activation_attempts_stay_pending_until_reconciled(
 
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
     results.activations.activate("s", req)
-    while results.activations.due_activations:
-        key, waiting = next(iter(results.activations.due_activations.items()))
-        results.activations.due_activations.pop(key)
-        results.activations.activate(key[0], waiting[0], tries=waiting[1], order=waiting[3])
+    for _ in range(ACTIVATION_ATTEMPTS - 1):
+        key, retry = results.activations.due_activations.popitem()
+        results.activations.activate_due(key, retry)
+    assert not results.activations.due_activations
 
     assert len(calls) == ACTIVATION_ATTEMPTS
     assert results.activations.pending_activation_evaluations == {}
@@ -292,20 +299,8 @@ def test_exhausted_activation_attempts_stay_pending_until_reconciled(
         assert current.store.evaluations.pending_activations() == ()
 
 
-def test_permanent_failure_clears_pending_activation(
-    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
-    )
-    dispatcher.lifecycle.create_scenario("s")
-    results = assemble_evaluations(dispatcher).results
-    req = _request("a1")
-
-    with dispatcher.lifecycle.access.locked("s") as current:
-        current.set_activation_rule(EvaluatedActivation(0.5))
-        current.store.evaluations.create(evaluation_id="e1", owner="u", request=req, created_at=1.0)
-        assert results.end(current, "e1", req, result=_result(0.8)) is True
+def test_permanent_failure_clears_pending_activation(pending_activation, monkeypatch: pytest.MonkeyPatch) -> None:
+    dispatcher, results, req = pending_activation
 
     def activate(scenario: str, artifact_id: str, component: str) -> None:
         raise ReefError("artifact is invalid")
@@ -409,19 +404,9 @@ def test_activation_rule_error_still_finishes_and_later_activation_clears_older_
 
 
 def test_reopened_evaluation_drops_queued_activation_retry(
-    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    pending_activation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
-    )
-    dispatcher.lifecycle.create_scenario("s")
-    results = assemble_evaluations(dispatcher).results
-    req = _request("a1")
-
-    with dispatcher.lifecycle.access.locked("s") as current:
-        current.set_activation_rule(EvaluatedActivation(0.5))
-        current.store.evaluations.create(evaluation_id="e1", owner="u", request=req, created_at=1.0)
-        assert results.end(current, "e1", req, result=_result(0.8)) is True
+    dispatcher, results, req = pending_activation
 
     calls: list[str] = []
 
@@ -448,19 +433,9 @@ def test_reopened_evaluation_drops_queued_activation_retry(
 
 
 def test_transient_marker_read_failure_requeues_activation_retry(
-    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    pending_activation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
-    )
-    dispatcher.lifecycle.create_scenario("s")
-    results = assemble_evaluations(dispatcher).results
-    req = _request("a1")
-
-    with dispatcher.lifecycle.access.locked("s") as current:
-        current.set_activation_rule(EvaluatedActivation(0.5))
-        current.store.evaluations.create(evaluation_id="e1", owner="u", request=req, created_at=1.0)
-        assert results.end(current, "e1", req, result=_result(0.8)) is True
+    dispatcher, results, req = pending_activation
 
     calls: list[str] = []
 
