@@ -16,8 +16,6 @@ from hypothesis import strategies as st
 
 from tests.support.slime_image_patches import DOCKER
 
-pytestmark = pytest.mark.unit
-
 
 @lru_cache(maxsize=2)
 def load_file(path):
@@ -28,6 +26,7 @@ def load_file(path):
 
 
 # Fixes: 3d77a9ad8
+@pytest.mark.property
 @settings(deadline=None, max_examples=24)
 @given(lengths=st.lists(st.integers(1, 25), min_size=1, max_size=8))
 @example(lengths=[3, 1, 3])
@@ -41,9 +40,27 @@ def test_single_rank_packed_indices_are_identity_for_even_and_odd_sequences(patc
     # The packed stream is independent of the partition into sequences on one rank.
     merged = utils.get_packed_cp_local_indices([0, sum(lengths)], cp_size=1, cp_rank=0, device=torch.device("cpu"))
     assert torch.equal(indices, merged)
+    # For two ranks, every valid sequence contributes mirrored outer and inner quarters.
+    bounds = list(accumulate((4 * n for n in lengths), initial=0))
+    halves = [
+        utils.get_packed_cp_local_indices(bounds, cp_size=2, cp_rank=rank, device=torch.device("cpu"))
+        for rank in range(2)
+    ]
+    assert sorted(torch.cat(halves).tolist()) == list(range(bounds[-1]))
+    for rank, part in enumerate(halves):
+        assert part.tolist() == [
+            i
+            for start, n in zip(bounds[:-1], lengths, strict=True)
+            for i in range(start, start + 4 * n)
+            if (i - start) // n in (rank, 3 - rank)
+        ]
+    bounds[-1] -= 1
+    with pytest.raises(ValueError, match="divisible"):
+        utils.get_packed_cp_local_indices(bounds, cp_size=2, cp_rank=0, device=torch.device("cpu"))
 
 
 # Fixes: 41898a9fa, 3d77a9ad8
+@pytest.mark.property
 @settings(deadline=None, max_examples=20)
 @given(st.lists(st.tuples(st.integers(1, 3), st.integers(2, 6), st.integers(2, 6)), min_size=1, max_size=4))
 def test_vision_forward_partitions_every_pixel_and_rejects_mismatched_grids(images):
@@ -90,9 +107,17 @@ def test_vision_forward_partitions_every_pixel_and_rejects_mismatched_grids(imag
         assert seen == grids.tolist()
         assert output.last_hidden_state.tolist() == list(range(total))
         assert output.pooler_output.tolist() == list(accumulate(counts[:-1], initial=0))
+        # Reordering images reorders complete pixel blocks and their pooled representatives together.
+        pixels = torch.arange(total).split(counts)
+        seen.clear()
+        reversed_output = vision.forward(torch.cat(pixels[::-1]), grids.flip(0))
+        assert seen == grids.tolist()[::-1]
+        assert torch.equal(reversed_output.pooler_output, output.pooler_output.flip(0))
+        assert torch.equal(reversed_output.last_hidden_state, torch.cat(pixels[::-1]))
 
 
 # Fixes: 0151625f6
+@pytest.mark.property
 @settings(deadline=None, max_examples=10)
 @given(st.integers(1, 100000), st.booleans())
 @example(50000, False)
@@ -110,5 +135,18 @@ def test_flashinfer_image_rejects_finite_attention_mask_sentinels(magnitude, inf
         header.write_text(f"constexpr float sentinel = -{expression};\n")
         command, flag, pattern, _ = shlex.split(guard)
         assert (command, flag) == ("grep", "-q")
-        result = subprocess.run(["grep", "-q", pattern, str(header)], capture_output=True, text=True)
+        assert "/data/include/flashinfer/math.cuh" in guard and "flashinfer.__file__" in guard
+
+        def check():
+            return subprocess.run(["grep", "-q", pattern, str(header)], capture_output=True, text=True)
+
+        result = check()
         assert result.returncode == (0 if infinite else 1), result.stderr
+        # Infinity for an unrelated type must not qualify a finite float sentinel.
+        header.write_text(
+            f"constexpr double other = std::numeric_limits<double>::infinity();\nconstexpr float sentinel = -{magnitude}.0f;\n"
+        )
+        assert check().returncode == 1
+        header.unlink()
+        missing = check()
+        assert missing.returncode == 2 and str(header) in missing.stderr
