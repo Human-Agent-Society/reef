@@ -465,6 +465,10 @@ the job's data, so use this list to show a request that waits.
    ``sources`` : list
        As for a job; absent without ``sets``.
 
+   ``parameters`` : object
+       The parameters that the request gave, without the defaults; ``{}`` when it gave none. The job repeats them as
+       ``request.parameters``.
+
    ``train_from`` : string or null
        The start that the request named.
 
@@ -497,7 +501,8 @@ the job's data, so use this list to show a request that waits.
 
       {"scenario": "coding", "requests": [
         {"id": "change-001", "text": "Train on the solved tickets", "sample_count": 128,
-         "sources": [{"kind": "set", "name": "tickets", "count": 128}], "train_from": null,
+         "sources": [{"kind": "set", "name": "tickets", "count": 128}],
+         "parameters": {"objective": "sft"}, "train_from": null,
          "created_at": "2025-12-29T09:19:58+00:00", "state": "queued", "error": null,
          "data_progress": {"written_samples": 64, "sample_count": 128,
                            "updated_at": "2025-12-29T09:20:08+00:00"}}]}
