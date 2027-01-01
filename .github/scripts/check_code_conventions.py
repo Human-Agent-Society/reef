@@ -288,12 +288,14 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrite
             overwritten.clear()
             break
     # Class bodies run immediately, with their own global declarations. Methods run later.
-    calls = scope.calls.copy()
+    local = scope.local_names(function.args)
+    calls = {None if name in local else name for name in scope.calls}
     classes = scope.classes.copy()
     while classes:
         child = lexical_bindings(classes.pop().body)
         classes.extend(child.classes)
-        calls.update(child.calls)
+        shadowed = (local | child.bound) - child.declared
+        calls.update(None if name in shadowed else name for name in child.calls)
         possible.update(child.bound & child.declared)
         aliases.update(binding for name, binding in child.imports if name in child.declared)
     return GlobalWrites(possible, overwritten, aliases, calls)
@@ -309,6 +311,10 @@ class LexicalBindings:
     imports: set[tuple[str, str]]
     calls: set[str | None]
 
+    def local_names(self, args: ast.arguments) -> set[str]:
+        parameters = {arg.arg for arg in ast.iter_child_nodes(args) if isinstance(arg, ast.arg)}
+        return (self.bound | parameters) - self.declared
+
 
 def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
     """Collect bindings and global declarations without entering nested namespaces."""
@@ -317,25 +323,34 @@ def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
     classes: list[ast.ClassDef] = []
     imports: set[tuple[str, str]] = set()
     calls: set[str | None] = set()
-    pending: list[ast.AST] = list(body)
+    pending: list[tuple[ast.AST, frozenset[str]]] = [(node, frozenset()) for node in body]
     while pending:
-        part = pending.pop()
+        part, hidden = pending.pop()
         if isinstance(part, ast.Global):
             declared.update(part.names)
         elif isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            pending.append(part.args)
+            pending.append((part.args, hidden))
             if not isinstance(part, ast.Lambda):
                 bound.add(part.name)
-                pending.extend(part.decorator_list)
+                pending.extend((node, hidden) for node in part.decorator_list)
                 if part.returns:
-                    pending.append(part.returns)
+                    pending.append((part.returns, hidden))
         elif isinstance(part, ast.ClassDef):
             classes.append(part)
             bound.add(part.name)
-            pending.extend([*part.decorator_list, *part.bases, *part.keywords])
-        elif isinstance(part, ast.comprehension):
-            # Only the iteration target is private. Assignment expressions bind outside.
-            pending.extend([part.iter, *part.ifs])
+            pending.extend((node, hidden) for node in [*part.decorator_list, *part.bases, *part.keywords])
+        elif isinstance(part, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # The first iterable runs outside the comprehension. Walrus targets still bind outside.
+            pending.append((part.generators[0].iter, hidden))
+            hidden = hidden.union(
+                name.id for gen in part.generators for name in ast.walk(gen.target) if isinstance(name, ast.Name)
+            )
+            for index, gen in enumerate(part.generators):
+                if index:
+                    pending.append((gen.iter, hidden))
+                pending.extend((condition, hidden) for condition in gen.ifs)
+            values = [part.key, part.value] if isinstance(part, ast.DictComp) else [part.elt]
+            pending.extend((value, hidden) for value in values)
         elif isinstance(part, (ast.Import, ast.ImportFrom)):
             for name, binding in suppression_imports(part):
                 bound.add(name)
@@ -345,12 +360,12 @@ def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
             bound.add(part.id)
         else:
             if isinstance(part, ast.Call):
-                calls.add(part.func.id if isinstance(part.func, ast.Name) else None)
+                calls.add(part.func.id if isinstance(part.func, ast.Name) and part.func.id not in hidden else None)
             if isinstance(part, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and part.name:
                 bound.add(part.name)
             if isinstance(part, ast.MatchMapping) and part.rest:
                 bound.add(part.rest)
-            pending.extend(ast.iter_child_nodes(part))
+            pending.extend((node, hidden) for node in ast.iter_child_nodes(part))
     return LexicalBindings(bound, declared, classes, imports, calls)
 
 
@@ -874,9 +889,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | No
     function_locals: set[str] = set()
     names = {name for name in inherited if "@" not in name}
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        bindings = lexical_bindings(scope.body)
-        function_locals = bindings.bound - bindings.declared
-        function_locals.update(arg.arg for arg in ast.iter_child_nodes(scope.args) if isinstance(arg, ast.arg))
+        function_locals = lexical_bindings(scope.body).local_names(scope.args)
         # A call can publish a global that was absent at its own entry.
         module = entry if entry is not None else names
         names.update({f"@module:{key}" for key in module if key.partition(".")[0] in function_locals})

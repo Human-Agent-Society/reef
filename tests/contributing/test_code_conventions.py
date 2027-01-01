@@ -1264,3 +1264,29 @@ def replace():
     source += f"{action}\ndisable()\nignore(Exception)\n"
     findings = policy.inspect_source(source, "reef/example.py")
     assert any(f.rule == "broad-except" for f in findings) == replace
+
+
+@pytest.mark.unit
+@given(kind=st.sampled_from(["local", "parameter", "nested", "global", "comprehension"]))
+def test_transitive_call_resolution_respects_lexical_shadowing(policy, kind):
+    body = {
+        "local": "enable = lambda: None\n    enable()",
+        "parameter": "enable()",
+        "nested": "def enable(): pass\n    enable()",
+        "global": "global enable\n    enable()",
+        "comprehension": "[enable() for enable in (lambda: None,)]",
+    }[kind]
+    source = f"""ignore = print
+def enable():
+    global ignore
+    from contextlib import suppress as ignore
+def configure({"enable" if kind == "parameter" else ""}):
+    {body}
+def run():
+    ignore(Exception)
+configure({"lambda: None" if kind == "parameter" else ""})
+run()
+ignore = print
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert any(f.rule == "broad-except" for f in findings) == (kind == "global")
