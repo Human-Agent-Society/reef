@@ -167,3 +167,19 @@ export default function(pi) {
     outcome, report = run_script(tmp_path, files, plan)
     assert outcome.exit_code == 1 and not report["passed"]
     assert any("BROKEN_EXTENSION" in error for error in report["errors"])
+
+
+def test_message_expectations_compare_literal_text(tmp_path: Path) -> None:
+    text = 'the "result"\nis C:\\work'
+    plan = trial_script(
+        {
+            "steps": [
+                {
+                    "prompt": text,
+                    "expect": {"messages_contains": [text], "messages_excludes": [json.dumps(text)[1:-1]]},
+                }
+            ]
+        }
+    )
+    outcome, report = run_script(tmp_path, {}, plan)
+    assert report["passed"], (report, outcome.stderr)

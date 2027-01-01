@@ -35,6 +35,16 @@ report.pi_version = manifest.version;
 const { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, ModelRuntime } =
   await import(pathToFileURL(join(packageRoot, "dist/index.js")).href);
 
+// Observe the strings in the provider request without JSON syntax or escapes.
+function messageText(message) {
+  const parts = Array.isArray(message.content) ? message.content : [message.content];
+  const texts = parts.map(part => typeof part === "string" ? part : part?.text);
+  for (const call of message.tool_calls ?? []) {
+    texts.push(call.function?.name, call.function?.arguments);
+  }
+  return texts.filter(value => typeof value === "string").join("\n");
+}
+
 const server = createServer(async (request, response) => {
   try {
     let body = "";
@@ -45,8 +55,9 @@ const server = createServer(async (request, response) => {
     requests.push({
       tools: (payload.tools ?? []).map(tool => tool.function.name),
       system: payload.messages.filter(message => ["system", "developer"].includes(message.role))
-        .map(message => typeof message.content === "string" ? message.content : JSON.stringify(message.content)).join("\n"),
-      messages: JSON.stringify(payload.messages.filter(message => !["system", "developer"].includes(message.role))),
+        .map(messageText).join("\n"),
+      messages: payload.messages.filter(message => !["system", "developer"].includes(message.role))
+        .map(messageText).join("\n"),
     });
     if (requests.length > 8) throw new Error("scripted prompt exceeded 8 model requests");
     const delta = call
