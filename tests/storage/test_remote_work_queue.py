@@ -10,6 +10,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.http.data import task_incarnation, task_response, utc_time
 from reef.core.http.resources import RESOURCES
@@ -1069,18 +1071,27 @@ def test_read_changes_falls_back_when_server_rejects_payload_field():
     ]
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("raw_error", "expected"),
-    [
-        ("", "no message"),
-        ("   \n\t", "no message"),
-        ("Stderr: None. ", "Stderr: None."),
-        ("bad\x00record", "bad\\x00record"),
-        ("caf\udce9", "caf\\udce9"),
-    ],
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(
+    st.lists(
+        st.one_of(st.characters(), st.sampled_from(["\x00", "\udce9", "\udfff", " ", "\n", "\t"])), max_size=32
+    ).map("".join)
 )
-def test_remote_work_queue_sanitizes_failure_text_before_sending(raw_error, expected):
+@example("")
+@example("   \n\t")
+@example("Stderr: None. ")
+@example("bad\x00record")
+@example("caf\udce9")
+def test_remote_failure_messages_round_trip_as_storage_safe_text_across_all_five_writes(raw_error):
+    def escape(char):
+        if char == "\0":
+            return r"\x00"
+        if 0xD800 <= ord(char) <= 0xDFFF:
+            return f"\\u{ord(char):04x}"
+        return char
+
+    expected = "".join(map(escape, raw_error.strip())) or "no message"
     sent: dict[str, dict[str, object]] = {}
     base = queued_item(1)
     leased = replace(
@@ -1104,9 +1115,16 @@ def test_remote_work_queue_sanitizes_failure_text_before_sending(raw_error, expe
         action = request.url.path.rsplit("/", 1)[-1]
         sent[action] = body
         if action in ("fail", "cancel", "failure-annotation"):
-            return httpx.Response(200, json=task_response(failed))
+            message = (
+                body["error"]["message"]
+                if action == "fail"
+                else body["reason"]
+                if action == "cancel"
+                else body["error"]
+            )
+            return httpx.Response(200, json=task_response(replace(failed, error=message)))
         if action == "release":
-            return httpx.Response(200, json=task_response(requeued))
+            return httpx.Response(200, json=task_response(replace(requeued, error=body["error"])))
         if action == "cancel-batch":
             return httpx.Response(200, json={"count": 1})
         raise AssertionError(f"unexpected {request.method} {request.url.path}")
@@ -1126,3 +1144,5 @@ def test_remote_work_queue_sanitizes_failure_text_before_sending(raw_error, expe
     assert sent["cancel"]["reason"] == expected
     assert sent["cancel-batch"]["reason"] == expected
     assert sent["failure-annotation"]["error"] == expected
+    assert set(sent) == {"fail", "release", "cancel", "cancel-batch", "failure-annotation"}
+    assert "\x00" not in expected and expected.encode().decode() == expected

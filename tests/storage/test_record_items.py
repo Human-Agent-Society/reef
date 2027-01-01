@@ -8,7 +8,7 @@ from dataclasses import asdict, replace
 from tempfile import TemporaryDirectory
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
@@ -382,65 +382,66 @@ def test_a_scenarios_records_and_its_trainers_never_read_its_evaluation_calls(it
     assert tuple(data.uses.record_watermarks("acme")) == ("math",)
 
 
-@pytest.mark.unit
-def test_trajectory_reads_use_constant_queries_and_skip_content_json(
+@pytest.mark.integration
+def test_trajectory_query_cost_stays_constant_as_repeated_retention_changes_both_paths(
     item_records, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import sqlalchemy.event
 
-    for turns in range(1, 7):
-        item_records.append(conversation(f"call-{turns}", turns))
+    chain = [f"call-{i}" for i in range(1, 7)]
+    for turns, name in enumerate(chain, start=1):
+        item_records.append(conversation(name, turns))
     statements: list[str] = []
 
     def capture(conn, cursor, statement, parameters, context, executemany):
         statements.append(statement)
 
+    def queries_for(name: str) -> int:
+        statements.clear()
+        assert item_records.trajectory("math", name) == tuple(chain[: chain.index(name) + 1])
+        assert not any("content_json" in sql for sql in statements)
+        return len(statements)
+
     engine = item_records.data.engine
     sqlalchemy.event.listen(engine, "before_cursor_execute", capture)
     try:
-        statements.clear()
         links = item_records.links("math", ["call-6"])
         assert links["call-6"].parent == "call-5"
         assert not any("content_json" in sql for sql in statements)
 
+        single = queries_for("call-2")
+        assert queries_for("call-6") == single
         statements.clear()
-        one = item_records.trajectory("math", "call-2")
-        one_count = len(statements)
-        assert one == ("call-1", "call-2")
-        assert not any("content_json" in sql for sql in statements)
-
-        statements.clear()
-        deep = item_records.trajectory("math", "call-6")
-        assert deep == ("call-1", "call-2", "call-3", "call-4", "call-5", "call-6")
-        assert len(statements) == one_count
-        assert not any("content_json" in sql for sql in statements)
-
-        statements.clear()
-        batched = item_records.trajectories("math", ["call-3", "call-6", "missing"])
-        assert batched == {
-            "call-3": ("call-1", "call-2", "call-3"),
-            "call-6": ("call-1", "call-2", "call-3", "call-4", "call-5", "call-6"),
+        assert item_records.trajectories("math", ["call-3", "call-6", "missing"]) == {
+            "call-3": tuple(chain[:3]),
+            "call-6": tuple(chain),
         }
-        assert len(statements) == one_count
+        assert len(statements) == single
+        assert not any("content_json" in sql for sql in statements)
 
-        # An ancestor that retention removed is left out, and its lookup takes no query of its own.
+        # Force one ID per query. Losing an ancestor must not add a query per remaining link.
         monkeypatch.setattr(reads, "batches", lambda values: batches(values, 1))
-        assert item_records.data.delete(item_records.owner, "math/call-3")
-        statements.clear()
-        assert item_records.trajectory("math", "call-2") == ("call-1", "call-2")
-        short_count = len(statements)
-        statements.clear()
-        assert item_records.trajectory("math", "call-6") == ("call-1", "call-2", "call-4", "call-5", "call-6")
-        assert len(statements) == short_count
+        for removed in ("call-3", "call-5", "call-1"):
+            assert item_records.data.delete(item_records.owner, f"math/{removed}")
+            chain.remove(removed)
+            assert item_records.trajectory("math", removed) == ()
+            assert queries_for("call-2") == queries_for("call-4") == queries_for("call-6")
+            statements.clear()
+            assert item_records.trajectories("math", [removed, "call-6", removed, "call-4"]) == {
+                "call-4": tuple(chain[: chain.index("call-4") + 1]),
+                "call-6": tuple(chain),
+            }
+            assert not any("content_json" in sql for sql in statements)
     finally:
         sqlalchemy.event.remove(engine, "before_cursor_execute", capture)
 
 
 # Fixes: aa1f37cdf
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=15, deadline=None)
 @given(st.integers(1, 6), st.lists(st.integers(0, 20), min_size=1, max_size=40))
-def test_replay_pages_unique_ids_and_returns_the_retained_records(page, ids):
+@example(2, [1, 2, 4, 1, 8, 13, 2, 3])
+def test_replay_pages_unique_ids_again_after_retention_without_returning_deleted_records(page, ids):
     from pathlib import Path
     from unittest.mock import Mock
 
@@ -459,7 +460,16 @@ def test_replay_pages_unique_ids_and_returns_the_retained_records(page, ids):
         read = Mock(wraps=data.read_many)
         patch.setattr(data, "read_many", read)
         patch.setattr(record_items, "RECORD_PAGE_SIZE", page)
-        assert records.read_many("math", wanted) == expected
-        batches = [call.args[1] for call in read.call_args_list]
-        assert all(0 < len(batch) <= page for batch in batches)
-        assert [item for batch in batches for item in batch] == [f"math/{name}" for name in dict.fromkeys(wanted)]
+
+        def replay(names, kept):
+            read.reset_mock()
+            assert records.read_many("math", names) == kept
+            pages = [call.args[1] for call in read.call_args_list]
+            assert all(0 < len(batch) <= page for batch in pages)
+            assert [item for batch in pages for item in batch] == [f"math/{name}" for name in dict.fromkeys(names)]
+
+        replay(wanted, expected)
+        for name in list(expected)[::2]:
+            assert data.delete("acme", f"math/{name}")
+            del expected[name]
+        replay(list(reversed(wanted)), expected)

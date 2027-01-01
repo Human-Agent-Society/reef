@@ -28,13 +28,14 @@ def make_log_record(message: str) -> logging.LogRecord:
 
 
 # Fixes: b0df9901e, 21dfa16f4, 4d7e48e4d
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=32, deadline=None)
 @example("\n exhausted\r\n")
 @example("   ")
 @example("\0")
 @given(st.text(max_size=64))
-def test_refusals_release_the_claim_and_leave_the_item_readable(reason):
+@example("bad\udce9")
+def test_failed_and_deferred_claims_release_their_leases_and_only_reenter_on_retry_or_deadline(reason):
     now = 100.0
     with closing(SQLiteCoordinationDatabase(None)) as db, patch.object(db, "current_time", return_value=now):
         queue = SQLWorkQueue(db, max_attempts={"jobs": 1})
@@ -56,14 +57,25 @@ def test_refusals_release_the_claim_and_leave_the_item_readable(reason):
             else:
                 assert row.error == failure_text(reason, default="the work item failed")
                 assert row.state == "failed" and row.deferred_attempt_count == 0
+        assert queue.take("jobs", "other", ["job"], now=now) is None
+        queue.retry("jobs", "fail", now=now)
+        retry = queue.take("jobs", "other", ["job"], now=now)
+        assert retry.id == "fail"
+        queue.finish("jobs", retry.id, "other", {}, now=now)
+        deadline = now + worker.first_deferral_seconds
+        assert queue.take("jobs", "other", ["job"], now=deadline - 0.01) is None
+        resumed = queue.take("jobs", "other", ["job"], now=deadline)
+        assert resumed.id == "defer" and resumed.worker_id == "other"
+        queue.finish("jobs", resumed.id, "other", {}, now=deadline)
+        assert queue.take("jobs", "w", ["job"], now=deadline) is None
 
 
 # Fixes: c41055275
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.integers(0, MAX_LOG_LINES + 1), st.integers(0, 50), st.booleans())
 @example(MAX_LOG_LINES - 1, 2, True)
 @example(MAX_LOG_LINES, 1, False)
-def test_rebase_preserves_every_line_that_fits_and_marks_truncation_once(start, size, prior_marker):
+def test_rebasing_split_batches_and_a_single_batch_keeps_the_same_lines_and_cut_timestamp(start, size, prior_marker):
     original = [WorkLogLine(i, float(i), "INFO", "test", str(i)) for i in range(size)]
     lines = [*original, work_logs.cut_marker_line(100.0)] if prior_marker else original
     result, cursor = work_logs.rebase_log_lines(lines, start)
@@ -75,16 +87,27 @@ def test_rebase_preserves_every_line_that_fits_and_marks_truncation_once(start, 
         assert result[-1] == work_logs.cut_marker_line(original[len(kept)].at)
     else:
         assert result == kept
+    split = size // 2
+    prefix, next_index = work_logs.rebase_log_lines(lines[:split], start)
+    suffix, end = work_logs.rebase_log_lines(lines[split:], next_index)
+    assert (prefix + suffix, end) == (result, cursor)
 
 
 # Fixes: c41055275
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.integers(0, work_logs.MAX_FLUSH_RETRIES + 2), st.booleans())
-def test_flush_drops_permanent_failures_and_bounds_transient_retries(failures, permanent):
+def test_forced_flush_retry_budget_resets_and_the_next_batch_does_not_duplicate_stored_lines(failures, permanent):
     queue = Mock(unavailable_errors=(TimeoutError,))
     error = ValueError() if permanent else TimeoutError()
-    queue.logs.append.side_effect = [error] * failures + [None]
-    queue.logs.read.return_value = []
+    stored = []
+
+    def append(*args, **kwargs):
+        if queue.logs.append.call_count <= failures:
+            raise error
+        stored.extend(args[3])
+
+    queue.logs.append.side_effect = append
+    queue.logs.read.side_effect = lambda *args, after, limit: stored[after + 1 : after + 1 + limit]
     item = WorkItem("jobs", "j", "s", "job", {}, attempt_count=1)
     with patch.object(work_logs, "FLUSHER"):
         log = work_logs.AttemptLog(queue, item)
@@ -96,8 +119,13 @@ def test_flush_drops_permanent_failures_and_bounds_transient_retries(failures, p
         assert log.retry_count == 0 and log.next_flush_at is None and not log.pending
         assert log.needs_resync == (failures >= limit)
         assert log.count == int(failures < limit)
-        queue.logs.append.side_effect = None
+        kept = failures < limit
+        failures = 0
         log.add(make_log_record("b"))
         log.flush(force=True)
         batch = queue.logs.append.call_args.args[3]
-        assert [(row.number, row.message) for row in batch] == [(int(failures < limit), "b")]
+        assert [(row.number, row.message) for row in batch] == [(int(kept), "b")]
+        log.add(make_log_record("c"))
+        log.flush(force=True)
+        expected = ["a", "b", "c"] if kept else ["b", "c"]
+        assert [(line.number, line.message) for line in stored] == list(enumerate(expected))

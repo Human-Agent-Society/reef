@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import Counter
+from contextlib import closing, nullcontext
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import SERVING_QUEUE
@@ -16,8 +20,6 @@ from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.served_models import SQLServedModels
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from tests.support.serving import serve_payload, take_inference_owner
-
-pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
@@ -33,9 +35,13 @@ def work(item_id: str, queue_name: str = "jobs", **fields) -> NewWork:
     return NewWork(queue_name, item_id, "scenario", "kind", {}, **fields)
 
 
-def test_each_stored_change_that_can_give_a_queue_an_item_is_announced_for_that_queue(queue) -> None:
+@pytest.mark.integration
+def test_conflicting_append_is_silent_then_committed_serial_transitions_only_wake_their_queue(queue) -> None:
     assert queue.announcements("jobs") == 0
     queue.append(work("a", serial_key="serial"))
+    with pytest.raises(ReefError):
+        queue.append(NewWork("jobs", "a", "scenario", "kind", {"other": "payload"}))
+    assert queue.announcements("jobs") == 1
     queue.append_many((work("b", serial_key="serial"), work("c", "other")))
     assert (queue.announcements("jobs"), queue.announcements("other")) == (2, 1)
     queue.request("jobs", "scenario", "kind", "requests", {})
@@ -66,30 +72,48 @@ def test_each_stored_change_that_can_give_a_queue_an_item_is_announced_for_that_
     assert queue.announcements("jobs") == 8
     assert queue.cancel_items("other", ["c"], "cancelled") == 1
     assert queue.announcements("other") == 2
+    assert queue.announcements("jobs") == 8
+    assert queue.read("jobs", "a").state == "finished"
+    assert queue.read("jobs", "b").cancelled and queue.read("other", "c").cancelled
 
 
-def test_a_change_that_is_not_stored_is_not_announced(queue) -> None:
-    queue.append(work("a"))
-    with pytest.raises(ReefError):
-        queue.append(NewWork("jobs", "a", "scenario", "kind", {"other": "payload"}))
-    assert queue.announcements("jobs") == 1
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(
+    st.lists(
+        st.tuples(st.booleans(), st.lists(st.sampled_from(("jobs", "other")), min_size=1, max_size=4)),
+        min_size=1,
+        max_size=6,
+    )
+)
+@example([(True, ["jobs", "other"]), (False, ["jobs"]), (True, ["other", "other"])])
+def test_transactions_announce_once_per_changed_queue_only_after_commit(history: list[tuple[bool, list[str]]]) -> None:
+    with closing(SQLiteCoordinationDatabase(None)) as db:
+        queue = SQLWorkQueue(db)
+        expected: Counter[str] = Counter()
+
+        def observed():
+            return {name: queue.announcements(name) for name in ("jobs", "other")}
+
+        for index, (commit, names) in enumerate(history):
+            before = observed()
+            items = [work(f"{index}-{n}", name) for n, name in enumerate(names)]
+            outcome = nullcontext() if commit else pytest.raises(RuntimeError, match="undone")
+            with outcome, queue.transaction() as bound:
+                for item in items:
+                    bound.append(item)
+                    assert observed() == before
+                if not commit:
+                    raise RuntimeError("undone")
+            if commit:
+                expected.update(set(names))
+            assert observed() == {name: expected[name] for name in ("jobs", "other")}
+            for item in items:
+                assert (queue.read(item.queue, item.id) is not None) == commit
 
 
-def test_a_transaction_announces_its_changes_when_it_is_stored(queue) -> None:
-    with queue.transaction() as bound:
-        bound.append(work("a"))
-        bound.append(work("b", "other"))
-        assert (queue.announcements("jobs"), queue.announcements("other")) == (0, 0), "nothing is stored yet"
-    assert (queue.announcements("jobs"), queue.announcements("other")) == (1, 1)
-
-    with pytest.raises(RuntimeError, match="undone"), queue.transaction() as bound:
-        bound.append(work("c"))
-        raise RuntimeError("undone")
-    assert queue.read("jobs", "c") is None
-    assert queue.announcements("jobs") == 1
-
-
-def test_the_serving_requests_announce_their_changes_of_the_serving_queue(queue) -> None:
+@pytest.mark.integration
+def test_serving_recovery_and_rollback_preserve_the_owner_and_announce_only_the_next_committed_request(queue) -> None:
     lease = SQLControlLease(queue.database)
     control = lease.acquire("control")
     assert control is not None
@@ -107,14 +131,26 @@ def test_the_serving_requests_announce_their_changes_of_the_serving_queue(queue)
     serving.recover_completed(owner, "worker", stop_delay_seconds=0, kept=(route,))
     assert queue.announcements(SERVING_QUEUE) == 3
 
+    with pytest.raises(RuntimeError, match="rollback"), queue.transaction() as bound:
+        pending = SQLServedModels(bound, SQLControlLease(bound.database))
+        pending.request("other", serve_payload("lost"), control_lease_number=control.number)
+        raise RuntimeError("rollback")
+    assert queue.announcements(SERVING_QUEUE) == 3
+    recovered = queue.take(SERVING_QUEUE, "worker", ["serve"])
+    assert recovered is not None and recovered.scenario == "demo" and recovered.metadata["recovery"]
+    assert queue.take(SERVING_QUEUE, "worker", ["serve"]) is None
     with queue.transaction() as bound:
         bound_serving = SQLServedModels(bound, SQLControlLease(bound.database))
         bound_serving.request("other", serve_payload("b"), control_lease_number=control.number)
         assert queue.announcements(SERVING_QUEUE) == 3, "nothing is stored yet"
     assert queue.announcements(SERVING_QUEUE) == 4
+    next_item = queue.take(SERVING_QUEUE, "worker", ["serve"])
+    assert next_item is not None and next_item.scenario == "other"
+    assert queue.announcements("jobs") == 0
 
 
-def test_a_wait_for_work_ends_at_an_announcement_of_its_queue_and_at_its_time_limit(queue) -> None:
+@pytest.mark.integration
+def test_waiters_ignore_uncommitted_changes_rollback_and_other_queues_but_observe_a_commit(queue) -> None:
     seen = queue.announcements("jobs")
     started = time.monotonic()
     queue.wait_for_work("jobs", seen, 0.05)
@@ -128,7 +164,13 @@ def test_a_wait_for_work_ends_at_an_announcement_of_its_queue_and_at_its_time_li
 
     waiting = threading.Thread(target=queue.wait_for_work, args=("jobs", seen, 60.0))
     waiting.start()
-    queue.append(work("a"))
+    with pytest.raises(RuntimeError), queue.transaction() as bound:
+        bound.append(work("aborted"))
+        raise RuntimeError
+    assert queue.announcements("jobs") == seen
+    with queue.transaction() as bound:
+        bound.append(work("a"))
+        assert waiting.is_alive()
     waiting.join(timeout=5.0)
     assert not waiting.is_alive()
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -14,7 +14,7 @@ from time import monotonic
 from types import SimpleNamespace
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from sqlalchemy import create_engine, event
 from sqlalchemy.exc import OperationalError
@@ -131,23 +131,6 @@ class SwitchReplies:
         return SwitchCursor((reply,))
 
 
-@pytest.mark.unit
-def test_a_storage_opens_a_scenario_again_without_the_write_lock(tmp_path):
-    """The first open of a scenario makes its tables and its generation in write transactions. A later open by the
-    same storage only reads them, so it does not wait for a writer of the scenario's database or of the data store."""
-    storage = SQLiteScenarioStorage(tmp_path)
-    try:
-        storage.open("math").close()
-        for database in (storage.state_paths("math")[0], tmp_path / "data" / "data-store.sqlite3"):
-            with closing(sqlite3.connect(database, timeout=0)) as writer:
-                writer.execute("BEGIN IMMEDIATE")
-                started = monotonic()
-                storage.open("math").close()
-                assert monotonic() - started < 25
-    finally:
-        storage.close()
-
-
 def read_settings(storage: SQLiteScenarioStorage) -> None:
     storage.read_settings("math")
 
@@ -156,14 +139,20 @@ def open_session(storage: SQLiteScenarioStorage) -> None:
     storage.open("math").close()
 
 
-@pytest.fixture
-def storages(tmp_path: Path) -> Iterator[tuple[SQLiteScenarioStorage, SQLiteScenarioStorage]]:
+@contextmanager
+def services(tmp_path: Path) -> Iterator[tuple[SQLiteScenarioStorage, SQLiteScenarioStorage]]:
     """Two storages of one directory, as of two services. Both opened the scenario "math", whose owner is "acme"."""
     with closing(SQLiteScenarioStorage(tmp_path)) as first, closing(SQLiteScenarioStorage(tmp_path)) as second:
         first.write_settings("math", ScenarioSettings(owner="acme"))
         for storage in (first, second):
             open_session(storage)
         yield first, second
+
+
+@pytest.fixture
+def storages(tmp_path: Path) -> Iterator[tuple[SQLiteScenarioStorage, SQLiteScenarioStorage]]:
+    with services(tmp_path) as pair:
+        yield pair
 
 
 @contextmanager
@@ -173,69 +162,82 @@ def changed_by_another(storage: SQLiteScenarioStorage) -> Iterator[sqlite3.Conne
         yield connection
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("call", [read_settings, open_session])
-def test_an_open_of_a_current_database_waits_for_no_writer(tmp_path: Path, call) -> None:
+def test_new_and_warm_services_read_the_current_generation_during_writes_to_both_stores(tmp_path: Path, call) -> None:
     with closing(SQLiteScenarioStorage(tmp_path)) as writer, closing(SQLiteScenarioStorage(tmp_path)) as storage:
         writer.write_settings("math", ScenarioSettings(owner="acme"))
         # Another service makes the generation of the records.
         open_session(writer)
-        with closing(sqlite3.connect(writer.state_paths("math")[0], timeout=0)) as held:
-            held.execute("BEGIN IMMEDIATE")
+        paths = (writer.state_paths("math")[0], tmp_path / "data" / "data-store.sqlite3")
+        with (
+            closing(sqlite3.connect(paths[0], timeout=0)) as state,
+            closing(sqlite3.connect(paths[1], timeout=0)) as data,
+        ):
+            for connection in (state, data):
+                connection.execute("BEGIN IMMEDIATE")
             started = monotonic()
-            # Also the first open of a storage.
             call(storage)
+            for reader in (writer, storage):
+                assert reader.read_settings("math") == ScenarioSettings(owner="acme")
+                open_session(reader)
+            assert state.in_transaction and data.in_transaction
             assert monotonic() - started < 25
+        writer.write_settings("math", ScenarioSettings(owner="updated"))
+        assert storage.read_settings("math") == ScenarioSettings(owner="updated")
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("call", [read_settings, open_session])
-def test_a_database_that_a_later_reef_upgraded_meanwhile_is_refused(storages, call) -> None:
-    first, second = storages
-    with changed_by_another(first) as connection:
-        connection.execute("UPDATE schema_version SET version = 999")
-    for storage in (first, second):
-        with pytest.raises(ReefError, match="a later Reef wrote them"):
-            call(storage)
-    with changed_by_another(first) as connection:
-        assert connection.execute("SELECT version FROM schema_version").fetchall() == [(999,)]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("call", [read_settings, open_session])
-@pytest.mark.parametrize("version", [SCENARIO_FIRST_VERSION, SCENARIO_FIRST_VERSION + 1])
-def test_an_older_database_that_replaces_the_file_is_upgraded(storages, call, version: int) -> None:
-    storage, _ = storages
-    config = {"records": {"window": 2}}
-    with changed_by_another(storage) as connection:
-        # An earlier Reef stored a samples config, which is no setting any more. The last step moves the older sandbox key.
-        name = "record2sample_config" if version == SCENARIO_FIRST_VERSION else "samples_config"
-        connection.execute("INSERT INTO scenario_setting VALUES (?, ?)", (name, json.dumps(config)))
-        connection.execute(
-            "INSERT INTO scenario_setting VALUES (?, ?)", ("artifact_evaluation", '{"environment": "e2b"}')
-        )
-        if version == SCENARIO_FIRST_VERSION:
-            connection.execute("DROP TABLE schema_version")
-        else:
-            connection.execute("UPDATE schema_version SET version = ?", (version,))
-    call(storage)
-    with changed_by_another(storage) as connection:
-        assert connection.execute("SELECT version FROM schema_version").fetchall() == [
-            (SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS),)
-        ]
-    settings = storage.read_settings("math")
-    assert settings == ScenarioSettings(owner="acme", artifact_evaluation={"sandbox": "e2b"})
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("call", [read_settings, open_session])
-def test_an_open_makes_a_table_that_came_without_a_new_version(storages, call) -> None:
-    storage, _ = storages
-    with changed_by_another(storage) as connection:
-        connection.execute("DROP TABLE artifact_evaluation_model")
-    call(storage)
-    with changed_by_another(storage) as connection:
-        assert connection.execute("SELECT count(*) FROM artifact_evaluation_model").fetchone() == (0,)
+@pytest.mark.property
+@settings(deadline=None, max_examples=8)
+@given(
+    st.sampled_from([read_settings, open_session]),
+    st.sampled_from([SCENARIO_FIRST_VERSION, SCENARIO_FIRST_VERSION + 1]),
+    st.booleans(),
+)
+def test_both_services_reject_future_versions_then_migrate_and_repair_the_replacement(
+    call: Callable[[SQLiteScenarioStorage], None], version: int, warm: bool
+) -> None:
+    with TemporaryDirectory() as folder, services(Path(folder)) as pair:
+        first, second = pair
+        if warm:
+            for storage in pair:
+                assert storage.read_settings("math") == ScenarioSettings(owner="acme")
+        with changed_by_another(first) as connection:
+            connection.execute("UPDATE schema_version SET version = 999")
+        for storage in (first, second):
+            with pytest.raises(ReefError, match="a later Reef wrote them"):
+                call(storage)
+        with changed_by_another(first) as connection:
+            assert connection.execute("SELECT version FROM schema_version").fetchall() == [(999,)]
+        storage = first
+        config = {"records": {"window": 2}}
+        with changed_by_another(storage) as connection:
+            # An earlier Reef stored a samples config, which is no setting any more. The last step moves the older sandbox key.
+            name = "record2sample_config" if version == SCENARIO_FIRST_VERSION else "samples_config"
+            connection.execute("INSERT INTO scenario_setting VALUES (?, ?)", (name, json.dumps(config)))
+            connection.execute(
+                "INSERT INTO scenario_setting VALUES (?, ?)", ("artifact_evaluation", '{"environment": "e2b"}')
+            )
+            if version == SCENARIO_FIRST_VERSION:
+                connection.execute("DROP TABLE schema_version")
+            else:
+                connection.execute("UPDATE schema_version SET version = ?", (version,))
+        call(storage)
+        with changed_by_another(storage) as connection:
+            assert connection.execute("SELECT version FROM schema_version").fetchall() == [
+                (SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS),)
+            ]
+        settings = storage.read_settings("math")
+        assert settings == ScenarioSettings(owner="acme", artifact_evaluation={"sandbox": "e2b"})
+        assert second.read_settings("math") == settings
+        # Drop the unversioned table twice so both the cold and the refreshed settings cache see the repair.
+        for repair in (call, read_settings):
+            with changed_by_another(second) as connection:
+                connection.execute("DROP TABLE artifact_evaluation_model")
+            repair(first)
+            with changed_by_another(first) as connection:
+                assert connection.execute("SELECT count(*) FROM artifact_evaluation_model").fetchone() == (0,)
+            assert first.read_settings("math") == second.read_settings("math") == settings
 
 
 @pytest.mark.integration
@@ -262,33 +264,15 @@ def test_a_read_of_settings_that_no_one_changed_runs_no_statement_and_a_change_i
     assert statements == []
 
 
-@pytest.mark.unit
-def test_a_storage_that_read_the_settings_makes_a_table_that_another_removed_after(storages) -> None:
-    storage, _ = storages
-    assert storage.read_settings("math").owner == "acme"
-    with changed_by_another(storage) as connection:
-        connection.execute("DROP TABLE artifact_evaluation_model")
-    assert storage.read_settings("math").owner == "acme"
-    with changed_by_another(storage) as connection:
-        assert connection.execute("SELECT count(*) FROM artifact_evaluation_model").fetchone() == (0,)
-
-
-@pytest.mark.unit
-def test_the_settings_of_a_scenario_that_another_service_deleted_make_no_database(storages) -> None:
-    first, second = storages
-    first.archive("math")
-    assert second.read_settings("math") == ScenarioSettings()
-    assert not any(path.exists() for path in second.state_paths("math"))
-
-
-@pytest.mark.unit
-def test_read_settings_creates_no_database_when_file_is_archived_after_exists_check(
+@pytest.mark.integration
+def test_archive_during_a_settings_lookup_invalidates_both_services_without_recreating_the_file(
     storages, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     first, second = storages
     real_exists = Path.exists
     archived = False
     target = second.state_paths("math")[0]
+    assert second.read_settings("math") == ScenarioSettings(owner="acme")
 
     def exists_then_archive(self: Path) -> bool:
         nonlocal archived
@@ -302,6 +286,9 @@ def test_read_settings_creates_no_database_when_file_is_archived_after_exists_ch
     assert second.read_settings("math") == ScenarioSettings()
     assert archived
     assert not any(path.exists() for path in second.state_paths("math"))
+    assert first.read_settings("math") == second.read_settings("math") == ScenarioSettings()
+    assert not first.settings_databases and not second.settings_databases
+    assert not any(path.exists() for path in first.state_paths("math"))
 
 
 @pytest.mark.integration
@@ -313,45 +300,38 @@ def test_sqlite_scenario_database_refuses_create_false_for_in_memory_database(da
         SQLiteScenarioDatabase(database, create=False)
 
 
-@pytest.mark.unit
-def test_read_settings_handles_operational_error_when_database_is_removed_during_read(
+@pytest.mark.integration
+def test_locked_then_unlinked_settings_recover_only_after_the_new_file_is_initialized(
     storages, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _, second = storages
+    first, second = storages
+
+    def fail_read(self: SQLiteScenarioDatabase) -> ScenarioSettings:
+        raise OperationalError("SELECT 1", {}, Exception("database is locked"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SQLiteScenarioDatabase, "read_settings", fail_read)
+        with pytest.raises(OperationalError, match="database is locked"):
+            first.read_settings("math")
+    assert first.read_settings("math") == ScenarioSettings(owner="acme")
 
     def remove_then_fail(self: SQLiteScenarioDatabase) -> ScenarioSettings:
         for path in second.state_paths("math"):
             path.unlink(missing_ok=True)
         raise OperationalError("SELECT 1", {}, Exception("disk I/O error"))
 
-    monkeypatch.setattr(SQLiteScenarioDatabase, "read_settings", remove_then_fail)
-    assert second.read_settings("math") == ScenarioSettings()
+    with monkeypatch.context() as patch:
+        patch.setattr(SQLiteScenarioDatabase, "read_settings", remove_then_fail)
+        assert second.read_settings("math") == ScenarioSettings()
     assert not any(path.exists() for path in second.state_paths("math"))
-
-
-@pytest.mark.unit
-def test_read_settings_reraises_operational_error_when_database_still_exists(
-    storages, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    storage, _ = storages
-
-    def fail_read(self: SQLiteScenarioDatabase) -> ScenarioSettings:
-        raise OperationalError("SELECT 1", {}, Exception("database is locked"))
-
-    monkeypatch.setattr(SQLiteScenarioDatabase, "read_settings", fail_read)
-    with pytest.raises(OperationalError, match="database is locked"):
-        storage.read_settings("math")
-
-
-@pytest.mark.unit
-def test_a_read_of_the_settings_makes_the_tables_of_a_new_file(storages) -> None:
-    storage, _ = storages
-    for file in storage.state_paths("math"):
-        file.unlink(missing_ok=True)
+    assert first.read_settings("math") == ScenarioSettings()
+    storage = first
     storage.state_paths("math")[0].touch()
     assert storage.read_settings("math") == ScenarioSettings()
     with changed_by_another(storage) as connection:
         assert connection.execute("SELECT count(*) FROM scenario_commit").fetchone() == (0,)
+    second.write_settings("math", ScenarioSettings(owner="recreated"))
+    assert first.read_settings("math") == ScenarioSettings(owner="recreated")
 
 
 def test_a_storage_makes_the_tables_again_when_the_database_file_is_new(tmp_path):
@@ -390,8 +370,8 @@ def test_a_switch_that_never_lands_names_the_database_and_the_wait(reply: str, r
         sql_setup.enable_wal(SwitchReplies(reply), "records.sqlite3", timeout_seconds=0.01, retry_seconds=0.001)
 
 
-@pytest.mark.unit
-def test_concurrent_openers_all_upgrade_a_rollback_mode_database(
+@pytest.mark.integration
+def test_concurrent_openers_preserve_existing_rows_through_wal_upgrade_and_unversioned_index_repair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     database = tmp_path / "records.sqlite3"
@@ -402,6 +382,7 @@ def test_concurrent_openers_all_upgrade_a_rollback_mode_database(
 
     with closing(sqlite3.connect(database, check_same_thread=False)) as holder:
         holder.execute("CREATE TABLE old_table (value TEXT)")
+        holder.execute("INSERT INTO old_table VALUES ('preserved')")
         holder.commit()
         # A real write transaction prevents the switch until both openers have tried.
         holder.execute("BEGIN IMMEDIATE")
@@ -416,18 +397,12 @@ def test_concurrent_openers_all_upgrade_a_rollback_mode_database(
             assert tuple(executor.map(open_store, range(2))) == (ScenarioSettings(),) * 2
     with closing(sqlite3.connect(database)) as reopened:
         assert reopened.execute("PRAGMA journal_mode").fetchone() == ("wal",)
-
-
-@pytest.mark.unit
-def test_an_open_adds_the_evaluation_indexes_without_a_new_version(tmp_path: Path) -> None:
     expected = {
         "artifact_evaluation_created_seq",
         "artifact_evaluation_state_created_seq",
         "artifact_evaluation_start_pending",
     }
-    path = tmp_path / "scenario.sqlite3"
-    with SQLiteScenarioDatabase(path):
-        pass
+    path = database
     with closing(sqlite3.connect(path)) as connection:
         names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
         assert expected <= names
@@ -437,12 +412,13 @@ def test_an_open_adds_the_evaluation_indexes_without_a_new_version(tmp_path: Pat
         connection.commit()
         (version,) = connection.execute("SELECT version FROM schema_version").fetchone()
 
-    with SQLiteScenarioDatabase(path):
-        pass
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert tuple(executor.map(open_store, range(2))) == (ScenarioSettings(),) * 2
     with closing(sqlite3.connect(path)) as connection:
         names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
         # The version stays, so the earlier Reef still opens the database.
         assert connection.execute("SELECT version FROM schema_version").fetchone() == (version,)
+        assert connection.execute("SELECT value FROM old_table").fetchall() == [("preserved",)]
     assert expected <= names
     assert version == SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS)
 
@@ -469,10 +445,7 @@ def test_repeated_read_settings_reuses_cached_database(tmp_path: Path, monkeypat
         assert storage.read_settings("math") == ScenarioSettings(owner="acme")
 
 
-@pytest.mark.unit
-def test_cached_settings_database_evicts_on_archive_unlink_recreation_and_newer_schema(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def observe_settings_closes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     closed_paths: list[str] = []
     real_close = SQLiteScenarioDatabase.close
 
@@ -481,16 +454,27 @@ def test_cached_settings_database_evicts_on_archive_unlink_recreation_and_newer_
         real_close(self)
 
     monkeypatch.setattr(SQLiteScenarioDatabase, "close", record_close)
+    return closed_paths
+
+
+@pytest.mark.integration
+def test_cached_handles_do_not_follow_archived_removed_or_incompatible_scenario_generations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed_paths = observe_settings_closes(monkeypatch)
     with closing(SQLiteScenarioStorage(tmp_path)) as first, closing(SQLiteScenarioStorage(tmp_path)) as second:
         first.write_settings("math", ScenarioSettings(owner="acme"))
         assert first.read_settings("math") == ScenarioSettings(owner="acme")
         math_path = first.state_paths("math")[0]
+        assert second.read_settings("math") == ScenarioSettings(owner="acme")
         first.archive("math")
         assert str(math_path) in closed_paths
         assert first.settings_databases == {}
         assert first.read_settings("math") == ScenarioSettings()
         assert not any(path.exists() for path in first.state_paths("math"))
 
+        assert second.read_settings("math") == ScenarioSettings() and not second.settings_databases
+        assert not any(path.exists() for path in second.state_paths("math"))
         first.write_settings("code", ScenarioSettings(owner="old"))
         assert first.read_settings("code") == ScenarioSettings(owner="old")
         code_path = first.state_paths("code")[0]
@@ -511,42 +495,38 @@ def test_cached_settings_database_evicts_on_archive_unlink_recreation_and_newer_
             first.read_settings("code")
         assert str(code_path) in closed_paths
         assert first.settings_databases == {}
+        with closing(sqlite3.connect(code_path)) as connection, connection:
+            connection.execute(
+                "UPDATE schema_version SET version = ?", (SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS),)
+            )
+        assert first.read_settings("code") == second.read_settings("code") == ScenarioSettings(owner="new")
 
 
-@pytest.mark.unit
-def test_cached_settings_database_lru_eviction_and_close_closes_all(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(sqlite_module, "MAX_CACHED_SETTINGS_DATABASES", 2)
-    closed_paths: list[str] = []
-    real_close = SQLiteScenarioDatabase.close
-
-    def record_close(self: SQLiteScenarioDatabase) -> None:
-        closed_paths.append(self.database)
-        real_close(self)
-
-    monkeypatch.setattr(SQLiteScenarioDatabase, "close", record_close)
-    storage = SQLiteScenarioStorage(tmp_path)
-    try:
-        storage.write_settings("alpha", ScenarioSettings(owner="a"))
-        storage.write_settings("beta", ScenarioSettings(owner="b"))
-        storage.write_settings("gamma", ScenarioSettings(owner="c"))
-        alpha_path = str(storage.state_paths("alpha")[0])
-        beta_path = str(storage.state_paths("beta")[0])
-        gamma_path = str(storage.state_paths("gamma")[0])
-        assert storage.settings_databases == {}
-        closed_paths.clear()
-
-        assert storage.read_settings("alpha") == ScenarioSettings(owner="a")
-        assert storage.read_settings("beta") == ScenarioSettings(owner="b")
-        assert closed_paths == []
-
-        # Refresh alpha so beta becomes least recently used.
-        assert storage.read_settings("alpha") == ScenarioSettings(owner="a")
-        assert storage.read_settings("gamma") == ScenarioSettings(owner="c")
-        assert closed_paths == [beta_path]
-        assert len(storage.settings_databases) == 2
-    finally:
-        storage.close()
-    assert storage.settings_databases == {}
-    assert set(closed_paths[1:]) == {alpha_path, gamma_path}
+@pytest.mark.property
+@settings(max_examples=8, deadline=None)
+@given(st.integers(1, 3), st.lists(st.sampled_from(["alpha", "beta", "gamma"]), min_size=1, max_size=12))
+@example(2, ["alpha", "beta", "alpha", "gamma"])
+def test_settings_cache_evicts_in_access_order_and_closes_every_live_handle_once(limit: int, reads: list[str]) -> None:
+    with TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sqlite_module, "MAX_CACHED_SETTINGS_DATABASES", limit)
+        closed_paths = observe_settings_closes(patch)
+        settings = {name: ScenarioSettings(owner=name[0]) for name in ("alpha", "beta", "gamma")}
+        active: list[str] = []
+        evicted: list[str] = []
+        with closing(SQLiteScenarioStorage(Path(folder))) as storage:
+            paths = {name: str(storage.state_paths(name)[0]) for name in settings}
+            for name, expected in settings.items():
+                storage.write_settings(name, expected)
+            assert not storage.settings_databases
+            closed_paths.clear()
+            for name in reads:
+                assert storage.read_settings(name) == settings[name]
+                if name in active:
+                    active.remove(name)
+                active.append(name)
+                if len(active) > limit:
+                    evicted.append(paths[active.pop(0)])
+                assert closed_paths == evicted
+                assert [db.database for _, db in storage.settings_databases.values()] == [paths[key] for key in active]
+        assert not storage.settings_databases
+        assert sorted(closed_paths[len(evicted) :]) == sorted(paths[key] for key in active)
