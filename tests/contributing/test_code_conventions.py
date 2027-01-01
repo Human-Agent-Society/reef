@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import importlib
+import shutil
+import subprocess
+import sys
 from collections import Counter
 from pathlib import Path
 from types import ModuleType
@@ -119,8 +122,10 @@ def test_correct_code_has_no_finding(policy: ModuleType, source: str) -> None:
         assert policy.inspect_source(padding + source, "reef/example.py") == []
 
 
-@pytest.mark.unit
-def test_a_rule_applies_only_under_its_roots(policy: ModuleType) -> None:
+@pytest.mark.property
+@given(st.integers(0, 12), st.sampled_from(("api", "control", "inference")))
+def test_import_diagnostics_identify_the_source_line_and_respect_package_boundaries(policy, padding, package):
+    path = f"tests/{package}/test_jobs.py"
     for helper in (
         "from tests.api.test_routes import client",
         "from tests.api import test_routes",
@@ -129,12 +134,16 @@ def test_a_rule_applies_only_under_its_roots(policy: ModuleType) -> None:
         "import tests.api.test_routes as routes",
         "from tests.api.routes_test import client",
     ):
-        found = policy.inspect_source(helper, "tests/api/test_jobs.py")
+        source = "\n" * padding + helper
+        found = policy.inspect_source(source, path)
+        assert [(finding.path, finding.line) for finding in found] == [(path, padding + 1)]
+        assert policy.inspect_source(source, "reef/jobs.py") == []
         assert [finding.rule for finding in found] == ["test-module-import"], helper
     assert policy.inspect_source("from tests.support.cookbook import test_url as url", "tests/api/test_jobs.py") == []
     assert policy.inspect_source("from aiohttp.test_utils import TestClient", "tests/api/test_jobs.py") == []
     assert policy.inspect_source("from tests.support.cookbook import cookbook_files", "tests/api/test_jobs.py") == []
-    assert policy.inspect_source("class Stand: ...", "tests/api/test_jobs.py") == []
+    assert policy.inspect_source("class Stand: ...", path) == []
+    assert [f.rule for f in policy.inspect_source("class Stand: ...", "reef/jobs.py")] == ["class-docstring"]
 
 
 @pytest.mark.property
@@ -159,19 +168,46 @@ def test_findings_may_move_with_the_file_but_cannot_exceed_the_baseline(policy: 
     ) == ["broad-except"]
 
 
-@pytest.mark.unit
-def test_a_missing_baseline_fails(policy: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(policy, "BASELINE", policy.ROOT / "no-baseline.txt")
-    monkeypatch.setattr("sys.argv", ["check_code_conventions.py"])
-    assert policy.main() == 1
+@pytest.mark.integration
+def test_conventions_command_refuses_to_create_or_raise_an_allowance_then_removes_it_after_repair(tmp_path, policy):
+    script = tmp_path / ".github/scripts/check_code_conventions.py"
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(policy.__file__, script)
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+
+    def run(*args):
+        return subprocess.run(
+            [sys.executable, str(script), *args], cwd=tmp_path, text=True, capture_output=True, timeout=30
+        )
+
+    baseline = tmp_path / ".github/code-conventions-baseline.txt"
+    for args in ((), ("--write",)):
+        result = run(*args)
+        assert result.returncode == 1 and "is missing" in result.stdout
+        assert not baseline.exists()
+    source = tmp_path / "reef/jobs.py"
+    source.parent.mkdir()
+    source.write_text("_first = 1\n_second = 2\n")
+    original = policy.render_baseline(Counter({("underscore-name", "reef/jobs.py"): 1}))
+    baseline.write_text(original)
+    for args in ((), ("--write",)):
+        result = run(*args)
+        assert result.returncode == 1 and "2 findings, 1 allowed" in result.stdout
+        assert baseline.read_text() == original
+    source.write_text("first = 1\nsecond = 2\n")
+    assert run("--write").returncode == 0
+    assert policy.parse_baseline(baseline.read_text()) == Counter()
+    assert run().returncode == 0
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(
-    alias=st.sampled_from(["ignore", "skip", "handle"]),
-    error=st.sampled_from(["Exception", "BaseException", "OSError"]),
+    alias=st.sampled_from(["ignore", "skip", "handle", "quiet"]),
+    error=st.sampled_from(["Exception", "BaseException", "OSError", "KeyError"]),
     expression=st.sampled_from(
         [
+            "{call}.value: object",
+            "items[{call}]: object",
             "def run(*, value={call}, **{alias}): pass",
             "def {alias}(value={call}): pass",
             "{alias}: object\n{call}",
@@ -181,18 +217,22 @@ def test_a_missing_baseline_fails(policy: ModuleType, monkeypatch: pytest.Monkey
         ]
     ),
 )
-def test_suppression_uses_the_alias_before_a_signature_or_target_binds_it(policy, alias, error, expression):
+def test_rebinding_after_an_eager_expression_does_not_change_the_earlier_call(policy, alias, error, expression):
     call = f"{alias}({error})"
     source = f"from contextlib import suppress as {alias}\n" + expression.format(call=call, alias=alias)
+    source += f"\n{alias}=print\n{call}"
     findings = policy.inspect_source(source, "reef/example.py")
-    expected = [] if error == "OSError" else [call]
+    expected = [] if error in {"OSError", "KeyError"} else [call]
     assert [finding.subject for finding in findings if finding.rule == "broad-except"] == expected
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "body",
-    [
+@pytest.mark.property
+@given(
+    alias=st.sampled_from(["ignore", "handle", "quiet"]),
+    error=st.sampled_from(["Exception", "BaseException", "OSError"]),
+)
+def test_suppression_aliases_resolve_in_the_scope_that_executes_each_call(policy, alias, error):
+    for body in [
         "items = [ignore(Exception) for item in (1,)]\nignore = None",
         "for ignore in callbacks: pass\nignore(Exception)",
         "class Holder:\n    value = ignore(Exception)\nignore = None",
@@ -200,17 +240,19 @@ def test_suppression_uses_the_alias_before_a_signature_or_target_binds_it(policy
         "if enabled:\n    ignore = print\nelse:\n    ignore(Exception)",
         "ignore(Exception) if enabled else (ignore := print)",
         "(ignore := print) if enabled else ignore(Exception)",
-    ],
-)
-def test_eager_suppressions_see_the_binding_at_the_call(policy, body):
-    source = "from contextlib import suppress as ignore\n" + body
-    findings = policy.inspect_source(source, "reef/example.py")
-    assert [finding.subject for finding in findings if finding.rule == "broad-except"] == ["ignore(Exception)"]
+    ]:
+        source = f"from contextlib import suppress as {alias}\n" + body.replace("ignore", alias).replace(
+            "Exception", error
+        )
+        findings = policy.inspect_source(source, "reef/example.py")
+        assert [f.subject for f in findings if f.rule == "broad-except"] == (
+            [] if error == "OSError" else [f"{alias}({error})"]
+        ), source
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(left=st.booleans(), right=st.booleans(), broad=st.sampled_from(["Exception", "BaseException"]))
-def test_branch_aliases_are_independent_until_the_branches_join(policy, left, right, broad):
+def test_a_rebound_alias_stops_reporting_only_when_both_branches_rebind_it(policy, left, right, broad):
     call = f"ignore({broad})"
     source = (
         "def run(enabled):\n"
@@ -221,20 +263,7 @@ def test_branch_aliases_are_independent_until_the_branches_join(policy, left, ri
         f"        {'ignore = print' if right else call}\n"
         f"    {call}\n"
     )
+    source += f"    ignore=print\n    {call}\n"
     findings = policy.inspect_source(source, "reef/example.py")
     expected = [line for line, rebound in [(4, left), (6, right), (7, left and right)] if not rebound]
     assert [finding.line for finding in findings if finding.rule == "broad-except"] == expected
-
-
-@pytest.mark.unit
-@given(
-    alias=st.sampled_from(["ignore", "quiet", "handle"]),
-    target=st.sampled_from(["{call}.value", "items[{call}]"]),
-    error=st.sampled_from(["Exception", "BaseException", "KeyError"]),
-)
-def test_bare_annotation_evaluates_the_attribute_or_subscript_target(policy, alias, target, error):
-    call = f"{alias}({error})"
-    source = f"from contextlib import suppress as {alias}\n{target.format(call=call)}: object"
-    findings = policy.inspect_source(source, "reef/example.py")
-    expected = [] if error == "KeyError" else [call]
-    assert [finding.subject for finding in findings if finding.rule == "broad-except"] == expected
