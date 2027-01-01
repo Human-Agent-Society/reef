@@ -1858,6 +1858,7 @@ def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(t
     monkeypatch.setattr(slime_runner, "serving_exists", lambda session: session in running)
     monkeypatch.setattr(slime_runner, "dispose_serving", lambda session, timeout_s: disposed.append(session))
     monkeypatch.setattr(slime_runner, "retire_lease", lambda lease, processes: retired.append(lease))
+    monkeypatch.setattr(slime_runner, "serving_config_digest", lambda _args: "digest-fixed")
     math, code = SimpleNamespace(save="/roots/math/megatron"), SimpleNamespace(save="/roots/code/megatron")
     lease = slime_runner.serving_record(math, tmp_path)
     running.add("rollout:/roots/math/megatron")
@@ -1869,7 +1870,7 @@ def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(t
     assert read_json(tmp_path / SERVING_FILE) == {
         "session": "rollout:/roots/code/megatron",
         "lease": other,
-        "config_digest": serving_config_digest(code),
+        "config_digest": "digest-fixed",
     }
 
 
@@ -1893,6 +1894,7 @@ def test_a_new_session_waits_for_the_processes_of_a_recorded_one_whose_owner_end
     monkeypatch.setattr(slime_runner, "serving_exists", lambda session: False)
     monkeypatch.setattr(slime_runner, "dispose_serving", lambda session, timeout_s: None)
     monkeypatch.setattr(slime_runner, "retire_lease", retire)
+    monkeypatch.setattr(slime_runner, "serving_config_digest", lambda _args: "digest-fixed")
     with pytest.raises(TimeoutError):
         slime_runner.serving_record(SimpleNamespace(), tmp_path)
     assert read_json(tmp_path / SERVING_FILE) == record
@@ -1901,7 +1903,7 @@ def test_a_new_session_waits_for_the_processes_of_a_recorded_one_whose_owner_end
     assert read_json(tmp_path / SERVING_FILE) == {
         "session": "rollout:own",
         "lease": lease,
-        "config_digest": serving_config_digest(SimpleNamespace()),
+        "config_digest": "digest-fixed",
     }
 
 
@@ -3115,7 +3117,7 @@ def test_serving_record_disposes_legacy_or_interrupted_sessions(tmp_path, monkey
     disposed: list[str] = []
     retired: list[str] = []
     args = SimpleNamespace(save="/roots/math/megatron")
-    digest = serving_config_digest(args)
+    digest = "digest-fixed"
     old_record = {"session": "rollout:/roots/math/megatron", "lease": "a" * 32, **stale_extra}
     if "needs_dispose" in stale_extra:
         old_record["config_digest"] = digest
@@ -3124,6 +3126,7 @@ def test_serving_record_disposes_legacy_or_interrupted_sessions(tmp_path, monkey
     monkeypatch.setattr(slime_runner, "serving_exists", lambda session: True)
     monkeypatch.setattr(slime_runner, "dispose_serving", lambda session, timeout_s: disposed.append(session))
     monkeypatch.setattr(slime_runner, "retire_lease", lambda lease, nodes: retired.append(lease))
+    monkeypatch.setattr(slime_runner, "serving_config_digest", lambda _args: digest)
 
     lease = slime_runner.serving_record(args, tmp_path)
 
@@ -3180,6 +3183,7 @@ def test_serving_session_args_keeps_rollout_fields_and_normalizes_non_rollout_so
 
 @pytest.mark.unit
 def test_serving_session_args_ignores_weight_decay_and_megatron_derived_fields() -> None:
+    pytest.importorskip("slime")
     base_fields: dict[str, Any] = {
         "weight_decay": 0.01,
         "start_weight_decay": 0.01,
@@ -3231,6 +3235,7 @@ def test_serving_session_args_ignores_weight_decay_and_megatron_derived_fields()
     ],
 )
 def test_serving_session_args_keeps_full_args_when_rollout_hook_is_configured(hook_fields) -> None:
+    pytest.importorskip("slime")
     base_fields: dict[str, Any] = {
         "lr": 2e-6,
         "gamma": 0.99,
@@ -3275,6 +3280,7 @@ def test_serving_session_args_strips_training_args_for_builtin_source_and_rollou
 @pytest.mark.unit
 def test_batch_builder_reward_post_process_hook_reads_training_args(tmp_path, monkeypatch) -> None:
     pytest.importorskip("torch")
+    pytest.importorskip("slime")
     install_slime_parser_stubs()
     from slime.data.batch_builder import BatchBuilder
 
