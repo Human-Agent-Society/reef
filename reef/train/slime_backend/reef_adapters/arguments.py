@@ -102,6 +102,7 @@ class SlimeArguments(Namespace):
     # Slime's --train-env-vars: environment variables of the training workers, over the Ray cluster's.
     train_env_vars: dict[str, str]
     advantage_estimator: str
+    reef_harbor_task: bool = False
     # Slime's native options that a task job reads (reef.train.slime_backend.rollouts).
     rewards_normalization: bool
     n_samples_per_prompt: int
