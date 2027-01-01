@@ -209,15 +209,15 @@ def test_stale_build_cleanup_blocks_all_reopeners_until_the_old_state_is_gone(
     factory.releases[0].set()
     # The build made its state after the delete, and removes it. A call that comes now waits for the removal.
     assert factory.removing.wait(60) and factory.state == {0}
-    gate = factory._builds["demo"].ended
-    wait = gate.wait
+    build_ended = factory._builds["demo"].ended
+    wait = build_ended.wait
     reached = threading.Barrier(5)
 
     def observe_wait(timeout=None):
         reached.wait(timeout=30)
         return wait(timeout)
 
-    monkeypatch.setattr(gate, "wait", observe_wait)
+    monkeypatch.setattr(build_ended, "wait", observe_wait)
     later = pool.submit(factory, "demo")
     followers = [pool.submit(factory, "demo") for _ in range(3)]
     factory.releases[1].set()
