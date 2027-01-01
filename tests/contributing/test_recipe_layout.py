@@ -120,7 +120,17 @@ def test_a_catalog_recipe_has_a_runnable_manifest_and_documented_examples(recipe
 @given(st.sets(st.from_regex(r"[a-z]{1,6} [0-9]", fullmatch=True), min_size=1, max_size=5))
 @example({"notes.txt"})
 def test_catalog_tracks_real_files_through_index_changes_and_ignores_runtime_directories(names):
-    with TemporaryDirectory() as directory:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        for key in (
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_PREFIX",
+        ):
+            monkeypatch.delenv(key, raising=False)
         root = Path(directory)
         recipes = root / "recipes"
         folder = recipes / "one"

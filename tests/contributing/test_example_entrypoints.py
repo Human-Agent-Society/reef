@@ -275,7 +275,13 @@ def test_every_sao_task_scores_each_receipt_but_waits_only_for_trainable_rollout
     with pytest.MonkeyPatch.context() as mp:
         module, _ = load_harness(mp, "sao")
         mp.setattr(module, "ROLLOUTS", len(outcomes))
-        for instruction, gold in module.GOLD_ANSWERS.items():
+        answers = {
+            r"Let $u \ge 2$": r"$2^{u-2}$",
+            "Let $x_0, x_1": r"$-\frac{2023}{2024^2}$",
+            "For a real number $T$": r"$\frac{1}{2}$",
+        }
+        assert answers == module.GOLD_ANSWERS
+        for instruction, gold in answers.items():
             assert module.answers_equal(gold, gold.strip("$"))
             reports = []
             agent = object.__new__(module.HarborAgent)
