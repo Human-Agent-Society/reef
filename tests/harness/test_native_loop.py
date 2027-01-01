@@ -907,8 +907,16 @@ def test_a_loop_error_failure_is_observed_at_stage_loop() -> None:
 
 
 def test_native_loop_does_not_load_the_inference_http_stack() -> None:
-    code = (
-        "import sys; from reef.harness.runners.native import main; "
-        "assert not {'aiohttp', 'asyncio'}.intersection(sys.modules)"
-    )
-    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+    import reef_client
+
+    # Skip startup hooks but retain the import paths, including an editable reef-client install.
+    client_root = Path(reef_client.__file__).parents[1]
+    code = """
+import sys
+sys.path[:] = sys.argv[1:]
+from reef.harness.runners.native import main
+loaded = {"aiohttp", "asyncio"}.intersection(sys.modules)
+if loaded:
+    sys.exit(f"Unexpected native imports: {sorted(loaded)}")
+"""
+    subprocess.run([sys.executable, "-IS", "-c", code, *sys.path, client_root], check=True, timeout=30)
