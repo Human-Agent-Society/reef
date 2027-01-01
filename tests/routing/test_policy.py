@@ -1606,6 +1606,7 @@ def test_malformed_policy_journal_never_reuses_a_cached_valid_state(tmp_path: Pa
     store = PolicyStateStore(tmp_path / "policy-state.json")
     valid = PolicyState.from_json({"committed": COMMITTED})
     store.write(valid)
+    assert store.load() == valid
     invalid = [
         [],
         {"other": {}},

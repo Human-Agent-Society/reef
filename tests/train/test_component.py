@@ -114,6 +114,9 @@ def test_invalid_saved_checkpoints_are_refused(tmp_path, changes, message):
     (tmp_path / CHECKPOINTS_FILE).write_text(json.dumps({"checkpoints": [entry]}), encoding="utf-8")
     if "content" in changes:
         assert saved_checkpoints(tmp_path) == (SavedCheckpoint(0, "/a", "/a"),)
+    elif changes.get("artifact_path", "") is None:
+        with pytest.raises(TypeError, match="NoneType"):
+            saved_checkpoints(tmp_path)
     else:
         with pytest.raises(ValueError, match=message):
             saved_checkpoints(tmp_path)

@@ -457,7 +457,7 @@ def start_protocol_judge(judge, *, max_workers: int = 1) -> str:
     raise RuntimeError("protocol judge server did not start")
 
 
-def test_judge_queue_wait_does_not_exhaust_candidate_timeout():
+def test_judge_queue_wait_does_not_exhaust_candidate_timeout(monkeypatch):
     import time
     from concurrent.futures import ThreadPoolExecutor
 
@@ -465,7 +465,18 @@ def test_judge_queue_wait_does_not_exhaust_candidate_timeout():
 
     first_started = threading.Event()
     candidate_budget = 2.0
+    from recipes.tttd.examples.guidance_ttt.harness import scorer as scorer_module
+
     fast_ready = threading.Barrier(4, timeout=30)
+    submit = scorer_module._submit
+
+    def admitted(url, **kwargs):
+        submission = submit(url, **kwargs)
+        if "fast" in kwargs["code"]:
+            fast_ready.wait()
+        return submission
+
+    monkeypatch.setattr(scorer_module, "_submit", admitted)
 
     class SlowThenFastJudge(Judge):
         def __call__(self, pid: str, language: str, code: str) -> dict:
@@ -483,7 +494,6 @@ def test_judge_queue_wait_does_not_exhaust_candidate_timeout():
     scorer = JudgeScorer(url, problem_id="trimul", language="python", timeout_s=candidate_budget, poll_interval_s=0.1)
 
     def _submit_fast(index: int):
-        fast_ready.wait()
         started = time.monotonic()
         result = scorer(f"# fast {index}\nx = 1\n")
         assert time.monotonic() - started > candidate_budget
