@@ -141,9 +141,9 @@ def test_a_lost_reply_replays_the_same_checkpoint_before_more_training_or_succes
 
 @pytest.mark.unit
 @pytest.mark.parametrize("interruption", ["before receipt", "after receipt", "after catalog"])
-@pytest.mark.parametrize("transfer_only", [False, True])
+@pytest.mark.parametrize("recovery", ["worker", "transfer", "mixed"])
 def test_recovery_keeps_the_pin_until_the_job_records_and_offers_the_save(
-    tmp_path, monkeypatch, interruption, transfer_only
+    tmp_path, monkeypatch, interruption, recovery
 ):
     stack = Stack(tmp_path)
     job = TrainingJob("job-0", "slime", stack.start, job_data_ref(batch_for(0)), parameters("sft"), scenario="s")
@@ -155,6 +155,8 @@ def test_recovery_keeps_the_pin_until_the_job_records_and_offers_the_save(
 
     def publish(job_id, checkpoint):
         offered.append((job_id, checkpoint))
+        if recovery == "mixed" and len(offered) == 1:
+            raise TimeoutError("lost transfer reply")
 
     stack.component.publish_checkpoint = publish
     try:
@@ -172,9 +174,12 @@ def test_recovery_keeps_the_pin_until_the_job_records_and_offers_the_save(
 
     storage = checkpoint_storage(tmp_path)
     storage.jobs_root = directory.parent
-    if transfer_only:
+    save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
+    if recovery == "mixed":
+        with pytest.raises(TimeoutError, match="lost transfer reply"):
+            save.retry_publication("job-0", 0, 2, publish_checkpoint=publish)
+    if recovery == "transfer":
         storage.config = RetentionSettings(max_storage_bytes=8, min_free_space_bytes=0)
-        save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
         assert not stack.component.saved(directory)
         if interruption != "after catalog":
             assert not save.checkpoint_record(0).exists()
@@ -196,7 +201,9 @@ def test_recovery_keeps_the_pin_until_the_job_records_and_offers_the_save(
     try:
         resumed.component.publish_checkpoint = publish
         resumed.component.run(job, directory)
-        assert offered == [("job-0", resumed.component.saved(directory)[0])]
+        checkpoint = resumed.component.saved(directory)[0]
+        assert offered == [("job-0", checkpoint)] * (2 if recovery == "mixed" else 1)
+        assert checkpoint.metrics["train/loss"] == 0.5
         assert not resumed.group.train_calls
         assert storage.completed_record("job-0", 0)["publication_result"] == "acknowledged"
     finally:

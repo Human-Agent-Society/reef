@@ -455,14 +455,7 @@ class SlimeJobRunner(SlimeJobs):
                     self.job_trained_steps = last
                     schedule_state = self.recovered_schedule(rollout, owned, started)
                     rewards = to_slime_rollout_data(dict(steps), algorithm)["rewards"]
-                    self.complete_recovered_rollout(
-                        job.job_id,
-                        rollout.rollout_id,
-                        reward=mean(rewards),
-                        schedule_state=None if schedule_state is None else schedule_state.to_dict(),
-                    )
-                    self.record_rollout(directory, rollout, schedule_state, {})
-                    self.publish_rollout(job.job_id, rollout.rollout_id, last)
+                    self.recover_rollout(job.job_id, directory, rollout, schedule_state, {}, reward=mean(rewards))
                     metrics.update(rollout_id=rollout.rollout_id, resumed=1)
                 else:
                     write_json(directory / ROLLOUT_FILE, {"rollout_id": rollout.rollout_id, "step": last})
@@ -612,6 +605,31 @@ class SlimeJobRunner(SlimeJobs):
         self.publish_rollout(job.job_id, rollout.rollout_id, rollout.step, new_save=True)
         return saved_schedule
 
+    def recover_rollout(
+        self,
+        job_id: str,
+        directory: Path,
+        rollout: SlimeRound,
+        schedule_state: LearningRateScheduleState | None,
+        fallback_metrics: Mapping[str, object],
+        *,
+        reward: float | None,
+    ) -> None:
+        """Record and offer the same checkpoint a transfer-only retry may already have delivered."""
+        publication = self.complete_recovered_rollout(
+            job_id,
+            rollout.rollout_id,
+            reward=reward,
+            schedule_state=None if schedule_state is None else schedule_state.to_dict(),
+        )
+        metrics = fallback_metrics
+        if publication is not None:
+            if publication["step"] != rollout.step or not isinstance(publication["metrics"], Mapping):
+                raise ValueError("the recovered rollout disagrees with the checkpoint publication")
+            metrics = publication["metrics"]
+        self.record_rollout(directory, rollout, schedule_state, metrics)
+        self.publish_rollout(job_id, rollout.rollout_id, rollout.step)
+
     def complete_recovered_rollout(
         self,
         job_id: str,
@@ -619,8 +637,8 @@ class SlimeJobRunner(SlimeJobs):
         *,
         reward: float | None,
         schedule_state: Mapping[str, Any] | None,
-    ) -> None:
-        """Finish saving a rollout that an earlier driver committed in Megatron before stopping.
+    ) -> Mapping[str, object] | None:
+        """Finish an earlier driver's save and return its journaled publication metadata, if present.
 
         When a Case-3 pre-save intent remains, hold the storage lock while checking the export,
         applying any required evictions, re-exporting the missing Hugging Face checkpoint from the
@@ -653,18 +671,19 @@ class SlimeJobRunner(SlimeJobs):
                     reward=reward,
                     schedule_state=schedule_state,
                 )
-                return
+                return pending.get("publication")
         record = self.storage.completed_record(job_id, rollout_id)
         if record is not None:
             if "scheduler_samples" in record and (
                 "schedule_state" not in record or record["schedule_state"] != schedule_state
             ):
                 raise ValueError("the job or recipe schedule differs from the published checkpoint")
-            return
+            return record.get("publication")
         if schedule_state is None:
             self.storage.complete(job_id, rollout_id, reward=reward)
         else:
             self.storage.complete(job_id, rollout_id, reward=reward, schedule_state=schedule_state)
+        return None
 
     def save_rollout(
         self,
@@ -781,9 +800,7 @@ class SlimeJobRunner(SlimeJobs):
             if reward is not None:
                 metrics["rollout/raw_reward"] = reward
             try:
-                self.complete_recovered_rollout(job.job_id, rollout.rollout_id, reward=reward, schedule_state=None)
-                self.record_rollout(directory, rollout, None, metrics)
-                self.publish_rollout(job.job_id, rollout.rollout_id, rollout.step)
+                self.recover_rollout(job.job_id, directory, rollout, None, metrics, reward=reward)
             except Exception:
                 # The workers hold the trained rollout, also when the recording of its checkpoint fails.
                 write_json(directory / DRIVER_ERROR_FILE, {"metrics": {"trained_steps": started["step"]}})

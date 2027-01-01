@@ -18,6 +18,7 @@ from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
 from tests.support.slime_stack import Stack, batch_for
 
+from reef.plugins.training_backend import SaveRoot
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
@@ -258,14 +259,23 @@ def test_a_resumed_dataset_job_skips_the_rollouts_it_saved(tmp_path, dataset_arg
 
 
 @pytest.mark.unit
-def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(tmp_path, dataset_args, monkeypatch) -> None:
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(
+    tmp_path, dataset_args, monkeypatch, lost_reply
+) -> None:
     stack, _, group = dataset_stack(tmp_path, rollouts_per_epoch=2)
     job = dataset_job(stack, "job-0")
     directory = stack.component.job_directory("job-0")
     directory.mkdir(parents=True)
 
     published = []
-    stack.component.publish_checkpoint = lambda job_id, checkpoint: published.append((job_id, checkpoint))
+
+    def publish(job_id, checkpoint):
+        published.append((job_id, checkpoint))
+        if lost_reply and len(published) == 1:
+            raise TimeoutError("lost transfer reply")
+
+    stack.component.publish_checkpoint = publish
 
     def interrupt(*args, **kwargs) -> None:
         raise OSError("checkpoint catalog unavailable")
@@ -275,6 +285,12 @@ def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(tmp_pat
         with pytest.raises(OSError, match="checkpoint catalog unavailable"):
             stack.component.run(job, directory)
     stack.component.close()
+
+    assert not published
+    if lost_reply:
+        save = SaveRoot.of_options(stack.storage.hf_template, str(stack.storage.megatron_root))
+        with pytest.raises(TimeoutError, match="lost transfer reply"):
+            save.retry_publication("job-0", 1, 2, publish_checkpoint=publish)
 
     # The real driver checks capacity before it loads the job's last rollout.
     plan = stack.storage.validate_capacity()
@@ -289,11 +305,12 @@ def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(tmp_pat
         loss_family_override="slime",
     )
     try:
-        assert published == []
-        restarted.component.publish_checkpoint = stack.component.publish_checkpoint
+        restarted.component.publish_checkpoint = publish
         metrics = restarted.component.run(job, directory)
         assert restarted.group.train_calls == []
-        assert published == [("job-0", restarted.component.saved(directory)[0])]
+        checkpoint = restarted.component.saved(directory)[0]
+        assert published == [("job-0", checkpoint)] * (2 if lost_reply else 1)
+        assert checkpoint.metrics == {"rollout/raw_reward": 0.25, "train/pg_loss": -0.1}
         assert metrics["rollout/raw_reward"] == pytest.approx(0.25)
         assert read_json(stack.storage._record_path(1))["reward"] == pytest.approx(0.25)
     finally:
