@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import multiprocessing
 import os
 from collections import namedtuple
@@ -14,7 +15,15 @@ from hypothesis import strategies as st
 
 from reef.storage import durable_files as durable_io
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
-from reef.train.slime_backend.checkpoints import START_STATE, SlimeStart, write_published_start
+from reef.train.slime_backend.checkpoints import (
+    PUBLISHED_START,
+    ROOT_ID_FILE,
+    START_STATE,
+    SlimeStart,
+    ensure_root_id,
+    read_root_id,
+    write_published_start,
+)
 from reef.train.slime_backend.reef_adapters import preflight
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
@@ -25,7 +34,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     RetentionSettings,
     critic_checkpoint_due,
 )
-from reef.train.slime_backend.single_job import SaveRoot, publish_saved_checkpoint
+from reef.train.slime_backend.single_job import SaveRoot, check_publication_start, publish_saved_checkpoint
 
 Usage = namedtuple("Usage", "total used free")
 
@@ -1870,3 +1879,295 @@ def test_publication_requires_an_explicit_schedule_when_the_actor_saved_a_count(
         record.write_bytes(original)
         save.retry_publication("job", 0, 2, publish_checkpoint=publish)
         assert offered == [2]
+
+
+@pytest.mark.unit
+@settings(max_examples=12, deadline=None)
+@given(
+    rollout_id=st.integers(0, 5),
+    link_case=st.sampled_from(["invalid_json", "not_absolute", "wrong_rollout", "foreign_root", "tampered_mount"]),
+    has_root_id=st.booleans(),
+)
+def test_hf_export_complete_rejects_corrupt_or_mismatched_links_without_raising(
+    rollout_id: int, link_case: str, has_root_id: bool
+) -> None:
+    with TemporaryDirectory() as directory:
+        base = Path(directory).resolve()
+        first = base / "first"
+        second = base / "second"
+        root_id = ensure_root_id(first)
+        export_first = first / "hf" / str(rollout_id)
+        _write_bytes(export_first, 10)
+        checkpoint_storage.write_hf_export_marker(export_first, rollout_id)
+        marker_path = export_first / checkpoint_storage.HF_COMPLETE_MARKER
+        payload = durable_io.read_json(marker_path)
+        assert payload is not None and payload["root_id"] == root_id
+        if not has_root_id:
+            payload.pop("root_id")
+            durable_io.write_json(marker_path, payload)
+        first.rename(second)
+        export = second / "hf" / str(rollout_id)
+        if has_root_id:
+            assert not checkpoint_storage.hf_export_complete(
+                export, rollout_id, written_at=Path(f"/wrong-mount/hf/{rollout_id}")
+            )
+            assert checkpoint_storage.hf_export_complete(export, rollout_id, written_at=export_first)
+            assert checkpoint_storage.hf_export_complete(export, rollout_id, written_at=export)
+            return
+        link = export / PUBLISHED_START
+        rel_start = f"reef-starts/rollout_{rollout_id}"
+        if link_case == "invalid_json":
+            link.write_text("{not-json", encoding="utf-8")
+        elif link_case == "not_absolute":
+            durable_io.write_json(link, {"start": rel_start, "root_id": root_id, "relative_start": rel_start})
+        elif link_case == "wrong_rollout":
+            durable_io.write_json(
+                link,
+                {
+                    "start": str(first / "reef-starts" / f"rollout_{rollout_id + 1}"),
+                    "root_id": root_id,
+                    "relative_start": f"reef-starts/rollout_{rollout_id + 1}",
+                },
+            )
+        elif link_case == "foreign_root":
+            durable_io.write_json(
+                link,
+                {
+                    "start": str(first / "reef-starts" / f"rollout_{rollout_id}"),
+                    "root_id": "foreign-root",
+                    "relative_start": rel_start,
+                },
+            )
+        else:
+            durable_io.write_json(
+                link,
+                {
+                    "start": f"/wrong-mount/reef-starts/rollout_{rollout_id}",
+                    "root_id": root_id,
+                    "relative_start": rel_start,
+                },
+            )
+        assert not checkpoint_storage.hf_export_complete(export, rollout_id)
+        write_published_start(export, first / rel_start, root_id=root_id, relative_start=rel_start)
+        assert checkpoint_storage.hf_export_complete(export, rollout_id)
+
+
+@pytest.mark.unit
+def test_finish_publication_checks_record_lock_before_recovering_journals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = _storage(tmp_path)
+    save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
+    publication = {"step": 3, "metrics": {}, "objective": None, "algorithm_state": {}}
+    real_complete = storage.complete
+
+    def interrupt_after_complete(*args, **kwargs):
+        real_complete(*args, **kwargs)
+        raise InterruptedError("after catalog")
+
+    monkeypatch.setattr(storage, "complete", interrupt_after_complete)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=None, schedule_state=None, publication=publication)
+        hf, actor = storage.pair_paths(0)
+        _write_bytes(hf, 10)
+        checkpoint_storage.write_hf_export_marker(hf, 0)
+        _write_bytes(actor, 10)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        with pytest.raises(InterruptedError, match="after catalog"):
+            storage.record_saved("job-0", 0, reward=None, schedule_state=None)
+
+    before = (durable_io.read_json(storage.intent_path), durable_io.read_json(storage.receipt_path))
+    assert before[0] is not None and before[1] is not None
+    with save.checkpoint_record(0).open("r+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(CheckpointStorageError, match="in progress"):
+            save.abandon_publication("job-0", 0, 3)
+        with pytest.raises(CheckpointStorageError, match="in progress"):
+            save.retry_publication("job-0", 0, 3, publish_checkpoint=lambda *_: None)
+        assert (durable_io.read_json(storage.intent_path), durable_io.read_json(storage.receipt_path)) == before
+
+    save.abandon_publication("job-0", 0, 3)
+    assert storage.completed_record("job-0", 0)["publication_result"] == "abandoned"
+    assert not storage.receipt_path.exists() and not storage.intent_path.exists()
+
+
+@pytest.mark.unit
+def test_reconcile_finishes_stale_receipt_for_already_abandoned_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = _storage(tmp_path)
+    save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
+    publication = {"step": 3, "metrics": {}, "objective": None, "algorithm_state": {}}
+    real_complete = storage.complete
+
+    def interrupt_after_complete(*args, **kwargs):
+        real_complete(*args, **kwargs)
+        raise InterruptedError("after catalog")
+
+    monkeypatch.setattr(storage, "complete", interrupt_after_complete)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=None, schedule_state=None, publication=publication)
+        hf, actor = storage.pair_paths(0)
+        _write_bytes(hf, 10)
+        checkpoint_storage.write_hf_export_marker(hf, 0)
+        _write_bytes(actor, 10)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        with pytest.raises(InterruptedError, match="after catalog"):
+            storage.record_saved("job-0", 0, reward=None, schedule_state=None)
+
+    record_path = save.checkpoint_record(0)
+    durable_io.write_json(record_path, {**durable_io.read_json(record_path), "publication_result": "abandoned"})
+    (hf / checkpoint_storage.HF_COMPLETE_MARKER).unlink()
+
+    original_receipt = storage.receipt_path.read_bytes()
+    tampered = durable_io.read_json(storage.receipt_path)
+    assert tampered is not None
+    durable_io.write_json(storage.receipt_path, {**tampered, "reward": 0.5})
+    with pytest.raises(CheckpointStorageError, match="disagrees"):
+        _storage(tmp_path).validate_capacity()
+    assert storage.receipt_path.exists() and storage.intent_path.exists()
+
+    storage.receipt_path.write_bytes(original_receipt)
+    restarted = _storage(tmp_path)
+    assert not restarted.validate_capacity()["blocked"]
+    assert not restarted.receipt_path.exists() and not restarted.intent_path.exists()
+    assert restarted.completed_record("job-0", 0)["publication_result"] == "abandoned"
+
+
+@pytest.mark.unit
+def test_marker_and_start_checks_reject_symlinks_and_corrupt_legacy_links(tmp_path: Path) -> None:
+    storage = _storage(tmp_path, jobs_root=tmp_path / "jobs")
+    root = storage.root
+    hf, actor = storage.pair_paths(0)
+    _write_bytes(hf, 10)
+    _write_bytes(actor, 10)
+    (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+    victim = tmp_path / "victim.json"
+    durable_io.write_json(victim, {"root_id": "fake"})
+
+    root_id_path = root / ROOT_ID_FILE
+    root.mkdir(parents=True, exist_ok=True)
+    root_id_path.symlink_to(victim)
+    with pytest.raises(CheckpointStorageError, match="unsafe checkpoint root id"):
+        storage.begin_save("job-0", 0, reward=None, schedule_state=None)
+    with pytest.raises(CheckpointStorageError, match="unsafe checkpoint root id"):
+        checkpoint_storage.write_hf_export_marker(hf, 0)
+    with pytest.raises(ValueError, match="unsafe checkpoint root id"):
+        read_root_id(root)
+    with pytest.raises(ValueError, match="unsafe checkpoint start"):
+        check_publication_start(
+            root / "reef-starts" / "rollout_0", hf, SlimeStart(0, None, {}, None), allow_missing=True
+        )
+    durable_io.write_json(
+        hf / checkpoint_storage.HF_COMPLETE_MARKER, {"version": 1, "rollout_id": 0, "directory": str(hf.resolve())}
+    )
+    with pytest.raises(CheckpointStorageError, match="unsafe checkpoint root id"):
+        checkpoint_storage.hf_export_complete(hf, 0)
+
+    root_id_path.unlink()
+    ensure_root_id(root)
+    marker = hf / checkpoint_storage.HF_COMPLETE_MARKER
+    durable_io.write_json(marker, {"version": 1, "rollout_id": 0, "directory": "/old-mount/hf/0"})
+    link = hf / PUBLISHED_START
+    link.symlink_to(victim)
+    with pytest.raises(CheckpointStorageError, match="missing or unsafe"):
+        checkpoint_storage.hf_export_complete(hf, 0)
+
+    link.unlink()
+    link.write_text("{broken", encoding="utf-8")
+    assert not checkpoint_storage.hf_export_complete(hf, 0)
+    storage.begin_save(
+        "job-0",
+        0,
+        reward=None,
+        schedule_state=None,
+        publication={"step": 2, "metrics": {}, "objective": None, "algorithm_state": {}},
+    )
+    job_dir = tmp_path / "jobs" / "job-0"
+    durable_io.write_json(job_dir / "result.json", {"state": "failed", "metrics": {}, "error": "cancelled"})
+    assert storage.terminal_intent_clears_tracker()
+    restarted = _storage(tmp_path, jobs_root=tmp_path / "jobs")
+    assert not restarted.validate_capacity()["blocked"]
+    assert not hf.exists() and not restarted.intent_path.exists()
+
+
+@pytest.mark.unit
+def test_standalone_storage_begin_save_binds_marker_for_relocated_receipt_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    storage = _storage(first)
+    publication = {"step": 2, "metrics": {}, "objective": None, "algorithm_state": {}}
+    real_complete = storage.complete
+
+    def interrupt_after_complete(*args, **kwargs):
+        real_complete(*args, **kwargs)
+        raise InterruptedError("after catalog")
+
+    monkeypatch.setattr(storage, "complete", interrupt_after_complete)
+    with storage.admit(rollout_id=0):
+        storage.begin_save("job-0", 0, reward=None, schedule_state=None, publication=publication)
+        hf, actor = storage.pair_paths(0)
+        _write_bytes(hf, 10)
+        checkpoint_storage.write_hf_export_marker(hf, 0)
+        _write_bytes(actor, 10)
+        (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+        with pytest.raises(InterruptedError, match="after catalog"):
+            storage.record_saved("job-0", 0, reward=None, schedule_state=None)
+
+    root_id = read_root_id(storage.root)
+    payload = durable_io.read_json(hf / checkpoint_storage.HF_COMPLETE_MARKER)
+    assert root_id is not None and payload is not None and payload["root_id"] == root_id
+    first.rename(second)
+    restarted = CheckpointStorage(
+        RetentionSettings(max_storage_bytes=1000, min_free_space_bytes=0),
+        hf_template=str(second / "checkpoints" / "hf" / "{rollout_id}"),
+        megatron_root=second / "checkpoints" / "megatron",
+        source_hf=second / "source-hf",
+        source_megatron=second / "source-megatron",
+        measure=_logical_bytes,
+        disk_usage=lambda path: Usage(1000, 0, 1000),
+    )
+    assert not restarted.validate_capacity()["blocked"]
+    assert not restarted.receipt_path.exists() and not restarted.intent_path.exists()
+    assert restarted.completed_record("job-0", 0)["publication"] == publication
+
+
+@pytest.mark.unit
+@settings(deadline=None, max_examples=12)
+@given(st.integers(min_value=0, max_value=1000000))
+def test_export_and_recovered_start_can_come_from_different_mounts(rollout: int) -> None:
+    with TemporaryDirectory() as folder:
+        tmp_path = Path(folder)
+        first, second, third = (tmp_path / name for name in ("first", "second", "third"))
+        root_id = ensure_root_id(first)
+        relative = Path(f"hf/{rollout}")
+        _write_bytes(first / relative, 10)
+        checkpoint_storage.write_hf_export_marker(first / relative, rollout)
+        first.rename(second)
+        start = f"reef-starts/rollout_{rollout}"
+        recovered = checkpoint_storage.recovered_start_path(second / relative, second / start)
+        assert recovered == first / start
+        write_published_start(second / relative, recovered, root_id=root_id, relative_start=start)
+        second.rename(third)
+        export = third / relative
+        writer = checkpoint_storage.published_export_directory(export, third / start)
+        assert checkpoint_storage.hf_export_complete(export, rollout, written_at=writer)
+        assert not checkpoint_storage.hf_export_complete(export, rollout, written_at=tmp_path / "wrong" / relative)
+
+
+@pytest.mark.unit
+@settings(deadline=None, max_examples=10)
+@given(st.integers(0, 10000))
+def test_a_link_on_an_unrelated_mount_cannot_validate_itself(rollout):
+    with TemporaryDirectory() as folder:
+        root = Path(folder).resolve()
+        root_id = ensure_root_id(root)
+        export = root / "hf" / str(rollout)
+        _write_bytes(export, 10)
+        checkpoint_storage.write_hf_export_marker(export, rollout)
+        relative = f"reef-starts/rollout_{rollout}"
+        write_published_start(export, Path("/wrong") / relative, root_id=root_id, relative_start=relative)
+        writer = checkpoint_storage.published_export_directory(export, root / relative)
+        assert not checkpoint_storage.hf_export_complete(export, rollout, written_at=writer)

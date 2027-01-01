@@ -691,3 +691,47 @@ def test_a_relocated_receipt_keeps_the_export_bound_to_its_save_root(tmp_path, m
     assert offered == [2]
     assert storage.completed_record(job.job_id, 0)["publication_result"] == "acknowledged"
     assert not storage.intent_path.exists() and not storage.receipt_path.exists()
+
+
+@pytest.mark.unit
+def test_retry_creates_root_id_for_missing_link_and_rejects_mismatched_writer_mount(tmp_path, monkeypatch):
+    legacy_dir = tmp_path / "legacy"
+    stack, save, job, _ = interrupted_retry(legacy_dir, monkeypatch, False, lambda *_: None)
+    (save.root / ROOT_ID_FILE).unlink()
+    export = stack.storage.pair_paths(0)[0]
+    (export / PUBLISHED_START).unlink(missing_ok=True)
+    (save.rollout_start(0) / START_STATE).unlink(missing_ok=True)
+    marker = export / HF_COMPLETE_MARKER
+    payload = read_json(marker)
+    payload.pop("root_id", None)
+    write_json(marker, payload)
+    assert not (save.root / ROOT_ID_FILE).exists()
+    assert not (export / PUBLISHED_START).exists()
+
+    offered = []
+    save.retry_publication(job.job_id, 0, 2, publish_checkpoint=lambda owner, cp: offered.append(cp.step))
+    assert offered == [2]
+    root_id = read_json(save.root / ROOT_ID_FILE)["root_id"]
+    note = read_json(export / PUBLISHED_START)
+    assert note["root_id"] == root_id and note["relative_start"] == "reef-starts/rollout_0"
+
+    bound_dir = tmp_path / "bound"
+    bound_stack, bound_save, bound_job, _ = interrupted_retry(bound_dir, monkeypatch, True, lambda *_: None)
+    bound_export = bound_stack.storage.pair_paths(0)[0]
+    link = bound_export / PUBLISHED_START
+    bound_root_id = read_json(bound_save.root / ROOT_ID_FILE)["root_id"]
+    write_json(
+        link,
+        {
+            "start": "/wrong-mount/reef-starts/rollout_0",
+            "root_id": bound_root_id,
+            "relative_start": "reef-starts/rollout_0",
+        },
+    )
+    bound_offered = []
+    with pytest.raises(CheckpointStorageError, match="incomplete checkpoint export"):
+        bound_save.retry_publication(
+            bound_job.job_id, 0, 2, publish_checkpoint=lambda owner, cp: bound_offered.append(cp.step)
+        )
+    assert not bound_offered
+    assert "publication_result" not in read_json(bound_save.checkpoint_record(0))

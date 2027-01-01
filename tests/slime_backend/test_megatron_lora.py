@@ -109,6 +109,33 @@ def test_lora_checkpoint_records_auditable_metadata(tmp_path) -> None:
     assert hf_export_complete(output, 4)
 
 
+def test_lora_checkpoint_binds_export_marker_to_save_root_for_relocation(tmp_path) -> None:
+    pytest.importorskip("safetensors.torch")
+    from reef.storage.durable_files import write_json
+    from reef.train.slime_backend.checkpoints import ROOT_ID_FILE, ensure_root_id
+    from reef.train.slime_backend.reef_adapters.training_job.storage import HF_COMPLETE_MARKER, hf_export_complete
+
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    root_id = ensure_root_id(first)
+    output = first / "hf" / "4"
+    save_lora_adapter_to_path(
+        _args(megatron_lora_alpha=32),
+        output,
+        [
+            ("model.layers.0.self_attn.q_proj.lora_A.weight", torch.ones(2, 4, dtype=torch.bfloat16)),
+            ("model.layers.0.self_attn.q_proj.lora_B.weight", torch.ones(4, 2, dtype=torch.bfloat16)),
+        ],
+        rollout_id=4,
+    )
+    assert json.loads((output / HF_COMPLETE_MARKER).read_text(encoding="utf-8"))["root_id"] == root_id
+    first.rename(second)
+    relocated = second / "hf" / "4"
+    assert hf_export_complete(relocated, 4)
+    write_json(second / ROOT_ID_FILE, {"root_id": "foreign"})
+    assert not hf_export_complete(relocated, 4)
+
+
 def test_lora_checkpoint_records_no_dtype_for_a_mixed_export(tmp_path) -> None:
     """Recording one dtype here would be wrong, so record none."""
     pytest.importorskip("safetensors.torch")

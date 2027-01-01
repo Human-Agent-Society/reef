@@ -131,7 +131,10 @@ class SlimeStart:
 
 def read_root_id(root: Path) -> str | None:
     """Return the non-empty ``root_id`` recorded in ``root / ROOT_ID_FILE``, or ``None`` if absent."""
-    value = read_json(root / ROOT_ID_FILE)
+    path = root / ROOT_ID_FILE
+    if path.is_symlink():
+        raise ValueError(f"unsafe checkpoint root id: {path}")
+    value = read_json(path)
     if value is None:
         return None
     root_id = value.get("root_id")
@@ -249,6 +252,8 @@ def resolve_published_start(artifact_dir: Path, *, root: Path, root_id: str) -> 
 def published_export_directory(export: Path, start: Path) -> Path:
     """Check the start on this mount and return the export path on the mount that wrote the link."""
     root = start.parent.parent
+    if (export / PUBLISHED_START).is_symlink() or (root / ROOT_ID_FILE).is_symlink():
+        raise ValueError("unsafe checkpoint start")
     root_id = read_root_id(root)
     original = Path(published_start(export))
     resolved = str(original) if root_id is None else resolve_published_start(export, root=root, root_id=root_id)
