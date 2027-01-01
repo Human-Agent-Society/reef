@@ -246,6 +246,9 @@ def run_step(
 @example(mode=(False, True, 0.7), prompt=2, mask=[False], padding=0)
 @example(mode=(True, False, 0.7), prompt=4, mask=[True, False, False], padding=2)
 @example(mode=(True, True, 1.0), prompt=3, mask=[False, True, False], padding=1)
+@example(
+    mode=(False, False, 1.0), prompt=2, mask=[True, False, False, False, True, False, True, True, False], padding=0
+)
 @settings(max_examples=10, deadline=None)
 def test_cp1_response_only_logits_match_full_values_and_gradients(
     loss_type: str,
@@ -287,12 +290,23 @@ def check_cp1_step(
     args = base_args(loss_type=loss_type, rollout_temperature=temperature)
     head_ref = LinearHead(hidden_size, vocab_size)
     head_opt = LinearHead(hidden_size, vocab_size)
+    shared_ref = torch.nn.Parameter(torch.randn(vocab_size, hidden_size) * 0.05) if tied_weight else None
+    hidden_ref = torch.randn(packed_len, 1, hidden_size, requires_grad=True)
+
+    # The second sample always trains its first target. Give that token a logit of +2 at its
+    # predictor and -2 one row earlier, with every competing logit zero on both rows.
+    second_start = len(tokens_list[0])
+    weight = shared_ref if shared_ref is not None else head_ref.weight
+    with torch.no_grad():
+        weight[:, 0] = 0
+        weight[tokens_list[1][1], 0] = 2
+        hidden_ref[second_start - 1 : second_start + 1] = 0
+        hidden_ref[second_start - 1, 0, 0] = -1
+        hidden_ref[second_start, 0, 0] = 1
+
     head_opt.load_state_dict(head_ref.state_dict())
     param_names_before = [name for name, _ in head_opt.named_parameters()]
-
-    shared_ref = torch.nn.Parameter(torch.randn(vocab_size, hidden_size) * 0.05) if tied_weight else None
     shared_opt = torch.nn.Parameter(shared_ref.detach().clone()) if shared_ref is not None else None
-    hidden_ref = torch.randn(packed_len, 1, hidden_size, requires_grad=True)
     hidden_opt = hidden_ref.detach().clone().requires_grad_(True)
 
     model_mod = types.SimpleNamespace(
@@ -323,7 +337,7 @@ def check_cp1_step(
     torch.testing.assert_close(d_hidden_opt, d_hidden_ref, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(d_weight_opt, d_weight_ref, rtol=1e-5, atol=1e-6)
 
-    # Shifting selected rows by 1 must break equivalence (guards against off-by-one indexing).
+    # Shift just that predictor. Shifting every row lets differences cancel in the reduced loss.
     head_bad = LinearHead(hidden_size, vocab_size)
     head_bad.load_state_dict(head_ref.state_dict())
     hidden_bad = hidden_ref.detach().clone().requires_grad_(True)
@@ -340,7 +354,9 @@ def check_cp1_step(
     rows, new_totals, new_tokens = selection
     bad_batch["total_lengths"] = new_totals
     bad_batch["unconcat_tokens"] = new_tokens
-    response_logits.STATE.pending = ((rows - 1).clamp(min=0), None)
+    assert rows[new_totals[0]] == second_start
+    rows[new_totals[0]] -= 1
+    response_logits.STATE.pending = (rows, None)
     logits_bad, _ = head_bad(hidden_bad, weight=shared_ref)
     _, _, logs_bad = loss_mod.loss_function(
         args, bad_batch, 1, len(bad_batch["total_lengths"]), logits_bad.transpose(0, 1).contiguous().float()
