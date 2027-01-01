@@ -307,6 +307,7 @@ def chat_request(
     """
     if not isinstance(payload, dict):
         raise ValueError("the request body must be a JSON object")
+    payload = {key: value for key, value in payload.items() if value is not None}
     unknown = payload.keys() - REQUEST_OPTIONS - SAMPLING_OPTIONS.keys()
     if unknown or payload.get("n", 1) != 1:
         raise ValueError(f"the rollout engines answer text chat only: no {sorted(unknown)}, and n must be 1")

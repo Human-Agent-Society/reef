@@ -121,6 +121,9 @@ class SGLangGenerateClient(NativeGenerateClient):
             if not isinstance(extra, Mapping):
                 raise ValueError("sglang_sampling_params must be an object")
             sampling.update(extra)
+        if request.get("tools") and request.get("tool_choice") != "none":
+            # SGLang decodes before returning text, so keep the tool parser's special markers here.
+            sampling["skip_special_tokens"] = False
         return sampling
 
     def payload(
