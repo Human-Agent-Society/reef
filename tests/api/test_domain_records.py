@@ -116,7 +116,7 @@ def test_assembly_selects_record_access_for_remote_control_only(tmp_path, monkey
         dispatcher.close()
 
 
-def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers, monkeypatch):
+def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers):
     control, data = record_dispatchers
     control.lifecycle.registry.get_or_create("s")
     assert data.lifecycle.publisher is None

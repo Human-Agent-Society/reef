@@ -97,7 +97,7 @@ def test_extension_yaml_and_cli_values_are_equivalent(extension, field, value, c
     assert type(yaml_values[field]) is type(cli_values[field])
 
 
-def test_cli_overrides_yaml_then_environment_then_defaults(extension, monkeypatch):
+def test_cli_overrides_yaml_then_environment_then_defaults(extension):
     config = {"reef": {"runtime": {**EXTENSION, "count": "${MISSING_COUNT:?}"}}}
     combined = resolve_deployment(config, ["--inference.runtime.count", "2"])
     env = {"REEF_EXTENSION_COUNT": "8"}

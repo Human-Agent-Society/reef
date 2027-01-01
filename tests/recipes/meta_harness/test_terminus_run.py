@@ -186,9 +186,7 @@ class RecordingSandbox(BwrapExecutor):
 
 
 @pytest.mark.unit
-def test_a_run_on_e2b_gets_neither_the_local_docker_context_nor_the_macos_root(
-    tmp_path: Path, home: Path, monkeypatch
-) -> None:
+def test_a_run_on_e2b_gets_neither_the_local_docker_context_nor_the_macos_root(home: Path, monkeypatch) -> None:
     """The service's Docker context and the root under ~/.reef/runs serve local Docker, which on macOS shares
     only the home directory with its VM; a run the sandbox runs on E2B gets neither, on macOS too."""
     monkeypatch.setattr(sys, "platform", "darwin")
@@ -228,7 +226,7 @@ def test_the_run_keeps_the_services_docker_settings(tmp_path: Path, home: Path, 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("sandbox", [BwrapExecutor, SeatbeltExecutor])
-def test_a_sandboxed_deployment_is_refused_at_the_shared_boundary(tmp_path: Path, sandbox) -> None:
+def test_a_sandboxed_deployment_is_refused_at_the_shared_boundary(sandbox) -> None:
     # terminus isolates runs in Harbor's container, which cannot nest in
     # a local sandbox. Every caller of run_task is told, not just one backend.
     descriptor = get_adapter("terminus")
@@ -244,7 +242,7 @@ def test_a_sandboxed_deployment_is_refused_at_the_shared_boundary(tmp_path: Path
 
 
 @pytest.mark.unit
-def test_an_extension_cannot_reach_a_local_process(tmp_path: Path) -> None:
+def test_an_extension_cannot_reach_a_local_process() -> None:
     descriptor = get_adapter("terminus")
     files = render({**TREE, "extensions/agent.py": "class Agent: pass\n"})
     with pytest.raises(TaskRunError, match=r"extension requires sandbox\.harness-runs\.provider: host"):

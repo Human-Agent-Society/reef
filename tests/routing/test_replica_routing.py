@@ -244,7 +244,7 @@ def test_stopping_the_replica_stores_the_record_of_an_open_stream(
 
 
 @pytest.mark.integration
-def test_verified_runtime_hash_calls_hashes_and_ready_concurrently(tmp_path: Path) -> None:
+def test_verified_runtime_hash_calls_hashes_and_ready_concurrently() -> None:
     import threading
     from itertools import product
 

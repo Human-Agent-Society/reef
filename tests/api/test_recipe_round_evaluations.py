@@ -715,7 +715,7 @@ def test_the_next_round_waits_for_an_evaluation_and_a_stopped_run_leaves_it_runn
 
 
 @pytest.mark.integration
-def test_a_request_that_started_nothing_leaves_its_key_free(tmp_path: Path, monkeypatch) -> None:
+def test_a_request_that_started_nothing_leaves_its_key_free(tmp_path: Path) -> None:
     async def check(opened: Round) -> None:
         benchmark, tasks = await opened.tasks("made", "a", "b")
         second = max(tasks.values())

@@ -367,7 +367,7 @@ def test_local_inference_component_listens_on_loopback_and_records_its_address(t
     assert os.environ[CONTROL_TOKEN_ENV] != os.environ[INFERENCE_TOKEN_ENV]
 
 
-def test_local_inference_component_keeps_operator_tokens_and_defaults_to_sglang(tmp_path, monkeypatch):
+def test_local_inference_component_keeps_operator_tokens_and_defaults_to_sglang(monkeypatch):
     monkeypatch.setenv(CONTROL_TOKEN_ENV, "control")
     monkeypatch.setenv(INFERENCE_TOKEN_ENV, "inference")
     config = {"reef": {}}

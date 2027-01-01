@@ -307,7 +307,7 @@ def test_a_process_is_killed_also_when_its_group_cannot_be(session: E2BSession, 
     assert process.wait(10) == -signal.SIGKILL
 
 
-def test_a_lost_sandbox_ends_the_command_with_an_error(session: E2BSession, sandbox: Sandbox, monkeypatch) -> None:
+def test_a_lost_sandbox_ends_the_command_with_an_error(session: E2BSession, sandbox: Sandbox) -> None:
     sandbox.commands.failures = [e2b.SandboxNotRunningException("the sandbox was killed")]
     with pytest.raises(ProgramLaunchError, match="the sandbox was killed"):
         session.execute("sleep 30", env={}, timeout=600)
