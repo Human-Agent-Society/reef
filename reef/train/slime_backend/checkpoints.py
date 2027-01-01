@@ -20,6 +20,8 @@ from reef.core.weight_layout import ADAPTER_DIR
 from reef.storage.durable_files import fsync_dir, read_json, write_json
 from reef.train.learning_rate import LearningRateScheduleState
 
+#: The starts under the shared save root.
+STARTS_DIRECTORY = "reef-starts"
 #: A start directory's description of the weights a later job continues from.
 START_STATE = "start.json"
 #: A published snapshot's note of the start that it came from, a JSON object ``{"start": <absolute path>}`` and, when
@@ -244,6 +246,17 @@ def resolve_published_start(artifact_dir: Path, *, root: Path, root_id: str) -> 
     return start
 
 
+def published_export_directory(export: Path, start: Path) -> Path:
+    """Check the start on this mount and return the export path on the mount that wrote the link."""
+    root = start.parent.parent
+    root_id = read_root_id(root)
+    original = Path(published_start(export))
+    resolved = str(original) if root_id is None else resolve_published_start(export, root=root, root_id=root_id)
+    if resolved != str(start) or original.parts[-2:] != start.parts[-2:] or ".." in original.parts:
+        raise ValueError("no matching saved checkpoint for the published start")
+    return original.parent.parent / export.relative_to(root)
+
+
 @dataclass(frozen=True)
 class SlimeRound:
     """One rollout of a job: the run of optimizer steps that the workers train and save as one checkpoint.
@@ -288,6 +301,7 @@ def write_rollout_start(
     *,
     lora: bool,
     component_root: Path | None = None,
+    keep_link: bool = False,
 ) -> tuple[Path, Path]:
     """Write the saved rollout's start and return (start directory, artifact directory).
 
@@ -304,15 +318,17 @@ def write_rollout_start(
         artifact_dir = start_dir / "release"
         shutil.rmtree(artifact_dir, ignore_errors=True)
         shutil.copytree(hf_directory, artifact_dir / ADAPTER_DIR)
-    if component_root is not None and start_dir.is_relative_to(component_root):
-        write_published_start(
-            artifact_dir,
-            start_dir,
-            root_id=ensure_root_id(component_root),
-            relative_start=start_dir.relative_to(component_root).as_posix(),
-        )
-    else:
-        write_published_start(artifact_dir, start_dir)
+    # A recovered export can still name the writer's mount in its completion marker.
+    if not keep_link:
+        if component_root is not None and start_dir.is_relative_to(component_root):
+            write_published_start(
+                artifact_dir,
+                start_dir,
+                root_id=ensure_root_id(component_root),
+                relative_start=start_dir.relative_to(component_root).as_posix(),
+            )
+        else:
+            write_published_start(artifact_dir, start_dir)
     SlimeStart(
         rollout.rollout_id,
         rollout.objective,
