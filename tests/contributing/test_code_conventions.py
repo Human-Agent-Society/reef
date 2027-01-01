@@ -1290,3 +1290,32 @@ ignore = print
 """
     findings = policy.inspect_source(source, "reef/example.py")
     assert any(f.rule == "broad-except" for f in findings) == (kind == "global")
+
+
+@pytest.mark.unit
+@given(in_class=st.booleans(), first=st.booleans(), module=st.booleans())
+def test_function_effects_follow_the_order_of_calls_imports_and_overwrites(policy, in_class, first, module):
+    alias = "import contextlib as ignore" if module else "from contextlib import suppress as ignore"
+    if in_class:
+        body = "class Holder:\n        global ignore\n        "
+        actions = [alias, "ignore = print"]
+    else:
+        body = "global enable\n    "
+        actions = ["enable()", "enable = print"]
+    if not first:
+        actions.reverse()
+    source = f"""ignore = print
+def enable():
+    global ignore
+    {alias}
+def configure():
+    {body}{actions[0]}
+    {"    " if in_class else ""}{actions[1]}
+def run():
+    ignore{".suppress" if module else ""}(Exception)
+configure()
+run()
+ignore = print
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert any(f.rule == "broad-except" for f in findings) == (first != in_class)

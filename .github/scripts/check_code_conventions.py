@@ -240,64 +240,74 @@ class GlobalWrites:
 
 
 def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrites:
-    """Track definite overwrites separately from possible suppression imports."""
+    """Follow module writes in execution order across function and class statements."""
     scope = lexical_bindings(function.body)
-    declared = scope.declared
-    possible = scope.bound & declared
+    local = scope.local_names(function.args)
+    possible: set[str] = set()
     overwritten: set[str] = set()
     aliases: set[str] = set()
+    calls: set[str | None] = set()
+    replaced: set[str] = set()
 
     def write(name: str, binding: str | None) -> None:
-        if name in declared:
-            overwritten.add(name)
-            aliases.difference_update((name, f"{name}.suppress"))
-            if binding:
-                aliases.add(binding)
+        overwritten.add(name)
+        replaced.add(name)
+        aliases.difference_update((name, f"{name}.suppress"))
+        if binding:
+            aliases.add(binding)
 
-    for statement in function.body:
-        # Descriptors, indexing and operators can invoke user code without an explicit call.
-        # An unknown effect can undo a write, but it can also leave an imported alias intact.
-        if overwritten and any(
-            isinstance(part, ast.expr) and not isinstance(part, (ast.Name, ast.Constant))
-            for part in ast.walk(statement)
-        ):
-            overwritten.clear()
-        if isinstance(statement, (ast.Global, ast.Pass, ast.Expr)):
-            continue
-        if isinstance(statement, (ast.Assign, ast.AnnAssign)):
-            value = statement.value
-            if value is None:
+    def visit(body: list[ast.stmt], declared: set[str], hidden: set[str], conditional: bool) -> None:
+        for statement in body:
+            info = lexical_bindings([statement])
+            possible.update(info.bound & declared)
+            # Resolve calls before assigning the result. A replaced name no longer
+            # denotes its entry definition, even if the replacement has unknown effects.
+            for callee in info.calls:
+                calls.add(None if callee in hidden or callee in replaced else callee)
+            if overwritten and any(
+                isinstance(part, ast.expr) and not isinstance(part, (ast.Name, ast.Constant))
+                for part in ast.walk(statement)
+            ):
+                overwritten.clear()
+            if isinstance(statement, (ast.Global, ast.Pass, ast.Expr)):
                 continue
-            for target in statement.targets if isinstance(statement, ast.Assign) else [statement.target]:
-                if not isinstance(target, ast.Name):
-                    # Destructuring and setters can run user code after an earlier target.
-                    overwritten.clear()
-                elif isinstance(value, ast.Constant) or (
-                    builtin_print and isinstance(value, ast.Name) and value.id == "print"
-                ):
-                    write(target.id, None)
-                else:
-                    overwritten.discard(target.id)
-        elif isinstance(statement, (ast.Import, ast.ImportFrom)):
-            for name, binding in suppression_imports(statement):
-                write(name, binding)
-        elif isinstance(statement, (ast.Return, ast.Raise)):
-            break
-        else:
-            # A write before a control split is not necessarily the last write.
+            if isinstance(statement, (ast.Return, ast.Raise)):
+                break
+            if isinstance(statement, ast.ClassDef):
+                child = lexical_bindings(statement.body)
+                visit(statement.body, child.declared, (local | child.bound) - child.declared, conditional)
+                if statement.name in declared and not conditional:
+                    write(statement.name, None)
+                continue
+            if not conditional and isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                value = statement.value
+                if value is None:
+                    continue
+                for target in statement.targets if isinstance(statement, ast.Assign) else [statement.target]:
+                    if not isinstance(target, ast.Name):
+                        overwritten.clear()
+                    elif target.id in declared:
+                        if isinstance(value, ast.Constant) or (
+                            builtin_print and isinstance(value, ast.Name) and value.id == "print"
+                        ):
+                            write(target.id, None)
+                        else:
+                            overwritten.discard(target.id)
+                continue
+            if not conditional and isinstance(statement, (ast.Import, ast.ImportFrom)):
+                for name, binding in suppression_imports(statement):
+                    if name in declared:
+                        write(name, binding)
+                continue
+            # A control split may skip a write. Keep possible imports on either path.
             overwritten.clear()
-            break
-    # Class bodies run immediately, with their own global declarations. Methods run later.
-    local = scope.local_names(function.args)
-    calls = {None if name in local else name for name in scope.calls}
-    classes = scope.classes.copy()
-    while classes:
-        child = lexical_bindings(classes.pop().body)
-        classes.extend(child.classes)
-        shadowed = (local | child.bound) - child.declared
-        calls.update(None if name in shadowed else name for name in child.calls)
-        possible.update(child.bound & child.declared)
-        aliases.update(binding for name, binding in child.imports if name in child.declared)
+            conditional = True
+            aliases.update(binding for name, binding in info.imports if name in declared)
+            for cls in info.classes:
+                child = lexical_bindings(cls.body)
+                visit(cls.body, child.declared, (local | child.bound) - child.declared, True)
+
+    visit(function.body, scope.declared, local, False)
     return GlobalWrites(possible, overwritten, aliases, calls)
 
 
