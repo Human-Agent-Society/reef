@@ -172,6 +172,7 @@ def test_action_discount_includes_only_active_kl_and_one_terminal_reward(patched
             if mask[index]:
                 remaining = (2.0 if remaining is None else gamma * remaining) - 0.1 * kl[index]
                 expected[index] = remaining
+        assert not returns[torch.tensor(mask) == 0].any()
         torch.testing.assert_close(returns, expected)
 
 
