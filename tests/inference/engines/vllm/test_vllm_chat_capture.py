@@ -1912,3 +1912,32 @@ def test_streamed_thinking_omits_the_same_terminal_token_as_the_complete_message
     body = generate_response(token_ids=[*tokenizer.encode(thought), terminal], stop_reason=None if eos else terminal)
     for message in asyncio.run(serve(body, run)):
         assert message["reasoning_content"] == thought
+
+
+@pytest.mark.unit
+@settings(deadline=None, max_examples=12)
+@given(st.text(alphabet="abc", min_size=1, max_size=6), st.sampled_from([".", "!", "。"]), st.booleans())
+def test_parser_visible_terminal_stop_tokens_follow_the_requested_inclusion(text, stop, include):
+    tokenizer = TemplateTokenizer(QWEN3_PROMPTS)
+
+    class Parser:
+        def has_tool_call(self, text):
+            return False
+
+    async def run(base_url, received):
+        handler = VLLMInferenceHandler(
+            base_url,
+            model_path="model",
+            tokenizer=tokenizer,
+            force_reasoning=False,
+            tool_call_parser="mistral",
+            client=FixedParserClient(Parser()),
+        )
+        tools = [{"type": "function", "function": {"name": "read", "parameters": {}}}]
+        return await buffered_and_streamed_messages(
+            handler, tools=tools, stop_token_ids=[ord(stop)], include_stop_str_in_output=include
+        )
+
+    body = generate_response(token_ids=tokenizer.encode(text + stop), stop_reason=ord(stop))
+    for message in asyncio.run(serve(body, run)):
+        assert message["content"] == text + (stop if include else "")

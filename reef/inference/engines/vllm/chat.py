@@ -560,9 +560,14 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
         )
 
     def reply_tokens(self, call: ChatCall, captured: CapturedGeneration) -> list[int]:
-        """Preserve special parser markers, dropping only a terminal EOS or matched stop token."""
+        """Preserve parser markers. A matched stop token is visible only when the request includes stops."""
         tokens = captured.output_ids
-        if call.tool_parser is None or captured.finish_reason != "stop" or not tokens:
+        if (
+            call.tool_parser is None
+            or captured.finish_reason != "stop"
+            or not tokens
+            or call.sampling_params.get("include_stop_str_in_output")
+        ):
             return tokens
         eos = getattr(self.decoding_tokenizer, "eos_token_id", None)
         return tokens[:-1] if tokens[-1] in (eos, captured.public_meta.get("stop_reason")) else tokens

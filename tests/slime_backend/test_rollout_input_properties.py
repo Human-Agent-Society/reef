@@ -176,3 +176,25 @@ def test_null_rollout_options_are_equivalent_to_omission(limit, key):
     body = {"messages": [{"role": "user", "content": "go"}], key: limit}
     nulls = dict.fromkeys(["max_tokens", "max_completion_tokens", "temperature", "n"])
     assert chat_request({**nulls, **body}) == chat_request(body)
+
+
+@given(st.text(alphabet="abc", min_size=1, max_size=8))
+def test_slime_completion_uses_the_same_model_for_null_and_absent_fields(model):
+    engine = EngineChat(
+        "http://router",
+        model_path=model,
+        runtime_load_id="weights",
+        timeout_s=10,
+        distribution={"temperature": 1.0, "top_p": 1.0, "top_k": -1},
+    )
+    engine.render = Mock(return_value=[1])
+    engine.generate = Mock(return_value=(200, {"text": "yes", "meta_info": {"output_token_logprobs": [[-0.1, 2]]}}))
+    messages = [{"role": "user", "content": "go"}]
+    for options, expected in [
+        ({}, model),
+        ({"model": None, "max_tokens": None}, model),
+        ({"model": "alias"}, "alias"),
+    ]:
+        status, response = engine.answer(CHAT_COMPLETIONS_PATH, {"messages": messages, **options})
+        assert status == 200
+        assert response["model"] == expected
