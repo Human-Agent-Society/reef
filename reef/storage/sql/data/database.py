@@ -189,10 +189,15 @@ class SQLDataDatabase(ABC):
     @abstractmethod
     @contextmanager
     def transaction(
-        self, *, read_only: bool = False, segment_access: Literal["read", "reclaim"] | None = None
+        self,
+        *,
+        read_only: bool = False,
+        single_read: bool = False,
+        segment_access: Literal["read", "reclaim"] | None = None,
     ) -> Iterator[Connection]:
         """One transaction: commit when the block ends, roll back when it raises.
 
+        A ``single_read`` block issues just one read statement, which needs no explicit transaction on PostgreSQL.
         A ``read_only`` transaction reads one snapshot in all its statements, so a concurrent ``delete`` cannot
         remove a row between two of them. A transaction with ``segment_access="read"`` reads segment files before it
         ends, and no ``reclaim`` transaction runs beside it. SQLite does not promise that for a ``read_only`` one,

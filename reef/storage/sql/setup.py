@@ -13,6 +13,10 @@ from sqlalchemy.exc import ArgumentError, OperationalError
 
 from reef.protocol.base import ReefError
 
+#: Keep each service's existing peak of 5 pooled and 10 overflow connections. Open lazily and reuse all 15
+#: instead of disconnecting every checkout beyond the fifth during bursts.
+POSTGRES_POOL_SIZE = 15
+
 
 def prefix_upper_bound(prefix: str) -> str | None:
     """The least string that is greater than every string that starts with ``prefix``, in code point order; None when
