@@ -26,16 +26,18 @@ def sqlite_filter(column: ColumnElement[str]) -> ColumnElement[str]:
 
 def optimize_sqlite(connection: Connection) -> None:
     """Refresh missing or stale planner statistics on a long-lived writer, including tables read by other connections."""
-    # SQLite 3.46+ bounds the analysis itself. Limit sampling explicitly on older supported versions.
-    if (connection.dialect.server_version_info or ()) < (3, 46):
-        previous = connection.exec_driver_sql("PRAGMA analysis_limit").scalar_one()
-        connection.exec_driver_sql("PRAGMA analysis_limit = 1000")
-        try:
-            connection.exec_driver_sql("PRAGMA optimize = 0x10002")
-        finally:
-            connection.exec_driver_sql(f"PRAGMA analysis_limit = {previous}")
-    else:
-        connection.exec_driver_sql("PRAGMA optimize = 0x10002")
+    if (connection.dialect.server_version_info or ()) >= (3, 46):
+        # Explicit masks replace the defaults. Include 0x10 to bound ANALYZE and 0x10000 for unread tables.
+        connection.exec_driver_sql("PRAGMA optimize = 0x10012")
+        return
+    # Older SQLite only optimizes tables already read on this connection. Sample main directly on startup.
+    previous = connection.exec_driver_sql("PRAGMA analysis_limit").scalar_one()
+    limit = min(previous or 1000, 1000)
+    connection.exec_driver_sql(f"PRAGMA analysis_limit = {limit}")
+    try:
+        connection.exec_driver_sql("ANALYZE main")
+    finally:
+        connection.exec_driver_sql(f"PRAGMA analysis_limit = {previous}")
 
 
 def prefix_upper_bound(prefix: str) -> str | None:
