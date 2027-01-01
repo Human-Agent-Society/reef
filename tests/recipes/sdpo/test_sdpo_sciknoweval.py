@@ -17,11 +17,15 @@ import logging
 import sys
 import time
 import urllib.error
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from reef_client import ReefClientError
 
 from reef.core.http.auth import ClientCredential, client_token_for
@@ -59,13 +63,25 @@ def chemistry(tmp_path_factory: pytest.TempPathFactory):
     return module
 
 
-@pytest.mark.unit
-def test_the_split_loads_as_the_reference_writes_it(chemistry) -> None:
+@pytest.mark.property
+@settings(max_examples=24, deadline=None)
+@given(answers=st.lists(st.sampled_from(list("ABCD")), min_size=1, max_size=15))
+def test_reference_splits_keep_row_order_and_do_not_mix_after_replacement(chemistry, answers) -> None:
     train = chemistry.load_split("train")
     assert [row["answer"] for row in train] == ["B", "C"]
     assert len(chemistry.load_split("test")) == 1
     with pytest.raises(FileNotFoundError, match="clones the reference"):
         chemistry.load_split("validation")
+
+    with TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as changes:
+        path = Path(folder)
+        changes.setattr(chemistry, "DATA_DIR", path)
+        rows = [{**ROW, "idx": i, "answer": answer, "prompt": f"α {i}\n?"} for i, answer in enumerate(answers)]
+        (path / "test.json").write_text(json.dumps(ROW))
+        for ordered in (rows, rows[::-1]):
+            (path / "train.json").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in ordered))
+            assert chemistry.load_split("train") == ordered
+            assert chemistry.load_split("test") == [ROW]
 
 
 @pytest.mark.property
@@ -128,11 +144,17 @@ def test_the_grid_is_sampled_in_one_pool_and_kept_in_group_and_rollout_order(che
     assert all(text.endswith(receipt) for rollouts in grid for text, receipt in rollouts)
 
 
-@pytest.mark.unit
-def test_evaluation_is_unreported_and_asks_one_choice_per_request(chemistry) -> None:
+@pytest.mark.property
+@settings(max_examples=24, deadline=None)
+@given(
+    pairs=st.lists(st.tuples(st.sampled_from(list("ABCD")), st.sampled_from(list("ABCD"))), min_size=1, max_size=8),
+    workers=st.integers(1, 4),
+)
+@example(pairs=list(zip("BBAD", "AAAA", strict=True)), workers=2)
+def test_parallel_evaluation_counts_every_single_choice_and_no_training_requests(chemistry, pairs, workers) -> None:
     """avg@n asks n unreported single-choice requests per question and scores the fraction correct."""
     asked = []
-    letters = {ROW["prompt"]: iter(["B", "B", "A", "D"]), "Another question?": iter(["A"] * 4)}
+    letters = {ROW["prompt"]: iter(p[0] for p in pairs), "Another question?": iter(p[1] for p in pairs)}
 
     def inference(scenario, path, payload):
         asked.append(payload)
@@ -141,13 +163,17 @@ def test_evaluation_is_unreported_and_asks_one_choice_per_request(chemistry) -> 
 
     client = SimpleNamespace(inference=inference, inference_with_record=None)
     other = {**ROW, "prompt": "Another question?", "answer": "A"}
-    result = chemistry.evaluate(client, [ROW, other], n=4, concurrency=2)
+    result = chemistry.evaluate(client, [ROW, other], n=len(pairs), concurrency=workers)
 
     # The first question scores 2 of 4, the second 4 of 4.
-    assert result["avg_at_n"] == pytest.approx(0.75)
-    assert (result["n"], result["questions"]) == (4, 2)
+    expected = sum((left == "B") + (right == "A") for left, right in pairs) / (len(pairs) * 2)
+    assert result["avg_at_n"] == pytest.approx(expected)
+    assert Counter(payload["messages"][1]["content"] for payload in asked) == {
+        prompt: len(pairs) for prompt in letters
+    }
+    assert (result["n"], result["questions"]) == (len(pairs), 2)
     # Reef's chat capture serves one choice per request, so no request asks for more.
-    assert len(asked) == 8
+    assert len(asked) == len(pairs) * 2
     assert all("n" not in payload for payload in asked)
     assert all(payload["temperature"] == 0.6 and payload["top_p"] == 0.95 for payload in asked)
 
@@ -216,7 +242,7 @@ def reef_answering(state: str, training: dict | None) -> SimpleNamespace:
     return SimpleNamespace(get=answers.__getitem__)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("state", "training", "message"),
     [
@@ -224,7 +250,9 @@ def reef_answering(state: str, training: dict | None) -> SimpleNamespace:
         ("running", {"state": "failed", "error": "the disk is full"}, "training failed: the disk is full"),
     ],
 )
-def test_the_trial_ends_when_the_step_cannot_train(harness, state: str, training: dict | None, message: str) -> None:
+def test_failed_training_cancels_one_stage_and_a_retry_uses_only_the_client_token(
+    harness, state: str, training: dict | None, message: str
+) -> None:
     agent, _ = harness
     ended = []
 
@@ -241,10 +269,6 @@ def test_the_trial_ends_when_the_step_cannot_train(harness, state: str, training
         asyncio.run(trial.run("", SimpleNamespace(exec=endless_stage), None))
     assert len(ended) == 1
 
-
-@pytest.mark.unit
-def test_the_container_gets_the_client_token_and_not_the_service_token(harness) -> None:
-    agent, _ = harness
     seen = {}
 
     async def stage(command: str, env: dict[str, str], timeout_sec: int) -> SimpleNamespace:
@@ -252,12 +276,11 @@ def test_the_container_gets_the_client_token_and_not_the_service_token(harness) 
         await asyncio.sleep(0.05)
         return SimpleNamespace(return_code=0)
 
-    trial = agent.HarborAgent()
-    trial.logger = logging.getLogger("test")
     trial.reef = reef_answering("running", None)
     asyncio.run(trial.run("", SimpleNamespace(exec=stage), None))
     assert (seen["REEF_TOKEN"], seen["REEF_SCENARIO"], seen["SDPO_STEPS"]) == ("client-token", "s", "2")
     assert "service-token" not in seen.values()
+    assert len(ended) == 1
 
 
 @pytest.mark.property
