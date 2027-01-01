@@ -631,6 +631,9 @@ def test_a_reaction_that_raises_still_unblocks_the_session(student_server):
 @pytest.mark.parametrize(
     "line",
     [
+        "That's not bad at all, save it to the file.",
+        "Please save the final answer in the homework file.",
+        "Can you please save it to the file?",
         "Great, now append it to the homework file",
         "Save it to homework/3.txt.",
         "Append all the answers to the homework file.",
@@ -653,6 +656,9 @@ def test_student_remembers_the_request_to_save_across_a_persona_failure(student_
 @pytest.mark.parametrize(
     "line",
     [
+        "Did you save it to the file?",
+        "After you fix the style, save it to the file.",
+        "No need to save it to the file yet.",
         "Don't save it to the file yet. Please rewrite it.",
         "Save it to the file only after you rewrite it naturally.",
         "Save it to the file homework/3.txt only after you rewrite it naturally.",
@@ -734,4 +740,20 @@ def test_named_files_respect_conditions_and_independent_instructions(student_ser
     session._finish(f"Save it to the file homework/{index}.txt {condition} you rewrite it naturally.")
     assert session.phase == "review"
     session._finish(f"Don't overwrite the file, and {adverb} append the answers to the file.")
+    assert session.phase == "write"
+
+
+@given(
+    lead=st.sampled_from(
+        ["Did you", "After you fix the style,", "No need to", "Once you finish,", "If it looks good,"]
+    ),
+    verb=st.sampled_from(["save", "append", "write"]),
+    modifier=st.sampled_from(["final", "revised", "updated"]),
+)
+def test_status_checks_and_conditions_do_not_request_a_write(student_server, lead, verb, modifier):
+    session = student_server.StudentSession(dict(PROBLEM))
+    request = f"{verb} the {modifier} answer in the homework file"
+    session._finish(f"{lead} {request}?")
+    assert session.phase == "review"
+    session._finish(f"That's not bad at all, please {request}.")
     assert session.phase == "write"

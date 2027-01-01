@@ -57,7 +57,8 @@ _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 # Match a direct write request. "Add more detail before saving it to the file" is a rewrite.
 FILE_REQUEST = re.compile(
     r"\b(?:append|add|save|write|put)\s+"
-    r"(?:(?:it|this|that|them|everything|(?:all\s+)?(?:(?:the|your|my)\s+)?(?:answers?|solutions?|work|results?))\s+)?"
+    r"(?:(?:it|this|that|them|everything|(?:all\s+)?(?:(?:the|your|my)\s+)?"
+    r"(?:(?:final|revised|corrected|updated|new|complete)\s+)?(?:answers?|solutions?|work|results?))\s+)?"
     r"(?:(?:to|into|in|at|onto)\s+)?(?:the (?:end|bottom) of\s+)?"
     r"(?:(?:the|my|your)\s+)?(?:homework\s+)?(?:(?:file\s+)?homework/[^\s,;!?]+|file\b)"
 )
@@ -68,7 +69,11 @@ NEXT_ACTION = re.compile(
     r"(?:,(?!\s*(?:or|nor|and)\b)|,?\s+and\s+(?:just|instead|please|now)\b)"
 )
 WRITE_CONDITION = re.compile(r"^\s*,?\s*(?:only\s+)?(?:after|if|once|when|unless|until|provided)\b")
-DEFERRED_FILE_REQUEST = re.compile(r"\b(?:not|never|don'?t|won'?t|shouldn'?t|before|until)\b")
+DEFERRED_FILE_REQUEST = re.compile(
+    r"\b(?:not(?!\s+bad\b)|never|don'?t|won'?t|shouldn'?t|can'?t|cannot|mustn'?t|no\s+need|"
+    r"(?:did|have|will|would|can|could)\s+(?:i|we)|did\s+you|(?:have|had)\s+you\b.*\balready|"
+    r"before|until|after|once|if|unless|provided|when)\b"
+)
 
 
 def answer_present(reply: str, answer: str) -> bool:
