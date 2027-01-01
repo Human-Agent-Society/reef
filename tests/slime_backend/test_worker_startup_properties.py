@@ -1,6 +1,9 @@
 """The driver resolves options once and passes worker-safe arguments to each training rank."""
 
-from argparse import Namespace
+import os
+import subprocess
+import sys
+from argparse import ArgumentParser, Namespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -21,10 +24,9 @@ from reef.train.slime_backend.reef_adapters.preflight import validate_training_w
 from reef.train.slime_backend.reef_adapters.startup import job_runtime_env, stamp_loss_family_reference
 from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE, PG_FAMILY
 
-pytestmark = pytest.mark.unit
-
 
 # Fixes: 540e47c8a
+@pytest.mark.property
 @settings(max_examples=25, deadline=None)
 @given(st.from_regex("[a-z]{1,10}", fullmatch=True), st.sampled_from(["./", "~/", "/"]), st.integers(1, 100))
 def test_slime_paths_survive_launch_from_a_different_job_directory(name, prefix, rollout):
@@ -44,6 +46,10 @@ def test_slime_paths_survive_launch_from_a_different_job_directory(name, prefix,
                 },
             }
         )
+        parser = ArgumentParser()
+        for flag in ("save-hf", "save", "custom-rm-path"):
+            parser.add_argument("--" + flag)
+        parser.add_argument("--eval-prompt-data", nargs=2)
         job = root / "driver"
         job.mkdir()
         patch.chdir(job)
@@ -55,18 +61,29 @@ def test_slime_paths_survive_launch_from_a_different_job_directory(name, prefix,
             str(base / "input.jsonl"),
             f"--custom-rm-path=recipes.{name}:score",
         ]
+        parsed = parser.parse_args(flags)
+        assert Path(parsed.save_hf.format(rollout_id=rollout)).parent.parent == Path(parsed.save).parent == base
+        assert Path(parsed.eval_prompt_data[1]).parent == base and parsed.eval_prompt_data[0] == name
+        assert parsed.custom_rm_path == f"recipes.{name}:score"
 
 
 # Fixes: 00d40ef2e
+@pytest.mark.property
 @given(st.lists(st.from_regex("/[a-zA-Z0-9_-]{1,12}", fullmatch=True), max_size=6))
 def test_worker_environment_preserves_driver_import_search_order(paths):
     value = ":".join(paths)
     env = job_runtime_env({"PYTHONPATH": f" {value} ", "UNRELATED": "x"})["env_vars"]
     assert env.get("PYTHONPATH") == (value or None)
     assert "UNRELATED" not in env
+    assert env["CUDA_DEVICE_MAX_CONNECTIONS"] == "1" and env["NCCL_NVLS_ENABLE"] == "0"
+    # The job environment is safe to forward across another Ray hop.
+    assert job_runtime_env(env)["env_vars"] == env
+    custom = {**env, "CUDA_DEVICE_MAX_CONNECTIONS": "4", "NCCL_NVLS_ENABLE": "1"}
+    assert job_runtime_env(custom)["env_vars"] == custom
 
 
 # Fixes: 17f2258ed
+@pytest.mark.property
 @settings(deadline=None)
 @given(st.sampled_from([PG_FAMILY, GROUPED_PG_OBJECTIVE, *BUILTIN_LOSS_FAMILIES]))
 def test_a_fresh_worker_imports_the_drivers_exact_algorithm(name):
@@ -76,9 +93,31 @@ def test_a_fresh_worker_imports_the_drivers_exact_algorithm(name):
     worker = Namespace(loss_family=args.loss_family, loss_family_ref=args.loss_family_ref)
     assert worker.loss_family_ref == BUILTIN_LOSS_FAMILIES.get(name, name)
     assert type(resolve_args_loss_family(worker)) is type(algorithm)
+    script = """
+import sys
+from argparse import Namespace
+from reef.train.slime_backend.objectives.loss_families import resolve_args_loss_family
+worker = Namespace(loss_family=sys.argv[1], loss_family_ref=sys.argv[2])
+algorithm = resolve_args_loss_family(worker)
+print(type(algorithm).__module__, type(algorithm).__qualname__, algorithm.loss_type)
+"""
+    search = os.pathsep.join(filter(None, [str(Path(__file__).resolve().parents[2]), os.environ.get("PYTHONPATH")]))
+    env = job_runtime_env({"PYTHONPATH": search})["env_vars"]
+    with TemporaryDirectory() as cwd:
+        process = subprocess.run(
+            [sys.executable, "-c", script, worker.loss_family, worker.loss_family_ref],
+            cwd=cwd,
+            env={**os.environ, **env},
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+    assert process.stdout.split() == [type(algorithm).__module__, type(algorithm).__qualname__, algorithm.loss_type]
 
 
 # Fixes: 3864baa58
+@pytest.mark.property
 @given(
     st.booleans(),
     st.booleans(),
@@ -112,12 +151,21 @@ def test_only_an_offloaded_buffer_without_a_backup_forbids_expandable_segments(
     # A corrected trainer must be admitted without requiring a change in the inherited environment.
     args.train_env_vars = {name: setting(False)}
     validate_training_worker_environment(args, environment)
+    assert environment == {name: setting(env)}
+    # Re-enable the setting after a successful validation to catch stale environment caches.
+    args.train_env_vars = {name: setting(True)}
+    if offload and (grad or param):
+        with pytest.raises(ValueError, match="in --train-env-vars"):
+            validate_training_worker_environment(args, environment)
+    else:
+        validate_training_worker_environment(args, environment)
 
 
 rate = st.one_of(st.none(), st.integers(0, 99))
 
 
 # Fixes: dd7827972
+@pytest.mark.property
 @given(rate, rate, rate, rate, st.booleans())
 @example(None, None, None, None, False)
 @example(None, None, None, None, True)
@@ -154,3 +202,11 @@ def test_megatron_dropout_defaults_to_zero_and_cli_overrides_model(
             for i, item in enumerate(flags)
             if item.split("=")[0] == key
         ] == [value]
+    # Adding a conflicting Hugging Face default cannot supersede the finalized launch flags.
+    config.attention_dropout, config.hidden_dropout = 0.99, 0.98
+    assert hf_architecture_arguments(flags, config) == flags
+    parser = ArgumentParser()
+    parser.add_argument("--attention-dropout", type=float)
+    parser.add_argument("--hidden-dropout", type=float)
+    worker, _ = parser.parse_known_args(flags)
+    assert [worker.attention_dropout, worker.hidden_dropout] == expected

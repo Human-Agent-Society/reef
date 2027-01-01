@@ -16,7 +16,9 @@ from collections.abc import Iterator
 
 import pytest
 
-torch = pytest.importorskip("torch")
+pytest.importorskip("torch")
+
+import torch
 
 #: The offsets that pinned Slime adds: chunk 1 starts at global layer 2, and
 #: this rank's first expert has global index 4.
@@ -104,7 +106,7 @@ def named_params_and_buffers(
     Like Slime 8a53b680, it takes exactly ``(args, model)``; a ``convert_to_global_name`` argument is a TypeError.
     """
     for vp_stage, chunk in enumerate(model):
-        chunk_weights = list(chunk.named_parameters())
+        chunk_weights: list[tuple[str, torch.Tensor]] = list(chunk.named_parameters())
         chunk_weights += [(name, buffer) for name, buffer in chunk.named_buffers() if "expert_bias" in name]
         for name, tensor in chunk_weights:
             layer = re.fullmatch(r"module\.module\.decoder\.layers\.(\d+)\.(.+)", name)
@@ -131,12 +133,10 @@ def actor_backup(model: list[torch.nn.Module]) -> dict[str, torch.Tensor]:
 
 
 @pytest.fixture()
-def slime_modules(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+def slime_modules(monkeypatch: pytest.MonkeyPatch) -> types.SimpleNamespace:
     """Install the two Slime modules that the function imports; return the one with the enumeration."""
-    misc = types.ModuleType("slime.backends.megatron_utils.misc_utils")
-    misc.strip_param_name_prefix = strip_param_name_prefix
-    common = types.ModuleType("slime.backends.megatron_utils.update_weight.common")
-    common.named_params_and_buffers = named_params_and_buffers
+    misc = types.SimpleNamespace(strip_param_name_prefix=strip_param_name_prefix)
+    common = types.SimpleNamespace(named_params_and_buffers=named_params_and_buffers)
     for name, module in {
         "slime": types.ModuleType("slime"),
         "slime.backends": types.ModuleType("slime.backends"),
@@ -147,26 +147,6 @@ def slime_modules(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     }.items():
         monkeypatch.setitem(sys.modules, name, module)
     return common
-
-
-@pytest.mark.unit
-def test_global_named_backup_is_rekeyed_to_its_own_backup_tensors(slime_modules: types.ModuleType) -> None:
-    from reef.train.slime_backend.reef_adapters.megatron.hf_export import rekey_backup_to_vp_stages
-
-    model = model_chunks()
-    backup = actor_backup(model)
-    backup_before = dict(backup)
-    live = {strip_param_name_prefix(name): tensor for name, tensor in named_params_and_buffers(slime_args(), model)}
-
-    rekeyed = rekey_backup_to_vp_stages(slime_args(), model, backup)
-
-    assert set(rekeyed) == set(EXPECTED_BACKUP_NAMES)
-    for local_name, backup_name in EXPECTED_BACKUP_NAMES.items():
-        assert rekeyed[local_name] is backup[backup_name]
-        assert rekeyed[local_name] is not live[backup_name]
-    # The input is unchanged: the same names hold the same tensor objects.
-    assert backup.keys() == backup_before.keys()
-    assert all(backup[name] is tensor for name, tensor in backup_before.items())
 
 
 @pytest.mark.property
@@ -202,12 +182,22 @@ def test_rekey_detects_weight_loss_and_permutations_anywhere_in_the_pipeline(sli
     assert all(repaired[local] is backup[key] for local, key in EXPECTED_BACKUP_NAMES.items())
 
 
-@pytest.mark.unit
-def test_iterator_caches_rekey_table_and_name_resolver_across_exports(
-    slime_modules: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.integration
+def test_bridge_exports_refresh_every_backed_tensor_while_reusing_only_name_mappings(
+    slime_modules: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from dataclasses import dataclass
+
+    from reef.train.slime_backend.reef_adapters.megatron import hf_export
     from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
 
+    @dataclass
+    class Task:
+        vp_stage: int
+        param_name: str
+        param_weight: torch.Tensor
+
+    monkeypatch.setattr(hf_export, "move_backup_to_cuda", lambda tensor: tensor)
     enumeration_calls = 0
     lookup_calls = 0
     original_enum = slime_modules.named_params_and_buffers
@@ -218,14 +208,10 @@ def test_iterator_caches_rekey_table_and_name_resolver_across_exports(
         return original_enum(args, chunks)
 
     monkeypatch.setattr(slime_modules, "named_params_and_buffers", counted_enum)
-    processors = types.ModuleType("slime.backends.megatron_utils.megatron_to_hf.processors")
-    processors.quantize_params = lambda *, converted_named_params, **_: converted_named_params
-    padding = types.ModuleType("slime.backends.megatron_utils.megatron_to_hf.processors.padding_remover")
-    padding.remove_padding = lambda _name, value, _vocab_size: value
-    megatron_utils = types.ModuleType("megatron.core.utils")
-    megatron_utils.unwrap_model = lambda chunks: chunks
-    megatron_core = types.ModuleType("megatron.core")
-    megatron_core.utils = megatron_utils
+    processors = types.SimpleNamespace(quantize_params=lambda *, converted_named_params, **_: converted_named_params)
+    padding = types.SimpleNamespace(remove_padding=lambda _name, value, _vocab_size: value)
+    megatron_utils = types.SimpleNamespace(unwrap_model=lambda chunks: chunks)
+    megatron_core = types.SimpleNamespace(utils=megatron_utils)
     for name, module in {
         "megatron": types.ModuleType("megatron"),
         "megatron.core": megatron_core,
@@ -259,13 +245,19 @@ def test_iterator_caches_rekey_table_and_name_resolver_across_exports(
             self._model_bridge = ModelBridge()
 
         def get_conversion_tasks(self, _model):
-            return []
+            tasks = []
+            for local in EXPECTED_BACKUP_NAMES:
+                _, stage, param = local.split(".", 2)
+                tasks.append(Task(int(stage), param, live[EXPECTED_BACKUP_NAMES[local]]))
+            return tasks
 
         def export_hf_weights(self, _model, *, cpu, conversion_tasks, merge_adapter_weights):
-            return [("decoder.final_layernorm.weight", torch.zeros(1))]
+            return [(f"vp_stages.{task.vp_stage}.{task.param_name}", task.param_weight) for task in conversion_tasks]
 
     model = model_chunks()
-    model[0].config = types.SimpleNamespace(share_embeddings_and_output_weights=False)
+    monkeypatch.setattr(
+        model[0], "config", types.SimpleNamespace(share_embeddings_and_output_weights=False), raising=False
+    )
     iterator = MegatronToHfWeightIterator.__new__(MegatronToHfWeightIterator)
     iterator.args = types.SimpleNamespace(
         layer_offsets=LAYER_OFFSETS, expert_offset=EXPERT_OFFSET, vocab_size=4, update_weight_buffer_size=1024
@@ -276,10 +268,18 @@ def test_iterator_caches_rekey_table_and_name_resolver_across_exports(
     iterator._rekey_table = None
     iterator._megatron_names = None
 
-    backup = actor_backup(model)
-    first = list(iterator.get_hf_weight_chunks(backup))
-    second = list(iterator.get_hf_weight_chunks(backup))
-
-    assert len(first) == 1 and len(second) == 1
-    assert enumeration_calls == 1
-    assert lookup_calls == 1
+    live = {strip_param_name_prefix(name): tensor for name, tensor in named_params_and_buffers(slime_args(), model)}
+    for revision in (1, 2):
+        backup = actor_backup(model)
+        for tensor in backup.values():
+            tensor.fill_(revision)
+        before = dict(backup)
+        chunks = list(iterator.get_hf_weight_chunks(backup))
+        assert len(chunks) == 1
+        exported = dict(chunks[0])
+        assert exported.keys() == EXPECTED_BACKUP_NAMES.keys()
+        for local, global_name in EXPECTED_BACKUP_NAMES.items():
+            assert exported[local] is before[global_name] and exported[local] is not live[global_name]
+            assert exported[local].eq(revision).all() and not live[global_name].any()
+        assert before.keys() == backup.keys() and all(before[k] is v for k, v in backup.items())
+    assert enumeration_calls == 1 and lookup_calls == len(EXPECTED_BACKUP_NAMES)
