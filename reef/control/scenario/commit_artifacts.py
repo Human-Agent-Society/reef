@@ -428,15 +428,15 @@ class CommitArtifacts:
         return repository.select(ArtifactSelection(artifact_ids))
 
     def training_start_snapshot(self, start: str, component: str) -> SnapshotRef:
-        """Resolve the parent of a publication, including an inactive checkpoint retained in memory.
+        """Resolve a publication's parent, including an inactive artifact retained in memory.
 
-        Public projections expose only the creation and current selection without a durable store. A late step
-        can still descend from an earlier checkpoint of this trainer in the same process.
+        Public projections expose only the creation and current selection without a durable store. The
+        component that published a checkpoint, sync or import can still use it as a training start.
         """
         if not self.commits.store.durable:
             for record in self.commits.store.history():
                 if (
-                    record.trained_artifact
+                    record.made_artifact
                     and self.owns(record, component)
                     and (record.artifact_ids or {}).get(component) == start
                 ):

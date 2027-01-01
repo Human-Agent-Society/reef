@@ -335,24 +335,36 @@ def test_restarts_preserve_the_job_and_block_start_changes_until_its_checkpoint_
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("in_memory, prior_job", [(True, False), (True, True), (False, False)])
+@pytest.mark.parametrize(
+    "in_memory, initial", [(True, "root"), (True, "job"), (True, "sync"), (False, "root"), (False, "sync")]
+)
 def test_a_late_checkpoint_branches_without_reparenting_or_reactivating_newer_steps(
-    tmp_path: Path, deployment: Deployment, in_memory: bool, prior_job: bool
+    tmp_path: Path, deployment: Deployment, in_memory: bool, initial: str
 ) -> None:
     training = HeldJobs(tmp_path / "checkpoints")
     dispatcher = deployment.open(training, in_memory=in_memory)
     scenario = loaded(dispatcher)
     root = root_artifact(scenario)
-    queue_request(scenario)
-    submit_job(scenario)
-    if prior_job:
+    earlier = []
+    if initial == "job":
+        queue_request(scenario)
+        submit_job(scenario)
         [previous] = submitted_jobs(training, 1)
         training.finish(previous)
         settle_job(scenario)
         root = committed_jobs(scenario.store.history())[previous.job_id].artifact_id
-        queue_request(scenario)
-        submit_job(scenario)
-    job = submitted_jobs(training, 2 if prior_job else 1)[-1]
+        earlier = COMPLETED
+    elif initial == "sync":
+        synced = tmp_path / "synced"
+        synced.mkdir()
+        (synced / VERSION_FILE).write_text("w-synced")
+        root = scenario.artifact_changes.sync_artifact(
+            Artifact.local(synced), component="weights", expected_selection=scenario.artifact_selection(), metrics={}
+        ).artifact_id
+        earlier = [None]  # A sync sets the training start without a job event.
+    queue_request(scenario)
+    submit_job(scenario)
+    job = submitted_jobs(training, 2 if initial == "job" else 1)[-1]
     saved = {}
     artifacts = {}
     for step in (8, 4, 2, 6):
@@ -382,9 +394,16 @@ def test_a_late_checkpoint_branches_without_reparenting_or_reactivating_newer_st
             assert scenario.next_commit() is None
     settle_job(scenario)
     assert scenario.next_commit() is None
-    assert job_events(scenario) == (COMPLETED if prior_job else []) + ["submitted", *(["checkpoint"] * 4), "finished"]
+    assert job_events(scenario) == [*earlier, "submitted", *(["checkpoint"] * 4), "finished"]
     assert committed_jobs(scenario.store.history())[job.job_id].artifact_id == artifacts[8]
     if in_memory:
+        if initial == "sync":
+            resolve_start = scenario.commit_artifacts.training_start_snapshot
+            assert resolve_start(root, "weights") == scenario.store.history()[0].snapshot
+            with pytest.raises(ValueError, match="no component 'harness'"):
+                resolve_start(root, "harness")
+            with pytest.raises(ArtifactNotFoundError):
+                scenario.artifact_snapshot(root, "weights")
         with pytest.raises(ArtifactNotFoundError):
             scenario.artifact_snapshot(artifacts[4], "weights")
         return
