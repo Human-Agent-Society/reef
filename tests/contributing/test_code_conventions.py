@@ -273,6 +273,7 @@ def test_optional_rebinding_preserves_the_skipped_path(policy, alias, error, bra
         "match value:\n    case {**ignore}: ignore(Exception)",
         "match value:\n    case ignore: pass\nignore(Exception)",
         "match value:\n    case ignore if enabled: pass\n    case _: ignore(Exception)",
+        "match value:\n    case (0 | _) as ignore if enabled: pass\n    case _: ignore(Exception)",
         "while True:\n    ignore = print\n    break\nignore(Exception)",
         "(ignore := print) and enabled\nignore(Exception)",
         "while (ignore := get_callback()): break\nignore(Exception)",
@@ -319,7 +320,17 @@ try: run()
 
 @pytest.mark.unit
 @given(
-    pattern=st.sampled_from(["matched", "_ as matched", "0 | _", "(0 | _) as matched", "0 as matched", "0 | 1"]),
+    pattern=st.sampled_from(
+        [
+            "matched",
+            "_ as matched",
+            "0 | _",
+            "(0 | _) as matched",
+            "(0 as matched) | (_ as matched)",
+            "0 as matched",
+            "0 | 1",
+        ]
+    ),
     guarded=st.booleans(),
 )
 def test_only_unguarded_irrefutable_patterns_always_replace_an_alias(policy, pattern, guarded):
