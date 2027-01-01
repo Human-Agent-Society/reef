@@ -11,9 +11,12 @@ from itertools import product
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from reef_client.serve import CapturedTurn
+from reef_client.sse import SSEAccumulator
 from tests.support.coordination import memory_coordination
-from tests.support.provider_streams import STREAMS, folded
+from tests.support.provider_streams import STREAMS
 from tests.support.rollout_worker import (
     ACCESS_ERROR,
     ANSWER,
@@ -215,51 +218,55 @@ def test_rollout_refusals_depend_on_the_last_answer_and_the_tool_bearing_subsequ
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("turns", "failure"),
-    [
-        # No failed call, and a refusal of a provider's limit is no failure of the service.
-        ([(200, 0, 10), (429, 10, 1), (200, 11, 10)], None),
-        # A short failure in a long run of calls leaves the score: 10 s of 1000 s.
-        ([(200, 0, 500), (502, 500, 10), (200, 510, 490)], None),
-        # So do a few short failures: 30 s of 1000 s.
-        ([(200, 0, 300), (502, 300, 10), (200, 310, 300), (503, 610, 10), (500, 620, 10), (200, 630, 370)], None),
-        # A call that waited out the request timeout took much of the time: 300 s of 1000 s.
-        (
-            [(200, 0, 400), (502, 400, 300), (200, 700, 300)],
-            (
-                "the inference service failed 1 of 3 model calls, which took 300 s of 1000 s of model calls; "
-                "the rollout has no score"
-            ),
-        ),
-        # The agent stopped on a failed call, however short it was.
-        (
-            [(200, 0, 990), (503, 990, 1)],
-            (
-                "the inference service failed 1 of 2 model calls, the last one among them, which took 1 s of 991 s of "
-                "model calls; the rollout has no score"
-            ),
-        ),
-    ],
+@settings(max_examples=60, deadline=None)
+@given(
+    st.lists(
+        st.tuples(st.sampled_from([200, 402, 429, 500, 502, 503]), st.integers(0, 1000), st.integers(1, 500)),
+        min_size=1,
+        max_size=12,
+    )
 )
-def test_rollout_calls_name_a_service_failure_that_took_the_last_call_or_much_of_the_time(turns, failure):
-    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
-    for status, started_at, duration_s in turns:
-        calls.call_captured(timed_turn(status, 1000.0 + started_at, duration_s))
-    calls.close()
-    assert calls.service_failure() == failure
+@example([(200, 0, 10)])
+@example([(200, 0, 10), (429, 10, 1), (200, 11, 10)])
+@example([(200, 0, 500), (502, 500, 10), (200, 510, 490)])
+@example([(200, 0, 300), (502, 300, 10), (200, 310, 300), (503, 610, 10), (500, 620, 10), (200, 630, 370)])
+@example([(200, 0, 400), (502, 400, 300), (200, 700, 300)])
+@example([(200, 0, 990), (503, 990, 1)])
+@example([(502, 0, 49), (200, 999, 1)])
+@example([(502, 0, 50), (200, 999, 1)])
+@example([(502, 490, 50), (200, 0, 1000)])
+def test_rollout_calls_name_a_service_failure_that_took_the_last_call_or_much_of_the_time(turns):
+    # Compare with the whole wall-clock interval, including gaps and overlapping calls.
+    span = max(start + duration for _, start, duration in turns) - min(start for _, start, _ in turns)
+    failures = [duration for status, _, duration in turns if status >= 500]
+    failed_last = turns[-1][0] >= 500
+    expected = None
+    if failed_last or 20 * sum(failures) >= span:
+        last = ", the last one among them" if failed_last else ""
+        expected = (
+            f"the inference service failed {len(failures)} of {len(turns)} model calls{last}, which "
+            f"took {sum(failures)} s of {span} s of model calls; the rollout has no score"
+        )
 
-
-@pytest.mark.unit
-@pytest.mark.parametrize("late_status", [200, 429, 502])
-def test_a_call_that_ends_after_its_trial_ended_changes_no_count_of_the_trial(late_status: int) -> None:
-    # A stream that the end of the rollout cut lands in the capture after the worker closed the calls.
-    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
-    calls.call_captured(timed_turn(200, 1000.0, 10.0))
-    calls.close()
-    calls.call_captured(timed_turn(late_status, 1011.0, 1.0))
-    counts = (calls.next_index, calls.submitted, calls.answered, calls.service_failure(), calls.refusal(True))
-    assert counts == (1, 1, 1, None, None)
+    endpoints = UnreachableEndpoints()
+    pending = PendingCalls()
+    calls = RolloutCalls(endpoints, rollout(), 1, pending)
+    try:
+        for status, start, duration in turns:
+            calls.call_captured(timed_turn(status, 1000.0 + start, duration))
+    finally:
+        calls.close()
+    assert calls.service_failure() == expected
+    answered = sum(status == 200 for status, _, _ in turns)
+    assert calls.answered == answered
+    refusal = calls.refusal(True)
+    # A response captured after close cannot change the verdict or enter the stored history.
+    for status in (200, 429, 502):
+        calls.call_captured(timed_turn(status, 3000.0, 1.0))
+        assert (calls.next_index, calls.submitted, calls.answered) == (len(turns), len(turns), answered)
+        assert (calls.service_failure(), calls.refusal(True)) == (expected, refusal)
+    assert pending.wait_at_most(0, timeout_seconds=30)
+    assert [call.summary.index for call in endpoints.calls] == list(range(len(turns)))
 
 
 @pytest.mark.unit
@@ -334,22 +341,40 @@ def test_a_call_whose_writer_thread_does_not_start_is_kept_once_with_its_own_ind
 
 @pytest.mark.unit
 @pytest.mark.parametrize(("route", "ending"), list(STREAMS))
-def test_a_stream_that_ends_before_its_terminal_event_is_a_failed_call_of_the_service(route, ending):
-    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
+@settings(max_examples=6, deadline=None)
+@given(width=st.integers(1, 256))
+@example(width=1)
+@example(width=4096)
+def test_a_stream_that_ends_before_its_terminal_event_is_a_failed_call_of_the_service(route, ending, width):
+    wire = STREAMS[route, ending]
+    reader = SSEAccumulator()
+    for offset in range(0, len(wire), width):
+        reader.feed(wire[offset : offset + width])
+    reader.finish()
+
+    endpoints = UnreachableEndpoints()
+    pending = PendingCalls()
+    calls = RolloutCalls(endpoints, rollout(), 1, pending)
     request = {"messages": [], "stream": True, "tools": [{"type": "function", "function": {"name": "bash"}}]}
-    calls.call_captured(timed_turn(200, 1000.0, 10.0, with_tools=True))
-    calls.call_captured(
-        CapturedTurn("", route, 200, request, folded(STREAMS[route, ending]), None, True, 1.0, at=1011.0)
-    )
-    calls.close()
-    if ending == "complete":
-        assert (calls.answered, calls.service_failure()) == (2, None)
-    else:
-        assert calls.answered == 1
-        assert calls.service_failure() == (
-            "the inference service failed 1 of 2 model calls, the last one among them, which took 1 s of 11 s of "
-            "model calls; the rollout has no score"
-        )
+    try:
+        calls.call_captured(timed_turn(200, 1000.0, 10.0, with_tools=True))
+        calls.call_captured(CapturedTurn("", route, 200, request, reader.completion, None, True, 1.0, at=1011.0))
+        if ending == "complete":
+            assert (calls.answered, calls.service_failure()) == (2, None)
+        else:
+            assert calls.answered == 1
+            assert calls.service_failure() == (
+                "the inference service failed 1 of 2 model calls, the last one among them, which took 1 s of 11 s of "
+                "model calls; the rollout has no score"
+            )
+        # A later success brings the time lost to a cut stream below five percent.
+        calls.call_captured(timed_turn(200, 1011.0, 10.0, with_tools=True))
+    finally:
+        calls.close()
+    assert calls.service_failure() is None
+    assert calls.answered == (3 if ending == "complete" else 2)
+    assert pending.wait_at_most(0, timeout_seconds=30)
+    assert [call.summary.index for call in endpoints.calls] == [0, 1, 2]
 
 
 @pytest.mark.unit

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from argparse import Namespace
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -585,57 +586,93 @@ def test_a_dataset_job_rejects_an_incomplete_rollout_batch(
         stack.component.close()
 
 
+@contextmanager
+def dataset_runner(**options):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        set_dataset_args(patch)
+        stack, events, group = dataset_stack(Path(directory).resolve(), **options)
+        try:
+            yield stack, events, group
+        finally:
+            stack.component.close()
+
+
 @pytest.mark.unit
-@pytest.mark.parametrize("offset", [0, 1, 2, 4, 5])
-def test_dataset_input_offset_is_applied_once(tmp_path, dataset_args, monkeypatch, offset):
-    stack, _, group = dataset_stack(tmp_path, rollouts_per_epoch=2)
-    try:
-        job = dataset_job(stack, "job-0", epochs=2)
+@settings(max_examples=10, deadline=None)
+@given(per_epoch=st.integers(1, 4), epochs=st.integers(1, 3), interval=st.integers(1, 5), offset=st.integers(0, 8))
+@example(per_epoch=2, epochs=2, interval=2, offset=0)
+@example(per_epoch=2, epochs=2, interval=2, offset=1)
+@example(per_epoch=2, epochs=2, interval=2, offset=2)
+@example(per_epoch=2, epochs=2, interval=2, offset=4)
+@example(per_epoch=2, epochs=2, interval=2, offset=5)
+@example(per_epoch=3, epochs=3, interval=3, offset=2)
+def test_dataset_input_offset_is_applied_once(per_epoch, epochs, interval, offset):
+    total = per_epoch * epochs
+    # Sampling exactly the requested batch remains a fixed-consumption plan.
+    with dataset_runner(rollouts_per_epoch=per_epoch, rollout_batch_size=2, over_sampling_batch_size=2) as (
+        stack,
+        events,
+        group,
+    ):
+        job = dataset_job(stack, "job-0", epochs=epochs, save_interval=interval)
         job = replace(job, parameters={**job.parameters, "resume_step": offset})
         directory = stack.component.job_directory(job.job_id)
         directory.mkdir(parents=True)
-        if offset > 4:
-            with pytest.raises(ValueError, match="exceeds"):
+        if offset > total:
+            with pytest.raises(ValueError, match=f"resume_step {offset} exceeds the plan of {total} rollouts"):
                 stack.component.run(job, directory)
-            assert not group.records and not stack.group.train_calls
+            assert not events and not group.records and not stack.group.train_calls
             return
-        if offset < 2:
-            with monkeypatch.context() as patch:
-                patch.setattr(stack.component, "stopping", lambda directory: len(stack.group.saved) == 1)
-                stack.component.run(job, directory)
+
+        checkpoints = [step for step in range(offset + 1, total + 1) if step % interval == 0 or step == total]
+        # Stop after the first save and replay the original request. The durable checkpoint
+        # replaces its initial offset, even when the first interval was short.
+        first = checkpoints[0] if checkpoints else total
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(stack.component, "stopping", lambda directory: bool(stack.group.saved))
+            assert stack.component.run(job, directory)["trained_steps"] == first
         metrics = stack.component.run(job, directory)
-        assert metrics["dataset_rollouts"] == metrics["trained_steps"] == 4
-        assert [record["skip_rollouts"] for record in group.records] == [
-            max(offset, i // 2 * 2) for i in range(offset, 4)
-        ]
-        assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [
-            i for i in (2, 4) if i > offset
-        ]
-        assert len(stack.group.train_calls) == 4 - offset
-    finally:
-        stack.component.close()
+        assert metrics["dataset_rollouts"] == metrics["trained_steps"] == total
+        assert [record["skip_rollouts"] for record in group.records] == [offset] * (first - offset) + [first] * (
+            total - first
+        )
+        assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == checkpoints
+        assert stack.group.train_calls == [(i, f"rollout-data-{i}") for i in range(total - offset)]
+        assert [native for native, _ in stack.group.saved] == [step - offset - 1 for step in checkpoints]
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "options",
-    [
-        {"partial_rollout": True},
-        {"over_sampling_batch_size": 2},
-        {"dynamic_sampling_filter_path": "filter"},
-        {"rollout_function_path": "custom.generate"},
-    ],
+@settings(max_examples=10, deadline=None)
+@given(
+    batch=st.integers(1, 8),
+    offset=st.integers(1, 3),
+    option=st.sampled_from(
+        ["partial_rollout", "over_sampling_batch_size", "dynamic_sampling_filter_path", "rollout_function_path"]
+    ),
 )
-def test_dataset_offset_refuses_variable_prompt_consumption(tmp_path, dataset_args, options):
-    stack, events, _ = dataset_stack(tmp_path, **options)
-    try:
+@example(batch=1, offset=1, option="partial_rollout")
+@example(batch=1, offset=1, option="over_sampling_batch_size")
+@example(batch=1, offset=1, option="dynamic_sampling_filter_path")
+@example(batch=1, offset=1, option="rollout_function_path")
+def test_dataset_offset_refuses_variable_prompt_consumption(batch, offset, option):
+    variable = {
+        "partial_rollout": True,
+        "over_sampling_batch_size": batch + 1,
+        "dynamic_sampling_filter_path": "filter",
+        "rollout_function_path": "custom.generate",
+    }
+    with dataset_runner(rollout_batch_size=batch, **{option: variable[option]}) as (stack, events, group):
         job = dataset_job(stack, "job-0")
-        job = replace(job, parameters={**job.parameters, "resume_step": 1})
+        resumed = replace(job, parameters={**job.parameters, "resume_step": offset})
+        directory = stack.component.job_directory(job.job_id)
         with pytest.raises(ValueError, match="fixed number"):
-            stack.component.run(job, stack.component.job_directory(job.job_id))
-        assert not events and not stack.group.train_calls
-    finally:
-        stack.component.close()
+            stack.component.run(resumed, directory)
+        assert not events and not stack.group.train_calls and not (stack.root / DATASET_FILE).exists()
+
+        # With no skipped inputs, even variable consumption can start at the first prompt.
+        assert stack.component.run(job, directory)["trained_steps"] == 4
+        assert [record["skip_rollouts"] for record in group.records] == [0] * 4
+        assert [item.step for item in stack.component.saved(directory)] == [2, 4]
 
 
 @pytest.mark.unit

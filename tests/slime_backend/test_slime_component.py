@@ -14,6 +14,7 @@ import re
 import sys
 import types
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
@@ -410,23 +411,30 @@ def test_the_fixed_batch_minimum_includes_virtual_pipeline_alignment():
 
 
 @pytest.mark.unit
-def test_dynamic_admission_detects_alignment_after_native_packing() -> None:
+@given(ranks=st.integers(2, 8), half=st.integers(1, 32), step_offset=st.integers(0, 16))
+@example(ranks=2, half=2, step_offset=0)
+@hypothesis_settings(max_examples=16, deadline=None)
+def test_dynamic_admission_detects_alignment_after_native_packing(ranks: int, half: int, step_offset: int) -> None:
     pytest.importorskip("slime.utils.dp_schedule")
+    budget = 2 * half
     processor = TrainingBatchProcessor(
         SlimeArguments(
-            max_tokens_per_gpu=4,
+            max_tokens_per_gpu=budget,
             balance_by_flops=False,
             balance_data=False,
             reef_rollout_tensor_dtypes={},
         ),
-        {"dp_size": 2},
+        {"dp_size": ranks},
     )
-    data = {"rollout_ids": list(range(7)), "external_step_sizes": [4, 3], "tokens": [[0] * 4 for _ in range(7)]}
-    with pytest.raises(ValueError, match="optimizer step 2 has 3 rows"):
-        processor.check_external_steps(data, 0)
-    # Three rows still fit when the packer can put two in one microbatch.
-    data["tokens"][-2:] = [[0] * 2] * 2
-    processor.check_external_steps(data, 0)
+    # All but the last two rows occupy a full bin. An extra token forces the second
+    # step to use one more bin than ranks, leaving too few rows for an aligned group.
+    sizes = [2 * ranks, ranks + 1]
+    tokens = [[0] * budget for _ in range(sum(sizes) - 2)] + [[0] * half, [0] * (half + 1)]
+    data = {"rollout_ids": list(range(sum(sizes))), "external_step_sizes": sizes, "tokens": tokens}
+    with pytest.raises(ValueError, match=f"optimizer step {step_offset + 2} has {ranks + 1} rows"):
+        processor.check_external_steps(data, 0, step_offset=step_offset)
+    tokens[-1].pop()
+    processor.check_external_steps(data, 0, step_offset=step_offset)
 
 
 @pytest.mark.unit
@@ -2636,23 +2644,49 @@ def test_job_options_control_scheduler_override_opt_out(step, saved, requested, 
 
 
 @pytest.mark.unit
-def test_a_job_cannot_continue_a_rollout_whose_checkpoint_retention_deleted(tmp_path: Path) -> None:
-    saved_rollout(tmp_path, 9, {"has_optimizer_state": True})
+def test_a_job_cannot_continue_a_rollout_whose_checkpoint_retention_deleted(tmp_path: Path, build_calls) -> None:
+    storage = checkpoint_storage(tmp_path)
+    actor = FakeTrainGroup(storage.hf_template, megatron_root=storage.megatron_root)
+    # Keep one previously saved pair in addition to the space reserved for the next save.
+    reservation = storage.validate_capacity()["reservation_bytes"]
+    storage.config = replace(storage.config, max_storage_bytes=reservation + 2)
+    for rollout_id in (3, 6, 9):
+        with storage.admit(rollout_id=rollout_id) as plan:
+            assert not plan["blocked"], plan["reasons"]
+            actor.save_model(rollout_id)
+            storage.complete(f"job-{rollout_id}", rollout_id, reward=None)
+    assert not any(path.exists() for path in storage.pair_paths(3))
     with pytest.raises(ValueError, match="checkpoint retention deleted it"):
-        startup.check_start_checkpoint(start_args(tmp_path), 3, None)
+        start_slime_runner(settings(), *first_job(tmp_path, 3))
+    assert "start" not in build_calls["events"]
+
+    # The surviving older checkpoint is still a legal start and cannot overwrite the latest.
+    runner = start_slime_runner(settings(), *first_job(tmp_path, 6))
+    try:
+        assert runner.loaded_rollout_id == 6
+        assert runner.next_rollout_id == 10
+    finally:
+        runner.close()
 
 
 @pytest.mark.unit
-def test_the_startup_weights_load_only_on_a_first_start(tmp_path: Path) -> None:
+def test_the_startup_weights_load_only_on_a_first_start(tmp_path: Path, stacks) -> None:
     # Before any checkpoint, Slime's own parse already chose what the workers load.
     first = start_args(tmp_path, load="/models/test")
     startup.load_start_checkpoint(first, None, None)
     assert first == start_args(tmp_path, load="/models/test")
     with pytest.raises(ValueError, match="the startup weights hold no optimizer state"):
         startup.check_start_checkpoint(start_args(tmp_path), None, True)
-    saved_rollout(tmp_path, 2, {"has_optimizer_state": True})
+    stack = stacks(tmp_path)
+    status = stack.run("sft", step=0)
+    assert status.state == "finished", status.error
     with pytest.raises(ValueError, match="only before the first saved rollout"):
-        startup.check_start_checkpoint(start_args(tmp_path), None, None)
+        startup.load_start_checkpoint(first, None, None)
+    assert first == start_args(tmp_path, load="/models/test")
+    (checkpoint,) = status.checkpoints
+    rollout = SlimeStart.read(Path(checkpoint.path)).rollout_id
+    startup.load_start_checkpoint(first, rollout, True)
+    assert (first.ckpt_step, first.start_rollout_id, first.no_load_optim) == (0, 1, False)
 
 
 @pytest.mark.unit
@@ -2758,63 +2792,122 @@ def test_recover_confirmed_updates_when_the_native_save_precedes_its_record(tmp_
     assert SlimeStart.read(Path(checkpoint.path)).schedule_state == LearningRateScheduleState(WARMUP, updates)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("offset", [0, 1, 2, 3])
-def test_trajectory_input_offset_keeps_the_original_horizon(tmp_path, stacks, offset):
-    stack = stacks(tmp_path)
-    job = TrainingJob(
+@contextmanager
+def trajectory_runner(**options):
+    with TemporaryDirectory() as root:
+        stack = Stack(Path(root).resolve(), **options)
+        try:
+            yield stack
+        finally:
+            stack.component.close()
+
+
+def trajectory_job(stack: Stack, rows: int, offset: object, interval: int) -> TrainingJob:
+    return TrainingJob(
         "job-0",
         "slime",
         stack.start,
-        job_data_ref(batch_for(0)),
-        {**parameters("sft"), "resume_step": offset, "save_interval": 1},
+        job_data_ref(batch_for(0, rewards=(1.0,) * rows)),
+        {
+            **parameters("sft"),
+            "resume_step": offset,
+            "save_interval": interval,
+            "scheduling": {"remainder": "partial"},
+        },
         scenario="s",
     )
-    directory = stack.component.job_directory(job.job_id)
-    directory.mkdir(parents=True)
-    if offset > 2:
-        with pytest.raises(ValueError, match="exceeds"):
-            stack.component.run(job, directory)
+
+
+@pytest.mark.unit
+@hypothesis_settings(max_examples=10, deadline=None)
+@given(rows=st.integers(1, 9), batch=st.integers(1, 4), offset=st.integers(0, 6))
+@example(rows=2, batch=1, offset=0)
+@example(rows=7, batch=3, offset=1)
+@example(rows=2, batch=1, offset=2)
+@example(rows=2, batch=1, offset=3)
+def test_trajectory_input_offset_keeps_the_original_horizon(rows: int, batch: int, offset: int):
+    # Partition the original input before skipping. A final short batch still counts as one step.
+    artifacts = [f"artifact-{i}" for i in range(rows)]
+    batches = [artifacts[i : i + batch] for i in range(0, rows, batch)]
+    with trajectory_runner(global_batch_size=batch) as stack:
+        job = trajectory_job(stack, rows, offset, 1)
+        directory = stack.component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+        if offset > len(batches):
+            with pytest.raises(ValueError, match=f"resume_step {offset} exceeds the plan of {len(batches)} batches"):
+                stack.component.run(job, directory)
+            assert not stack.group.train_calls and not stack.group.saved
+            return
+        metrics = stack.component.run(job, directory)
+        assert metrics["trained_steps"] == len(batches)
+        assert [item.step for item in stack.component.saved(directory)] == list(range(offset + 1, len(batches) + 1))
+        assert [call["producing_artifact_ids"] for call in stack.processor.calls] == batches[offset:]
+        assert [call["external_step_sizes"] for call in stack.processor.calls] == [
+            [len(part)] for part in batches[offset:]
+        ]
+        assert len(stack.group.saved) == len(batches) - offset
+
+
+@pytest.mark.unit
+@hypothesis_settings(max_examples=10, deadline=None)
+@given(
+    invalid=st.one_of(
+        st.booleans(),
+        st.integers(max_value=-1),
+        st.floats(allow_nan=False, allow_infinity=False),
+        st.text(max_size=8),
+        st.none(),
+        st.just([]),
+        st.just({}),
+    )
+)
+@example(invalid=True)
+@example(invalid=False)
+@example(invalid=1.0)
+@example(invalid="1")
+@example(invalid=-1)
+@example(invalid=None)
+def test_input_offset_requires_a_nonnegative_integer(invalid):
+    with trajectory_runner() as stack:
+        job = trajectory_job(stack, 2, invalid, 1)
+        with pytest.raises(ValueError, match="resume_step must be a nonnegative integer"):
+            stack.component.submit(job)
+        with pytest.raises(KeyError):
+            stack.component.status(job.job_id)
         assert not stack.group.train_calls
-        return
-    metrics = stack.component.run(job, directory)
-    assert metrics["trained_steps"] == 2
-    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == list(range(offset + 1, 3))
-    assert [call["producing_artifact_ids"] for call in stack.processor.calls] == [
-        [f"artifact-{i}"] for i in range(offset, 2)
-    ]
-    assert len(stack.group.saved) == 2 - offset
+        # Admission failures must leave the job ID reusable for the corrected request.
+        stack.component.submit(replace(job, parameters={**job.parameters, "resume_step": 1}))
+        status = finished(stack.component, job.job_id)
+        assert status.state == "finished", status.error
+        assert [item.step for item in status.checkpoints] == [2]
+        assert [call["producing_artifact_ids"] for call in stack.processor.calls] == [["artifact-1"]]
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("invalid", [True, False, -1, 1.0, "1", None])
-def test_input_offset_requires_a_nonnegative_integer(tmp_path, stacks, invalid):
-    with pytest.raises(ValueError, match="resume_step"):
-        stacks(tmp_path).component.job_parameters({"objective": "sft", "resume_step": invalid})
-
-
-@pytest.mark.unit
-def test_offset_inside_an_interval_keeps_checkpoint_steps_separate_from_native_ids(tmp_path, stacks):
-    stack = stacks(tmp_path, start_rollout_id=7)
-    SlimeStart(6, None, {}, None).write(Path(stack.start))
-    job = TrainingJob(
-        "job-0",
-        "slime",
-        stack.start,
-        job_data_ref(batch_for(0, rewards=(1.0,) * 5)),
-        {**parameters("sft"), "resume_step": 1, "save_interval": 3},
-        scenario="s",
-    )
-    directory = stack.component.job_directory(job.job_id)
-    directory.mkdir(parents=True)
-    metrics = stack.component.run(job, directory)
-    assert metrics["trained_steps"] == 5
-    assert [item.step for item in stack.component.saved(directory)] == [3, 5]
-    assert [item["producing_artifact_ids"] for item in stack.processor.calls] == [
-        ["artifact-1", "artifact-2"],
-        ["artifact-3", "artifact-4"],
-    ]
-    assert stack.group.saved == [(7, True), (8, True)]
+@hypothesis_settings(max_examples=8, deadline=None)
+@given(native=st.integers(1, 50), interval=st.integers(2, 6), remaining=st.integers(1, 8), offset=st.integers(1, 6))
+@example(native=7, interval=3, remaining=4, offset=1)
+def test_offset_inside_an_interval_keeps_checkpoint_steps_separate_from_native_ids(
+    native, interval, remaining, offset
+):
+    with trajectory_runner(start_rollout_id=native) as stack:
+        SlimeStart(native - 1, None, {}, None).write(Path(stack.start))
+        total = offset + remaining
+        job = trajectory_job(stack, total, offset, interval)
+        directory = stack.component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+        metrics = stack.component.run(job, directory)
+        assert metrics["trained_steps"] == total
+        # Mark checkpoints on the full plan before discarding its completed prefix.
+        stops = [step for step in range(1, total + 1) if step > offset and (step % interval == 0 or step == total)]
+        assert [
+            (item.step, SlimeStart.read(Path(item.path)).rollout_id) for item in stack.component.saved(directory)
+        ] == list(zip(stops, range(native, native + len(stops)), strict=True))
+        assert [call["producing_artifact_ids"] for call in stack.processor.calls] == [
+            [f"artifact-{i}" for i in range(first, last)]
+            for first, last in zip([offset, *stops[:-1]], stops, strict=True)
+        ]
+        assert stack.group.saved == [(native + i, True) for i in range(len(stops))]
 
 
 @pytest.mark.unit
