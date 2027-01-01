@@ -133,6 +133,8 @@ def request_json(item: WorkItem) -> dict[str, JsonValue]:
     - ``text``: what the person asked.
     - ``sources``: the selectors and counts at admission, when known.
     - ``sample_count``: the number of samples that the request names, 0 or more.
+    - ``parameters``: the JSON object that the request gave, ``{}`` when it gave none, without the backend's defaults.
+      The ``request.parameters`` of its job repeats it.
     - ``train_from``: the artifact that the job starts from, or None.
     - ``created_at``: the ISO 8601 UTC time at which control stored the request.
     - ``state``: ``queued`` while no commit consumed the request and its step did not fail; ``failed`` when its step
@@ -148,6 +150,7 @@ def request_json(item: WorkItem) -> dict[str, JsonValue]:
         "text": request.text,
         "sample_count": len(request.samples),
         **source_fields(request.source_counts),
+        "parameters": dict(request.parameters),
         "train_from": request.train_from,
         "created_at": utc_time(item.created_at),
         "state": "failed" if failure is not None else "consumed" if item.final else "queued",

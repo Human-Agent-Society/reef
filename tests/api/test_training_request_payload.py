@@ -124,6 +124,7 @@ def test_an_envelope_restores_private_selection_but_summarizes_only_source_count
             {"kind": "set", "name": "both", "positions": list(range(len(samples)))},
             {"kind": "set", "name": "first", "positions": list(range(first))},
         ],
+        "parameters": {"image": "trainer@2", "swift": {"save_steps": 25}},
     }
     with pytest.raises(MessageError, match="select training data with sets"):
         requests.TrainingRequest.from_command(payload)
@@ -144,6 +145,7 @@ def test_an_envelope_restores_private_selection_but_summarizes_only_source_count
         "artifact_id": "a1",
         "session": "private",
         "requires": [],
+        "parameters": {"image": "trainer@2", "swift": {"save_steps": 25}},
     }
     assert work_requests.request_json(item) == {
         "id": request_id,
@@ -153,6 +155,7 @@ def test_an_envelope_restores_private_selection_but_summarizes_only_source_count
             {"kind": "set", "name": "both", "count": len(samples)},
             {"kind": "set", "name": "first", "count": first},
         ],
+        "parameters": {"image": "trainer@2", "swift": {"save_steps": 25}},
         "train_from": None,
         "created_at": "1970-01-01T00:00:00+00:00",
         "state": "queued",
@@ -180,6 +183,7 @@ def test_a_consumed_request_keeps_the_reason_for_its_failure() -> None:
         summary = work_requests.request_json(stored)
         assert summary["state"] == ("consumed" if failure is None else "failed")
         assert summary["error"] == failure
+        assert summary["parameters"] == {}
     for job in (None, {"job_id": "job-1"}):
         answer = work_requests.RequestCancel(job is None, job).to_json("demo", "r1")
         assert answer == {"scenario": "demo", "request_id": "r1", "queued": job is None, "job": job}
