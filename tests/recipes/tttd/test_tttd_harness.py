@@ -412,3 +412,109 @@ def test_result_decoder_bounds_file_read(monkeypatch):
     with pytest.raises(ValueError, match="program result is too large"):
         _result_codec.read_result(result_file)
     assert result_file.tell() == 33
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [
+        ({"score": 0.0, "reason": "program failed", "valid": False}, "program failed"),
+        ({"score": 1.0, "reason": "rejected", "valid": False}, "rejected"),
+        ({"score": 0.0, "reason": "legacy failure"}, "legacy failure"),
+        ({"score": -1.0, "reason": "negative score"}, "negative score"),
+        ({"score": float("nan"), "reason": "bad number", "valid": True}, "bad number"),
+    ],
+)
+def test_judge_scorer_rejects_invalid_and_non_finite_responses(monkeypatch, payload, error):
+    from recipes.tttd.examples.tttd.harness import scorer as scorer_module
+
+    class Response(BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr(
+        scorer_module.urllib.request, "urlopen", lambda *_args, **_kwargs: Response(json.dumps(payload).encode())
+    )
+    judge = scorer_module.JudgeScorer("http://judge.local")
+
+    with pytest.raises(ValueError, match=re.escape(error)):
+        judge("```python\nx = 1\n```")
+
+
+@pytest.mark.unit
+def test_judge_scorer_accepts_valid_zero_score_response(monkeypatch):
+    from recipes.tttd.examples.tttd.harness import scorer as scorer_module
+
+    class Response(BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    payload = {"score": 0.0, "reason": "sum of radii = 0.000000000000", "valid": True}
+    monkeypatch.setattr(
+        scorer_module.urllib.request, "urlopen", lambda *_args, **_kwargs: Response(json.dumps(payload).encode())
+    )
+    scored = scorer_module.JudgeScorer("http://judge.local")("```python\nx = 1\n```")
+
+    assert scored.reward == 0.0
+    assert scored.value == 0.0
+
+
+def test_judge_rejected_programs_stay_out_of_puct_archive(monkeypatch, tmp_path):
+    import importlib.util
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    from recipes.tttd.examples.tttd.harness.scorer import JudgeScorer
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "judge"))
+    judge_path = EXAMPLE / "harbor" / "circle_packing_26" / "environment" / "judge_server.py"
+    spec = importlib.util.spec_from_file_location("test_tttd_archive_judge", judge_path)
+    assert spec is not None and spec.loader is not None
+    judge_server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(judge_server)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), judge_server.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    valid_code = (
+        "def run_packing():  # VALID\n"
+        "    centers = [[(2 * i + 1) / 12, (2 * j + 1) / 12] for i in range(6) for j in range(6)][:26]\n"
+        "    return centers, [1 / 12] * 26, 26 / 12\n"
+    )
+    crash_code = "def run_packing():  # CRASH\n    raise RuntimeError('attempt %d')\n"
+    parents: list[str] = []
+
+    def generate(request):
+        prompt = request["messages"][0]["content"]
+        parents.append("valid" if "# VALID" in prompt else "CRASHED" if "# CRASH" in prompt else "seed")
+        code = valid_code if len(parents) == 1 else crash_code % len(parents)
+        return {"choices": [{"message": {"content": f"```python\n{code}\n```"}}]}
+
+    try:
+        harness = TTTDiscoverHarness(
+            generate,
+            JudgeScorer(f"http://127.0.0.1:{server.server_port}", timeout_s=60),
+            "Pack 26 circles.",
+            model="test-model",
+            groups_per_step=2,
+            rollouts_per_group=3,
+            max_workers=1,
+        )
+        for step in range(3):
+            harness.run_step(step)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    stored = [item for item in harness.archive.candidates if not item.seed]
+    assert len(stored) == 1
+    assert "# VALID" in stored[0].solution
+    assert stored[0].q == pytest.approx(26 / 12)
+    assert "CRASHED" not in parents
