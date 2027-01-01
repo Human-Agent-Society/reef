@@ -7,13 +7,16 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.artifact_backend_plugin import TestArtifactBackend
 from tests.support.coordination import memory_coordination
 from tests.support.git_lfs import fake_git_lfs
@@ -29,6 +32,7 @@ from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.git_lfs_contents import GitLFSContents
 from reef.artifact.git_lfs_workspace import remove_workspace
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.api.app import maintain_training_data
 from reef.control.scenario.live_objects import DeploymentChecks
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.training_requests import ScenarioTrainingRequests
@@ -1756,6 +1760,40 @@ def test_the_job_of_a_request_that_was_cancelled_meanwhile_is_cancelled_when_it_
     assert [view.status(job_id).state for job_id in ("kept", "automatic")] == ["running", "running"]
     assert cancel_request_jobs(queue, "s", "r2")["error"] == REQUEST_CANCELLED_ERROR
     assert requests.cancel("missing") is None
+
+
+@pytest.mark.unit
+@settings(max_examples=9, deadline=None)
+@given(st.sampled_from(["queued", "assigned", "running"]), st.integers(2, 10000))
+@example("queued", 2)
+@example("running", 50)
+def test_open_jobs_survive_a_sweep_after_the_directory_ttl(state, age):
+    with (
+        TemporaryDirectory() as root,
+        closing(memory_coordination()) as coordination,
+        closing(SQLiteDataStore(Path(root), LocalTaskFileStore(), job_directory_ttl_seconds=1)) as store,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        clock = time.time()
+        patch.setattr(time, "time", lambda: clock)
+        queue = coordination.work_queue
+        data = store.job_directories.write(JobData("data"))
+        payload = JobPayload.of(replace(job("j"), data=data))
+        queue.append(NewWork(JOBS_QUEUE, "j", "s", job_kind("steps"), payload.to_json()))
+        if state != "queued":
+            queue.take(JOBS_QUEUE, "w", [job_kind("steps")])
+        if state == "running":
+            queue.start(JOBS_QUEUE, "j", "w")
+        directory = data.path
+        clock += age
+        maintain_training_data(store, queue)
+        assert data.read().data_id == "data"
+        queue.cancel(JOBS_QUEUE, "j", "stopped")
+        if not queue.read(JOBS_QUEUE, "j").final:
+            queue.finish(JOBS_QUEUE, "j", "w", {"metrics": {}})
+        clock += age
+        maintain_training_data(store, queue)
+        assert not directory.exists()
 
 
 @pytest.mark.unit

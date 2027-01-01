@@ -37,6 +37,8 @@ from reef.core.http.auth import RequestAuthorizer, normalize_tokens
 from reef.core.http.cors import configure_browser_access
 from reef.core.http.errors import MODEL_ROUTES, error_response, raised_answer
 from reef.core.http.web import add_public_route, service_application
+from reef.core.work.queue import OPEN_STATES
+from reef.core.work.training import JOB_KIND_CONTRACT, JOBS_QUEUE
 from reef.harness.adapters import adapter_stream_rewrites
 from reef.inference.api.app import deployment_replica
 from reef.inference.api.routed_chat import serve_routed_chat
@@ -61,6 +63,8 @@ from reef.routing.lifecycle_app import (
 )
 from reef.routing.manifest import RoutingRequestError, RoutingSnapshot, check_policy_change
 from reef.routing.preview import PreviewSettings, RoutingPreviewClient
+from reef.storage.coordination.work_queue import WorkQueue
+from reef.storage.data.store import DataStore
 from reef.storage.scenario.records import RecordRetention
 
 logger = logging.getLogger(__name__)
@@ -162,6 +166,19 @@ class RoutingPublication(RoutingPublisher):
         self.request_handling.routing = self.candidate(manifest_path, snapshot_version, router_config_hash)
 
 
+def maintain_training_data(store: DataStore, queue: WorkQueue) -> None:
+    """Renew each queued or in-flight job's data before reclaiming expired directories.
+
+    Reading the queue first also protects jobs on the first sweep after a long shutdown. A failed read prevents
+    this sweep from deleting data it could not check. Several jobs can share a directory.
+    """
+    jobs = queue.items(JOBS_QUEUE, states=OPEN_STATES)
+    references = [JOB_KIND_CONTRACT.payload_of(item).data for item in jobs]
+    for reference in {str(data["key"]): data for data in references}.values():
+        store.job_directories.open(reference)
+    store.maintain()
+
+
 def maintain_data_store(app: web.Application, dispatcher: Dispatcher) -> None:
     """While ``app`` runs, call ``DataStore.maintain`` every ``DATA_STORE_MAINTENANCE_SECONDS``, when ``dispatcher``
     runs the data service and has a data store. A failed call is logged, and the next call tries again.
@@ -181,7 +198,9 @@ def maintain_data_store(app: web.Application, dispatcher: Dispatcher) -> None:
         async def run() -> None:
             while not stopped.is_set():
                 try:
-                    await loop.run_in_executor(maintenance_thread, data_store.maintain)
+                    await loop.run_in_executor(
+                        maintenance_thread, maintain_training_data, data_store, dispatcher.coordination.work_queue
+                    )
                 except Exception:
                     logger.exception("data store maintenance failed; will retry on the next run")
                 try:
