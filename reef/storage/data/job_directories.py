@@ -166,7 +166,11 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
     @contextmanager
     def hold_open_jobs(self, references: Iterable[Mapping[str, Any]]) -> Iterator[None]:
         """Renew open jobs and keep their keys for this sweep, even if renewal takes longer than the TTL."""
-        keys = frozenset(self.open(reference).key for reference in references)
+        keys = set()
+        for reference in references:
+            opened = self.open(reference)
+            # A newer writer may enqueue a physical directory key distinct from the canonical sample key.
+            keys.add(reference.get("directory_key", opened.key))
         token = self.open_job_keys.set(self.open_job_keys.get() | keys)
         try:
             yield

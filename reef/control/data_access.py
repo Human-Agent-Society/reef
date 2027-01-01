@@ -52,6 +52,7 @@ def maintain_training_data(store: DataStore, queue: WorkQueue) -> None:
     """
     jobs = queue.items(JOBS_QUEUE, states=OPEN_STATES)
     references = [JOB_KIND_CONTRACT.payload_of(item).data for item in jobs]
-    unique = {str(data["key"]): data for data in references}
+    # The canonical sample key can refer to more than one on-disk ordering.
+    unique = {str(data["uri"]): data for data in references}
     with store.job_directories.hold_open_jobs(unique.values()):
         store.maintain()

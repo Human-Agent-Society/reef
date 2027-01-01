@@ -1811,9 +1811,10 @@ def test_open_jobs_survive_a_sweep_after_the_directory_ttl(state, age):
 
 @pytest.mark.unit
 @settings(max_examples=6, deadline=None)
-@given(delay=st.integers(2, 10000))
-@example(delay=2)
-def test_an_open_job_cannot_expire_while_renewing_another_job(delay):
+@given(delay=st.integers(2, 10000), shared_key=st.booleans())
+@example(delay=2, shared_key=False)
+@example(delay=2, shared_key=True)
+def test_an_open_job_cannot_expire_while_renewing_another_job(delay, shared_key):
     with (
         TemporaryDirectory() as root,
         closing(memory_coordination()) as coordination,
@@ -1829,6 +1830,10 @@ def test_an_open_job_cannot_expire_while_renewing_another_job(delay):
         for count, name in enumerate(("a", "b"), 1):
             data = store.job_directories.write(JobData(name, (sample,) * count))
             payload = JobPayload.of(replace(job(name), data=data))
+            if shared_key:
+                # Two ordered encodings may have the same canonical key but distinct directory leases.
+                physical = payload.data.get("directory_key", data.key)
+                payload = replace(payload, data={**payload.data, "key": "a" * 64, "directory_key": physical})
             queue.append(NewWork(JOBS_QUEUE, name, "s", job_kind("steps"), payload.to_json()))
             directories.append(data.path)
         stale = store.job_directories.write(JobData("stale", (sample,) * 3)).path
