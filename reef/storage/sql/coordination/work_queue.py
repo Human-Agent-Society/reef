@@ -39,6 +39,7 @@ from reef.storage.sql.coordination.work_queue_claims import SQLWorkClaims
 from reef.storage.sql.coordination.work_queue_logs import SQLWorkLogs
 from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintenance
 from reef.storage.sql.coordination.work_queue_rows import item_from_row, queue_operation
+from reef.storage.sql.setup import sqlite_filter
 from reef.storage.sql.tables import batches
 
 
@@ -257,19 +258,25 @@ class SQLWorkQueue(SQLWorkClaims):
     ) -> WorkItem:
         moment = self.database.moment(now)
         wanted = moment if available_at is None else available_at
+        # The serial index covers only active rows. Keep the literal predicate that proves its applicability
+        # and disqualify broader equality indexes whose tie SQLite otherwise breaks by creation order.
+        state = self.table.c.state if self.database.locks_rows else sqlite_filter(self.table.c.state)
+        scenario_column = self.table.c.scenario if self.database.locks_rows else sqlite_filter(self.table.c.scenario)
         waiting = (
             select(self.table)
             .where(
                 self.table.c.queue == queue,
                 self.table.c.serial_key == serial_key,
-                self.table.c.state == "queued",
+                state == "queued",
                 self.table.c.submission_mode == "coalesce",
-                self.table.c.scenario == scenario,
+                scenario_column == scenario,
                 self.table.c.kind == kind,
             )
             .order_by(self.table.c.created_sequence)
             .limit(1)
         )
+        if not self.database.locks_rows:
+            waiting = waiting.where(sqlalchemy.literal_column("state IN ('queued', 'assigned', 'running')"))
         owner = read_text(payload, "owner") if kind == DATA_SYNC_KIND else None
         # Check for an already-queued matching item without taking the global WORK_SEQUENCE write lock.
         with self.database.read() as connection:
