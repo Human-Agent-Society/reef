@@ -354,7 +354,7 @@ def mutated(path: tuple[str, ...], value: object) -> dict[str, object]:
 @pytest.mark.parametrize(
     ("scenario", "rule", "target"), [(CHAT, "teacher_requested", "shared-teacher"), (BASE, "default", "base-student")]
 )
-def test_preview_requires_all_selection_and_provenance_fields(
+def test_preview_requires_each_selection_field_and_its_source(
     scenario: RoutingScenario, rule: str, target: str
 ) -> None:
     required = {

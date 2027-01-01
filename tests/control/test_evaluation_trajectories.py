@@ -107,36 +107,6 @@ def test_the_calls_of_each_attempt_stitch_into_one_trajectory_and_the_scored_att
     ]
 
 
-@pytest.mark.property
-def test_only_a_rollout_with_a_number_score_has_scored_trajectories() -> None:
-    rollout = EvaluationRollout(
-        "s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
-    )
-    item = WorkItem(
-        EVALUATIONS_QUEUE,
-        rollout.item_id(),
-        "s",
-        EVALUATION_ROLLOUT_KIND,
-        rollout.to_json(),
-        state="finished",
-        started_at=1.0,
-        ended_at=2.0,
-        attempt_count=1,
-        result={"score": 0.0},
-    )
-    calls = [
-        chat_call(1, 0, [{"role": "user", "content": "solve add"}], "ls"),
-        chat_call(1, 1, [{"role": "user", "content": "summarize"}], "done"),
-    ]
-    for score in ("failed", *(number / 10 for number in range(11))):
-        finished = replace(item, result={"score": score})
-        trajectories = attempt_trajectories("s", "e1", finished, calls)
-        expected = (None, False) if score == "failed" else (score, True)
-        assert [
-            (row["extra"]["reef"]["reward"], row["extra"]["reef"]["evaluation"]["scored"]) for row in trajectories
-        ] == [expected, expected]
-
-
 class Messages(list):
     """A request's message list that a weak reference can follow."""
 

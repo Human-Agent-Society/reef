@@ -11,10 +11,13 @@ import subprocess
 from collections.abc import Sequence
 from http import HTTPStatus
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import httpx
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.e2b_api import API_KEY as E2B_API_KEY
 from tests.support.e2b_api import CreateRun, FakeE2BApi
 from tests.support.e2b_api import serving as serving_e2b
@@ -88,67 +91,34 @@ def test_modal_vm_policy_follows_the_current_compose_and_gpu_requirements(tmp_pa
         assert environment_config("modal", tmp_path) == MODAL_CONFIG
 
 
-#: The table of a task whose agent has 900 s.
-AGENT_900 = "[agent]\ntimeout_sec = 900\n"
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("task_toml", "agent_limits", "lifetime_seconds"),
-    [
-        pytest.param("[agent]\ntimeout_sec = 28800.0\n", None, 600 + 28800 + 600 + 3600, id="task-agent-limit"),
-        pytest.param(
-            f"{AGENT_900}[verifier]\ntimeout_sec = 1200\n[environment]\nbuild_timeout_sec = 300\n",
-            None,
-            300 + 900 + 1200 + 3600,
-            id="task-all-limits",
-        ),
-        pytest.param("[agent]\ntimeout_sec = 86400\n", None, 86400, id="one-day-at-most"),
-        pytest.param("[verifier]\ntimeout_sec = 1200\n", None, None, id="task-no-agent-limit"),
-        pytest.param("", {"override_timeout_sec": 7200}, 600 + 7200 + 600 + 3600, id="no-task-limit"),
-        pytest.param(AGENT_900, {"override_setup_timeout_sec": 1800}, 600 + 1800 + 900 + 600 + 3600, id="setup"),
-        pytest.param(AGENT_900, {"override_timeout_sec": float("inf")}, 86400, id="infinite"),
-        pytest.param("", {"override_setup_timeout_sec": 1800}, None, id="no-agent-limit"),
-        pytest.param(
-            AGENT_900, {"override_setup_timeout_sec": "1800"}, 600 + 1800 + 900 + 600 + 3600, id="setup-numeric-string"
-        ),
-    ],
-)
-def test_a_cloud_sandbox_lives_for_the_time_limits_of_the_task_and_agent(
-    tmp_path: Path, task_toml: str, agent_limits: dict[str, object] | None, lifetime_seconds: int | None
-) -> None:
-    """Harbor's trial runs the agent for its ``override_timeout_sec``, or for the task's limit when that is None or
-    0, and sets it up for its ``override_setup_timeout_sec`` (Harbor 0.30.0, ``Trial._compute_agent_timeout_sec``
-    and ``Trial._compute_agent_setup_timeout_sec``)."""
-    (tmp_path / "task.toml").write_text(task_toml)
-    # Without an agent limit, a Modal sandbox gets two hours, and the config of an E2B sandbox names no lifetime.
-    lifetime = {} if lifetime_seconds is None else {"kwargs": {"sandbox_timeout_secs": lifetime_seconds}}
-    assert environment_config("modal", tmp_path, agent_limits) == {**MODAL_CONFIG, **lifetime}
-    assert environment_config("e2b", tmp_path, agent_limits) == {**E2B_CONFIG, **lifetime}
-    assert environment_config("docker", tmp_path, agent_limits) == {"type": "docker"}
-
-
 @pytest.mark.property
-@pytest.mark.parametrize("task_seconds", [None, 900])
-def test_agent_overrides_respect_task_defaults_and_the_one_day_limit(tmp_path: Path, task_seconds: int | None) -> None:
-    (tmp_path / "task.toml").write_text(AGENT_900 if task_seconds else "")
-    # Build, verifier and cleanup consume 4800 seconds before the agent's own allowance.
-    overhead = 600 + 600 + 3600
-    cap = 86400
-    threshold = cap - overhead
-    for seconds in (None, 0, 1, 7200, threshold - 1, threshold, threshold + 1, cap):
-        effective = seconds or task_seconds
-        lifetime = min(cap, overhead + effective) if effective else None
-        for value in (seconds, str(seconds)) if seconds else (seconds,):
-            agent = {"override_timeout_sec": value}
-            modal = environment_config("modal", tmp_path, agent)
-            e2b = environment_config("e2b", tmp_path, agent)
-            assert modal["kwargs"]["sandbox_timeout_secs"] == (lifetime or 7200)
-            assert e2b.get("kwargs", {}).get("sandbox_timeout_secs") == lifetime
-            assert environment_config("docker", tmp_path, agent) == {"type": "docker"}
-        if seconds is None:
+@settings(max_examples=36, deadline=None)
+@given(st.sampled_from([None, 900, 28800.0]), st.one_of(st.none(), st.integers(0, 90000)), st.integers(0, 4000))
+@example(900, float("inf"), 0)
+@example(None, None, 1800)
+@example(28800.0, None, 0)
+@example(None, None, 0)
+@example(900, 0, 1800)
+@example(900, 81599, 0)
+@example(900, 81600, 0)
+@example(900, 81601, 0)
+def test_cloud_defaults_and_the_lifetime_cap_agree_for_numeric_and_text_overrides(task, override, setup):
+    # Harbor's default build and verifier each take 600 seconds, and cleanup adds one hour.
+    effective = override or task
+    lifetime = min(86400, 4800 + effective + setup) if effective else None
+    expected = {} if lifetime is None else {"kwargs": {"sandbox_timeout_secs": lifetime}}
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "task.toml").write_text(f"[agent]\ntimeout_sec = {task}\n" if task else "")
+        limits = {"override_timeout_sec": override, "override_setup_timeout_sec": setup}
+        as_text = {key: str(value) if value else value for key, value in limits.items()}
+        for agent in (limits, as_text):
+            assert environment_config("modal", root, agent) == {**MODAL_CONFIG, **expected}
+            assert environment_config("e2b", root, agent) == {**E2B_CONFIG, **expected}
+            assert environment_config("docker", root, agent) == {"type": "docker"}
+        if not override and not setup:
             for kind in ("modal", "e2b"):
-                assert environment_config(kind, tmp_path, {}) == environment_config(kind, tmp_path, agent)
+                assert environment_config(kind, root) == environment_config(kind, root, limits)
 
 
 def skip_retry_pause(environment: object, monkeypatch: pytest.MonkeyPatch) -> None:

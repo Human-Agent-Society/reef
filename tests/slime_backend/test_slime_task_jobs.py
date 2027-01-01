@@ -542,33 +542,6 @@ def test_a_slime_job_reports_zero_trained_steps_when_stopped_before_training(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("failure", [RuntimeError, SystemExit, KeyboardInterrupt])
-def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_path, task_stack, monkeypatch, failure):
-    stack, events, group = task_stack
-
-    def generate(rollout_id):
-        assert rollout_id == stack.component.next_rollout_id
-        raise failure("generation stopped")
-
-    def release():
-        events.append("release")
-        raise RuntimeError("release failed")
-
-    monkeypatch.setattr(group, "generate", generate)
-    monkeypatch.setattr(group, "release", release)
-    job = task_job(stack, tmp_path)
-    with pytest.raises(failure, match="generation stopped"):
-        stack.component.run_slime_loop(job, tmp_path, 0, 1, None)
-    if issubclass(failure, Exception):
-        assert events == ["sync", "release"]
-        assert not group.generation_interrupted
-    else:
-        assert events == ["sync"]
-        assert group.generation_interrupted
-    assert not stack.group.train_calls
-
-
-@pytest.mark.integration
 def test_a_failed_recovery_reports_the_step_that_the_workers_hold(tmp_path, task_stack, monkeypatch) -> None:
     stack, _, _ = task_stack
     job = task_job(stack, tmp_path, count=4, save_interval=1)
@@ -863,8 +836,10 @@ def test_generated_task_jobs_train_with_only_the_scored_rewards_in_the_checkpoin
 
 # Fixes: a9e8ef75a
 @pytest.mark.property
-@settings(max_examples=8, deadline=None)
-@given(st.sampled_from([ValueError, OSError, RuntimeError]), st.booleans())
+@settings(max_examples=12, deadline=None)
+@given(st.sampled_from([ValueError, OSError, RuntimeError, SystemExit, KeyboardInterrupt]), st.booleans())
+@example(SystemExit, True)
+@example(KeyboardInterrupt, True)
 def test_the_rollout_failure_survives_an_attempt_to_release_colocated_engines(kind, release_fails):
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         root = Path(directory)
@@ -873,6 +848,7 @@ def test_the_rollout_failure_survives_an_attempt_to_release_colocated_engines(ki
             failure = kind("generation stopped")
 
             def generate(rollout_id):
+                assert rollout_id == stack.component.next_rollout_id
                 raise failure
 
             def release():
@@ -885,64 +861,71 @@ def test_the_rollout_failure_survives_an_attempt_to_release_colocated_engines(ki
             with pytest.raises(kind) as caught:
                 stack.component.run_slime_loop(task_job(stack, root), root, 0, 1, None)
             assert caught.value is failure
-            assert events == ["sync", "release"]
+            interrupted = not issubclass(kind, Exception)
+            assert group.generation_interrupted is interrupted
+            assert events == (["sync"] if interrupted else ["sync", "release"])
             assert not stack.group.train_calls
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("colocated", "record_lease", "expected_dirty"),
-    [(True, "lease-1", True), (True, "lease-other", False), (False, "lease-1", False)],
-    ids=["colocated-matching-lease", "colocated-other-lease", "separate-matching-lease"],
-)
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(st.booleans(), st.sampled_from([None, "lease-1", "lease-other"]), st.integers(1, 120))
+@example(True, "lease-1", 120)
+@example(True, "lease-other", 120)
+@example(False, "lease-1", 120)
 def test_closing_after_interrupted_generation_kills_manager_and_marks_colocated_session(
-    tmp_path, monkeypatch, colocated, record_lease, expected_dirty
+    colocated, lease, timeout
 ) -> None:
-    events: list[tuple[Any, ...]] = []
-    serving_file = tmp_path / rollout_group_module.SERVING_FILE
-    record = {"session": "rollout:abc", "lease": record_lease, "config_digest": "d" * 64}
-    write_json(serving_file, record)
-    manager = SimpleNamespace(detach_training=SimpleNamespace(remote=lambda: events.append(("detach_manager",))))
-    startup = SimpleNamespace(
-        manager=manager,
-        args=SimpleNamespace(rollout_cleanup_timeout=120),
-        close=lambda *, failed: events.append(
-            ("close", failed, startup.manager, startup.args.rollout_cleanup_timeout)
-        ),
-    )
-    monkeypatch.setattr(
-        rollout_group_module.ray,
-        "kill",
-        lambda actor, no_restart: events.append(("kill", actor, no_restart)),
-    )
-    group = SlimeRolloutGroup(
-        startup,
-        colocated=colocated,
-        router_url="http://router:3000",
-        serving_file=serving_file,
-        lease="lease-1",
-    )
-    group.mark_generation_interrupted()
-    group.close()
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(directory)
+        expected_dirty = colocated and lease in (None, "lease-1")
+        events: list[tuple[Any, ...]] = []
+        serving_file = tmp_path / rollout_group_module.SERVING_FILE
+        record = {"session": "rollout:abc", "lease": "lease-1", "config_digest": "d" * 64}
+        write_json(serving_file, record)
+        manager = SimpleNamespace(detach_training=SimpleNamespace(remote=lambda: events.append(("detach_manager",))))
+        startup = SimpleNamespace(
+            manager=manager,
+            args=SimpleNamespace(rollout_cleanup_timeout=timeout),
+            close=lambda *, failed: events.append(
+                ("close", failed, startup.manager, startup.args.rollout_cleanup_timeout)
+            ),
+        )
+        monkeypatch.setattr(
+            rollout_group_module.ray,
+            "kill",
+            lambda actor, no_restart: events.append(("kill", actor, no_restart)),
+        )
+        group = SlimeRolloutGroup(
+            startup,
+            colocated=colocated,
+            router_url="http://router:3000",
+            serving_file=serving_file,
+            lease=lease,
+        )
+        group.mark_generation_interrupted()
+        group.close()
 
-    assert events == [
-        ("kill", manager, True),
-        ("close", True, None, rollout_group_module.INTERRUPTED_DETACH_TIMEOUT_S),
-    ]
-    assert group.manager is None
-    assert read_json(serving_file) == ({**record, "needs_dispose": True} if expected_dirty else record)
+        assert events == [
+            ("kill", manager, True),
+            ("close", True, None, min(timeout, rollout_group_module.INTERRUPTED_DETACH_TIMEOUT_S)),
+        ]
+        assert group.manager is None
+        assert read_json(serving_file) == ({**record, "needs_dispose": True} if expected_dirty else record)
 
 
-@pytest.mark.unit
-def test_dispose_serving_still_stops_owner_when_manager_dispose_times_out(monkeypatch) -> None:
+@pytest.mark.property
+@pytest.mark.parametrize("timeouts", [set(), {"owner"}, {"manager"}, {"manager", "owner"}])
+def test_dispose_serving_still_stops_owner_when_manager_dispose_times_out(monkeypatch, timeouts) -> None:
     events: list[tuple[str, str]] = []
     actors = {"rollout:s": "manager", "rollout:s:serving": "owner"}
 
     def make_actor(label: str) -> Any:
         def dispose(timeout_s: float) -> str:
             events.append(("dispose", label))
-            if label == "manager":
-                raise TimeoutError("manager busy")
+            assert timeout_s == 5.0
+            if label in timeouts:
+                raise TimeoutError(f"{label} busy")
             return "ok"
 
         return SimpleNamespace(dispose=SimpleNamespace(remote=dispose), label=label)
@@ -956,7 +939,8 @@ def test_dispose_serving_still_stops_owner_when_manager_dispose_times_out(monkey
         lambda actor, no_restart: events.append(("kill", actor.label)),
     )
 
-    with pytest.raises(TimeoutError, match="manager busy"):
+    first = "manager" if "manager" in timeouts else "owner"
+    with pytest.raises(TimeoutError, match=f"{first} busy") if timeouts else nullcontext():
         rollout_group_module.dispose_serving("rollout:s", 5.0)
 
     assert events == [

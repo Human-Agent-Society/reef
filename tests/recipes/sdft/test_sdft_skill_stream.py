@@ -609,7 +609,7 @@ def test_the_last_try_before_the_stage_is_at_the_deadline(harness, monkeypatch: 
     assert tries[-1] <= recipe_run.FIRST_READ_TIMEOUT_S
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=24, deadline=None)
 @given(first=st.integers(0, 2048), elapsed=st.integers(0, 2048), interval=st.integers(0, 2048))
 @example(first=600, elapsed=0, interval=0)
@@ -623,7 +623,7 @@ def test_skill_stream_admission_uses_monotonic_time_before_log_rounding(first, e
         name = "_skill_stream_clock"
         changes.setitem(sys.modules, name, None)
         server = _load(name, EXAMPLE / "harbor" / "science" / "environment" / "judge_server.py")
-        clock = iter([first * tick, (first + elapsed) * tick])
+        clock = iter([first * tick, (first + elapsed) * tick, (first + interval) * tick])
         server.time = SimpleNamespace(monotonic=lambda: next(clock))
         judge = server.judge
         judge.t0 = 0
@@ -632,3 +632,10 @@ def test_skill_stream_admission_uses_monotonic_time_before_log_rounding(first, e
         assert judge.submit(b"first")[0] == 200
         assert judge.log[0]["t"] == round(first * tick, 3)
         assert judge.submit(b"second")[0] == (200 if elapsed >= interval else 429)
+        # Refusals must not move the next deadline, and retries must never consume another slot.
+        if elapsed < interval:
+            assert judge.status()["used"] == 1
+            assert judge.submit(b"second")[0] == 200
+        assert judge.submit(b"second")[0] == 200
+        assert judge.status()["used"] == 2
+        assert judge.log[1]["t"] == round((first + max(elapsed, interval)) * tick, 3)

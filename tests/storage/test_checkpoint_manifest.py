@@ -9,8 +9,11 @@ import multiprocessing
 import os
 from dataclasses import asdict, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.plugins.training_backend import (
     CheckpointFile,
@@ -19,7 +22,7 @@ from reef.plugins.training_backend import (
     write_checkpoint_atomic,
 )
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
@@ -49,8 +52,6 @@ def test_image_publishes_a_manifest_that_a_backend_can_check(attempt: Path) -> N
     manifest = CheckpointManifest(1, "job-1", "run-a", 7, files, {"seed": 10})
     marker = write_checkpoint_atomic(attempt, manifest)
     verified = verify_checkpoint(attempt)
-    if verified.job_id != "job-1":
-        raise ValueError("wrong training job")
 
     assert verified == manifest
     assert marker == attempt / "manifest.json"
@@ -108,16 +109,36 @@ def test_every_byte_and_length_matter_before_publication_and_on_each_read(attemp
         verify_checkpoint(attempt)
 
 
-@pytest.mark.parametrize("data", [b"", b"\x02", (2**64 - 1).to_bytes(8, "little") + b"{}", b"\x02" + bytes(7) + b"{"])
-def test_matching_digest_cannot_hide_a_truncated_safetensors_header(attempt: Path, data: bytes) -> None:
-    name = "model.safetensors"
-    (attempt / name).write_bytes(data)
-    manifest = checkpoint(shard(name, data))
-    with pytest.raises(ValueError, match="header"):
-        write_checkpoint_atomic(attempt, manifest)
-    (attempt / "manifest.json").write_text(json.dumps(asdict(manifest)))
-    with pytest.raises(ValueError, match="header"):
-        verify_checkpoint(attempt)
+@pytest.mark.property
+@settings(max_examples=30, deadline=None)
+@given(st.binary(max_size=64), st.integers(0, 2**64 - 1) | st.none())
+@example(b"", None)
+@example(b"\x02", None)
+@example(b"{}", 2)
+@example(b"{}", 2**64 - 1)
+@example(b"{", 2)
+@example(b"[]", 2)
+@example(b"{}", 1)
+def test_safetensors_length_is_checked_on_publication_and_read(suffix, length):
+    # This API checks the length prefix and opening brace, leaving tensor decoding to the loader.
+    with TemporaryDirectory() as root:
+        attempt = Path(root) / "7" / "run-a"
+        attempt.mkdir(parents=True)
+        name = "model.safetensors"
+        data = suffix[:7] if length is None else length.to_bytes(8, "little") + suffix
+        (attempt / name).write_bytes(data)
+        manifest = checkpoint(shard(name, data))
+        if length is not None and suffix.startswith(b"{") and 2 <= length <= len(suffix):
+            write_checkpoint_atomic(attempt, manifest)
+            assert verify_checkpoint(attempt) == manifest
+        else:
+            with pytest.raises(ValueError, match="header"):
+                write_checkpoint_atomic(attempt, manifest)
+            marker = attempt / "manifest.json"
+            assert not marker.exists()
+            marker.write_text(json.dumps(asdict(manifest)))
+            with pytest.raises(ValueError, match="header"):
+                verify_checkpoint(attempt)
 
 
 def test_a_stale_attempt_cannot_replace_a_commit_or_publish_under_another_name(attempt: Path) -> None:
@@ -241,12 +262,25 @@ def test_a_link_to_identical_content_is_refused(attempt: Path, entry: str) -> No
         assert not marker.exists()
 
 
-@pytest.mark.parametrize(
-    "name", ["", ".", "..", "./w", "../w", "/w", "a//w", "a/../w", "a\\w", "w\0", "manifest.json"]
+@pytest.mark.property
+@given(
+    st.lists(st.text("ab_12", min_size=1, max_size=8), max_size=6),
+    st.sampled_from(["", ".", "..", "a\\w", "w\0"]),
+    st.lists(st.text("ab_12", min_size=1, max_size=8), max_size=6),
 )
-def test_file_names_are_unambiguous_and_relative(name: str) -> None:
+@example([], "", [])
+@example([], ".", ["w"])
+@example([], "..", ["w"])
+@example([], "", ["w"])
+@example(["a"], "", ["w"])
+@example(["a"], "..", ["w"])
+@example([], "manifest.json", [])
+def test_file_names_are_unambiguous_and_relative(prefix, invalid, suffix):
+    name = "/".join([*prefix, invalid, *suffix])
     with pytest.raises(ValueError, match="relative_path"):
         shard(name, b"w")
+    valid = "/".join([*prefix, "weights", *suffix])
+    assert shard(valid, b"w").relative_path == valid
 
 
 @pytest.mark.parametrize(

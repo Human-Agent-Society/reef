@@ -13,7 +13,7 @@ from reef_client.recipe import Reef
 SCRIPT = Path(__file__).resolve().parents[3] / "recipes/tttd/recipe/src/run.py"
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=20, deadline=None)
 @given(st.lists(st.booleans(), min_size=2, max_size=12), st.integers(0, 3))
 @example([True, False], 0)
@@ -39,13 +39,18 @@ def test_every_rollout_must_have_an_eligible_call_before_the_step_trains(stale, 
         patch.setattr(Reef, "from_env", lambda: reef)
         runpy.run_path(str(SCRIPT))
     if any(stale):
+        assert state["training"] is None
         reef.register_set.assert_not_called()
         reef.train.assert_not_called()
         reef.resume_when.assert_called_once_with(
             new_records=sum(stale), after_sequence=len(reports), request_type="report"
         )
     else:
+        assert state["training"] == "round-4-job"
+        reef.resume_when.assert_called_once_with(done=state["training"])
         reef.train.assert_called_once()
+        assert reef.train.call_args.kwargs["key"] == state["training"]
+        assert reef.train.call_args.kwargs["objective"] == "tttd"
         assert [row["calls"] for row in reef.register_set.call_args.args[0]] == [
             report["references"] for report in reports
         ]

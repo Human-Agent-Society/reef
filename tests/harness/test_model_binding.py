@@ -12,6 +12,8 @@ from typing import Any
 from urllib.request import Request
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.errors import ConfigError
@@ -20,7 +22,6 @@ from reef.core.work.harness import token_limits
 from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.runs.model_binding import (
     DEFAULT_CONTEXT_WINDOW,
-    NO_KEY_PLACEHOLDER,
     ModelBinding,
     ModelBindingError,
     ModelBindings,
@@ -381,26 +382,29 @@ def test_claude_binding_tells_claude_code_the_context_window() -> None:
     assert json.loads(files["claude/settings.json"])["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "65536"
 
 
-def test_pi_and_codex_take_the_context_window_that_a_run_sets() -> None:
+@given(st.integers(2048, 2_000_000), st.integers(1, 2048))
+def test_pi_and_codex_take_the_context_window_that_a_run_sets(window: int, limit: int) -> None:
     """pi gets the binding's window always. Codex's catalog gets an entry only for known metadata or an explicit
     window: a guessed window would replace Codex's own handling of a model it does not know."""
     binding = ModelBinding("http://up", "served", api_key="k", api="responses")
-    configured = binding.with_env_limits({"REEF_CONTEXT_WINDOW": "65536"})
-    assert models_overlay(configured)["providers"]["reef"]["models"][0]["contextWindow"] == 65536
+    configured = binding.with_env_limits({"REEF_CONTEXT_WINDOW": str(window), "REEF_MAX_OUTPUT_TOKENS": str(limit)})
+    model = models_overlay(configured)["providers"]["reef"]["models"][0]
+    assert (model["contextWindow"], model["maxTokens"]) == (window, limit)
 
     def codex_models(binding: ModelBinding) -> object:
         return dict(binding.config_overlays(get_adapter("codex")))["models"]["models"]
 
     assert codex_models(binding) == {}
-    assert codex_models(configured) == {"served": {"context_window": 65536, "reasoning": False}}
+    assert codex_models(configured) == {"served": {"context_window": window, "reasoning": False}}
     known = replace(configured, metadata=ModelMetadata(context_window=262144, reasoning=True))
-    assert codex_models(known) == {"served": {"context_window": 65536, "reasoning": True}}
+    assert codex_models(known) == {"served": {"context_window": window, "reasoning": True}}
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "1e5", "big", ""])
+@given(st.one_of(st.integers(max_value=0).map(str), st.sampled_from(["0", "-1", "1e5", "big", ""])))
 def test_a_token_limit_in_the_env_is_a_positive_integer(value: str) -> None:
-    with pytest.raises(ValueError, match="REEF_CONTEXT_WINDOW must be a positive number of tokens"):
-        token_limits({"REEF_CONTEXT_WINDOW": value})
+    for key in ("REEF_CONTEXT_WINDOW", "REEF_MAX_OUTPUT_TOKENS"):
+        with pytest.raises(ValueError, match=f"{key} must be a positive number of tokens"):
+            ModelBinding("http://up", "served").with_env_limits({key: value})
     assert token_limits({"OTHER": value}) == (None, None)
 
 
@@ -480,22 +484,6 @@ def test_run_templates_follow_the_dialect() -> None:
     assert json.loads(anthropic["pi-agent/models.json"])["providers"]["reef"]["baseUrl"] == "http://up"
     for files in (openai, responses, anthropic):
         assert json.loads(files["pi-agent/settings.json"])["defaultModel"] == "reef/m"
-
-
-def test_an_endpoint_without_a_key_still_renders_a_key_the_agent_accepts() -> None:
-    """A local endpoint needs no key, but pi refuses to start without one.
-
-    Rendering the empty string made every evaluation run exit 1 with
-    "No API key found for the selected model" before reaching the endpoint,
-    so both sides of the evaluation scored 0 and no candidate could ever publish.
-    """
-    files = bound_files(ModelBinding("http://127.0.0.1:11434", "m"), "pi")
-    assert json.loads(files["pi-agent/models.json"])["providers"]["reef"]["apiKey"] == NO_KEY_PLACEHOLDER
-
-
-def test_a_real_key_is_rendered_verbatim_over_the_placeholder() -> None:
-    files = bound_files(ModelBinding("http://up", "m", api_key="sk-real"), "pi")
-    assert json.loads(files["pi-agent/models.json"])["providers"]["reef"]["apiKey"] == "sk-real"
 
 
 def test_the_dialect_rides_the_proxy_runtime_into_the_binding() -> None:

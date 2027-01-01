@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from tests.support.harness_render import descriptor_data, write_descriptor
 
@@ -262,17 +262,6 @@ def test_codex_requires_the_responses_dialect() -> None:
         ModelBinding("http://up", "m").config_overlays(CODEX)
 
 
-@pytest.mark.parametrize("reasoning", [True, False])
-def test_codex_catalog_uses_bound_capabilities(reasoning: bool) -> None:
-    binding = ModelBinding("http://up", "custom/model", api="responses", metadata=ModelMetadata(640_000, reasoning))
-    files = render({}, CODEX, binding)
-    assert tomllib.loads(files["codex/config.toml"])["model_catalog_json"] == "models.json"
-    model = next(model for model in json.loads(files["codex/models.json"])["models"] if model["slug"] == binding.model)
-    assert model["context_window"] == model["max_context_window"] == 640_000
-    assert bool(model["supported_reasoning_levels"]) is reasoning
-    assert model["supports_reasoning_summary_parameter"] is reasoning
-
-
 def test_codex_rejects_model_metadata_from_a_tree() -> None:
     # Only Reef's model binding writes the model metadata, so the values that it can hold do not matter.
     metadata = {"context_window": 100, "reasoning": True}
@@ -323,22 +312,21 @@ def test_codex_metadata_preserves_native_instructions_for_every_catalog_entry(
             assert entry[key] == expected[slug][key]
 
 
-@pytest.mark.parametrize(
-    ("model", "native_model"),
-    [
-        ("gpt-5.5", "gpt-5.5"),
-        ("openai/gpt-5.5", "gpt-5.5"),
-        ("gpt-5.5-2026-03-05", "gpt-5.5"),
-        ("gpt-5.6-luna", "gpt-5.6-luna"),
-        ("gpt-6-astra", "gpt-6-astra"),
-        ("openai/gpt-6-astra", "gpt-6-astra"),
-    ],
+@settings(max_examples=25, deadline=None)
+@given(
+    st.sampled_from(tuple(bundled_model_catalog())),
+    st.sampled_from(["", "openai/"]),
+    st.sampled_from(["", "-2026-03-05"]),
+    st.integers(1, 1_000_000),
+    st.booleans(),
 )
-@pytest.mark.parametrize("reasoning", [True, False])
+@example("gpt-5.5", "openai/", "", 640_000, True)
+@example("gpt-5.5", "", "-2026-03-05", 640_000, False)
 def test_codex_overrides_native_capabilities_and_keeps_instructions(
-    model: str, native_model: str, reasoning: bool
+    native_model: str, prefix: str, suffix: str, window: int, reasoning: bool
 ) -> None:
-    binding = ModelBinding("http://up", model, api="responses", metadata=ModelMetadata(640_000, reasoning))
+    model = prefix + native_model + suffix
+    binding = ModelBinding("http://up", model, api="responses", metadata=ModelMetadata(window, reasoning))
     files = render({}, CODEX, binding)
     assert tomllib.loads(files["codex/config.toml"])["model_catalog_json"] == "models.json"
     bundled = expected_codex_catalog()
@@ -347,8 +335,8 @@ def test_codex_overrides_native_capabilities_and_keeps_instructions(
     expected = {
         **native,
         "slug": model,
-        "context_window": 640_000,
-        "max_context_window": 640_000,
+        "context_window": window,
+        "max_context_window": window,
         "supports_reasoning_summary_parameter": reasoning,
         "supported_reasoning_levels": native["supported_reasoning_levels"] if reasoning else [],
         "default_reasoning_level": native["default_reasoning_level"] if reasoning else None,

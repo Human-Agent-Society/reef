@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import hashlib
 import os
 import select
 import selectors
@@ -85,24 +84,6 @@ def test_only_disappearance_during_a_proc_stat_read_counts_as_exit(number: int) 
             with pytest.raises(OSError) as failure:
                 pid_gone(os.getpid())
             assert failure.value.errno == number
-
-
-@pytest.mark.integration
-def test_large_stdin_exceeding_pipe_buffer_is_delivered_to_slow_child(tmp_path: Path) -> None:
-    payload = "0123456789abcdef" * 16_384  # 256 KiB
-    expected_bytes = payload.encode("utf-8")
-    expected_digest = hashlib.sha256(expected_bytes).hexdigest()
-    source = (
-        "import hashlib, sys, time; "
-        "time.sleep(0.3); "
-        "data = sys.stdin.buffer.read(); "
-        "print(f'{len(data)}:{hashlib.sha256(data).hexdigest()}')"
-    )
-    result = ProcessScope().run(request(tmp_path, source, stdin_text=payload))
-    assert result.reason == "exited"
-    assert result.exit_code == 0
-    assert result.stdout == f"{len(expected_bytes)}:{expected_digest}\n"
-    assert result.stderr == ""
 
 
 @pytest.mark.integration
@@ -264,39 +245,35 @@ def test_open_exit_watcher_falls_back_when_darwin_lacks_kqueue(
 
 
 @pytest.mark.property
-def test_drain_pipes_caps_reads_across_both_pipes_at_byte_budget() -> None:
-    out_r, out_w = os.pipe()
-    err_r, err_w = os.pipe()
-    os.set_blocking(out_r, False)
-    os.set_blocking(err_r, False)
-    selector = selectors.DefaultSelector()
-    stdout_pipe = os.fdopen(out_r, "rb", buffering=0)
-    stderr_pipe = os.fdopen(err_r, "rb", buffering=0)
-    selector.register(stdout_pipe, selectors.EVENT_READ, "stdout")
-    selector.register(stderr_pipe, selectors.EVENT_READ, "stderr")
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
-    try:
-        os.write(out_w, b"o" * 7)
-        os.write(err_w, b"e" * 9)
-        assert queued_pipe_bytes(stdout_pipe, stderr_pipe) == 16
-        assert queued_pipe_bytes(stdout_pipe, None) == 7
-        for budget in (10, 1, 5):
-            before = queued_pipe_bytes(stdout_pipe, stderr_pipe)
-            _, _, read_total = drain_pipes(
-                selector, stdout_pipe, stderr_pipe, stdout_chunks, stderr_chunks, timeout=0.5, byte_budget=budget
-            )
-            assert read_total == budget
-            assert queued_pipe_bytes(stdout_pipe, stderr_pipe) == before - read_total
-        assert b"".join(stdout_chunks) == b"o" * 7
-        assert b"".join(stderr_chunks) == b"e" * 9
-    finally:
-        os.close(out_w)
-        os.close(err_w)
-        stdout_pipe.close()
-        stderr_pipe.close()
-        selector.close()
-    assert queued_pipe_bytes(stdout_pipe, stderr_pipe, None) == 0
+@given(st.binary(max_size=64), st.binary(max_size=64), st.lists(st.integers(1, 32), min_size=1, max_size=8))
+@example(b"o" * 7, b"e" * 9, [10, 1, 5])
+def test_successive_drains_account_for_queued_bytes_until_both_pipes_close(left, right, budgets):
+    with contextlib.ExitStack() as stack:
+        selector = stack.enter_context(selectors.DefaultSelector())
+
+        def pipe(channel, payload):
+            read_fd, write_fd = os.pipe()
+            stream = stack.enter_context(os.fdopen(read_fd, "rb", buffering=0))
+            with os.fdopen(write_fd, "wb") as writer:
+                writer.write(payload)
+            os.set_blocking(read_fd, False)
+            selector.register(stream, selectors.EVENT_READ, channel)
+            return stream
+
+        stdout, stderr = pipe("stdout", left), pipe("stderr", right)
+        streams = (stdout, stderr)
+        assert queued_pipe_bytes(stdout, None) == len(left)
+        out, err = [], []
+        remaining = len(left) + len(right)
+        # The last drain has room to see EOF, even after an exact-budget read.
+        for budget in [*budgets, remaining + 1]:
+            assert queued_pipe_bytes(stdout, stderr) == remaining
+            stdout, stderr, count = drain_pipes(selector, stdout, stderr, out, err, timeout=0, byte_budget=budget)
+            assert count == min(remaining, budget)
+            remaining -= count
+        assert stdout is stderr is None and not selector.get_map()
+        assert (b"".join(out), b"".join(err)) == (left, right)
+    assert queued_pipe_bytes(*streams, None) == 0
 
 
 @pytest.mark.integration

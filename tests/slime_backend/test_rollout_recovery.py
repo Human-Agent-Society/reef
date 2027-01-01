@@ -257,7 +257,7 @@ def test_a_pause_before_a_publication_reaches_each_live_engine_in_the_configured
 
 
 @pytest.mark.property
-def test_provenance_follows_each_sample_through_partial_multi_step_partitions(monkeypatch):
+def test_the_artifact_id_follows_each_sample_through_partial_multi_step_partitions(monkeypatch):
     manager = _manager_for_schedule(monkeypatch, global_batch_size=99, keys=("producing_artifact_ids",))
     for sizes in product(range(2, 6), repeat=2):
         ids = list(range(sum(sizes)))

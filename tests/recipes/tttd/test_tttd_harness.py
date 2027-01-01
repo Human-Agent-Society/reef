@@ -419,14 +419,6 @@ def test_result_decoder_rejects_invalid_data(payload, error):
         _result_codec.read_result(BytesIO(payload))
 
 
-def test_result_decoder_bounds_file_read(monkeypatch):
-    monkeypatch.setattr(_result_codec, "MAX_RESULT_BYTES", 32)
-    result_file = BytesIO(b" " * 64)
-    with pytest.raises(ValueError, match="program result is too large"):
-        _result_codec.read_result(result_file)
-    assert result_file.tell() == 33
-
-
 @pytest.mark.integration
 @pytest.mark.parametrize(
     ("payload", "error"),

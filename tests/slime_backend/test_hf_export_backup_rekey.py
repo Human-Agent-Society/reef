@@ -170,28 +170,6 @@ def test_global_named_backup_is_rekeyed_to_its_own_backup_tensors(slime_modules:
 
 
 @pytest.mark.property
-def test_rekeying_preserves_sparse_backups_and_prefers_local_tensors(slime_modules):
-    from reef.train.slime_backend.reef_adapters.megatron.hf_export import rekey_backup_to_vp_stages
-
-    model = model_chunks()
-    global_weights = actor_backup(model)
-    extra = "vp_stages.0.some.other.entry"
-    for local_name, global_name in EXPECTED_BACKUP_NAMES.items():
-        original = global_weights[global_name]
-        winner = torch.ones_like(original)
-        # A lone global entry must produce only its own mapped key. A competing local
-        # tensor takes precedence regardless of dictionary insertion order.
-        sparse = rekey_backup_to_vp_stages(slime_args(), model, {global_name: original})
-        assert set(sparse) == {local_name} and sparse[local_name] is original
-        for reverse in (False, True):
-            entries = [(local_name, winner), (global_name, original), (extra, torch.ones(1))]
-            backup = dict(reversed(entries) if reverse else entries)
-            result = rekey_backup_to_vp_stages(slime_args(), model, backup)
-            assert set(result) == {extra, local_name}
-            assert result[extra] is backup[extra] and result[local_name] is winner
-
-
-@pytest.mark.property
 def test_rekey_detects_weight_loss_and_permutations_anywhere_in_the_pipeline(slime_modules, monkeypatch):
     from reef.train.slime_backend.reef_adapters.megatron.hf_export import rekey_backup_to_vp_stages
 

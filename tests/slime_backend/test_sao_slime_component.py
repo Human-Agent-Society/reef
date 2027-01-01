@@ -147,7 +147,7 @@ def test_sao_parser_rejects_a_malformed_row(row, message) -> None:
 
 
 @pytest.mark.property
-def test_sao_provenance_and_rollout_ids_follow_each_row():
+def test_sao_artifact_and_rollout_ids_follow_each_row():
     family = resolve_loss_family(SAO)
     for count in range(1, 5):
         artifacts = [f"artifact-{i}" if i % 2 == 0 else None for i in range(count)]
@@ -547,22 +547,13 @@ def test_apply_critic_checkpoint_roots_overrides_scheduler_unless_checkpoint_sch
     assert critic_args.override_opt_param_scheduler is expected_override
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("record", "load_optimizer_state", "is_refused"),
-    [
-        ({"has_optimizer_state": True}, True, False),
-        ({"has_optimizer_state": False}, True, True),
-        ({}, True, True),
-        # The job takes what there is: the live critic keeps its optimizer state.
-        ({"has_optimizer_state": False}, None, False),
-        ({}, None, False),
-    ],
-)
+@pytest.mark.property
+@pytest.mark.parametrize("optimizer, load_optimizer_state", list(product((True, False, None), repeat=2)))
 def test_the_next_job_on_a_live_critic_is_refused_as_in_a_new_driver(
-    tmp_path, sao_stacks, record, load_optimizer_state, is_refused
+    tmp_path, sao_stacks, optimizer, load_optimizer_state, caplog
 ) -> None:
     from reef.storage.durable_files import read_json, write_json
+    from reef.train.slime_backend.reef_adapters import train_groups
     from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
     from reef.train.slime_backend.reef_adapters.training_job.storage import checkpoint_record_path
 
@@ -578,17 +569,28 @@ def test_the_next_job_on_a_live_critic_is_refused_as_in_a_new_driver(
     assert stack.critic.saved == [(1, True)]
     path = checkpoint_record_path(tmp_path, 1)
     saved = {name: value for name, value in read_json(path).items() if name != "has_optimizer_state"}
-    write_json(path, {**saved, **record})
+    if optimizer is not None:
+        saved["has_optimizer_state"] = optimizer
+    write_json(path, saved)
 
     critic_args = critic_prep_args(
         critic_save=str(tmp_path / "megatron-critic"), reef_load_optimizer_state=load_optimizer_state
     )
-    for prepare in (stack.component.prepare_next_job, lambda: prepare_critic_args(critic_args)):
-        if is_refused:
+    if load_optimizer_state is True and not optimizer:
+        for prepare in (stack.component.prepare_next_job, lambda: prepare_critic_args(critic_args)):
             with pytest.raises(ValueError, match=r"load_optimizer_state is true, .* of rollout 1 in"):
                 prepare()
-        else:
-            prepare()
+        return
+
+    stack.component.prepare_next_job()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=train_groups.__name__):
+        prepared = prepare_critic_args(critic_args)
+    expected_root = str(tmp_path / "megatron-critic")
+    assert (prepared.save, prepared.load) == (expected_root, expected_root)
+    is_loaded = optimizer is True and load_optimizer_state is not False
+    assert (prepared.no_load_optim, prepared.no_load_rng, prepared.finetune) == (not is_loaded, False, False)
+    assert [entry.levelno for entry in caplog.records] == ([] if is_loaded else [logging.WARNING])
 
 
 @pytest.mark.property
@@ -633,45 +635,6 @@ def test_critic_uses_the_requested_adapter_or_unwraps_the_original_provider():
             if rank:
                 assert critic.megatron_lora_target_modules == ["linear_qkv", "linear_fc1"]
             assert args.custom_model_provider_path == original
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("record", "load_optimizer_state", "is_loaded"),
-    [
-        ({"has_optimizer_state": True}, None, True),
-        # The job's choice applies to the critic as to the actor.
-        ({"has_optimizer_state": True}, False, False),
-        # A load of an optimizer state that the checkpoint lacks would fail.
-        ({"has_optimizer_state": False}, None, False),
-        # A record without the field (an older one) cannot say.
-        ({}, None, False),
-    ],
-)
-def test_prepare_critic_args_restores_from_the_critic_root_when_present(
-    tmp_path, caplog, record, load_optimizer_state, is_loaded
-) -> None:
-    from reef.storage.durable_files import write_json
-    from reef.train.slime_backend.reef_adapters import train_groups
-    from reef.train.slime_backend.reef_adapters.training_job.storage import checkpoint_record_path
-
-    critic_root = tmp_path / "megatron-critic"
-    critic_root.mkdir()
-    (critic_root / "latest_checkpointed_iteration.txt").write_text("7\n", encoding="utf-8")
-    write_json(checkpoint_record_path(tmp_path, 7), {"rollout_id": 7, **record})
-    args = critic_prep_args(critic_save=str(critic_root), reef_load_optimizer_state=load_optimizer_state)
-
-    with caplog.at_level(logging.WARNING, logger=train_groups.__name__):
-        critic_args = train_groups.prepare_critic_args(args)
-
-    assert (critic_args.save, critic_args.load) == (str(critic_root), str(critic_root))
-    assert (critic_args.no_load_optim, critic_args.no_load_rng, critic_args.finetune) == (not is_loaded, False, False)
-    # The restart of the optimizer is never silent.
-    assert [entry.levelno for entry in caplog.records] == ([] if is_loaded else [logging.WARNING])
-    if not record.get("has_optimizer_state"):
-        asking = critic_prep_args(critic_save=str(critic_root), reef_load_optimizer_state=True)
-        with pytest.raises(ValueError, match="load_optimizer_state is true"):
-            train_groups.prepare_critic_args(asking)
 
 
 @pytest.mark.integration

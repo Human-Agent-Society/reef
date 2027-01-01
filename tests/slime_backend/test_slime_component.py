@@ -17,10 +17,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from hypothesis import example, given
+from hypothesis import settings as hypothesis_settings
+from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
@@ -1768,24 +1772,12 @@ def test_distributed_step_counts_match_the_unpacked_samples_for_every_mask() -> 
                 check_step_counts(counts, [2, 1])
 
 
-@pytest.mark.unit
-def test_the_runner_accepts_a_full_weight_publisher_and_refuses_it_for_lora(tmp_path, build_calls):
+@pytest.mark.integration
+def test_the_component_starts_its_workers_on_the_training_gpus_without_rollout_engines(tmp_path, build_calls) -> None:
     def publish(job_id, checkpoint):
         pytest.fail("no checkpoint during setup")
 
-    runner = start_slime_runner(settings(), *first_job(tmp_path), publish_checkpoint=publish)
-    try:
-        assert runner.publish_checkpoint is publish
-    finally:
-        runner.close()
-    build_calls["args"].megatron_lora_rank = 8
-    with pytest.raises(ValueError, match="requires full weights"):
-        start_slime_runner(settings(), *first_job(tmp_path), publish_checkpoint=publish)
-
-
-@pytest.mark.integration
-def test_the_component_starts_its_workers_on_the_training_gpus_without_rollout_engines(tmp_path, build_calls) -> None:
-    component = start_slime_runner(settings(), *first_job(tmp_path))
+    component = start_slime_runner(settings(), *first_job(tmp_path), publish_checkpoint=publish)
     try:
         # Reef's retention options never reach Slime's parser.
         assert build_calls["arguments"] == ["--seq-length=4096"]
@@ -1804,10 +1796,17 @@ def test_the_component_starts_its_workers_on_the_training_gpus_without_rollout_e
         # The workers train the loss family of the job's objective.
         assert component.args is build_calls["job_args"]
         assert (component.algorithm.loss_family, component.args.loss_type) == ("sft", "sft_loss")
+        assert component.publish_checkpoint is publish
         assert component.train_timeout_s == 43200.0
         assert build_calls["events"] == ["start"]
     finally:
         component.close()
+    assert build_calls["events"] == ["start", "close"]
+
+    # Refuse a full-weight publisher before allocating a second pool for a LoRA job.
+    build_calls["args"].megatron_lora_rank = 8
+    with pytest.raises(ValueError, match="requires full weights"):
+        start_slime_runner(settings(), *first_job(tmp_path), publish_checkpoint=publish)
     assert build_calls["events"] == ["start", "close"]
 
 
@@ -1869,7 +1868,8 @@ def test_the_rollout_group_starts_before_the_workers_and_they_train_on_its_gpus(
 
 
 @pytest.mark.integration
-def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("reason", ["scenario", "legacy", "interrupted", "configuration", "owner"])
+def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(tmp_path, monkeypatch, reason) -> None:
     running: set[str] = set()
     disposed: list[str] = []
     retired: list[str] = []
@@ -1883,11 +1883,23 @@ def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(t
     running.add("rollout:/roots/math/megatron")
     # The scenario's own session that still runs keeps its lease.
     assert slime_runner.serving_record(math, tmp_path) == lease and disposed == []
-    # Another scenario's job disposes the running session first: one session holds the rollout GPUs at a time.
-    other = slime_runner.serving_record(code, tmp_path)
+    record = read_json(tmp_path / SERVING_FILE)
+    if reason == "legacy":
+        del record["config_digest"]
+    elif reason == "interrupted":
+        record["needs_dispose"] = True
+    elif reason == "configuration":
+        record["config_digest"] = "obsolete"
+    elif reason == "owner":
+        running.clear()
+    write_json(tmp_path / SERVING_FILE, record)
+    next_args = code if reason == "scenario" else math
+    other = slime_runner.serving_record(next_args, tmp_path)
+    running.add(f"rollout:{next_args.save}")
+    assert slime_runner.serving_record(next_args, tmp_path) == other
     assert other != lease and (disposed, retired) == (["rollout:/roots/math/megatron"], [lease])
     assert read_json(tmp_path / SERVING_FILE) == {
-        "session": "rollout:/roots/code/megatron",
+        "session": f"rollout:{next_args.save}",
         "lease": other,
         "config_digest": "digest-fixed",
     }
@@ -2489,6 +2501,7 @@ def test_reject_a_reference_substituted_for_an_explicit_actor_before_workers_sta
     assert "start" not in build_calls["events"]
 
 
+@pytest.mark.integration
 def test_bridge_mode_startup_of_a_deployment_that_names_no_model_keeps_its_load(tmp_path: Path) -> None:
     """Each job's driver adds the --hf-checkpoint of its scenario's model; the startup parse has none."""
     args = SimpleNamespace(
@@ -2496,6 +2509,11 @@ def test_bridge_mode_startup_of_a_deployment_that_names_no_model_keeps_its_load(
     )
     startup.use_megatron_bridge_first_start_load(args)
     assert (args.load, args.start_rollout_id) == (str(tmp_path), None)
+
+    first = start_args(tmp_path / "empty", load="/models/test", override_opt_param_scheduler=False)
+    startup.load_start_checkpoint(first, None, None)
+    assert first.override_opt_param_scheduler is False
+    assert not getattr(first, "reef_auto_override_opt_param_scheduler", False)
 
 
 def start_args(tmp_path: Path, **overrides: object) -> SimpleNamespace:
@@ -2546,90 +2564,56 @@ def test_requested_optimizer_restore_matches_the_selected_checkpoint_record(tmp_
         assert [entry.levelno for entry in caplog.records] == ([] if loaded else [logging.WARNING])
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("record", "load_optimizer_state", "use_checkpoint_scheduler", "disabled", "expected_auto", "expected_override"),
-    [
-        ({"has_optimizer_state": True}, None, False, False, True, True),
-        ({"has_optimizer_state": True}, True, False, False, True, True),
-        ({"has_optimizer_state": True}, None, True, False, True, False),
-        ({"has_optimizer_state": True}, None, False, True, False, False),
-        ({"has_optimizer_state": True}, False, False, False, False, False),
-        ({"has_optimizer_state": False}, None, False, False, False, False),
-    ],
-)
-def test_load_start_checkpoint_defers_scheduler_override_until_role_resolution(
-    tmp_path: Path,
-    record: dict[str, bool],
-    load_optimizer_state: bool | None,
-    use_checkpoint_scheduler: bool,
-    disabled: bool,
-    expected_auto: bool,
-    expected_override: bool,
-) -> None:
+@pytest.mark.property
+@hypothesis_settings(max_examples=36, deadline=None)
+@given(st.integers(0, 1000), st.booleans(), st.sampled_from([True, False, None]), st.booleans(), st.booleans())
+@example(5, True, None, False, False)
+@example(5, True, None, True, False)
+@example(5, True, None, False, True)
+@example(5, True, True, False, False)
+@example(5, True, False, False, False)
+@example(5, False, None, False, False)
+def test_job_options_control_scheduler_override_opt_out(step, saved, requested, disabled, keep):
     from reef.train.slime_backend.reef_adapters.train_groups import resolve_default_scheduler_override
 
-    saved_rollout(tmp_path, 5, record)
-    args = start_args(
-        tmp_path,
-        override_opt_param_scheduler=False,
-        use_checkpoint_opt_param_scheduler=use_checkpoint_scheduler,
-        reef_override_opt_param_scheduler_disabled=disabled,
-    )
-    startup.load_start_checkpoint(args, 5, load_optimizer_state)
-    assert args.override_opt_param_scheduler is False
-    assert args.reef_auto_override_opt_param_scheduler is expected_auto
-    resolved = resolve_default_scheduler_override(args, base_args=args)
-    assert resolved.override_opt_param_scheduler is expected_override
-    if expected_override:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(directory)
+
+        def fake_prepare(arguments: list[str], *, execution: object) -> tuple[SimpleNamespace, object]:
+            parsed = start_args(
+                tmp_path,
+                override_opt_param_scheduler="--override-opt-param-scheduler" in arguments,
+                use_checkpoint_opt_param_scheduler="--use-checkpoint-opt-param-scheduler" in arguments,
+                reef_auto_override_opt_param_scheduler=False,
+                reef_override_opt_param_scheduler_disabled=False,
+            )
+            return parsed, None
+
+        monkeypatch.setattr(argument_module, "prepare_slime_arguments", fake_prepare)
+        monkeypatch.setattr(argument_module, "loss_family_arguments", lambda args, family, arguments: (args, None))
+        saved_rollout(tmp_path, step, {"has_optimizer_state": saved})
+        options = {}
+        if disabled:
+            options["override-opt-param-scheduler"] = False
+        if keep:
+            options["use-checkpoint-opt-param-scheduler"] = True
+        parameters = SlimeJobParameters.from_parameters({"objective": REWARD_OBJECTIVE, "options": options})
+        args, _, _ = argument_module.job_slime_arguments(settings(), resolve_loss_family(REWARD_OBJECTIVE), parameters)
+        assert args.reef_override_opt_param_scheduler_disabled is disabled
+        assert args.use_checkpoint_opt_param_scheduler is keep
+        if requested and not saved:
+            with pytest.raises(ValueError, match="states that it holds none"):
+                startup.load_start_checkpoint(args, step, requested)
+            assert args.ckpt_step is None
+            return
+        startup.load_start_checkpoint(args, step, requested)
+        auto = saved and requested is not False and not disabled
+        assert args.reef_auto_override_opt_param_scheduler is auto
         assert args.override_opt_param_scheduler is False
-
-    first = start_args(tmp_path / "empty", load="/models/test", override_opt_param_scheduler=False)
-    startup.load_start_checkpoint(first, None, None)
-    assert first.override_opt_param_scheduler is False
-    assert not getattr(first, "reef_auto_override_opt_param_scheduler", False)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("options", "expected_disabled", "expected_use_checkpoint", "expected_override"),
-    [
-        ({}, False, False, True),
-        ({"override-opt-param-scheduler": False}, True, False, False),
-        ({"use-checkpoint-opt-param-scheduler": True}, False, True, False),
-    ],
-)
-def test_job_options_control_scheduler_override_opt_out(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    options: dict[str, object],
-    expected_disabled: bool,
-    expected_use_checkpoint: bool,
-    expected_override: bool,
-) -> None:
-    from reef.train.slime_backend.reef_adapters.train_groups import resolve_default_scheduler_override
-
-    def fake_prepare(arguments: list[str], *, execution: object) -> tuple[SimpleNamespace, object]:
-        parsed = start_args(
-            tmp_path,
-            override_opt_param_scheduler="--override-opt-param-scheduler" in arguments,
-            use_checkpoint_opt_param_scheduler="--use-checkpoint-opt-param-scheduler" in arguments,
-            reef_auto_override_opt_param_scheduler=False,
-            reef_override_opt_param_scheduler_disabled=False,
-        )
-        return parsed, None
-
-    monkeypatch.setattr(argument_module, "prepare_slime_arguments", fake_prepare)
-    monkeypatch.setattr(argument_module, "loss_family_arguments", lambda args, family, arguments: (args, None))
-    saved_rollout(tmp_path, 5, {"has_optimizer_state": True})
-    parameters = SlimeJobParameters.from_parameters({"objective": REWARD_OBJECTIVE, "options": options})
-    args, _, _ = argument_module.job_slime_arguments(settings(), resolve_loss_family(REWARD_OBJECTIVE), parameters)
-    assert args.reef_override_opt_param_scheduler_disabled is expected_disabled
-    assert args.use_checkpoint_opt_param_scheduler is expected_use_checkpoint
-    startup.load_start_checkpoint(args, 5, None)
-    resolved = resolve_default_scheduler_override(args, base_args=args)
-    assert resolved.override_opt_param_scheduler is expected_override
-    assert not (resolved.override_opt_param_scheduler and resolved.use_checkpoint_opt_param_scheduler)
+        resolved = resolve_default_scheduler_override(args, base_args=args)
+        assert resolved.override_opt_param_scheduler is (auto and not keep)
+        assert args.override_opt_param_scheduler is False
+        assert not (resolved.override_opt_param_scheduler and resolved.use_checkpoint_opt_param_scheduler)
 
 
 @pytest.mark.integration
@@ -2975,6 +2959,7 @@ def test_a_job_with_other_parameters_follows_the_serving_session(
 ) -> None:
     pytest.importorskip("ray")
     pytest.importorskip("slime")
+    install_slime_parser_stubs()
     from slime.ray import placement_group, rollout, serving
 
     from reef.train.slime_backend import rollout_group
@@ -3154,114 +3139,49 @@ def test_a_job_with_other_parameters_follows_the_serving_session(
         assert train_args[1].reef_load_optimizer_state is second_load_optimizer_state
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "stale_extra",
-    [{}, {"needs_dispose": True}],
-    ids=["legacy-record-without-digest", "marked-needs-dispose"],
-)
-def test_serving_record_disposes_legacy_or_interrupted_sessions(tmp_path, monkeypatch, stale_extra) -> None:
-    disposed: list[str] = []
-    retired: list[str] = []
-    args = SimpleNamespace(save="/roots/math/megatron")
-    digest = "digest-fixed"
-    old_record = {"session": "rollout:/roots/math/megatron", "lease": "a" * 32, **stale_extra}
-    if "needs_dispose" in stale_extra:
-        old_record["config_digest"] = digest
-    write_json(tmp_path / SERVING_FILE, old_record)
-    monkeypatch.setattr(slime_runner, "serving_session", lambda value: "rollout:/roots/math/megatron")
-    monkeypatch.setattr(slime_runner, "serving_exists", lambda session: True)
-    monkeypatch.setattr(slime_runner, "dispose_serving", lambda session, timeout_s: disposed.append(session))
-    monkeypatch.setattr(slime_runner, "retire_lease", lambda lease, nodes: retired.append(lease))
-    monkeypatch.setattr(slime_runner, "serving_config_digest", lambda _args: digest)
-
-    lease = slime_runner.serving_record(args, tmp_path)
-
-    assert lease != old_record["lease"]
-    assert (disposed, retired) == (["rollout:/roots/math/megatron"], [old_record["lease"]])
-    assert read_json(tmp_path / SERVING_FILE) == {
-        "session": "rollout:/roots/math/megatron",
-        "lease": lease,
-        "config_digest": digest,
+@pytest.mark.property
+@given(st.floats(1e-7, 1e-3), st.floats(0.0, 1.0), st.floats(0.1, 2.0), st.integers(1, 128))
+@example(2e-6, 0.01, 0.8, 4)
+def test_serving_session_args_keeps_rollout_fields_and_normalizes_non_rollout_source(rate, decay, temperature, batch):
+    training = {
+        "lr": rate,
+        "gamma": 0.99,
+        "clip_grad": 0.5,
+        "weight_decay": decay,
+        "start_weight_decay": decay,
+        "end_weight_decay": decay,
+        "loss_family": "sft",
+        "loss_family_ref": "reef.train.slime_backend.objectives.sft:SftAlgorithm",
+        "loss_type": "sft_loss",
+        "compute_advantages_and_returns": False,
+        "reef_load_optimizer_state": True,
+        "custom_rollout_data_keys": ("k",),
     }
-
-
-@pytest.mark.unit
-def test_serving_session_args_keeps_rollout_fields_and_normalizes_non_rollout_source() -> None:
-    args = SlimeArguments(
-        lr=2e-6,
-        clip_grad=0.5,
-        weight_decay=0.01,
-        start_weight_decay=0.01,
-        end_weight_decay=0.01,
-        loss_family="sft",
-        loss_family_ref="reef.train.slime_backend.objectives.sft:SftAlgorithm",
-        loss_type="sft_loss",
-        compute_advantages_and_returns=False,
-        reef_load_optimizer_state=True,
-        custom_rollout_data_keys=("k",),
-        rollout_temperature=0.8,
-        rollout_batch_size=4,
-        data_source_path="slime.data.data_source.RolloutDataSourceWithBuffer",
-    )
-    non_rollout = serving_session_args(args, is_rollout=False)
-    for removed in (
-        "lr",
-        "clip_grad",
-        "weight_decay",
-        "start_weight_decay",
-        "end_weight_decay",
-        "loss_family",
-        "loss_family_ref",
-        "loss_type",
-        "compute_advantages_and_returns",
-        "reef_load_optimizer_state",
-        "custom_rollout_data_keys",
-    ):
-        assert removed not in vars(non_rollout)
-        assert removed in vars(args)
-    assert non_rollout.rollout_temperature == 0.8
-    assert non_rollout.rollout_batch_size == 4
-    assert non_rollout.data_source_path == "reef.train.slime_backend.dataset_source.ReefDatasetSource"
-
-    rollout_args = serving_session_args(args, is_rollout=True)
-    assert rollout_args.data_source_path == "slime.data.data_source.RolloutDataSourceWithBuffer"
-
-
-@pytest.mark.unit
-def test_serving_session_args_ignores_weight_decay_and_megatron_derived_fields() -> None:
-    pytest.importorskip("slime")
-    base_fields: dict[str, Any] = {
-        "weight_decay": 0.01,
-        "start_weight_decay": 0.01,
-        "end_weight_decay": 0.01,
-        "rollout_temperature": 0.8,
-        "rollout_batch_size": 4,
+    default = "slime.data.data_source.RolloutDataSourceWithBuffer"
+    serving = {"rollout_temperature": temperature, "rollout_batch_size": batch, "data_source_path": default}
+    args = SlimeArguments(**training, **serving)
+    assert vars(serving_session_args(args, is_rollout=True)) == serving
+    assert vars(serving_session_args(args, is_rollout=False)) == {
+        **serving,
         "data_source_path": "reef.train.slime_backend.dataset_source.ReefDatasetSource",
     }
-    first = serving_session_args(SlimeArguments(**base_fields), is_rollout=True)
-    second = serving_session_args(
-        SlimeArguments(
-            **{
-                **base_fields,
-                "weight_decay": 0.1,
-                "start_weight_decay": 0.1,
-                "end_weight_decay": 0.1,
-            }
-        ),
-        is_rollout=True,
-    )
-    for removed in ("weight_decay", "start_weight_decay", "end_weight_decay"):
-        assert removed not in vars(first)
-        assert removed not in vars(second)
-    assert vars(first) == vars(second)
-    assert serving_config_digest(first) == serving_config_digest(second)
+    assert vars(args) == {**training, **serving}
+    asynchronous = {
+        "rollout_sample_hook_path": [],
+        "data_source_path": "slime.data.queue_data_source.QueueDataSource",
+        "rollout_function_path": "slime.rollout.fully_async_rollout.generate_rollout_fully_async",
+        "eval_function_path": "slime.rollout.sglang_rollout.generate_rollout",
+        "eval_datasets": [SimpleNamespace(custom_rm_path=None, custom_generate_function_path=None)],
+    }
+    projected = serving_session_args(SlimeArguments(**training, **asynchronous), is_rollout=True)
+    assert vars(projected) == asynchronous
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "hook_fields",
     [
+        {},
         {"custom_rm_path": "pkg.hooks.reward"},
         {"eval_custom_rm_path": "pkg.hooks.eval_reward"},
         {"custom_reward_post_process_path": "pkg.hooks.post_reward"},
@@ -3281,50 +3201,38 @@ def test_serving_session_args_ignores_weight_decay_and_megatron_derived_fields()
         {"eval_datasets": [{"custom_generate_function_path": "pkg.hooks.ds_gen"}]},
     ],
 )
-def test_serving_session_args_keeps_full_args_when_rollout_hook_is_configured(hook_fields) -> None:
+@given(field=st.sampled_from(["lr", "gamma", "loss_type", "weight_decay", "start_weight_decay", "end_weight_decay"]))
+def test_serving_session_args_keeps_full_args_when_rollout_hook_is_configured(hook_fields, field) -> None:
     pytest.importorskip("slime")
-    base_fields: dict[str, Any] = {
+    training = {
         "lr": 2e-6,
         "gamma": 0.99,
         "loss_type": "policy_loss",
+        "weight_decay": 0.01,
+        "start_weight_decay": 0.01,
+        "end_weight_decay": 0.01,
+    }
+    base = {
+        **training,
         "reef_load_optimizer_state": True,
         "rollout_temperature": 0.8,
         "rollout_batch_size": 4,
-        "data_source_path": "slime.data.data_source.RolloutDataSourceWithBuffer",
+        "data_source_path": "reef.train.slime_backend.dataset_source.ReefDatasetSource",
         "rollout_function_path": "slime.rollout.sglang_rollout.generate_rollout",
         **hook_fields,
     }
-    args = SlimeArguments(**base_fields)
-    changed_args = SlimeArguments(**{**base_fields, "lr": 5e-6, "gamma": 0.95, "loss_type": "custom_loss"})
-
-    serving_args = serving_session_args(args, is_rollout=True)
-    changed_serving_args = serving_session_args(changed_args, is_rollout=True)
-
-    assert serving_args.lr == 2e-6
-    assert serving_args.gamma == 0.99
-    assert serving_args.loss_type == "policy_loss"
-    assert serving_args.reef_load_optimizer_state is True
-    assert serving_config_digest(serving_args) != serving_config_digest(changed_serving_args)
+    changed = {**base, field: "custom_loss" if field == "loss_type" else training[field] * 2}
+    original = serving_session_args(SlimeArguments(**base), is_rollout=True)
+    updated = serving_session_args(SlimeArguments(**changed), is_rollout=True)
+    if hook_fields:
+        assert vars(original) == base and vars(updated) == changed
+    else:
+        assert vars(original) == vars(updated)
+        assert training.keys().isdisjoint(vars(original))
+    assert (serving_config_digest(original) != serving_config_digest(updated)) is bool(hook_fields)
 
 
-@pytest.mark.unit
-def test_serving_session_args_strips_training_args_for_builtin_source_and_rollout_paths() -> None:
-    args = SlimeArguments(
-        lr=2e-6,
-        gamma=0.99,
-        loss_type="policy_loss",
-        rollout_sample_hook_path=[],
-        data_source_path="slime.data.queue_data_source.QueueDataSource",
-        rollout_function_path="slime.rollout.fully_async_rollout.generate_rollout_fully_async",
-        eval_function_path="slime.rollout.sglang_rollout.generate_rollout",
-        eval_datasets=[SimpleNamespace(custom_rm_path=None, custom_generate_function_path=None)],
-    )
-    serving_args = serving_session_args(args, is_rollout=True)
-    for removed in ("lr", "gamma", "loss_type"):
-        assert removed not in vars(serving_args)
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 def test_batch_builder_reward_post_process_hook_reads_training_args(tmp_path, monkeypatch) -> None:
     pytest.importorskip("torch")
     pytest.importorskip("slime")
@@ -3335,7 +3243,6 @@ def test_batch_builder_reward_post_process_hook_reads_training_args(tmp_path, mo
     hook_file.write_text(
         "def post_process(args, samples):\n"
         "    assert args.loss_type == 'policy_loss'\n"
-        "    assert args.gamma == 0.97\n"
         "    assert args.lr == 3e-6\n"
         "    raw = [sample.reward for sample in samples]\n"
         "    return raw, [reward * args.gamma for reward in raw]\n",
@@ -3360,7 +3267,9 @@ def test_batch_builder_reward_post_process_hook_reads_training_args(tmp_path, mo
 
     # Changing a training field read by the hook changes the session digest so engines restart cleanly.
     changed = SlimeArguments(**{**vars(args), "gamma": 0.5})
-    assert serving_config_digest(serving_session_args(changed, is_rollout=True)) != serving_config_digest(serving_args)
+    updated = serving_session_args(changed, is_rollout=True)
+    assert serving_config_digest(updated) != serving_config_digest(serving_args)
+    assert BatchBuilder(updated)._post_process_rewards([SimpleNamespace(reward=2.0)]) == ([2.0], [1.0])
 
 
 @pytest.mark.integration

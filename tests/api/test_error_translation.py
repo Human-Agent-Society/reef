@@ -223,77 +223,43 @@ def test_every_upstream_error_maps_to_the_same_status_on_model_and_service_route
         }
 
 
-@pytest.mark.property
-@pytest.mark.parametrize("upstream_status", [402, 429])
-def test_upstream_wait_rounds_up_without_losing_the_limit_or_code(upstream_status: int) -> None:
-    for tenths in range(101):
-        for limit in (None, UpstreamLimit.RATE):
-            error = UpstreamStatusError(
-                "slow down", status=upstream_status, retry_after_seconds=tenths / 10, limit=limit
-            )
-            for translated in (translate_error(error), translate_model_error(error)):
-                assert translated is not None and translated.status == upstream_status
-                assert translated.headers["Retry-After"] == str((tenths + 9) // 10)
-                if limit:
-                    assert json.loads(translated.text)["error"]["code"] == "rate_limit"
-    error = UpstreamStatusError("slow down", status=upstream_status)
-    for translated in (translate_error(error), translate_model_error(error)):
-        assert translated is not None and translated.status == upstream_status
-        assert "Retry-After" not in translated.headers
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("upstream_status", "limit", "code"),
-    [
-        (402, UpstreamLimit.PAYMENT, "payment_required"),
-        (402, UpstreamLimit.RATE, "rate_limit"),
-        (429, UpstreamLimit.RATE, "rate_limit"),
-        (429, UpstreamLimit.PAYMENT, "payment_required"),
-        # A spending cap and a refused key share this status and differ only by the limit.
-        (403, UpstreamLimit.PAYMENT, "payment_required"),
-        (403, UpstreamLimit.ACCESS, "access_denied"),
-        (401, UpstreamLimit.ACCESS, "access_denied"),
-    ],
-)
-def test_a_refusal_that_names_a_limit_answers_with_its_code(
-    upstream_status: int, limit: UpstreamLimit, code: str
-) -> None:
-    error = UpstreamStatusError("refused", status=upstream_status, limit=limit)
-
-    translated = translate_model_error(error)
-
-    assert translated is not None
-    assert translated.status == upstream_status
-    assert translated.content_type == "application/json"
-    body = json.loads(translated.text)
-    # A model route keeps the provider's body.
-    assert body == {"error": {"message": "refused", "code": code}}
-    # The producer's body is the one the evaluation endpoint's reader understands.
-    assert refusal_limit(upstream_status, body) is limit
-    # The JSON error body of the other routes carries the same code.
-    service_answer = translate_error(error)
-    assert service_answer is not None and service_answer.status == upstream_status
-    envelope = error_body(service_answer)
-    assert refusal_limit(upstream_status, envelope) is limit
-    assert envelope["error"]["code"] == code
-    assert envelope["error"]["retryable"] == (limit is UpstreamLimit.RATE)
-
-
 # Fixes: 12487c007
 @pytest.mark.property
-@given(st.sampled_from([401, 402, 403, 429]), st.sampled_from(tuple(UpstreamLimit)), st.floats(0, 86400))
+@given(
+    st.sampled_from([401, 402, 403, 429]),
+    st.none() | st.sampled_from(tuple(UpstreamLimit)),
+    st.none() | st.floats(0, 86400),
+)
 @example(403, UpstreamLimit.PAYMENT, 2.2)
 @example(429, UpstreamLimit.RATE, 0)
+@example(403, UpstreamLimit.ACCESS, None)
+@example(402, None, 0.1)
 def test_both_error_translators_keep_the_provider_limit_and_never_shorten_the_wait(status, limit, delay):
+    codes = {
+        UpstreamLimit.PAYMENT: "payment_required",
+        UpstreamLimit.RATE: "rate_limit",
+        UpstreamLimit.ACCESS: "access_denied",
+    }
     error = UpstreamStatusError("denied", status=status, limit=limit, retry_after_seconds=delay)
-    for translated in (translate_error(error), translate_model_error(error)):
-        assert translated.status == status
-        wait = int(translated.headers["Retry-After"])
-        assert wait - 1 < delay <= wait
-        body = json.loads(translated.text)
-        assert body["error"]["code"] == limit.value
-        assert refusal_limit(status, body) is limit
+    service, model = translate_error(error), translate_model_error(error)
+    for answer in (service, model):
+        assert answer.status == status
+        if delay is None:
+            assert "Retry-After" not in answer.headers
+        else:
+            wait = int(answer.headers["Retry-After"])
+            assert wait - 1 < delay <= wait
+    envelope = error_body(service)
+    if limit is None:
+        assert model.content_type == "text/plain" and model.text == "denied"
+        assert envelope["error"]["code"] == "upstream_error"
+        return
+    assert model.content_type == "application/json"
+    body = json.loads(model.text)
+    assert body == {"error": {"message": "denied", "code": codes[limit]}}
+    assert refusal_limit(status, body) is refusal_limit(status, envelope) is limit
+    assert envelope["error"]["code"] == codes[limit]
+    assert envelope["error"]["retryable"] == (limit is UpstreamLimit.RATE)
 
 
 @pytest.mark.integration

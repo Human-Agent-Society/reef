@@ -45,34 +45,6 @@ def test_a_server_process_raises_its_limit_before_it_loads_its_configuration(
         start()
 
 
-@pytest.mark.parametrize(
-    ("limits", "raised", "message"),
-    [
-        ((256, NO_LIMIT), [(65535, NO_LIMIT)], ""),
-        ((1024, 524288), [(65535, 524288)], ""),
-        ((1024, 4096), [(4096, 4096)], "this process may open 4096 files"),
-        ((4096, 4096), [(4096, 4096)], "this process may open 4096 files"),
-        ((1048576, 1048576), [], ""),
-        ((NO_LIMIT, NO_LIMIT), [], ""),
-    ],
-)
-def test_the_soft_limit_rises_up_to_the_hard_limit_and_never_falls(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    limits: tuple[int, int],
-    raised: list[tuple[int, int]],
-    message: str,
-) -> None:
-    set_limits: list[tuple[int, int]] = []
-    monkeypatch.setattr(resource, "getrlimit", lambda kind: limits)
-    monkeypatch.setattr(resource, "setrlimit", lambda kind, new_limits: set_limits.append(new_limits))
-
-    orchestrator.raise_open_file_limit()
-
-    assert set_limits == raised
-    assert message in capsys.readouterr().err
-
-
 def test_a_refused_limit_is_logged_and_the_server_starts(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -643,7 +643,7 @@ def test_dataset_source_load_state_dict_legacy_omission_preserves_active_cursor(
 
 
 # Fixes: 72432f462, 5b94174a2
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=24, deadline=None)
 @given(count=st.integers(1, 8), width=st.integers(1, 18), skip=st.integers(0, 4))
 @example(count=3, width=8, skip=1)
@@ -668,7 +668,10 @@ def test_dataset_batches_must_tile_the_file_while_task_batches_wrap(count, width
             "job", "token", tuple((name, str(root / name)) for name in names), HarborSettings(), str(root), 30.0, skip
         )
         (root / DATASET_FILE).write_text(json.dumps(record.to_record()))
-        groups = source.get_samples(width) + source.get_samples(width)
+        # Partition the second request unevenly. Chunking cannot change prompt or group identities.
+        split = width // 2
+        groups = source.get_samples(width) + source.get_samples(split) + source.get_samples(width - split)
+        assert [s.group_index for group in groups for s in group] == [i // 2 for i in range(4 * width)]
         assert [[s.prompt for s in group] for group in groups] == [
             [names[i % count]] * 2 for i in range(skip * width, (skip + 2) * width)
         ]

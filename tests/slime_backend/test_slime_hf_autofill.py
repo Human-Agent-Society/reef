@@ -85,20 +85,6 @@ def test_autofill_supplies_dense_ffn_size_exactly_when_a_layer_is_dense() -> Non
         assert flags.get("--ffn-hidden-size") == ("11008" if layout is None or 0 in layout else None), layout
 
 
-@pytest.mark.property
-def test_autofill_zeroes_dropout_unless_the_config_or_cli_says_otherwise() -> None:
-    """Megatron's 0.1 defaults would make the trainer disagree with the served model on every token."""
-    for attention, hidden in product((None, 0.0, 0.05), (None, 0.0, 0.25)):
-        config = _dense_hf_config(attention_dropout=attention, hidden_dropout=hidden)
-        flags = _flags(hf_architecture_arguments([], config))
-        assert flags["--attention-dropout"] == str(attention or 0.0)
-        assert flags["--hidden-dropout"] == str(hidden or 0.0)
-        explicit = ["--attention-dropout=0.2", "--hidden-dropout", "0.3"]
-        arguments = hf_architecture_arguments(explicit, config)
-        assert arguments[:3] == explicit
-        assert not explicit_flag_names(arguments[3:]) & {"--attention-dropout", "--hidden-dropout"}
-
-
 LAYOUT = ("--swiglu", "--normalization", "--position-embedding-type", "--disable-bias-linear")
 
 

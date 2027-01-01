@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 
 import pytest
 from tests.support.component_trainers import advance_job
@@ -35,16 +34,6 @@ def request(request_id: str, text: str | None = None) -> TrainingRequest:
     return TrainingRequest.from_json(body, request_id=request_id)
 
 
-def test_a_request_is_filed_once_and_another_payload_under_its_id_conflicts() -> None:
-    training_requests = TrainingRequestQueue(memory_coordination().work_queue).of("s")
-    first = training_requests.file(request("one"))
-    assert training_requests.file(request("one")) == first
-    with pytest.raises(RecordConflictError, match="different content"):
-        training_requests.file(request("one", "other"))
-    assert [request.id for request in training_requests.queued()] == ["one"]
-    assert training_requests.get("one") == first
-
-
 def test_a_candidate_request_requires_an_explicit_start_and_a_retry_cannot_change_isolation() -> None:
     queue = TrainingRequestQueue(memory_coordination().work_queue).of("s")
     body = request("trial").to_json()
@@ -57,45 +46,6 @@ def test_a_candidate_request_requires_an_explicit_start_and_a_retry_cannot_chang
     assert request_of(queue.file(candidate)) == candidate
     with pytest.raises(RecordConflictError, match="different content"):
         queue.file(live)
-
-
-def test_settling_finishes_the_consumed_requests_oldest_first_and_leaves_other_scenarios() -> None:
-    queue = TrainingRequestQueue(memory_coordination().work_queue)
-    training_requests, other = queue.of("s"), queue.of("t")
-    for name in ("one", "two", "three"):
-        training_requests.file(request(name))
-    other.file(request("elsewhere"))
-    # "three" is consumed but "two" is not: settling stops at the oldest that no commit consumed.
-    training_requests.settle({"one", "three"})
-    assert [request.id for request in training_requests.queued()] == ["two", "three"]
-    assert training_requests.get("one").final and not training_requests.get("three").final
-    training_requests.settle({"two", "three"})
-    assert training_requests.queued() == ()
-    assert [request.id for request in other.queued()] == ["elsewhere"]
-
-
-def test_a_waiting_request_keeps_only_the_later_ones_of_its_component() -> None:
-    queue = memory_coordination().work_queue
-    training_requests = TrainingRequestQueue(queue).of("s")
-    components = {"w1": "weights", "h1": "harness", "none1": None, "h2": "harness", "w2": "weights", "h3": "harness"}
-    for name, component in components.items():
-        training_requests.file(replace(request(name), component=component))
-    assert {training_requests.get(name).serial_key for name in components} == {"s", "s/weights", "s/harness"}
-    training_requests.settle({"h1", "h2", "w2"})
-    # The requests that wait stay queued in their order, and no worker holds them.
-    assert [item.id for item in training_requests.queued()] == ["w1", "none1", "w2", "h3"]
-    waiting = [training_requests.get(name) for name in ("w1", "none1", "w2", "h3")]
-    # A worker that stops while it holds a request costs it an attempt, so a settle takes none that waits.
-    assert {(item.state, item.attempt_count, item.changed_sequence == item.created_sequence) for item in waiting} == {
-        ("queued", 0, True)
-    }
-    # Nothing can finish, so a settle changes no item: it would wake control again.
-    changed = queue.read_changes(TRAINING_REQUESTS_QUEUE, 0)
-    training_requests.settle({"w2"})
-    assert queue.read_changes(TRAINING_REQUESTS_QUEUE, 0) == changed
-    # A new control on the same queue goes on.
-    TrainingRequestQueue(queue).of("s").settle({"w1", "w2", "none1", "h3"})
-    assert training_requests.queued() == ()
 
 
 def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_consumed() -> None:

@@ -13,7 +13,7 @@ from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="Slime runner requires the optional Ray runtime")
 
-from tests.support.slime_component import finished
+from tests.support.slime_component import checkpoint_storage, finished
 from tests.support.slime_driver import new_service, stub_slime_parser
 from tests.support.slime_stack import Stack, batch_for, worker_args
 
@@ -23,10 +23,11 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.local_jobs import RESULT_FILE
 from reef.train.slime_backend import component
-from reef.train.slime_backend.checkpoints import SlimeStart, published_start
+from reef.train.slime_backend.checkpoints import PUBLISHED_START, SlimeStart, published_start
+from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
 from reef.train.slime_backend.reef_adapters.startup import load_start_checkpoint
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.property
 
 
 # Fixes: 329919315, b1bb5c886
@@ -112,6 +113,8 @@ def test_checkpoint_cadence_counts_optimizer_steps_and_keeps_the_partial_tail(co
                 artifact = Path(checkpoint.artifact_path)
                 assert published_start(artifact) == checkpoint.path
                 if lora:
+                    assert artifact == Path(checkpoint.path) / "release"
+                    assert {path.name for path in artifact.iterdir()} == {ADAPTER_DIR, PUBLISHED_START}
                     assert (artifact / ADAPTER_DIR / "adapter_config.json").is_file()
                     assert (artifact / ADAPTER_DIR / "adapter_model.safetensors").read_text() == f"adapter-{i}"
             assert [sum(call["external_step_sizes"]) for call in stack.processor.calls] == [
@@ -128,9 +131,15 @@ def test_resuming_an_older_rollout_preserves_newer_checkpoints(selected, delta):
         root = Path(directory)
         args = worker_args(root, finetune=True, no_load_rng=True)
         latest = selected + delta
-        for index in {selected, latest}:
-            (root / "megatron" / f"iter_{index:07d}").mkdir(parents=True)
-        (root / "megatron" / "latest_checkpointed_iteration.txt").write_text(str(latest))
+        storage = checkpoint_storage(root)
+        for index in sorted({selected, latest}):
+            with storage.admit(rollout_id=index):
+                hf, native = storage.required_assets(index)
+                hf.mkdir(parents=True)
+                save_scheduler_progress(native.parent, index, index + 1)
+                native.mkdir(parents=True)
+                (native.parent / "latest_checkpointed_iteration.txt").write_text(str(index))
+                storage.record_saved("prior", index, reward=None, schedule_state=None)
         load_start_checkpoint(args, selected, False)
         assert (args.load, args.ckpt_step, args.start_rollout_id) == (args.save, selected, selected + 1)
         assert not args.finetune and not args.no_load_rng and args.no_load_optim
@@ -138,3 +147,9 @@ def test_resuming_an_older_rollout_preserves_newer_checkpoints(selected, delta):
         with closing(stack.component):
             assert stack.component.loaded_rollout_id == selected
             assert stack.component.next_rollout_id == latest + 1
+            SlimeStart(selected, None, {}, None).write(Path(stack.start))
+            status = stack.run("sft", step=selected + 1)
+            assert status.state == "finished", status.error
+            assert status.metrics["rollout_id"] == latest + 1
+            assert SlimeStart.read(Path(status.checkpoints[0].path)).rollout_id == latest + 1
+            assert (root / "megatron" / f"iter_{latest:07d}").is_dir()

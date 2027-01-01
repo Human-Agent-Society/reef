@@ -2,8 +2,8 @@
 
 import runpy
 import time
+from contextlib import closing, contextmanager
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 import reef_client
@@ -17,6 +17,27 @@ EXAMPLES = Path(__file__).resolve().parents[3] / "recipes" / "minimal" / "exampl
 
 def status(state: str, artifact_id: str, error: str | None = None) -> dict[str, str | None]:
     return {"state": state, "artifact_id": artifact_id, "error": error}
+
+
+@contextmanager
+def example_server(serve, monkeypatch):
+    """Point the example at a local port while preserving the real client and HTTP transport."""
+    app = web.Application()
+    app.router.add_post("/reef/scenarios", serve)
+    app.router.add_get("/reef/scenarios/demo/inference/status", serve)
+    app.router.add_post("/v1/chat/completions", serve)
+    app.router.add_post("/reef/report", serve)
+    client = reef_client.ReefClient
+
+    def local_client(url, **options):
+        assert url == "http://127.0.0.1:8900"
+        return client(f"http://127.0.0.1:{server.port}", **options)
+
+    monkeypatch.setattr(reef_client, "ReefClient", local_client)
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+    monkeypatch.setenv("REEF_TOKEN", "client-token")
+    with closing(Served(app)) as server:
+        yield
 
 
 @pytest.mark.integration
@@ -83,29 +104,12 @@ def test_client_reports_last_call_receipts_and_waits_for_the_new_version(
         )
         return web.json_response(reply, headers={"x-reef-agent-record-id": f"call-{len(requests)}"})
 
-    app = web.Application()
-    app.router.add_post("/reef/scenarios", serve)
-    app.router.add_get("/reef/scenarios/demo/inference/status", serve)
-    app.router.add_post("/v1/chat/completions", serve)
-    app.router.add_post("/reef/report", serve)
-    server = Served(app)
-    client = reef_client.ReefClient
-
-    def local_client(url, **options):
-        assert url == "http://127.0.0.1:8900"
-        return client(f"http://127.0.0.1:{server.port}", **options)
-
-    monkeypatch.setattr(reef_client, "ReefClient", local_client)
-    monkeypatch.setattr(time, "sleep", lambda seconds: None)
-    monkeypatch.setenv("REEF_TOKEN", "client-token")
-    try:
+    with example_server(serve, monkeypatch):
         if starts:
             runpy.run_path(str(EXAMPLES / script), run_name="__main__")
         else:
             with pytest.raises(SystemExit, match="no GPU is free"):
                 runpy.run_path(str(EXAMPLES / script), run_name="__main__")
-    finally:
-        server.close()
     assert statuses == [] and created == [{"name": "demo"}]
     calls_per_run = 2 if script == "agent.py" else 1
     assert reports == [{"score": 1.0, "references": [f"call-{i * calls_per_run}"]} for i in range(1, 5)]
@@ -121,13 +125,17 @@ def test_client_reports_last_call_receipts_and_waits_for_the_new_version(
 @given(polls=st.integers(0, 25), message=st.text("abcxyz", min_size=1, max_size=16))
 def test_clients_stop_at_the_first_startup_failure(script, polls, message):
     answers = [status("starting", "a1")] * polls + [status("failed", "a1", message)]
-    stand_in = Mock()
-    stand_in.get.side_effect = answers
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(reef_client, "ReefClient", Mock(return_value=stand_in))
-        patch.setattr(time, "sleep", lambda seconds: None)
-        patch.setenv("REEF_TOKEN", "fixture")
-        with pytest.raises(SystemExit, match=message):
-            runpy.run_path(str(EXAMPLES / script), run_name="__main__")
-    assert stand_in.get.call_count == polls + 1
-    stand_in.inference_with_record.assert_not_called()
+    calls = []
+
+    async def serve(request):
+        calls.append(request.path)
+        if request.path == "/reef/scenarios":
+            return web.json_response({})
+        if request.method == "GET" and answers:
+            return web.json_response(answers.pop(0))
+        return web.Response(status=400)
+
+    with pytest.MonkeyPatch.context() as patch, example_server(serve, patch), pytest.raises(SystemExit, match=message):
+        runpy.run_path(str(EXAMPLES / script), run_name="__main__")
+    assert calls == ["/reef/scenarios"] + ["/reef/scenarios/demo/inference/status"] * (polls + 1)
+    assert not answers

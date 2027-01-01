@@ -21,7 +21,7 @@ from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import hf_arch
 from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
 from reef.train.slime_backend.reef_adapters.startup import job_runtime_env, stamp_loss_family_reference
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.property
 
 
 # Fixes: 540e47c8a
@@ -109,6 +109,9 @@ def test_only_an_offloaded_buffer_without_a_backup_forbids_expandable_segments(
             validate_training_worker_environment(args, environment)
     else:
         validate_training_worker_environment(args, environment)
+    # A corrected trainer must be admitted without requiring a change in the inherited environment.
+    args.train_env_vars = {name: setting(False)}
+    validate_training_worker_environment(args, environment)
 
 
 rate = st.one_of(st.none(), st.integers(0, 99))
@@ -117,6 +120,8 @@ rate = st.one_of(st.none(), st.integers(0, 99))
 # Fixes: dd7827972
 @given(rate, rate, rate, rate, st.booleans())
 @example(None, None, None, None, False)
+@example(None, None, None, None, True)
+@example(5, 25, 20, 30, True)
 def test_megatron_dropout_defaults_to_zero_and_cli_overrides_model(
     attention, hidden, cli_attention, cli_hidden, separate
 ):
@@ -133,13 +138,15 @@ def test_megatron_dropout_defaults_to_zero_and_cli_overrides_model(
     options = []
     expected = []
     for name, model, cli in (("attention", attention, cli_attention), ("hidden", hidden, cli_hidden)):
-        if model is not None:
-            setattr(config, f"{name}_dropout", model / 100)
+        if model is not None or separate:
+            setattr(config, f"{name}_dropout", None if model is None else model / 100)
         flag = f"--{name}-dropout"
         if cli is not None:
             options.extend([flag, str(cli / 100)] if separate else [f"{flag}={cli / 100}"])
         expected.append((cli if cli is not None else model or 0) / 100)
     flags = hf_architecture_arguments(options, config)
+    assert flags[: len(options)] == options
+    assert hf_architecture_arguments(flags, config) == flags
     for name, value in zip(("attention", "hidden"), expected, strict=True):
         key = f"--{name}-dropout"
         assert [

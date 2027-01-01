@@ -433,10 +433,12 @@ def test_create_train_groups_resolves_default_scheduler_override_after_role_over
                 group.release()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
+@pytest.mark.parametrize("optimizer", [False, True])
 def test_create_train_groups_does_not_leak_actor_default_override_into_critic_without_optimizer_state(
     make_group,
     tmp_path,
+    optimizer,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from reef.storage.durable_files import write_json
@@ -454,7 +456,7 @@ def test_create_train_groups_does_not_leak_actor_default_override_into_critic_wi
             "rollout_id": 3,
             "bytes": 1,
             "reward": None,
-            "has_optimizer_state": False,
+            "has_optimizer_state": optimizer,
         },
     )
     args = make_group(
@@ -500,8 +502,9 @@ def test_create_train_groups_does_not_leak_actor_default_override_into_critic_wi
     try:
         assert critic_group is not None
         assert actor_group.args.override_opt_param_scheduler is True
-        assert critic_group.args.override_opt_param_scheduler is False
-        assert critic_group.args.no_load_optim is True
+        assert critic_group.args.override_opt_param_scheduler is optimizer
+        assert critic_group.args.no_load_optim is not optimizer
+        assert actor_group.args.no_load_optim is False
         assert args.override_opt_param_scheduler is False
     finally:
         for group in (critic_group, actor_group):

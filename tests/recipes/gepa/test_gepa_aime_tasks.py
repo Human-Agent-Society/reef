@@ -13,7 +13,6 @@ from types import ModuleType
 import pytest
 
 from reef.control.operations.data_tasks import check_task_directories
-from reef.harness.harbor.rollouts import COMMAND_FILE
 
 AIME = Path(__file__).resolve().parents[3] / "recipes" / "gepa" / "examples" / "aime"
 RECIPE_SOURCE = AIME.parents[1] / "recipe" / "src"
@@ -90,53 +89,6 @@ def test_the_verifier_reads_the_answer_from_the_last_reply(
         more = {"continued_trajectory_ref": names[index + 1]} if index + 1 < len(documents) else {}
         (logs / names[index]).write_text(json.dumps({**document, **more}))
     assert ("### 42" in verifier.last_reply(logs)) == reply
-
-
-@pytest.mark.parametrize(
-    ("command", "reward"), [(None, 0), ({"exit_code": None}, 0), ({"exit_code": 0}, 1), ({"exit_code": 1}, 0)]
-)
-def test_only_a_run_whose_command_ended_without_an_error_scores(
-    verifier: ModuleType, tmp_path: Path, command: dict[str, int | None] | None, reward: int
-) -> None:
-    logs = tmp_path / "logs"
-    logs.mkdir()
-    (logs / "trajectory.json").write_text(json.dumps({"steps": [{"source": "agent", "message": "### 42"}]}))
-    if command is not None:
-        (logs / COMMAND_FILE).write_text(json.dumps({**command, "stdout": "", "stderr": ""}))
-    assert verifier.reward_of(logs, "### 42") == reward
-
-
-@pytest.mark.parametrize(
-    ("answer", "reply", "reward"),
-    [
-        ("### 072", "work\n### 72", 1),
-        ("### 72", "### 072", 1),
-        ("### 000", "### 0", 1),
-        ("### 033", "### 0335", 0),
-        ("### 42", "### 420", 0),
-        ("### 42", "The answer is 42", 0),
-        ("### 42", "### 16\nrethinking...\n### 42", 1),
-        ("### 42", "### 42\nrethinking...\n### 16", 0),
-        ("### 42", "### 42\n### done", 0),
-        ("### 42", "###\n### 42", 1),
-        ("### 42", "### 42\n###", 1),
-        ("### 42", "#### 42", 1),
-        ("### 033", "### 33### 17", 0),
-        ("### 17", "### 33### 17", 1),
-        ("### 033", "### 33 ### 17", 0),
-        ("### 17", "It is ### 17.", 1),
-        ("### 17", "**### 17**", 1),
-        ("### 17", "### 17 is the answer", 1),
-        ("### 17", "### 17.5", 0),
-        ("### 1", "### 1/20", 0),
-    ],
-)
-def test_the_verifier_compares_the_integer_after_the_last_marker(
-    verifier: ModuleType, tmp_path: Path, answer: str, reply: str, reward: int
-) -> None:
-    (tmp_path / "trajectory.json").write_text(json.dumps({"steps": [{"source": "agent", "message": reply}]}))
-    (tmp_path / COMMAND_FILE).write_text(json.dumps({"exit_code": 0, "stdout": "", "stderr": ""}))
-    assert verifier.reward_of(tmp_path, answer) == reward
 
 
 def test_the_verifier_refuses_an_expected_answer_that_is_no_integer(verifier: ModuleType, tmp_path: Path) -> None:

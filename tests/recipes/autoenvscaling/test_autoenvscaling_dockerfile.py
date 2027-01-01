@@ -14,7 +14,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 from tests.recipes.autoenvscaling.rounds import RECIPE
 from tests.support.harbor_tasks import DOCUMENT
@@ -205,33 +205,6 @@ def test_the_reading_of_a_long_dockerfile_takes_little_time(files: dict[str, str
 
 
 @pytest.mark.property
-@pytest.mark.parametrize(
-    ("section", "path"),
-    [
-        ("environment", "docker-compose.yaml"),
-        ("environment", "Docker-Compose.yaml"),
-        ("tests", "docker-compose.yaml"),
-        ("tests", "DOCKER-COMPOSE.YAML"),
-    ],
-)
-def test_a_compose_file_is_refused(section: str, path: str) -> None:
-    document = {**DOCUMENT, "environment": dict(DOCUMENT["environment"]), "tests": dict(DOCUMENT["tests"])}
-    for case in (path, path.lower(), path.upper(), path.swapcase()):
-        for content in ("", "services:\n  main:\n    platform: linux/amd64\n"):
-            document[section][case] = content
-            with pytest.raises(admission.AdmissionError, match=r"must not hold a docker-compose\.yaml"):
-                admission.task_files(document)
-            del document[section][case]
-
-
-@pytest.mark.property
-def test_a_compose_file_below_a_directory_is_kept() -> None:
-    # Only the file Harbor gives to Docker Compose, directly under environment/ or tests/, is refused.
-    for prefix in ("conf", "a/b", "nested/environment"):
-        assert refusal_of({"Dockerfile": TMUX, f"{prefix}/docker-compose.yaml": "services: {}\n"}) == ""
-
-
-@pytest.mark.property
 def test_the_readers_have_the_same_limits(spade: ModuleType) -> None:
     for name in ("MAX_WILDCARD_SOURCES", "MAX_WILDCARD_CHARS", "COPY_FLAGS", "ESCAPE_DIRECTIVE", "HEREDOC_PATTERN"):
         assert getattr(admission, name) == getattr(spade, name), name
@@ -240,17 +213,20 @@ def test_the_readers_have_the_same_limits(spade: ModuleType) -> None:
 
 
 # Fixes: 66f3e2329
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     st.sampled_from(("environment", "tests")),
     st.tuples(*(st.sampled_from((c, c.upper())) for c in "docker-compose.yaml")),
-    st.integers(1, 3),
+    st.lists(st.sampled_from(("conf", "a", "b", "environment", "nested")), min_size=1, max_size=3),
+    st.text(alphabet="abc: {}\n", max_size=50),
 )
-def test_only_the_root_compose_filename_is_reserved_in_any_case(section, letters, depth):
+@example("tests", tuple("DOCKER-COMPOSE.YAML"), ["nested", "environment"], "")
+@example("environment", tuple("docker-compose.yaml"), ["a", "b"], "services: {}\n")
+def test_only_the_root_compose_filename_is_reserved_in_any_case(section, letters, folders, content):
     name = "".join(letters)
-    nested = "conf/" * depth + name
+    nested = "/".join([*folders, name])
     doc = deepcopy(DOCUMENT)
-    doc[section][nested] = "services: {}\n"
+    doc[section][nested] = content
     assert admission.task_files(doc)[f"{section}/{nested}"] == doc[section][nested]
     doc[section][name] = doc[section].pop(nested)
     with pytest.raises(admission.AdmissionError, match=r"must not hold a docker-compose\.yaml"):
@@ -258,13 +234,14 @@ def test_only_the_root_compose_filename_is_reserved_in_any_case(section, letters
 
 
 # Fixes: fa22c513e, e058de680, a9475d78a
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     st.lists(st.text("abcxyz", min_size=1, max_size=8), min_size=1, max_size=6, unique=True),
     st.sampled_from((".", "_", "pkg/__", "_lib/.", ".config/_")),
     st.sampled_from(("COPY", "ADD", "copy --chmod=755")),
+    st.data(),
 )
-def test_both_readers_check_every_source_including_hidden_and_underscore_files(names, prefix, instruction):
+def test_both_readers_check_every_source_including_hidden_and_underscore_files(names, prefix, instruction, data):
     sources = [prefix + name + ".py" for name in names]
     dockerfile = TMUX + instruction + " " + " ".join(sources) + " /app/\n"
     doc = deepcopy(DOCUMENT)
@@ -276,9 +253,15 @@ def test_both_readers_check_every_source_including_hidden_and_underscore_files(n
     with pytest.MonkeyPatch.context() as patch, load_spade(patch) as designer:
         for reader in (admission, designer):
             assert reader.missing_copy_sources(dockerfile, list(context)) == []
-        for missing in sources[::2]:
+        omitted = data.draw(st.sets(st.sampled_from(sources), min_size=1))
+        for missing in omitted:
             del context[missing]
         for reader in (admission, designer):
-            assert reader.missing_copy_sources(dockerfile, list(context)) == sources[::2]
+            assert reader.missing_copy_sources(dockerfile, list(context)) == [
+                name for name in sources if name in omitted
+            ]
         with pytest.raises(admission.AdmissionError, match="names no file"):
             admission.task_files(doc)
+        context.update(dict.fromkeys(omitted, "restored"))
+        restored = admission.task_files(doc)
+        assert all(restored[f"environment/{name}"] == "restored" for name in omitted)

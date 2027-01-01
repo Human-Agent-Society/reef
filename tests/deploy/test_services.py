@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import socket
 import threading
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -957,30 +956,6 @@ def test_reef_serve_names_one_service_with_service() -> None:
         parser.parse_args(["--service", "router"])
 
 
-@pytest.mark.integration
-@pytest.mark.usefixtures("clean_environment")
-def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monkeypatch) -> None:
-    from aiohttp import web
-
-    from reef.deploy import orchestrator
-
-    built: dict[str, object] = {}
-    monkeypatch.setattr(service_apps, "build_service_app", lambda service, settings: built.update(settings=settings))
-    monkeypatch.setattr(web, "run_app", lambda app, **options: built.update(options))
-    overrides = {
-        "inference.upstream-url": "http://127.0.0.1:9",
-        "reef.host": "127.0.0.1",
-        "reef.port": "0",
-    }
-    assert orchestrator.run_one_service(None, overrides, "evaluation") == 0
-    with built["sock"] as listener:
-        port = listener.getsockname()[1]
-        # The app's own address (its served URL) names the port that the listener holds.
-        assert port != 0 and built["settings"].port == port
-        with socket.create_connection(("127.0.0.1", port), timeout=5):
-            pass
-
-
 def _control_and_data(tmp_path: Path) -> tuple[Dispatcher, Dispatcher]:
     """The control dispatcher and the data dispatcher of one deployment: they share its artifact repository, its
     scenario storage and its coordination store."""
@@ -1015,67 +990,6 @@ def _import_weights(control: Dispatcher, tmp_path: Path, content: bytes = b"w9")
         directory=directory,
     )
     return imported.artifact_id
-
-
-@pytest.mark.integration
-def test_the_data_service_reads_the_artifact_that_control_commits_after_the_data_service_loaded(
-    tmp_path: Path,
-) -> None:
-    control, data = _control_and_data(tmp_path)
-    try:
-        control.lifecycle.registry.get_or_create("math")
-        before = {row["artifact_id"] for row in _listed(data)}
-        artifact_id = _import_weights(control, tmp_path)
-        assert artifact_id not in before
-        assert artifact_id in {row["artifact_id"] for row in _listed(data)}
-        assert artifact_directory(data, "math", artifact_id, None).is_dir()
-    finally:
-        data.close()
-        control.close()
-
-
-@pytest.mark.integration
-def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_evaluation_reads_do_not_wait(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """A read that needs the newest commit waits for one load of the new instance; a read that does not wait, such
-    as an evaluation read, gets the loaded instance under the scenario's lock while the load runs."""
-    control, data = _control_and_data(tmp_path)
-    try:
-        control.lifecycle.registry.get_or_create("math")
-        _listed(data)
-        with data.lifecycle.access.locked("math") as loaded:
-            behind = loaded
-        artifact_id = _import_weights(control, tmp_path)
-        factory = data.lifecycle.registry.factory
-        load_or_create = factory.load_or_create
-        loads: list[str] = []
-        started, release = threading.Event(), threading.Event()
-
-        def held_load(scenario: str, start=None):
-            loads.append(scenario)
-            started.set()
-            assert release.wait(20)
-            return load_or_create(scenario, start)
-
-        monkeypatch.setattr(factory, "load_or_create", held_load)
-        with ThreadPoolExecutor(2) as pool:
-            reads = [pool.submit(data.artifacts.list_artifacts, "math") for _ in range(2)]
-            assert started.wait(20)
-            assert data.evaluation_reads.summaries_json("math") == []
-            with data.lifecycle.access.locked("math", wait_for_newest_commit=False) as current:
-                assert current is behind
-            assert not any(read.done() for read in reads)
-            release.set()
-            for read in reads:
-                assert artifact_id in {row["artifact_id"] for row in read.result(timeout=20)}
-        assert loads == ["math"]
-        with data.lifecycle.access.locked("math", wait_for_newest_commit=False) as current:
-            assert current is not behind
-        assert became_true(lambda: behind._closed)
-    finally:
-        data.close()
-        control.close()
 
 
 @pytest.mark.integration
@@ -1275,8 +1189,9 @@ def test_non_serving_inference_app_initializes_artifact_backend_lazily(
 
 
 # Fixes: 7fec461c9, 7c3a516be
-@pytest.mark.unit
+@pytest.mark.property
 @hypothesis.settings(max_examples=5, deadline=None)
+@hypothesis.example(b"w9", 2)
 @given(st.binary(min_size=1, max_size=32), st.integers(1, 4))
 def test_control_commit_reloads_once_for_all_readers_and_does_not_block_evaluation(content, readers):
     with TemporaryDirectory() as directory:
@@ -1310,13 +1225,16 @@ def test_control_commit_reloads_once_for_all_readers_and_does_not_block_evaluati
                 requests = [pool.submit(data.artifacts.list_artifacts, "math") for _ in range(readers)]
                 try:
                     assert started.wait(10)
+                    assert pool.submit(data.evaluation_reads.summaries_json, "math").result(timeout=5) == []
                     assert pool.submit(evaluation_read).result(timeout=5) is previous
                     assert not any(request.done() for request in requests)
                 finally:
                     release.set()
                 for request in requests:
                     assert artifact in {row["artifact_id"] for row in request.result(timeout=10)}
-                assert reload.call_count == 1
+                assert became_true(lambda: previous._closed)
+                assert artifact in {row["artifact_id"] for row in _listed(data)}
+                assert reload.call_count == 1 and reload.call_args.args[0] == "math"
                 assert evaluation_read() is not previous
                 model = artifact_directory(data, "math", artifact, None) / "model.safetensors"
                 assert model.read_bytes() == content
@@ -1326,7 +1244,7 @@ def test_control_commit_reloads_once_for_all_readers_and_does_not_block_evaluati
 
 
 # Fixes: b7347d652
-@pytest.mark.unit
+@pytest.mark.property
 @hypothesis.settings(max_examples=5, deadline=None)
 @given(
     st.binary(min_size=1, max_size=32),
@@ -1348,9 +1266,10 @@ def test_committed_snapshot_reads_never_take_the_preparation_lock(content, reads
             assert artifact in {row["artifact_id"] for row in expected["catalog"]}
             # Training holds the operation lock throughout preparation, including calls to a remote trainer.
             with ThreadPoolExecutor(3) as pool, scenario.commits.lock:
-                pending = [(kind, pool.submit(queries[kind])) for kind in ["snapshot", *reads]]
+                pending = [(kind, pool.submit(queries[kind])) for kind in [*queries, *reads]]
                 for kind, request in pending:
                     assert request.result(timeout=5) == expected[kind]
+            assert {kind: read() for kind, read in queries.items()} == expected
         finally:
             data.close()
             control.close()
@@ -1385,7 +1304,7 @@ def test_failed_assembly_releases_the_lease_before_each_retry(count, after_start
                     coordination.close()
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_inference_app_wires_serving_priority_listener_before_starting_worker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1415,14 +1334,18 @@ def test_inference_app_wires_serving_priority_listener_before_starting_worker(
         "prioritize_scenario",
         lambda self, scenario: prioritized.append(scenario),
     )
-    app = build_service_app("inference", settings(tmp_path), environ={})
-    try:
-        assert len(captured) == 1
-        listener, started_before_replica = captured[0]
-        assert not started_before_replica
-        assert isinstance(listener, service_apps.ServingPriorityListener)
-        assert listener.worker.thread is not None
-        listener.scenario_starting("late")
-        assert prioritized == ["late"]
-    finally:
-        asyncio.run(app.cleanup())
+
+    async def run() -> None:
+        app = build_service_app("inference", settings(tmp_path), environ={})
+        async with TestClient(TestServer(app)):
+            assert len(captured) == 1
+            listener, started_before_replica = captured[0]
+            assert not started_before_replica
+            assert isinstance(listener, service_apps.ServingPriorityListener)
+            worker = listener.worker.thread
+            assert worker is not None and worker.is_alive()
+            listener.scenario_starting("late")
+            assert prioritized == ["late"]
+        assert not worker.is_alive()
+
+    asyncio.run(run())

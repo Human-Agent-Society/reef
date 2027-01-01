@@ -13,11 +13,13 @@ from tests.support.trajectories import recorded_trajectory
 
 from reef.protocol.training.job_data import trajectory_groups
 from reef.storage.data.job_data import (
+    JOB_FILE,
     SAMPLES_FILE,
     WrittenJobData,
     job_data_rows,
     job_data_samples,
     job_file,
+    job_header,
     parse_job_header,
     read_job_data,
     repeated_sample,
@@ -28,25 +30,50 @@ from reef.storage.data.job_data import (
 
 
 # Fixes: 2f7bf4547
+@pytest.mark.property
+@settings(max_examples=30, deadline=None)
 @given(st.integers(0, 10**12), st.integers(0, 10**12), st.binary(min_size=32, max_size=32))
+@example(0, 0, bytes(32))
+@example(1, 1, bytes(32))
+@example(1, 2, bytes(32))
 def test_headers_round_trip_and_reject_inconsistent_counts(left, right, key):
     count = max(left, right)
     written = WrittenJobData(key.hex(), count, "trajectory" if count else None, min(left, right) or count)
-    directory = Path("job")
-    text = job_file(written).decode()
-    assert parse_job_header(text, directory) == written
-    header = json.loads(text)
-    for change in (
-        {"sample_count": False},
-        {"sample_count": float(count)},
-        {"sample_count": -count - 1},
-        {"kind": None if count else "trajectory"},
-        {"format": float(written.format)},
-        {"line_count": count + 1},
-        {"key": key.hex()[:-1]},
-    ):
-        with pytest.raises(ValueError, match="job"):
-            parse_job_header(json.dumps({**header, **change}), directory)
+    with TemporaryDirectory() as root:
+        directory = Path(root)
+        marker = directory / JOB_FILE
+        marker.write_bytes(job_file(written))
+        text = marker.read_text()
+        assert parse_job_header(text, directory) == job_header(directory) == written
+        header = json.loads(text)
+
+        def refuse(bad, message):
+            marker.write_text(json.dumps(bad))
+            for reader in (job_header, verify_job_data, lambda path: read_job_data(path, ())):
+                with pytest.raises(ValueError, match=message):
+                    reader(directory)
+
+        for field in header:
+            refuse(
+                {k: v for k, v in header.items() if k != field},
+                "format of" if field == "format" else "exactly the keys",
+            )
+        refuse(header | {"extra": 1}, "exactly the keys")
+        refuse(header | {"format": float(written.format)}, "no job data directory of a format of")
+        for invalid in (True, False, float(count), -count - 1):
+            refuse(header | {"sample_count": invalid}, "sample_count must be a non-negative int")
+        for invalid_key in (key.hex()[:-1], "A" * 64):
+            refuse(header | {"key": invalid_key}, "64 lowercase hexadecimal")
+        refuse(header | {"kind": "image"}, "kind must be trajectory, task or None")
+        refuse(header | {"kind": None if count else "task"}, "0 exactly when its kind is None")
+        if written.repeats:
+            refuse(header | {"kind": "task"}, "only trajectories")
+            refuse(header | {"line_count": count}, "must count a repeated sample")
+            for bad_count in (0, count + 1, True):
+                refuse(header | {"line_count": bad_count}, "line_count must be an int")
+        else:
+            refuse(header | {"line_count": count}, "exactly the keys")
+            refuse(header | {"format": 3}, "exactly the keys")
 
 
 # Fixes: 26be07533

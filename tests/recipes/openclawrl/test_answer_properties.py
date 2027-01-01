@@ -23,7 +23,7 @@ def judge():
 
 
 # Fixes: dbfd97517
-@pytest.mark.unit
+@pytest.mark.property
 @given(value=st.integers(0, 10**9), places=st.integers(0, 8))
 @example(value=42, places=2)
 @example(value=9, places=0)
@@ -35,3 +35,6 @@ def test_numeric_answers_tolerate_zero_decimals_and_terminal_punctuation(judge, 
         assert matches(f"It is {rendered}{suffix}.", str(value))
         assert not matches(f"It is {rendered}5.", str(value))
         assert not matches(f"It is {rendered}.01.", str(value))
+        assert matches(f"It is {value}{suffix}.", rendered)
+        assert not matches(f"It is 1{rendered}{suffix}.", str(value))
+        assert not matches(f"It is 0.{value}5.", str(value))

@@ -337,7 +337,7 @@ def test_finished_tool_sequences_follow_the_ordered_prefix_model() -> None:
     completions = [calls for size in range(4) for calls in product(complete, repeat=size)]
     for stream, final in product(streams, completions):
         deltas = [StreamedToolCall(i, name, args) for i, (name, args) in enumerate(stream)]
-        relay = openai_relay(FixedToolParser(deltas))
+        relay = openai_relay(*deltas)
         relay.piece("text", "<tool_call>")
         required = {i for i, call in enumerate(stream) if call in complete}
         kept = next(

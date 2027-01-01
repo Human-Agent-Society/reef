@@ -1,7 +1,7 @@
 """The parts of a job's schedule that the Slime and Tinker backends share (``reef.train.step_scheduling``)."""
 
 from dataclasses import replace
-from itertools import batched, chain, product
+from itertools import batched, chain
 
 import pytest
 from hypothesis import example, given
@@ -15,33 +15,26 @@ from reef.train.tinker_backend.schedule import schedule_job_data as tinker_sched
 
 
 @pytest.mark.property
-@pytest.mark.parametrize(
-    "kwargs, message",
-    [
-        ({"epochs": 0}, "epochs must be a positive int"),
-        ({"shuffle": 1}, "shuffle must be a bool"),
-        ({"remainder": "pad"}, "remainder must be"),
-        ({"packing_length": 0}, "packing_length must be None or a positive int"),
-        ({"packing_length": True}, "packing_length must be None or a positive int"),
-    ],
+@given(
+    epochs=st.integers(1, 100),
+    shuffle=st.booleans(),
+    remainder=st.sampled_from(["partial", "drop", "error"]),
+    packing=st.none() | st.integers(1, 4096),
+    invalid=st.integers(max_value=0) | st.booleans() | st.floats(),
 )
-def test_step_scheduling_validates_fields(kwargs, message) -> None:
-    for defaults in (StepScheduling(), StepScheduling(epochs=3, shuffle=True, packing_length=8)):
-        with pytest.raises(ValueError, match=message):
-            replace(defaults, **kwargs)
-
-
-@pytest.mark.property
-def test_pack_rollouts_fills_each_pack_best_fit_decreasing_and_keeps_source_order() -> None:
-    # 12 exceeds the limit and is a pack of its own; 9 takes 1, 7 takes 2, and 6 takes 4.
-    assert pack_rollouts([6, 9, 2, 7, 4, 1, 12], 10) == [[0, 4], [1, 5], [2, 3], [6]]
-    assert pack_rollouts([], 10) == []
-    for lengths in product(range(1, 6), repeat=4):
-        packs = pack_rollouts(lengths, 4)
-        assert sorted(chain.from_iterable(packs)) == list(range(len(lengths))), lengths
-        assert all(pack == sorted(pack) for pack in packs)
-        assert all(len(pack) == 1 or sum(lengths[i] for i in pack) <= 4 for pack in packs)
-        assert pack_rollouts([2 * length for length in lengths], 8) == packs
+@example(1, False, "partial", None, 0)
+@example(3, True, "error", 8, True)
+def test_scheduling_checks_each_field_in_an_otherwise_valid_job(epochs, shuffle, remainder, packing, invalid):
+    fields = {"epochs": epochs, "shuffle": shuffle, "remainder": remainder, "packing_length": packing}
+    assert StepScheduling.from_parameter(fields) == StepScheduling(epochs, shuffle, remainder, packing)
+    for key, value, message in (
+        ("epochs", invalid, "a positive int"),
+        ("packing_length", invalid, "None or a positive int"),
+        ("shuffle", int(shuffle), "a bool"),
+        ("remainder", "pad", "'partial', 'drop' or 'error'"),
+    ):
+        with pytest.raises(ValueError, match=f"{key} must be {message}"):
+            StepScheduling.from_parameter(fields | {key: value})
 
 
 def job_data(groups, counts, prefix="r") -> JobData:
@@ -138,30 +131,46 @@ def test_shuffle_is_replayable_across_backends_and_job_renumbering() -> None:
         assert schedule(other, "sample", policy, step_size=8) != expected
 
 
-@pytest.mark.unit
-@given(st.integers(1, 100), st.lists(st.integers(0, 200), max_size=60))
-def test_packing_preserves_indices_and_only_oversized_singletons_exceed_capacity(limit, counts):
+@pytest.mark.property
+@given(st.integers(1, 100), st.lists(st.integers(0, 200), max_size=60), st.integers(2, 32))
+@example(10, [6, 9, 2, 7, 4, 1, 12], 2)
+@example(4, [0, 4, 1, 1, 5, 0], 3)
+@example(10, [], 2)
+def test_packing_preserves_indices_and_only_oversized_singletons_exceed_capacity(limit, counts, factor):
     packs = pack_rollouts(counts, limit)
-    assert sorted(index for pack in packs for index in pack) == list(range(len(counts)))
-    assert [pack[0] for pack in packs] == sorted(pack[0] for pack in packs)
+    assert sorted(chain.from_iterable(packs)) == list(range(len(counts)))
+    assert packs == sorted(packs)
     for pack in packs:
-        assert pack == sorted(pack)
+        assert pack and pack == sorted(pack)
         assert len(pack) == 1 or sum(counts[index] for index in pack) <= limit
+    assert pack_rollouts([n * factor for n in counts], limit * factor) == packs
+
+    # Check each placement against the partial packs, independent of the sorted index of free space.
+    remaining = {}
+    owner = {i: tuple(pack) for pack in packs for i in pack}
+    for i in sorted(range(len(counts)), key=counts.__getitem__, reverse=True):
+        choices = [space for space in remaining.values() if space > 0 and space >= counts[i]]
+        pack = owner[i]
+        assert remaining.get(pack) == min(choices, default=None)
+        remaining[pack] = remaining.get(pack, limit) - counts[i]
 
 
-@pytest.mark.unit
-@given(st.one_of(st.integers(max_value=-1), st.booleans(), st.floats()), st.integers(min_value=1))
-@example(-8, 12)
-def test_invalid_row_count_cannot_hide_in_a_comparison_set(count, other):
-    counts = [other, count, 6]
+@pytest.mark.property
+@given(st.one_of(st.integers(max_value=-1), st.booleans(), st.floats()), st.integers(min_value=1), st.integers(0, 2))
+@example(-8, 12, 1)
+def test_invalid_row_count_cannot_hide_in_a_comparison_set(count, other, position):
+    counts = [other, 6]
+    counts.insert(position, count)
     with pytest.raises(ValueError, match="token counts"):
         pack_rollouts(counts, 10)
     with pytest.raises(ValueError, match="token counts"):
         plan_rollout_steps([0, 0, 1], StepScheduling(packing_length=10), step_size=1, token_counts=counts)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(st.one_of(st.integers(max_value=0), st.booleans(), st.floats()))
 def test_empty_packing_still_checks_capacity(limit):
     with pytest.raises(ValueError, match="packing_length"):
         pack_rollouts([], limit)
+    with pytest.raises(ValueError, match="packing_length"):
+        StepScheduling.from_parameter({"packing_length": limit})

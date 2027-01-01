@@ -1,34 +1,48 @@
 """The start response is classified by HTTP status even when its body quotes another status."""
 
-import io
-from unittest.mock import Mock, patch
-from urllib.error import HTTPError
+from contextlib import closing
 
 import pytest
-from hypothesis import given
+from aiohttp import web
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from tests.support.served_app import Served
 
 from recipes.beta.continual_envs.recipe.src import service
 
 
 # Fixes: 6f30a5f26
-@pytest.mark.unit
-@given(st.integers(500, 599), st.sampled_from([409, 429]), st.text(max_size=30))
+@pytest.mark.property
+@settings(max_examples=15, deadline=None)
+@given(st.integers(500, 599), st.sampled_from([401, 409, 429]), st.text(max_size=30))
+@example(503, 401, "no token")
 def test_start_refusals_and_retryable_failures_use_the_http_status(outage: int, refusal: int, reason: str) -> None:
-    client = service.GenerationService("https://example.invalid", "test")
-    for status, quoted in ((outage, refusal), (refusal, outage)):
-        body = f"upstream response ({quoted}): {reason}".encode()
-        client.opener = Mock()
-        client.opener.open.side_effect = [
-            HTTPError(client.base_url, status, "failed", {}, io.BytesIO(body)) for _ in range(service.ATTEMPTS)
-        ]
-        with patch.object(service.time, "sleep"):
-            if status == outage:
-                with pytest.raises(service.ServiceDownError):
-                    client.call("POST", "/runs", body={})
-                assert client.opener.open.call_count == service.ATTEMPTS
-            else:
-                with pytest.raises(service.RefusedError) as error:
-                    client.call("POST", "/runs", body={})
-                assert error.value.status == refusal
-                assert client.opener.open.call_count == 1
+    requests = []
+
+    async def respond(request):
+        requests.append(await request.json())
+        return web.Response(status=status, body=f"upstream response ({quoted}): {reason}".encode())
+
+    app = web.Application()
+    app.router.add_post("/api/v1/generation/runs", respond)
+    with closing(Served(app)) as server, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(service, "RETRY_SECONDS", 0)
+        client = service.GenerationService(f"http://127.0.0.1:{server.port}", "test")
+        payload = {
+            "request_id": "request-1",
+            "spec": "spec",
+            "generator": "generator",
+            "source": {},
+            "params": {},
+            "targets": {},
+        }
+        status, quoted = outage, refusal
+        with pytest.raises(service.ServiceDownError, match=f"answered {outage}"):
+            client.start(**payload)
+        assert len(requests) == service.ATTEMPTS
+        assert all(row == requests[0] for row in requests) and requests[0]["request_id"] == "request-1"
+        status, quoted = refusal, outage
+        with pytest.raises(service.RefusedError) as error:
+            client.start(**payload)
+        assert error.value.status == refusal
+        assert len(requests) == service.ATTEMPTS + 1

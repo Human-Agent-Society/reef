@@ -13,7 +13,7 @@ from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.property
 
 
 # Fixes: fc24da379, 492df62aa
@@ -31,11 +31,14 @@ def test_terminus_forwards_the_served_model_through_the_proxy_for_every_model_pr
     def tree(kwargs):
         return HarnessTree({"config/primary.json": json.dumps({"max_turns": turns, "llm_call_kwargs": kwargs})})
 
-    rendered = render_tree(tree({"top_k": turns}), adapter, overlay)
+    tuning = {"top_k": turns, "extra_body": {"provider": {"sort": "price"}}}
+    config = tree(tuning)
+    render_tree(config, adapter)
+    rendered = render_tree(config, adapter, overlay)
     spec = agent_spec("/run", rendered)
     assert spec["model_name"] == prefix + slug
     assert spec["kwargs"]["max_turns"] == turns
-    assert spec["kwargs"]["llm_call_kwargs"] == {"top_k": turns}
+    assert spec["kwargs"]["llm_call_kwargs"] == tuning
     assert spec["kwargs"]["llm_kwargs"] == {"api_key": "sample", "custom_llm_provider": "litellm_proxy"}
     assert spec["kwargs"]["api_base"] == "http://up.invalid/v1"
     for overrides in ((), overlay):

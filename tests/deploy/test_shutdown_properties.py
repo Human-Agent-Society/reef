@@ -17,7 +17,7 @@ from reef.deploy.stack import _Stack
 
 
 # Fixes: a3a96b25e, 5ffac29ac
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=18, deadline=None)
 @given(
     events=st.lists(st.sampled_from([signal.SIGHUP, signal.SIGTERM, signal.SIGINT]), min_size=1, max_size=6),
@@ -68,11 +68,14 @@ def test_signal_stream_escalates_only_on_an_explicit_repeat(events, nohup):
         changes.setattr(_Stack, "start", lambda self: None)
         changes.setattr(_Stack, "run_until_stopped", deliver)
         assert orchestrator._run_orchestrator(str(path)) == 0
-    assert installed == initial and observed == events
+        assert installed == initial and observed == events
+        # A fresh startup must not inherit a stop request.
+        assert orchestrator._run_orchestrator(str(path)) == 0
+    assert installed == initial and observed == events * 2
 
 
 # Fixes: c45c207d0
-@pytest.mark.unit
+@pytest.mark.property
 @given(status=st.integers(-255, 255), stopping=st.booleans(), failure=st.booleans())
 def test_watchdog_preserves_the_cause_of_shutdown(status, stopping, failure):
     """A worker lost during intentional shutdown cannot reclassify it as a crash."""
@@ -88,14 +91,16 @@ def test_watchdog_preserves_the_cause_of_shutdown(status, stopping, failure):
     executor = Mock()
     executor.rpc.side_effect = check
     stack._executors["worker"] = executor
+    stack.routing_controller = Mock()
     with patch.object(stack, "_drain_log"):
         stack._watchdog()
     assert stack._stopping.is_set()
     assert stack.exit_code == int(not stopping)
+    assert stack.routing_controller.request_stop.call_count == int(not stopping)
 
 
 # Fixes: 78001440e
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=30, deadline=None)
 @given(
     states=st.lists(st.sampled_from(["alive", "orphaned", "reused", "gone"]), min_size=1, max_size=5),
@@ -130,6 +135,7 @@ def test_shutdown_reaches_orphaned_groups_and_skips_reused_leaders(states, force
         patch.object(os, "getpgid", side_effect=current_group),
         patch.object(os, "killpg", side_effect=signal_group),
     ):
+        assert worker.tree_alive() == any(state in ("alive", "orphaned") for state in states)
         worker.request_stop(force=force)
     expected_signal = signal.SIGKILL if force else signal.SIGTERM
     assert delivered == [

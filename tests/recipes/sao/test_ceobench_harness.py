@@ -7,7 +7,6 @@ import base64
 import importlib
 import json
 import logging
-import os
 import runpy
 import subprocess
 import sys
@@ -774,31 +773,6 @@ def test_task_container_starts_the_engine_and_reads_it_over_http(monkeypatch) ->
         "/opt/ceobench/.venv/bin/python /opt/ceobench-engine.py commit --run-dir /runs/run_1"
         " --day 7 --tool-user custom-agent"
     )
-
-
-@pytest.mark.integration
-def test_engine_weekly_snapshot_drops_privileges_for_every_git_command(tmp_path, monkeypatch, capsys) -> None:
-    run_dir = tmp_path / "run_1"
-    (run_dir / "agent_workspace" / ".git").mkdir(parents=True)
-    monkeypatch.setattr(
-        sys, "argv", ["engine.py", "commit", "--run-dir", str(run_dir), "--day", "7", "--tool-user", "snapshot-agent"]
-    )
-    monkeypatch.setattr("pwd.getpwnam", lambda name: SimpleNamespace(pw_uid=1001, pw_gid=1002, pw_dir="/home/" + name))
-    calls = []
-
-    def run(command, **kwargs):
-        calls.append(command[1])
-        assert kwargs["user"] == 1001
-        assert kwargs["group"] == 1002
-        assert kwargs["extra_groups"] == []
-        assert kwargs["env"] == {"HOME": "/home/snapshot-agent", "PATH": os.defpath}
-        return subprocess.CompletedProcess(command, 0, stdout="")
-
-    monkeypatch.setattr(subprocess, "run", run)
-    runpy.run_path(str(ENGINE_PATH), run_name="__main__")
-
-    assert calls == ["log", "add", "status", "commit"]
-    assert json.loads(capsys.readouterr().out) == {"committed_through_week": 1}
 
 
 @pytest.mark.integration

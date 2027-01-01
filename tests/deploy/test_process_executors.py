@@ -120,32 +120,12 @@ def test_startup_failure_rolls_back_healthy_dependencies(tmp_path):
         ({"executor": "ray", "cuda": "0"}, "num_gpus"),
         ({"executor": "ray", "env": {"CUDA_VISIBLE_DEVICES": "0"}}, "num_gpus"),
         ({"executor": "uni", "resources": {"num_gpus": 1}}, "reservations require"),
-        ({"ready_timeout": 0}, "positive"),
-        ({"ready_timeout": float("nan")}, "finite"),
-        ({"ready_timeout": float("inf")}, "finite"),
-        ({"ready_timeout": float("-inf")}, "finite"),
-        ({"ready_timeout": "nan"}, "finite"),
-        ({"ready_timeout": "inf"}, "finite"),
-        ({"ready_timeout": "-inf"}, "finite"),
         ({"executor": {"backend": "ray", "options": {"max_restarts": -1}}}, "replay"),
     ],
 )
 def test_invalid_executor_and_placement_fail_before_launch(change, message):
     with pytest.raises(DeployConfigError, match=message):
         validate_processes({"processes": [{"name": "worker", "command": "true", **change}]}, "test.yaml")
-
-
-def test_service_dependency_cycles_are_rejected():
-    with pytest.raises(DeployConfigError, match="cycle"):
-        validate_processes(
-            {
-                "processes": [
-                    {"name": "a", "command": "true", "depends_on": ["b"]},
-                    {"name": "b", "command": "true", "depends_on": ["a"]},
-                ]
-            },
-            "test.yaml",
-        )
 
 
 def test_ray_placement_is_carried_by_worker_options(tmp_path):

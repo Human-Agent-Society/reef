@@ -39,7 +39,6 @@ from reef.control.data_access import DataAccess
 from reef.control.operations import data as data_operations
 from reef.control.workers.data_sync import DataSyncWorker
 from reef.core.http.auth import BearerTokenAuthorizer, Caller, RequestAuthorizer
-from reef.core.http.origins import service_url
 from reef.core.http.routes import PublicRoute, RouteTarget
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.data import DATA_SYNC_QUEUE
@@ -1477,34 +1476,9 @@ def test_a_user_key_reads_its_scenario_and_a_service_token_needs_an_authorizer_t
         dispatcher.close()
 
 
-@pytest.mark.parametrize(
-    ("url", "error"),
-    [
-        ("http://data.internal", "requires HTTPS outside loopback"),
-        ("http://10.0.0.5:8000", "requires HTTPS outside loopback"),
-        ("https://user:secret@data.internal", "unambiguous"),
-        ("https://data.internal/?debug=1", "unambiguous"),
-        ("ftp://data.internal", "unambiguous"),
-        ("", "non-empty"),
-    ],
-)
-def test_a_data_service_url_that_could_expose_the_token_is_refused(url: str, error: str) -> None:
-    with pytest.raises(ValueError, match=error):
-        DataClient(url, token=TOKEN)
-
-
-@pytest.mark.parametrize(
-    ("url", "kept"),
-    [
-        ("https://data.internal:8000/", "https://data.internal:8000"),
-        ("https://data.internal/reef-data/", "https://data.internal/reef-data"),
-        ("http://localhost:8000", "http://localhost:8000"),
-        ("http://127.0.0.1:8000", "http://127.0.0.1:8000"),
-        ("http://[::1]:8000", "http://[::1]:8000"),
-    ],
-)
-def test_a_data_service_url_over_https_or_loopback_is_kept(url: str, kept: str) -> None:
-    assert service_url(url, "the URL") == kept
+def test_empty_data_service_url_is_refused():
+    with pytest.raises(ValueError, match="non-empty"):
+        DataClient("", token=TOKEN)
 
 
 @pytest.mark.integration

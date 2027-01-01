@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 from tests.routing.routing_fakes import preview_reply
 
+from reef.core.http.errors import translate_model_error
 from reef.inference.http import HttpInferenceHandler
 from reef.routing.adapter import RoutingAdapter, RoutingDecision
 from reef.routing.manifest import (
@@ -23,7 +24,6 @@ from reef.routing.manifest import (
     RoutingRule,
     RoutingScenario,
     RoutingSnapshot,
-    RoutingTarget,
     check_policy_change,
 )
 from reef.routing.preview import checked_selection
@@ -169,23 +169,22 @@ def test_every_pin_respects_scenario_membership_and_leaves_the_payload_unchanged
             assert json.dumps(payload) == before
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("scenario", "model", "code", "status"),
-    [
-        ("code-opd", "unknown", "unknown_target", 400),
-        ("code-opd", "reef-entrypoint/code-opd", "unknown_target", 400),
-        ("code-opd", "Reef-Entrypoint/code-opd", "unknown_target", 400),
-        ("code-opd", "", "missing_model", 400),
-        ("code-opd", None, "missing_model", 400),
-    ],
-)
-def test_an_unknown_or_missing_selector_is_refused(
-    adapter: RoutingAdapter, scenario: str, model: str | None, code: str, status: int
-) -> None:
-    with pytest.raises(RoutingRequestError) as captured:
-        adapter.explicit_decision(adapter.snapshot.scenarios[scenario], {"model": model})
-    assert (captured.value.code, captured.value.status) == (code, status)
+@pytest.mark.property
+def test_an_unknown_or_missing_selector_is_refused(adapter: RoutingAdapter) -> None:
+    private = [
+        f"{prefix}/{name}" for name in adapter.snapshot.scenarios for prefix in ("reef-entrypoint", "Reef-Entrypoint")
+    ]
+    for name in adapter.snapshot.scenarios:
+        scenario = adapter.check_request(client_headers(name), CHAT)
+        for model in ("unknown", *private, "", None, 0, [], {}):
+            payload = {"model": model}
+            with pytest.raises(RoutingRequestError) as captured:
+                adapter.explicit_decision(scenario, payload)
+            code = "unknown_target" if isinstance(model, str) and model else "missing_model"
+            response = translate_model_error(captured.value)
+            assert response is not None and response.status == 400
+            assert response.text.startswith(f"{code}: ")
+            assert ("private router entrypoints" in response.text) == (model in private)
 
 
 @pytest.mark.property
@@ -398,24 +397,6 @@ def test_invalid_manifest_fields_fail_at_load(
         assert RoutingSnapshot.load(manifest_path) == previous
 
 
-def target(target_id: str = "code-student", **changes: object) -> RoutingTarget:
-    fields: dict[str, object] = {"provider_model": "code-student", "revision": "r2", "url": "http://localhost:8101"}
-    return RoutingTarget(target_id, **{**fields, **changes})
-
-
-def automatic(snapshot: RoutingSnapshot, **changes: object) -> RoutingDecision:
-    fields: dict[str, object] = {
-        "target": snapshot.targets["code-student"],
-        "snapshot_version": snapshot.version,
-        "scenario": "code-opd",
-        "original_selector": "auto",
-        "reason": "default",
-        "rule_name": "default",
-        "router_config_hash": ROUTER_HASH,
-    }
-    return RoutingDecision(**{**fields, **changes})
-
-
 def replaced_scenario(snapshot: RoutingSnapshot, scenario: RoutingScenario, version: str = "") -> RoutingSnapshot:
     return RoutingSnapshot(
         "auto", snapshot.targets, {**snapshot.scenarios, scenario.name: scenario}, version or snapshot.version
@@ -427,8 +408,8 @@ def replaced_scenario(snapshot: RoutingSnapshot, scenario: RoutingScenario, vers
     "make",
     [
         # Values that no row of the manifest table above reaches.
-        lambda snapshot: target("reef-entrypoint/code"),
-        lambda snapshot: target(provider_model=" padded"),
+        lambda snapshot: replace(snapshot.targets["code-student"], target_id="reef-entrypoint/code"),
+        lambda snapshot: replace(snapshot.targets["code-student"], provider_model=" padded"),
         lambda snapshot: RoutingRule("hard", ("x", "x"), "code-teacher"),
         lambda snapshot: RoutingScenario("global", "code-student", ("code-student",)),
         lambda snapshot: RoutingScenario(
@@ -445,18 +426,10 @@ def replaced_scenario(snapshot: RoutingSnapshot, scenario: RoutingScenario, vers
             snapshot.version,
         ),
         lambda snapshot: replaced_scenario(snapshot, snapshot.scenarios["code-opd"], "old-snapshot"),
-        # The three decision reasons and what each one implies.
-        lambda snapshot: automatic(snapshot, reason="explicit_pin", original_selector="code-student"),
-        lambda snapshot: automatic(snapshot, router_config_hash=None),
-        lambda snapshot: automatic(snapshot, rule_name="teacher_requested"),
-        lambda snapshot: automatic(snapshot, reason="rule"),
-        lambda snapshot: automatic(snapshot, target=snapshot.targets["retired-teacher"]),
         lambda snapshot: RoutingAdapter(snapshot, ROUTER_HASH, {"unknown": HttpInferenceHandler("http://x")}),
         lambda snapshot: RoutingAdapter(snapshot, ROUTER_HASH, {}, {"code-student": ""}),
         lambda snapshot: RoutingAdapter(snapshot, ROUTER_HASH, {}, readiness_timeout_s=11),
         lambda snapshot: RoutingAdapter(snapshot, ROUTER_HASH, {}, readiness_timeout_s=0),
-        lambda snapshot: RoutingRequestError("unmapped", status=500),
-        lambda snapshot: RoutingRequestError("no code", code=""),
         # A frozen value holds the declared values, not mutable lookalikes.
         lambda snapshot: RoutingScenario(
             "code-opd", "code-student", ("code-student",), (SimpleNamespace(name="hard", target_id="code-student"),)
@@ -473,11 +446,8 @@ def replaced_scenario(snapshot: RoutingSnapshot, scenario: RoutingScenario, vers
             {**snapshot.scenarios, "code-opd": SimpleNamespace(**vars(snapshot.scenarios["code-opd"]))},
             snapshot.version,
         ),
-        lambda snapshot: automatic(snapshot, target=SimpleNamespace(**vars(snapshot.targets["code-student"]))),
         lambda snapshot: RoutingAdapter(SimpleNamespace(targets=snapshot.targets), ROUTER_HASH, {}),
         lambda snapshot: RoutingAdapter(snapshot, ROUTER_HASH, {"code-student": 42}),
-        lambda snapshot: RoutingRequestError("float", status=400.0),
-        lambda snapshot: RoutingRequestError("unhashable", status=[400]),
     ],
 )
 def test_routing_values_refuse_what_their_definitions_exclude(
@@ -487,6 +457,48 @@ def test_routing_values_refuse_what_their_definitions_exclude(
     with pytest.raises(ValueError):
         make(snapshot)
     assert snapshot == RoutingSnapshot.from_mapping(manifest)
+
+
+@pytest.mark.property
+def test_only_coherent_combinations_of_decision_fields_are_accepted(adapter: RoutingAdapter) -> None:
+    for scenario in adapter.snapshot.scenarios.values():
+        expected = scenario.default_target
+        default = automatic_decision(adapter, scenario.name, "default", expected)
+        pin = adapter.explicit_decision(scenario, {"model": expected})
+        assert pin is not None
+        for rule in scenario.rules:
+            matched = automatic_decision(adapter, scenario.name, rule.name, rule.target_id)
+            valid = {(d.reason, d.rule_name, d.router_config_hash) for d in (default, matched, pin)}
+            for reason, name, digest in product(
+                ("explicit_pin", "default", "rule"), (None, "default", rule.name), (None, ROUTER_HASH, "bad")
+            ):
+                base = {"explicit_pin": pin, "default": default, "rule": matched}[reason]
+                if (reason, name, digest) in valid:
+                    candidate = replace(base, reason=reason, rule_name=name, router_config_hash=digest)
+                    assert adapter.handler_for(candidate) is adapter.handlers[base.target.target_id]
+                else:
+                    with pytest.raises(ValueError):
+                        replace(base, reason=reason, rule_name=name, router_config_hash=digest)
+        with pytest.raises(ValueError):
+            replace(pin, original_selector="auto")
+        for invalid in (adapter.snapshot.targets["retired-teacher"], SimpleNamespace(**vars(default.target))):
+            with pytest.raises(ValueError):
+                replace(default, target=invalid)
+
+
+@pytest.mark.property
+def test_routing_errors_reach_model_clients_only_for_supported_http_statuses() -> None:
+    for status in [*range(100, 600), 400.0, [400]]:
+        if type(status) is int and status in (400, 401, 403, 409, 412, 413, 429, 502, 503, 504):
+            error = RoutingRequestError("refused", code="route", status=status)
+            assert error.max_body_bytes == (10 * 1024 * 1024 if status == 413 else None)
+            response = translate_model_error(error)
+            assert response is not None and (response.status, response.text) == (status, "route: refused")
+        else:
+            with pytest.raises(ValueError, match="status"):
+                RoutingRequestError("refused", status=status)
+    with pytest.raises(ValueError, match="code"):
+        RoutingRequestError("refused", code="")
 
 
 @pytest.mark.property

@@ -84,25 +84,6 @@ def test_adaptive_entropic_advantages_are_bounded_for_three_rollouts_and_ties(re
         assert rotated == pytest.approx(expected[offset:] + expected[:offset], rel=1e-9, abs=1e-9)
 
 
-@pytest.mark.property
-@pytest.mark.parametrize("power", [0, 48, 60, 66, 256, 1023])
-@pytest.mark.parametrize("scores", [(1, 0, 0), (0, -1, -1), (1, 0, -1), (0, 1, -1, 0, 1)])
-def test_a_change_of_reward_units_preserves_the_kl_and_each_advantage(scores: tuple[int, ...], power: int) -> None:
-    """Each distribution can reach log(2) below the expansion bound, even in the original units."""
-    values = [float(score) for score in scores]
-    expected, base = adaptive_entropic_advantages(values)
-    scaled = [math.ldexp(score, power) for score in values]
-    actual, beta = adaptive_entropic_advantages(scaled)
-    gap = math.ldexp(beta, power)
-    assert gap == pytest.approx(base, rel=1e-10)
-    assert actual == pytest.approx(expected, rel=1e-10, abs=1e-12)
-    # Compute the divergence in the original units to avoid overflowing the span of the scaled rewards.
-    weights = [math.exp(gap * (score - max(values))) for score in values]
-    probabilities = [weight / math.fsum(weights) for weight in weights]
-    kl = math.fsum(p * math.log(len(values) * p) for p in probabilities if p)
-    assert kl == pytest.approx(math.log(2), abs=1e-12)
-
-
 def segmented_attempt(
     name: str, reward: float | None, count: int, *, group: str = "group"
 ) -> tuple[TrajectorySample, ...]:

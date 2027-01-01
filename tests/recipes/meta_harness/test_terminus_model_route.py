@@ -69,15 +69,6 @@ def test_terminus_refuses_a_request_body_that_is_not_an_object() -> None:
         render("terminus", config({"llm_call_kwargs": {"extra_body": '{"model": "m"}'}}), bound=True)
 
 
-def test_terminus_keeps_the_arguments_a_tree_tunes() -> None:
-    tuned = {"max_turns": 12, "llm_call_kwargs": {"top_k": 20, "extra_body": {"provider": {"sort": "price"}}}}
-    rendered = json.loads(render("terminus", config(tuned), bound=True)["terminus/config.json"])
-    assert rendered["llm_call_kwargs"] == tuned["llm_call_kwargs"]
-    assert rendered["llm_kwargs"] == {"api_key": "k-bound", "custom_llm_provider": "litellm_proxy"}
-    assert rendered["model_name"] == "served"
-    render("terminus", config(tuned), bound=False)
-
-
 @pytest.mark.parametrize(
     "data", [{"llm_call_kwargs": {"base_url": OTHER_URL}}, {"llm_call_kwargs": {"extra_body": {"model": "m"}}}]
 )

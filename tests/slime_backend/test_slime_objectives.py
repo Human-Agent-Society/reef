@@ -21,6 +21,7 @@ from reef.train.slime_backend.objectives.loss_families import (
 )
 from reef.train.slime_backend.objectives.native import SlimeNativeAlgorithm
 from reef.train.slime_backend.objectives.opd.algorithm import OpdAlgorithm
+from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlAlgorithm
 from reef.train.slime_backend.objectives.opsd.algorithm import OpsdAlgorithm
 from reef.train.slime_backend.objectives.sao.algorithm import SaoAlgorithm
 from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm
@@ -59,23 +60,33 @@ def plain_preparation(batch, state):
     return TrainingSignal("skip", state)
 
 
-def test_a_built_in_name_resolves_to_its_algorithm_class():
-    assert set(BUILTIN_ALGORITHMS) == {
-        "sft",
-        "slime_dataset",
-        "sao",
-        "sdft",
-        "opd",
-        "opsd",
-        "sdpo",
-        "tttd",
-        "openclawrl",
+@pytest.mark.property
+def test_builtin_jobs_and_worker_class_references_agree():
+    distillation = {"sdft": SdftAlgorithm, "opd": OpdAlgorithm, "opsd": OpsdAlgorithm, "sdpo": SdpoAlgorithm}
+    expected = {
+        **distillation,
+        "sft": SftAlgorithm,
+        "slime_dataset": SlimeNativeAlgorithm,
+        "sao": SaoAlgorithm,
+        "tttd": TttdAlgorithm,
+        "openclawrl": OpenclawrlAlgorithm,
     }
-    sft = resolve_objective("sft")
-    assert type(sft) is SftAlgorithm and sft.loss_family == "sft"
-    # Each resolution builds a new instance, which prepares the job.
-    assert resolve_objective("sft") is not sft
-    assert BUILTIN_ALGORITHMS["sft"] == BUILTIN_LOSS_FAMILIES["sft"]
+    assert BUILTIN_ALGORITHMS.keys() == expected.keys()
+    for name, cls in expected.items():
+        reference = class_reference(cls)
+        job = resolve_objective(name)
+        family = "slime" if name == "slime_dataset" else name
+        assert BUILTIN_ALGORITHMS[name] == BUILTIN_LOSS_FAMILIES[family] == reference
+        assert type(job) is cls and job.objective_name() == name
+        assert resolve_objective(name) is not job
+        assert job.loss_family == loss_family_reference(job) == family
+        assert resolve_loss_family(family) is resolve_loss_family(reference)
+        assert job.worker_function_problems() == []
+        if name in distillation:
+            assert not job.supports_multiple_epochs
+    for family in BUILTIN_LOSS_FAMILIES.keys() - expected.keys():
+        with pytest.raises(ValueError, match=f"unknown Slime objective '{family}'"):
+            resolve_objective(family)
 
 
 def test_slime_dataset_is_the_slime_family_and_prepares_no_job():
@@ -86,13 +97,6 @@ def test_slime_dataset_is_the_slime_family_and_prepares_no_job():
         dataset.prepare_job(JobData("d", ()), {})
     with pytest.raises(ValueError, match="'slime_dataset' does not support 2 epochs per job"):
         dataset.validate_scheduling(StepScheduling(epochs=2))
-
-
-@pytest.mark.parametrize("family", ["importance_sampling", "slime"])
-def test_a_loss_family_that_no_built_in_name_gives_is_no_job_name(family):
-    assert family in BUILTIN_LOSS_FAMILIES
-    with pytest.raises(ValueError, match=f"unknown Slime objective '{family}'"):
-        resolve_objective(family)
 
 
 def test_a_class_reference_resolves_without_any_table():
@@ -153,29 +157,6 @@ def test_the_workers_import_a_class_family_by_the_reference_of_the_jobs_algorith
     example = resolve_objective(f"{__name__}:ExampleObjective")
     assert example.loss_family == "sft"
     assert loss_family_reference(example) == f"{__name__}:ExampleObjective"
-
-
-@pytest.mark.parametrize(
-    ("objective", "algorithm_class"),
-    [("sdft", SdftAlgorithm), ("opd", OpdAlgorithm), ("opsd", OpsdAlgorithm), ("sdpo", SdpoAlgorithm)],
-)
-def test_a_distillation_algorithm_is_a_built_in_name(objective, algorithm_class):
-    # A job names the algorithm by its short name; the driver stamps the name, and the workers import its family.
-    algorithm = resolve_objective(objective)
-    assert type(algorithm) is algorithm_class
-    assert algorithm.objective_name() == algorithm.loss_family == objective
-    assert loss_family_reference(algorithm) == objective
-    assert resolve_loss_family(objective) is resolve_loss_family(BUILTIN_ALGORITHMS[objective])
-    assert algorithm.worker_function_problems() == []
-    # A distillation teacher scores the weights that a job starts with: one pass over the data.
-    assert not algorithm.supports_multiple_epochs
-
-
-@pytest.mark.parametrize("objective", ["sft", "slime_dataset", "sdft", "opd", "opsd", "sdpo", "tttd", "openclawrl"])
-def test_a_built_in_family_stays_a_name(objective):
-    family = resolve_objective(objective)
-    assert loss_family_reference(family) == family.loss_family
-    assert BUILTIN_LOSS_FAMILIES[family.loss_family] == class_reference(type(family))
 
 
 def test_a_job_checks_its_schedule_against_its_objective():

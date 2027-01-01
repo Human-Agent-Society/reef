@@ -431,24 +431,27 @@ def test_worker_role_controls_scheduler_restore_and_response_logits_on_startup(m
         assert seen == ([(worker.model, args)] if role == "actor" else [])
 
 
-@pytest.mark.unit
-def test_actor_init_wraps_super_init_with_aligned_optimizer_load(monkeypatch):
+@pytest.mark.integration
+@pytest.mark.parametrize("fail", [True, False])
+def test_actor_init_wraps_super_init_with_aligned_optimizer_load(monkeypatch, fail):
     module = _load_train_actor(monkeypatch)
     seen = []
+    optimizer = Namespace(param_groups=[{"max_lr": 2e-6, "eps": 1e-7}], load_state_dict=seen.append)
 
-    @contextmanager
-    def record_aligned_load(args):
-        seen.append(("enter", args))
-        try:
-            yield
-        finally:
-            seen.append(("exit", args))
-
-    def fake_super_init(self, args, role, with_ref=False, with_opd_teacher=False):
-        seen.append(("super_init", role))
+    def load_checkpoint(model, optimizer, scheduler, context):
+        optimizer.load_state_dict({"param_groups": [{"max_lr": 1e-5, "eps": 1e-8, "step": 7}]})
+        if fail:
+            raise RuntimeError("cannot load")
         return 1
 
-    monkeypatch.setattr(module, "aligned_optimizer_load", record_aligned_load)
+    model = _stub_module(monkeypatch, "slime.backends.megatron_utils.model", load_checkpoint=load_checkpoint)
+    _stub_module(monkeypatch, "slime.backends.megatron_utils", model=model)
+    _stub_module(monkeypatch, "megatron.core.optimizer", param_group_identifier_keys=("max_lr",))
+
+    def fake_super_init(self, args, role, **kwargs):
+        assert role == "actor"
+        return model.load_checkpoint(None, optimizer, None, {})
+
     monkeypatch.setattr(module.ReefMegatronTrainRayActor.__mro__[1], "init", fake_super_init, raising=False)
     actor = object.__new__(module.ReefMegatronTrainRayActor)
     actor.opt_param_scheduler = Namespace(num_steps=0, step=lambda increment: None)
@@ -461,8 +464,11 @@ def test_actor_init_wraps_super_init_with_aligned_optimizer_load(monkeypatch):
         loss_family="sft",
     )
 
-    assert actor.init(args, "actor") == 1
-    assert seen == [("enter", args), ("super_init", "actor"), ("exit", args)]
+    with pytest.raises(RuntimeError, match="cannot load") if fail else nullcontext():
+        assert actor.init(args, "actor") == 1
+    assert seen == [{"param_groups": [{"max_lr": 2e-6, "eps": 1e-7, "step": 7}]}]
+    assert model.load_checkpoint is load_checkpoint
+    assert optimizer.load_state_dict == seen.append
 
 
 @pytest.mark.integration

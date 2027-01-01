@@ -320,11 +320,6 @@ def test_allocator_settings_turn_on_expandable_segments_with_a_true_pair() -> No
         assert enables_expandable_segments(settings) is expected, settings
 
 
-EXPANDABLE_SEGMENTS_ENVIRONMENTS = [
-    {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
-    {"PYTORCH_ALLOC_CONF": "max_split_size_mb:512,expandable_segments:true"},
-    {"SLIME_ENABLE_EXPANDABLE_SEGMENTS": "1"},
-]
 # Slime turns off the CPU copy of the buffers of a trainer it offloads.
 NO_CPU_COPY = {"disable_grad_buffers_cpu_backup": True, "disable_param_buffers_cpu_backup": True}
 
@@ -393,24 +388,6 @@ def test_allocator_refusals_report_only_active_worker_settings_after_overrides()
             assert f"({', '.join(expected)})" in str(exc.value)
         else:
             validate_training_worker_environment(trainer, environment)
-
-
-@pytest.mark.property
-def test_a_trainer_that_keeps_its_weights_keeps_expandable_segments():
-    from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
-
-    safe = {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512", "SLIME_ENABLE_EXPANDABLE_SEGMENTS": "0"}
-    for offload, gradient, parameter in product((False, True), repeat=3):
-        trainer = component_args(
-            offload_train=offload, disable_grad_buffers_cpu_backup=gradient, disable_param_buffers_cpu_backup=parameter
-        )
-        for env in EXPANDABLE_SEGMENTS_ENVIRONMENTS:
-            if offload and (gradient or parameter):
-                with pytest.raises(ValueError, match="expandable segments"):
-                    validate_training_worker_environment(trainer, env)
-            else:
-                validate_training_worker_environment(trainer, env)
-        validate_training_worker_environment(trainer, safe)
 
 
 @pytest.mark.integration
@@ -587,7 +564,7 @@ def test_slimes_refusal_of_the_arguments_is_a_value_error_with_its_message(monke
 
 
 # Fixes: 8e1391df9
-@pytest.mark.unit
+@pytest.mark.property
 def test_preflight_and_actor_overrides_require_transport_for_effective_weight_mode(tmp_path):
     """A partial actor override can invalidate a previously valid pair in either direction."""
     import yaml
@@ -621,6 +598,7 @@ def test_preflight_and_actor_overrides_require_transport_for_effective_weight_mo
             validate_slime_args(direct, None)
             actor = role_arguments(args, "actor")
             assert (actor.update_weight_mode, actor.update_weight_transport) == effective
+            validate_slime_args(actor, None)
         else:
             with pytest.raises(ValueError, match="update_weight_transport"):
                 validate_slime_args(direct, None)

@@ -7,6 +7,8 @@ from itertools import product
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.deploy.execution import process_executor_config, process_executor_selection
 from reef.execution.executor.config import (
@@ -19,7 +21,6 @@ from reef.execution.executor.config import (
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.execution.executor.uniproc import UniProcExecutor
-from reef.train.slime_backend.reef_adapters.executors.config import slime_executor_class
 from reef.train.slime_backend.reef_adapters.executors.ray import SlimeRayExecutor
 
 
@@ -84,15 +85,24 @@ def test_service_resources_auto_select_ray_without_starting_it(tmp_path, monkeyp
     assert config.backend is UniProcExecutor
 
 
-@pytest.mark.parametrize("backend", [None, "auto", "ray"])
-def test_slime_auto_maps_to_specialized_backend_before_launch(backend):
-    assert slime_executor_class(backend) is SlimeRayExecutor
+@pytest.mark.property
+@settings(deadline=None, max_examples=36)
+@given(st.sampled_from([None, "auto", "ray", "uni", "mp"]), st.integers(1, 8), st.integers(1, 8))
+@example("auto", 1, 1)
+@example("auto", 1, 8)
+def test_slime_selects_its_launcher_before_reserving_the_training_topology(backend, nodes, gpus):
+    from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup
 
-
-@pytest.mark.parametrize("backend", ["mp", "uni"])
-def test_slime_rejects_unsupported_builtin_gpu_launchers(backend):
-    with pytest.raises(ValueError, match="not a GPU launcher"):
-        slime_executor_class(backend)
+    args = SimpleNamespace(reef_executor_backend=backend, reef_train_executor_options={})
+    if backend in ("mp", "uni"):
+        with pytest.raises(ValueError, match="not a GPU launcher"):
+            SlimeTrainGroup(args, nodes, gpus, pg=None)
+        return
+    group = SlimeTrainGroup(args, nodes, gpus, pg=None)
+    launch = group._executor_launch
+    assert launch.backend is SlimeRayExecutor and group._executor is None
+    assert group.world_size == nodes * gpus
+    assert (launch.options["num_nodes"], launch.options["num_gpus_per_node"]) == (nodes, gpus)
 
 
 def test_slime_component_auto_and_cli_auto_override_yaml(caplog):
@@ -109,41 +119,39 @@ def test_slime_component_auto_and_cli_auto_override_yaml(caplog):
     assert args.reef_executor_backend == "ray"
 
 
-@pytest.mark.parametrize("gpus", [1, 8])
-def test_train_group_auto_resolves_before_create(gpus):
-    from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup
-
-    group = SlimeTrainGroup(
-        SimpleNamespace(reef_executor_backend="auto", reef_train_executor_options={}), 1, gpus, pg=None
-    )
-    assert group._executor_launch.backend is SlimeRayExecutor
-    assert group._executor is None
-
-
 def test_unknown_service_backend_does_not_fall_back(tmp_path):
     with pytest.raises(ValueError, match="unknown executor backend 'nonexistent'; use one of: mp, ray, uni"):
         process_executor_config({}, {"executor": "nonexistent"}, tmp_path, 30, tmp_path / "config.yaml")
 
 
-@pytest.mark.parametrize(
-    "requirements, expected",
-    [
-        (ExecutionRequirements(), "uni"),
-        (ExecutionRequirements(workers=4), "mp"),
-        (ExecutionRequirements(cluster=True), "ray"),
-    ],
-)
-def test_component_needs_drive_selection_not_installed_hardware(monkeypatch, requirements, expected):
+@pytest.mark.property
+def test_cpu_worker_topology_and_placement_select_the_supported_backend(monkeypatch):
+    def forbidden():
+        raise AssertionError("CPU-only execution probed GPUs")
+
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
     monkeypatch.setenv("RAY_ADDRESS", "ray://cluster:10001")
-    selected = select_executor(ExecutorSettings(), role="evolution", requirements=requirements)
-    assert selected.settings.backend == expected
-
-
-def test_unsupported_component_launcher_is_rejected():
-    requirements = ExecutionRequirements(workers=2, supported_backends=("uni",))
-    with pytest.raises(ValueError, match="does not support"):
-        select_executor(ExecutorSettings(), role="evolution", requirements=requirements)
+    monkeypatch.setattr("reef.execution.executor.config.visible_cuda_devices", forbidden)
+    for placed, cluster, workers in product((False, True), (False, True), (1, 2, 4)):
+        monkeypatch.setattr("reef.execution.executor.config.in_ray_placement_group", lambda placed=placed: placed)
+        expected = "ray" if cluster else "uni" if workers == 1 else "ray" if placed else "mp"
+        settings = ExecutorSettings(workers=workers)
+        needs = ExecutionRequirements(cluster=cluster)
+        assert select_executor(settings, role="evolution", requirements=needs).settings.backend == expected
+        declared = ExecutionRequirements(workers=workers, cluster=cluster)
+        assert (
+            select_executor(ExecutorSettings(), role="evolution", requirements=declared).settings.backend == expected
+        )
+        if not cluster:
+            explicit = ExecutorSettings("mp", workers=workers)
+            assert select_executor(explicit, role="evolution").settings == explicit
+        allowed = ("mp",) if expected == "uni" else ("uni",)
+        with pytest.raises(ValueError, match="does not support"):
+            select_executor(
+                settings,
+                role="evolution",
+                requirements=ExecutionRequirements(cluster=cluster, supported_backends=allowed),
+            )
 
 
 def test_scorer_can_declare_gpu_needs_without_yaml(monkeypatch):
@@ -165,7 +173,8 @@ def test_scorer_can_declare_gpu_needs_without_yaml(monkeypatch):
         evaluation_selection(GPUScorer(), ExecutorSettings(workers=2, resources=WorkerResources(gpus_per_worker=0)))
 
 
-@pytest.mark.parametrize("value", [-1, True, float("nan"), float("inf"), "1"])
+@pytest.mark.property
+@given(st.floats(max_value=-1e-10) | st.sampled_from([True, False, float("nan"), float("inf"), "1", None]))
 def test_invalid_gpu_requirement_is_rejected(value):
     with pytest.raises(ValueError, match="gpus_per_worker"):
         ExecutionRequirements(gpus_per_worker=value)
@@ -191,21 +200,10 @@ def test_local_gpu_workers_get_disjoint_masks_or_require_explicit_ray(monkeypatc
         assert tuple(device for mask in masks for device in mask) == devices[: workers * count]
 
 
-def test_cpu_selection_never_probes_cuda(monkeypatch):
-    def forbidden():
-        raise AssertionError("CPU-only execution probed GPUs")
-
-    monkeypatch.setattr("reef.execution.executor.config.visible_cuda_devices", forbidden)
-    assert select_executor(ExecutorSettings(workers=2), role="evolution").settings.backend == "mp"
-
-
-@pytest.mark.parametrize("workers, expected", [(1, "uni"), (2, "ray")])
-def test_worker_topology_honors_existing_ray_placement_group(monkeypatch, workers, expected):
-    monkeypatch.setattr("reef.execution.executor.config.in_ray_placement_group", lambda: True)
-    assert select_executor(ExecutorSettings(workers=workers), role="evolution").settings.backend == expected
-    assert select_executor(ExecutorSettings("mp", workers=workers), role="evolution").settings.backend == "mp"
-
-
-def test_fractional_gpu_reservations_require_ray():
+@pytest.mark.property
+@given(st.integers(1, 31).filter(lambda n: n % 4 != 0))
+def test_fractional_gpu_reservations_require_ray(quarters):
+    needs = ExecutionRequirements(gpus_per_worker=quarters / 4)
     with pytest.raises(ValueError, match="fractional reservations"):
-        select_executor(ExecutorSettings(), role="evolution", requirements=ExecutionRequirements(gpus_per_worker=0.5))
+        select_executor(ExecutorSettings(), role="evolution", requirements=needs)
+    assert select_executor(ExecutorSettings("ray"), role="evolution", requirements=needs).settings.backend == "ray"

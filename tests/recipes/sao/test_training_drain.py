@@ -7,12 +7,14 @@ import http.client
 import importlib.util
 import json
 import urllib.error
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
 from aiohttp import web
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from tests.support.served_app import Served
 
@@ -85,24 +87,6 @@ def rounds(*failed: int) -> dict:
             for number in failed
         ]
     }
-
-
-@pytest.mark.property
-def test_progress_counts_newly_served_training_versions_from_the_original_baseline(monkeypatch, capsys) -> None:
-    from itertools import product
-
-    for baseline, added, pending in product(range(3), range(1, 4), range(3)):
-        previous = artifacts(*["trained"] * baseline, "created")
-        current = artifacts(*["waits"] * pending, *["trained"] * (baseline + added), "created")
-        active = f"a{pending}"
-        statuses = [ready("a0"), ready(active, "loading"), ready(f"a{pending + 1}"), ready(active)]
-        waited = progress(monkeypatch, {"artifacts": [previous, current], "inference/status": statuses})
-        assert waited.base == baseline
-        assert waited.check() == 0  # loading
-        assert waited.check() == 0  # still serving the previous version
-        waited.wait(added)
-        assert f"trained: {added}/{added} steps served" in capsys.readouterr().out
-        assert waited.check() == added  # polling a current engine again cannot double count a step
 
 
 @pytest.mark.property
@@ -319,12 +303,22 @@ def test_the_config_of_the_run_takes_the_batch_of_the_shell(tmp_path, monkeypatc
 
 # Fixes: fb4951bc9
 @pytest.mark.property
-@given(st.lists(st.sampled_from(["trained", "waits", "created"]), max_size=20), st.integers(0, 10))
-def test_progress_counts_training_that_served_since_start(kinds: list[str], prior: int) -> None:
+@settings(max_examples=35, deadline=None)
+@given(st.lists(st.sampled_from(sorted(KINDS)), max_size=20), st.integers(0, 10), st.integers(0, 8))
+@example([], 0, 0)
+@example(["trained", "created", "waits", "trained"], 2, 2)
+def test_progress_counts_training_that_served_since_start(kinds: list[str], prior: int, pending: int) -> None:
     history = ["trained"] * prior + ["created"]
     before = artifacts(*history)
-    after = artifacts("trained", *kinds, *history)
-    with pytest.MonkeyPatch.context() as patch:
-        driver = progress(patch, {"artifacts": [before, after], "inference/status": [ready("a0")]})
+    after = artifacts(*["waits"] * pending, "trained", *kinds, *history)
+    active = f"a{pending}"
+    statuses = [ready("a0"), ready(active, "loading"), ready(f"a{pending+1}"), ready(active)]
+    added = 1 + kinds.count("trained")
+    with pytest.MonkeyPatch.context() as patch, redirect_stdout(StringIO()) as output:
+        driver = progress(patch, {"artifacts": [before, after], "inference/status": statuses})
         assert driver.base == prior
-        assert driver.check() == 1 + kinds.count("trained")
+        assert driver.check() == 0  # loading
+        assert driver.check() == 0  # stale engine
+        driver.wait(added)
+        assert f"trained: {added}/{added} steps served" in output.getvalue()
+        assert driver.check() == added  # polling a current engine again cannot double count a step

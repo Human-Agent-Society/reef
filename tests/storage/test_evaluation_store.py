@@ -5,6 +5,8 @@ from contextlib import closing
 from dataclasses import replace
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from sqlalchemy.schema import DropTable
 
 from reef.control.evaluation_progress import evaluation_stop_reason
@@ -234,28 +236,64 @@ def test_labels_survive_a_restart_and_an_older_database_gets_their_table(open_du
         assert [stored.labels for stored in evaluations.newest_for_list()] == [later, {}]
 
 
-@pytest.mark.parametrize(
-    "labels", [{}, {f"k{index}": "v" for index in range(16)}, {"a" * 64: "v" * 256}, {"0_.-": "夜間　評価 👩\u200d💻"}]
+@pytest.mark.property
+@given(
+    st.dictionaries(
+        st.from_regex(r"[a-z0-9][a-z0-9_.-]{0,63}", fullmatch=True),
+        st.text(st.characters(exclude_categories=("Cc", "Cs", "Zl", "Zp")), min_size=1, max_size=256).filter(
+            str.strip
+        ),
+        max_size=16,
+    )
 )
-def test_the_label_check_returns_the_labels_unchanged(labels):
-    assert check_labels(labels) == labels
+@example({})
+@example({f"k{i}": "v" for i in range(16)})
+@example({"a" * 64: "v" * 256, "0_.-": "夜間　評価 👩\u200d💻"})
+def test_accepted_labels_survive_storage_without_aliasing_the_request(labels):
+    supplied = labels.copy()
+    checked = check_labels(supplied)
+    supplied.clear()
+    assert checked == labels
+    stored = StoredEvaluation("e1", "service-a", REQUEST, "running", 10.0, labels=checked)
+    checked.clear()
+    assert stored.to_json()["labels"] == labels
+    assert list(stored.labels) == sorted(labels)
 
 
-@pytest.mark.parametrize(
-    "labels",
-    [None, [], "title", {f"k{index}": "v" for index in range(17)}]
-    + [{name: "v"} for name in ("", "Title", "a:b", "a/b", "a=b", "-a", "a" * 65, "a\n", 1)]
-    + [{"title": value} for value in ("", " ", "v" * 257, 1, None, "a\nb", "a\tb", "a\0", "a\u2028b", "a\ud800")],
+@pytest.mark.property
+@given(
+    st.integers(1, 64),
+    st.sampled_from(["", "Title", "a:b", "a/b", "a=b", "-a", "a\n"]),
+    st.characters(categories=("Cc", "Zl", "Zp", "Cs")),
 )
-def test_the_label_check_refuses_other_names_and_values(labels):
-    with pytest.raises(ValueError, match="label"):
-        check_labels(labels)
+@example(1, "a/b", "\n")
+@example(1, "-a", "\u2028")
+@example(1, "", "\ud800")
+def test_request_limits_do_not_prevent_reading_labels_from_another_version(extra, name, separator):
+    for labels in (
+        {f"k{i}": "v" for i in range(16 + extra)},
+        {name: "v"},
+        {"a" * (64 + extra): "v"},
+        {"title": "v" * (256 + extra)},
+        {"title": " " * (extra - 1)},
+        {"title": f"a{separator}b"},
+    ):
+        with pytest.raises(ValueError, match="label"):
+            check_labels(labels)
+        stored = StoredEvaluation("e1", "service-a", REQUEST, "running", 10.0, labels=labels)
+        assert stored.labels == labels
 
 
-@pytest.mark.parametrize("labels", [None, ["title"], "title", {"title": 1}, {1: "title"}])
-def test_a_stored_evaluation_refuses_labels_that_are_no_map_of_strings(labels):
-    with pytest.raises(TypeError, match="labels map strings to strings"):
-        StoredEvaluation("e1", "service-a", REQUEST, "running", 10.0, labels=labels)
+@pytest.mark.property
+@given(st.none() | st.booleans() | st.integers() | st.binary())
+@example(None)
+@example(1)
+def test_a_label_map_must_contain_only_strings(value):
+    for labels in (value, [], ["title"], "title", {"title": value}, {value: "title"}):
+        with pytest.raises(ValueError, match="label"):
+            check_labels(labels)
+        with pytest.raises(TypeError, match="labels map strings to strings"):
+            StoredEvaluation("e1", "service-a", REQUEST, "running", 10.0, labels=labels)
 
 
 def test_an_evaluation_keeps_the_recipe_call_that_started_it_through_each_read_and_state(storage):

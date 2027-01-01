@@ -10,6 +10,8 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.artifact_versions import ImportingComponent
 from tests.support.coordination import memory_coordination
 from tests.support.json_reads import count_json_reads
@@ -228,80 +230,58 @@ def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
     }
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    "body",
-    [
-        pytest.param(
-            'data: {"choices":[{"delta":{"content":"hello"}}],"usage":null}\n\n'
-            'data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":5}}\n\n'
-            "data: [DONE]\n\n",
-            id="chat-completions",
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.integers(0, 10**6), st.integers(0, 10**6))
+@example(15, 5)
+@example(0, 0)
+def test_exported_usage_agrees_across_streaming_providers_and_prefers_captured_counts(prompt, output):
+    usage = {"input_tokens": prompt, "output_tokens": output}
+    chat = {"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": output}}
+    streams = {
+        "chat": 'data: {"choices":[{"delta":{"content":"hello"}}],"usage":null}\n\n'
+        f"data: {json.dumps(chat)}\n\ndata: [DONE]\n\n",
+        "complete": 'event: response.completed\r\ndata: {"type":"response.completed",\r\n'
+        'data: "response":' + json.dumps({"usage": usage}) + "}\r\n\r\n",
+        "incomplete": "data: " + json.dumps({"type": "response.incomplete", "response": {"usage": usage}}) + "\n\n",
+        "cumulative": "".join(
+            f"data: {json.dumps(event)}\n\n"
+            for event in (
+                {"type": "message_start", "message": {"usage": {"input_tokens": prompt, "output_tokens": 0}}},
+                {"type": "message_delta", "usage": {"output_tokens": output // 2}},
+                {"type": "message_delta", "usage": {"output_tokens": output}},
+                {"type": "message_stop"},
+            )
         ),
-        pytest.param(
-            "event: response.completed\r\n"
-            'data: {"type":"response.completed",\r\n'
-            'data: "response":{"usage":{"input_tokens":15,"output_tokens":5}}}\r\n\r\n',
-            id="responses-multiline-crlf",
-        ),
-        pytest.param(
-            'data: {"type":"response.incomplete","response":{"usage":{"input_tokens":15,"output_tokens":5}}}\n\n',
-            id="responses-token-limit",
-        ),
-        pytest.param(
-            'data: {"type":"message_start","message":{"usage":{"input_tokens":15,"output_tokens":0}}}\n\n'
-            'data: {"type":"message_delta","usage":{"output_tokens":3}}\n\n'
-            'data: {"type":"message_delta","usage":{"output_tokens":5}}\n\n'
-            'data: {"type":"message_stop"}\n\n',
-            id="anthropic-cumulative-usage",
-        ),
-    ],
-)
-def test_streaming_records_export_provider_token_usage(body: str) -> None:
+    }
     observer, exporter = observer_and_exporter()
-    response = stream_record(FakeStream(), body.encode(), complete=True)
-    observer.record_accepted(token_inference("stream", model="qwen", response=response))
-    attributes = finished_spans(observer, exporter)["chat qwen"].attributes
+    with closing(observer):
+        for name, body in streams.items():
+            response = stream_record(FakeStream(), body.encode(), complete=True)
+            observer.record_accepted(token_inference(name, model="qwen", response=response))
+            assert response["body"] == body and "usage" not in response
+        override = {"stream": True, "body": streams["chat"], "usage": {"input_tokens": prompt + 1, "output_tokens": 0}}
+        observer.record_accepted(token_inference("captured", model="qwen", response=override))
+    spans = {span.attributes["reef.agent_record_id"]: span.attributes for span in exporter.get_finished_spans()}
+    for name in streams:
+        assert spans[name]["gen_ai.usage.input_tokens"] == prompt
+        assert spans[name]["gen_ai.usage.output_tokens"] == output
+    assert spans["captured"]["gen_ai.usage.input_tokens"] == prompt + 1
+    assert spans["captured"]["gen_ai.usage.output_tokens"] == 0
 
-    assert attributes["gen_ai.usage.input_tokens"] == 15
-    assert attributes["gen_ai.usage.output_tokens"] == 5
-    assert response["body"] == body
-    assert "usage" not in response  # Export must not rewrite the persisted provider response.
 
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    "body",
-    [
-        'data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n',
-        ": keepalive\n\ndata: {broken json}\n\ndata: [DONE]\n\n",
-    ],
-)
-def test_streaming_records_without_usage_do_not_invent_token_counts(body: str) -> None:
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.text(max_size=200))
+@example("hello")
+def test_streaming_records_without_usage_do_not_invent_token_counts(content: str) -> None:
+    event = {"choices": [{"delta": {"content": content}}]}
+    body = f": keepalive\n\ndata: {{broken json}}\n\ndata: {json.dumps(event)}\n\ndata: [DONE]\n\n"
     observer, exporter = observer_and_exporter()
     observer.record_accepted(token_inference("stream", model="qwen", response={"stream": True, "body": body}))
     attributes = finished_spans(observer, exporter)["chat qwen"].attributes
     assert "gen_ai.usage.input_tokens" not in attributes
     assert "gen_ai.usage.output_tokens" not in attributes
-
-
-@pytest.mark.integration
-def test_captured_usage_takes_precedence_over_stream_body() -> None:
-    observer, exporter = observer_and_exporter()
-    observer.record_accepted(
-        token_inference(
-            "stream",
-            model="qwen",
-            response={
-                "stream": True,
-                "body": 'data: {"usage":{"prompt_tokens":99,"completion_tokens":99}}\n\n',
-                "usage": {"input_tokens": 15, "output_tokens": 0},
-            },
-        )
-    )
-    attributes = finished_spans(observer, exporter)["chat qwen"].attributes
-    assert attributes["gen_ai.usage.input_tokens"] == 15
-    assert attributes["gen_ai.usage.output_tokens"] == 0
 
 
 @pytest.mark.integration

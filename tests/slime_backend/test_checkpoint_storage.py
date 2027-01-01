@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.storage import durable_files as durable_io
@@ -1750,13 +1750,15 @@ def test_publish_saved_checkpoint_rejects_mutated_or_type_confused_start_before_
         assert storage.completed_record("job-0", 0)["publication_result"] == "acknowledged"
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize("cataloged", [False, True])
-@settings(max_examples=18, deadline=None)
+@settings(max_examples=24, deadline=None)
 @given(
-    samples=st.integers(0, 1),
+    samples=st.integers(0, 10**6),
     change=st.sampled_from(["optimizer", "schedule", "reward", "algorithm", "metric", "count", "critic"]),
 )
+@example(samples=0, change="count")
+@example(samples=1, change="count")
 def test_only_a_receipt_that_matches_the_save_can_release_the_publication(cataloged, samples, change):
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         storage = _storage(Path(directory), critic=True)
@@ -1818,38 +1820,50 @@ def test_only_a_receipt_that_matches_the_save_can_release_the_publication(catalo
         storage.receipt_path.write_bytes(receipt)
         save.retry_publication("job", 0, 2, publish_checkpoint=publish)
         assert offered == [2]
-        assert storage.completed_record("job", 0)["publication_result"] == "acknowledged"
+        restored = storage.completed_record("job", 0)
+        assert restored["publication_result"] == "acknowledged"
+        assert restored["scheduler_samples"] == {actor.parent.name: samples, critic.parent.name: samples}
         assert not storage.intent_path.exists() and not storage.receipt_path.exists()
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("replay", ["catalog", "progress"])
-def test_only_an_integer_can_match_the_recorded_schedule_position(tmp_path, replay):
-    storage = _storage(tmp_path)
-    save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
-    schedule = LearningRateScheduleState(LearningRateSchedule("warmup", 0.1))
-    hf, actor = storage.pair_paths(0)
-    for path in (hf, actor):
-        _write_bytes(path, 10)
-    (actor / checkpoint_storage.SCHEDULER_SAMPLES).write_text("0")
-    storage.complete("job", 0, reward=None, schedule_state=schedule.to_dict())
-    SlimeStart(0, None, {}, schedule).write(save.rollout_start(0))
-    assert save.schedule_progress(0)["schedule_state"] == schedule.to_dict()
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.integers(0, 1000), st.booleans())
+@example(0, True)
+@example(1, True)
+@example(0, False)
+def test_only_an_integer_can_match_the_recorded_schedule_position(steps, use_bool):
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        storage = _storage(tmp_path)
+        save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
+        schedule = LearningRateScheduleState(LearningRateSchedule("warmup", 0.1), completed_steps=steps)
+        hf, actor = storage.pair_paths(0)
+        for path in (hf, actor):
+            _write_bytes(path, 10)
+        (actor / checkpoint_storage.SCHEDULER_SAMPLES).write_text("0")
+        storage.complete("job", 0, reward=None, schedule_state=schedule.to_dict())
+        SlimeStart(0, None, {}, schedule).write(save.rollout_start(0))
+        assert save.schedule_progress(0)["schedule_state"] == schedule.to_dict()
 
-    record = save.checkpoint_record(0)
-    changed = durable_io.read_json(record)
-    changed["schedule_state"]["completed_steps"] = False
-    durable_io.write_json(record, changed)
-    with pytest.raises(ValueError, match="recipe schedule"):
-        if replay == "catalog":
+        record = save.checkpoint_record(0)
+        original = record.read_bytes()
+        changed = durable_io.read_json(record)
+        changed["schedule_state"]["completed_steps"] = bool(steps) if use_bool else float(steps)
+        durable_io.write_json(record, changed)
+        with pytest.raises(ValueError, match="recipe schedule"):
             storage.complete("job", 0, reward=None, schedule_state=schedule.to_dict())
-        else:
+        with pytest.raises(ValueError, match="recipe schedule"):
             save.schedule_progress(0)
+        assert durable_io.read_json(record) == changed
+        record.write_bytes(original)
+        assert save.schedule_progress(0)["schedule_state"] == schedule.to_dict()
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=4, deadline=None)
 @given(samples=st.integers(0, 100))
+@example(samples=0)
 def test_publication_requires_an_explicit_schedule_when_the_actor_saved_a_count(samples):
     with TemporaryDirectory() as directory:
         storage = _storage(Path(directory))
@@ -1881,3 +1895,5 @@ def test_publication_requires_an_explicit_schedule_when_the_actor_saved_a_count(
         record.write_bytes(original)
         save.retry_publication("job", 0, 2, publish_checkpoint=publish)
         assert offered == [2]
+        assert durable_io.read_json(record)["publication_result"] == "acknowledged"
+        assert save.schedule_progress(0)["scheduler_samples"] == samples

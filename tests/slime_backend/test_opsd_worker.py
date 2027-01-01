@@ -370,8 +370,8 @@ def test_a_new_worker_takes_the_kept_copy_of_a_worker_that_trained_several_jobs(
 
 
 @pytest.mark.property
-@pytest.mark.parametrize("format_name", ["loaded", "held", "sidecar"])
-def test_legacy_teacher_files_and_sidecars_agree_on_resume_and_retry(tmp_path, format_name):
+@pytest.mark.parametrize("format_name", ["loaded", "held", "separate_metadata"])
+def test_legacy_teacher_files_and_separate_metadata_agree_on_resume_and_retry(tmp_path, format_name):
     # The reader loads rollout 1. A writer may have left the copy at those weights,
     # trained from those weights, or progressed onto another branch.
     for trained, moved_at, no_load_optim in product((1, 2, 3), (8, 16, 24, 128), (False, True)):
@@ -385,8 +385,8 @@ def test_legacy_teacher_files_and_sidecars_agree_on_resume_and_retry(tmp_path, f
             kept["loaded_rollout"] = 1
         stale = {"moved_at": 0, "held_rollouts": [5], "trained_rollout": 6}
         weights = {"w": torch.full((3,), 9.0), "steps": torch.tensor([0])}
-        torch.save({**(stale if format_name == "sidecar" else kept), "weights": weights}, path)
-        if format_name == "sidecar":
+        torch.save({**(stale if format_name == "separate_metadata" else kept), "weights": weights}, path)
+        if format_name == "separate_metadata":
             write_metadata(path, kept)
         if trained == 1:
             # Only an optimizer-restored count proves that a rollout with unchanged progress was skipped.

@@ -4,9 +4,13 @@ import copy
 import math
 import sys
 import types
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import (
     align_saved_optimizer_param_groups,
@@ -281,36 +285,32 @@ def make_adam_optimizer(lr: float, min_lr: float, betas: tuple[float, float], ep
     return weight, DistributedOptimizerContract(adam)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("changes", "use_checkpoint_scheduler"),
-    [
-        ({}, False),
-        ({"lr": 5e-6}, False),
-        ({"rollout_batch_size": 64}, False),
-        ({"betas": (0.85, 0.98), "eps": 1e-6, "weight_decay": 0.05}, False),
-        (
-            {
-                "lr": 5e-6,
-                "min_lr": 5e-7,
-                "rollout_batch_size": 64,
-                "betas": (0.85, 0.98),
-                "eps": 1e-6,
-                "weight_decay": 0.05,
-            },
-            False,
-        ),
-        ({}, True),
-    ],
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(
+    st.fixed_dictionaries(
+        {},
+        optional={
+            "lr": st.floats(1e-6, 1e-3),
+            "min_lr": st.floats(0, 1e-6),
+            "rollout_batch_size": st.integers(1, 128),
+            "betas": st.tuples(st.floats(0.8, 0.9), st.floats(0.95, 0.99)),
+            "eps": st.floats(1e-9, 1e-5),
+            "weight_decay": st.floats(0, 0.1),
+        },
+    ),
+    st.booleans(),
+)
+@example({}, True)
+@example({}, False)
+@example(
+    {"lr": 5e-6, "min_lr": 5e-7, "rollout_batch_size": 64, "betas": (0.85, 0.98), "eps": 1e-6, "weight_decay": 0.05},
+    False,
 )
 def test_followup_job_resumes_with_new_lr_batch_size_and_adam_hyperparameters(
-    tmp_path, changes, use_checkpoint_scheduler
+    changes, use_checkpoint_scheduler
 ) -> None:
     torch = pytest.importorskip("torch")
-    iteration = tmp_path / "iter_0000000"
-    iteration.mkdir()
-    (iteration / "reef_scheduler_samples.txt").write_text("32\n")
-
     first = {
         "lr": 1e-5,
         "min_lr": 0.0,
@@ -319,7 +319,7 @@ def test_followup_job_resumes_with_new_lr_batch_size_and_adam_hyperparameters(
         "eps": 1e-8,
         "weight_decay": 0.01,
     }
-    second = {**first, **changes}
+    second = first if use_checkpoint_scheduler else {**first, **changes}
 
     weight1, opt1 = make_adam_optimizer(
         first["lr"], first["min_lr"], first["betas"], first["eps"], first["weight_decay"]
@@ -372,15 +372,20 @@ def test_followup_job_resumes_with_new_lr_batch_size_and_adam_hyperparameters(
     sched2.load_state_dict(saved_sched)
     assert saved_opt == saved_opt_snapshot
 
-    args = resume_args(
-        load=str(tmp_path),
-        save=str(tmp_path),
-        ckpt_step=0,
-        no_load_optim=False,
-        override_opt_param_scheduler=override,
-        use_checkpoint_opt_param_scheduler=use_checkpoint_scheduler,
-    )
-    restore_scheduler_progress(args, 1, sched2)
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        iteration = tmp_path / "iter_0000000"
+        iteration.mkdir()
+        (iteration / "reef_scheduler_samples.txt").write_text("32\n")
+        args = resume_args(
+            load=str(tmp_path),
+            save=str(tmp_path),
+            ckpt_step=0,
+            no_load_optim=False,
+            override_opt_param_scheduler=override,
+            use_checkpoint_opt_param_scheduler=use_checkpoint_scheduler,
+        )
+        restore_scheduler_progress(args, 1, sched2)
 
     group = opt2.param_groups[0]
     assert group["max_lr"] == second["lr"]
@@ -409,156 +414,58 @@ def test_followup_job_resumes_with_new_lr_batch_size_and_adam_hyperparameters(
     assert group["lr"] == pytest.approx(uninterrupted_opt.param_groups[0]["lr"])
 
 
-@pytest.mark.unit
-def test_align_saved_optimizer_param_groups_matches_reordered_groups_and_preserves_ambiguity() -> None:
+@pytest.mark.property
+@given(st.permutations(range(4)), st.permutations(range(4)))
+def test_align_saved_optimizer_param_groups_matches_reordered_groups_and_preserves_ambiguity(saved_order, live_order):
+    # Group number identifies the expected counterpart independently of either serialization order.
+    groups = [{"wd_mult": float(i != 1), "is_decoupled_lr": i == 2, "is_expert_parallel": i == 3} for i in range(4)]
     saved = [
-        {
-            "max_lr": 1e-5,
-            "min_lr": 0.0,
-            "start_wd": 0.01,
-            "wd_mult": 1.0,
-            "pre_lr_mult": 1.0,
-            "is_expert_parallel": False,
-            "is_decoupled_lr": False,
-            "betas": (0.9, 0.95),
-            "eps": 1e-8,
-            "step": 7,
-        },
-        {
-            "max_lr": 1e-5,
-            "min_lr": 0.0,
-            "wd_mult": 0.0,
-            "lr_mult": 1.0,
-            "is_expert_parallel": False,
-            "is_decoupled_lr": False,
-            "betas": (0.9, 0.95),
-            "eps": 1e-8,
-            "step": 7,
-        },
-        {
-            "max_lr": 2e-5,
-            "min_lr": 0.0,
-            "wd_mult": 1.0,
-            "lr_mult": 1.0,
-            "is_expert_parallel": False,
-            "is_decoupled_lr": True,
-            "betas": (0.9, 0.95),
-            "eps": 1e-8,
-            "step": 7,
-        },
+        dict(
+            **groups[i],
+            pre_lr_mult=1.0,
+            step=7 + i,
+            start_wd=0.01,
+            max_lr=1e-5,
+            min_lr=0.0,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+        )
+        for i in saved_order
     ]
-    current = [
+    overrides = [
         {
-            "max_lr": 5e-6,
-            "min_lr": 1e-6,
-            "wd_mult": 1.0,
-            "lr_mult": 1.0,
-            "is_expert_parallel": False,
-            "is_decoupled_lr": True,
-            "lr": 5e-6,
+            "max_lr": (4 + i) * 1e-6,
+            "min_lr": i * 1e-7,
+            "lr": (4 + i) * 1e-6,
             "betas": (0.85, 0.98),
             "eps": 1e-6,
-            "weight_decay": 0.05,
-        },
-        {
-            "max_lr": 4e-6,
-            "min_lr": 0.0,
-            "wd_mult": 1.0,
-            "lr_mult": 1.0,
-            "is_expert_parallel": False,
-            "is_decoupled_lr": False,
-            "lr": 4e-6,
-            "betas": (0.85, 0.98),
-            "eps": 1e-6,
-            "weight_decay": 0.05,
-        },
-        {
-            "max_lr": 4e-6,
-            "min_lr": 0.0,
-            "wd_mult": 0.0,
-            "lr_mult": 1.0,
-            "is_expert_parallel": False,
-            "is_decoupled_lr": False,
-            "lr": 4e-6,
-            "betas": (0.85, 0.98),
-            "eps": 1e-6,
-            "weight_decay": 0.0,
-        },
+            "weight_decay": 0.05 * group["wd_mult"],
+        }
+        for i, group in enumerate(groups)
     ]
-    aligned = align_saved_optimizer_param_groups(saved, current, MEGATRON_PARAM_GROUP_IDENTIFIER_KEYS)
-    assert aligned[0]["max_lr"] == 4e-6 and "start_wd" not in aligned[0] and aligned[0]["step"] == 7
-    assert aligned[0]["betas"] == (0.85, 0.98) and aligned[0]["eps"] == 1e-6 and aligned[0]["weight_decay"] == 0.05
-    assert aligned[1]["max_lr"] == 4e-6 and aligned[1]["weight_decay"] == 0.0
-    assert aligned[2]["max_lr"] == 5e-6 and aligned[2]["min_lr"] == 1e-6
+    current = [dict(**groups[i], lr_mult=1.0, **overrides[i]) for i in live_order]
+    expected = [dict(**groups[i], pre_lr_mult=1.0, step=7 + i, **overrides[i]) for i in saved_order]
+    keys = MEGATRON_PARAM_GROUP_IDENTIFIER_KEYS
+    flat = {"param_groups": saved, "state": {"p": 1}}
+    snapshot = copy.deepcopy(flat)
+    optimizer = SimpleNamespace(param_groups=current)
+    assert align_saved_optimizer_state_dict(optimizer, flat, keys) == {"param_groups": expected, "state": {"p": 1}}
+    assert flat == snapshot
+    fsdp = {"param_to_group_meta": {"p": {}}}
+    assert align_saved_optimizer_state_dict(optimizer, fsdp, keys) is fsdp
 
-    ambiguous_saved = [
-        {
-            "max_lr": 1e-5,
-            "min_lr": 0.0,
-            "wd_mult": 1.0,
-            "lr_mult": 1.0,
-            "is_expert_parallel": False,
-            "is_decoupled_lr": False,
-        },
-        {
-            "max_lr": 2e-5,
-            "min_lr": 0.0,
-            "wd_mult": 1.0,
-            "lr_mult": 1.0,
-            "is_expert_parallel": False,
-            "is_decoupled_lr": False,
-        },
-    ]
-    ambiguous_current = [
-        {
-            "max_lr": 3e-6,
-            "min_lr": 0.0,
-            "wd_mult": 1.0,
-            "lr_mult": 1.0,
-            "is_expert_parallel": False,
-            "is_decoupled_lr": False,
-        },
-        {
-            "max_lr": 4e-6,
-            "min_lr": 0.0,
-            "wd_mult": 1.0,
-            "lr_mult": 1.0,
-            "is_expert_parallel": False,
-            "is_decoupled_lr": False,
-        },
-    ]
-    assert (
-        align_saved_optimizer_param_groups(ambiguous_saved, ambiguous_current, MEGATRON_PARAM_GROUP_IDENTIFIER_KEYS)
-        == ambiguous_saved
-    )
+    # Two structural ties are ambiguous unless one exact match disambiguates the other pair.
+    old = [{"max_lr": rate, "step": i} for i, rate in enumerate((1e-5, 2e-5))]
+    new = [{"max_lr": rate, "eps": 1e-6} for rate in (3e-6, 4e-6)]
+    assert align_saved_optimizer_param_groups(old, new, keys) == old
+    new[1]["max_lr"] = old[0]["max_lr"]
+    assert align_saved_optimizer_param_groups(old, new, keys) == [{**new[1], "step": 0}, {**new[0], "step": 1}]
 
 
-@pytest.mark.unit
-def test_align_saved_optimizer_state_dict_supports_flat_groups_and_skips_fsdp() -> None:
-    group_old = {
-        "max_lr": 1e-5,
-        "min_lr": 0.0,
-        "wd_mult": 1.0,
-        "lr_mult": 1.0,
-        "is_expert_parallel": False,
-        "is_decoupled_lr": False,
-        "betas": (0.9, 0.999),
-        "eps": 1e-8,
-    }
-    group_new = {**group_old, "max_lr": 5e-6, "betas": (0.8, 0.99), "eps": 1e-6}
-    optimizer = SimpleNamespace(param_groups=[group_new])
-    flat = {"param_groups": [group_old], "state": {}}
-    aligned = align_saved_optimizer_state_dict(optimizer, flat, MEGATRON_PARAM_GROUP_IDENTIFIER_KEYS)
-    assert aligned["param_groups"][0]["max_lr"] == 5e-6
-    assert aligned["param_groups"][0]["betas"] == (0.8, 0.99)
-    assert flat["param_groups"][0]["max_lr"] == 1e-5
-
-    fsdp_state = {"param_to_group_meta": {"p": {}}}
-    assert align_saved_optimizer_state_dict(optimizer, fsdp_state, MEGATRON_PARAM_GROUP_IDENTIFIER_KEYS) is fsdp_state
-
-
-@pytest.mark.unit
-def test_aligned_optimizer_load_wraps_chained_optimizers_and_restores_on_error(monkeypatch) -> None:
+@pytest.mark.property
+@given(st.lists(st.floats(1e-7, 1e-3), min_size=1, max_size=6, unique=True))
+@example([5e-6, 2e-6])
+def test_aligned_optimizer_load_wraps_chained_optimizers_and_restores_on_error(rates) -> None:
     seen: list[dict] = []
 
     class DummyOptimizer:
@@ -602,47 +509,46 @@ def test_aligned_optimizer_load_wraps_chained_optimizers_and_restores_on_error(m
                 )
         raise RuntimeError("boom")
 
-    model_module = types.ModuleType("slime.backends.megatron_utils.model")
-    model_module.load_checkpoint = fake_load
-    optim_module = types.ModuleType("megatron.core.optimizer")
-    optim_module.param_group_identifier_keys = MEGATRON_PARAM_GROUP_IDENTIFIER_KEYS
-    monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.model", model_module)
-    monkeypatch.setitem(sys.modules, "megatron.core.optimizer", optim_module)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        model_module = types.ModuleType("slime.backends.megatron_utils.model")
+        model_module.load_checkpoint = fake_load
+        optim_module = types.ModuleType("megatron.core.optimizer")
+        optim_module.param_group_identifier_keys = MEGATRON_PARAM_GROUP_IDENTIFIER_KEYS
+        monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.model", model_module)
+        monkeypatch.setitem(sys.modules, "megatron.core.optimizer", optim_module)
 
-    first_opt, second_opt = DummyOptimizer(5e-6), DummyOptimizer(2e-6)
-    chained = SimpleNamespace(chained_optimizers=[first_opt, second_opt])
-    args = SimpleNamespace(no_load_optim=False, finetune=False, override_opt_param_scheduler=True)
+        optimizers = [DummyOptimizer(rate) for rate in rates]
+        chained = SimpleNamespace(chained_optimizers=optimizers)
+        args = SimpleNamespace(no_load_optim=False, finetune=False, override_opt_param_scheduler=True)
 
-    with pytest.raises(RuntimeError, match="boom"), aligned_optimizer_load(args):
-        model_module.load_checkpoint(None, chained, None, {})
+        with pytest.raises(RuntimeError, match="boom"), aligned_optimizer_load(args):
+            model_module.load_checkpoint(None, chained, None, {})
 
-    assert [entry["optimizer"]["param_groups"][0]["max_lr"] for entry in seen] == [5e-6, 2e-6]
-    assert [entry["optimizer"]["param_groups"][0]["betas"] for entry in seen] == [(0.85, 0.98), (0.85, 0.98)]
-    assert model_module.load_checkpoint is fake_load
-    assert "load_state_dict" not in first_opt.__dict__
-    assert "load_state_dict" not in second_opt.__dict__
+        assert [entry["optimizer"]["param_groups"] for entry in seen] == [opt.param_groups for opt in optimizers]
+        assert model_module.load_checkpoint is fake_load
+        assert all("load_state_dict" not in opt.__dict__ for opt in optimizers)
 
-    # Inactive modes (weights-only, finetune, checkpoint scheduler kept) leave the loader untouched.
-    for inactive in (
-        SimpleNamespace(no_load_optim=True, finetune=False, override_opt_param_scheduler=True),
-        SimpleNamespace(no_load_optim=False, finetune=True, override_opt_param_scheduler=True),
-        SimpleNamespace(no_load_optim=False, finetune=False, override_opt_param_scheduler=False),
-    ):
-        with aligned_optimizer_load(inactive):
-            assert model_module.load_checkpoint is fake_load
+        # Inactive modes (weights-only, finetune, checkpoint scheduler kept) leave the loader untouched.
+        for inactive in (
+            SimpleNamespace(no_load_optim=True, finetune=False, override_opt_param_scheduler=True),
+            SimpleNamespace(no_load_optim=False, finetune=True, override_opt_param_scheduler=True),
+            SimpleNamespace(no_load_optim=False, finetune=False, override_opt_param_scheduler=False),
+        ):
+            with aligned_optimizer_load(inactive):
+                assert model_module.load_checkpoint is fake_load
 
-    # Pre-existing instance method is restored cleanly after exit.
-    custom_opt = DummyOptimizer(3e-6)
-    custom_calls: list[dict] = []
+        # Pre-existing instance method is restored cleanly after exit.
+        custom_opt = DummyOptimizer(3e-6)
+        custom_calls: list[dict] = []
 
-    def custom_load(state_dict: dict) -> None:
-        custom_calls.append(state_dict)
+        def custom_load(state_dict: dict) -> None:
+            custom_calls.append(state_dict)
 
-    custom_opt.load_state_dict = custom_load
-    with pytest.raises(RuntimeError, match="boom"), aligned_optimizer_load(args):
-        model_module.load_checkpoint(None, custom_opt, None, {})
-    assert custom_calls[0]["optimizer"]["param_groups"][0]["max_lr"] == 3e-6
-    assert custom_opt.__dict__["load_state_dict"] is custom_load
+        custom_opt.load_state_dict = custom_load
+        with pytest.raises(RuntimeError, match="boom"), aligned_optimizer_load(args):
+            model_module.load_checkpoint(None, custom_opt, None, {})
+        assert custom_calls[0]["optimizer"]["param_groups"][0]["max_lr"] == 3e-6
+        assert custom_opt.__dict__["load_state_dict"] is custom_load
 
 
 def install_fake_megatron_override_loader(monkeypatch, saved_opt: dict, saved_sched: dict, consumed: int, step: int):
@@ -696,113 +602,63 @@ def make_override_contract(max_lr: float, min_lr: float, start_wd: float, end_wd
     return optimizer, scheduler
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(("saved_steps", "consumed"), [(49, 16), (0, 64)])
-def test_aligned_optimizer_load_preserves_saved_scheduler_steps_without_count_file(
-    monkeypatch, tmp_path, saved_steps, consumed
-) -> None:
-    iteration = 3
-    (tmp_path / f"iter_{iteration:07d}").mkdir()
-    _, saved_sched = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
-    saved_sched.step(saved_steps)
-    saved_state = saved_sched.state_dict()
+@pytest.mark.property
+@settings(max_examples=50, deadline=None)
+@given(
+    st.one_of(st.integers(-20, 200), st.booleans()),
+    st.integers(0, 200),
+    st.one_of(st.none(), st.integers(0, 200)),
+    st.sampled_from(["normal", "different_save", "stateless"]),
+)
+@example(49, 16, None, "normal")
+@example(0, 64, None, "normal")
+@example(49, 16, 37, "normal")
+@example(True, 16, None, "normal")
+@example(-5, 16, None, "normal")
+@example(49, 16, None, "stateless")
+@example(49, 16, None, "different_save")
+def test_scheduler_resume_uses_the_most_authoritative_applicable_counter(saved_steps, consumed, count, mode):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(directory)
+        iteration = 3
+        folder = tmp_path / f"iter_{iteration:07d}"
+        folder.mkdir()
+        if count is not None:
+            (folder / "reef_scheduler_samples.txt").write_text(f"{count}\n")
+        _, saved_sched = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
+        saved_state = {**saved_sched.state_dict(), "num_steps": saved_steps}
 
-    opt, resumed = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
-    model_module, fake_load = install_fake_megatron_override_loader(
-        monkeypatch, {"optimizer": {"param_groups": copy.deepcopy(opt.param_groups)}}, saved_state, consumed, iteration
-    )
-    args = resume_args(
-        load=str(tmp_path),
-        save=str(tmp_path),
-        ckpt_step=iteration,
-        no_load_optim=False,
-        override_opt_param_scheduler=True,
-        consumed_train_samples=consumed,
-    )
-    with aligned_optimizer_load(args):
-        loaded_iteration, _ = model_module.load_checkpoint(None, opt, resumed, {})
+        opt, resumed = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
+        model_module, fake_load = install_fake_megatron_override_loader(
+            monkeypatch,
+            {"optimizer": {"param_groups": copy.deepcopy(opt.param_groups)}},
+            saved_state,
+            consumed,
+            iteration,
+        )
+        args = resume_args(
+            load=str(tmp_path),
+            save=str(tmp_path / "other" if mode == "different_save" else tmp_path),
+            use_stateless_adam=mode == "stateless",
+            ckpt_step=iteration,
+            no_load_optim=False,
+            override_opt_param_scheduler=True,
+            consumed_train_samples=consumed,
+        )
+        with aligned_optimizer_load(args):
+            loaded_iteration, _ = model_module.load_checkpoint(None, opt, resumed, {})
 
-    assert loaded_iteration == iteration
-    assert model_module.load_checkpoint is fake_load
-    assert "load_state_dict" not in resumed.__dict__
-    assert resumed.num_steps == saved_steps
-    _, uninterrupted = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
-    uninterrupted.step(saved_steps)
-    assert opt.param_groups[0]["lr"] == pytest.approx(uninterrupted.optimizer.param_groups[0]["lr"])
-    assert opt.param_groups[0]["weight_decay"] == pytest.approx(
-        uninterrupted.optimizer.param_groups[0]["weight_decay"]
-    )
-    assert restore_scheduler_progress(args, loaded_iteration + 1, resumed) == 0
-    assert resumed.num_steps == saved_steps
-
-
-@pytest.mark.unit
-def test_aligned_optimizer_load_lets_scheduler_count_file_win(monkeypatch, tmp_path) -> None:
-    iteration = 3
-    ckpt_dir = tmp_path / f"iter_{iteration:07d}"
-    ckpt_dir.mkdir()
-    (ckpt_dir / "reef_scheduler_samples.txt").write_text("37\n")
-    _, saved_sched = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
-    saved_sched.step(49)
-    saved_state = saved_sched.state_dict()
-
-    opt, resumed = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
-    model_module, fake_load = install_fake_megatron_override_loader(
-        monkeypatch, {"optimizer": {"param_groups": copy.deepcopy(opt.param_groups)}}, saved_state, 16, iteration
-    )
-    args = resume_args(
-        load=str(tmp_path),
-        save=str(tmp_path),
-        ckpt_step=iteration,
-        no_load_optim=False,
-        override_opt_param_scheduler=True,
-        consumed_train_samples=16,
-    )
-    with aligned_optimizer_load(args):
-        loaded_iteration, _ = model_module.load_checkpoint(None, opt, resumed, {})
-
-    assert model_module.load_checkpoint is fake_load
-    assert "load_state_dict" not in resumed.__dict__
-    assert resumed.num_steps == 16
-    assert restore_scheduler_progress(args, loaded_iteration + 1, resumed) == 37 - 16
-    assert resumed.num_steps == 37
-    _, uninterrupted = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
-    uninterrupted.step(37)
-    assert opt.param_groups[0]["lr"] == pytest.approx(uninterrupted.optimizer.param_groups[0]["lr"])
-    assert opt.param_groups[0]["weight_decay"] == pytest.approx(
-        uninterrupted.optimizer.param_groups[0]["weight_decay"]
-    )
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("reason", ["stateless", "different_save", "bool_steps", "negative_steps"])
-def test_aligned_optimizer_load_skips_legacy_restore_when_not_applicable(monkeypatch, tmp_path, reason) -> None:
-    iteration = 3
-    (tmp_path / f"iter_{iteration:07d}").mkdir()
-    _, saved_sched = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
-    saved_state = saved_sched.state_dict()
-    if reason == "bool_steps":
-        saved_state["num_steps"] = True
-    elif reason == "negative_steps":
-        saved_state["num_steps"] = -5
-    else:
-        saved_state["num_steps"] = 49
-
-    opt, resumed = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
-    model_module, fake_load = install_fake_megatron_override_loader(
-        monkeypatch, {"optimizer": {"param_groups": copy.deepcopy(opt.param_groups)}}, saved_state, 16, iteration
-    )
-    args = resume_args(
-        load=str(tmp_path),
-        save=str(tmp_path / "other" if reason == "different_save" else tmp_path),
-        ckpt_step=iteration,
-        no_load_optim=False,
-        override_opt_param_scheduler=True,
-        use_stateless_adam=reason == "stateless",
-    )
-    with aligned_optimizer_load(args):
-        model_module.load_checkpoint(None, opt, resumed, {})
-
-    assert model_module.load_checkpoint is fake_load
-    assert "load_state_dict" not in resumed.__dict__
-    assert resumed.num_steps == 16
+        assert loaded_iteration == iteration
+        assert model_module.load_checkpoint is fake_load
+        assert "load_state_dict" not in resumed.__dict__
+        # A count file is authoritative only on a stateful resume into the same root.
+        legacy = mode == "normal" and count is None and type(saved_steps) is int and saved_steps >= 0
+        initial = saved_steps if legacy else consumed
+        expected = count if count is not None and mode == "normal" else initial
+        assert resumed.num_steps == initial
+        assert restore_scheduler_progress(args, loaded_iteration + 1, resumed) == expected - initial
+        assert resumed.num_steps == expected
+        assert restore_scheduler_progress(args, loaded_iteration + 1, resumed) == 0
+        fraction = min(1.0, expected / 128)
+        assert opt.param_groups[0]["lr"] == pytest.approx(2e-7 + 1.9e-6 * (1 + math.cos(math.pi * fraction)))
+        assert opt.param_groups[0]["weight_decay"] == pytest.approx(0.01 + 0.04 * fraction)
