@@ -263,17 +263,26 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     interrupted.update(names)
                 yield from scan(node.orelse, names, local_imports)
                 exceptional = interrupted.copy()
-                if isinstance(node, ast.TryStar):
-                    # A subgroup can match after any subset of the previous handlers ran.
-                    handled: set[str] = set()
-                    for handler in node.handlers:
-                        entry = interrupted | handled
-                        yield from scan([handler], entry, local_imports)
-                        handled.update(entry)
-                    names.update(handled)
-                elif node.handlers:
-                    yield from alternatives(([handler] for handler in node.handlers), interrupted, local_imports)
-                    names.update(interrupted)
+                # The type expression runs even on a miss. Only except* can continue
+                # matching after a handler body ran, on the remainder of the group.
+                handler_imports: set[str] = set()
+                for handler in node.handlers:
+                    if handler.type:
+                        yield from scan([handler.type], interrupted, local_imports)
+                    caught = interrupted.copy()
+                    if handler.name:
+                        bind(caught, handler.name)
+                    imports = None if local_imports is None else local_imports.copy()
+                    yield from scan(handler.body, caught, imports)
+                    if handler.name:
+                        bind(caught, handler.name)
+                    names.update(caught)
+                    if imports:
+                        handler_imports.update(imports)
+                    if isinstance(node, ast.TryStar):
+                        interrupted.update(caught)
+                if local_imports is not None:
+                    local_imports.update(handler_imports)
                 if node.finalbody:
                     # An unhandled exception also runs finally, but cannot continue past it.
                     temporary = exceptional - names
@@ -319,8 +328,13 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                         yield from scan([node.returns], names, local_imports)
                     bind(names, node.name)
                 delayed[node] = set()
-                # Calling a coroutine or generator only creates a deferred object.
-                if isinstance(node, ast.FunctionDef) and not class_parents and not any(map(yields_in_body, node.body)):
+                # A decorator can replace the callable. Generators and coroutines defer body entry.
+                if (
+                    isinstance(node, ast.FunctionDef)
+                    and not node.decorator_list
+                    and not class_parents
+                    and not any(map(yields_in_body, node.body))
+                ):
                     key = f"{node.name}@{node.lineno}:{node.col_offset}"
                     functions.setdefault(node.name, {})[key] = delayed[node]
                     names.add(key)
@@ -385,8 +399,6 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
             else:
                 if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
                     bind(names, node.id)
-                elif isinstance(node, ast.ExceptHandler) and node.name:
-                    bind(names, node.name)
                 elif isinstance(node, ast.Call):
                     if any(broad_argument(argument) for argument in node.args) and ast.unparse(node.func) in names:
                         yield node

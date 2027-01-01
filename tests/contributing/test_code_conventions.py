@@ -414,3 +414,33 @@ ignore({error})
     findings = policy.inspect_source(source, "reef/example.py")
     expected = [] if definite or error == "ValueError" else [4, 5]
     assert [finding.line for finding in findings if finding.rule == "broad-except"] == expected
+
+
+@pytest.mark.unit
+@given(decorated=st.booleans(), rebind=st.booleans(), error=st.sampled_from(["ValueError", "Exception"]))
+def test_only_a_plain_function_has_a_known_immediate_body(policy, decorated, rebind, error):
+    source = f"""from contextlib import suppress as ignore
+def defer(func): return lambda: func
+{"@defer" if decorated else ""}
+def run(): ignore({error})
+run()
+{"ignore = print" if rebind else "pass"}
+"""
+    expected = [4] if error == "Exception" and not (decorated and rebind) else []
+    assert [f.line for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"] == expected
+
+
+@pytest.mark.unit
+@given(star=st.booleans(), in_type=st.booleans(), alias=st.sampled_from(["ignore", "handle"]))
+def test_handler_type_bindings_reach_later_handlers_even_on_a_miss(policy, star, in_type, alias):
+    handler = "except*" if star else "except"
+    source = f"""from contextlib import suppress as {alias}
+try:
+    raise OSError
+{handler} {f"({alias} := KeyError)" if in_type else "KeyError"}:
+    {alias} = print
+{handler} OSError:
+    {alias}(Exception)
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [f.line for f in findings if f.rule == "broad-except"] == ([] if in_type else [7])
