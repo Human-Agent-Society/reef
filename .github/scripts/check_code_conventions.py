@@ -184,6 +184,63 @@ def imported_names(node: ast.Import | ast.ImportFrom, path: str) -> Iterator[str
             yield from (f"{module}.{alias.name}" for alias in node.names)
 
 
+def broad_argument(argument: ast.expr) -> bool:
+    """Recognize a broad exception type passed directly or unpacked from a literal sequence."""
+    if isinstance(argument, ast.Starred) and isinstance(argument.value, (ast.Tuple, ast.List)):
+        return any(broad_argument(element) for element in argument.value.elts)
+    return isinstance(argument, ast.Name) and argument.id in {"Exception", "BaseException"}
+
+
+def broad_suppressions(scope: ast.AST, inherited: dict[str, str]) -> Iterator[ast.Call]:
+    """Follow contextlib imports in one scope, retaining only aliases visible to each nested scope."""
+    names = inherited.copy()
+    nested = []
+    pending = list(ast.iter_child_nodes(scope))[::-1]
+    if isinstance(scope, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
+        # Each iterable is evaluated before binding its target, and the result expression comes last.
+        pending = [child for child in pending if not isinstance(child, ast.comprehension)]
+        for generator in reversed(scope.generators):
+            pending.extend(reversed(generator.ifs))
+            pending.extend((generator.target, generator.iter))
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.pop(node.name, None)
+            nested.append(node)
+            continue
+        if isinstance(node, (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
+            nested.append(node)
+            continue
+        if isinstance(node, ast.arguments):
+            # Defaults are evaluated before the function's parameters shadow enclosing bindings.
+            pending.extend(ast.iter_child_nodes(node))
+            continue
+        if isinstance(node, (ast.ImportFrom, ast.Import)):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                names.pop(name, None)
+                if isinstance(node, ast.Import) and alias.name == "contextlib":
+                    names[name] = f"{name}.suppress"
+                elif isinstance(node, ast.ImportFrom) and node.module == "contextlib" and alias.name == "suppress":
+                    names[name] = name
+        elif isinstance(node, ast.arg):
+            names.pop(node.arg, None)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.pop(node.id, None)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.pop(node.name, None)
+        elif (
+            isinstance(node, ast.Call)
+            and any(broad_argument(argument) for argument in node.args)
+            and ast.unparse(node.func) in names.values()
+        ):
+            yield node
+        pending.extend(reversed(list(ast.iter_child_nodes(node))))
+    # Methods resolve free names in the enclosing function or module, outside the class namespace.
+    for child in nested:
+        yield from broad_suppressions(child, inherited if isinstance(scope, ast.ClassDef) else names)
+
+
 def inspect_source(source: str, path: str) -> list[Finding]:
     """The findings of the Python text ``source``, of the rules that apply to ``path``."""
     tree = ast.parse(source, filename=path)
@@ -193,25 +250,16 @@ def inspect_source(source: str, path: str) -> list[Finding]:
             found.append((line, "underscore-name", name))
         if name not in TECHNICAL_NAMES and UNCOMMON_WORDS & {word.lower() for word in WORD_BOUNDARY.split(name)}:
             found.append((line, "uncommon-word", name))
-    suppressors = {"suppress", "contextlib.suppress"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "contextlib":
-            suppressors.update(alias.asname for alias in node.names if alias.name == "suppress" and alias.asname)
-        elif isinstance(node, ast.Import):
-            suppressors.update(
-                f"{alias.asname}.suppress" for alias in node.names if alias.name == "contextlib" and alias.asname
-            )
+    if "suppress" in source:
+        suppressors = {"suppress": "suppress", "contextlib": "contextlib.suppress"}
+        found.extend(
+            (call.lineno, "broad-except", ast.unparse(call)) for call in broad_suppressions(tree, suppressors)
+        )
     for node in ast.walk(tree):
         if isinstance(node, (ast.arg, ast.AnnAssign)) and is_bare_any(node.annotation):
             found.append((node.lineno, "any-annotation", ast.unparse(node)))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_bare_any(node.returns):
             found.append((node.lineno, "any-annotation", f"{node.name} -> Any"))
-        elif (
-            isinstance(node, ast.Call)
-            and any(isinstance(arg, ast.Name) and arg.id in {"Exception", "BaseException"} for arg in node.args)
-            and ast.unparse(node.func) in suppressors
-        ):
-            found.append((node.lineno, "broad-except", ast.unparse(node)))
         elif isinstance(node, ast.ExceptHandler) and is_broad(node):
             found.append((node.lineno, "broad-except", ast.unparse(node.type) if node.type else "bare except"))
         elif isinstance(node, ast.ClassDef) and not ast.get_docstring(node):

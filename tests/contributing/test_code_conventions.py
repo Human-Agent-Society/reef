@@ -22,6 +22,11 @@ def policy(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     [
         ("with suppress(Exception): pass", "broad-except"),
         ("with contextlib.suppress(OSError, BaseException): pass", "broad-except"),
+        ("with contextlib.suppress(*(OSError, Exception)): pass", "broad-except"),
+        ("from contextlib import suppress as f\ndef run(f=f(Exception)): pass", "broad-except"),
+        ("with suppress(*[OSError, *(BaseException,)]): pass", "broad-except"),
+        ("def run():\n    from contextlib import suppress as ignore\n    ignore(*[Exception])", "broad-except"),
+        ("import contextlib as ctx\ndef run():\n    ctx.suppress(*(BaseException,))", "broad-except"),
         ("from contextlib import suppress as ignore\nwith ignore(Exception): pass", "broad-except"),
         ("import contextlib as ctx\nwith ctx.suppress(Exception): pass", "broad-except"),
         ("_limit = 1", "underscore-name"),
@@ -73,6 +78,16 @@ def test_a_break_of_a_convention_is_found(policy: ModuleType, source: str, rule:
         "def investigate(): ...\ndelegate = aggregate = navigates = 1",
         "message = '# noqa'",
         "with suppress(OSError, ValueError): pass",
+        "with suppress(*[OSError, ValueError]): pass",
+        "from contextlib import suppress as ignore\n[ignore(Exception) for ignore in callbacks]",
+        (
+            "def cleanup():\n    from contextlib import suppress as ignore\n    with ignore(OSError): pass\n"
+            "def report(ignore):\n    ignore(Exception)"
+        ),
+        "from contextlib import suppress as ignore\ndef report(ignore):\n    ignore(Exception)",
+        "import contextlib as ctx\ndef report(ctx):\n    ctx.suppress(Exception)",
+        "from contextlib import suppress as ignore\ndef report():\n    ignore = callback\n    ignore(Exception)",
+        "def cleanup():\n    import contextlib as ctx\ndef report():\n    ctx.suppress(Exception)",
         "gate_proj = 1",
     ],
 )
