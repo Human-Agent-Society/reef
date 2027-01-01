@@ -46,7 +46,13 @@ from urllib.parse import unquote, urlsplit
 
 from reef.artifact.sources import ArtifactSources
 from reef.control.data_access import DataAccess
-from reef.control.operations.data import MAX_ITEMS_PER_CREATE, create_trajectory_items, jsonl_trajectories
+from reef.control.operations.data import (
+    check_items,
+    create_trajectory_items,
+    jsonl_trajectories,
+    sync_touched,
+    using_scenarios,
+)
 from reef.control.operations.data_tasks import create_task_directories
 from reef.core.http.public import TRANSFER_KINDS
 from reef.core.plain_files import open_plain
@@ -55,6 +61,7 @@ from reef.core.work.data import (
     DATA_IMPORT_KIND,
     DATA_IMPORT_KIND_CONTRACT,
     DATA_QUEUE,
+    MAX_ITEMS_PER_CREATE,
     MAX_QUERY_LIMIT,
     DataExportRequest,
     DataImportRequest,
@@ -64,9 +71,10 @@ from reef.core.work.data import (
 )
 from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue
-from reef.storage.data.items import ItemNotFoundError, StoredItem
+from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.durable_files import fsync_dir
+from reef.storage.sql.trajectory_publication import TrajectoryPublisher
 
 #: The files of trajectories that an import reads at the root of its URI: JSON Lines, and gzip JSON Lines.
 TRAJECTORY_FILE_SUFFIXES = (".jsonl", ".jsonl.gz")
@@ -157,10 +165,17 @@ def transfer_json(item: WorkItem) -> dict[str, JsonValue]:
 
 
 def run_import(
-    data: DataAccess, sources: ArtifactSources, request: DataImportRequest, report_stored: Callable[[int], None]
+    data: DataAccess,
+    sources: ArtifactSources,
+    request: DataImportRequest,
+    report_stored: Callable[[int], None],
+    *,
+    claim: WorkItem | None = None,
 ) -> ItemCount:
     """Import the files at ``request.uri`` as items of ``request.owner``; return the count of items it stored.
 
+    With a worker claim and a shared PostgreSQL database, each trajectory batch uses its zero-based position as
+    its publication group. Other deployments keep the ordinary create path.
     A trajectory import checks every line before it stores an item: it raises ``ValueError`` as
     ``trajectory_batches`` and stores nothing. Then it stores the items one transaction at a time, and calls
     ``report_stored`` with the count stored so far after each transaction. An ``ItemConflictError`` with a stored
@@ -196,9 +211,19 @@ def run_import(
             raise ValueError(f"{uri} holds no *.jsonl or *.jsonl.gz file of trajectories at its root")
         # Pass 1 checks every line and keeps no batch, so that a bad line fails the import before it stores an item.
         deque(trajectory_batches(files), maxlen=0)
+        store = data.require_store()
+        publisher = (
+            TrajectoryPublisher(store, data.queue) if TrajectoryPublisher.supported(store, data.queue) else None
+        )
         stored = 0
-        for batch in trajectory_batches(files):
-            create_trajectory_items(data, owner, batch, metadata, set_instances=set_instances, wait=False)
+        for number, batch in enumerate(trajectory_batches(files)):
+            if publisher is None or claim is None:
+                create_trajectory_items(data, owner, batch, metadata, set_instances=set_instances, wait=False)
+            else:
+                items = [NewItem(item_id, document, metadata) for item_id, document in batch]
+                created, expected = check_items(data, owner, items, set_instances)
+                publisher.publish(owner, claim, number, items, expected_instance_ids=expected)
+                sync_touched(data, owner, using_scenarios(store, owner, created), wait=False)
             stored += len(batch)
             report_stored(stored)
         return ItemCount(stored)
