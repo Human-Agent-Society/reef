@@ -1,41 +1,59 @@
 """On restart each loaded harness gets a wake for the work that was already filed."""
 
-from collections import deque
-from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle
+from reef.core.errors import ScenarioCapacityFullError
 
 
 # Fixes: 4a7fc7a6d
-@pytest.mark.unit
-@given(st.lists(st.sampled_from(["loaded", "gone", "error"]), max_size=10))
-def test_preload_wakes_all_recovered_scenarios_without_new_input(outcomes: list[str]) -> None:
-    names = tuple(f"agents-{i}" for i in range(len(outcomes) + 1))
-    states = [*outcomes, "loaded"]
-    loaded = {name: SimpleNamespace(name=name) for name, state in zip(names, states, strict=True) if state == "loaded"}
-    lifecycle = object.__new__(DispatcherLifecycle)
-    lifecycle.registry = Mock()
-    lifecycle.local_workers = Mock()
-    lifecycle.local_workers.closed.is_set.return_value = False
-    lifecycle.preload_lock = Lock()
-    lifecycle.preload_pending = deque()
-    lifecycle.preload_pending_set = set()
-    lifecycle.preload_deferred_set = set()
-    lifecycle.preload_priority = deque()
-    lifecycle.preload_priority_set = set()
-    lifecycle.preload_in_flight = None
-    lifecycle.registry.get_or_create.side_effect = [
-        ValueError("unavailable") if state == "error" else loaded.get(name)
-        for name, state in zip(names, states, strict=True)
+@pytest.mark.property
+@settings(deadline=None)
+@given(st.lists(st.tuples(st.sampled_from(["loaded", "gone", "error"]), st.booleans()), max_size=10))
+@example([("gone", True), ("loaded", False), ("error", True), ("loaded", True)])
+def test_preload_retries_only_deferred_names_and_never_recreates_deleted_scenarios(
+    outcomes: list[tuple[str, bool]]
+) -> None:
+    lifecycle = DispatcherLifecycle(
+        Mock(),
+        queue=Mock(),
+        served_models=Mock(),
+        data_store=None,
+        admission=None,
+        allow_implicit_creation=True,
+        work_retention_seconds=3600,
+        runs_control=True,
+    )
+    lifecycle.registry = registry = Mock()
+    lifecycle.local_workers = workers = Mock()
+    workers.closed.is_set.return_value = workers.closed.wait.return_value = False
+    rows = [(f"agents-{i}", state, deferred) for i, (state, deferred) in enumerate([*outcomes, ("loaded", False)])]
+    delayed = [row for row in rows if row[2]]
+    completed = sorted(rows, key=lambda row: row[2])
+
+    def load(name: str, *, allow_implicit_creation: bool | None):
+        state, deferred = rows[int(name.split("-")[1])][1:]
+        if deferred and allow_implicit_creation is None:
+            raise ScenarioCapacityFullError("full")
+        if state == "error":
+            raise ValueError("unavailable")
+        return SimpleNamespace(name=name) if state == "loaded" else None
+
+    registry.get_or_create.side_effect = load
+    lifecycle.preload_scenarios(tuple(name for name, _, _ in rows))
+    assert registry.get_or_create.call_args_list == [
+        call(name, allow_implicit_creation=None) for name, _, _ in rows
+    ] + [call(name, allow_implicit_creation=False) for name, _, _ in delayed]
+    assert workers.wake.call_args_list == [
+        call(SimpleNamespace(name=name)) for name, state, _ in completed if state == "loaded"
     ]
-    lifecycle.preload_scenarios(names)
-    assert lifecycle.local_workers.wake.call_args_list == [call(current) for current in loaded.values()]
-    assert lifecycle.registry.record_preload_error.call_args_list == [
-        call(name, "ValueError: unavailable") for name, state in zip(names, states, strict=True) if state == "error"
+    assert registry.record_preload_error.call_args_list == [
+        call(name, "ValueError: unavailable") for name, state, _ in completed if state == "error"
     ]
+    assert workers.closed.wait.call_count == bool(delayed)
+    assert lifecycle.next_preload_scenario() is None

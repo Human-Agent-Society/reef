@@ -307,31 +307,34 @@ def mount_logged(log: Path, artifact_id: str) -> bool:
 
 
 # Fixes: a026d69b0
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     st.lists(st.sampled_from(["harness/mount-failed", "artifact/poll-failed", "harness/mount"]), max_size=12),
     st.integers(min_value=2, max_value=999),
 )
-def test_retry_waits_for_the_target_mount_in_the_log(intervening: list[str], target: int) -> None:
+def test_reopened_serve_log_keeps_mount_sequence_and_excludes_turn_events(intervening: list[str], target: int) -> None:
     """Simulate a status change that precedes installation by any number of log entries."""
     artifact = f"r{target}"
     with TemporaryDirectory() as directory:
         log = Path(directory) / serve_types.SERVE_LOG
         assert not mount_logged(log, artifact)
-        with log.open("w") as events:
-
-            def append(kind: str, name: str) -> None:
-                events.write(json.dumps({"type": kind, "data": {"artifact_id": name}}) + "\n")
-                events.flush()
-
-            append("harness/mount", "r1")
-            append("harness/mount-failed", artifact)
+        with contextlib.closing(serve_types.EventLog(log)) as events:
+            events.write("harness/mount", {"artifact_id": "r1"})
+            events.write("harness/mount-failed", {"artifact_id": artifact})
+        with contextlib.closing(serve_types.EventLog(log)) as events:
+            with contextlib.closing(serve_types.ServeSession(log.with_name("turn.jsonl"))) as turn:
+                events.bind(turn)
+                events.write("harness/mount", {"artifact_id": artifact})
+                events.bind(None)
+                assert mount_logged(turn.path, artifact)
             assert not mount_logged(log, artifact)
             for kind in intervening:
-                append(kind, "r1" if kind == "harness/mount" else artifact)
+                events.write(kind, {"artifact_id": "r1" if kind == "harness/mount" else artifact})
                 assert not mount_logged(log, artifact)
-            append("harness/mount", artifact)
+            events.write("harness/mount", {"artifact_id": artifact})
             assert mount_logged(log, artifact)
+
+        assert [entry["seq"] for entry in logged_events(log)] == list(range(len(intervening) + 3))
 
 
 def test_a_manifest_fetch_that_times_out_is_retried_by_the_next_poll(tmp_path: Path, reef: FakeReef) -> None:
