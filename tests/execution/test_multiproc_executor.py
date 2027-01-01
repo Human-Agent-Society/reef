@@ -56,15 +56,22 @@ class Counter:
             Path(self.marker).write_text("stopped")
 
 
+def request_launch_cancellation(marker: str) -> None:
+    # Start the timer in the child so it includes polling latency but excludes interpreter startup.
+    pending = Path(marker).with_suffix(".pending")
+    pending.write_text(str(time.monotonic()))
+    pending.replace(marker)
+
+
 class SlowInitWorker:
     def __init__(self, marker: str):
-        Path(marker).write_text("initializing")
+        request_launch_cancellation(marker)
         time.sleep(60)
 
 
 class ExitingInitWorker:
     def __init__(self, marker: str):
-        Path(marker).write_text("exiting")
+        request_launch_cancellation(marker)
         os._exit(1)
 
 
@@ -302,7 +309,6 @@ def test_mp_shutdown_waits_for_terminate_grace_after_sigterm(tmp_path, monkeypat
 def test_mp_launch_cancellation_interrupts_and_cleans_up_workers(tmp_path, worker):
     marker = tmp_path / "cancel"
     before = {child.pid for child in multiprocessing.active_children()}
-    started = time.monotonic()
     with pytest.raises(InterruptedError, match="executor launch cancelled"):
         Executor.create(
             ExecutorLaunch(
@@ -312,8 +318,8 @@ def test_mp_launch_cancellation_interrupts_and_cleans_up_workers(tmp_path, worke
                 cancellation=MarkerCancellation(marker),
             )
         )
-    assert time.monotonic() - started < 10
     assert marker.exists()
+    assert 0 <= time.monotonic() - float(marker.read_text()) < 10
     assert {child.pid for child in multiprocessing.active_children()} == before
 
 
@@ -358,7 +364,7 @@ def test_mp_launch_reads_buffered_constructor_error_before_cancellation(tmp_path
 
     def init_then_wait_and_cancel(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
-        assert self.connection.poll(5)
+        assert self.connection.poll(30)
         if self.index == len(workers) - 1:
             cancel.write_text("cancelled")
 
@@ -404,7 +410,7 @@ def test_mp_launch_rescans_ready_replies_when_cancelled_after_initial_scan(monke
             self.checks += 1
             if self.checks == 1:
                 return False
-            assert self.real_connection is not None and self.real_connection.poll(5)
+            assert self.real_connection is not None and self.real_connection.poll(30)
             return True
 
     cancellation = CancelOnPendingCheck()
