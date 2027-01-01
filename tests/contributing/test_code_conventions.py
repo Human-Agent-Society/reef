@@ -1203,3 +1203,42 @@ ignore(Exception)
     assert [f.line for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"] == (
         [10] if global_write else []
     )
+
+
+@pytest.mark.unit
+@given(depth=st.integers(1, 3), global_write=st.booleans(), deferred=st.booleans())
+def test_only_executed_class_globals_can_replace_module_callees(policy, depth, global_write, deferred):
+    import textwrap
+
+    body = ("global disable\n" if global_write else "") + "disable = print"
+    if deferred:
+        body = "def method(self):\n" + textwrap.indent(body, "    ")
+    for level in range(depth):
+        body = f"class Layer{level}:\n" + textwrap.indent(body, "    ")
+    source = f"""from contextlib import suppress as ignore
+def disable():
+    global ignore
+    ignore = print
+def configure():
+{textwrap.indent(body, "    ")}
+configure()
+disable()
+ignore(Exception)
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert any(f.rule == "broad-except" for f in findings) == (global_write and not deferred)
+
+
+@pytest.mark.unit
+@given(global_write=st.booleans(), module=st.booleans())
+def test_class_imports_can_publish_global_aliases_from_calls(policy, global_write, module):
+    source = f"""ignore = print
+def configure():
+    class Switch:
+        {"global ignore" if global_write else "pass"}
+        {"import contextlib as ignore" if module else "from contextlib import suppress as ignore"}
+configure()
+ignore{".suppress" if module else ""}(Exception)
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [f.line for f in findings if f.rule == "broad-except"] == ([7] if global_write else [])

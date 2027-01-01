@@ -240,7 +240,9 @@ class GlobalWrites:
 
 def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrites:
     """Track definite overwrites separately from possible suppression imports."""
-    bound, declared = lexical_bindings(function.body)
+    scope = lexical_bindings(function.body)
+    declared = scope.declared
+    possible = scope.bound & declared
     overwritten: set[str] = set()
     aliases: set[str] = set()
 
@@ -284,13 +286,32 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrite
             # A write before a control split is not necessarily the last write.
             overwritten.clear()
             break
-    return GlobalWrites(bound & declared, overwritten, aliases)
+    # Class bodies run immediately, with their own global declarations. Methods run later.
+    classes = scope.classes.copy()
+    while classes:
+        child = lexical_bindings(classes.pop().body)
+        classes.extend(child.classes)
+        possible.update(child.bound & child.declared)
+        aliases.update(binding for name, binding in child.imports if name in child.declared)
+    return GlobalWrites(possible, overwritten, aliases)
 
 
-def lexical_bindings(body: list[ast.stmt]) -> tuple[set[str], set[str]]:
+@dataclass
+class LexicalBindings:
+    """Bindings owned by one namespace and the class bodies it executes."""
+
+    bound: set[str]
+    declared: set[str]
+    classes: list[ast.ClassDef]
+    imports: set[tuple[str, str]]
+
+
+def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
     """Collect bindings and global declarations without entering nested namespaces."""
     bound: set[str] = set()
     declared: set[str] = set()
+    classes: list[ast.ClassDef] = []
+    imports: set[tuple[str, str]] = set()
     pending: list[ast.AST] = list(body)
     while pending:
         part = pending.pop()
@@ -304,13 +325,17 @@ def lexical_bindings(body: list[ast.stmt]) -> tuple[set[str], set[str]]:
                 if part.returns:
                     pending.append(part.returns)
         elif isinstance(part, ast.ClassDef):
+            classes.append(part)
             bound.add(part.name)
             pending.extend([*part.decorator_list, *part.bases, *part.keywords])
         elif isinstance(part, ast.comprehension):
             # Only the iteration target is private. Assignment expressions bind outside.
             pending.extend([part.iter, *part.ifs])
         elif isinstance(part, (ast.Import, ast.ImportFrom)):
-            bound.update(name for name, _ in suppression_imports(part))
+            for name, binding in suppression_imports(part):
+                bound.add(name)
+                if binding:
+                    imports.add((name, binding))
         elif isinstance(part, ast.Name) and isinstance(part.ctx, (ast.Store, ast.Del)):
             bound.add(part.id)
         else:
@@ -319,10 +344,10 @@ def lexical_bindings(body: list[ast.stmt]) -> tuple[set[str], set[str]]:
             if isinstance(part, ast.MatchMapping) and part.rest:
                 bound.add(part.rest)
             pending.extend(ast.iter_child_nodes(part))
-    return bound, declared
+    return LexicalBindings(bound, declared, classes, imports)
 
 
-def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call]:
+def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | None = None) -> Iterator[ast.Call]:
     """Track possible contextlib aliases in execution order, deferring only function and generator bodies."""
     delayed: dict[ast.AST, set[str]] = {}
     iterations: list[set[str]] = []
@@ -640,7 +665,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 body = outer | {f"@outer:{key}" for key in outer}
                 # An unbound entry can still fall back to globals after a conditional shadow.
                 body.update(f"@fallback:{part.id}" for part in ast.walk(node) if isinstance(part, ast.Name))
-                _, declared = lexical_bindings(node.body)
+                declared = lexical_bindings(node.body).declared
                 # A class global bypasses a same-named local in the enclosing function.
                 # Keep the lexical environment for methods and the function continuation.
                 shadowed = declared & function_locals
@@ -825,10 +850,12 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     function_locals: set[str] = set()
     names = {name for name in inherited if "@" not in name}
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        bound, declared = lexical_bindings(scope.body)
-        function_locals = bound - declared
+        bindings = lexical_bindings(scope.body)
+        function_locals = bindings.bound - bindings.declared
         function_locals.update(arg.arg for arg in ast.iter_child_nodes(scope.args) if isinstance(arg, ast.arg))
-        names.update({f"@module:{key}" for key in names if key.partition(".")[0] in function_locals})
+        # A call can publish a global that was absent at its own entry.
+        module = entry if entry is not None else names
+        names.update({f"@module:{key}" for key in module if key.partition(".")[0] in function_locals})
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         # The enclosing scope has already evaluated the signature.
         for parameter in ast.iter_child_nodes(scope.args):
@@ -848,7 +875,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
         visible = names | live | returns[0]
         for target in captured_targets.get(child, set()):
             visible.difference_update((target, f"{target}.suppress"))
-        yield from broad_suppressions(child, visible)
+        yield from broad_suppressions(child, visible, live or None)
 
 
 def inspect_source(source: str, path: str) -> list[Finding]:
