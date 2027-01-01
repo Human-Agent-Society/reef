@@ -18,6 +18,7 @@ from reef.core.trajectory.index import (
     CreateValues,
     IndexedCall,
     RecentRequestValues,
+    RecordLink,
     RequestValues,
     TrajectoryIndex,
     call_key,
@@ -362,6 +363,25 @@ def test_repeated_requests_take_constant_depth_and_remember_each_reply(count, ba
         assert index.trajectory("later") == stored_trajectory(store, "later") == (f"r{chosen}", "later")
         assert len(index.path("later")) <= 3
         assert store.read("math", "math/later").content == record_item(later).content
+
+
+@given(st.lists(st.booleans(), min_size=1, max_size=16))
+@example([True])
+def test_retry_order_survives_declared_parents_and_legacy_links(chain):
+    live, stored = TrajectoryIndex(), TrajectoryIndex()
+    names = []
+    for i, previous in enumerate([False, False, *chain, False]):
+        name = f"r{i}"
+        record = conversation(name, 1)
+        chosen = names[-1] if previous else None
+        live.add(record, named_parent=chosen)
+        parent = chosen if previous else ("r0" if names else None)
+        stored.add(record, link=RecordLink(parent, 2))
+        names.append(name)
+        for index in (live, stored):
+            assert index.conversations(names) == [(name,)]
+            assert [index.next_call(key) for key in names] == [*names[1:], None]
+            assert index.calls[name].parent == parent
 
 
 def test_a_reused_id_cannot_transfer_a_retry_to_an_unrelated_prompt():

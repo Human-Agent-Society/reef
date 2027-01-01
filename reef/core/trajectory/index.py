@@ -485,8 +485,9 @@ class IndexedCall:
     """One call of a ``TrajectoryIndex``: its arrival order, parent, entry count, list hash and reply, whether a later
     call continued it (a child with more entries), whether a later call retried it (a child with as many), and the
     first child that did either (``next_call``). ``child_count``, zero or more, is the number of calls that the index
-    holds with this call as their parent. Equal-request children share the first copy of the request. The most
-    recent one, ``last_retry``, is the call replaced by the next retry."""
+    holds with this call as their parent. A retry names its first equal ancestor in ``retry_root``. That ancestor
+    tracks the most recent copy in ``last_retry``, even if a declaration or a legacy link names an intermediate copy.
+    """
 
     sequence: int
     parent: str | None
@@ -499,6 +500,7 @@ class IndexedCall:
     next_call: str | None = None
     child_count: int = 0
     last_retry: str | None = None
+    retry_root: str | None = None
 
     def __post_init__(self) -> None:
         if self.child_count < 0:
@@ -549,8 +551,10 @@ class TrajectoryIndex:
             return
         if link is not None:
             parent = link.parent if link.parent in self.calls else None
-            self.link_child(parent, record_id, link.entry_count)
-            self.calls[record_id] = IndexedCall(self.next_sequence, parent, link.entry_count, "", 0, None)
+            root = self.link_child(parent, record_id, link.entry_count)
+            self.calls[record_id] = IndexedCall(
+                self.next_sequence, parent, link.entry_count, "", 0, None, retry_root=root
+            )
             self.next_sequence += 1
             return
         key = call_key(record.payload, values)
@@ -573,32 +577,40 @@ class TrajectoryIndex:
                 named_parent,
             )
             parent = chosen.record_id if chosen is not None else None
-        self.link_child(parent, record_id, key.entry_count)
+        root = self.link_child(parent, record_id, key.entry_count)
         self.calls[record_id] = IndexedCall(
-            self.next_sequence, parent, key.entry_count, key.list_sha256, key.reply_count, key.reply_sha256
+            self.next_sequence,
+            parent,
+            key.entry_count,
+            key.list_sha256,
+            key.reply_count,
+            key.reply_sha256,
+            retry_root=root,
         )
         self.next_sequence += 1
         self.by_list.setdefault(key.list_sha256, []).append(record_id)
 
-    def link_child(self, parent: str | None, record_id: str, entry_count: int) -> None:
-        """Mark ``parent`` continued by the call ``record_id`` of ``entry_count`` entries, or retried when the call has
-        no more entries than it, and keep the first such child as its ``next_call``. No parent changes nothing."""
+    def link_child(self, parent: str | None, record_id: str, entry_count: int) -> str | None:
+        """Count the actual child link and mark the previous attempt replaced. Return the retry root, if any."""
         if parent is None:
-            return
+            return None
         call = self.calls[parent]
         call.child_count += 1
+        root = None
         if call.entry_count < entry_count:
             call.continued = True
         else:
-            # All equal requests share the same stored parent. In time order each retry replaces the last
-            # retry, so an older sibling must not reappear as a completed conversation.
-            previous = call.last_retry
-            call.last_retry = record_id
-            if previous is not None and previous in self.calls:
-                call = self.calls[previous]
+            # A declared parent or a legacy link can point at any earlier copy. Keep the
+            # chronological predecessor at the common root without walking that parent chain.
+            root = call.retry_root or parent
+            first = self.calls[root]
+            previous = first.last_retry
+            first.last_retry = record_id
+            call = self.calls[previous] if previous is not None else first
             call.retried = True
         if call.next_call is None:
             call.next_call = record_id
+        return root
 
     def path(self, record_id: str) -> tuple[str, ...]:
         """The IDs of the calls from the root to ``record_id``, retried calls included; ``(record_id,)`` for a record
@@ -664,8 +676,8 @@ class TrajectoryIndex:
                 parent = self.calls[call.parent]
                 parent.child_count -= 1
                 # An ID can be reused after purge, including for an unrelated request.
-                if parent.last_retry == record_id:
-                    parent.last_retry = None
+                if call.retry_root is not None and self.calls[call.retry_root].last_retry == record_id:
+                    self.calls[call.retry_root].last_retry = None
             # A call added with its link has no list hash (``add``).
             if call.list_sha256:
                 same_list = self.by_list[call.list_sha256]
