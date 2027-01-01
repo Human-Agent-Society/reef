@@ -18,6 +18,7 @@ torch = pytest.importorskip("torch")
 
 from tests.support.distill_cpu import install_cpu_batch_adapters
 from tests.support.distill_worker_cpu import (
+    PASS_VOCAB_SIZE,
     assert_same_loss,
     loss_and_gradient,
     top_k_loss_inputs,
@@ -98,11 +99,28 @@ def test_the_written_out_loss_is_the_library_loss(
     assert torch.equal(batch["loss_masks"][0], torch.tensor([1.0, 0.0, 1.0]))
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("top_k", [1, 3])
-def test_the_written_out_pass_of_a_teacher_checkpoint_is_the_library_pass(
-    monkeypatch: pytest.MonkeyPatch, top_k: int
-) -> None:
+@pytest.mark.property
+def test_every_checkpoint_head_width_keeps_the_same_sampled_scores_for_both_steps(monkeypatch):
+    baseline = None
+    for top_k in range(1, PASS_VOCAB_SIZE + 1):
+        run = checkpoint_passes(monkeypatch, top_k)
+        scores = torch.cat(run.first["distill_teacher_sampled_log_probs"])
+        if baseline is None:
+            baseline = scores
+        torch.testing.assert_close(scores, baseline)
+        for i, length in enumerate(run.first["response_lengths"]):
+            tokens = run.first["teacher_tokens"][i]
+            logits = torch.outer(tokens[-length - 1 : -1].float(), torch.arange(1, PASS_VOCAB_SIZE + 1).float()).sin()
+            dense = (7 * logits).log_softmax(-1)
+            ids = run.first["distill_teacher_topk_ids"][i]
+            assert torch.equal(ids.sort(-1).values, dense.topk(top_k).indices.sort(-1).values)
+            torch.testing.assert_close(run.first["distill_teacher_topk_log_probs"][i], dense.gather(-1, ids))
+            torch.testing.assert_close(
+                run.first["distill_teacher_sampled_log_probs"][i], dense.gather(-1, tokens[-length:, None])[:, 0]
+            )
+
+
+def checkpoint_passes(monkeypatch, top_k):
     settings = OpdSettings(teacher_checkpoint=CHECKPOINT, top_k=top_k)
     expected = two_step_teacher_passes(monkeypatch, objective.distill_actor_pre_train, OpdAlgorithm(), settings)
 
@@ -129,6 +147,7 @@ def test_the_written_out_pass_of_a_teacher_checkpoint_is_the_library_pass(
         run.first["distill_teacher_sampled_log_probs"], run.second["distill_teacher_sampled_log_probs"], strict=True
     ):
         assert torch.equal(before, after)
+    return run
 
 
 def engine_actor() -> SimpleNamespace:
@@ -139,18 +158,14 @@ def engine_actor() -> SimpleNamespace:
     return SimpleNamespace(args=args)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("hook_name", ["library", "recipe"])
-def test_a_batch_that_a_teacher_engine_scored_needs_no_pass_on_the_workers(
-    monkeypatch: pytest.MonkeyPatch, hook_name: str
-) -> None:
+@pytest.mark.integration
+def test_teacher_engine_columns_are_atomic_for_both_hooks_and_reusable_after_rejection(monkeypatch):
+    from copy import deepcopy
+
     def no_library_pass(*_arguments):
         raise AssertionError("OPD's method does not call the library's general hook")
 
-    hook = objective.distill_actor_pre_train
-    if hook_name == "recipe":
-        monkeypatch.setattr(worker, "distill_actor_pre_train", no_library_pass)
-        hook = worker.opd_actor_pre_train
+    monkeypatch.setattr(worker, "distill_actor_pre_train", no_library_pass)
     # No forward pass and no teacher weights exist in this test: the hook must not ask for them.
     monkeypatch.setitem(sys.modules, "slime.observability.timer", SimpleNamespace(timer=None))
     scored = {
@@ -159,18 +174,22 @@ def test_a_batch_that_a_teacher_engine_scored_needs_no_pass_on_the_workers(
         "distill_teacher_topk_log_probs": [[[-0.1], [-0.2]], [[-0.3]]],
         "distill_teacher_sampled_log_probs": [[-0.1, -0.2], [-0.3]],
     }
-    before = {key: list(value) for key, value in scored.items()}
-
-    hook(engine_actor(), scored)
-
-    assert scored == before
-    # The training service fills the engine's columns before the step; the workers refuse a batch without them.
-    for missing in ("distill_teacher_sampled_log_probs", "distill_teacher_topk_ids"):
-        unscored = {key: value for key, value in scored.items() if key != missing}
-        with pytest.raises(ValueError, match="teacher engine's columns must be filled"):
-            hook(engine_actor(), unscored)
-    with pytest.raises(ValueError, match="must carry teacher_tokens"):
-        hook(engine_actor(), {**scored, "teacher_tokens": []})
+    before = deepcopy(scored)
+    for hook in (worker.opd_actor_pre_train, objective.distill_actor_pre_train):
+        actor = engine_actor()
+        hook(actor, scored)
+        for missing in TOP_K_KEYS:
+            unscored = deepcopy(scored)
+            del unscored[missing]
+            with pytest.raises(ValueError, match="teacher engine's columns must be filled"):
+                hook(actor, unscored)
+            assert unscored == {k: v for k, v in before.items() if k != missing}
+            unscored[missing] = deepcopy(before[missing])
+            hook(actor, unscored)
+            assert unscored == before
+        with pytest.raises(ValueError, match="must carry teacher_tokens"):
+            hook(actor, {**scored, "teacher_tokens": []})
+        assert scored == before
 
 
 @pytest.mark.integration

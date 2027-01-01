@@ -10,10 +10,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = pytest.mark.unit
 
-
-def test_reinforce_plus_plus_ignores_a_fully_masked_response(patched_slime, monkeypatch):
+@pytest.fixture
+def dispatch_returns(patched_slime, monkeypatch):
     from slime.utils.distributed_utils import distributed_masked_whiten
 
     # Supply single-rank Megatron state and keep Slime's return and whitening math.
@@ -58,14 +57,33 @@ def test_reinforce_plus_plus_ignores_a_fully_masked_response(patched_slime, monk
         use_opd=False,
         use_rollout_logprobs=False,
     )
-    batch = {
-        "rewards": [1.0, 0.0, 9.0],
-        "response_lengths": [1, 1, 1],
-        "total_lengths": [2, 2, 2],
-        "log_probs": [torch.zeros(1) for _ in range(3)],
-        "loss_masks": [torch.tensor([1]), torch.tensor([1]), torch.tensor([0])],
-    }
-    namespace["compute_advantages_and_returns"](args, batch)
-    torch.testing.assert_close(torch.stack(batch["returns"]), torch.tensor([[1.0], [0.0], [0.0]]))
-    torch.testing.assert_close(torch.stack(batch["advantages"]), torch.tensor([[0.70710678], [-0.70710678], [0.0]]))
-    assert [mask.tolist() for mask in batch["loss_masks"]] == [[1], [1], [0]]
+    return namespace["compute_advantages_and_returns"], args
+
+
+@pytest.mark.integration
+def test_masked_replies_leave_whitening_unchanged_under_permutation_and_reward_shifts(dispatch_returns):
+    compute, args = dispatch_returns
+    for scores in ([1.0, 0.0], [1.0, -3.0, 2.0, -7.0], [-2.0, -2.0, 1.0]):
+        observed = torch.tensor(scores)
+        expected = (observed - observed.mean()) / observed.std()
+        for place in range(len(scores) + 1):
+            for hidden, shift in ((9.0, 0.0), (-10000.0, 3.0)):
+                active = [1] * len(scores)
+                active.insert(place, 0)
+                rewards = [s + shift for s in scores]
+                rewards.insert(place, hidden)
+                batch = {
+                    "rewards": rewards,
+                    "response_lengths": [1] * len(active),
+                    "total_lengths": [2] * len(active),
+                    "log_probs": [torch.zeros(1) for _ in active],
+                    "loss_masks": [torch.tensor([x]) for x in active],
+                }
+                compute(args, batch)
+                weights = torch.tensor(active, dtype=torch.bool)
+                values = torch.cat(batch["returns"])
+                advantages = torch.cat(batch["advantages"])
+                assert values[place] == advantages[place] == 0
+                torch.testing.assert_close(values[weights], observed + shift)
+                torch.testing.assert_close(advantages[weights], expected)
+                assert torch.cat(batch["loss_masks"]).tolist() == active

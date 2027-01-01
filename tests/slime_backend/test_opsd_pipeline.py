@@ -8,10 +8,12 @@ algorithm's settings. ``tests/slime_backend/test_opsd_worker.py`` tests the work
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from argparse import Namespace
 from typing import Any
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.chat_templates import CharTemplate
 
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
@@ -30,7 +32,7 @@ HINT = "Read the compiler log before you change a file."
 SYSTEM = {"role": "system", "content": "Use the terminal."}
 
 
-def attempt(score: float, *, hinted: bool) -> TrajectorySample:
+def attempt(score: float, *, hinted: bool, identity: str) -> TrajectorySample:
     """An attempt of two replies at a task, as a trajectory set holds it: with the request that its teacher reads
     when ``hinted``, and else without a teacher request."""
     steps = [
@@ -45,40 +47,35 @@ def attempt(score: float, *, hinted: bool) -> TrajectorySample:
         request = TeacherRequest([SYSTEM, {"role": "user", "content": f"{TASK}\n\n{HINT}"}])
         reef["teacher"] = request.as_json()
     return TrajectorySample(
-        {"schema_version": "ATIF-v1.7", "session_id": "a1", "agent": {"name": "a"}, "steps": steps}
+        {"schema_version": "ATIF-v1.7", "session_id": identity, "agent": {"name": "a"}, "steps": steps}
         | {"extra": {"reef": reef}}
     )
 
 
-def rendered(sample: TrajectorySample) -> JobData:
-    data, left_out = rendered_job_data(JobData("d1", (sample,)), CharTemplate())
-    assert left_out == ()
-    return data
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(("score", "hinted"), [(0.0, True), (1.0, False), (0.0, False)])
-def test_the_row_of_a_sample_without_a_teacher_request_holds_its_own_sequence(score: float, hinted: bool) -> None:
-    (sample,) = rendered(attempt(score, hinted=hinted)).samples
-    tokens, loss_mask = sample.training["tokens"], sample.training["loss_mask"]
-    # A sample with a hint was rendered with its teacher sequence; another sample has none.
-    assert ("teacher_tokens" in sample.training) == hinted
-    teacher_tokens = sample.training["teacher_tokens"] if hinted else tokens
-
-    prepared = prepare_slime_job(JobData("d1", (sample,)), OPSD, {}, StepScheduling(), step_size=1)
+@pytest.mark.property
+@settings(max_examples=15, deadline=None)
+@given(st.lists(st.tuples(st.sampled_from([0.0, 0.5, 1.0]), st.booleans()), min_size=1, max_size=8))
+@example([(0.0, True), (1.0, False), (0.0, False)])
+def test_hints_choose_their_teacher_per_attempt_across_a_shuffled_job(outcomes):
+    samples = tuple(attempt(score, hinted=hinted, identity=f"a{i+1}") for i, (score, hinted) in enumerate(outcomes))
+    data, left = rendered_job_data(JobData("d1", samples), CharTemplate())
+    assert left == ()
+    expected = {}
+    for i, (sample, (score, hinted)) in enumerate(zip(data.samples, outcomes, strict=True)):
+        tokens = sample.training["tokens"]
+        assert ("teacher_tokens" in sample.training) == hinted
+        teacher = sample.training.get("teacher_tokens", tokens)
+        assert (tokens != teacher) == hinted
+        expected[f"a{i+1}"] = [tokens, sample.training["loss_mask"], [], score, teacher, 1.0]
+    prepared = prepare_slime_job(data, OPSD, {}, StepScheduling(), step_size=1)
     payload = prepared.payload
-    assert payload is not None
-    assert payload["loss"] == "opsd"
-    assert "advantages" not in payload
-    # The row holds the score and the weight of the row, 1. The workers set the weight of the outcome.
-    assert payload["samples"] == [["a1", tokens, loss_mask, [], score, teacher_tokens, 1.0]]
-
-    data = to_slime_rollout_data(payload, resolve_loss_family(OPSD))
-    assert data["tokens"] == [tokens]
-    assert data["teacher_tokens"] == [teacher_tokens]
-    assert (data["rewards"], data["distill_sample_weights"]) == ([score], [1.0])
-    # The workers select the anchor for a sample whose teacher sequence is its own sequence.
-    assert (data["teacher_tokens"] == data["tokens"]) == (not hinted)
+    assert payload is not None and payload["loss"] == "opsd" and "advantages" not in payload
+    names = [row[0] for row in payload["samples"]]
+    assert sorted(names) == sorted(expected)
+    assert payload["samples"] == [[name, *expected[name]] for name in names]
+    rollout = to_slime_rollout_data(payload, resolve_loss_family(OPSD))
+    for key, index in (("tokens", 0), ("teacher_tokens", 4), ("rewards", 3), ("distill_sample_weights", 5)):
+        assert rollout[key] == [expected[name][index] for name in names]
 
 
 @pytest.mark.integration
@@ -103,7 +100,7 @@ def test_opsd_driver_options_travel_from_argv_onto_args() -> None:
         success_reward_threshold=0.5,
     )
     assert remaining == ["--lr=1"]
-    args = SimpleNamespace()
+    args = Namespace()
     family.apply_driver_options(args, settings)
     assert args.loss_family == "opsd"
     # The base stamps the settings under distill_* names, whatever the family's prefix.
@@ -138,7 +135,7 @@ def test_opsd_driver_options_travel_from_argv_onto_args() -> None:
     ) == ("self", "forward", 64, "teacher", "tail", 0.01, 0.0, "", 0.1, 1.0)
     assert family.bind(settings) is family
     with pytest.raises(TypeError, match="OpsdSettings"):
-        family.bind(SimpleNamespace())
+        family.bind(Namespace())
     # The marks of the anchor samples reach each micro-batch beside the teacher's rows.
     assert "opsd_anchor_samples" in family.external_batch_keys
     assert "distill_sample_weights" in family.external_batch_keys
@@ -159,7 +156,7 @@ def test_the_settings_refuse_invalid_values(name: str, value: Any, message: str)
     family = resolve_loss_family(OPSD)
     settings, remaining = family.parse_driver_options(["--opsd-top-k=8", "--opsd-anchor-weight=0.25"])
     assert not remaining
-    args = SimpleNamespace()
+    args = Namespace()
     family.apply_driver_options(args, settings)
     stamped = {key.removeprefix("distill_"): value for key, value in vars(args).items() if key.startswith("distill_")}
     assert OpsdSettings(**stamped) == settings
