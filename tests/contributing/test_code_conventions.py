@@ -7,9 +7,10 @@ import shutil
 import subprocess
 import sys
 from collections import Counter
+from contextlib import suppress
 from pathlib import Path
 from textwrap import indent
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from hypothesis import given
@@ -282,20 +283,6 @@ def test_a_rebound_alias_stops_reporting_only_when_both_branches_rebind_it(polic
     assert [finding.line for finding in findings if finding.rule == "broad-except"] == expected
 
 
-@pytest.mark.unit
-@given(
-    alias=st.sampled_from(["ignore", "quiet", "handle"]),
-    target=st.sampled_from(["{call}.value", "items[{call}]"]),
-    error=st.sampled_from(["Exception", "BaseException", "KeyError"]),
-)
-def test_bare_annotation_evaluates_the_attribute_or_subscript_target(policy, alias, target, error):
-    call = f"{alias}({error})"
-    source = f"from contextlib import suppress as {alias}\n{target.format(call=call)}: object"
-    findings = policy.inspect_source(source, "reef/example.py")
-    expected = [] if error == "KeyError" else [call]
-    assert [finding.subject for finding in findings if finding.rule == "broad-except"] == expected
-
-
 @pytest.mark.property
 @given(
     alias=st.sampled_from(["ignore", "quiet", "handle"]),
@@ -359,22 +346,57 @@ def test_class_bindings_apply_to_the_first_iterable_but_skip_nested_bodies(polic
     assert [finding.line for finding in findings if finding.rule == "broad-except"] == [expected]
 
 
-@pytest.mark.unit
-@given(group=st.booleans(), error=st.sampled_from(["Exception", "BaseException", "ValueError"]))
-def test_only_group_handlers_can_see_an_earlier_handler_import(policy, group, error):
+def check_suppression_paths(policy, source, *paths, callees=("ignore",), error="Exception"):
+    """Compare static diagnostics to Python's bindings across all paths in a generated fixture."""
+    expected: set[tuple[int, str]] = set()
+
+    def observe(line, call, function, exception):
+        if function is suppress and exception in (Exception, BaseException):
+            expected.add((line, call))
+
+    # Preserve Python's own scoping, name mangling and exception cleanup, recording the resolved callable.
+    lines = source.splitlines()
+    for index, text in enumerate(lines):
+        for callee in callees:
+            call = f"{callee}({error})"
+            if call in text:
+                lines[index] = text.replace(call, f"observe({index + 1}, {call!r}, {callee}, {error})")
+                break
+    program = compile("\n".join(lines), "<binding fixture>", "exec")
+    for inputs in paths or ({},):
+        exec(program, {"observe": observe, **inputs})
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [(f.line, f.subject) for f in findings if f.rule == "broad-except"] == sorted(expected), source
+
+
+@pytest.mark.property
+@given(
+    target=st.sampled_from(["error", "ignore"]),
+    group=st.booleans(),
+    error=st.sampled_from(["Exception", "BaseException", "ValueError"]),
+)
+def test_handler_imports_reach_only_surviving_targets_and_matching_group_handlers(policy, target, group, error):
     keyword = "except*" if group else "except"
     source = f"""ignore = print
-try: run()
-{keyword} ValueError: from contextlib import suppress as ignore
-{keyword} OSError: ignore({error})
+try:
+    if failure: raise failure
+{keyword} ValueError as {target}:
+    from contextlib import suppress as ignore
+    ignore({error})
+{keyword} OSError:
+    try: ignore({error})
+    except NameError: pass
+else: ignore = print
+try: ignore({error})
+except NameError: pass
 """
-    findings = policy.inspect_source(source, "reef/example.py")
-    assert [finding.line for finding in findings if finding.rule == "broad-except"] == (
-        [4] if group and error != "ValueError" else []
-    )
+    failures: list[Exception | None] = [None, ValueError(), OSError()]
+    if group:
+        failures.append(ExceptionGroup("both", [ValueError(), OSError()]))
+    check_suppression_paths(policy, source, *({"failure": value} for value in failures), error=error)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     pattern=st.sampled_from(
         [
@@ -396,15 +418,19 @@ match value:
     case {pattern}{guard}: ignore = print
 ignore(Exception)
 """
-    findings = policy.inspect_source(source, "reef/example.py")
-    can_skip = guarded or pattern in {"0 as matched", "0 | 1"}
-    assert [finding.line for finding in findings if finding.rule == "broad-except"] == ([4] if can_skip else [])
+    paths = ({"enabled": enabled, "value": value} for value in (0, 1, 2) for enabled in (False, True))
+    check_suppression_paths(policy, source, *paths)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     binding=st.sampled_from(["local", "import", "global", "nonlocal"]),
-    branch=st.sampled_from(["try: ignore = print\nexcept OSError: pass", "while enabled: ignore = print"]),
+    branch=st.sampled_from(
+        [
+            "try:\n    if enabled: raise OSError\n    ignore = print\nexcept OSError: pass",
+            "while enabled:\n    ignore = print\n    break",
+        ]
+    ),
     error=st.sampled_from(["Exception", "BaseException", "ValueError"]),
 )
 def test_optional_assignment_cannot_restore_a_shadowed_outer_import(policy, binding, branch, error):
@@ -417,16 +443,16 @@ def outer():
     def run(enabled):
         {declaration[binding]}
 {body}
-        ignore({error})
+        try: ignore({error})
+        except UnboundLocalError: pass
+    run(enabled)
+outer()
+ignore({error})
 """
-    findings = policy.inspect_source(source, "reef/example.py")
-    expected = binding != "local" and error != "ValueError"
-    assert [finding.subject for finding in findings if finding.rule == "broad-except"] == (
-        [f"ignore({error})"] if expected else []
-    )
+    check_suppression_paths(policy, source, {"enabled": False}, {"enabled": True}, error=error)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     module_import=st.booleans(),
     lookup=st.sampled_from(["class-global", "class-local", "class-free", "function-global", "function-free"]),
@@ -438,6 +464,7 @@ def test_nested_names_use_the_module_only_for_global_or_class_local_lookup(polic
     header = "class Holder:" if lookup.startswith("class") else "def inner():"
     declaration = "global ignore" if lookup.endswith("global") else "pass"
     assignment = "ignore = print" if lookup == "class-local" else "pass"
+    invoke = "inner()" if lookup.startswith("function") else "pass"
     source = f"""{module}
 def outer():
     {outer}
@@ -445,56 +472,21 @@ def outer():
         {declaration}
         value = ignore(Exception)
         {assignment}
-"""
-    findings = policy.inspect_source(source, "reef/example.py")
-    uses_module = not lookup.endswith("free")
-    assert [finding.line for finding in findings if finding.rule == "broad-except"] == (
-        [6] if uses_module == module_import else []
-    )
-
-
-@pytest.mark.unit
-@given(target=st.sampled_from(["error", "ignore"]), star=st.booleans())
-def test_only_the_exception_target_is_cleared_when_the_handler_exits(policy, target, star):
-    keyword = "except*" if star else "except"
-    source = f"""ignore = print
-try: run()
-{keyword} OSError as {target}:
-    from contextlib import suppress as ignore
+        ignore(Exception)
+    {invoke}
     ignore(Exception)
-else: ignore = print
-ignore(Exception)
+outer()
 """
-    findings = policy.inspect_source(source, "reef/example.py")
-    assert [finding.line for finding in findings if finding.rule == "broad-except"] == (
-        [5] if target == "ignore" else [5, 7]
-    )
+    check_suppression_paths(policy, source)
 
 
-@pytest.mark.unit
-@given(alias=st.sampled_from(["ignore", "__ignore"]), module_import=st.booleans())
-def test_method_parameters_shadow_both_import_forms_before_name_mangling(policy, alias, module_import):
-    statement = f"from contextlib import suppress as {alias}"
-    if module_import:
-        statement = f"import contextlib as {alias}"
-    call = f"{alias}.suppress" if module_import else alias
-    source = f"""{statement}
-class Holder:
-    def run(self, {alias}):
-        {call}(Exception)
-"""
-    assert not [
-        finding for finding in policy.inspect_source(source, "reef/example.py") if finding.rule == "broad-except"
-    ]
-
-
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     module_import=st.booleans(),
     body=st.sampled_from(
         [
             "global ignore",
-            "ignore = print\ntry: run()\nexcept OSError as ignore: pass",
+            "ignore = print\ntry: raise OSError\nexcept OSError as ignore: pass",
             "ignore = print\ndel ignore",
         ]
     ),
@@ -511,40 +503,41 @@ def outer():
     class Holder:
 {suite}
         ignore(Exception)
+        values = [ignore(Exception) for x in (1,)]
+    ignore(Exception)
+outer()
 """
-    findings = policy.inspect_source(source, "reef/example.py")
-    assert [finding.subject for finding in findings if finding.rule == "broad-except"] == (
-        ["ignore(Exception)"] if module_import else []
-    )
+    check_suppression_paths(policy, source)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     declaration=st.sampled_from(["global ignore", "nonlocal ignore", "pass"]),
     update=st.sampled_from(["from contextlib import suppress as ignore", "ignore = print", "del ignore"]),
 )
 def test_class_writes_belong_to_the_declared_namespace(policy, declaration, update):
+    # The class attribute has to exist before Python can delete it.
+    prior = "ignore = print" if declaration == "pass" and update == "del ignore" else "pass"
     source = f"""from contextlib import suppress as ignore
 def outer():
     ignore = print
     class Holder:
         {declaration}
+        {prior}
         {update}
-        item = ignore(Exception)
+        try: item = ignore(Exception)
+        except NameError: pass
         values = [ignore(Exception) for x in (1,)]
         class Inner:
             value = ignore(Exception)
     ignore(Exception)
+try: outer()
+except NameError as error: assert error.name == "ignore"
 """
-    imported = update.startswith("from ")
-    direct = imported or (declaration == "pass" and update == "del ignore")
-    captured = imported and declaration == "nonlocal ignore"
-    expected = ([7] if direct else []) + ([8, 10, 11] if captured else [])
-    findings = policy.inspect_source(source, "reef/example.py")
-    assert [finding.line for finding in findings if finding.rule == "broad-except"] == expected
+    check_suppression_paths(policy, source)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(declaration=st.sampled_from(["global ignore", "pass"]), imported=st.booleans())
 def test_a_class_global_write_reaches_nested_and_subsequent_module_reads(policy, declaration, imported):
     before, after = "ignore = print", "from contextlib import suppress as ignore"
@@ -554,32 +547,41 @@ def test_a_class_global_write_reaches_nested_and_subsequent_module_reads(policy,
 class Outer:
     {declaration}
     {after}
+    ignore(Exception)
     items = [ignore(Exception) for x in (1,)]
+    class Inner:
+        ignore(Exception)
 ignore(Exception)
 """
-    expected = imported if declaration == "global ignore" else not imported
-    findings = policy.inspect_source(source, "reef/example.py")
-    assert [finding.line for finding in findings if finding.rule == "broad-except"] == ([5, 6] if expected else [])
+    check_suppression_paths(policy, source)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @given(
     holder=st.sampled_from(["Holder", "_Holder", "__Nested", "___"]),
+    alias=st.sampled_from(["ignore", "__ignore"]),
     module_import=st.booleans(),
     qualified=st.booleans(),
+    package=st.booleans(),
 )
-def test_private_class_bindings_do_not_change_unrelated_module_aliases(policy, holder, module_import, qualified):
-    private = "__ignore"
+def test_private_class_bindings_do_not_change_unrelated_module_aliases(
+    policy, holder, alias, module_import, qualified, package
+):
     prefix = holder.lstrip("_")
-    compiled = f"_{prefix}{private}" if prefix else private
-    imported, shadow = f"from contextlib import suppress as {private}", f"from builtins import print as {private}"
-    if not module_import:
-        imported, shadow = shadow, imported
-    source = f"""{imported}
+    compiled = f"_{prefix}{alias}" if prefix and alias.startswith("__") else alias
+    imported = f"import contextlib as {alias}" if package else f"from contextlib import suppress as {alias}"
+    shadow = f"{alias} = callback" if package else f"from builtins import print as {alias}"
+    module, body = (imported, shadow) if module_import else (shadow, imported)
+    suffix = ".suppress" if package else ""
+    call = (compiled if qualified else alias) + suffix
+    source = f"""{module}
 class {holder}:
-    {shadow}
-    value = {compiled if qualified else private}(Exception)
-{private}(Exception)
+    {body}
+    value = {call}(Exception)
+    def run(self, {alias}):
+        {call}(Exception)
+{holder}().run(callback)
+{alias}{suffix}(Exception)
 """
-    findings = policy.inspect_source(source, "reef/example.py")
-    assert [finding.line for finding in findings if finding.rule == "broad-except"] == ([5] if module_import else [4])
+    callback = SimpleNamespace(suppress=print) if package else print
+    check_suppression_paths(policy, source, {"callback": callback}, callees=(call, alias + suffix))
