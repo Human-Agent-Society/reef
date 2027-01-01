@@ -25,17 +25,19 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.control.trainers.memory_store import memory_data_store
-from reef.control.trainers.request_job_data import WrittenRequest
+from reef.control.trainers.request_job_data import DraftCheck, WrittenRequest
 from reef.control.trainers.training_slot import TrainingSlot
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.core.values import deep_merge
 from reef.core.work.jobs import request_job_id
+from reef.protocol.samples import SampleKind
 from reef.protocol.training.job_data import JobOutcome
+from reef.protocol.training.modalities import MODALITIES
 from reef.storage.data.store import DataStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.samples import consumed_sample_id
-from reef.train.component import TrainingComponent
+from reef.train.component import JobDraft, TrainingComponent
 from reef.train.types.results import TrainingCommit
 
 #: The key of a checkpoint commit's metrics that the job loop writes itself.
@@ -313,7 +315,7 @@ class JobLoop:
         state: JobLoopState,
         request: TrainingRequest,
         parameters: Mapping[str, Any],
-        write: Callable[[TrainingRequest], WrittenRequest],
+        write: Callable[[TrainingRequest, DraftCheck], WrittenRequest],
         *,
         start: str | None = None,
         train_from: str | None = None,
@@ -335,7 +337,10 @@ class JobLoop:
         gives now. When it has a row for each sample that the request names, the commit consumes all of them, and the
         loop needs no data. Otherwise only the data tells which samples it trains.
 
-        ``write`` gives the job's data directory (``RequestJobData.write``), and its errors propagate. The loop calls it
+        ``write`` gives the job's data directory (``RequestJobData.write``), and its errors propagate. Before it writes,
+        it asks the check that it gets with the kind of the samples: the component checks the job without its data
+        (``TrainingComponent.check_draft``) and names the modalities that the job trains on. An accepted job passed
+        its checks before, so its draft is not checked again. The loop calls it
         for a job that it submits, and for an accepted job without some sample of the request. Such a job must have the
         rows of that directory, or the call raises ``ValueError``.
 
@@ -358,7 +363,15 @@ class JobLoop:
         if accepted is not None and accepted.sample_count == request.trained_count:
             sample_ids = request.samples
         else:
-            written = write(request)
+
+            def check_draft(kind: SampleKind) -> frozenset[str]:
+                if accepted is not None:
+                    return MODALITIES
+                return self.component.check_draft(
+                    JobDraft(job_id, self.scenario, self.trained_parameters(kind, parameters), kind)
+                )
+
+            written = write(request, check_draft)
             sample_ids = written.sample_ids
             if accepted is not None and accepted.data["key"] != written.directory.key:
                 raise ValueError(
@@ -368,16 +381,13 @@ class JobLoop:
         # A scenario starts to train, and binds the training, with its first job.
         self.bind_training()
         if accepted is None:
-            # The component's own defaults go under the job's parameters here, after the ID. Data with no sample, such
-            # as a harness step, has no kind and takes none.
-            kind = written.directory.kind
             self.component.submit(
                 TrainingJob(
                     job_id,
                     backend,
                     start,
                     written.directory,
-                    parameters if kind is None else deep_merge(self.component.facts.job_defaults(kind), parameters),
+                    self.trained_parameters(written.directory.kind, parameters),
                     scenario=self.scenario,
                     request_id=request.id,
                     component=self.scenario_component,
@@ -397,6 +407,11 @@ class JobLoop:
             TrainingCommit(state=submitted.to_dict(), metrics={"training_job": event}, training_job_id=job_id),
             frozenset({request.id, *map(consumed_sample_id, sample_ids)}),
         )
+
+    def trained_parameters(self, kind: SampleKind | None, parameters: Mapping[str, Any]) -> Mapping[str, Any]:
+        """``parameters`` over the component's own defaults for samples of ``kind``. Data with no sample, such as a
+        harness step, has no kind and takes none."""
+        return parameters if kind is None else deep_merge(self.component.facts.job_defaults(kind), parameters)
 
     def job_status(self, job_id: str) -> JobStatus:
         """The component's status of ``job_id``; a job the component does not know has failed."""

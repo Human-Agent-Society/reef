@@ -471,6 +471,13 @@ the job's data, so use this list to show a request that waits.
    ``created_at`` : string
        When Reef stored it, ISO 8601 UTC.
 
+   ``data_progress`` : object or null
+       How far Reef wrote the data of the request's job: ``written_samples`` of ``sample_count`` distinct samples, at
+       the ISO 8601 UTC time ``updated_at``. Null before the write starts, and without samples. The write starts after
+       the training service accepted the parameters, and no GPU is allocated while it runs. Reef reports the start, a
+       new count at most every ten seconds, and the last sample. Then the two counts are equal, and Reef stores the
+       data and has the training service check the job. The last value stays, also when the request fails.
+
 **Errors:**
 
 .. container:: errors
@@ -491,7 +498,9 @@ the job's data, so use this list to show a request that waits.
       {"scenario": "coding", "requests": [
         {"id": "change-001", "text": "Train on the solved tickets", "sample_count": 128,
          "sources": [{"kind": "set", "name": "tickets", "count": 128}], "train_from": null,
-         "created_at": "2025-12-29T09:19:58+00:00", "state": "queued", "error": null}]}
+         "created_at": "2025-12-29T09:19:58+00:00", "state": "queued", "error": null,
+         "data_progress": {"written_samples": 64, "sample_count": 128,
+                           "updated_at": "2025-12-29T09:20:08+00:00"}}]}
 
 Cancel a job
 ------------

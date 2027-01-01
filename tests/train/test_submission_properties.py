@@ -39,6 +39,7 @@ def test_lost_replies_freeze_the_accepted_payload_across_restarts(count, retries
     with closing(memory_coordination()) as coordination:
         view = JobQueueComponent(LocalFacts(), coordination.work_queue)
         view.require_checked = Mock()
+        view.check_draft = Mock(return_value=frozenset({"text"}))
         submit = view.submit
 
         def lose_reply(job):
@@ -65,6 +66,7 @@ def test_lost_replies_freeze_the_accepted_payload_across_restarts(count, retries
                 assert item.id == job_id and item.payload == original.payload
                 written.assert_not_called()
         view.require_checked.assert_called_once()
+        view.check_draft.assert_called_once()
 
 
 # Fixes: 5ab30d088

@@ -22,7 +22,7 @@ from reef.control.workers.serving import ServingWorker
 from reef.core.http.data import task_response
 from reef.core.training_request import TrainingRequest
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
-from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
+from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE, DataProgress, request_data_progress
 from reef.data.client import RemoteWorkQueue
 from reef.data.serving_client import RemoteServingRequests
 from reef.data.transport import QueueTransportResources, configure_queue_transport, data_queue_settings
@@ -33,7 +33,7 @@ from reef.protocol.base import ReefError
 from reef.protocol.training.job_data import JobData
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.data.training_job import TrainingJob
-from reef.train.component import JobCheckPendingError
+from reef.train.component import JobCheckPendingError, JobDraft
 from reef.train.service.job_queue import JobQueueComponent
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from tests.support.coordination import memory_coordination
@@ -364,6 +364,20 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
                     assert checked == [{"model": "test/model"}]
                     (answer,) = data.coordination.work_queue.items(CHECKS_QUEUE)
                     assert answer.state == "finished" and answer.attempt_count == 1
+                    # Control reports the progress of the data and asks about a draft through the Data Service too.
+                    progress = DataProgress(1, 2, 1000.0)
+                    await asyncio.to_thread(requests_of_demo.report_data, "queued", progress)
+                    stored = data.coordination.work_queue.read(TRAINING_REQUESTS_QUEUE, "queued")
+                    assert stored is not None and request_data_progress(stored) == progress
+                    draft = JobDraft("assembled-job", "demo", {}, "trajectory")
+                    deadline = asyncio.get_running_loop().time() + 15
+                    modalities = None
+                    while modalities is None:
+                        assert asyncio.get_running_loop().time() < deadline, "Training did not check Control's draft"
+                        with suppress(JobCheckPendingError):
+                            modalities = await asyncio.to_thread(producer.check_draft, draft)
+                        await asyncio.sleep(0.02)
+                    assert modalities == component.facts.modalities
                     assert not control.coordination.work_queue.lock_queue.items(CHECKS_QUEUE)
                     job = TrainingJob(
                         "assembled-job",

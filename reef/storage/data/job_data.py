@@ -375,6 +375,11 @@ class SampleBatches(ABC):
     ``read_repeats(index)`` returns the number of times that the job trains each of them, in the same order, or None
     when it trains each once. Reads of different batches can run at once, each in its own thread.
 
+    ``check_modalities(index, modalities)`` gets the modalities of each sample of the batch ``index``, in order, after
+    its read and before any of its lines is written. It raises ``ValueError`` for a batch that the job cannot train,
+    which stops the write. ``batch_written(index)`` follows the write of the lines of the batch ``index``: the writer
+    calls it in its caller's thread, for one batch after the other. The defaults accept each batch and do nothing.
+
     Purpose: control's trainer makes it from the samples of a request (``RequestBatches``), and
     ``write_job_data_batches`` reads each batch once.
     """
@@ -389,6 +394,12 @@ class SampleBatches(ABC):
     def read_repeats(self, index: int) -> Sequence[int] | None:
         return None
 
+    def check_modalities(self, index: int, modalities: Sequence[frozenset[str]]) -> None:
+        return
+
+    def batch_written(self, index: int) -> None:
+        return
+
 
 def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int) -> WrittenJobData:
     """Write the samples of ``batches``, in job order, as a job data directory at ``directory``, which must not exist.
@@ -400,7 +411,7 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
 
     The function writes a sibling temporary directory and renames it, so a reader never sees part of a directory.
     ``ValueError`` for a ``workers`` that is not a positive int, for rows of both kinds of samples, and for a task
-    whose directory the task file store does not keep. The first error stops each batch that has not started its
+    whose directory the task file store does not keep; also what ``SampleBatches.check_modalities`` raises. The first error stops each batch that has not started its
     read, and the function raises the error of the first batch that failed, after every thread ended, and writes no
     directory.
     """
@@ -418,16 +429,19 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
     modalities = TEXT_ONLY
     failed = False
 
-    def write(index: int, lines_file: IO[bytes]) -> None:
+    def write(index: int, lines_file: IO[bytes]) -> bool:
+        # Whether the lines of the batch are written: another batch's error stops this one.
         nonlocal next_index, line_count, sample_count, kind, modalities, failed
         try:
             if failed:
-                return
+                return False
             lines: list[tuple[bytes, bytes]] = []
             kinds: set[SampleKind] = set()
             samples = batches.read_batch(index)
             repeats = batches.read_repeats(index) or (1,) * len(samples)
-            batch_modalities = TEXT_ONLY.union(*(sample_modalities(sample) for sample in samples))
+            row_modalities = [sample_modalities(sample) for sample in samples]
+            batches.check_modalities(index, row_modalities)
+            batch_modalities = TEXT_ONLY.union(*row_modalities)
             for row in (JobRow(sample, repeat) for sample, repeat in zip(samples, repeats, strict=True)):
                 kinds.add("task" if isinstance(row.sample, TaskSample) else "trajectory")
                 entry = sample_line(row.sample)
@@ -437,7 +451,7 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
             with turn:
                 turn.wait_for(lambda: failed or next_index == index)
                 if failed:
-                    return
+                    return False
                 if kind is not None:
                     kinds.add(kind)
                 if len(kinds) > 1:
@@ -452,6 +466,7 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
                 kind = next(iter(kinds), kind)
                 next_index += 1
                 turn.notify_all()
+            return True
         except BaseException:
             with turn:
                 failed = True
@@ -459,12 +474,22 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
             raise
 
     try:
-        with (staged / SAMPLES_FILE).open("wb") as lines_file:
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="job-data") as writers:
-                # The pool starts the batches in order, so the batch whose turn it is has always started.
-                writes = [writers.submit(write, index, lines_file) for index in range(batches.batch_count)]
-            for written_batch in writes:
-                written_batch.result()
+        with (
+            (staged / SAMPLES_FILE).open("wb") as lines_file,
+            ThreadPoolExecutor(max_workers=workers, thread_name_prefix="job-data") as writers,
+        ):
+            # The pool starts the batches in order, so the batch whose turn it is has always started.
+            writes = [writers.submit(write, index, lines_file) for index in range(batches.batch_count)]
+            try:
+                for index, written_batch in enumerate(writes):
+                    if written_batch.result():
+                        batches.batch_written(index)
+            except BaseException:
+                # An error of ``batch_written`` is no error of a batch, so the threads do not know of it yet.
+                with turn:
+                    failed = True
+                    turn.notify_all()
+                raise
         written = WrittenJobData(
             digest.hexdigest(),
             sample_count,

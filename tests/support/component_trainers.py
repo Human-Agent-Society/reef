@@ -10,6 +10,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -111,6 +113,12 @@ def checked_commit(
         time.sleep(0.01)
 
 
+def accept_drafts(patch: pytest.MonkeyPatch) -> None:
+    """Accept each draft of a job at once (``JobQueueComponent.check_draft``), so that a trainer writes the data of its
+    request in the first cycle: for a test of the write, or of the check of the whole job."""
+    patch.setattr(JobQueueComponent, "check_draft", lambda queued, draft: queued.facts.modalities)
+
+
 def wait_for_job_check(scenario: Scenario, component: str | None = None, *, seconds: float = 10.0) -> None:
     """Ask the training service to check the next job of ``component``'s trainer, and wait for its answer: the
     trainer's next cycle then submits the job. ``AssertionError`` when no answer comes within ``seconds``."""
@@ -123,6 +131,10 @@ def wait_for_job_check(scenario: Scenario, component: str | None = None, *, seco
     prefix = f"job:{trainer.job_loop_required().job_id(request)}:"
 
     def answered() -> bool:
+        # The first answers are about the draft of the job, before its data is written. The cycle after them asks for
+        # the check of the job itself, whose answer stays unread here.
+        if not any(item.id.startswith(prefix) for item in queued.queue.items(CHECKS_QUEUE)):
+            assert scenario.next_commit(component) is None and trainer.job_check_waits
         checks = [item for item in queued.queue.items(CHECKS_QUEUE) if item.id.startswith(prefix)]
         return bool(checks) and all(item.final for item in checks)
 

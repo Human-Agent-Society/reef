@@ -10,7 +10,7 @@ from threading import Event
 from typing import Any
 
 from reef.control.trainers.job_loop import JobCommit, JobLoop, JobLoopState
-from reef.control.trainers.request_job_data import WrittenRequest
+from reef.control.trainers.request_job_data import DraftCheck, WrittenRequest
 from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import Sample, TaskFiles, TaskSample
 from reef.protocol.training.job_data import JobData
@@ -86,7 +86,9 @@ def submit_data(
     request = data.request
     assert isinstance(request, TrainingRequest)
 
-    def write(asked: TrainingRequest) -> WrittenRequest:
+    def write(asked: TrainingRequest, check: DraftCheck) -> WrittenRequest:
+        if data.sample_kind is not None:
+            check(data.sample_kind)
         return WrittenRequest(asked, asked.samples, (), loop.data_store.job_directories.write(data))
 
     return loop.submit(state, request, parameters, write, **named)

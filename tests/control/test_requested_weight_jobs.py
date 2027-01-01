@@ -60,7 +60,7 @@ from reef.train.component import SnapshotStart
 from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, scenario_requests
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.types.results import TrainingCommit
-from tests.support.component_trainers import checked_commit, stop_workers, wait_for_job_check
+from tests.support.component_trainers import accept_drafts, checked_commit, stop_workers, wait_for_job_check
 from tests.support.harbor_tasks import task_for
 from tests.support.polling import became_true
 from tests.support.request_training import (
@@ -424,6 +424,7 @@ def test_a_late_checkpoint_branches_without_reparenting_or_reactivating_newer_st
 def test_idle_polls_and_repeated_store_faults_preserve_the_consumed_prefix_across_reload(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    accept_drafts(monkeypatch)
     training = HeldJobs(tmp_path / "checkpoints")
     dispatcher = deployment.open(training)
     scenario = loaded(dispatcher)
@@ -477,6 +478,7 @@ def unavailable(*args: object, **kwargs: object) -> None:
 def test_waiting_and_unreachable_checks_release_reservations_and_only_the_new_start_runs(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    accept_drafts(monkeypatch)
     training = StubTrainingComponent(tmp_path / "checkpoints")
     dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
     scenario = loaded(dispatcher)
@@ -640,6 +642,7 @@ def test_deletion_between_submit_and_commit_never_publishes_a_checkpoint(
 def test_writes_allow_status_and_new_requests_and_deletion_cancels_only_unfinished_work(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    accept_drafts(monkeypatch)
     training = HeldJobs(tmp_path / "checkpoints")
     dispatcher = deployment.open(training)
     scenario = loaded(dispatcher)
@@ -680,10 +683,10 @@ def test_writes_allow_status_and_new_requests_and_deletion_cancels_only_unfinish
         marked.set()
         return archived
 
-    def hold_checked_request(self, request):
+    def hold_checked_request(self, request, *args, **named):
         writing.set()
         assert release.wait(20)
-        return write(self, request)
+        return write(self, request, *args, **named)
 
     monkeypatch.setattr(registry, "archive_registration", archive_and_tell)
     monkeypatch.setattr(RequestJobData, "write", hold_checked_request)
@@ -782,6 +785,7 @@ def expire_submission(workers: LocalTrainingWorkers, request: str) -> None:
 def test_reaching_a_check_resets_the_retry_window_after_transient_store_errors(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    accept_drafts(monkeypatch)
     training = HeldJobs(tmp_path / "checkpoints")
     dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
     scenario = loaded(dispatcher)
@@ -830,6 +834,7 @@ def test_reaching_a_check_resets_the_retry_window_after_transient_store_errors(
 def test_expired_write_and_refused_snapshot_fail_once_without_blocking_the_next_request(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    accept_drafts(monkeypatch)
     training = HeldJobs(tmp_path / "checkpoints")
     dispatcher = deployment.open(training)
     scenario = loaded(dispatcher)
@@ -1094,6 +1099,7 @@ def test_only_bad_requests_are_skipped_in_order_across_mixed_restart_points(
         closing(Deployment(Path(directory))) as deployment,
         pytest.MonkeyPatch.context() as patch,
     ):
+        accept_drafts(patch)
         training = HeldJobs(Path(directory) / "checkpoints")
 
         def start():
@@ -1141,6 +1147,7 @@ def test_only_bad_requests_are_skipped_in_order_across_mixed_restart_points(
 def test_repeated_changes_during_read_never_train_an_inconsistent_group_or_task(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    accept_drafts(monkeypatch)
     training = HeldJobs(tmp_path / "checkpoints")
     dispatcher = deployment.open(training)
     loaded(dispatcher)
@@ -1204,9 +1211,9 @@ def test_missing_sample_identity_cancels_a_partial_submission_before_the_next_re
         lost = lose_submission_answers(dispatcher, patch)
         write = RequestJobData.write
 
-        def write_subset(self: RequestJobData, asked: TrainingRequest) -> WrittenRequest:
+        def write_subset(self: RequestJobData, asked: TrainingRequest, *args: Any, **named: Any) -> WrittenRequest:
             subset = names[1:] if from_end else names[:-1]
-            return write(self, replace(asked, samples=subset, sources=(), selection_digest=None))
+            return write(self, replace(asked, samples=subset, sources=(), selection_digest=None), *args, **named)
 
         with deployment.checking(dispatcher, training), patch.context() as temporarily:
             temporarily.setattr(RequestJobData, "write", write_subset)

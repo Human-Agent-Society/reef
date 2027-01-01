@@ -7,7 +7,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import replace
 from itertools import permutations
 from pathlib import Path
@@ -60,7 +60,8 @@ from reef.execution.workers import ItemDeferredError, ItemFailedError
 from reef.observability.base import ExperimentTracker, TrainingExperimentContext, TrainingExperimentEvent
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
-from reef.storage.coordination.work_queue import WorkLeaseLostError
+from reef.protocol.training.modalities import TEXT_AND_IMAGES, TEXT_ONLY
+from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkRefusedError
 from reef.storage.data import store as data_module
 from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
@@ -68,7 +69,13 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
-from reef.train.component import JobCheckPendingError, RecoverableTrainingComponent, ScenarioRoot, SnapshotStart
+from reef.train.component import (
+    JobCheckPendingError,
+    JobDraft,
+    RecoverableTrainingComponent,
+    ScenarioRoot,
+    SnapshotStart,
+)
 from reef.train.local_jobs import LocalJobComponent
 from reef.train.service.job_queue import (
     SCENARIO_DELETED_ERROR,
@@ -119,6 +126,11 @@ class StepComponent(LocalJobComponent):
 
     def import_start(self, artifact_dir: Path) -> str:
         return str(artifact_dir)
+
+    def check_draft(self, draft: JobDraft) -> frozenset[str]:
+        if draft.parameters.get("invalid"):
+            raise ValueError("this component cannot train the draft")
+        return TEXT_ONLY
 
     def check_job(self, job: TrainingJob) -> None:
         self.checked.append(job.job_id)
@@ -395,6 +407,36 @@ def test_a_failed_check_can_be_retried_and_only_admitted_jobs_report_execution_m
     assert "boom" in failed.error and failed.metrics == {"reached": "start"}
 
     assert [row["id"] for row in scenario_jobs(queue, "s")] == ["boom"]
+
+
+@pytest.mark.integration
+def test_the_training_service_answers_a_draft_and_an_older_queue_leaves_it_to_the_job_check(worked, monkeypatch):
+    queue, component, _worker = worked
+    facts = StepFacts()
+    monkeypatch.setattr(facts, "modalities", TEXT_AND_IMAGES, raising=False)
+    view = JobQueueComponent(facts, queue)
+
+    def answer(draft: JobDraft) -> frozenset[str]:
+        with pytest.raises(JobCheckPendingError):
+            view.check_draft(draft)
+        deadline = time.monotonic() + WAIT_SECONDS
+        while time.monotonic() < deadline:
+            with suppress(JobCheckPendingError):
+                return view.check_draft(draft)
+            time.sleep(0.02)
+        raise AssertionError("the training service never answered the draft")
+
+    draft = JobDraft("drafted", "s", {"lr": 1}, "trajectory")
+    assert answer(draft) == TEXT_ONLY, "what the component answers, not what the backend's facts state"
+    with pytest.raises(ValueError, match=r"^this component cannot train the draft$"):
+        answer(replace(draft, parameters={"invalid": True}))
+    assert component.checked == [] and not queue.items(JOBS_QUEUE)
+
+    def refuse(work: NewWork) -> None:
+        raise WorkRefusedError("a training check is of a job, of an artifact or an archive, not 'draft'")
+
+    monkeypatch.setattr(queue, "append", refuse)
+    assert view.check_draft(replace(draft, job_id="other")) == TEXT_AND_IMAGES
 
 
 @pytest.mark.integration
