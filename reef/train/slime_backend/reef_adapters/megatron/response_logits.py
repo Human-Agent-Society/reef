@@ -13,6 +13,9 @@ the rows that predict response tokens:
   ``batch["total_lengths"]`` intact for reductions and passing the compact row counts to Slime's loss helpers
   through ``ACTIVE_COMPACT_CP``.
 
+During training with standard SFT and policy losses, zero-mask targets can be dropped as well.
+The packed transformer input is unchanged. Only the head and loss see a shorter sequence.
+
 It disables itself for MTP, all-gather context parallelism, deferred embedding weight gradients, combined 1F1B
 schedule plans, critic value heads, Transformer Engine LM head classes, and sequence-parallel heads that skip
 input-gradient reduction.
@@ -26,6 +29,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 
@@ -236,6 +240,149 @@ def select_response_rows_zigzag_cp(
     return row_indices, tuple(counts)
 
 
+# The per-token columns of the pinned Slime train_one_step. Each entry is already sliced to this CP rank.
+RESPONSE_COLUMNS = (
+    "advantages",
+    "returns",
+    "values",
+    "log_probs",
+    "ref_log_probs",
+    "rollout_log_probs",
+    "teacher_log_probs",
+    "opd_reverse_kl",
+)
+
+
+def trained_rows_enabled(args: object, batch: Mapping[str, object], keys: Sequence[str]) -> bool:
+    """Only Slime's training losses that weight every per-token term and metric by its mask.
+
+    The forward-only pass never requests rollout_mask_sums. It needs every response row for later steps.
+    OPSM counts even masked rows. Unknown losses, reducers, debug snapshots and top-p replay need the
+    original positions, as do callbacks that process additional per-token columns.
+    """
+    return (
+        "rollout_mask_sums" in keys
+        and not STATE.forward_only_depth
+        and getattr(args, "loss_type", None) in ("policy_loss", "sft_loss")
+        and not any(
+            getattr(args, name, None)
+            for name in (
+                "use_opsm",
+                "save_debug_train_data",
+                "custom_tis_function_path",
+                "custom_pg_loss_reducer_function_path",
+                "custom_pg_loss_function_path",
+                "skip_response_tokens",
+                "use_score_centering",
+                "score_centering",
+                "reef_external_batch_keys",
+            )
+        )
+        and batch.get("rollout_top_p_token_ids") is None
+        and batch.get("rollout_top_p_token_offsets") is None
+    )
+
+
+def trained_positions(mask: torch.Tensor, prompt: int, cp_size: int) -> tuple[int, torch.Tensor]:
+    """Return a shortened prompt length and the response positions kept for the loss.
+
+    Each predictor at position i targets token i+1. A zigzag rank owns two equal chunks of predictors.
+    Remove the same number of unused rows from every chunk, preserving both the ownership of each
+    target and the final row of the sequence. Uneven masks can therefore leave some zero-weight rows.
+    """
+    active = mask != 0
+    if cp_size == 1:
+        return 1, active
+    chunks = 2 * cp_size
+    total = prompt + mask.numel()
+    width = (total + chunks - 1) // chunks
+    # Include the unused prompt, exclude the final row and padding. Dropping d rows per chunk makes
+    # ceil((total - chunks*d) / chunks) = width - d, including when total needed padding.
+    unused = torch.nn.functional.pad(~active, (prompt - 1, 1 + chunks * width - total))
+    unused[: prompt - 1] = True
+    by_chunk = unused.view(chunks, width)
+    drop = by_chunk.sum(dim=1).min()
+    removed = (by_chunk & (by_chunk.cumsum(dim=1) <= drop)).flatten()
+    return prompt - int(removed[: prompt - 1].sum()), ~removed[prompt - 1 : total - 1]
+
+
+def select_trained_rows(
+    batch: dict[str, Any], packed_length: int, device: torch.device, cp_size: int
+) -> tuple[torch.Tensor, tuple[tuple[int, int], ...] | None] | None:
+    """Build a loss-only view, leaving packed tokens and attention metadata untouched.
+
+    Targets and their predicting hidden rows must use the same indices. Mask sums are invariant under
+    deletion of zeros, so Slime's original per-rollout denominators are still correct. Fall back to the
+    ordinary response view if a column has a different layout or no masked target can be omitted.
+    """
+    masks = batch.get("loss_masks")
+    lengths, responses, tokens = batch["total_lengths"], batch["response_lengths"], batch["unconcat_tokens"]
+    if not masks or not (len(masks) == len(lengths) == len(responses) == len(tokens)):
+        return None
+    if torch.cat(masks).all():
+        return None
+    columns: dict[str, list[torch.Tensor]] = {key: [] for key in RESPONSE_COLUMNS if batch.get(key)}
+    new_masks: list[torch.Tensor] = []
+    new_tokens: list[torch.Tensor] = []
+    rows: list[torch.Tensor] = []
+    counts: list[tuple[int, int]] = []
+    base = 0
+    for index, (mask, total, response, sequence) in enumerate(zip(masks, lengths, responses, tokens, strict=True)):
+        prompt = total - response
+        if prompt < 1 or sequence.size(0) < total or mask.shape != (response,):
+            return None
+        new_prompt, keep = trained_positions(mask, prompt, cp_size)
+        targets = keep.nonzero().flatten()
+        new_masks.append(mask.index_select(0, targets))
+        new_tokens.append(
+            torch.cat(
+                (
+                    sequence[prompt - new_prompt : prompt],
+                    sequence[prompt:total].index_select(0, targets.to(sequence.device)),
+                )
+            )
+        )
+        if cp_size == 1:
+            rows.extend((base + prompt - 1 + targets, targets.new_tensor([base + total - 1])))
+            local, local_length = targets, response
+            base += total
+        else:
+            from slime.backends.megatron_utils.cp_utils import get_logits_and_tokens_offset_with_cp
+
+            width, chunks, _, offsets = get_logits_and_tokens_offset_with_cp(total, response)
+            local_length = 0
+            pieces: list[torch.Tensor] = []
+            for half, ((begin, _), (start, end)) in enumerate(zip(chunks, offsets, strict=True)):
+                positions = keep[start - prompt : end - prompt].nonzero().flatten()
+                pieces.append(positions + local_length)
+                local_length += end - start
+                rows.append(positions + base + half * width + start - begin - 1)
+            counts.append((pieces[0].numel(), pieces[1].numel()))
+            local = torch.cat(pieces)
+            base += 2 * width
+        for name, values in columns.items():
+            if len(batch[name]) != len(masks):
+                return None
+            column = batch[name][index]
+            if not isinstance(column, torch.Tensor) or column.dim() == 0 or column.size(0) != local_length:
+                return None
+            values.append(column.index_select(0, local.to(column.device)))
+    new_responses = [mask.numel() for mask in new_masks]
+    if base > packed_length or new_responses == list(responses):
+        return None
+    selected = torch.cat(rows).to(device=device)
+    if selected.numel() == 0:
+        selected = torch.zeros(1, dtype=torch.long, device=device)
+    batch.update(
+        columns,
+        loss_masks=new_masks,
+        unconcat_tokens=new_tokens,
+        response_lengths=new_responses,
+        total_lengths=[seq.numel() for seq in new_tokens],
+    )
+    return selected, tuple(counts) if counts else None
+
+
 def install_response_only_logits(model: object, args: object) -> int:
     """Wrap ``output_layer.forward`` on eligible actor model chunks and return how many heads were wrapped."""
     if not isinstance(model, (list, tuple)):
@@ -319,6 +466,13 @@ def install_get_batch_hook(model: object, args: object) -> None:
         from megatron.core import mpu
 
         cp_size = mpu.get_context_parallel_world_size()
+        if trained_rows_enabled(args, batch, keys):
+            trained = select_trained_rows(batch, tokens.size(1), tokens.device, cp_size)
+            if trained is not None:
+                STATE.pending = trained
+                if trained[1] is not None:
+                    batch[COMPACT_CP_KEY] = trained[1]
+                return batch
         if cp_size == 1:
             selection = select_response_rows_cp1(
                 total_lengths, response_lengths, unconcat_tokens, tokens.size(1), tokens.device
