@@ -11,10 +11,6 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.job_data import job_data_ref
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
-from tests.support.serving import serve_payload
 
 from reef.artifact.artifact import Artifact
 from reef.config.settings import ServiceSettings
@@ -40,6 +36,10 @@ from reef.storage.data.training_job import TrainingJob
 from reef.train.component import JobCheckPendingError
 from reef.train.service.job_queue import JobQueueComponent
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
+from tests.support.coordination import memory_coordination
+from tests.support.job_data import job_data_ref
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
+from tests.support.serving import serve_payload
 
 CLIENT_ENV = {
     "REEF_QUEUE_URL": "https://data.example.test/reef",

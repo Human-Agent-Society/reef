@@ -18,36 +18,6 @@ from unittest.mock import Mock
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.polling import wait_until
-from tests.support.rollout_worker import (
-    PREPARED_ENTRY,
-    TASK_DIGEST,
-    AnsweringEndpoints,
-    DigestEndpoints,
-    EnvironmentLab,
-    FakeSandboxes,
-    FakeSandboxService,
-    GatedCutoffWorker,
-    HandoffCase,
-    HeldLab,
-    ImageBuilder,
-    NoSandboxLab,
-    RecordingAgentLab,
-    RecordingPreparer,
-    ServedWorker,
-    ServingRefusedWorker,
-    SlowCancelBuilder,
-    TimedTaskEndpoints,
-    TrialEndingSandboxes,
-    UnreachableEndpoints,
-    add_rollout,
-    e2b_rollout,
-    finished_template,
-    held_rollout,
-    rollout,
-    tree_rollout,
-)
 
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import (
@@ -92,6 +62,36 @@ from reef.protocol.evaluation.scores import FAILED, RolloutScore
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from tests.support.coordination import memory_coordination
+from tests.support.polling import wait_until
+from tests.support.rollout_worker import (
+    PREPARED_ENTRY,
+    TASK_DIGEST,
+    AnsweringEndpoints,
+    DigestEndpoints,
+    EnvironmentLab,
+    FakeSandboxes,
+    FakeSandboxService,
+    GatedCutoffWorker,
+    HandoffCase,
+    HeldLab,
+    ImageBuilder,
+    NoSandboxLab,
+    RecordingAgentLab,
+    RecordingPreparer,
+    ServedWorker,
+    ServingRefusedWorker,
+    SlowCancelBuilder,
+    TimedTaskEndpoints,
+    TrialEndingSandboxes,
+    UnreachableEndpoints,
+    add_rollout,
+    e2b_rollout,
+    finished_template,
+    held_rollout,
+    rollout,
+    tree_rollout,
+)
 
 
 @pytest.fixture

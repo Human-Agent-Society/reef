@@ -10,10 +10,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from tests.support.polling import became_true
-from tests.support.request_training import queue_request
-from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
-
 from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -31,6 +27,9 @@ from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import JobQueueComponent
 from reef.train.types.results import TrainingCommit
+from tests.support.polling import became_true
+from tests.support.request_training import queue_request
+from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 
 WEIGHTS = "weights"
 HARNESS = "harness"

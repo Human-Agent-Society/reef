@@ -11,13 +11,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.recipes.autoenvscaling.rounds import RECIPE, SEEDS, Rounds, ScoringLab
-from tests.support.harbor_tasks import DOCUMENT
-from tests.support.script_stops import Stop
 
 from recipes.beta.autoenvscaling.recipe.src import limits
 from reef.control.recipe.rounds.models import MAX_STATE_VALUE_BYTES
 from reef.core.tasks.harbor import HarborTask
+from tests.recipes.autoenvscaling.rounds import RECIPE, SEEDS, Rounds, ScoringLab
+from tests.support.harbor_tasks import DOCUMENT
+from tests.support.script_stops import Stop
 
 #: Batches and jobs of two seeds.
 SMALL = {"count": 2, "job_tasks": 2, "min_job_tasks": 2}

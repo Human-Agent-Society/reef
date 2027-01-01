@@ -10,7 +10,6 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.rollout_worker import UnreachableEndpoints, candidate_artifacts, rollout, timed_turn
 
 from reef.core.work.evaluation import FAILURE_CAUSE_METADATA, EvaluationRollout
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_output
@@ -19,6 +18,7 @@ from reef.evaluation.service.rollout_results import trial_result
 from reef.execution.workers import ItemAttemptFailedError, ItemFailedError
 from reef.harness.harbor.rollouts import TaskRolloutRunner, missing_reward_error, rollout_reward
 from reef.protocol.samples.generator import TaskRollout
+from tests.support.rollout_worker import UnreachableEndpoints, candidate_artifacts, rollout, timed_turn
 
 pytestmark = pytest.mark.unit
 STATUS = st.sampled_from([200, 402, 429, 500, 503])
@@ -194,6 +194,6 @@ def test_each_worker_holds_its_local_copy_of_the_task_until_the_trial_exits(name
                 raise RuntimeError("trial failed")
         assert not held
         if pinned:
-            artifacts.candidate_task_for_digest.assert_called_once_with("s", name, digest)
+            artifacts.candidate_task_for_digest.assert_called_once_with("s", name, digest, stored=False)
         else:
-            artifacts.candidate_task_version.assert_called_once_with("s", name)
+            artifacts.candidate_task_version.assert_called_once_with("s", name, stored=False)

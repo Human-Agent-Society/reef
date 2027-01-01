@@ -13,6 +13,17 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.live_objects import LiveObjects
+from reef.control.scenario.scenario import Scenario
+from reef.core.tasks.harbor import write_harbor_task
+from reef.core.training_request import TrainingRequest
+from reef.protocol.samples import TaskSample
+from reef.storage.data.items import NewItem
+from reef.storage.data.job_data import JobDataRef, SampleBatches
+from reef.storage.data.job_directories import JobDirectories
+from reef.storage.data.training_job import TrainingJob
 from tests.support.component_trainers import (
     HARNESS,
     WEIGHTS,
@@ -25,17 +36,6 @@ from tests.support.component_trainers import (
 from tests.support.harbor_tasks import task_for
 from tests.support.request_training import atif, scenario_samples
 from tests.support.runtime_stubs import StubInferenceRuntime
-
-from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.live_objects import LiveObjects
-from reef.control.scenario.scenario import Scenario
-from reef.core.tasks.harbor import write_harbor_task
-from reef.core.training_request import TrainingRequest
-from reef.protocol.samples import TaskSample
-from reef.storage.data.items import NewItem
-from reef.storage.data.job_data import JobDataRef, SampleBatches
-from reef.storage.data.job_directories import JobDirectories
-from reef.storage.data.training_job import TrainingJob
 
 pytestmark = pytest.mark.integration
 

@@ -501,7 +501,9 @@ def add_server_workers(
             EvaluationRolloutWorker(
                 dispatcher.coordination.work_queue,
                 LocalCandidateEndpoints(
-                    dispatcher.lifecycle.candidates, sources=ArtifactSources.from_setting(settings.artifact_sources)
+                    dispatcher.lifecycle.candidates,
+                    sources=ArtifactSources.from_setting(settings.artifact_sources),
+                    require_pinned_inputs=settings.evaluation_require_pinned_inputs,
                 ),
                 worker_id=instance_id("evaluation"),
                 trial_observer=(
@@ -522,7 +524,9 @@ def add_server_workers(
         dispatcher.workers.add(
             TaskTemplateWorker(
                 dispatcher.coordination.work_queue,
-                LocalCandidateEndpoints(dispatcher.lifecycle.candidates),
+                LocalCandidateEndpoints(
+                    dispatcher.lifecycle.candidates, require_pinned_inputs=settings.evaluation_require_pinned_inputs
+                ),
                 (
                     DockerfileTemplateBuilder()
                     if settings.evaluation_task_template_builder is None
@@ -635,6 +639,7 @@ def build_app(
             sources=ArtifactSources.from_setting(settings.artifact_sources),
             requires_prepared_templates=settings.evaluation_require_prepared_templates,
             pin_task_files=settings.evaluation_pin_task_files,
+            require_pinned_inputs=settings.evaluation_require_pinned_inputs,
         )
         # No tokens (e.g. REEF_TOKEN="" in the environment) means no auth,
         # not auth with the empty string.

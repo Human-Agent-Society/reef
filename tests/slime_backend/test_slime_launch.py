@@ -6,9 +6,6 @@ import pytest
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.support.runtime_stubs import StubTrainingComponent
-from tests.support.slime_launch import MODEL, deployment_config, settings_of
-
 from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat
@@ -17,6 +14,8 @@ from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend.arguments import slime_arguments
 from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, component_factory
 from reef.train.slime_backend.reef_adapters.train_groups import DEFAULT_TRAIN_TIMEOUT_S
+from tests.support.runtime_stubs import StubTrainingComponent
+from tests.support.slime_launch import MODEL, deployment_config, settings_of
 
 
 def test_native_training_options_become_slime_flags_unread():

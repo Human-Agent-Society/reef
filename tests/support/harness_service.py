@@ -23,9 +23,6 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
-from tests.support.coordination import memory_coordination
-from tests.support.harness_jobs import PI_SEED, HarnessJobs, head_of, objects_of
-
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import DirectorySource
@@ -48,6 +45,8 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.types.results import TrainingCommit
+from tests.support.coordination import memory_coordination
+from tests.support.harness_jobs import PI_SEED, HarnessJobs, head_of, objects_of
 
 #: The repository of each test directory, so that a dispatcher that a test opens again finds its snapshots, as a
 #: restarted service finds its artifact store.

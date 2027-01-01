@@ -14,6 +14,10 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from reef.train.slime_backend.objectives.distill import objective
+from reef.train.slime_backend.objectives.distill.algorithm import TEACHER_BATCH_KEYS
+from reef.train.slime_backend.objectives.sdpo import worker
+from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm, SdpoSettings
 from tests.support.distill_cpu import install_cpu_batch_adapters
 from tests.support.distill_worker_cpu import (
     PASS_VOCAB_SIZE,
@@ -22,11 +26,6 @@ from tests.support.distill_worker_cpu import (
     top_k_loss_inputs,
     two_step_teacher_passes,
 )
-
-from reef.train.slime_backend.objectives.distill import objective
-from reef.train.slime_backend.objectives.distill.algorithm import TEACHER_BATCH_KEYS
-from reef.train.slime_backend.objectives.sdpo import worker
-from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm, SdpoSettings
 
 TOP_K_KEYS = TEACHER_BATCH_KEYS[1:]
 

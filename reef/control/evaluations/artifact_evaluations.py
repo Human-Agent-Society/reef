@@ -31,7 +31,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 import threading
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -134,6 +133,7 @@ class ArtifactEvaluations:
         result: dict[str, object] = {
             "evaluation_start_id": self.supports_keyed_start(scenario),
             "expected_inputs_digest": True,
+            "automatic_inputs_digest": True,
         }
         if harbor_packages:
             result["harbor_packages"] = package_capabilities(self.admission.task_sandbox_provider)
@@ -166,12 +166,6 @@ class ArtifactEvaluations:
                 raise ValueError("serving_config must be an object on a manual evaluation")
             body = dict(body)
             body.pop("serving_config")
-        expected = None
-        if isinstance(body, Mapping) and "expected_inputs_digest" in body:
-            expected = body["expected_inputs_digest"]
-            if not isinstance(expected, str) or not re.fullmatch("[a-f0-9]{64}", expected):
-                raise ValueError("expected_inputs_digest must be a lowercase SHA-256 hex digest")
-            body = {key: value for key, value in body.items() if key != "expected_inputs_digest"}
         labels = None
         if isinstance(body, Mapping) and "labels" in body:
             labels = check_labels(body["labels"])
@@ -180,11 +174,7 @@ class ArtifactEvaluations:
             artifact_id, settings = request_settings(body)
             # The digests of a benchmark's tasks belong to the scenario's owner, which must not change before the
             # evaluation is stored: from then on, ``set_scenario_owner`` refuses a change.
-            with (
-                self.access.locked(scenario)
-                if settings.benchmark is not None or expected is not None
-                else nullcontext()
-            ):
+            with self.access.locked(scenario) if self.admission.pins(settings) else nullcontext():
                 return self.admission.accept(
                     scenario,
                     artifact_id,
@@ -193,14 +183,11 @@ class ArtifactEvaluations:
                     recipe_call=recipe_call,
                     override=override,
                     labels=labels,
-                    expected_inputs_digest=expected,
                 )
 
         start_id = check_evaluation_start_id(body["start_id"])
         payload = {key: value for key, value in body.items() if key != "start_id"}
         identity: dict[str, object] = dict(payload)
-        if expected is not None:
-            identity["expected_inputs_digest"] = expected
         if override is not None:
             identity["serving_config"] = override
         if labels is not None:
@@ -238,7 +225,6 @@ class ArtifactEvaluations:
                         start=(start_id, fingerprint),
                         override=override,
                         labels=labels,
-                        expected_inputs_digest=expected,
                     )
                 except EvaluationStartConflictError:
                     previous = evaluations.read_started(start_id, fingerprint)
@@ -322,6 +308,10 @@ class ArtifactEvaluations:
             if stored is None:
                 return None
             request = stored.request
+            if self.admission.require_pinned_inputs and request.task_digests is None:
+                raise EvaluationStateConflictError(
+                    f"evaluation {evaluation_id!r} has no saved task versions. Start a new evaluation."
+                )
             if "max_concurrent_rollouts" in changes:
                 # ``replace`` checks the new limit before any change, so that a refused one changes nothing.
                 limit = cast(int | None, changes["max_concurrent_rollouts"])
@@ -508,5 +498,10 @@ class ArtifactEvaluations:
             raise ValueError("an automatic evaluation's harness is a Harbor agent, not an artifact item")
         if settings.benchmark is not None:
             raise ValueError("an automatic evaluation runs the eval split, so it names no benchmark")
+        self.admission.check_policy_inputs(settings)
+        if settings.expected_inputs_digest is not None:
+            self.admission.evaluated_tasks(
+                current.name, settings.task_names, settings, self.admission.eval_split(current)
+            )
         self.admission.checked(current, None, settings)
         return settings.to_json()

@@ -21,11 +21,6 @@ from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from reef_client.provider_protocol import StreamFold, stream_events
-from tests.support.chat_backend import ChatBackend
-from tests.support.chat_backend import chunk as chat_chunk
-from tests.support.coordination import memory_coordination
-from tests.support.replica import SCENARIO, replica_client
-from tests.support.serving import serve_payload, take_inference_owner
 
 from reef.core.http.errors import translate_errors
 from reef.core.http.wire import ATTEMPT_HEADER, BINDING_HEADER, RECORD_HEADER
@@ -44,6 +39,11 @@ from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.chat_backend import ChatBackend
+from tests.support.chat_backend import chunk as chat_chunk
+from tests.support.coordination import memory_coordination
+from tests.support.replica import SCENARIO, replica_client
+from tests.support.serving import serve_payload, take_inference_owner
 
 COMPLETION = {"choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}
 CHUNKS = (

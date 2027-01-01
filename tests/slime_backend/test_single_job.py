@@ -7,7 +7,6 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
-from tests.support.objectives import SLIME_ALGORITHMS
 
 from reef.train.slime_backend import single_job
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
@@ -16,6 +15,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     megatron_iteration_path,
 )
 from reef.train.slime_backend.single_job import SaveRoot
+from tests.support.objectives import SLIME_ALGORITHMS
 
 
 @pytest.mark.property

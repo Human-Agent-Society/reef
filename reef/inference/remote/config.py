@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
@@ -21,6 +23,15 @@ EXTERNAL_KV_CACHE_OPTIONS: dict[str, frozenset[str]] = {
     "sglang": frozenset({"hicache_storage_backend", "enable_lmcache"}),
     "vllm": frozenset({"kv_transfer_config", "kv_offloading_size", "kv_offloading_backend"}),
 }
+
+
+@functools.cache
+def warn_older_remote_key(key: str) -> None:
+    """Name the replacement once per process and key, without recording endpoint values."""
+    logging.getLogger(__name__).warning(
+        "inference.remote.%s is deprecated. Use inference.remote.components with one url per component.",
+        key.replace("_", "-"),
+    )
 
 
 def require_no_external_kv_cache(engine: str, config: Mapping[str, Any]) -> None:
@@ -224,7 +235,10 @@ class RemoteInferenceSettings:
             values["components"] = [{"url": url} for url in urls]
         if "components" not in values:
             raise ValueError("inference.remote requires components")
-        return cls(**values)
+        settings = cls(**values)
+        for key in older:
+            warn_older_remote_key(key)
+        return settings
 
     def to_dict(self) -> dict[str, JsonValue]:
         """The settings as JSON values under their field names; ``components`` is a list of objects.

@@ -7,7 +7,6 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.recipe_sources import tar_gz
 
 from reef.control.recipe.directory import read_recipe_directory
 from reef.control.recipe.errors import RecipeConfigError
@@ -16,6 +15,7 @@ from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS as SLIME
 from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.objectives import BUILTIN_ALGORITHMS as TINKER
+from tests.support.recipe_sources import tar_gz
 
 OBJECTIVES = sorted(set(SLIME) | set(TINKER) | {"other"})
 

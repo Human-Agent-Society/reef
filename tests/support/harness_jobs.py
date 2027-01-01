@@ -20,9 +20,6 @@ from pathlib import Path
 from typing import Any, Self
 from weakref import WeakKeyDictionary
 
-from tests.support.strategies import resolve_method, resolve_task_scorer
-from tests.support.trajectories import recorded_trajectory
-
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.errors import ConfigError
@@ -51,6 +48,8 @@ from reef.train.harness_backend.job_values import ArtifactTextFiles, CommittedAr
 from reef.train.harness_backend.services import JobServices
 from reef.train.harness_backend.settings import HarnessDeploymentSettings, HarnessJobSettings
 from reef.train.harness_backend.workspace import Workspace
+from tests.support.strategies import resolve_method, resolve_task_scorer
+from tests.support.trajectories import recorded_trajectory
 
 #: The fake pi scores itself: its session event carries the rendered rules text, so a scorer can prefer a tree whose
 #: rules hold the marker.

@@ -17,13 +17,6 @@ from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
-from tests.api.inference.test_inference_request_payload import recorded_inferences, streamed_reply
-from tests.evaluation.test_artifact_endpoint import StartedElsewhereRuntime, call
-from tests.support.chat_backend import BODIES, PATCH, USAGE, ChatBackend, answer_chunks, chunk
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
-from tests.support.replica import SCENARIO, replica_client
-from tests.support.tokenizers import FakeTokenizer
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import UpstreamStatusError
@@ -39,6 +32,13 @@ from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.protocol.records import AgentRecord
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.api.inference.test_inference_request_payload import recorded_inferences, streamed_reply
+from tests.evaluation.test_artifact_endpoint import StartedElsewhereRuntime, call
+from tests.support.chat_backend import BODIES, PATCH, USAGE, ChatBackend, answer_chunks, chunk
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
+from tests.support.replica import SCENARIO, replica_client
+from tests.support.tokenizers import FakeTokenizer
 
 HEADERS = {"x-reef-scenario": SCENARIO}
 

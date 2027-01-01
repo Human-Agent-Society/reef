@@ -20,19 +20,6 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import given
 from hypothesis import strategies as st
-from tests.support.artifact_versions import ImportingComponent
-from tests.support.coordination import memory_coordination
-from tests.support.harness_jobs import runtime
-from tests.support.polling import async_wait_until, became_true
-from tests.support.runtime_stubs import (
-    VERSION_FILE,
-    DeclaredFacts,
-    StubInferenceRuntime,
-    StubTrainingComponent,
-    live_objects,
-)
-from tests.support.training_deployment import LocalFacts, LocalServingFactory, facts_component_factory
-from tests.support.trajectories import policy_trajectory
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.files import DirectoryFiles
@@ -93,15 +80,27 @@ from reef.train.service.job_queue import JobQueueComponent
 from reef.train.service.worker import TrainingJobWorker
 from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.launch import TinkerComponentFactory
+from tests.support.artifact_versions import ImportingComponent
+from tests.support.coordination import memory_coordination
+from tests.support.harness_jobs import runtime
+from tests.support.polling import async_wait_until, became_true
+from tests.support.runtime_stubs import (
+    VERSION_FILE,
+    DeclaredFacts,
+    StubInferenceRuntime,
+    StubTrainingComponent,
+    live_objects,
+)
+from tests.support.training_deployment import LocalFacts, LocalServingFactory, facts_component_factory
+from tests.support.trajectories import policy_trajectory
 
 MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
 TOKEN = "service-token"
 import signal
 
-from tests.support.job_data import job_data_ref
-
 from reef.control.assembly import assemble_dispatcher
 from reef.protocol.base import ReefError
+from tests.support.job_data import job_data_ref
 
 
 def settings(tmp_path: Path) -> ServiceSettings:
@@ -1015,6 +1014,53 @@ def test_failed_worker_start_does_not_leave_a_scenario_load_pending(tmp_path: Pa
     finally:
         data.close()
         control.close()
+
+
+@hypothesis.settings(max_examples=5, deadline=None)
+@hypothesis.example(b"w9")
+@given(st.binary(min_size=1, max_size=32))
+def test_a_reader_that_straddles_the_scenario_swap_reuses_the_completed_load(content):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        control, data = _control_and_data(root)
+        release = threading.Event()
+        try:
+            control.lifecycle.registry.get_or_create("math")
+            _listed(data)
+            artifact = _import_weights(control, root, content)
+            access = data.lifecycle.access
+            factory = access.registry.factory
+            original = factory.load_or_create
+
+            def load(scenario):
+                assert release.wait(10)
+                return original(scenario)
+
+            with (
+                patch.object(factory, "load_or_create", side_effect=load) as reload,
+                access.locked("math", wait_for_newest_commit=False) as previous,
+            ):
+                with access.lock:
+                    pending = access.loads["math"]
+                history = previous.store.history
+
+                def finish_during_read():
+                    records = history()
+                    release.set()
+                    pending.result(timeout=10)
+                    return records
+
+                # The second reader already holds the old instance when the first load swaps it out.
+                with patch.object(previous.store, "history", finish_during_read):
+                    rows = data.artifacts.list_artifacts("math")
+                assert artifact in {row["artifact_id"] for row in rows}
+                assert reload.call_count == 1
+            model = artifact_directory(data, "math", artifact, None) / "model.safetensors"
+            assert model.read_bytes() == content
+        finally:
+            release.set()
+            data.close()
+            control.close()
 
 
 @pytest.mark.unit
