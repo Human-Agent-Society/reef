@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -25,9 +26,27 @@ def test_an_unblocked_catalog_finishes_before_the_locked_catalog_and_neither_lea
     catalog_started = threading.Event()
     list_artifacts = dispatcher.artifacts.list_artifacts
 
+    reading = threading.local()
+    registry = dispatcher.lifecycle.registry
+    lock_for = registry.lock_for
+
+    @contextmanager
+    def observe_lock(scenario, *, blocking=True):
+        if scenario == "math" and blocking and getattr(reading, "catalog", False) and not catalog_started.is_set():
+            with lock_for(scenario, blocking=False) as acquired:
+                assert not acquired, "the catalog must contend for the held scenario lock"
+            catalog_started.set()
+        with lock_for(scenario, blocking=blocking) as acquired:
+            yield acquired
+
+    monkeypatch.setattr(registry, "lock_for", observe_lock)
+
     def read_catalog(scenario: str) -> tuple[dict[str, object], ...]:
-        catalog_started.set()
-        return list_artifacts(scenario)
+        reading.catalog = True
+        try:
+            return list_artifacts(scenario)
+        finally:
+            reading.catalog = False
 
     monkeypatch.setattr(dispatcher.artifacts, "list_artifacts", read_catalog)
 
