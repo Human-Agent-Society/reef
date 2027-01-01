@@ -85,9 +85,11 @@ These settings come from the environment:
 ### Switch streams, or restart
 
 A new stream name selects a new scenario. Scenarios on the same Slime deployment take turns on the training
-GPUs. This example reserves one GPU for serving, so a second stream may have to wait for serving capacity.
-The harness requires a running recipe on its scenario. Stop the stack before changing the deployment's
-`RUN_DIR` so it opens the intended state directory.
+GPUs. Each scenario also needs a full-weight serving group. The default deployment reserves one serving GPU,
+and the first scenario keeps it while its route is published, even after the stream ends. To run a second
+scenario on the same stack, provide another serving GPU and increase `inference.num-gpus` in `serve.yaml`.
+To run a separate stream on the same hardware, stop the stack and start it with a fresh `RUN_DIR`.
+The harness requires a running recipe on its scenario.
 
 A stopped stack restarts from `$RUN_DIR`:
 
