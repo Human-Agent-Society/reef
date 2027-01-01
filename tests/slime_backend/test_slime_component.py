@@ -2619,8 +2619,8 @@ def test_kl_uses_exactly_one_reference_with_or_without_a_deployment_model(coef, 
 @example(flag="lambda-alpha", value=0.5)
 def test_family_option_conflicts_are_local_to_the_job_and_normalize_spelling(flag, value):
     with worker_launch() as (tmp_path, build_calls, _):
-        for name, value in vars(sao_backend_args(loss_type="policy_loss")).items():
-            setattr(build_calls["args"], name, value)
+        for name, default in vars(sao_backend_args(loss_type="policy_loss")).items():
+            setattr(build_calls["args"], name, default)
         component = checked_component(tmp_path, settings("--sao-lambda-alpha=0.1"))
         options = {"algorithm_options": {flag: value}}
         try:
