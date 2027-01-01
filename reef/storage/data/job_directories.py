@@ -26,6 +26,7 @@ from reef.storage.data.job_data import (
     SampleBatches,
     job_data_key,
     job_task_files,
+    trajectory_directory_key,
     write_job_data,
     write_job_data_batches,
 )
@@ -96,8 +97,10 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
         """The reference of the job data directory of ``data``. The directory is written only when the store does
         not hold its key yet."""
         key = job_data_key(data)
-        name = f"{JOB_DATA_PREFIX}/{key}"
-        with self.in_use(key):
+        sample_digest = trajectory_directory_key(data)
+        directory_key = sample_digest or key
+        name = f"{JOB_DATA_PREFIX}/{directory_key}"
+        with self.in_use(directory_key):
             uri = self.directories.read_directory_uri(name)
             if uri is None:
                 with tempfile.TemporaryDirectory() as staging:
@@ -105,7 +108,14 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
                     write_job_data(data, directory)
                     uri = self.directories.write_directory(name, directory)
         return JobDataRef(
-            uri, key, data.data_id, data.sample_count, data.sample_kind, self, modalities=data.modalities
+            uri,
+            key,
+            data.data_id,
+            data.sample_count,
+            data.sample_kind,
+            self,
+            modalities=data.modalities,
+            sample_digest=sample_digest,
         )
 
     def write_batches(self, data_id: str, batches: SampleBatches, workers: int | None = None) -> JobDataRef:
@@ -120,13 +130,21 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
         with tempfile.TemporaryDirectory() as staging:
             directory = Path(staging) / "job-data"
             written = write_job_data_batches(batches, directory, self.writers if workers is None else workers)
-            name = f"{JOB_DATA_PREFIX}/{written.key}"
-            with self.in_use(written.key):
+            directory_key = written.sample_digest or written.key
+            name = f"{JOB_DATA_PREFIX}/{directory_key}"
+            with self.in_use(directory_key):
                 uri = self.directories.read_directory_uri(name)
                 if uri is None:
                     uri = self.directories.write_directory(name, directory)
         return JobDataRef(
-            uri, written.key, data_id, written.sample_count, written.kind, self, modalities=written.modalities
+            uri,
+            written.key,
+            data_id,
+            written.sample_count,
+            written.kind,
+            self,
+            modalities=written.modalities,
+            sample_digest=written.sample_digest,
         )
 
     def job_directory(self, uri: str) -> Path:
@@ -142,7 +160,7 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
     def open(self, value: Mapping[str, Any]) -> JobDataRef:
         """The reference that ``JobDataRef.to_dict`` wrote as ``value``. Opening it records a use of its directory."""
         ref = JobDataRef.from_dict(value, self)
-        self.uses.write_use(ref.key, time.time())
+        self.uses.write_use(ref.directory_key, time.time())
         return ref
 
     def open_training_job(self, job_id: str, scenario: str, payload: JobPayload) -> TrainingJob:

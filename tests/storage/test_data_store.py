@@ -2351,7 +2351,7 @@ def test_the_store_keeps_one_job_data_directory_for_the_same_samples_until_no_jo
     other = store.job_directories.write(JobData("s:data:2", (sample, sample)))
     assert other.uri != first.uri
     # A directory that no job used since the time goes; a used one stays.
-    store.job_directories.uses.write_use(other.key, 1.0)
+    store.job_directories.uses.write_use(other.directory_key, 1.0)
     assert store.job_directories.delete_unused(100.0) == 1
     with pytest.raises(FileNotFoundError):
         store.job_directories.open(first.to_dict()).read()
@@ -4765,18 +4765,21 @@ def test_a_job_directory_whose_delete_fails_stays_and_does_not_stop_the_others(s
     delete_directory = store.job_directories.directories.delete_directory
 
     def fail_once_for_stuck(key):
-        if key.endswith(stuck.key):
+        if key.endswith(stuck.directory_key):
             raise PermissionError("cannot move the directory")
         delete_directory(key)
 
     monkeypatch.setattr(store.job_directories.directories, "delete_directory", fail_once_for_stuck)
     assert store.job_directories.delete_unused(100.0) == 1
     held = store.job_directories.directories.read_directory_uri
-    assert held(f"{JOB_DATA_PREFIX}/{stuck.key}") is not None and held(f"{JOB_DATA_PREFIX}/{other.key}") is None
+    assert (
+        held(f"{JOB_DATA_PREFIX}/{stuck.directory_key}") is not None
+        and held(f"{JOB_DATA_PREFIX}/{other.directory_key}") is None
+    )
     # The stuck directory keeps its record, so the next cleanup tries again.
     monkeypatch.setattr(store.job_directories.directories, "delete_directory", delete_directory)
     assert store.job_directories.delete_unused(100.0) == 1
-    assert held(f"{JOB_DATA_PREFIX}/{stuck.key}") is None
+    assert held(f"{JOB_DATA_PREFIX}/{stuck.directory_key}") is None
 
 
 def test_external_retention_keeps_references_out_of_training(store, monkeypatch):
@@ -6567,7 +6570,7 @@ def test_concurrent_registration_and_reuse_defeat_a_stale_job_expiry_scan(cutoff
 
             def refresh_after_scan(tick):
                 expired = scan(tick)
-                assert expired == (saved.key,)
+                assert expired == (saved.directory_key,)
                 opened.append(second.job_directories.open(saved.to_dict()))
                 return expired
 

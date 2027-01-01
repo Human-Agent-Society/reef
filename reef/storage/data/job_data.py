@@ -36,8 +36,9 @@ component that runs the job elsewhere mounts or copies the URI there and takes t
 access to the store, by the ``files`` of each line (``job_tasks``). It reads neither path, so Reef makes no local copy
 for it. After a copy across storage, it can check the copy against its header (``verify_job_data``).
 
-``key`` is ``job_data_key`` of the samples, so two jobs of the same samples share one directory. A directory does
-not change after it is written. Control writes the directory of a job of many samples in batches: several threads
+``key`` is the canonical ``job_data_key`` of the samples. Two trajectory jobs share a directory only when the
+serialized samples also agree in object order, since that order affects template rendering. A directory is immutable.
+Control writes the directory of a job of many samples in batches: several threads
 read batches at once, and write their lines in job order (``write_job_data_batches``). The data store keeps the
 directories (``JobDirectories.write``), and deletes a directory that no job used for the time to live.
 """
@@ -157,6 +158,16 @@ def job_data_key(data: JobData) -> str:
     return digest.hexdigest()
 
 
+def trajectory_directory_key(data: JobData) -> str | None:
+    """The SHA-256 of the actual lines of a trajectory job, matching the batch writer. Other jobs use their key."""
+    if data.sample_kind != "trajectory":
+        return None
+    digest = hashlib.sha256()
+    for entry in sample_lines(data):
+        digest.update((sample_text(entry) + "\n").encode())
+    return digest.hexdigest()
+
+
 def key_encoding(entry: Mapping[str, Any]) -> bytes:
     """The bytes of the line ``entry`` that a job data key adds to its digest. One definition keeps the key of a
     directory that ``write_job_data_rows`` writes equal to the ``job_data_key`` of the same samples."""
@@ -184,6 +195,8 @@ class WrittenJobData:
     kind: SampleKind | None
     line_count: int | None = None
     modalities: frozenset[str] = TEXT_ONLY
+    #: A batch writer also gives the store the digest of the exact trajectory bytes. It is outside the header.
+    sample_digest: str | None = field(default=None, kw_only=True, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, str) or JOB_DATA_KEY_PATTERN.fullmatch(self.key) is None:
@@ -396,6 +409,7 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
     directory.parent.mkdir(parents=True, exist_ok=True)
     staged = Path(tempfile.mkdtemp(prefix=f".{directory.name}.", dir=directory.parent))
     digest = hashlib.sha256()
+    ordered = hashlib.sha256()
     turn = Condition()
     next_index = 0
     line_count = 0
@@ -419,7 +433,7 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
                 entry = sample_line(row.sample)
                 if row.repeat > 1:
                     entry[REPEAT_KEY] = row.repeat
-                lines.append((sample_text(entry).encode(), key_encoding(entry)))
+                lines.append(((sample_text(entry) + "\n").encode(), key_encoding(entry)))
             with turn:
                 turn.wait_for(lambda: failed or next_index == index)
                 if failed:
@@ -430,7 +444,8 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
                     raise ValueError(f"job data at {directory} holds both trajectories and tasks")
                 for line, encoded in lines:
                     digest.update(encoded)
-                    lines_file.write(line + b"\n")
+                    ordered.update(line)
+                    lines_file.write(line)
                 line_count += len(lines)
                 sample_count += sum(repeats)
                 modalities |= batch_modalities
@@ -450,7 +465,14 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
                 writes = [writers.submit(write, index, lines_file) for index in range(batches.batch_count)]
             for written_batch in writes:
                 written_batch.result()
-        written = WrittenJobData(digest.hexdigest(), sample_count, kind, line_count, modalities)
+        written = WrittenJobData(
+            digest.hexdigest(),
+            sample_count,
+            kind,
+            line_count,
+            modalities,
+            sample_digest=ordered.hexdigest() if kind == "trajectory" else None,
+        )
         (staged / JOB_FILE).write_bytes(job_file(written))
         os.replace(staged, directory)
         return written
@@ -730,8 +752,9 @@ class LocalJobData(JobDataReader):
 class JobDataRef:
     """The job data directory of one training job, by reference.
 
-    Values: ``uri`` is the URI that the store gives the directory. ``key`` is the directory's ``job_data_key``, by
-    which the store records the directory's use. ``data_id`` is the ``JobData.data_id`` of the job's data,
+    Values: ``uri`` is the URI that the store gives the directory. ``key`` is the canonical ``job_data_key``.
+    ``sample_digest`` is the digest of the exact lines of a trajectory, absent on older references and other jobs.
+    ``data_id`` is the ``JobData.data_id`` of the job's data,
     ``sample_count`` its number of samples, and ``kind`` the kind of its samples, or None without samples.
     ``modalities`` is ``JobData.modalities``: a component refuses a job with one that it does not train on, before it
     reads the data. ``reader`` gives the local copies; two references that differ only in it are equal.
@@ -752,12 +775,17 @@ class JobDataRef:
     kind: SampleKind | None
     reader: JobDataReader = field(compare=False, repr=False)
     modalities: frozenset[str] = field(default=TEXT_ONLY, kw_only=True)
+    sample_digest: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.uri, str) or not self.uri:
             raise ValueError("JobDataRef.uri must be a non-empty string")
         if not isinstance(self.key, str) or not self.key:
             raise ValueError("JobDataRef.key must be a non-empty string")
+        if self.sample_digest is not None and (
+            not isinstance(self.sample_digest, str) or JOB_DATA_KEY_PATTERN.fullmatch(self.sample_digest) is None
+        ):
+            raise ValueError("JobDataRef.sample_digest must be a SHA-256 digest")
         if not isinstance(self.reader, JobDataReader):
             raise TypeError("JobDataRef.reader must be a JobDataReader")
         if not isinstance(self.data_id, str) or not self.data_id:
@@ -769,6 +797,11 @@ class JobDataRef:
         check_modalities(self.modalities, "JobDataRef.modalities")
         if self.modalities != TEXT_ONLY and self.kind != "trajectory":
             raise ValueError("only trajectories hold images")
+
+    @property
+    def directory_key(self) -> str:
+        """The store's immutable directory and lease identity, including order for new trajectory references."""
+        return self.sample_digest or self.key
 
     @property
     def path(self) -> Path:
@@ -786,12 +819,12 @@ class JobDataRef:
         return read_job_data(path, self.reader.job_task_paths(path), self.data_id)
 
     def to_dict(self) -> dict[str, Any]:
-        """``{data_id, uri, key, sample_count, kind}``, and ``modalities`` when the data holds more than text: the
-        reference without its reader."""
+        """The reference without its reader, including the physical directory key when distinct."""
         return {
             "data_id": self.data_id,
             "uri": self.uri,
             "key": self.key,
+            **({} if self.sample_digest is None else {"directory_key": self.sample_digest}),
             "sample_count": self.sample_count,
             "kind": self.kind,
             **({} if self.modalities == TEXT_ONLY else {"modalities": sorted(self.modalities)}),
@@ -811,6 +844,7 @@ class JobDataRef:
                 value["kind"],
                 reader,
                 modalities=frozenset(modalities),
+                sample_digest=value.get("directory_key"),
             )
         except (KeyError, TypeError) as exc:
             raise ValueError(f"malformed job data reference: {exc!r}") from exc
@@ -840,6 +874,7 @@ __all__ = [
     "read_job_data",
     "sample_line",
     "sample_lines",
+    "trajectory_directory_key",
     "verify_job_data",
     "write_job_data",
     "write_job_data_batches",
