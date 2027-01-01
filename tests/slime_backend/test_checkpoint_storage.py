@@ -6,10 +6,15 @@ from collections import namedtuple
 from functools import partial
 from multiprocessing.synchronize import Event
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from reef.storage import durable_files as durable_io
+from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
+from reef.train.slime_backend.checkpoints import START_STATE, SlimeStart, write_published_start
 from reef.train.slime_backend.reef_adapters import preflight
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
@@ -20,6 +25,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     RetentionSettings,
     critic_checkpoint_due,
 )
+from reef.train.slime_backend.single_job import SaveRoot, publish_saved_checkpoint
 
 Usage = namedtuple("Usage", "total used free")
 
@@ -1655,3 +1661,79 @@ def test_validate_capacity_without_reconcile_preserves_pending_and_defers_pendin
     assert not case3_reconciled["blocked"], case3_reconciled
     assert not storage.intent_path.exists() and not hf1.exists() and not actor1.exists() and not critic1.exists()
     assert checkpoint_storage.latest_megatron_iteration(actor1.parent) == 0
+
+
+@pytest.mark.unit
+@settings(max_examples=20, deadline=None)
+@given(
+    steps=st.integers(0, 1),
+    objective=st.sampled_from(["sft", "grpo", "opd"]),
+    mutation=st.sampled_from(["type_bool", "steps", "objective", "schedule", "symlink"]),
+)
+def test_publish_saved_checkpoint_rejects_mutated_or_type_confused_start_before_acknowledging(
+    steps: int, objective: str, mutation: str
+) -> None:
+    """Retry publication refuses a mutated, type-confused, or symlinked start before acknowledging it."""
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        storage = _storage(root)
+        save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
+        publication = {
+            "step": 2,
+            "metrics": {"loss": 0.5},
+            "objective": objective,
+            "algorithm_state": {"steps": steps},
+        }
+        with storage.admit(rollout_id=0):
+            storage.begin_save("job-0", 0, reward=1.0, schedule_state=None, publication=publication)
+            hf, actor = storage.pair_paths(0)
+            _write_bytes(hf, 10)
+            checkpoint_storage.write_hf_export_marker(hf, 0)
+            _write_bytes(actor, 90)
+            (actor.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0", encoding="utf-8")
+            storage.record_saved("job-0", 0, reward=1.0, schedule_state=None)
+
+        start = save.rollout_start(0)
+        original = SlimeStart(0, objective, {"steps": steps}, None)
+        original.write(start)
+        write_published_start(hf, start)
+
+        if mutation == "symlink":
+            state = start / START_STATE
+            escaped = root / "escaped.json"
+            state.rename(escaped)
+            state.symlink_to(escaped)
+        elif mutation == "type_bool":
+            SlimeStart(0, objective, {"steps": bool(steps)}, None).write(start)
+        elif mutation == "steps":
+            SlimeStart(0, objective, {"steps": steps + 10}, None).write(start)
+        elif mutation == "objective":
+            SlimeStart(0, f"{objective}-other", {"steps": steps}, None).write(start)
+        else:
+            SlimeStart(
+                0,
+                objective,
+                {"steps": steps},
+                LearningRateScheduleState(LearningRateSchedule("other", 0.1)),
+            ).write(start)
+
+        offered: list[str] = []
+        with pytest.raises(ValueError, match=r"unsafe checkpoint start|saved start disagrees"):
+            publish_saved_checkpoint(
+                storage, "job-0", 0, 2, publish_checkpoint=lambda job_id, _checkpoint: offered.append(job_id) and None
+            )
+        assert offered == []
+        assert "publication_result" not in storage.completed_record("job-0", 0)
+
+        if mutation == "symlink":
+            (start / START_STATE).unlink()
+        original.write(start)
+        publish_saved_checkpoint(
+            storage,
+            "job-0",
+            0,
+            2,
+            publish_checkpoint=lambda job_id, _checkpoint: (offered.append(job_id), None)[1],
+        )
+        assert offered == ["job-0"]
+        assert storage.completed_record("job-0", 0)["publication_result"] == "acknowledged"
