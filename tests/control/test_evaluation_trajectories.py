@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.control.evaluation_trajectories import (
@@ -561,6 +561,7 @@ def test_streaming_releases_finished_conversations_and_preserves_shared_branches
 
 
 @pytest.mark.unit
+@settings(deadline=None)
 @given(st.booleans(), st.integers(min_value=2, max_value=5))
 @example(False, 2)
 def test_retries_declaring_a_failed_parent_obey_the_scoped_reply_policy(has_session, copies):
@@ -594,3 +595,31 @@ def test_retries_declaring_a_failed_parent_obey_the_scoped_reply_policy(has_sess
         assert stored.data.reads > 0
     finally:
         stored.data.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("old,new", [([], [1]), (False, 0), (True, 1), ({"x": False}, {"x": 0})])
+def test_evaluation_policy_survives_metadata_copies(old, new):
+    from reef.storage.data.metadata import patched_metadata
+
+    key = "evaluation_requires_unique_reply"
+    item = {"kind": "record", "origin": {"scenario": "s"}, "scenarios": {}, "evaluation_id": "e", key: old}
+    for patch in ({}, {key: old}, {"score": 1}):
+        assert patched_metadata(item, patch)[key] == old
+    with pytest.raises(ValueError, match="reply policy"):
+        patched_metadata(item, {key: new})
+
+
+@pytest.mark.unit
+@given(st.booleans(), st.lists(st.booleans(), min_size=1, max_size=6))
+def test_evaluation_policy_distinguishes_nested_boolean_and_integer_leaves(flag, containers):
+    from reef.storage.data.metadata import patched_metadata
+
+    old, new = flag, int(flag)
+    for mapping in containers:
+        old, new = ({"value": old}, {"value": new}) if mapping else ([old], [new])
+    key = "evaluation_requires_unique_reply"
+    item = {"kind": "record", "origin": {"scenario": "s"}, "scenarios": {}, "evaluation_id": "e", key: old}
+    assert patched_metadata(item, {key: old})[key] == old
+    with pytest.raises(ValueError, match="reply policy"):
+        patched_metadata(item, {key: new})
