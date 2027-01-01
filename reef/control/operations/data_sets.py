@@ -173,11 +173,9 @@ def restore_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict
         raise ValueError("the body holds only 'ids', an array of item IDs")
     if not 1 <= len(ids) <= MAX_QUERY_LIMIT:
         raise ValueError(f"a restore names 1 to {MAX_QUERY_LIMIT} items")
-    item_ids: list[str] = []
-    for item_id in dict.fromkeys(ids):
-        if not isinstance(item_id, str) or not item_id:
-            raise ValueError("an item ID is a non-empty string")
-        item_ids.append(item_id)
+    if any(not isinstance(item_id, str) or not item_id for item_id in ids):
+        raise ValueError("an item ID is a non-empty string")
+    item_ids = list(dict.fromkeys(ids))
     store = data.require_store()
     found = {deleted.item.item_id: deleted.item for deleted in store.deleted_items.read(owner, item_ids)}
     missing = [item_id for item_id in item_ids if item_id not in found]

@@ -13,7 +13,7 @@ from reef.control.evaluation_reads import EvaluationReads
 from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.core.errors import MissingResourceError
 from reef.core.evaluation.calls import CALLERS, Caller
-from reef.core.http.payload import read_object
+from reef.core.http.payload import query_int, read_object
 from reef.core.http.web import add_public_route
 
 
@@ -53,7 +53,7 @@ def register_evaluation_list_reads(app: web.Application, *, evaluation_reads: Ev
     async def newest(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
         # A limit that is not a positive integer is a ValueError, which answers HTTP 400.
-        limit = int(request.query.get("limit", "50"))
+        limit = query_int(request, "limit", 50)
         if request.query.get("summary") == "true":
             views = await asyncio.to_thread(evaluation_reads.summaries_json, scenario, limit=limit)
         else:
@@ -97,8 +97,8 @@ def register_rollout_reads(app: web.Application, *, evaluation_reads: Evaluation
         if calls not in ("true", "false"):
             raise ValueError("calls is true or false")
         if "limit" in request.query:
-            offset = int(request.query.get("offset", "0"))
-            limit = int(request.query["limit"])
+            offset = query_int(request, "offset", 0)
+            limit = query_int(request, "limit", 0)
             state = request.query.get("state", "all")
             sort = request.query.get("sort", "task")
             if offset < 0 or not 1 <= limit <= 500:
@@ -137,6 +137,8 @@ def register_rollout_reads(app: web.Application, *, evaluation_reads: Evaluation
         if items is None:
             raise MissingResourceError(f"no evaluation {evaluation_id!r}")
         response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson", "Cache-Control": "no-store"})
+        if request.method == "HEAD":
+            return response
         await response.prepare(request)
         # One rollout's calls at a time, so the memory of an export does not grow with the evaluation.
         for item in items:

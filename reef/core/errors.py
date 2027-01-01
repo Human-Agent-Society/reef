@@ -101,8 +101,8 @@ class InternalError(ReefError):
     """A failure inside Reef or its environment that the caller's request did not cause.
 
     It names a failure of a process, an engine, a sandbox, a store or a deployment step. Its one purpose is to
-    separate such a failure from a refused request: the HTTP layer does not translate it, so a route answers 500,
-    and a worker handles it as any other unexpected error. Its code is ``internal_error``; no HTTP answer carries it.
+    separate such a failure from a refused request: the HTTP layer answers 500 without exposing
+    the cause, and a worker handles it as any other unexpected error.
     """
 
     code = "internal_error"

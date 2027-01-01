@@ -18,7 +18,7 @@ from reef.control.scenario.registration import ItemStart, ModelStart
 from reef.core.errors import MissingResourceError, RequestStatusError, ResourceConflictError, ScenarioNotFoundError
 from reef.core.http.auth import holds_service_token
 from reef.core.http.errors import error_response
-from reef.core.http.payload import read_object
+from reef.core.http.payload import query_int, read_body, read_object
 from reef.core.http.scenarios import (
     ScenarioRequestError,
     TrafficWeights,
@@ -58,8 +58,8 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
         result = await asyncio.to_thread(
             request_handling.dispatcher.records.read_records,
             request.match_info["scenario"],
-            after_sequence=int(request.query.get("after_sequence", "0")),
-            limit=int(request.query.get("limit", "50")),
+            after_sequence=query_int(request, "after_sequence", 0),
+            limit=query_int(request, "limit", 50),
             # An unknown type is a ValueError, which answers HTTP 400.
             request_type=None if request_type is None else RequestType(request_type),
         )
@@ -70,8 +70,8 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
         return await asyncio.to_thread(
             request_handling.dispatcher.records.read_commits,
             request.match_info["scenario"],
-            after_commit_number=int(request.query.get("after_commit_number", "0")),
-            limit=int(request.query.get("limit", "50")),
+            after_commit_number=query_int(request, "after_commit_number", 0),
+            limit=query_int(request, "limit", 50),
             record_ids=tuple(request.query.getall("record_id", [])),
         )
 
@@ -215,26 +215,27 @@ def register_scenario_changes(
         check_update(payload)
         component = update_component(payload)
         name = request.match_info["scenario"]
-        result: dict[str, object] = {"scenario": name}
-        changes: dict[str, object] = {
-            key: payload[key] for key in ("artifact_evaluation", "activation") if key in payload
-        }
-        if changes:
-            result.update(await asyncio.to_thread(evaluations.configure, name, changes))
-        if "serving_config" in payload:
-            result.update(
-                await asyncio.to_thread(
-                    request_handling.dispatcher.settings.set_serving_config, name, payload["serving_config"]
-                )
-            )
-        if "served" in payload:
-            if not isinstance(payload["served"], dict):
-                raise ValueError("served must map artifact IDs to weights that sum to 100, or be empty")
-            served = TrafficWeights.from_json(payload["served"]).by_artifact
-            result.update(
-                await asyncio.to_thread(request_handling.dispatcher.serving.set_served, name, served, component)
-            )
-        return web.json_response(result)
+        dispatcher = request_handling.dispatcher
+
+        # A disconnected client can cancel the await, but cannot interrupt
+        # the ordered update between two accepted settings.
+        def apply_update() -> dict[str, object]:
+            result: dict[str, object] = {"scenario": name}
+            changes: dict[str, object] = {
+                key: payload[key] for key in ("artifact_evaluation", "activation") if key in payload
+            }
+            if changes:
+                result.update(evaluations.configure(name, changes))
+            if "serving_config" in payload:
+                result.update(dispatcher.settings.set_serving_config(name, payload["serving_config"]))
+            if "served" in payload:
+                if not isinstance(payload["served"], dict):
+                    raise ValueError("served must map artifact IDs to weights that sum to 100, or be empty")
+                served = TrafficWeights.from_json(payload["served"]).by_artifact
+                result.update(dispatcher.serving.set_served(name, served, component))
+            return result
+
+        return web.json_response(await asyncio.to_thread(apply_update))
 
     async def delete_scenario(request: web.Request) -> web.Response:
         result = await asyncio.to_thread(
@@ -293,7 +294,7 @@ def register_recipe_source_routes(app: web.Application, *, request_handling: Req
                 status=403,
             )
         digest, sources = kept_sources(request.match_info["sha256"])
-        data = await request.clone(client_max_size=MAX_SOURCE_BYTES).read()
+        data = await read_body(request.clone(client_max_size=MAX_SOURCE_BYTES))
         try:
             await asyncio.to_thread(sources.put, digest, data)
         except RecipeSourceError as exc:
