@@ -266,7 +266,12 @@ class CommitArtifacts:
             )
             artifact_id = bound.get(component)
         elif first is not None:
-            artifact_id = self.artifact_status(records[:first])[component]["training_start"]
+            # A prior job may have made this start. Its snapshot is no longer the active selection.
+            start = self.start_record(records[:first], component)
+            if start is not None and start.artifact_ids is not None:
+                artifact_id = start.artifact_ids.get(component)
+            else:
+                artifact_id = self.artifact_status(records[:first])[component]["training_start"]
         else:
             artifact_id = None
         if artifact_id is None:
