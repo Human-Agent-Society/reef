@@ -13,6 +13,7 @@ from http import HTTPStatus
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import TypedDict
 
 import httpx
 import pytest
@@ -132,13 +133,13 @@ def test_cloud_defaults_and_the_lifetime_cap_agree_for_numeric_and_text_override
                 assert environment_config(kind, root) == environment_config(kind, root, limits)
 
 
-def skip_retry_pause(environment: object, monkeypatch: pytest.MonkeyPatch) -> None:
+def skip_retry_pause(retry: object, monkeypatch: pytest.MonkeyPatch) -> None:
     """Let the retry policy of ``environment._create_sandbox`` try again at once."""
 
     async def no_pause(seconds: float) -> None:
         return None
 
-    monkeypatch.setattr(environment._create_sandbox.retry, "sleep", no_pause)
+    monkeypatch.setattr(retry, "sleep", no_pause)
 
 
 @pytest.mark.property
@@ -159,6 +160,8 @@ def test_harbor_and_reef_create_the_same_task_with_one_fixed_lease_across_retrie
         root = Path(directory)
         environments = harbor_e2b_environments(root, agent)
         reef, harbor = environments["reef"], environments["harbor"]
+        assert isinstance(reef, E2BTrialEnvironment)
+        assert isinstance(harbor, E2BEnvironment)
         assert type(reef) is E2BTrialEnvironment and type(harbor) is E2BEnvironment
         assert reef.type() == harbor.type() == "e2b" and reef.environment_id == harbor.environment_id
         identity = template_spec_hash(reef.environment_id, None, 2, 4096)
@@ -183,7 +186,7 @@ def test_harbor_and_reef_create_the_same_task_with_one_fixed_lease_across_retrie
 
         patch.setattr(e2b.AsyncSandbox, "create", staticmethod(create))
         for environment in (harbor, reef):
-            skip_retry_pause(environment, patch)
+            skip_retry_pause(environment._create_sandbox.retry, patch)
             asyncio.run(environment._create_sandbox())
             assert environment._sandbox is created
         original, first, retry = calls
@@ -225,7 +228,13 @@ def test_harbor_validates_the_saved_options_and_resource_policy_for_each_job_con
     (task_path / "instruction.md").write_text("Write nothing.\n")
     (task_path / "task.toml").write_text(E2B_TASK_TOML)
     images = (prepared_image(), prepared_image("tests", VERIFIER_IMAGE))
-    variants: list[dict[str, object]] = [{}]
+
+    class Options(TypedDict, total=False):
+        builds_templates: bool
+        prepared_images: Sequence[PreparedImage]
+        offline_agent: bool
+
+    variants: list[Options] = [{}]
     if environment == "e2b":
         variants += [{"builds_templates": False}, {"prepared_images": images}]
         variants += [{"builds_templates": False, "prepared_images": images}]
@@ -302,8 +311,11 @@ def test_e2b_create_failures_keep_the_sdk_cause_and_allow_a_clean_retry(tmp_path
             raise current
         return sandbox
 
+    from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment
+
     environment = harbor_e2b_environments(tmp_path)["reef"]
-    skip_retry_pause(environment, monkeypatch)
+    assert isinstance(environment, E2BTrialEnvironment)
+    skip_retry_pause(environment._create_sandbox.retry, monkeypatch)
     monkeypatch.setattr(e2b.AsyncSandbox, "create", staticmethod(create))
     for index, (error, wrapped) in enumerate(errors):
         current = error
@@ -347,6 +359,7 @@ def test_only_verifiers_wait_for_capacity_within_the_remaining_startup_budget(
 
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         environment = harbor_e2b_environments(Path(directory))["reef"]
+        assert isinstance(environment, trial.E2BTrialEnvironment)
         environment.session_id = "t__verifier__tests" if verifier else "t__env"
         environment.task_env_config = environment.task_env_config.model_copy(update={"build_timeout_sec": build})
         now = elapsed
@@ -402,9 +415,10 @@ def test_one_local_e2b_service_keeps_sandbox_ownership_across_retries_and_unknow
 
     async def create(session: str, runs: list[CreateRun], *, progress=0, elapsed=0, lookup=False):
         environment = harbor_e2b_environments(tmp_path / session)["reef"]
+        assert isinstance(environment, trial.E2BTrialEnvironment)
         environment.session_id = session
         environment.started_at = now - elapsed
-        skip_retry_pause(environment, monkeypatch)
+        skip_retry_pause(environment._create_sandbox.retry, monkeypatch)
         api.runs = [*runs, "create"]
         api.in_progress_calls = progress
         pauses.clear()
@@ -418,6 +432,7 @@ def test_one_local_e2b_service_keeps_sandbox_ownership_across_retries_and_unknow
         else:
             await environment._create_sandbox()
             sandbox = f"sandbox-{len(previous)+1}"
+            assert environment._sandbox is not None
             assert environment._sandbox.sandbox_id == sandbox
             assert api.sandboxes == {
                 **previous,
@@ -531,8 +546,11 @@ def test_modal_classifies_only_creation_errors_and_preserves_later_failures_of_t
     from harbor.environments.modal import ModalEnvironment
 
     monkeypatch.setenv("MODAL_SANDBOX_V2", "1")
-    skip_retry_pause(ModalEnvironment, monkeypatch)
+    skip_retry_pause(ModalEnvironment._create_sandbox.retry, monkeypatch)
+    from reef.execution.sandbox.modal.trial import ModalTrialEnvironment
+
     environment = harbor_modal_environment(tmp_path)
+    assert isinstance(environment, ModalTrialEnvironment)
     created = object()
     calls = []
 
@@ -900,9 +918,9 @@ def test_image_selection_follows_the_directory_and_never_falls_back_to_a_build(t
     with pytest.raises(ValueError, match="given together"):
         E2BTrialEnvironment(**options, prepared_images=[image.to_json()])
     # A list without the image of the task's environment fails it, and the environment builds nothing instead.
-    other = prepared_image("tests", VERIFIER_IMAGE).to_json()
+    verifier_only = prepared_image("tests", VERIFIER_IMAGE).to_json()
     with pytest.raises(TemplateNotPreparedError, match=r"have no image of .*environment \(source image None\)"):
-        E2BTrialEnvironment(**options, prepared_images=[other], task_directory=str(task_path))
+        E2BTrialEnvironment(**options, prepared_images=[verifier_only], task_directory=str(task_path))
 
     cache = TemplateCache(monkeypatch)
     pair = tmp_path / "paired"
@@ -910,9 +928,10 @@ def test_image_selection_follows_the_directory_and_never_falls_back_to_a_build(t
     images = (image, prepared_image("tests", VERIFIER_IMAGE))
     for order in (images, images[::-1]):
         trials = trial_environments(pair, builds_templates=False, prepared_images=order)
-        assert [env.prepared_image for env in trials] == list(images)
-        for env in trials:
-            skip_retry_pause(env, monkeypatch)
+        for env, image_spec in zip(trials, images, strict=True):
+            assert isinstance(env, E2BTrialEnvironment)
+            assert env.prepared_image == image_spec
+            skip_retry_pause(env._create_sandbox.retry, monkeypatch)
             with pytest.raises(TemplateNotPreparedError, match="only from a template"):
                 asyncio.run(env.start(force_build=True))
     assert cache.built == cache.started == []
@@ -1043,7 +1062,7 @@ def test_template_aliases_partition_resources_but_ignore_numeric_representation(
     tmp_path: Path, copy_chmod: bool
 ) -> None:
     pytest.importorskip("e2b")
-    from reef.execution.sandbox.e2b.trial import COPY_MODES_TEMPLATE_SUFFIX, template_spec_hash
+    from reef.execution.sandbox.e2b.trial import COPY_MODES_TEMPLATE_SUFFIX, E2BTrialEnvironment, template_spec_hash
 
     dockerfile = "FROM python:3.12-slim\nWORKDIR /app\n"
     if copy_chmod:
@@ -1060,6 +1079,8 @@ def test_template_aliases_partition_resources_but_ignore_numeric_representation(
             for cpus in (cores, float(cores)):
                 write_e2b_task_toml(task, cpus=cpus, memory_mb=memory)
                 environment = create_e2b_trial_environment(task, tmp_path / f"trial-{cpus}-{memory}")
+
+                assert isinstance(environment, E2BTrialEnvironment)
                 pair.append(environment._template_name)
             alias, equivalent = pair
             assert alias == equivalent and alias not in aliases

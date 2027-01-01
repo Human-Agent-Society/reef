@@ -141,9 +141,9 @@ def test_parallel_relays_isolate_their_routes_and_preserve_request_and_redirect_
     session.forward(port, second)
     session.pumps[1].destination = LoopbackPort(service.port)
     for tunnel, pump in zip((first, second), session.pumps, strict=True):
-        path = session.home / f"reef-relay-{tunnel}.secret"
-        assert path.stat().st_mode & 0o777 == 0o600
-        assert path.read_text() == pump.headers[remote.RELAY_SECRET_HEADER] and pump.url.endswith(f":{tunnel}")
+        secret_file = session.home / f"reef-relay-{tunnel}.secret"
+        assert secret_file.stat().st_mode & 0o777 == 0o600
+        assert secret_file.read_text() == pump.headers[remote.RELAY_SECRET_HEADER] and pump.url.endswith(f":{tunnel}")
     expected = []
     for method in ("GET", "POST", "PUT", "DELETE", "HEAD"):
         body = b"state" if method in ("POST", "PUT") else b""

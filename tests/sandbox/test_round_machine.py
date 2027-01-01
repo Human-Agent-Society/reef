@@ -317,7 +317,11 @@ def test_a_late_reply_at_every_provider_boundary_cannot_publish_over_the_next_ro
             assert result.check is not None and result.check.reward == 1.0
         finally:
             expired.released.set()
-        wait_until(lambda root=root: not list((root / "work").iterdir()))
+
+        def work_is_empty(folder: Path = root) -> bool:
+            return not list((folder / "work").iterdir())
+
+        wait_until(work_is_empty)
         assert expired.steps == [*ROUND_STEPS[: ROUND_STEPS.index(pending) + 1], "close"]
         assert current.steps == ROUND_STEPS and current.closed and expired.closed
         assert (result.trial_directory / "result.json").read_text() == current.left["result.json"]

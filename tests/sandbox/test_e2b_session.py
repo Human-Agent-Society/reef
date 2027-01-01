@@ -241,7 +241,7 @@ def test_both_output_streams_keep_the_last_bytes_and_a_growing_record_is_read_on
     assert sandbox.files.closed == 17
 
 
-def drops() -> list[Exception]:
+def drops() -> list[Exception | None]:
     from connectrpc.code import Code
     from connectrpc.errors import ConnectError
 
