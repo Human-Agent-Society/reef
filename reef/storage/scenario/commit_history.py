@@ -19,7 +19,7 @@ from threading import RLock
 from reef.protocol.base import ReefError
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore
-from reef.storage.scenario.observer import CommitObserver, notify_committed
+from reef.storage.scenario.observer import CommitObserver, notify_committed, notify_recovery
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import TrainingState
 from reef.storage.scenario.state_documents import StateStorage
@@ -283,8 +283,9 @@ class CommitHistoryScenarioStore(ScenarioStore):
                     f"{checkpoint_commit_number}; the history is corrupt"
                 )
             last_commit_number = records[-1].commit_number if records else 0
-            if checkpoint is not None and checkpoint_commit_number > last_commit_number:
-                head = checkpoint
+            adopted = checkpoint if checkpoint_commit_number > last_commit_number else None
+            if adopted is not None:
+                head = adopted
                 self._commit_history.append(head)
             elif applicable:
                 head = applicable[-1]
@@ -292,8 +293,16 @@ class CommitHistoryScenarioStore(ScenarioStore):
                 head = records[-1]
             else:
                 head = None
+            previous_head = self._initial_commit_number
             self._initial_commit_number = checkpoint_commit_number if head is None else head.commit_number
-            return head
+        # A lazy load can adopt a published checkpoint after the startup journal scan.
+        # Notify only after its commit and any automatic evaluation are durable.
+        if adopted is not None and self.durable:
+            notify_committed(self.observers, adopted)
+        elif self.durable and last_commit_number > previous_head:
+            # The history can contain a commit whose acknowledgement never reached its writer.
+            notify_recovery(self.observers, self._scenario)
+        return head
 
     def close(self) -> None:
         with self._lock:
@@ -310,10 +319,19 @@ class CommitHistoryScenarioStore(ScenarioStore):
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
-        with self._lock:
-            self._ensure_open()
-            with self._commit_history.locked():
-                yield
+        committing = False
+        try:
+            with self._lock:
+                self._ensure_open()
+                with self._commit_history.locked():
+                    yield
+                    committing = True
+        except Exception:
+            # A failed COMMIT reply is ambiguous. Wake durable consumers outside the lock. Only a
+            # committed journal entry can authorize work, so a rollback produces no evaluation.
+            if committing and self.durable:
+                notify_recovery(self.observers, self._scenario)
+            raise
 
     def _history(self) -> tuple[CommitRecord, ...]:
         records = self._commit_history.records()

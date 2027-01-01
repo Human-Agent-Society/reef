@@ -18,7 +18,7 @@ from typing import Any
 
 from reef.core.config import interpolate_config
 from reef.core.errors import DeployConfigError
-from reef.core.yaml_loading import MarkedSafeLoader
+from reef.core.yaml_loading import load_yaml_document
 
 try:
     import yaml
@@ -78,39 +78,6 @@ def interpolate_config_values(config: Mapping[str, Any], value: Any) -> Any:
     return value
 
 
-def _repeated_keys(node: yaml.Node, path: str = "") -> list[str]:
-    """Describe every mapping key that appears twice, with the lines of both occurrences."""
-    repeated: list[str] = []
-    if isinstance(node, yaml.MappingNode):
-        first_lines: dict[str, int] = {}
-        for key_node, value_node in node.value:
-            if not isinstance(key_node, yaml.ScalarNode):
-                continue
-            name = f"{path}.{key_node.value}" if path else key_node.value
-            line = key_node.start_mark.line + 1
-            if key_node.value in first_lines:
-                repeated.append(f"{name} (lines {first_lines[key_node.value]} and {line})")
-            else:
-                first_lines[key_node.value] = line
-            repeated.extend(_repeated_keys(value_node, name))
-    elif isinstance(node, yaml.SequenceNode):
-        for index, item in enumerate(node.value):
-            repeated.extend(_repeated_keys(item, f"{path}[{index}]"))
-    return repeated
-
-
-def _load_yaml_document(handle: Any) -> tuple[Any, list[str]]:
-    """Load one YAML document as ``yaml.safe_load`` does, also reporting repeated mapping keys."""
-    loader = MarkedSafeLoader(handle)
-    try:
-        node = loader.get_single_node()
-        if node is None:
-            return None, []
-        return loader.construct_document(node), _repeated_keys(node)
-    finally:
-        loader.dispose()
-
-
 def load_config(config_path: str | Path, *, interpolate_env: bool = True) -> dict[str, Any]:
     """Read a config relative to the working directory; optionally defer interpolation.
 
@@ -121,7 +88,7 @@ def load_config(config_path: str | Path, *, interpolate_env: bool = True) -> dic
         raise DeployConfigError(f"config not found: {path}\n  pass a deployment stack with: reef serve -c <path>")
     try:
         with open(path) as handle:
-            config, repeated = _load_yaml_document(handle)
+            config, repeated = load_yaml_document(handle)
     except yaml.YAMLError as exc:
         raise DeployConfigError(f"config {path} is not valid YAML: {exc}") from exc
     except UnicodeDecodeError as exc:

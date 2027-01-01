@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 import yaml
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given
+from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 from tests.support.job_data import content_job_id, job_data_ref
@@ -49,6 +51,7 @@ from reef.inference.tinker import (
     tinker_route_name,
 )
 from reef.integration.tinker.checkpoint import MANIFEST
+from reef.integration.tinker.sampling import chat_request
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
@@ -477,6 +480,16 @@ def test_a_component_without_a_seed_pins_one_untrained_adapter_for_its_jobs_from
         other.close()
 
 
+def test_import_completes_a_directory_left_without_its_manifest(component, tmp_path):
+    snapshot = tmp_path / "snapshot"
+    UNTRAINED.write(snapshot)
+    start = Path(component.import_start(snapshot))
+    # An interrupted import can leave the directory without the atomic write's final rename.
+    (start / MANIFEST).unlink()
+    assert Path(component.import_start(snapshot)) == start
+    assert component.start_at(start) == UNTRAINED
+
+
 def test_an_imported_artifact_is_a_manifest_whose_paths_resolve_on_the_service(component, client, tmp_path):
     artifact_dir = tmp_path / "artifact"
     with pytest.raises(ValueError, match=r"holds tinker-checkpoint\.json"):
@@ -882,6 +895,21 @@ def test_samples_wait_in_their_own_threads_up_to_the_configured_count(tmp_path):
 def test_a_runtime_refuses_a_sample_count_that_is_not_a_positive_integer(count):
     with pytest.raises(ValueError, match="max_concurrent_samples"):
         TinkerInferenceRuntime(SameSampler(RemoteClient()), base_model=MODEL, max_concurrent_samples=count)
+
+
+@given(st.lists(st.text(min_size=1, max_size=8), max_size=4), st.none() | st.integers(1, 4096))
+@example([], 7)
+@example([], None)
+def test_tinker_chat_omits_unset_sampling_options(stops, limit):
+    messages = [{"role": "user", "content": "hi"}]
+    payload = {"messages": messages, "stop": stops, "max_tokens": limit, "max_completion_tokens": None, "n": None}
+    expected = {}
+    if stops:
+        expected["stop"] = stops
+    if limit is not None:
+        expected["max_tokens"] = limit
+    assert chat_request({**payload, "temperature": None}) == (messages, expected)
+    assert chat_request({**payload, "temperature": 0}) == (messages, {**expected, "temperature": 0})
 
 
 def test_exact_chat_tokens_and_buffered_sse(inference, client, tmp_path):

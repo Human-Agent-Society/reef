@@ -9,6 +9,8 @@ from enum import Enum
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 from reef_client.provider_protocol import fold_stream, stream_events
 from tests.support.tokenizers import TemplateTokenizer
 
@@ -1876,3 +1878,20 @@ def test_kl_client_base_client_creation_passes_timeout_and_retries_after_timeout
     else:
         assert result.tokenizer is not None
     assert timeouts == [client._config.train_timeout_s, client._config.train_timeout_s]
+
+
+@pytest.mark.unit
+@given(st.from_regex("[a-z]{1,12}", fullmatch=True))
+def test_null_model_inherits_the_configured_sampler_name(name):
+    sampler = TextSampler([1, 3], [12], window=4096)
+    payload = {"messages": [{"role": "user", "content": "go"}]}
+    for extra, expected in (({}, name), ({"model": None}, name), ({"model": "explicit"}, "explicit")):
+        result = sample_chat(
+            sampler,
+            None,
+            {**payload, **extra},
+            model=name,
+            runtime_load_id="start",
+            closing_tag_warning=ClosingTagWarning(),
+        )
+        assert result["model"] == expected

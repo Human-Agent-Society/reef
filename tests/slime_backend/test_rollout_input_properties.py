@@ -4,7 +4,7 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from hypothesis import example, given, settings
@@ -20,6 +20,7 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json
 from reef.storage.sql.data.store import SQLiteDataStore
+from reef.train.slime_backend.arguments import slime_options
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.engine_chat import EngineChat, TrialEngineChat
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
@@ -29,6 +30,59 @@ from reef.train.task_rollouts import CHAT_COMPLETIONS_PATH, HarborSettings
 
 pytestmark = pytest.mark.property
 limit = st.one_of(st.none(), st.integers(1, 40))
+
+
+@given(st.from_regex("[a-z]{1,8}/[a-z]+", fullmatch=True))
+@example("run/options")
+def test_slime_configuration_files_are_resolved_before_starting_workers(path):
+    options = {"sglang-config": path, "eval-config": path, "custom-rm-path": path}
+    resolved = slime_options({"training_backend_options": options})
+    assert resolved["sglang-config"] == resolved["eval-config"] == str(Path.cwd() / path)
+    assert resolved["custom-rm-path"] == path
+
+
+@given(st.sampled_from(["sglang-config", "eval-config"]), st.booleans())
+def test_worker_paths_follow_links_before_parent_components(option, absolute):
+    with TemporaryDirectory(dir=Path.cwd()) as scratch:
+        root = Path(scratch)
+        (root / "real/sub").mkdir(parents=True)
+        (root / "alias").symlink_to("real/sub")
+        expected = root / "real/options"
+        expected.touch()
+        path = root / "alias/../options"
+        value = path if absolute else path.relative_to(Path.cwd())
+        resolved = slime_options({"training_backend_options": {option: str(value)}})
+        assert Path(resolved[option]).is_absolute()
+        assert Path(resolved[option]).samefile(expected)
+
+
+@given(st.from_regex("[a-z]{1,10}", fullmatch=True))
+def test_anchored_worker_paths_remove_current_directory_but_keep_parent_steps(name):
+    options = {"sglang-config": f"./{name}/./../worker.yaml"}
+    resolved = slime_options({"training_backend_options": options})
+    assert resolved["sglang-config"] == str(Path.cwd() / name / ".." / "worker.yaml")
+
+
+@given(st.lists(st.integers(0, 3), min_size=2, max_size=12))
+@example([0, 1, 0])
+def test_sticky_router_keys_are_per_trial_even_when_calls_interleave(order):
+    engine = EngineChat(
+        "http://router",
+        model_path="m",
+        runtime_load_id="weights",
+        timeout_s=10,
+        distribution={"temperature": 1.0, "top_p": 1.0, "top_k": -1},
+    )
+    engine.render = Mock(return_value=[1])
+    trials = [TrialEngineChat(engine, {}) for _ in range(4)]
+    keys = {}
+    with patch("urllib.request.urlopen", side_effect=OSError("router unavailable")) as send:
+        for index in order:
+            status, _ = trials[index].answer(CHAT_COMPLETIONS_PATH, {"messages": [{"role": "user", "content": "go"}]})
+            assert status == 502
+            key = send.call_args.args[0].get_header("X-smg-routing-key")
+            assert key and keys.setdefault(index, key) == key
+    assert len(set(keys.values())) == len(keys)
 
 
 # Fixes: 14940c1d1, cab1e59e5, 177a0eced
@@ -50,7 +104,7 @@ def test_rollout_text_omits_the_end_token_but_training_uses_the_whole_response(
     )
     engine.render = Mock(return_value=[5] * prompt)
 
-    def generate(body):
+    def generate(body, *, routing_key=None):
         sampling = body["sampling_params"]
         assert sampling["stop"] == [f"end-{agent}"]
         assert engine.render.call_args.args[1] == {"budget": job, "mode": "override"}

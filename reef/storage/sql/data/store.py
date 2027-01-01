@@ -82,6 +82,7 @@ from reef.storage.sql.data.writes import ItemWrites
 from reef.storage.sql.pool_holders import PoolHolders
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import (
+    POSTGRES_POOL_SIZE,
     advisory_lock_key,
     advisory_lock_namespace_of,
     configure_sqlite_wal,
@@ -416,8 +417,13 @@ class SQLiteDataStore(SQLDataStore):
 
     @contextmanager
     def transaction(
-        self, *, read_only: bool = False, segment_access: Literal["read", "reclaim"] | None = None
+        self,
+        *,
+        read_only: bool = False,
+        single_read: bool = False,
+        segment_access: Literal["read", "reclaim"] | None = None,
     ) -> Iterator[Connection]:
+        read_only = read_only or single_read
         if read_only and self.wal_file is not None:
             with self.read_connection() as connection:
                 yield connection
@@ -567,7 +573,11 @@ class PostgresDataStore(SQLDataStore):
         with self.releasing_private_job_directory():
             try:
                 self.engine: Engine | None = create_engine(
-                    postgres_url(database_url), pool_pre_ping=True, hide_parameters=True
+                    postgres_url(database_url),
+                    pool_pre_ping=True,
+                    hide_parameters=True,
+                    pool_size=POSTGRES_POOL_SIZE,
+                    max_overflow=0,
                 )
             except ModuleNotFoundError:
                 raise ReefError("the PostgreSQL data store requires the reef-infra[postgres] extra") from None
@@ -586,11 +596,17 @@ class PostgresDataStore(SQLDataStore):
 
     @contextmanager
     def transaction(
-        self, *, read_only: bool = False, segment_access: Literal["read", "reclaim"] | None = None
+        self,
+        *,
+        read_only: bool = False,
+        single_read: bool = False,
+        segment_access: Literal["read", "reclaim"] | None = None,
     ) -> Iterator[Connection]:
         if self.engine is None:
             raise ReefError("the data store is closed")
-        isolation = "REPEATABLE READ" if read_only else "READ COMMITTED"
+        if single_read and segment_access is not None:
+            raise ValueError("a segment lock needs a transaction")
+        isolation = "AUTOCOMMIT" if single_read else "REPEATABLE READ" if read_only else "READ COMMITTED"
         try:
             pooled = self.engine.connect()
         except PoolTimeoutError:

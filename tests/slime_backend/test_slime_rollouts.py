@@ -102,7 +102,7 @@ class Chat(EngineChat):
         # A later call's prompt extends the earlier prompt and response: 1, 2, 3, 7, 8, then 9 for the new message.
         return [1, 2, 3] if len(messages) == 1 else [1, 2, 3, 7, 8, 9]
 
-    def generate(self, body):
+    def generate(self, body, *, routing_key=None):
         self.bodies.append(body)
         return self.reply
 
@@ -157,7 +157,7 @@ class CharacterChat(EngineChat):
         self.reply = reply
         self.bodies: list[dict[str, Any]] = []
 
-    def generate(self, body):
+    def generate(self, body, *, routing_key=None):
         self.bodies.append(body)
         text = self.reply[: body["sampling_params"]["max_new_tokens"]]
         pairs = [[-0.1, ord(character), None] for character in text]
@@ -1295,6 +1295,7 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
     write_json(tmp_path / "save" / DATASET_FILE, source.to_record())
     made = []
     requests = []
+    routing_keys = []
     concurrent = threading.Barrier(2)
 
     class OptionLab(TaskLab):
@@ -1319,7 +1320,8 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
                 apply_chat_template=lambda messages, *, enable_thinking=True, **options: [1, 2, int(enable_thinking)]
             )
 
-            def record(body):
+            def record(body, *, routing_key):
+                routing_keys.append(routing_key)
                 requests.append(body)
                 return 200, GENERATED
 
@@ -1358,6 +1360,7 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
     samples = asyncio.run(generate())
     assert all(sample.reward == 0.25 and sample.status == FakeSample.Status.COMPLETED for sample in samples)
     assert made[0].router_url == "http://10.0.0.1:3000"
+    assert all(routing_keys) and len(set(routing_keys)) == len(source.tasks)
     assert sorted(requests, key=lambda request: request["sampling_params"]["sampling_seed"]) == [
         {
             "input_ids": [1, 2, index],
@@ -1501,7 +1504,7 @@ class EndTokenChat(Chat):
         texts = [message["content"] + "<end>" for message in messages]
         return [9 if piece == "<end>" else ord(piece) for piece in re.findall("<end>|.", "".join(texts))]
 
-    def generate(self, body: Mapping[str, Any]) -> tuple[int, Any]:
+    def generate(self, body: Mapping[str, Any], *, routing_key: str | None = None) -> tuple[int, Any]:
         self.bodies.append(body)
         text = "ok" if body["sampling_params"].get("skip_special_tokens", True) else "ok<end>"
         log_probs = [[-0.1, token, None] for token in (ord("o"), ord("k"), 9)]
@@ -1766,8 +1769,8 @@ def test_training_rewards_exclude_provider_refusals_and_terminal_service_failure
     class RetryingChat(Chat):
         """Return each configured HTTP status in call order."""
 
-        def generate(self, body: Mapping[str, object]):
-            reply = super().generate(body)
+        def generate(self, body: Mapping[str, object], *, routing_key: str | None = None):
+            reply = super().generate(body, routing_key=routing_key)
             status = statuses[len(self.bodies) - 1]
             return reply if status == 200 else (status, "unavailable")
 

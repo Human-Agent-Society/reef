@@ -69,12 +69,16 @@ class TrialEngineChat(RolloutChat):
         if limit is not None and (type(limit) is not int or limit <= 0):
             raise ValueError("Trial max_new_tokens must be a positive integer or None.")
         self.chat = chat
+        # The engine client serves many trials. Sticky router policies need a distinct key per conversation.
+        self.routing_key = uuid.uuid4().hex
         self.sampling_json = json.dumps(dict(sampling_params), allow_nan=False)
         self.context_refused = False
 
     def answer(self, path: str, payload: Any) -> tuple[int, Mapping[str, Any]]:
         """Forward the request to the shared engine with this trial's recorded sampler options."""
-        status, body = self.chat.answer(path, payload, sampling_params=json.loads(self.sampling_json))
+        status, body = self.chat.answer(
+            path, payload, sampling_params=json.loads(self.sampling_json), routing_key=self.routing_key
+        )
         self.context_refused = status == 400 and body["error"].get("code") == CONTEXT_LENGTH_EXCEEDED_CODE
         return status, body
 
@@ -177,12 +181,15 @@ class EngineChat(RolloutChat):
             return list(rendered)
         return encoder.encode(rendered)
 
-    def generate(self, body: Mapping[str, Any]) -> tuple[int, Any]:
+    def generate(self, body: Mapping[str, Any], *, routing_key: str | None = None) -> tuple[int, Any]:
         """POST ``body`` to the router's ``/generate``: the status and the decoded answer, or the error text."""
+        headers = {"Content-Type": "application/json"}
+        if routing_key is not None:
+            headers["X-SMG-Routing-Key"] = routing_key
         request = urllib.request.Request(
             f"{self.router_url}/generate",
             data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         try:
@@ -192,7 +199,12 @@ class EngineChat(RolloutChat):
             return exc.code, exc.read().decode(errors="replace")[:400]
 
     def answer(
-        self, path: str, payload: Any, *, sampling_params: Mapping[str, Any] | None = None
+        self,
+        path: str,
+        payload: Any,
+        *,
+        sampling_params: Mapping[str, Any] | None = None,
+        routing_key: str | None = None,
     ) -> tuple[int, Mapping[str, Any]]:
         if path != CHAT_COMPLETIONS_PATH:
             return 404, {"error": {"message": f"no route {path}"}}
@@ -230,7 +242,7 @@ class EngineChat(RolloutChat):
         if self.topk_logprobs:
             request["top_logprobs_num"] = self.topk_logprobs
         try:
-            status, answer = self.generate({**request, "input_ids": prompt})
+            status, answer = self.generate({**request, "input_ids": prompt}, routing_key=routing_key)
         except (OSError, ValueError) as exc:
             return 502, {"error": {"message": f"the rollout engines failed: {exc}"}}
         if status == 400 and any(refusal in str(answer) for refusal in ENGINE_CONTEXT_REFUSALS):

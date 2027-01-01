@@ -6,6 +6,8 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 BASE_MODULE = "import json\n\nfrom reef.core import values\n\n\ndef read(text):\n    return json.loads(text)\n"
 #: Files that git tracks in the checkout of these tests.
@@ -265,3 +267,34 @@ def test_the_script_reads_renames_from_git_and_falls_back_to_the_full_suite(
     git("commit", "-q", "-m", "move into the package")
     assert selection.main([renamed]) == 0
     assert output.read_text() == "suite=skip\nsuite=full\nsuite=full\n"
+
+
+@given(
+    st.sampled_from(["def fn():", "async def fn():", "class Thing:\n    def fn(self):"]),
+    st.sampled_from(["", "class Eager:\n    ", "if enabled:\n    "]),
+    st.sampled_from(["import transformers", "from transformers import AutoTokenizer", "__import__('transformers')"]),
+)
+def test_moving_an_optional_dependency_to_import_time_runs_the_wheel_suite(deferred, eager, statement):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(Path(__file__).resolve().parents[2] / ".github/scripts"))
+        selector = importlib.import_module("select_wheel_suite")
+        path = "reef/core/example.py"
+        before = deferred + "\n        " + statement
+        after = eager + statement
+        result = selector.wheel_suite([modified(selector, path)], {path: (before, after)}, frozenset(), CHECKOUT)
+        assert result.full
+        assert f"{path}: imports transformers" in result.reasons
+
+
+@given(st.sampled_from(["def", "async def"]), st.sampled_from(["transformers", "numpy", "torch"]))
+def test_moving_a_dynamic_import_into_a_return_annotation_runs_the_suite(kind, dependency):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(Path(__file__).resolve().parents[2] / ".github/scripts"))
+        selector = importlib.import_module("select_wheel_suite")
+        path = "reef/core/example.py"
+        prefix = f"from importlib import import_module as load\n{kind} fn()"
+        before = prefix + f":\n    return load('{dependency}')"
+        after = prefix + f" -> load('{dependency}'):\n    pass"
+        result = selector.wheel_suite([modified(selector, path)], {path: (before, after)}, frozenset(), CHECKOUT)
+        assert result.full
+        assert f"{path}: imports {dependency}" in result.reasons

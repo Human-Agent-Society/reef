@@ -18,6 +18,8 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import replace
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from reef.control.evaluation_progress import (
     CANCELLED_ERROR,
     STOPPED_ERROR,
@@ -59,6 +61,7 @@ from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import NewWork, WorkItem
 from reef.evaluation.service.worker import SERVE_POLL_S, SERVE_WAIT_S
 from reef.protocol.base import ReefError
+from reef.storage.scenario.automatic import AUTOMATIC_START_PREFIX
 from reef.storage.scenario.evaluations import EvaluationStore, KeyedEvaluationStore, StoredEvaluation
 
 logger = logging.getLogger(__name__)
@@ -78,7 +81,8 @@ class EvaluationResults:
     Service settings require a positive, finite interval.
     For a pending start with missing initial work, start_work_expired compares the evaluation's age
     with that interval. At or beyond the interval, recovery fails the evaluation because the queue
-    may have removed completed work. Below it, recovery appends the missing work.
+    may have removed completed work. Journaled automatic starts stay protected while active.
+    For these and for younger starts, recovery appends the missing work.
 
     The optional thread runs read_results until the stopped event is set. The due_settles map holds
     times of the queue (``WorkQueue.current_time``) by scenario and evaluation ID. Its lock, due_settles_lock, also guards
@@ -115,14 +119,16 @@ class EvaluationResults:
         """Stop the thread. Queued rollouts stay in the queue; another instance of the service ends them."""
         self.stopped.set()
         if self.thread is not None:
-            self.thread.join(timeout=5)
+            # A marker read may still hold the scenario. Let it leave before the caller closes
+            # the store or a subsequent open clears the stop event for a new reader.
+            self.thread.join()
             self.thread = None
 
     def read_results(self) -> None:
         """Fail the evaluations whose rollouts the queue lost (``fail_stopped``), then settle each evaluation whose
         rollouts changed, and each one whose due settle time came (``due_settles``), until ``close``. A first read of
         the changes reads every item, so a new thread settles each evaluation, and finds the due times again."""
-        self.fail_stopped()
+        reconcile_at: float | None = 0.0
         sequence = 0
         replay_preparations_at: float | None = 0.0
         # The state of each rollout that its evaluation was settled with (``settled_state``). A change that leaves it,
@@ -130,6 +136,17 @@ class EvaluationResults:
         settled: OrderedDict[str, tuple[str, int, bool]] = OrderedDict()
         settled_limit = 100_000
         while not self.stopped.is_set():
+            if reconcile_at is not None and time.time() >= reconcile_at:
+                try:
+                    self.fail_stopped()
+                except (SQLAlchemyError, ReefError, OSError, RuntimeError):
+                    logger.exception("could not reconcile stopped evaluations")
+                    reconcile_at = time.time() + DUE_SETTLE_RETRY_SECONDS
+                else:
+                    reconcile_at = None
+            self.activations.reconcile_due(self.stopped)
+            if self.stopped.is_set():
+                return
             if replay_preparations_at is not None and time.time() >= replay_preparations_at:
                 # Failure of this scan must not stall ordinary rollout settlement.
                 try:
@@ -185,6 +202,8 @@ class EvaluationResults:
                 if not self.settle_changed(scenario, evaluation_id):
                     self.settle_after(scenario, evaluation_id, now + DUE_SETTLE_RETRY_SECONDS)
             for activation_key, retry in activations.items():
+                if self.stopped.is_set():
+                    return
                 # A failed activation of a waiting request ends no evaluation: the reader goes on with the
                 # other evaluations, and logs the failure as ``settle_changed`` logs a failed settle.
                 try:
@@ -605,9 +624,16 @@ class EvaluationResults:
                     stop_reason=result.reason,
                 )
                 self.keep_progress(current.name, evaluations, failed)
-        except InternalError:
+        except (InternalError, SQLAlchemyError, OSError, RuntimeError):
+            # The end and its marker can already be committed despite a lost reply. A later
+            # rollout settle sees a finished evaluation, so only marker recovery can activate it.
+            if activates:
+                self.activations.reconcile_later(current.name)
             raise
         except (ReefError, ValueError) as exc:
+            if activates and isinstance(exc, ReefError) and exc.retryable:
+                self.activations.reconcile_later(current.name)
+                raise
             # The evaluation ended already: nothing is left to record it in.
             logger.warning("could not store the end of evaluation %s: %s", evaluation_id, exc)
             return False
@@ -625,6 +651,8 @@ class EvaluationResults:
             else None
         )
         for scenario in self.access.registry.directory.names():
+            if self.stopped.is_set():
+                return
             try:
                 if startup_source is not None:
                     # Inspect storage directly so idle scenarios are not loaded into ScenarioRegistry.
@@ -667,7 +695,7 @@ class EvaluationResults:
                             )
             except Exception:
                 logger.exception("could not fail the stopped evaluations of %s", scenario)
-        self.activations.reconcile_pending_activations(source=startup_source)
+        self.activations.reconcile_pending_activations(source=startup_source, stopped=self.stopped)
 
     def start_work_expired(self, stored: StoredEvaluation) -> bool:
         """Return whether the queue could already have removed the initial work for this start."""
@@ -679,7 +707,14 @@ class EvaluationResults:
         """Publish the pending work under the scenario lock, or fail if the queue could have removed it."""
         work = NewWork(**json.loads(first_work_json))
         if self.reads.queue.read(work.queue, work.id) is None:
-            if self.start_work_expired(stored):
+            # The retention sweeper protects initial work while its automatic evaluation is active.
+            # A journaled start can therefore recover a failed append even after a long outage.
+            expired = self.start_work_expired(stored)
+            if expired and evaluations.start_ids([stored.evaluation_id]).get(stored.evaluation_id, "").startswith(
+                AUTOMATIC_START_PREFIX
+            ):
+                expired = False
+            if expired:
                 stored = evaluations.fail(
                     stored.evaluation_id, error=STOPPED_ERROR, finished_at=time.time(), stop_reason="service_stopped"
                 )

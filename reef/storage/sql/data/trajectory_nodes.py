@@ -20,7 +20,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from reef.core.trajectory.atif_calls import AtifCall, CallShape, atif_entries, atif_reply, call_shape
 from reef.core.trajectory.index import CallKey, ParentCandidate, best_parent, reply_sha256
 from reef.core.trajectory.payloads import atif_agent
-from reef.protocol.base import ReefError, canonical_json
+from reef.protocol.base import ReefError
 from reef.storage.data.segments import SegmentLine, SegmentPartition
 from reef.storage.sql.tables import IN_LIST_SIZE, ScopedTable, batches
 
@@ -102,6 +102,12 @@ class NodeContent(NamedTuple):
         )
 
 
+def trajectory_json(value: object) -> str:
+    """Keep object order in stored content. Templates print schemas and arguments in that order, while
+    comparisons and digests use canonical JSON."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def node_line(entries_json: str, shape_json: str | None, call_json: str) -> str:
     """The segment line of a trajectory node: one JSON object of its entries, its root shape or null, and its call."""
     return f'{{"call":{call_json},"entries":{entries_json},"shape":{shape_json or "null"}}}'
@@ -111,9 +117,9 @@ def node_texts(line: str) -> tuple[str, str | None, str]:
     """The ``entries_json``, ``shape_json`` and ``call_json`` of a node from its segment line (``node_line``)."""
     node = json.loads(line)
     return (
-        canonical_json(node["entries"]),
-        None if node["shape"] is None else canonical_json(node["shape"]),
-        canonical_json(node["call"]),
+        trajectory_json(node["entries"]),
+        None if node["shape"] is None else trajectory_json(node["shape"]),
+        trajectory_json(node["call"]),
     )
 
 
@@ -145,7 +151,7 @@ def hashes_of(wanted: Iterable[tuple[NewNode, Sequence[str]]]) -> list[str]:
 def node_call_json(payload: Mapping[str, Any], shape: CallShape) -> str:
     """The ``call_json`` of the node of ``payload``: its reply entries and call fields."""
     reply, call = atif_reply(payload, shape)
-    return canonical_json({"reply": reply, "call": call})
+    return trajectory_json({"reply": reply, "call": call})
 
 
 @dataclass(frozen=True)
@@ -454,11 +460,11 @@ class TrajectoryNodes:
                 node.declared_parent,
             )
             start = 0 if parent is None else parent.entry_count
-            entries_json = canonical_json(atif_entries(node.payload, shape, start))
+            entries_json = trajectory_json(atif_entries(node.payload, shape, start))
             shape_json = None
             if parent is None:
                 agent = atif_agent(node.payload["tools"], shape.provider) if shape.has_tools else None
-                shape_json = canonical_json({"shape": shape.as_json(), "agent": agent})
+                shape_json = trajectory_json({"shape": shape.as_json(), "agent": agent})
             values.append(
                 {
                     **self.nodes.scope,

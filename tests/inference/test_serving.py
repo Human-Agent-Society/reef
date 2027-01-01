@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +20,7 @@ from reef.artifact.sources import REFERENCE_FILE, DownloadedSnapshot, HuggingFac
 from reef.core.http.remote import ENGINE_GROUP_NAME
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
-from reef.core.weight_layout import ADAPTER_DIR
+from reef.core.weight_layout import ADAPTER_DIR, ArtifactWeights, WeightFiles
 from reef.inference.contracts import InferenceHandler
 from reef.inference.deployment import InferenceService
 from reef.inference.engine_groups import (
@@ -393,6 +394,42 @@ def test_weight_load_reuse_follows_artifact_identity_across_storage_snapshots(en
         assert len(engines.events) == calls
         assert serving.activate_checkpoint(other, scenario="math") != version
         assert len(engines.events) > calls
+    finally:
+        serving.shutdown()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="cross-process checkout locks use flock")
+@pytest.mark.parametrize("adapter", [False, True])
+def test_recovery_keeps_the_checkout_even_when_a_plugin_copies_the_path(engines, tmp_path, adapter):
+    from reef.artifact.git_lfs_cache import forget_checkout, pin_checkout
+
+    class RebuiltPaths(ArtifactWeights):
+        def weight_files(self, artifact_dir, layout):
+            return WeightFiles(Path(artifact_dir) / (ADAPTER_DIR if adapter else ""), layout)
+
+    running = RunningEngines(engines)
+    if adapter:
+        serving = opened(AdapterServingRuntime(running, Handler(), adapter_capacity=1, weights=RebuiltPaths()))
+        save = saved_adapter
+    else:
+        serving = opened(FullWeightServingRuntime(running, Handler(), weights=RebuiltPaths()))
+        save = saved_full_weights
+    first = save(tmp_path / ("a" * 40))
+    candidate = published_snapshot(save(tmp_path / "candidate"), "next")
+    try:
+        version = serving.activate_checkpoint(published_snapshot(pin_checkout(first), "first"), scenario="math")
+        engines.misreport = "stale:1"
+        with pytest.raises((AdapterResidencyError, RuntimeContractError)):
+            serving.activate_checkpoint(candidate, scenario="math")
+        engines.misreport = None
+        forget_checkout(first)
+        for _ in range(2):
+            engines.dead = 1
+            serving.recover_engines()
+            assert engines.loads()[-1][3] == version
+            assert engines.loads()[-1][4].is_dir()
+        serving.activate_checkpoint(candidate, scenario="math")
+        assert not first.exists()
     finally:
         serving.shutdown()
 

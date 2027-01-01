@@ -19,6 +19,7 @@ from reef.artifact.artifact import (
     Artifact,
     ArtifactConflictError,
     ArtifactError,
+    ArtifactMaterializationError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
     ArtifactSourceError,
@@ -28,6 +29,7 @@ from reef.artifact.artifact import (
 from reef.artifact.backend import ArtifactBackend, RepositoryBackend, RepositoryBackendContext, StoredFiles, StoredTree
 from reef.artifact.composite import link_or_copy
 from reef.artifact.git_client import GitClient
+from reef.artifact.git_lfs_cache import forget_checkout, pin_checkout, trim_checkouts
 from reef.artifact.git_lfs_contents import (
     CONTENT_DIRECTORY,
     DISCARDED_SUFFIX,
@@ -347,9 +349,27 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             raise ArtifactNotFoundError(f"a snapshot's revision is a full commit ID, not {revision!r}")
         return self._workspace.cache_dir / f"{revision}{suffix}"
 
+    def checkout(
+        self,
+        destination: Path,
+        revision: str,
+        *,
+        component: str | None = None,
+        paths: tuple[str, ...] | None = None,
+    ) -> Path:
+        """Pin the installed checkout before exposing any file to a reader."""
+        while True:
+            self._workspace.cache_checkout(destination, revision, component=component, paths=paths)
+            try:
+                pinned = pin_checkout(destination)
+            except OSError as exc:
+                raise ArtifactMaterializationError(f"could not keep checkout of {revision}: {exc}") from exc
+            if pinned is not None:
+                return pinned
+
     def materialize(self, ref: SnapshotRef) -> Artifact:
         destination = self.checkout_path(ref.revision)
-        self._workspace.cache_checkout(destination, ref.revision)
+        destination = self.checkout(destination, ref.revision)
         return Artifact(ref, None, local_path=destination, metadata=materialized_metadata(destination))
 
     def materialize_component(self, ref: SnapshotRef, name: str) -> Artifact:
@@ -367,7 +387,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         if name not in manifest.entries:
             raise ArtifactNotFoundError(f"snapshot {ref.revision!r} binds no component {name!r}")
         destination = self.checkout_path(ref.revision, f".{name}")
-        self._workspace.cache_checkout(destination, ref.revision, component=name)
+        destination = self.checkout(destination, ref.revision, component=name)
         return Artifact(
             snapshot.ref,
             None,
@@ -400,7 +420,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         prefix = "" if component is None else f"{component}/"
         digest = hashlib.sha256("\0".join((prefix, *paths)).encode()).hexdigest()[:16]
         destination = self.checkout_path(ref.revision, f".files-{digest}")
-        self._workspace.cache_checkout(destination, ref.revision, component=component, paths=paths)
+        destination = self.checkout(destination, ref.revision, component=component, paths=paths)
         if manifest is None or component is None:
             return Artifact(snapshot.ref, None, local_path=destination, metadata=snapshot.storage_metadata)
         return Artifact(
@@ -610,6 +630,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                 fsync_tree(tree, skip_files=linked_unreadable)
                 tree.rename(destination)
                 durable_files.fsync_dir(destination.parent)
+            pin_checkout(destination)
         except OSError:
             # Publication already succeeded. Materialization can fetch the snapshot later.
             return
@@ -725,7 +746,7 @@ class GitLFSArtifactBackend(ArtifactBackend):
         """List registered scenarios from one ``ls-remote`` without acquiring any scenario workspace lock."""
         return tuple(sorted(set(self.persisted_registrations())))
 
-    def read_refs(self, *names: str, timeout_s: float | None = None) -> dict[str, str]:
+    def read_refs(self, *names: str) -> dict[str, str]:
         """Read refs matching ``names`` from the configured repository without taking any scenario workspace lock."""
         return read_remote_refs(
             GitClient(self._work_dir / ".registration-check", self._git_config),
@@ -733,7 +754,7 @@ class GitLFSArtifactBackend(ArtifactBackend):
             names,
             local_repository=local_directory(str(self._repository)),
             source_error=True,
-            timeout_s=timeout_s,
+            timeout_s=REGISTRATION_CHECK_TIMEOUT_SECONDS,
         )
 
     def has_persisted_registration(self, scenario: str) -> bool:
@@ -741,7 +762,7 @@ class GitLFSArtifactBackend(ArtifactBackend):
             return False
         encoded = encoded_scenario(scenario)
         ref_name = self._refs.scenario(encoded)
-        return bool(self.read_refs(ref_name, timeout_s=REGISTRATION_CHECK_TIMEOUT_SECONDS))
+        return bool(self.read_refs(ref_name))
 
     @property
     def archives_registrations(self) -> bool:
@@ -837,13 +858,14 @@ class GitLFSArtifactBackend(ArtifactBackend):
             if entry.name.split(".", 1)[0] not in snapshots:
                 continue
             if entry.is_dir():
-                shutil.rmtree(entry, ignore_errors=True)
+                forget_checkout(entry)
             else:
                 entry.unlink(missing_ok=True)
 
     def reclaim_discarded(self) -> None:
-        """Free what discarded content holds on this host, in two steps.
+        """Reclaim cold checkouts and free what discarded content holds on this host.
 
+        - Retry checkout retirements left by interrupted readers or scenario cleanup.
         - Remove each cache entry whose marker (``GitLFSContents.mark_discarded``) is older than the start
           of the previous call of this factory, unless a content ref names the entry's commit again. So an entry
           that a discard marked before one sweep goes in the next sweep, and a process that reads the entry has at
@@ -854,6 +876,9 @@ class GitLFSArtifactBackend(ArtifactBackend):
         sweep, and a cache entry stays until the sweep after the one that follows its discard. A remote
         repository keeps its objects: its server decides when an object with no ref goes.
         """
+        markers = self._cache_dir / ".checkouts"
+        if os.name != "nt" and markers.is_dir():
+            trim_checkouts(markers)
         previous, self.reclaimed_at = self.reclaimed_at, time.time()
         client = GitClient(self._work_dir / ".registration-check", self._git_config)
         repository_exists = not (isinstance(self._repository, Path) and not self._repository.exists())

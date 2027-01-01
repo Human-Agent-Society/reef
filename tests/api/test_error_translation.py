@@ -365,7 +365,9 @@ def test_middleware_answers_mapped_errors_and_lets_the_rest_become_a_500(caplog:
             crashed = await client.get("/internal")
             assert crashed.status == 500
             assert "the engine went down" not in await crashed.text()
-            assert not [record for record in caplog.records if record.name == "reef.core.http.errors"]
+            request_id = crashed.headers["X-Request-ID"]
+            assert (await crashed.json())["request_id"] == request_id
+            assert any(request_id in record.getMessage() and record.exc_info for record in caplog.records)
         finally:
             await client.close()
 

@@ -676,3 +676,18 @@ def test_distinct_s3_keys_need_distinct_files_and_folders(s3):
         assert client.downloads == []
 
     check()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("method", ["model_info", "hf_hub_download"])
+def test_transport_errors_without_a_hub_response_are_retryable(tmp_path, monkeypatch, method):
+    from huggingface_hub.errors import HTTPError
+
+    def fail(*args, **kwargs):
+        raise HTTPError("lost connection")
+
+    hub = MemoryHub(tmp_path / "cache", "org/model", {"config.json": b"{}"})
+    monkeypatch.setattr(hub, method, fail)
+    with pytest.raises(ArtifactSourceError) as failure:
+        HuggingFaceRevisionFiles("org/model", COMMIT, hub).read_bytes("config.json")
+    assert failure.value.retryable

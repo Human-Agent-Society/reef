@@ -13,6 +13,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
 
@@ -216,7 +218,7 @@ def run_step(
     model_mod.get_batch = lambda _iter, _keys, *_a, **_kw: dict(batch_data)
     # Re-install hook around the fresh test get_batch.
     response_logits.install_get_batch_hook(model_mod, args)
-    batch = model_mod.get_batch(None, ["tokens"])
+    batch = model_mod.get_batch(None, ["tokens", "rollout_mask_sums"])
     logits, _ = head(hidden, weight=weight)
     logits = logits.transpose(0, 1).contiguous().float()
     loss, _, log_dict = loss_mod.loss_function(args, batch, 1, len(batch["total_lengths"]), logits)
@@ -290,9 +292,9 @@ def test_cp1_response_only_logits_match_full_values_and_gradients(
         head_opt, hidden_opt, model_mod, loss_mod, raw_batch, args, weight=shared_opt
     )
 
-    # Kept rows: (3+1) + (3+1) + (0+1) = 9, vs full packed_len = 12 + 4 + 9 + 5 = 30.
+    # Kept rows: (2+1) + (3+1) + (0+1) = 8, vs full packed_len = 12 + 4 + 9 + 5 = 30.
     assert head_ref.seen_rows == [30]
-    assert head_opt.seen_rows == [9]
+    assert head_opt.seen_rows == [8]
     torch.testing.assert_close(loss_opt, loss_ref, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(logs_opt["values"], logs_ref["values"], rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(d_hidden_opt, d_hidden_ref, rtol=1e-5, atol=1e-6)
@@ -352,6 +354,7 @@ def test_zigzag_cp2_response_only_logits_match_full_values_and_gradients(
         cp_utils.slice_log_prob_with_cp(torch.randn(r), int(t.numel()), r)
         for t, r in zip(tokens_list, response_lengths, strict=True)
     ]
+    raw_batch["loss_masks"][1][[0, 3, 6, 8]] = 0
     if with_top_p:
         raw_batch["rollout_top_p_token_ids"] = [
             torch.tensor([i % vocab_size for i in range(r * 2)], dtype=torch.long) for r in response_lengths
@@ -387,7 +390,8 @@ def test_zigzag_cp2_response_only_logits_match_full_values_and_gradients(
     response_logits.install_compact_cp_loss_hooks(loss_mod, model_mod)
     response_logits.install_response_only_logits([WrappedChunk(head_opt)], args)
     head_opt.seen_rows.clear()
-    compact_batch = model_mod.get_batch(None, ["tokens"])
+    compact_batch = model_mod.get_batch(None, ["tokens", "rollout_mask_sums"])
+    assert compact_batch["response_lengths"][1] == (10 if with_top_p else 7)
     logits_opt, _ = head_opt(hidden_opt)
     loss_opt, _, logs_opt = loss_mod.loss_function(
         args, compact_batch, 1, len(tokens_list), logits_opt.transpose(0, 1).contiguous().float()
@@ -796,3 +800,37 @@ def test_openclawrl_teacher_callback_validates_schedule_bounds(monkeypatch: pyte
             )
     finally:
         sys.modules.pop(module_name, None)
+
+
+@given(prompt=st.integers(1, 48), mask=st.lists(st.booleans(), min_size=1, max_size=80), cp_size=st.integers(1, 8))
+@example(prompt=2, mask=[False, True, True, False, True, False, True, True], cp_size=2)
+@settings(deadline=None)
+def test_compaction_keeps_every_trained_target_on_its_original_chunk(
+    prompt: int, mask: list[bool], cp_size: int
+) -> None:
+    new_prompt, keep = response_logits.trained_positions(torch.tensor(mask), prompt, cp_size)
+    kept = keep.nonzero().flatten().tolist()
+    assert new_prompt >= 1
+    assert sum(mask) == sum(mask[i] for i in kept)
+    chunks = 1 if cp_size == 1 else 2 * cp_size
+    old_width = (prompt + len(mask) + chunks - 1) // chunks
+    new_width = (new_prompt + len(kept) + chunks - 1) // chunks
+    for new, old in enumerate(kept):
+        assert (prompt + old - 1) // old_width == (new_prompt + new - 1) // new_width
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"loss_type": "custom_loss"},
+        {"use_opsm": True},
+        {"save_debug_train_data": "save"},
+        {"custom_pg_loss_reducer_function_path": "reducer"},
+        {"skip_response_tokens": 1},
+        {"custom_tis_function_path": "tis"},
+        {"score_centering": True},
+    ],
+)
+def test_mask_compaction_excludes_position_sensitive_losses_and_scoring(options: dict[str, object]) -> None:
+    assert not response_logits.trained_rows_enabled(base_args(**options), {}, ["rollout_mask_sums"])
+    assert not response_logits.trained_rows_enabled(base_args(), {}, ["tokens", "loss_masks"])

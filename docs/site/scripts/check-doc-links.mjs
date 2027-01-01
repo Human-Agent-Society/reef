@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { linesOf, obsoleteGuide } from "./check-input.mjs";
+import { linesOf, obsoleteGuide, siteRoutes } from "./check-input.mjs";
 import GithubSlugger from "github-slugger";
 import { marked, Parser } from "marked";
 import { RstToHtmlCompiler } from "rst-compiler";
@@ -220,17 +220,16 @@ for (const { source, destination } of redirects) {
 
 // /docs is served by app/docs/page.tsx, which redirects into the reading order.
 if (existsSync(join(docsRoot, "site/app/docs/page.tsx"))) siteSlugs.add("");
-const siteSources = [
-  ...filesWithExtension(join(docsRoot, "site/app"), ".tsx"),
-  ...filesWithExtension(join(docsRoot, "site/components"), ".tsx"),
-];
+const siteSources = ["app", "components", "lib"].flatMap(directory =>
+  [".tsx", ".ts"].flatMap(extension => filesWithExtension(join(docsRoot, "site", directory), extension)),
+);
 for (const file of siteSources) {
   const content = readFileSync(file, "utf8");
-  for (const match of content.matchAll(/href=["'](\/docs(?:\/[^"'#?]*)?)["']/g)) {
-    const route = match[1].replace(/\/$/, "");
+  for (const href of siteRoutes(content)) {
+    const route = href.replace(/\/$/, "");
     const slug = route === "/docs" ? "" : route.slice("/docs/".length);
     if (!siteSlugs.has(slug)) {
-      failures.push(`missing site route: ${relative(repoRoot, file)} -> ${match[1]}`);
+      failures.push(`missing site route: ${relative(repoRoot, file)} -> ${href}`);
     }
   }
 }

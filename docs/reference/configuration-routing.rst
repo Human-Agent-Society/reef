@@ -27,8 +27,8 @@ This deployment file (``serve.yaml``) routes requests by a version 2 `routing ma
 - Set ``reef.tokens``. Leave ``training.backend`` unset.
 - The manifest names the model of each target. A routed scenario's first request creates it, with the model of its
   default target.
-- ``inference.upstream_url`` is the provider of a scenario that the manifest does not route. Such a scenario names
-  its model (`The model of a scenario <http-api-scenarios.rst#the-model-of-a-scenario>`__).
+- A managed deployment serves only the scenarios in the manifest. A request for another scenario gets HTTP 403
+  (``unknown_scenario``) before any provider is called.
 - The routed scenarios run no recipe: they keep their records and train nothing.
 - Start each model endpoint before you start Reef.
 
@@ -245,6 +245,10 @@ External router lifecycle
 Set ``reef.routing-deployment.lifecycle: external``. Build a Semantic Router image from the pinned commit of this Reef
 release, and name it in ``deployment.semantic_router_image`` of the manifest. Each inference replica needs its own router
 on loopback.
+
+With this lifecycle, scenarios outside the manifest use the ordinary inference routes and
+``inference.upstream_url``. Each such scenario names
+its model (`The model of a scenario <http-api-scenarios.rst#the-model-of-a-scenario>`__).
 
 #. Set ``REEF_SR_MANAGEMENT_TOKEN`` and ``REEF_SR_SELECTION_TOKEN``.
 #. Generate the config, and start the router in the replica's network namespace. Run it as the user who generated

@@ -152,26 +152,30 @@ class ReefGuidanceTTTHarness(SearchHarness):
     def run_step(self, step: int) -> tuple[GuidanceRolloutResult, ...]:
         if step < 0:
             raise ValueError("step must be non-negative")
-        archive_timestep = step + 1
-        groups = tuple(self._prepare_group(group, archive_timestep) for group in range(self.groups_per_step))
-        tasks = [(context, rollout) for context in groups for rollout in range(self.rollouts_per_group)]
-        with ThreadPoolExecutor(max_workers=min(self.max_workers, len(tasks))) as pool:
-            futures = [
-                pool.submit(self._rollout, context, step, archive_timestep, rollout) for context, rollout in tasks
-            ]
-            results = tuple(future.result() for future in futures)
-        if len(results) != self.groups_per_step * self.rollouts_per_group:
-            raise RuntimeError("Guidance-TTT step returned the wrong rollout count")
-        self.library.assert_runtime_config(
-            rollout_n=self.rollouts_per_group,
-            puct_c=self.library.puct_c,
-            puct_q_mode="best_child",
-            max_buffer_size=self.library.max_buffer_size,
-            topk_children=self.library.topk_children,
-            discover_compat=True,
-            groups_per_batch=self.groups_per_step,
-            score_direction=self.contract.score_direction,
-        )
+        with self.library.step():
+            archive_timestep = step + 1
+            groups = tuple(self._prepare_group(group, archive_timestep) for group in range(self.groups_per_step))
+            tasks = [(context, rollout) for context in groups for rollout in range(self.rollouts_per_group)]
+            with ThreadPoolExecutor(max_workers=min(self.max_workers, len(tasks))) as pool:
+                futures = [
+                    pool.submit(self._rollout, context, step, archive_timestep, rollout) for context, rollout in tasks
+                ]
+                results = tuple(future.result() for future in futures)
+            if len(results) != self.groups_per_step * self.rollouts_per_group:
+                raise RuntimeError("Guidance-TTT step returned the wrong rollout count")
+            self.library.assert_runtime_config(
+                rollout_n=self.rollouts_per_group,
+                puct_c=self.library.puct_c,
+                puct_q_mode="best_child",
+                max_buffer_size=self.library.max_buffer_size,
+                topk_children=self.library.topk_children,
+                discover_compat=True,
+                groups_per_batch=self.groups_per_step,
+                score_direction=self.contract.score_direction,
+            )
+        # A full grid of reports can start training immediately. Publish only after the archive save succeeds.
+        with ThreadPoolExecutor(max_workers=min(self.max_workers, len(results))) as pool:
+            list(pool.map(self.report_rollout, results))
         return results
 
     def _prepare_group(self, group: int, archive_timestep: int) -> _GroupContext:
@@ -320,33 +324,9 @@ class ReefGuidanceTTTHarness(SearchHarness):
             },
         )
         child = self.library.submit_child(context.group_uid, entry)
-        comparison_set = f"tttd-step-{step}-group-{context.group}"
         score = float(verification.reward)
         if not math.isfinite(score):
             raise RuntimeError(f"verifier returned a non-finite reward: {score!r}")
-        self.client.report(
-            self.scenario,
-            {
-                "score": score,
-                "feedback": f"{verification.status}: {verification.message}",
-                "references": [agent_record_id],
-                "metadata": {
-                    "comparison_set": comparison_set,
-                    "algorithm": "ttt-discover",
-                    "step": step,
-                    "group": context.group,
-                    "rollout": rollout,
-                    "groups_per_step": self.groups_per_step,
-                    "rollouts_per_group": self.rollouts_per_group,
-                    "parent_id": context.parent.id,
-                    "search_value": verification.raw_score,
-                    "guidance_ttt": True,
-                    "prompt_mode": "summary_only",
-                    "archive_timestep": archive_timestep,
-                    "library_entry_id": entry.id,
-                },
-            },
-        )
         return GuidanceRolloutResult(
             step=step,
             group=context.group,
@@ -360,4 +340,30 @@ class ReefGuidanceTTTHarness(SearchHarness):
             entry_id=entry.id,
             child_node_id=None if child is None else child.id,
             guidance_finish_reason=guidance_finish_reason,
+        )
+
+    def report_rollout(self, result: GuidanceRolloutResult) -> None:
+        verification = result.verification
+        self.client.report(
+            self.scenario,
+            {
+                "score": result.reward,
+                "feedback": f"{verification.status}: {verification.message}",
+                "references": [result.agent_record_id],
+                "metadata": {
+                    "comparison_set": f"tttd-step-{result.step}-group-{result.group}",
+                    "algorithm": "ttt-discover",
+                    "step": result.step,
+                    "group": result.group,
+                    "rollout": result.rollout,
+                    "groups_per_step": self.groups_per_step,
+                    "rollouts_per_group": self.rollouts_per_group,
+                    "parent_id": result.parent_node_id,
+                    "search_value": verification.raw_score,
+                    "guidance_ttt": True,
+                    "prompt_mode": "summary_only",
+                    "archive_timestep": result.step + 1,
+                    "library_entry_id": result.entry_id,
+                },
+            },
         )

@@ -187,7 +187,7 @@ def test_a_batched_request_writes_and_records_its_directory_in_the_job_loops_dat
             job_keys = list(connection.scalars(select(job_store.job_directory_table.c.key)))
         with samples.data.transaction() as connection:
             sample_keys = list(connection.scalars(select(samples.data.job_directory_table.c.key)))
-        assert job_keys == [written.directory.key]
+        assert job_keys == [written.directory.directory_key]
         assert sample_keys == []
     finally:
         job_store.close()
@@ -222,7 +222,7 @@ def test_a_batched_task_request_copies_task_files_to_a_separate_job_store(tmp_pa
         assert written.directory.read().sample_count == 1
         with job_store.transaction() as connection:
             job_keys = list(connection.scalars(select(job_store.job_directory_table.c.key)))
-        assert job_keys == [written.directory.key]
+        assert job_keys == [written.directory.directory_key]
     finally:
         job_store.close()
         job_tasks.close()

@@ -548,6 +548,7 @@ def test_a_hermes_snapshot_converts_to_atif_with_harbors_converter(tmp_path: Pat
         ],
     }
     (tmp_path / "session_s1.json").write_text(json.dumps(snapshot, indent=2))
+    (tmp_path / "request_dump_s1_123.json").write_text("{broken dump")
     (document,) = reader_for("hermes-session-json").to_atif(tmp_path)
     steps = atif_steps(document)
     assert steps[0] == ("user", "Run echo", [], []) and steps[-1] == ("agent", "READY", [], [])
@@ -649,6 +650,7 @@ def test_hermes_reader_emits_a_session_event_then_one_event_per_message(tmp_path
         ],
     }
     (tmp_path / "session_s1.json").write_text(json.dumps(snapshot))
+    (tmp_path / "request_dump_s1_123.json").write_text("{broken dump")
     events = HermesSessionReader()(tmp_path)
     assert [event["type"] for event in events] == ["session", "message", "message", "message"]
     assert events[0] == {"type": "session", "session_id": "s1", "model": "m"}

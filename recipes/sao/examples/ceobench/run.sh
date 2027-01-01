@@ -4,8 +4,7 @@
 # trained while it is played. Setup (once): see README. State goes to $RUN_DIR.
 #
 # The stack is left running and a healthy one is reused; `docker compose down`
-# stops it. A trained stack is bound to its scenario, so switching
-# REEF_SCENARIO or RUN_DIR needs a restart.
+# stops it. Reusing REEF_SCENARIO continues that scenario, even with a new seed.
 set -euo pipefail
 cd "$(dirname "$0")"
 REEF_ROOT="$(cd ../../../.. && pwd)"
