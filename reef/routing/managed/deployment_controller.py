@@ -348,7 +348,7 @@ class RoutingDeploymentController(DeploymentPolicyHost):
             raise ValueError("managed routing requires routing_manifest, tokens and reef.host=127.0.0.1")
         if service.port == self.policy.sr_management_port:
             raise ValueError("reef.port must differ from routing sr_management_port")
-        source = self.startup_source()
+        source = Path(service.routing_manifest)
         snapshot = RoutingSnapshot.load(source)
         if snapshot.semantic_router_image is None:
             check_domain_classifier(snapshot)
