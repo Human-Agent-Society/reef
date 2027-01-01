@@ -195,7 +195,7 @@ class LocalState(HeldBuilds):
 @pytest.mark.integration
 @pytest.mark.parametrize("fails", [False, True])
 def test_stale_build_cleanup_blocks_all_reopeners_until_the_old_state_is_gone(
-    pool: ThreadPoolExecutor, fails: bool
+    pool: ThreadPoolExecutor, fails: bool, monkeypatch
 ) -> None:
     factory = LocalState()
     if fails:
@@ -209,11 +209,21 @@ def test_stale_build_cleanup_blocks_all_reopeners_until_the_old_state_is_gone(
     factory.releases[0].set()
     # The build made its state after the delete, and removes it. A call that comes now waits for the removal.
     assert factory.removing.wait(60) and factory.state == {0}
+    gate = factory._builds["demo"].ended
+    wait = gate.wait
+    reached = threading.Barrier(5)
+
+    def observe_wait(timeout=None):
+        reached.wait(timeout=30)
+        return wait(timeout)
+
+    monkeypatch.setattr(gate, "wait", observe_wait)
     later = pool.submit(factory, "demo")
     followers = [pool.submit(factory, "demo") for _ in range(3)]
     factory.releases[1].set()
     try:
-        assert not factory.starts[1].wait(0.1)
+        reached.wait(timeout=30)
+        assert not factory.starts[1].is_set()
         assert not any(call.done() for call in followers)
     finally:
         factory.remove.set()
