@@ -289,7 +289,7 @@ def top_level_tests_ignored(recipe_directory: Path) -> Callable[[str, list[str]]
 def copy_path(source: Path, target: Path) -> None:
     """Copy the file or the directory ``source`` to ``target``, making the parent directories."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    if source.is_dir():
-        shutil.copytree(source, target)
+    if source.is_dir() and not source.is_symlink():
+        shutil.copytree(source, target, symlinks=True)
     else:
-        shutil.copy2(source, target)
+        shutil.copy2(source, target, follow_symlinks=False)

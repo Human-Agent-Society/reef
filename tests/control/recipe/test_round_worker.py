@@ -9,10 +9,13 @@ import threading
 import tomllib
 from contextlib import closing
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 from tests.support.queue_transport import queue_server, remote
 from tests.support.recipe_sources import tar_gz
@@ -24,7 +27,7 @@ from reef.control.recipe.rounds.loop import TOKEN_GRACE_SECONDS
 from reef.control.recipe.rounds.worker import RoundTrialWorker, pack_carry, unpack_carry
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.http.auth import RoundCredential, round_token_for
-from reef.core.recipe_rounds.round_task import RoundNetwork
+from reef.core.recipe_rounds.round_task import RoundNetwork, copy_path
 from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
 from reef.core.work.inference import WITHDRAWAL, ServePayload
 from reef.core.work.queue import NewWork, WorkItem
@@ -409,3 +412,53 @@ def test_another_error_of_the_finish_is_not_a_refusal_of_the_output(tmp_path: Pa
     with pytest.raises(type(error), match=str(error)):
         rounds.finish_item(item, PRINTED.to_json())
     assert results == [PRINTED.to_json()]
+
+
+@pytest.mark.unit
+@given(target=st.sampled_from(["/work/notes/value", "missing", "value", "/other/path"]))
+@example(target="/work/notes/value")
+def test_carry_restores_links_without_following_them_on_the_host(target):
+    with TemporaryDirectory() as root:
+        source = Path(root) / "notes"
+        source.mkdir()
+        (source / "value").write_text("previous")
+        (source / "latest").symlink_to(target)
+        path = PurePosixPath("/work/notes")
+        data = pack_carry({path: source})
+        unpacked = unpack_carry(data, [path], Path(root) / "unpacked")
+        destination = Path(root) / "solution"
+        copy_path(unpacked[path], destination)
+        link = destination / "latest"
+        assert (destination / "value").read_text() == "previous"
+        if target == "/other/path":
+            assert not link.is_symlink()
+        else:
+            assert link.is_symlink()
+            assert str(link.readlink()) == ("missing" if target == "missing" else "value")
+
+
+@pytest.mark.unit
+@given(absolute=st.booleans(), name=st.sampled_from(["alias", "z-alias"]), content=st.text(max_size=12))
+def test_carry_interprets_parent_after_the_archived_symlink(absolute, name, content):
+    with TemporaryDirectory() as root:
+        source = Path(root) / "notes"
+        (source / "real/sub").mkdir(parents=True)
+        (source / "real/value").write_text(content)
+        (source / "value").write_text("other:" + content)
+        (source / name).symlink_to("real/sub")
+        path = PurePosixPath("/work/notes")
+        (source / "latest").symlink_to((path if absolute else PurePosixPath()) / name / ".." / "value")
+        unpacked = unpack_carry(pack_carry({path: source}), [path], Path(root) / "unpacked")
+        destination = Path(root) / "solution"
+        copy_path(unpacked[path], destination)
+        assert (destination / "latest").is_symlink()
+        assert (destination / "latest").read_bytes() == content.encode()
+
+
+@pytest.mark.unit
+def test_omitted_carry_link_reports_its_member_and_reason(tmp_path, caplog):
+    link = tmp_path / "latest"
+    link.symlink_to("/other/path")
+    path = PurePosixPath("/work/latest")
+    assert not unpack_carry(pack_carry({path: link}), [path], tmp_path / "unpacked")
+    assert "work/latest: target outside carry paths" in caplog.text
