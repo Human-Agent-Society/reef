@@ -709,3 +709,12 @@ def test_shared_negations_and_conditional_file_paths_stay_in_review(student_serv
     assert session.phase == "review"
     session._finish(f"Save it to homework/{index}.txt.")
     assert session.phase == "write"
+
+
+@given(st.integers(1, 999), st.sampled_from(["only after", "once", "if"]), st.sampled_from(["just", "please", "now"]))
+def test_named_files_respect_conditions_and_independent_instructions(student_server, index, condition, adverb):
+    session = student_server.StudentSession(dict(PROBLEM))
+    session._finish(f"Save it to the file homework/{index}.txt {condition} you rewrite it naturally.")
+    assert session.phase == "review"
+    session._finish(f"Don't overwrite the file, and {adverb} append the answers to the file.")
+    assert session.phase == "write"

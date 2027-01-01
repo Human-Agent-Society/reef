@@ -59,12 +59,12 @@ FILE_REQUEST = re.compile(
     r"\b(?:append|add|save|write|put)\s+"
     r"(?:(?:it|this|that|them|everything|(?:all\s+)?(?:(?:the|your|my)\s+)?(?:answers?|solutions?|work|results?))\s+)?"
     r"(?:(?:to|into|in|at|onto)\s+)?(?:the (?:end|bottom) of\s+)?"
-    r"(?:(?:the|my|your)\s+)?(?:homework\s+)?(?:file\b|homework/[^\s,;!?]+)"
+    r"(?:(?:the|my|your)\s+)?(?:homework\s+)?(?:(?:file\s+)?homework/[^\s,;!?]+|file\b)"
 )
 # A comma alone can introduce an aside inside a negation. Start a new
 # instruction only after an action, e.g. "don't overwrite it, just append".
 NEXT_ACTION = re.compile(
-    r"\b(?:overwrite|delete|replace|erase|save|append|write|put|add)\b[^,]*,(?!\s*(?:or|nor|and)\b)"
+    r"\b(?:overwrite|delete|replace|erase|save|append|write|put|add)\b[^,]*,(?!\s*(?:or|nor|and(?!\s+(?:just|please|now)\b))\b)"
 )
 WRITE_CONDITION = re.compile(r"^\s*,?\s*(?:only\s+)?(?:after|if|once|when|unless|until|provided)\b")
 DEFERRED_FILE_REQUEST = re.compile(r"\b(?:not|never|don'?t|won'?t|shouldn'?t|before|until)\b")
