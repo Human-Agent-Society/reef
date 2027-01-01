@@ -10,7 +10,6 @@ from contextlib import closing
 import pytest
 import sqlalchemy
 from sqlalchemy.schema import DropSchema
-from tests.support.runtime_stubs import StubTrainingComponent
 
 from reef.assembly import ScenarioReads, ServiceSettings
 from reef.control.scenario.live_objects import LiveObjects
@@ -22,6 +21,7 @@ from reef.storage.scenario.store import ScenarioSettings, StoredRecipeError
 from reef.storage.sql.data.schema import DATA_SCHEMA_STEPS
 from reef.storage.sql.scenario.schema import SCENARIO_FIRST_VERSION, SCENARIO_SCHEMA_STEPS
 from reef.storage.sql.setup import postgres_url
+from tests.support.runtime_stubs import StubTrainingComponent
 
 CURRENT_VERSION = SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS)
 OLDER_DATA_VERSION = len(DATA_SCHEMA_STEPS)

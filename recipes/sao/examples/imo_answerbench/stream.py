@@ -57,10 +57,9 @@ from reef_client import ReefClient, ReefClientError
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from training_state import SCENARIO, SERVICE_URL, TrainingProgress, read_scenario
-
 from harness.finish import reply_trains
 from harness.grader import answers_equal, extract_answer
+from training_state import SCENARIO, SERVICE_URL, TrainingProgress, read_scenario
 
 RECIPE = "sao"
 

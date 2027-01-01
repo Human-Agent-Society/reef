@@ -507,7 +507,7 @@ def converted_suffix(
 
 
 def training_exchange(
-    payload: Mapping[str, Any]
+    payload: Mapping[str, Any],
 ) -> tuple[str, list[Mapping[str, Any]], list[Mapping[str, Any]], dict[str, Any]]:
     """The conversation and tools as the engine read them, before comparing consecutive requests.
 

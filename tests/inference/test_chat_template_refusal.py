@@ -13,10 +13,10 @@ from pathlib import Path
 
 import jinja2
 import pytest
-from tests.support.replica import SCENARIO, replica_client
 
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.engines.vllm.chat import VLLMInferenceHandler
+from tests.support.replica import SCENARIO, replica_client
 
 USER, SYSTEM = {"role": "user", "content": "Hi."}, {"role": "system", "content": "Be brief."}
 
@@ -92,9 +92,9 @@ def test_a_refusing_chat_template_answers_400_with_the_reason_of_the_template(
             client, _ = replica_client(tmp_path, handler)
             async with client:
                 response = await client.post(path, json={"model": "m", **body}, headers={"x-reef-scenario": SCENARIO})
-                assert (
-                    response.status == 400
-                ), f"{handler_class.__name__} {case}: {response.status} {await response.text()}"
+                assert response.status == 400, (
+                    f"{handler_class.__name__} {case}: {response.status} {await response.text()}"
+                )
                 assert f"refuses these messages: {reason}" in await response.text()
 
     asyncio.run(run())

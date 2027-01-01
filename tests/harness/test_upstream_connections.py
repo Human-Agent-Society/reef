@@ -21,13 +21,13 @@ import pytest
 import reef_client.upstream
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.polling import became_true
 
 from reef.execution.sandbox.relay import Relay
 from reef.harness import capture
 from reef.harness.capture import CaptureProxy, SharedCaptureProxy
 from reef.harness.gateway import AgentGateway, ModelCalls
 from reef.harness.runs.model_binding import ModelBinding
+from tests.support.polling import became_true
 
 COMPLETION = {"id": "c1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}
 EVENT = {"id": "c1", "choices": [{"index": 0, "delta": {"content": "hi"}}]}

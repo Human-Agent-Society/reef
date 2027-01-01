@@ -13,8 +13,6 @@ import threading
 from pathlib import Path
 
 import pytest
-from tests.support.harness_render import native_tool
-from tests.support.native_harness import PROBE, ConstantToolRun, require_nested_jail
 
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import SandboxUnavailableError
@@ -29,6 +27,8 @@ from reef.harness.runners.native.enforce import (
     select_enforcer,
 )
 from reef.harness.runners.native.loader import LoadError, ToolModule, _ModuleRun, load_tools
+from tests.support.harness_render import native_tool
+from tests.support.native_harness import PROBE, ConstantToolRun, require_nested_jail
 
 
 def _fake_python(tmp_path: Path) -> dict[str, Path]:

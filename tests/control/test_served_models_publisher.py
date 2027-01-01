@@ -14,8 +14,6 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from sqlalchemy.event import listen, remove
 from sqlalchemy.exc import OperationalError
-from tests.support.polling import became_true, wait_for_value
-from tests.support.serving import published_round
 
 from reef.control.workers.served_models import (
     ControlInstance,
@@ -40,6 +38,8 @@ from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.served_models import SQLServedModels
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from tests.support.polling import became_true, wait_for_value
+from tests.support.serving import published_round
 
 
 class Runtime:

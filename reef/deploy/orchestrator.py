@@ -59,7 +59,6 @@ from reef.routing.managed.deployment_controller import RoutingDeploymentControll
 from reef.routing.managed.deployment_controller_policy import RoutingDeploymentError
 from reef.routing.managed.docker_compose import DockerComposeRuntime
 
-
 #: The open files that a server process may have. vLLM and SGLang set the same limit when they start.
 OPEN_FILE_LIMIT = 65535
 

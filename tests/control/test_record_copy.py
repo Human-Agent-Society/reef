@@ -8,12 +8,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.trajectory_uploads import dispatcher_for, upload_live
 
 from reef.control.dispatcher import Dispatcher
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.queries import ItemFilter
+from tests.support.trajectory_uploads import dispatcher_for, upload_live
 
 
 def report(record_id: str) -> AgentRecord:

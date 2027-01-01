@@ -15,11 +15,6 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.polling import wait_until
-from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, StubTrainingComponent
-from tests.support.serving import wait_for_serving
-from tests.support.trajectory_uploads import atif
 
 from reef.artifact.artifact import Artifact, ArtifactValidator
 from reef.artifact.backend import DefaultStart
@@ -44,7 +39,11 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 from reef.train.types.results import TrainingCommit
-
+from tests.support.coordination import memory_coordination
+from tests.support.polling import wait_until
+from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, StubTrainingComponent
+from tests.support.serving import wait_for_serving
+from tests.support.trajectory_uploads import atif
 
 LOCAL_TRAINING = "tests.support.training_deployment:LocalDeployment"
 #: The settings file of the weights component.

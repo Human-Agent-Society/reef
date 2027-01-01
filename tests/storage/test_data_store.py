@@ -25,10 +25,6 @@ import sqlalchemy.event
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from sqlalchemy import func, select
-from tests.support.conversations import calls, conversation
-from tests.support.job_data import FixedBatches
-from tests.support.records import item_records
-from tests.support.trajectories import policy_trajectory
 
 from reef.config.settings import ServiceSettings
 from reef.core.evaluation.calls import (
@@ -102,6 +98,10 @@ from reef.storage.sql.data.schema import USES_TABLE
 from reef.storage.sql.data.store import ITEM_INSERT_ROWS, READ_CONNECTIONS, PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.data.trajectory_nodes import PROBED_PREFIXES, TrajectoryNodes
 from reef.storage.sql.tables import IN_LIST_SIZE
+from tests.support.conversations import calls, conversation
+from tests.support.job_data import FixedBatches
+from tests.support.records import item_records
+from tests.support.trajectories import policy_trajectory
 
 ATIF = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1, "message": "hi"}]}
 ORIGIN = {"scenario": "coding", "artifact_id": "a1"}
@@ -5918,7 +5918,6 @@ def test_pruning_with_lifecycle_stops_after_external_sqlite_delete(tmp_path, mon
         closing(SQLiteDataStore(data_dir, task_files)) as store,
         closing(SQLiteDataStore(data_dir, task_files)) as other,
     ):
-
         parent, (first, second, third, fourth) = shared_parent_and_children(4, "p" * 4000)
         unrelated = inference_record("unrelated", "u" * 2000)
         store.create("acme", [parent, first, second, third, fourth, unrelated])
@@ -6083,7 +6082,6 @@ def test_pruning_with_lifecycle_observes_delete_committed_during_data_version(tm
     monkeypatch.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
-
         parent, (first, second, third, fourth) = shared_parent_and_children(4, "p" * 4000)
         unrelated = inference_record("unrelated", "u" * 2000)
         store.create("acme", [parent, first, second, third, fourth, unrelated])
@@ -6896,7 +6894,6 @@ def test_pruning_with_lifecycle_reconciles_external_sqlite_restore(tmp_path, mon
         closing(SQLiteDataStore(data_dir, task_files)) as store,
         closing(SQLiteDataStore(data_dir, task_files)) as other,
     ):
-
         restored = inference_record("restored", "r" * 4000)
         first_live = inference_record("first-live", "f" * 500)
         second_live = inference_record("second-live", "m" * 500)

@@ -63,9 +63,9 @@ def test_editable_install_upgrades_installed_opentelemetry_packages() -> None:
     assert editable_cmds, f"no pip install -e . command found in: {step}"
     for cmd in editable_cmds:
         assert "PIP_CONSTRAINT=" not in cmd, f"editable install must keep PIP_CONSTRAINT active: {cmd}"
-    assert any(
-        "--upgrade" in cmd and f"${pkg_var}" in cmd for cmd in editable_cmds
-    ), f"expected editable install to upgrade ${pkg_var} in lockstep: {editable_cmds}"
+    assert any("--upgrade" in cmd and f"${pkg_var}" in cmd for cmd in editable_cmds), (
+        f"expected editable install to upgrade ${pkg_var} in lockstep: {editable_cmds}"
+    )
 
 
 @pytest.mark.unit

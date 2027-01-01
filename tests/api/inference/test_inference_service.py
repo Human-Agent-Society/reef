@@ -20,12 +20,6 @@ from aiohttp import ClientConnectionError, ClientResponse, ClientSession, Connec
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.call_policy_plugin import CallLimit
-from tests.support.coordination import memory_coordination
-from tests.support.delegating_handlers import DelegatingHandler, LazyStreamHandler
-from tests.support.inference_app import build_inference_app
-from tests.support.serving import serve_payload, take_inference_owner
-from tests.support.tokenizers import FakeTokenizer
 
 from reef.core.http.wire import ARTIFACT_HEADER, ATTEMPT_HEADER, BINDING_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
@@ -47,6 +41,12 @@ from reef.inference.replicas import (
 from reef.protocol.records import RequestType
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.call_policy_plugin import CallLimit
+from tests.support.coordination import memory_coordination
+from tests.support.delegating_handlers import DelegatingHandler, LazyStreamHandler
+from tests.support.inference_app import build_inference_app
+from tests.support.serving import serve_payload, take_inference_owner
+from tests.support.tokenizers import FakeTokenizer
 
 TOKEN = "service-token"
 HEADERS = {"Authorization": f"Bearer {TOKEN}", "x-reef-scenario": "math", "x-reef-tag-session": "s1"}

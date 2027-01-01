@@ -17,7 +17,6 @@ from aiohttp.test_utils import TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from reef_client.provider_protocol import SSEFrameDecoder, fold_stream, stream_events
-from tests.support.tokenizers import FakeTokenizer, TemplateTokenizer
 
 from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.harness.capture import call_answered
@@ -34,6 +33,7 @@ from reef.inference.engines.vllm.chat import (
 )
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.types import InferenceArtifact, InferenceStream, full_weight_name
+from tests.support.tokenizers import FakeTokenizer, TemplateTokenizer
 
 
 class FixedParserClient(VLLMGenerateClient):
@@ -1271,7 +1271,7 @@ def test_concurrent_render_and_decode_keep_independent_samples_and_request_ids(m
         answers = [*streamed, await answer(delayed)]
         assert len(received) == len(answers) == 3
         for index, (answer_body, stream) in enumerate(zip(answers, (live, second, delayed), strict=True)):
-            assert answer_body["choices"][0]["message"]["content"] == f"<{20+index}><21>"
+            assert answer_body["choices"][0]["message"]["content"] == f"<{20 + index}><21>"
             assert stream.record_response["choices"][0]["meta_info"]["request_id"] == f"request-{index}"
 
     tokenizer_factory = SimpleNamespace(from_pretrained=lambda path, trust_remote_code: SlowRenderTokenizer())

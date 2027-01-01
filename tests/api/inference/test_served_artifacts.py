@@ -8,20 +8,6 @@ from contextlib import closing
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.api.inference.served_artifacts import (
-    ArtifactEcho,
-    NamedComponent,
-    answering_each_artifact,
-    serving_dispatcher,
-    two_artifacts,
-)
-from tests.support.artifact_versions import ImportingComponent, dispatcher, train
-from tests.support.coordination import memory_coordination
-from tests.support.harness_jobs import COMPONENT, MODEL, harness_jobs
-from tests.support.harness_service import create_harness_scenario
-from tests.support.inference_app import build_inference_app
-from tests.support.runtime_stubs import live_objects
-from tests.support.serving import wait_for_serving
 
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -37,6 +23,20 @@ from reef.core.work.inference import WITHDRAWAL, ScheduledStop
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.protocol.base import ReefError
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.api.inference.served_artifacts import (
+    ArtifactEcho,
+    NamedComponent,
+    answering_each_artifact,
+    serving_dispatcher,
+    two_artifacts,
+)
+from tests.support.artifact_versions import ImportingComponent, dispatcher, train
+from tests.support.coordination import memory_coordination
+from tests.support.harness_jobs import COMPONENT, MODEL, harness_jobs
+from tests.support.harness_service import create_harness_scenario
+from tests.support.inference_app import build_inference_app
+from tests.support.runtime_stubs import live_objects
+from tests.support.serving import wait_for_serving
 
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hi"}]}
 
