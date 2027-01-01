@@ -10,7 +10,14 @@ headers, the form of an error and the common errors are in `HTTP API <http-api.r
 
 **Sync.** Control reads the items of a loaded scenario again after a write that changes what the scenario uses. A
 scenario that is not loaded reads them when it opens. Such a write returns ``synced``: whether every sync that it asked
-for ended within 30 seconds. ``true`` does not say that each sync succeeded.
+for ended within 30 seconds. ``true`` does not say that each sync succeeded. A read sees committed data
+even if a writer stopped before queuing the sync. A wake schedules a check of current data. A trainer may be
+busy or held, and no sync response guarantees training has started.
+
+SQLite and PostgreSQL also record a revision in the same transaction as each change to an item's uses. This
+includes a direct mark, a hold, a removal and a restore. Each control checks revisions for its loaded scenarios
+independently, including after restart. It can combine several changes into one wake and repeat a wake.
+Use `Request a data sync`_ to recover a missed notification without rewriting metadata.
 
 Item metadata
 -------------
@@ -206,6 +213,48 @@ string. ``group_value`` can also be null, for items without a text value. ``{}``
    .. code:: json
 
       {"owner": "my-agent", "count": 42}
+
+Request a data sync
+~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``POST /reef/namespaces/{owner}/data/sync``
+
+   **Served by:** `data <services.rst#data>`__
+
+Ask control to wake the trainers of one scenario. Requires management access. This operation never loads a
+scenario or changes an item, its revision or its use sequences. Retrying is safe after a lost reply.
+
+**Request:** A JSON object with only ``scenario``, the name of a scenario of this owner.
+
+**Response:** 202 with ``owner``, ``scenario``, ``sync_id`` and ``recorded``. The ID identifies the accepted
+queue item, which can cover several requests. One control sharing that queue handles it. If ``recorded``
+is true, every upgraded control sharing this data store also checks the new revision, even across independent
+queues. Stores without revision support return false. Neither outcome confirms trainer visibility.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       An invalid name or body.
+   404
+       No such scenario for this owner.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS http://127.0.0.1:8900/reef/namespaces/my-agent/data/sync \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+        -d '{"scenario": "math"}'
+
+   .. code:: json
+
+      {"owner": "my-agent", "scenario": "math", "sync_id": "sync-id", "recorded": true}
 
 Read an item
 ~~~~~~~~~~~~

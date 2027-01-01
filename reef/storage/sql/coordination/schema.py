@@ -3,9 +3,11 @@
 The services of a deployment hand work to each other through these tables:
 
 - ``served_model``, ``serving_request`` and ``scheduled_stop`` track routes, in-flight calls and retirement;
+- ``training_stop`` holds recoverable dispatches and pending stops through job retention;
 - ``control_lease`` holds the control lease (``reef.storage.coordination.control_lease``);
 - ``work_item`` holds the work queues (``reef.storage.coordination.work_queue``). In PostgreSQL the view
   ``reef_queue_backlog_v1`` counts their open items (``backlog_view_query``);
+- ``job_record_selection`` keeps the winning training records for the lifetime of the scenario history;
 - ``coordination_sequence`` holds the two change counters of ``reef.storage.sql.coordination.database``.
 """
 
@@ -53,12 +55,14 @@ class CoordinationTables:
     serving_config: Table
     traffic_weights: Table
     scheduled_stop: Table
+    training_stop: Table
     control_lease: Table
     work_item: Table
     trajectory_publication: Table
     work_log: Table
     work_request: Table
     work_signing_key: Table
+    job_record_selection: Table
 
 
 #: The indexes of ``work_item`` that a database of an earlier Reef can lack (``CoordinationDatabase.create``).
@@ -176,6 +180,19 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         Column("stop_after", Float, nullable=False),
         PrimaryKeyConstraint("artifact_id", "url", "model_name"),
     )
+    training_stop = Table(
+        "training_stop",
+        metadata,
+        Column("job_id", Text, nullable=False),
+        Column("created_sequence", BigInteger, nullable=False),
+        Column("attempt", Integer, nullable=False),
+        Column("kind", Text, nullable=False),
+        Column("scope", Text, nullable=False),
+        Column("due_at", Float),
+        Column("deliveries", Integer, nullable=False),
+        PrimaryKeyConstraint("job_id", "created_sequence", "attempt"),
+        Index("training_stop_by_due", "kind", "scope", "due_at"),
+    )
     control_lease = Table(
         "control_lease",
         metadata,
@@ -292,6 +309,15 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         Column("id", Integer, primary_key=True),
         Column("secret", String(64), nullable=False),
     )
+    # A retained step still names its training job after queue retention has removed the work item.
+    job_record_selection = Table(
+        "job_record_selection",
+        metadata,
+        Column("scenario", Text, nullable=False),
+        Column("job_id", Text, nullable=False),
+        Column("content", Text, nullable=True),
+        PrimaryKeyConstraint("scenario", "job_id"),
+    )
     return CoordinationTables(
         sequence,
         served_model,
@@ -299,12 +325,14 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         serving_config,
         traffic_weights,
         scheduled_stop,
+        training_stop,
         control_lease,
         work_item,
         trajectory_publication,
         work_log,
         work_request,
         work_signing_key,
+        job_record_selection,
     )
 
 

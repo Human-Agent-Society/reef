@@ -15,10 +15,12 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact
+from reef.control.scenario.factory_recovery import recovered_checkpoint_state
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.trainers.request_job_data import RequestInputs
 from reef.control.trainers.trainer import Trainer
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
+from reef.core.snapshot import SnapshotRef
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import TrainingRequest
@@ -28,6 +30,7 @@ from reef.storage.data.items import NewItem
 from reef.storage.data.job_data import job_data_key
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
+from reef.storage.scenario.commits import CommitHistoryError, CommitRecord
 from reef.storage.scenario.samples import consumed_sample_id
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import ScenarioRoot, TrainingComponent
@@ -292,7 +295,10 @@ def test_named_jobs_keep_distinct_starts_and_poll_in_submission_order():
         published.training_job_id == continuing.job_id and published.metrics["training_job"]["event"] == "checkpoint"
     )
     after = JobLoopState.from_dict(published.state)
-    assert after.jobs == (jobs[0], replace(jobs[2], checkpoints_handled=1)) and after.start == saved.path
+    assert (
+        after.jobs == (jobs[0], replace(jobs[2], checkpoints_handled=1, checkpoint_steps=(1,)))
+        and after.start == saved.path
+    )
     assert loop.poll(after) is None
     loop.close()
 
@@ -334,7 +340,15 @@ def test_interleaved_checkpoint_replay_preserves_isolation_and_moves_only_the_co
             state = JobLoopState.from_dict(published.state)
             expected = saved["continuing"][-1].path if saved["continuing"] else "fake:base"
             assert state == JobLoopState(
-                expected, tuple(replace(j, checkpoints_handled=len(saved[k])) for k, j in jobs.items())
+                expected,
+                tuple(
+                    replace(
+                        job,
+                        checkpoints_handled=len(saved[key]),
+                        checkpoint_steps=tuple(c.step for c in saved[key]),
+                    )
+                    for key, job in jobs.items()
+                ),
             )
             assert loop.poll(state) is None
         for key, job in jobs.items():
@@ -425,7 +439,9 @@ def test_invalid_checkpoint_blocks_later_rows_until_correction_and_recovery(coun
                 "training_job": {"job_id": job.job_id, "backend": "fake", "event": "checkpoint", "step": index + 1},
             }
             state = JobLoopState.from_dict(published.state)
-            assert state.start == checkpoint.path and state.jobs == (replace(job, checkpoints_handled=index + 1),)
+            assert state.start == checkpoint.path and state.jobs == (
+                replace(job, checkpoints_handled=index + 1, checkpoint_steps=tuple(range(1, index + 2))),
+            )
             if index < invalid % count:
                 assert loop.poll(state) is None
         ended = loop.poll(state).result
@@ -434,6 +450,34 @@ def test_invalid_checkpoint_blocks_later_rows_until_correction_and_recovery(coun
         assert ended.metrics["training_job"]["event"] == "finished" and ended.metrics["optimizer_steps"] == count * 2
         submit_data(loop, state, batch("next"), PARAMETERS)
         assert component.jobs[-1].start == saved[-1].path
+
+
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(order=st.lists(st.integers(0, 20), min_size=1, max_size=15))
+@example(order=[8, 4, 8, 0, 6, 12, 4])
+def test_restarting_between_discoveries_commits_each_distinct_step_once(order):
+    component = FakeComponent()
+    state = JobLoopState("base", (RunningJob("job", "base"),))
+    saved = {}
+    with closing(loop_with(component)) as loop:
+        for step in order:
+            repeated = step in saved
+            saved[step] = SavedCheckpoint(step, f"start-{step}", None, content=f"content-{step}")
+            component.statuses["job"] = JobStatus("job", "running", tuple(saved[s] for s in sorted(saved)))
+            update = loop.poll(state, late_parent=lambda job_id, step: f"{job_id}:before:{step}")
+            if repeated:
+                assert update is None
+            else:
+                assert update is not None and update.result.artifact is not None
+                assert update.result.artifact.content == saved[step].content
+                late = step < max(saved)
+                assert update.result.isolated == late
+                assert update.result.train_from == (f"job:before:{step}" if late else None)
+                state = JobLoopState.from_dict(json.loads(json.dumps(update.result.state)))
+            assert state.jobs[0].checkpoint_steps == tuple(sorted(saved))
+            assert state.start == saved[max(saved)].path
+            assert loop.poll(state) is None
 
 
 @pytest.mark.property
@@ -483,17 +527,75 @@ def test_the_committed_state_round_trips_and_checks_its_values():
 
 
 @pytest.mark.property
-def test_a_state_from_before_concurrent_jobs_reads_as_one_job_that_continues_the_start():
-    older = {"start": "/s", "job": {"job_id": "j", "checkpoints_handled": 2}, "finished_jobs": 1}
-    older["last_job"] = FINISHED.to_dict()
-    for count in range(6):
-        older["job"]["checkpoints_handled"] = count
-        restored = JobLoopState.from_dict(older)
-        assert restored == JobLoopState("/s", (RunningJob("j", "/s", count),), 1, FINISHED)
-        assert JobLoopState.from_dict(restored.to_dict()) == restored
-    assert JobLoopState.from_dict({**older, "job": None}) == JobLoopState("/s", (), 1, FINISHED)
+@pytest.mark.parametrize("steps", [[True, 2], [-1, 2], [2, 2], [2, 1], [1], [], "12"])
+@settings(max_examples=8, deadline=None)
+@given(st.lists(st.integers(3, 1000), max_size=6, unique=True).map(sorted))
+@example([])
+@example([4, 8, 16])
+def test_checkpoint_steps_are_exact_and_count_only_jobs_require_recovery(steps, later):
+    # Later valid checkpoints cannot repair a corrupt or incomplete prefix.
+    known = [1, 2, *later]
+    legacy = JobLoopState("base", (RunningJob("job", "origin", len(known)),))
+    encoded = legacy.to_dict()
+    encoded["jobs"][0]["checkpoint_steps"] = [*steps, *later] if isinstance(steps, list) else steps
+    with pytest.raises(ValueError, match="checkpoint_steps"):
+        JobLoopState.from_dict(encoded)
+
+    saved = tuple(SavedCheckpoint(step, f"/{step}", None, content=f"stored:{step}") for step in known)
+    component = FakeComponent()
+    component.statuses["job"] = JobStatus("job", "running", saved)
+    with closing(loop_with(component)) as loop:
+        with pytest.raises(ValueError, match=r"recover.*job"):
+            loop.poll(legacy)
+        with pytest.raises(ValueError, match=r"recover.*job"):
+            loop.publish(legacy, legacy.jobs[0], saved[0])
+        encoded["jobs"][0]["checkpoint_steps"] = known
+        recovered = JobLoopState.from_dict(encoded)
+        assert loop.poll(recovered) is None
+        for checkpoint in saved:
+            with pytest.raises(ValueError, match="already published"):
+                loop.publish(recovered, recovered.jobs[0], checkpoint)
+
+
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.integers(0, 1000), min_size=5, max_size=8, unique=True))
+@example([8, 4, 0, 6, 12])
+def test_a_state_from_before_concurrent_jobs_reads_as_one_job_that_continues_the_start(steps):
+    records = []
+    older = {"start": "/s", "job": None, "finished_jobs": 1, "last_job": FINISHED.to_dict()}
+    assert JobLoopState.from_dict(older) == JobLoopState("/s", (), 1, FINISHED)
     with pytest.raises(ValueError, match="job_id and checkpoints_handled"):
         JobLoopState.from_dict({**older, "job": {"job_id": "j"}})
+
+    # Recover each prefix from the durable events. Discovery order need not follow step order.
+    for count in range(len(steps) + 1):
+        state = {**older, "job": {"job_id": "j", "checkpoints_handled": count}}
+        restored = JobLoopState.from_dict(state)
+        assert restored == JobLoopState("/s", (RunningJob("j", "/s", count),), 1, FINISHED)
+        assert JobLoopState.from_dict(restored.to_dict()) == restored
+        if count:
+            with pytest.raises(CommitHistoryError, match="cannot recover checkpoint steps"):
+                recovered_checkpoint_state(state, records)
+            step = steps[count - 1]
+            records.append(
+                CommitRecord(
+                    scenario="math",
+                    commit_number=count,
+                    snapshot=SnapshotRef(f"step-{step}", "base"),
+                    checkpoint=True,
+                    algorithm_state=state,
+                    high_water_sequence=count,
+                    high_water_offset=count,
+                    training_job_id="j",
+                    metrics={"training_job": {"job_id": "j", "event": "checkpoint", "step": step}},
+                )
+            )
+        recovered = recovered_checkpoint_state(state, records)
+        assert recovered is not None
+        job = RunningJob("j", "/s", count, checkpoint_steps=tuple(sorted(steps[:count])))
+        assert JobLoopState.from_dict(recovered) == JobLoopState("/s", (job,), 1, FINISHED)
+        assert recovered_checkpoint_state(recovered, ()) == recovered
 
 
 def job_trainer(state: JobLoopState, component: TrainingComponent) -> Trainer:
@@ -575,7 +677,7 @@ def test_restart_boundaries_never_consume_the_waiting_batch_or_publish_a_stale_r
             else:
                 assert published is not None and published.metrics["training_job"]["event"] == "checkpoint"
                 trainer.jobs.settle_commit(trainer.jobs.prepare_commit(published))
-                running = JobLoopState(saved.path, (RunningJob("job-1", "fake:base", 1),))
+                running = JobLoopState(saved.path, (RunningJob("job-1", "fake:base", 1, checkpoint_steps=(0,)),))
             assert JobLoopState.from_dict(trainer.state) == running
         assert trainer.pending_request is None and not component.jobs
         if status != "unknown":
