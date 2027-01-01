@@ -677,23 +677,29 @@ def test_steady_state_and_retry_rounds_write_only_changes_and_redeployment_super
 # Fixes: 533f5bb56
 @settings(max_examples=5, deadline=None)
 @given(st.integers(2, 4), st.integers(1, 1000))
+@example(4, 36)
 def test_the_lease_outlives_repeated_renewals_during_a_blocked_publish(renewals, epoch):
     held = HeldRegistry(Runtime())
     store = coordination(lease_seconds=1.5)
     publisher = ServedModelsPublisher(
         held, store, Instance(), instance_id=f"control-{epoch}", stop_delay_seconds=60, interval_seconds=0.02
     )
-    publisher.start()
+    # Keep the blocked artifact read on a real worker. Advance the lease clock one renewal at a time.
+    publisher.acquire(now=epoch)
     try:
+        assert publisher.run_once(now=epoch)
         assert held.reading.wait(15)
-        expires = store.control_lease.current().expires_at
-        for _ in range(renewals):
-            assert became_true(renewed_after(store, store.control_lease.current().expires_at), timeout_seconds=15)
-        assert store.control_lease.acquire("standby", now=expires + 0.001) is None
+        expires = current_lease(store).expires_at
+        for step in range(1, renewals + 1):
+            now = epoch + step * 0.5
+            assert publisher.run_once(now=now)
+            assert current_lease(store).expires_at == now + 1.5
+        assert store.control_lease.acquire("standby", now=max(now, expires + 0.001)) is None
         assert held.reads == 1 and store.serving_requests.current_request("math") is None
     finally:
         held.release.set()
         publisher.stop()
+        store.close()
 
 
 # Fixes: cafa64999
