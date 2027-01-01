@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -50,26 +51,7 @@ def test_declarative_message_round_trip_and_omission_flags() -> None:
         "tags": [],
         "labels": {"env": "test"},
     }
-    full = SampleDeclarative.from_json(
-        {
-            "name": "job-2",
-            "note": "hello",
-            "label": "custom",
-            "alias": "",
-            "enabled": True,
-            "count": 3,
-            "limit": 0,
-            "weight": 2,
-            "ratio": 0.5,
-            "config": {"k": 1},
-            "extra": {"a": True},
-            "tags": ["alpha", "beta"],
-            "labels": {"team": "ml"},
-        }
-    )
-    assert full.tags == ("alpha", "beta")
-    assert full.weight == 2.0
-    assert full.to_json() == {
+    full = {
         "name": "job-2",
         "note": "hello",
         "label": "custom",
@@ -77,13 +59,23 @@ def test_declarative_message_round_trip_and_omission_flags() -> None:
         "enabled": True,
         "count": 3,
         "limit": 0,
-        "weight": 2.0,
+        "weight": 2,
         "ratio": 0.5,
         "config": {"k": 1},
         "extra": {"a": True},
         "tags": ["alpha", "beta"],
         "labels": {"team": "ml"},
     }
+    # Omission flags must work independently of one another.
+    for note, label, extra in itertools.product((None, "hello"), ("default", "custom"), (None, {"a": True})):
+        values = {**full, "note": note, "label": label, "extra": extra}
+        message = SampleDeclarative.from_json(values)
+        assert message.tags == ("alpha", "beta")
+        assert message.weight == 2.0 and isinstance(message.weight, float)
+        expected = {key: value for key, value in values.items() if value not in (None, "default")}
+        encoded = json.loads(json.dumps(message.to_json()))
+        assert encoded == expected
+        assert SampleDeclarative.from_json(encoded) == message
 
 
 @pytest.mark.unit

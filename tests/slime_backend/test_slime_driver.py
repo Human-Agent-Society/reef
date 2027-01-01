@@ -2686,42 +2686,27 @@ def test_a_custom_config_can_replace_the_actor_overrides_after_flag_parsing(role
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("weights_only", "overrides", "requires_optimizer", "can_reuse"),
-    [
-        (False, {}, None, True),
-        (False, {}, True, True),
-        (True, {}, None, True),
-        (True, {}, True, False),
-        # The checkpoint's record follows the deployment's value, so it is wrong for a role with another one.
-        (False, {"actor": True}, None, False),
-        (False, {"critic": True}, None, False),
-        (True, {"actor": False}, None, False),
-        (True, {"critic": False}, None, False),
-        (False, {"actor": True}, True, False),
-        (False, {"critic": True}, True, False),
-        # An override with the deployment's value changes nothing.
-        (False, {"actor": False, "critic": False}, True, True),
-        (True, {"actor": True, "critic": True}, None, True),
-    ],
-)
-def test_both_roles_must_save_their_optimizer_state_as_the_deployment_does(
-    role_config, monkeypatch, weights_only, overrides, requires_optimizer, can_reuse
-):
+@pytest.mark.parametrize("weights_only", [False, True])
+def test_both_roles_must_save_their_optimizer_state_as_the_deployment_does(role_config, monkeypatch, weights_only):
     def configure(args, family, arguments):
         args.use_critic, args.no_save_optim = True, weights_only
         return args, None
 
     monkeypatch.setattr(argument_module, "loss_family_arguments", configure)
-    roles = [
-        {"name": role, "role": role, "overrides": {"no_save_optim": overrides[role]} if role in overrides else {}}
-        for role in ("actor", "critic")
-    ]
-    role_config.write_text(yaml.safe_dump({"megatron": roles}))
     component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
-    job = replace(sft_job(component), parameters={**parameters("sao"), "load_optimizer_state": requires_optimizer})
-    component.write_driver_files(job, component.job_directory(job.job_id), component.prepare_driver_files(job))
-    assert component.can_keep_workers(job) is can_reuse
+    # Both roles share one checkpoint record. Try each way to inherit, enable or disable saving it.
+    for actor, critic in itertools.product((None, False, True), repeat=2):
+        roles = [
+            {"name": role, "role": role, "overrides": {} if value is None else {"no_save_optim": value}}
+            for role, value in (("actor", actor), ("critic", critic))
+        ]
+        role_config.write_text(yaml.safe_dump({"megatron": roles}))
+        consistent = all(value is None or value == weights_only for value in (actor, critic))
+        # A fresh optimizer always requires new workers. Restoring one also requires a saved optimizer.
+        for load, resumable in ((None, True), (False, False), (True, not weights_only)):
+            job = replace(sft_job(component), parameters={**parameters("sao"), "load_optimizer_state": load})
+            component.write_driver_files(job, component.job_directory(job.job_id), component.prepare_driver_files(job))
+            assert component.can_keep_workers(job) is (consistent and resumable), (actor, critic, load)
 
 
 class ProvidedCriticAlgorithm(PgAlgorithm):

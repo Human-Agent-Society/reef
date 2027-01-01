@@ -116,64 +116,19 @@ def test_the_prefix_environment_override_moves_the_root_for_every_adapter(monkey
 
 
 @pytest.mark.unit
-def test_an_installed_pin_resolves_without_running_the_vendor_install(tmp_path, on_path) -> None:
-    prefix = tmp_path / "prefix"
-    binary = _write_executable(prefix / "node_modules/.bin/pi", "#!/bin/sh\necho 0.84.2\n")
-    log = tmp_path / "npm.log"
-    on_path(_npm_shim(tmp_path, log))
-
-    assert resolve_binary(get_adapter("pi"), prefix=prefix) == str(binary)
-    assert not log.exists()
-
-
-@pytest.mark.unit
-def test_an_absent_binary_runs_exactly_the_descriptors_vendor_install(tmp_path, on_path) -> None:
+@pytest.mark.parametrize("installed", [None, "0.1.0", "10.84.2999", "0.84.2-beta", "10.84.2"])
+def test_missing_or_mismatched_pi_installs_the_pin_once_and_reuses_it(tmp_path, on_path, installed) -> None:
+    """A version must match the whole pin, including both word boundaries."""
     prefix = tmp_path / "prefix"
     binary = prefix / "node_modules/.bin/pi"
+    if installed is not None:
+        _write_executable(binary, f"#!/bin/sh\necho {installed}\n")
     log = tmp_path / "npm.log"
     on_path(_npm_shim(tmp_path, log, installs=binary))
 
-    assert resolve_binary(get_adapter("pi"), prefix=prefix) == str(binary)
-    assert log.read_text(encoding="utf-8").splitlines() == ["install", "--prefix", str(prefix), PI_PIN]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("installed", ["0.1.0", "10.84.2999"])
-def test_a_version_mismatch_reinstalls_the_pin(tmp_path, on_path, installed: str) -> None:
-    """The gate matches the pinned version as a whole word, so a longer version that holds it is a mismatch."""
-    prefix = tmp_path / "prefix"
-    binary = _write_executable(prefix / "node_modules/.bin/pi", f"#!/bin/sh\necho {installed}\n")
-    log = tmp_path / "npm.log"
-    on_path(_npm_shim(tmp_path, log, installs=binary))
-
-    assert resolve_binary(get_adapter("pi"), prefix=prefix) == str(binary)
-    assert PI_PIN in log.read_text(encoding="utf-8")
-
-
-@pytest.mark.unit
-def test_a_missing_vendor_tool_names_itself_in_the_error(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
-    with pytest.raises(VendorInstallError, match="npm"):
-        resolve_binary(get_adapter("pi"), prefix=tmp_path / "prefix")
-
-
-@pytest.mark.unit
-def test_a_failing_vendor_install_carries_the_vendors_own_last_line(tmp_path, on_path) -> None:
-    shim = tmp_path / "shim"
-    _write_executable(shim / "npm", "#!/bin/sh\necho 'ERR! 404 not found' >&2\nexit 1\n")
-    on_path(shim)
-
-    with pytest.raises(VendorInstallError, match="404 not found"):
-        resolve_binary(get_adapter("pi"), prefix=tmp_path / "prefix")
-
-
-@pytest.mark.unit
-def test_a_vendor_install_that_lands_no_binary_points_at_the_manual_escape_hatch(tmp_path, on_path) -> None:
-    log = tmp_path / "npm.log"
-    on_path(_npm_shim(tmp_path, log))
-
-    with pytest.raises(VendorInstallError, match=r"harness\.binary"):
-        resolve_binary(get_adapter("pi"), prefix=tmp_path / "prefix")
+    for _ in range(2):
+        assert resolve_binary(get_adapter("pi"), prefix=prefix) == str(binary)
+        assert log.read_text(encoding="utf-8").splitlines() == ["install", "--prefix", str(prefix), PI_PIN]
 
 
 @pytest.mark.unit
@@ -294,39 +249,35 @@ def test_e2b_backend_never_installs_the_agent_on_the_host(monkeypatch, tmp_path)
 
 
 @pytest.mark.unit
-def test_a_vendor_install_failure_refuses_construction(monkeypatch, tmp_path) -> None:
-    calls = _counting_resolver(monkeypatch, VendorInstallError("npm exited 1: ERR! 404 not found"))
-    with pytest.raises(VendorInstallError, match="npm exited 1: ERR! 404 not found"):
-        _backend(tmp_path, None)
-    assert calls == ["pi"]
-
-
-@pytest.mark.unit
-def test_missing_npm_refuses_backend_construction(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("script", "message"),
+    [
+        pytest.param(None, "npm.*not on PATH", id="missing-npm"),
+        pytest.param(
+            "echo 'installing' >&2\necho 'ERR! 404 not found' >&2\nexit 1",
+            "npm exited 1: ERR! 404 not found",
+            id="failed-install",
+        ),
+        pytest.param("exit 0", r"harness\.binary", id="missing-binary"),
+    ],
+)
+def test_backend_construction_surfaces_vendor_failures_once(monkeypatch, tmp_path, script, message) -> None:
     monkeypatch.setenv(PREFIX_ENV, str(tmp_path / "install"))
-    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
-    with pytest.raises(VendorInstallError, match=r"npm.*not on PATH"):
+    shim = tmp_path / "shim"
+    monkeypatch.setenv("PATH", str(shim))
+    log = tmp_path / "attempts"
+    if script is not None:
+        _write_executable(shim / "npm", f'#!/bin/sh\necho "$@" >> "{log}"\n{script}\n')
+    with pytest.raises(VendorInstallError, match=message):
         _backend(tmp_path, None)
+    if script is not None:
+        assert log.read_text().splitlines() == [f"install --prefix {tmp_path / 'install/pi'} {PI_PIN}"]
 
 
 @pytest.mark.unit
-def test_version_probe_uses_the_adapters_offline_and_update_guards(monkeypatch, tmp_path, on_path) -> None:
+def test_pinned_binary_is_probed_offline_with_disposable_state(monkeypatch, tmp_path, on_path) -> None:
     monkeypatch.setenv("PI_SKIP_VERSION_CHECK", "0")
     monkeypatch.setenv("PI_OFFLINE", "0")
-    prefix = tmp_path / "prefix"
-    binary = _write_executable(
-        prefix / "node_modules/.bin/pi",
-        '#!/bin/sh\n[ "$PI_SKIP_VERSION_CHECK" = 1 ] && [ "$PI_OFFLINE" = 1 ] && echo 0.84.2\n',
-    )
-    log = tmp_path / "npm.log"
-    on_path(_npm_shim(tmp_path, log))
-    assert resolve_binary(get_adapter("pi"), prefix=prefix) == str(binary)
-    assert not log.exists()
-
-
-@pytest.mark.unit
-def test_version_probe_writes_nothing_in_the_home_directory(monkeypatch, tmp_path, on_path) -> None:
-    """The service probes with the descriptor's directories on a scratch root it removes, as the install does."""
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     scratch = tmp_path / "tmp"
     scratch.mkdir()
@@ -334,7 +285,8 @@ def test_version_probe_writes_nothing_in_the_home_directory(monkeypatch, tmp_pat
     prefix = tmp_path / "prefix"
     binary = _write_executable(
         prefix / "node_modules/.bin/pi",
-        '#!/bin/sh\nstate="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"\nmkdir -p "$state" && touch "$state/probed" && echo 0.84.2\n',
+        '#!/bin/sh\n[ "$PI_SKIP_VERSION_CHECK" = 1 ] && [ "$PI_OFFLINE" = 1 ] || exit 1\n'
+        'state="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"\nmkdir -p "$state" && touch "$state/probed" && echo 0.84.2\n',
     )
     log = tmp_path / "npm.log"
     on_path(_npm_shim(tmp_path, log))

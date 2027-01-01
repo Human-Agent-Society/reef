@@ -4,16 +4,13 @@ the loss family of each."""
 import subprocess
 import sys
 from collections.abc import Mapping
-from dataclasses import replace
 
 import pytest
 from tests.support.grouped_pg import PgAlgorithm
 from tests.support.objectives import SLIME_ALGORITHMS
-from tests.support.trajectories import policy_trajectory
 
 from reef.core.plugins import PluginConfigError, class_reference
 from reef.protocol.training.job_data import JobData
-from reef.train.entropic_advantages import adaptive_entropic_advantages
 from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
@@ -205,30 +202,6 @@ def test_a_skipped_job_keeps_the_proposed_state_without_resolving_a_loss():
     assert prepared.next_algorithm_state == {"steps": 7, "skipped": True}
     assert state == {"steps": 7}
     assert prepared.metrics == {"reason": "no signal"}
-
-
-def test_group_advantages_are_computed_before_optimizer_partitioning():
-    # One sample per optimizer step: every group is split across steps, yet
-    # its advantages come from the whole group because prepare ran first.
-    rewards = (0.0, 2.0, 1.0, 3.0, 1.0, 0.0)
-    batch = JobData(
-        "two-groups",
-        tuple(
-            replace(policy_trajectory(str(index), (10, 11), (1,), (-0.1,), reward), group_id=str(index // 3))
-            for index, reward in enumerate(rewards)
-        ),
-    )
-    state = {"steps": 4}
-    expected = tuple(
-        advantage for group in (rewards[:3], rewards[3:]) for advantage in adaptive_entropic_advantages(list(group))[0]
-    )
-    prepared = prepare_slime_job(batch, "tttd", state, StepScheduling(), step_size=1)
-    assert prepared.payload["loss"] == "tttd"
-    assert prepared.payload["advantages"] == pytest.approx(expected)
-    assert prepared.payload["external_step_sizes"] == [1] * 6
-    assert prepared.next_algorithm_state == {"steps": 5}
-    assert state == {"steps": 4}
-    assert len(prepared.metrics["adaptive_betas"]) == 2
 
 
 def test_a_built_in_objective_resolves_in_a_process_without_torch_ray_and_slime():

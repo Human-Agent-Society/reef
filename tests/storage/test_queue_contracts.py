@@ -1,10 +1,12 @@
 """A queue contract builds and reads the items of each kind with the kind's message types."""
 
 import re
+from contextlib import closing
 from dataclasses import dataclass
 from typing import Self
 
 import pytest
+from tests.support.coordination import memory_coordination
 
 from reef.core.messages import EmptyMessage, Message, read_text
 from reef.core.work import catalog
@@ -30,26 +32,23 @@ JOB = WorkKind("job:{component}", "Run one job.", Job, EmptyMessage, EmptyMessag
 QUEUE = QueueContract("jobs", "Training jobs.", ("control",), ("training",), (JOB,))
 
 
-def stored(kind: str, payload: dict, result: dict | None = None) -> WorkItem:
-    return WorkItem("jobs", "j1", "s", kind, payload, state="queued" if result is None else "finished", result=result)
-
-
-@pytest.mark.unit
-def test_protocol_reads_results_and_progress_from_a_stored_item() -> None:
-    kind = WorkKind("job", "Run a job.", Job, Job, Job)
-    item = WorkItem(
-        "jobs",
-        "j1",
-        "s",
-        "job",
-        {"backend": "start"},
-        state="finished",
-        ended_at=1.0,
-        result={"backend": "end"},
-        progress=({"backend": "first"}, {"backend": "second"}),
-    )
-    assert kind.progress_of(item) == (Job("first"), Job("second"))
-    assert kind.result_of(item) == Job("end")
+@pytest.mark.integration
+def test_a_worker_reads_the_payload_and_a_producer_reads_its_progress_and_result() -> None:
+    kind = WorkKind("job:{component}", "Run a job.", Job, Job, Job)
+    work = kind.new_work("jobs", "j1", "s", "job:slime", Job("slime"), serial_key="s")
+    with closing(memory_coordination()) as coordination:
+        queue = coordination.work_queue
+        queued = queue.append(work)
+        assert queued.payload == {"backend": "slime"} and queued.serial_key == "s"
+        assert kind.result_of(queued) is None
+        claimed = queue.take("jobs", "worker", ["job:slime"])
+        assert claimed is not None and kind.payload_of(claimed) == Job("slime")
+        for number, name in enumerate(("first", "second")):
+            queue.append_progress("jobs", "j1", "worker", Job(name).to_json(), number=number)
+        queue.finish("jobs", "j1", "worker", Job("end").to_json())
+        item = queue.read("jobs", "j1")
+        assert kind.progress_of(item) == (Job("first"), Job("second"))
+        assert kind.result_of(item) == Job("end")
 
 
 @pytest.mark.unit
@@ -61,23 +60,15 @@ def test_a_family_of_kinds_matches_each_kind_with_its_prefix() -> None:
 
 
 @pytest.mark.unit
-def test_new_work_stores_the_payload_json_and_payload_of_reads_it_back() -> None:
-    work = JOB.new_work("jobs", "j1", "s", "job:slime", Job("slime"), serial_key="s")
-    assert work.payload == {"backend": "slime"} and work.serial_key == "s"
-    assert JOB.payload_of(stored("job:slime", dict(work.payload))) == Job("slime")
-    assert JOB.result_of(stored("job:slime", {})) is None
-
-
-@pytest.mark.unit
 def test_a_contract_refuses_a_wrong_kind_a_wrong_payload_type_and_a_malformed_payload() -> None:
     with pytest.raises(ValueError, match="is not a kind of"):
         JOB.new_work("jobs", "j1", "s", "check:slime", Job("slime"))
     with pytest.raises(TypeError, match="is a Job"):
         JOB.new_work("jobs", "j1", "s", "job:slime", EmptyMessage())
     with pytest.raises(MessageError, match="backend must be a non-empty string"):
-        JOB.payload_of(stored("job:slime", {}))
+        JOB.payload_of(WorkItem("jobs", "j1", "s", "job:slime", {}))
     with pytest.raises(MessageError, match=re.escape("is not a 'job:{component}' item")):
-        JOB.payload_of(stored("check:slime", {"backend": "slime"}))
+        JOB.payload_of(WorkItem("jobs", "j1", "s", "check:slime", {"backend": "slime"}))
 
 
 @pytest.mark.unit

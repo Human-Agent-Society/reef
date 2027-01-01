@@ -8,15 +8,13 @@ import pytest
 
 from reef.control.workers.scenario_deletes import request_cleanup
 from reef.core.messages import EmptyMessage
-from reef.core.work import scenario
-from reef.core.work.queue import WorkItem
 from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE, SCENARIO_DELETES_CONTRACT, ScenarioCleanupResult
 from reef.protocol.base import MessageError
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("result", "stored"),
     [
@@ -25,12 +23,21 @@ from reef.storage.sql.coordination.work_queue import SQLWorkQueue
         (ScenarioCleanupResult(True, ()), {"deleted": True, "archived": []}),
     ],
 )
-def test_a_cleanup_result_gives_the_json_that_the_cleanup_stored(result: ScenarioCleanupResult, stored: dict) -> None:
-    assert result.to_json() == stored
-    item = WorkItem(
-        DELETES_QUEUE, "scenario:math:1", "math", DELETE_KIND, {}, state="finished", ended_at=1.0, result=stored
-    )
-    assert SCENARIO_DELETES_CONTRACT.work_kind(DELETE_KIND).result_of(item) == result
+def test_repeated_cleanup_requests_store_one_result_on_the_queue(result: ScenarioCleanupResult, stored: dict) -> None:
+    contract = SCENARIO_DELETES_CONTRACT.work_kind(DELETE_KIND)
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database)
+        request_cleanup(queue, "math")
+        request_cleanup(queue, "math")
+        item = queue.take(DELETES_QUEUE, "control", [DELETE_KIND])
+        assert item is not None and item.id.startswith("scenario:math:")
+        assert (item.scenario, item.serial_key, dict(item.payload)) == ("math", "scenario:math", {})
+        assert contract.payload_of(item) == EmptyMessage()
+
+        queue.finish(DELETES_QUEUE, item.id, "control", result.to_json(), claim=item)
+        (finished,) = queue.items(DELETES_QUEUE)
+        assert finished.id == item.id and finished.result == stored
+        assert contract.result_of(finished) == result
 
 
 @pytest.mark.unit
@@ -41,20 +48,6 @@ def test_a_malformed_cleanup_result_is_refused() -> None:
         ScenarioCleanupResult.from_json({"deleted": True})
     with pytest.raises(MessageError, match="exactly when the scenario was deleted"):
         ScenarioCleanupResult(False, ())
-
-
-def test_a_cleanup_item_has_the_empty_payload() -> None:
-    with closing(SQLiteCoordinationDatabase(None)) as database:
-        queue = SQLWorkQueue(database)
-        request_cleanup(queue, "math")
-        (item,) = queue.items(DELETES_QUEUE)
-        assert item.id.startswith("scenario:math:") and (item.serial_key, dict(item.payload)) == ("scenario:math", {})
-        assert SCENARIO_DELETES_CONTRACT.work_kind(DELETE_KIND).payload_of(item) == EmptyMessage()
-
-
-@pytest.mark.unit
-def test_cleanup_key_and_result_validation() -> None:
-    assert scenario.cleanup_key("math") == "scenario:math"
     with pytest.raises(MessageError, match="deleted must be true or false"):
         ScenarioCleanupResult(1, ())
     with pytest.raises(MessageError, match="archived must be a list"):

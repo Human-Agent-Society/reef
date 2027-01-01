@@ -723,34 +723,25 @@ def test_a_call_that_its_route_holds_ends_with_its_rollout_and_sends_nothing(end
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("status", "body", "limit"),
-    [
-        (429, {"error": {"code": "rate_limit", "message": "busy"}}, UpstreamLimit.RATE),
-        (402, {"error": {"code": "rate_limit", "message": "too many in flight"}}, UpstreamLimit.RATE),
-        (402, {"error": {"code": "payment_required", "message": "refused"}}, UpstreamLimit.PAYMENT),
-        (429, {"error": {"code": "payment_required", "message": "no quota"}}, UpstreamLimit.PAYMENT),
-        # A call that an older endpoint answered names no limit, and its status does: 429 and 402.
-        (429, {"error": {"message": "inference provider returned 429: busy"}}, UpstreamLimit.RATE),
-        (429, None, UpstreamLimit.RATE),
-        (402, {"error": {"message": "inference provider returned 402: refused"}}, UpstreamLimit.PAYMENT),
-        (402, {"error": {"code": 402, "message": "refused"}}, UpstreamLimit.PAYMENT),
-        (502, {"error": {"message": "the runtime could not answer from the artifact"}}, None),
-        (503, {"error": {"code": "rate_limit"}}, None),
-        # A 403 names a limit only by its code. A 401 refuses access.
-        (403, {"error": {"code": "payment_required"}}, UpstreamLimit.PAYMENT),
-        (403, {"error": {"code": "access_denied"}}, UpstreamLimit.ACCESS),
-        (403, {"error": {"message": "Forbidden"}}, None),
-        (401, {"error": {"message": "invalid key"}}, UpstreamLimit.ACCESS),
-        (401, None, UpstreamLimit.ACCESS),
-        # A 200 answer is no refusal, whatever error code its body holds.
-        (200, {"choices": [], "error": {"code": "payment_required"}}, None),
-        (200, {"error": {"code": "rate_limit"}}, None),
-    ],
+    ("status", "fallback"),
+    [(429, UpstreamLimit.RATE), (402, UpstreamLimit.PAYMENT), (401, UpstreamLimit.ACCESS), (403, None)],
 )
-def test_a_refusal_names_its_limit_and_an_older_one_its_status(
-    status: int, body: dict | None, limit: UpstreamLimit | None
-) -> None:
-    assert refusal_limit(status, body) is limit
+def test_only_a_recognized_code_overrides_a_refusals_status(status, fallback) -> None:
+    for code, limit in (
+        ("rate_limit", UpstreamLimit.RATE),
+        ("payment_required", UpstreamLimit.PAYMENT),
+        ("access_denied", UpstreamLimit.ACCESS),
+    ):
+        assert refusal_limit(status, {"error": {"code": code}}) is limit, code
+    for body in (None, {"error": {"message": "Forbidden"}}, {"error": {"code": 402}}, {"error": {"code": "unknown"}}):
+        assert refusal_limit(status, body) is fallback, body
+
+
+@pytest.mark.unit
+def test_an_error_code_alone_never_turns_an_answer_into_a_refusal() -> None:
+    for status in (200, 400, 404, 500, 502, 503):
+        for limit in UpstreamLimit:
+            assert refusal_limit(status, {"error": {"code": limit.value}}) is None, (status, limit)
 
 
 @pytest.mark.unit

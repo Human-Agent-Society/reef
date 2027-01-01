@@ -150,8 +150,6 @@ def error_body(answer: web.Response) -> dict:
         (SetRevisionConflictError("stale revision"), "precondition_failed", False),
         (RequestStatusError("slow down", code="busy", status=429), "busy", True),
         (RequestStatusError("refused", code="refused", status=400), "refused", False),
-        (UpstreamStatusError("refused", status=400), "upstream_error", False),
-        (UpstreamStatusError("down", status=503), "upstream_error", True),
         (UpstreamStatusError("not JSON", status=502, is_unusable_answer=True), "upstream_error", False),
         (UpstreamStatusError("cap", status=403, limit=UpstreamLimit.PAYMENT), "payment_required", False),
         (UpstreamStatusError("wait", status=429, limit=UpstreamLimit.RATE), "rate_limit", True),
@@ -224,33 +222,21 @@ def test_explicit_request_errors_reject_undefined_responses(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("upstream_status", "status"),
-    [
-        (400, 400),
-        (401, 401),
-        (402, 402),
-        (403, 403),
-        (404, 404),
-        (408, 408),
-        (409, 409),
-        (422, 422),
-        (429, 429),
-        # 413 is absent from the relay table and falls back to 400, as it always has.
-        (413, 400),
-        (451, 400),
-        # The upstream's own fault, not the caller's request.
-        (500, 502),
-        (503, 502),
-    ],
-)
-def test_upstream_statuses_relay_or_become_a_bad_gateway(upstream_status: int, status: int) -> None:
-    error = UpstreamStatusError(f"upstream said {upstream_status}", status=upstream_status)
-
-    for translated in (translate_error(error), translate_model_error(error)):
-        assert translated is not None
-        assert translated.status == status
-        assert str(error) in translated.text
+def test_every_upstream_error_maps_to_the_same_status_on_model_and_service_routes() -> None:
+    relayed = {400, 401, 402, 403, 404, 408, 409, 422, 429}
+    for status in range(400, 600):
+        error = UpstreamStatusError(f"upstream said {status}", status=status)
+        service, model = translate_error(error), translate_model_error(error)
+        assert service is not None and model is not None
+        fallback = 400 if status < 500 else 502
+        assert service.status == model.status == (status if status in relayed else fallback), status
+        assert model.content_type == "text/plain" and model.text == str(error)
+        assert error_body(service)["error"] == {
+            "code": "upstream_error",
+            "message": str(error),
+            "retryable": status in (408, 429) or status >= 500,
+            "details": {"upstream_status": status},
+        }
 
 
 @pytest.mark.unit
@@ -301,19 +287,6 @@ def test_a_refusal_that_names_a_limit_answers_with_its_code(
     service_answer = translate_error(error)
     assert service_answer is not None and service_answer.status == upstream_status
     assert refusal_limit(upstream_status, error_body(service_answer)) is limit
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("upstream_status", [402, 403, 429])
-def test_a_refusal_without_a_limit_keeps_its_plain_message(upstream_status: int) -> None:
-    error = UpstreamStatusError("refused", status=upstream_status)
-
-    translated = translate_model_error(error)
-
-    assert translated is not None
-    assert translated.status == upstream_status
-    assert translated.content_type == "text/plain"
-    assert translated.text == "refused"
 
 
 @pytest.mark.unit

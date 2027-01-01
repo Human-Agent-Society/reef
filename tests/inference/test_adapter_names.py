@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+from itertools import product
+
 import pytest
 
 from reef.inference.residency import adapter_name, parse_adapter_name
 
 
 def test_adapter_name_is_lossless_and_scenario_qualified() -> None:
-    name = adapter_name("team/math v2", "sha:abc.1")
-    assert name.startswith("reef-adapter-")
-    assert parse_adapter_name(name) == ("team/math v2", "sha:abc.1")
-    # Two scenarios reusing one revision label never collide, and the
-    # separator is outside the base64url alphabet so the split is exact.
-    assert adapter_name("a", "v1") != adapter_name("b", "v1")
-    assert adapter_name("a.b", "v1") != adapter_name("a", "b.v1")
+    scenarios = ("a", "b", "a.b", "team/math v2", "模型", "🚀")
+    revisions = ("v1", "b.v1", "sha:abc.1")
+    names = set()
+    for scenario, revision in product(scenarios, revisions):
+        name = adapter_name(scenario, revision)
+        assert name.startswith("reef-adapter-") and name.endswith("." + revision)
+        assert parse_adapter_name(name) == (scenario, revision)
+        assert name not in names
+        names.add(name)
 
 
 def test_adapter_name_requires_a_scenario_and_a_runtime_load_id() -> None:

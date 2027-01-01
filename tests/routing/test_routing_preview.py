@@ -864,6 +864,12 @@ def test_settings_accept_only_a_loopback_listener_a_token_and_whole_seconds(
         PreviewSettings(base_url, token, timeout)
 
 
+@pytest.mark.parametrize("capacity", [0, 4097, True, 1.5])
+def test_invalid_preview_capacity_is_refused(capacity) -> None:
+    with pytest.raises(ValueError, match="concurrency"):
+        PreviewSettings("http://127.0.0.1:9", TOKEN, max_concurrency=capacity)
+
+
 def test_settings_never_show_the_token_and_wait_out_the_routers_write_allowance() -> None:
     settings = PreviewSettings("http://127.0.0.1:8080", TOKEN, 7)
     assert TOKEN not in repr(settings)

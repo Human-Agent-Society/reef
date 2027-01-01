@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import sys
+from itertools import product
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from reef.deploy.execution import process_executor_config, process_executor_selection
-from reef.execution.executor.config import ExecutorSettings, WorkerResources, executor_settings, select_executor
+from reef.execution.executor.config import (
+    ExecutorSettings,
+    WorkerResources,
+    executor_settings,
+    local_gpu_assignments,
+    select_executor,
+)
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.execution.executor.uniproc import UniProcExecutor
@@ -16,26 +23,24 @@ from reef.train.slime_backend.reef_adapters.executors.config import slime_execut
 from reef.train.slime_backend.reef_adapters.executors.ray import SlimeRayExecutor
 
 
-@pytest.mark.parametrize(
-    "context, expected",
-    [
-        ({}, "uni"),
-        ({"requires_resources": True}, "ray"),
-        ({"in_ray_placement_group": True}, "ray"),
-        ({"local_cuda": True}, "uni"),
-        ({"local_cuda": True, "in_ray_placement_group": True}, "uni"),
-    ],
-)
-def test_service_auto_policy(context, expected):
-    decision = select_executor(ExecutorSettings(), role="services", **context)
-    assert decision.settings.backend == expected
-    assert decision.reason
-
-
-@pytest.mark.parametrize("backend", ["uni", "ray", "custom:Executor"])
-def test_explicit_selection_is_never_replaced(backend):
-    settings = ExecutorSettings(backend, {"custom_option": 1})
-    assert select_executor(settings, role="services", local_cuda=True, requires_resources=True).settings == settings
+def test_service_auto_uses_placement_only_when_local_cuda_is_not_set():
+    for resources, placement, local in product((False, True), repeat=3):
+        context = {
+            "role": "services",
+            "requires_resources": resources,
+            "in_ray_placement_group": placement,
+            "local_cuda": local,
+        }
+        if resources and local:
+            with pytest.raises(ValueError, match="cannot combine"):
+                select_executor(ExecutorSettings(), **context)
+        else:
+            decision = select_executor(ExecutorSettings(), **context)
+            assert decision.settings.backend == ("ray" if (resources or placement) and not local else "uni")
+            assert decision.reason
+        for backend in ("uni", "ray", "custom:Executor"):
+            explicit = ExecutorSettings(backend, {"custom_option": 1})
+            assert select_executor(explicit, **context).settings == explicit
 
 
 def test_auto_profile_keeps_options_and_rejects_conflicting_cuda():
@@ -166,23 +171,24 @@ def test_invalid_gpu_requirement_is_rejected(value):
         ExecutionRequirements(gpus_per_worker=value)
 
 
-@pytest.mark.parametrize("workers, expected", [(1, "uni"), (2, "mp")])
-def test_local_gpu_topology_uses_uni_or_mp(monkeypatch, workers, expected):
-    monkeypatch.setattr("reef.execution.executor.config.visible_cuda_devices", lambda: ("GPU-a", "GPU-b"))
-    requirements = ExecutionRequirements(workers=workers, gpus_per_worker=1)
-    assert (
-        select_executor(ExecutorSettings(), role="evolution", requirements=requirements).settings.backend == expected
-    )
-
-
-def test_insufficient_local_gpus_do_not_silently_switch_to_ray(monkeypatch):
-    monkeypatch.setattr("reef.execution.executor.config.visible_cuda_devices", lambda: ("0",))
-    requirements = ExecutionRequirements(workers=2, gpus_per_worker=1)
-    with pytest.raises(ValueError, match="explicitly select ray"):
-        select_executor(ExecutorSettings(), role="evolution", requirements=requirements)
-    assert (
-        select_executor(ExecutorSettings("ray"), role="evolution", requirements=requirements).settings.backend == "ray"
-    )
+@pytest.mark.parametrize("visible", [0, 1, 2, 4, 8])
+def test_local_gpu_workers_get_disjoint_masks_or_require_explicit_ray(monkeypatch, visible):
+    devices = tuple(f"GPU-{i}" for i in range(visible))
+    monkeypatch.setattr("reef.execution.executor.config.visible_cuda_devices", lambda: devices)
+    monkeypatch.setattr("reef.execution.executor.config.in_ray_placement_group", lambda: False)
+    for workers, count in product(range(1, 5), repeat=2):
+        requirements = ExecutionRequirements(workers=workers, gpus_per_worker=count)
+        if workers * count > visible:
+            with pytest.raises(ValueError, match="explicitly select ray"):
+                select_executor(ExecutorSettings(), role="evolution", requirements=requirements)
+            selected = select_executor(ExecutorSettings("ray"), role="evolution", requirements=requirements)
+            assert selected.settings.backend == "ray"
+            continue
+        selected = select_executor(ExecutorSettings(), role="evolution", requirements=requirements)
+        assert selected.settings.backend == ("uni" if workers == 1 else "mp")
+        masks = local_gpu_assignments(requirements)
+        assert [len(mask) for mask in masks] == [count] * workers
+        assert tuple(device for mask in masks for device in mask) == devices[: workers * count]
 
 
 def test_cpu_selection_never_probes_cuda(monkeypatch):

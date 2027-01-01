@@ -488,105 +488,58 @@ def test_required_credentials_resolve_only_at_startup(manifest_path: Path) -> No
     assert "secret-one" not in repr(first)
 
 
-def test_readiness_checks_enabled_model_ids_and_reuses_endpoint_probe(
-    tmp_path: Path, manifest: dict[str, object]
+@pytest.mark.parametrize("media_type", ["application/json", "text/plain; charset=utf-8"])
+def test_readiness_probes_a_shared_endpoint_once_and_requires_every_enabled_model(
+    tmp_path: Path, manifest: dict[str, object], media_type: str
 ) -> None:
     from aiohttp import web
+    from aiohttp.test_utils import TestServer
 
+    # SGLang's gateway labels its model list as text. The exact same checks apply in both cases.
     async def run() -> None:
-        available = list(ENABLED_MODELS)
-        calls: list[str | None] = []
+        calls = []
 
         async def models(request: web.Request) -> web.Response:
             calls.append(request.headers.get("Authorization"))
-            return web.json_response({"data": [{"id": name} for name in available]})
+            return web.Response(body=body, headers={"Content-Type": media_type})
 
         app = web.Application()
         app.router.add_get("/v1/models", models)
-        runner = web.AppRunner(app)
-        await runner.setup()
-        try:
-            await web.TCPSite(runner, "127.0.0.1", 0).start()
-            url = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        async with TestServer(app) as server:
             targets = manifest["targets"]
             assert isinstance(targets, dict)
             for target in targets.values():
-                target["url"] = url
-                target["api_key_env"] = "STUDENT_TOKEN"
+                target.update(url=str(server.make_url("/")).rstrip("/"), api_key_env="STUDENT_TOKEN")
+            targets["retired-teacher"]["provider_model"] = "retired-only"
             path = tmp_path / "ready.json"
             path.write_text(json.dumps(manifest), encoding="utf-8")
             adapter = RoutingAdapter.from_manifest(
                 path, router_config_hash=ROUTER_HASH, environ={"STUDENT_TOKEN": "readiness-secret"}
             )
+            available = ["code-student", "code-teacher", "math-student", "math-teacher"]
+
+            def listing(names: list[str]) -> bytes:
+                return json.dumps({"object": "list", "data": [{"id": name} for name in names]}).encode()
+
+            body = listing(available)
             await adapter.check_ready()
             assert calls == ["Bearer readiness-secret"]
 
-            # One missing model of the shared endpoint is enough to refuse.
-            available[:] = ["code-student"]
-            with pytest.raises(RoutingRequestError, match="does not expose") as captured:
-                await adapter.check_ready()
-            assert captured.value.status == 503 and len(calls) == 2
-        finally:
-            await runner.cleanup()
-
-    asyncio.run(run())
-
-
-#: The provider models of the enabled targets of ``manifest``.
-ENABLED_MODELS = ("code-student", "code-teacher", "math-student", "math-teacher")
-#: A model list that names each of them.
-EVERY_MODEL = json.dumps({"object": "list", "data": [{"id": name} for name in ENABLED_MODELS]}).encode()
-
-
-@pytest.mark.parametrize(
-    ("content_type", "body", "error"),
-    [
-        # SGLang's model gateway labels its JSON model list as text.
-        pytest.param("text/plain; charset=utf-8", EVERY_MODEL, None, id="text-model-list"),
-        pytest.param("text/plain; charset=utf-8", b"not a model list", "readiness check failed", id="not-json"),
-        pytest.param("text/plain; charset=utf-8", b"\xff\xfe", "readiness check failed", id="not-utf-8"),
-        pytest.param("text/plain; charset=utf-8", b'{"object":"list"}', "must contain a model list", id="no-list"),
-        pytest.param(
-            "text/plain; charset=utf-8",
-            b'{"object":"list","data":[{"id":"code-student"}]}',
-            "does not expose",
-            id="missing-model",
-        ),
-    ],
-)
-def test_readiness_reads_the_model_list_whatever_its_media_type(
-    tmp_path: Path, manifest: dict[str, object], content_type: str, body: bytes, error: str | None
-) -> None:
-    from aiohttp import web
-
-    async def run() -> None:
-        async def models(request: web.Request) -> web.Response:
-            return web.Response(body=body, headers={"Content-Type": content_type})
-
-        app = web.Application()
-        app.router.add_get("/v1/models", models)
-        runner = web.AppRunner(app)
-        await runner.setup()
-        try:
-            await web.TCPSite(runner, "127.0.0.1", 0).start()
-            url = f"http://127.0.0.1:{runner.addresses[0][1]}"
-            targets = manifest["targets"]
-            assert isinstance(targets, dict)
-            for target in targets.values():
-                target["url"] = url
-            path = tmp_path / "ready.json"
-            path.write_text(json.dumps(manifest), encoding="utf-8")
-            adapter = RoutingAdapter.from_manifest(
-                path, router_config_hash=ROUTER_HASH, environ={"STUDENT_TOKEN": "readiness-secret"}
-            )
-            if error is None:
-                await adapter.check_ready()
-            else:
+            failures = [
+                (b"not a model list", "readiness check failed"),
+                (b"\xff\xfe", "readiness check failed"),
+                (b'{"object":"list"}', "must contain a model list"),
+                *((listing([n for n in available if n != missing]), "does not expose") for missing in available),
+            ]
+            for response, error in failures:
+                body = response
                 with pytest.raises(RoutingRequestError, match=error) as captured:
                     await adapter.check_ready()
-                assert captured.value.status == 503
-        finally:
-            await runner.cleanup()
+                assert (captured.value.status, captured.value.code) == (503, "target_unavailable")
+
+            body = listing([*reversed(available), "other"])
+            await adapter.check_ready()
+            assert calls == ["Bearer readiness-secret"] * (len(failures) + 2)
 
     asyncio.run(run())
 

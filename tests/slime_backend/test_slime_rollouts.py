@@ -20,6 +20,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from enum import Enum
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -374,35 +375,6 @@ def test_a_rollout_that_raises_stops_only_itself(tmp_path, sessions) -> None:
     source = source_of(tmp_path)
     fields = run_one(sessions(source, RaisingLab()), source)
     assert fields.remove_sample and "the Modal client failed" in fields.error
-
-
-@pytest.mark.unit
-def test_read_task_rollout_results_since_reads_only_appended_lines(tmp_path) -> None:
-    from reef.train.slime_backend.rollout_state import TASK_ROLLOUTS_FILE
-
-    results, offset = read_task_rollout_results_since(tmp_path, 0)
-    assert results == () and offset == 0
-
-    path = tmp_path / TASK_ROLLOUTS_FILE
-    first = TaskRolloutResult("t", "task-0", 0, 1.0, True, "")
-    second = TaskRolloutResult("t", "task-1", 0, 0.0, False, "boom")
-    third = TaskRolloutResult("t", "task-2", 1, 0.5, True, "")
-    path.write_text(
-        json.dumps(first.__dict__) + "\n" + json.dumps(second.__dict__) + "\n",
-        encoding="utf-8",
-    )
-    batch_one, offset = read_task_rollout_results_since(tmp_path, offset)
-    assert batch_one == (first, second)
-
-    empty, offset_again = read_task_rollout_results_since(tmp_path, offset)
-    assert empty == () and offset_again == offset
-
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(third.__dict__) + "\n")
-    batch_two, offset_end = read_task_rollout_results_since(tmp_path, offset)
-    assert batch_two == (third,)
-    assert offset_end == path.stat().st_size
-    assert batch_one + batch_two == read_task_rollout_results(tmp_path)
 
 
 class ForkLab(AgentLab):
@@ -845,7 +817,7 @@ def test_a_rollout_trains_only_when_a_group_has_enough_samples() -> None:
 
 
 @pytest.mark.unit
-def test_the_jobs_metrics_report_each_tasks_rewards_and_the_removed_rollouts() -> None:
+def test_the_failure_limit_counts_unscored_rollouts_and_preserves_non_training_metrics() -> None:
     results = [
         TaskRolloutResult("t", "add", 0, 1.0, True, ""),
         TaskRolloutResult("t", "add", 0, 0.5, False, "no assembly"),
@@ -864,35 +836,68 @@ def test_the_jobs_metrics_report_each_tasks_rewards_and_the_removed_rollouts() -
         "scored_share": 2 / 6,
     }
     assert list(metrics["failed_by_cause"]) == ["harness_error", "provider_credit", "verifier_failed"]
+    # A scored but unassembled rollout reports a reward even when the job stops before training.
+    tasks = ["add", "sort"]
+    check_rollout_failure_rate(results, max_failed_fraction=None, task_names=tasks)
+    check_rollout_failure_rate(results, max_failed_fraction=4 / 6, task_names=tasks)
+    with pytest.raises(TooManyRolloutsFailedError, match="4 of 6") as caught:
+        check_rollout_failure_rate(results, max_failed_fraction=math.nextafter(4 / 6, 0), task_names=tasks)
+    assert caught.value.metrics == {key: value for key, value in metrics.items() if key != "rollout_samples"}
+    assert not (caught.value.metrics.keys() & TooManyRolloutsFailedError.TRAINING_METRICS)
+
+    check_rollout_failure_rate([], max_failed_fraction=0.1, task_names=tasks)
     # A job whose rollouts did not end has no share and no causes.
     empty = task_job_metrics(["add"], [])
     assert empty["scored_share"] is None and empty["failed_by_cause"] == {}
 
 
 @pytest.mark.unit
-def test_the_rollout_reader_skips_only_a_last_row_without_its_newline(tmp_path: Path) -> None:
-    """A driver that ended during a write leaves such a row. Any other row must be a rollout."""
-    row = {"token": "t", "task": "add", "group_index": 0, "reward": 1.0, "assembled": True, "error": ""}
+def test_a_partial_rollout_row_can_be_resumed_or_repaired_at_every_byte_boundary(tmp_path: Path) -> None:
+    assert read_task_rollout_results_since(tmp_path, 0) == ((), 0)
     path = tmp_path / TASK_ROLLOUTS_FILE
-    path.write_text(json.dumps(row) + '\n{"token": "t", "ta')
-    (result,) = read_task_rollout_results(tmp_path)
-    assert result.task == "add"
-    for damaged in ('{"token": "t", "ta\n', "null\n"):
-        path.write_text(json.dumps(row) + "\n" + damaged)
-        with pytest.raises(ValueError):
-            read_task_rollout_results(tmp_path)
+    first = TaskRolloutResult("t", "task-0", 0, 1.0, True, "")
+    second = TaskRolloutResult("t", "task-1", 0, 0.0, False, "échec")
+    third = TaskRolloutResult("t", "task-2", 1, 0.5, True, "")
+
+    def row(result: TaskRolloutResult) -> bytes:
+        return (json.dumps(dataclasses.asdict(result), ensure_ascii=False) + "\n").encode()
+
+    # The driver can stop even inside a multibyte character. Only a newline commits the row.
+    prefix, tail = row(first), row(second)
+    for cut in range(len(tail)):
+        path.write_bytes(prefix + tail[:cut])
+        assert read_task_rollout_results(tmp_path) == (first,)
+        assert read_task_rollout_results_since(tmp_path, len(prefix)) == ((), len(prefix))
+        with path.open("ab") as writer:
+            writer.write(tail[cut:])
+        batch, offset = read_task_rollout_results_since(tmp_path, len(prefix))
+        assert batch == (second,) and offset == path.stat().st_size
+
+        # If the writer died, repair must discard precisely the unfinished bytes.
+        path.write_bytes(prefix + tail[:cut])
+        remove_unfinished_rollout_row(tmp_path)
+        assert path.read_bytes() == prefix
+
+    path.write_bytes(prefix + tail)
+    results, offset = read_task_rollout_results_since(tmp_path, 0)
+    assert results == (first, second) and offset == path.stat().st_size
+    os.utime(path, ns=(1, 1))
+    remove_unfinished_rollout_row(tmp_path)
+    assert path.stat().st_mtime_ns == 1
+    with path.open("ab") as writer:
+        writer.write(row(third))
+    assert read_task_rollout_results_since(tmp_path, offset) == ((third,), path.stat().st_size)
+    assert read_task_rollout_results(tmp_path) == (first, second, third)
 
 
 @pytest.mark.unit
-def test_the_repair_does_not_write_a_file_whose_last_row_is_complete(tmp_path: Path) -> None:
-    """The session of an earlier Reef appends without the lock, so a truncation could remove its new row."""
+def test_repair_and_reading_never_hide_a_damaged_complete_row(tmp_path: Path) -> None:
     path = tmp_path / TASK_ROLLOUTS_FILE
-    path.write_text('{"task": "a"}\n', encoding="utf-8")
-    os.utime(path, ns=(1, 1))
-
-    remove_unfinished_rollout_row(tmp_path)
-
-    assert path.stat().st_mtime_ns == 1
+    for damaged in ('{"token": "t", "ta\n', "null\n"):
+        path.write_text(damaged)
+        remove_unfinished_rollout_row(tmp_path)
+        with pytest.raises(ValueError):
+            read_task_rollout_results(tmp_path)
 
 
 def test_the_repair_of_a_torn_row_keeps_a_row_that_a_surviving_session_appends(tmp_path: Path) -> None:
@@ -940,29 +945,6 @@ def test_read_task_rollout_results_accepts_lines_without_cause(tmp_path: Path) -
         )
         with pytest.raises(ValueError, match="cause must be one of"):
             read_task_rollout_results(tmp_path)
-
-
-@pytest.mark.unit
-def test_check_rollout_failure_rate_raises_with_non_training_metrics() -> None:
-    results = [
-        TaskRolloutResult("t", "add", 0, 1.0, True, ""),
-        TaskRolloutResult("t", "add", 0, None, False, "no credit", "provider_credit"),
-        TaskRolloutResult("t", "sort", 1, None, False, "verifier timeout", "verifier_failed"),
-    ]
-    check_rollout_failure_rate(results, max_failed_fraction=None, task_names=["add", "sort"])
-    check_rollout_failure_rate([], max_failed_fraction=0.1, task_names=["add", "sort"])
-    check_rollout_failure_rate(results, max_failed_fraction=2 / 3, task_names=["add", "sort"])
-    with pytest.raises(TooManyRolloutsFailedError, match="2 of 3") as caught:
-        check_rollout_failure_rate(results, max_failed_fraction=0.5, task_names=["add", "sort"])
-    metrics = caught.value.metrics
-    assert metrics == {
-        "rollout_rewards": {"add": [1.0], "sort": []},
-        "removed_rollouts": 2,
-        "failed_rollouts": 2,
-        "failed_by_cause": {"provider_credit": 1, "verifier_failed": 1},
-        "scored_share": 1 / 3,
-    }
-    assert not (metrics.keys() & TooManyRolloutsFailedError.TRAINING_METRICS)
 
 
 @pytest.mark.unit
@@ -1547,52 +1529,25 @@ def test_the_rollout_context_bounds_the_rendered_prompt_and_its_reply(messages, 
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("job_context", "engine_context", "expected"),
-    [
-        (None, None, None),
-        (8192, None, 8192),
-        # The engines' configured context applies when the job sets none, and the smaller of both otherwise.
-        (None, 32768, 32768),
-        (8192, 32768, 8192),
-        (65536, 32768, 32768),
-    ],
-)
-def test_the_rollout_context_is_the_smaller_of_the_job_and_engine_contexts_that_are_set(
-    job_context, engine_context, expected
-) -> None:
+@pytest.mark.parametrize("job_context", [None, 9, 65536])
+@pytest.mark.parametrize("engine_context", [None, 10, 32768])
+def test_rollout_generation_respects_every_configured_token_budget(job_context, engine_context) -> None:
     args = SimpleNamespace(rollout_max_context_len=job_context, sglang_context_length=engine_context)
-    assert rollout_context_tokens(args) == expected
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("agent_limit", "job_limit", "trial_limit", "context_limit", "expected"),
-    [
-        # The 3-token prompt leaves 6 tokens of the context of 9; the smallest limit applies.
-        (None, None, None, 9, 6),
-        (3, None, None, 9, 3),
-        (None, 2, None, 9, 2),
-        # The job cap bounds a call whose agent asks for more.
-        (2, 1, None, None, 1),
-        (None, None, 4, 9, 4),
-        (8, 7, 9, 9, 6),
-        (5, 4, 3, 9, 3),
-        # Without a context limit, a trial limit above the default of 1024 is the reply limit of a call
-        # without an agent limit.
-        (None, None, 2048, None, 2048),
-        (512, None, 2048, None, 512),
-        (4096, None, 2048, None, 2048),
-    ],
-)
-def test_the_smallest_of_the_agent_job_trial_and_context_limits_bounds_the_reply(
-    agent_limit, job_limit, trial_limit, context_limit, expected
-) -> None:
-    chat = Chat((200, GENERATED), max_response_tokens=job_limit, max_context_tokens=context_limit)
-    trial = TrialEngineChat(chat, {} if trial_limit is None else {"max_new_tokens": trial_limit})
-    request = {"messages": CHAT["messages"], **({} if agent_limit is None else {"max_tokens": agent_limit})}
-    assert trial.answer("/v1/chat/completions", request)[0] == 200
-    assert chat.bodies[0]["sampling_params"]["max_new_tokens"] == expected
+    context = rollout_context_tokens(args)
+    # A three-token prompt consumes part of each context budget, but none of the response budgets.
+    room = [limit - 3 for limit in (job_context, engine_context) if limit is not None]
+    assert context == (min(room) + 3 if room else None)
+    for agent, job, trial in product((None, 3, 4096), (None, 1, 8192), (None, 4, 2048)):
+        chat = Chat((200, GENERATED), max_response_tokens=job, max_context_tokens=context)
+        session = TrialEngineChat(chat, {} if trial is None else {"max_new_tokens": trial})
+        request = {"messages": CHAT["messages"], **({} if agent is None else {"max_tokens": agent})}
+        assert session.answer("/v1/chat/completions", request)[0] == 200
+        # The 1024 default applies only if neither the agent nor the trial requested a length.
+        limits = [limit for limit in (agent, job, trial) if limit is not None]
+        if agent is None and trial is None:
+            limits.append(1024)
+        (sent,) = chat.bodies
+        assert sent["sampling_params"]["max_new_tokens"] == min(limits + room), (agent, job, trial)
 
 
 @pytest.mark.unit

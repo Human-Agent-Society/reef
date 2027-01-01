@@ -37,34 +37,21 @@ def committed(step: int = 1) -> CommitRecord:
     )
 
 
-@pytest.fixture(params=["memory", "sqlite", "postgres"])
-def open_storage(request, tmp_path):
-    """Open storages over one location; memory storage keeps settings for its own lifetime only."""
-    if request.param == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-        return lambda: PostgresScenarioStorage(url, tmp_path, schema=schema)
-    if request.param == "sqlite":
-        return lambda: SQLiteScenarioStorage(tmp_path)
-    memory = SQLiteScenarioStorage(None)
-    return lambda: memory
-
-
-def test_owner_progress_only_advances_the_matching_step(open_storage):
-    with closing(open_storage()) as storage:
-        reload = ScenarioSettings(owner="acme", owner_change_step="reload")
-        assert storage.advance_owner_change("math", reload) is None
-        storage.write_settings("math", reload)
-        storage.advance_owner_change("math", reload)
-        pending = ScenarioSettings(owner="acme", owner_change_step="copy")
-        assert storage.read_settings("math") == pending
-        updated = ScenarioSettings(owner="acme", owner_change_step="copy", artifact_evaluation=EVALUATION)
-        storage.write_settings("math", updated)
-        assert storage.advance_owner_change("math", reload) is None
-        other = ScenarioSettings(owner="other", owner_change_step="copy")
-        assert storage.advance_owner_change("math", other) is None
-        assert storage.read_settings("math") == updated
-        storage.advance_owner_change("math", pending)
-        assert storage.read_settings("math") == ScenarioSettings(owner="acme", artifact_evaluation=EVALUATION)
+def test_owner_progress_only_advances_the_matching_step(storage):
+    reload = ScenarioSettings(owner="acme", owner_change_step="reload")
+    assert storage.advance_owner_change("math", reload) is None
+    storage.write_settings("math", reload)
+    storage.advance_owner_change("math", reload)
+    pending = ScenarioSettings(owner="acme", owner_change_step="copy")
+    assert storage.read_settings("math") == pending
+    updated = ScenarioSettings(owner="acme", owner_change_step="copy", artifact_evaluation=EVALUATION)
+    storage.write_settings("math", updated)
+    assert storage.advance_owner_change("math", reload) is None
+    other = ScenarioSettings(owner="other", owner_change_step="copy")
+    assert storage.advance_owner_change("math", other) is None
+    assert storage.read_settings("math") == updated
+    storage.advance_owner_change("math", pending)
+    assert storage.read_settings("math") == ScenarioSettings(owner="acme", artifact_evaluation=EVALUATION)
 
 
 def test_settings_default_replace_and_stay_per_scenario(open_storage):

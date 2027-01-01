@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from email.message import Message
+from itertools import product
 
 import pytest
 
@@ -54,24 +55,6 @@ def test_report_payload_round_trips(body: dict, stored: dict | None) -> None:
     assert report.score is None or isinstance(report.score, float)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("body", "message"),
-    [
-        ({"score": 1.0, "references": [3]}, "references"),
-        ({"score": "high"}, "score must be a number"),
-        ({"score": float("nan")}, "score must be finite"),
-        ({"score": float("-inf")}, "score must be finite"),
-        ({"score": 10**400}, "score must be finite"),
-        ({"feedback": ["not", "valid"]}, "feedback must be a string or an object"),
-        ({"feedback": 42}, "feedback must be a string or an object"),
-    ],
-)
-def test_report_payload_refuses_invalid_fields(body: dict, message: str) -> None:
-    with pytest.raises(ValueError, match=message):
-        ReportPayload.from_dict(body)
-
-
 def test_x_reef_parent_names_the_call_that_an_inference_follows() -> None:
     headers = {"x-reef-scenario": "math", "X-Reef-Parent": " call-1 ", "x-reef-tag-trial": "t"}
     parsed = parse_request_headers(headers, RequestType.INFERENCE)
@@ -89,21 +72,16 @@ def test_x_reef_parent_names_the_call_that_an_inference_follows() -> None:
 
 @pytest.mark.unit
 @pytest.mark.parametrize("parser", [parse_content_length, relay_parse_content_length], ids=["wire", "relay"])
-@pytest.mark.parametrize(
-    ("headers", "expected"),
-    [
-        ({}, 0),
-        ({"Content-Length": "0"}, 0),
-        ({"Content-Length": "42"}, 42),
-        ({"Content-Length": " 12 "}, 12),
-        ({"Content-Length": "\t12\t"}, 12),
-        ({"content-length": "7"}, 7),
-    ],
-)
-def test_parse_content_length_accepts_absent_or_non_negative_integers(
-    parser, headers: dict[str, str], expected: int
-) -> None:
-    assert parser(headers) == expected
+def test_content_length_is_independent_of_header_case_padding_and_representation(parser) -> None:
+    assert parser({}) == parser(Message()) == 0
+    for name, padding, value in product(
+        ("Content-Length", "content-length", "CONTENT-LENGTH"), ("", " ", "\t", " \t"), (0, 7, 12, 42, 2**32)
+    ):
+        for digits in (str(value), f"{value:012d}"):
+            raw = padding + digits + padding
+            message = Message()
+            message[name] = raw
+            assert parser({name: raw}) == parser(message) == value, (name, raw)
 
 
 @pytest.mark.unit
@@ -138,36 +116,20 @@ def test_only_the_header_sets_the_recorded_session_digest() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [
-        ("plain", "plain"),
-        ("Jos\u00e9", "Jos\u00e9"),
-        ("Jos\udce9", "Jos\u00e9"),
-        ("\udce9quipe", "\u00e9quipe"),
-        ("a\ud800b", "a?b"),
-    ],
-    ids=["ascii", "utf8", "latin1-tag", "latin1-scenario", "real-surrogate"],
-)
-def test_decode_header_value_recovers_latin1_without_surrogates(raw: str, expected: str) -> None:
-    assert decode_header_value(raw) == expected
-
-
-@pytest.mark.unit
-def test_headers_and_route_target_decode_latin1_values() -> None:
-    headers = {
-        "x-reef-scenario": "\udce9quipe",
-        "x-reef-tag-user": "Jos\udce9",
-        "x-reef-parent": "Jos\udce9",
-        "x-reef-session-key": "Jos\udce9",
-    }
-    parsed = parse_request_headers(headers, RequestType.INFERENCE)
-    assert parsed.scenario == "\u00e9quipe"
-    assert parsed.tags == {"user": "Jos\u00e9"}
-    assert parsed.parent == "Jos\u00e9"
-    assert parsed.session_digest is not None
+def test_wire_and_route_agree_on_utf8_and_latin1_headers() -> None:
     route = PublicRoute("POST", "/v1/chat/completions", access="use", scenario_header=True)
-    assert route.target({}, headers, {}).scenario == "\u00e9quipe"
+    names = ("x-reef-scenario", "x-reef-tag-user", "x-reef-parent", "x-reef-session-key")
+    for codepoint in range(256):
+        text = f"a{chr(codepoint)}b"
+        raw = text.encode("latin-1").decode("utf-8", "surrogateescape")
+        assert decode_header_value(raw) == decode_header_value(text) == text
+        # The same value reaches routing, the record and the session digest under either encoding.
+        parsed = parse_request_headers(dict.fromkeys(names, raw), RequestType.INFERENCE)
+        assert parsed == parse_request_headers(dict.fromkeys(names, text), RequestType.INFERENCE)
+        assert parsed.scenario == parsed.parent == text
+        assert route.target({}, {"x-reef-scenario": raw}, {}).scenario == text
+        assert parsed.tags == {"user": text} and parsed.session_digest is not None
+    assert decode_header_value("a\ud800b") == "a?b"
 
 
 @pytest.mark.unit

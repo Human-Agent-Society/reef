@@ -15,6 +15,7 @@ import threading
 import urllib.error
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import pairwise
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -826,11 +827,28 @@ def test_week_start_run_rate_uses_the_engine_mrr_else_the_listed_price_estimate(
 
 
 @pytest.mark.unit
-def test_valuation_counts_the_run_rate_over_the_remaining_horizon(monkeypatch) -> None:
+def test_weekly_credit_tracks_the_value_horizon_and_the_end_of_the_rollout(monkeypatch) -> None:
     report = load_modules(monkeypatch).report
-    assert report.valuation(100_000, 3_000, 40, 26) == 100_000 + 3_000 * 7 * 26 / 30
-    assert report.valuation(100_000, 3_000, 5, 26) == 100_000 + 3_000 * 7 * 5 / 30
-    assert report.valuation(100_000, 3_000, 0, 26) == 100_000 and report.valuation(100_000, 3_000, -1, 26) == 100_000
+    # The horizon shrinks from 2 weeks to 1 to 0. A final settlement closes even the shortest window.
+    cash = [1_000_000, 980_000, 985_000, 990_000, 995_000]
+    values = [1_001_400, 981_400, 986_400, 990_700, 995_000]
+    for width in range(1, 6):
+        records = report.WeekRecords(total_weeks=4, horizon_weeks=2, credit_weeks=width, discount=0.8)
+        for week, opening in enumerate(cash):
+            records.open_week(start(report, week, 7 * week, opening, mrr=3_000))
+            assert [row[0] for row in records.finished_weeks()] == list(range(week - width + 1))
+
+        closed = records.finished_weeks(final_cash=1_000_000)
+        assert len(closed) == len(values)
+        for week, cash_end, value_end, credit in closed:
+            assert cash_end == [*cash, 1_000_000][week + 1]
+            window = [*values, 1_000_000][week : week + width + 1]
+            assert value_end == window[1]
+            discounted = 0.0
+            for before, after in reversed(list(pairwise(window))):
+                discounted = after - before + 0.8 * discounted
+            assert credit == pytest.approx(discounted / 1_000_000)
+    assert report.valuation(100_000, 3_000, -1, 26) == 100_000
 
 
 @pytest.mark.unit
@@ -844,15 +862,6 @@ def test_score_scale_clips_outliers_and_divides_by_the_running_median(monkeypatc
     assert tiny.scale(0.0006) == pytest.approx(0.2)  # the floor keeps noise from blowing up to the cap
     with pytest.raises(ValueError):
         report.ScoreScale(clip=0)
-
-
-@pytest.mark.unit
-def test_week_credit_spans_the_following_weeks_and_is_cut_short_at_the_end(monkeypatch) -> None:
-    report = load_modules(monkeypatch).report
-    assert report.week_credit([-20_000, 5_000, 5_000, 5_000], 0.8) == pytest.approx(
-        (-20_000 + 4_000 + 3_200 + 2_560) / 1e6
-    )
-    assert report.week_credit([-20_000, 5_000], 0.8) == pytest.approx((-20_000 + 4_000) / 1e6)
 
 
 @pytest.mark.unit

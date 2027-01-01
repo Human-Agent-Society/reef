@@ -6,6 +6,8 @@ import json
 import threading
 import time
 from collections.abc import Sequence
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 from tests.support.artifact_versions import ImportingComponent
@@ -54,7 +56,15 @@ def test_tracing_settings_defaults_to_disabled_and_rejects_unknown_settings() ->
 
 @pytest.mark.unit
 def test_tracing_settings_take_both_spellings_and_keep_the_header_names() -> None:
-    config = TracingSettings.from_mapping({"service-name": "reef-prod", "headers": {"x-team": "ml", "x_team": "a"}})
+    tracing = {
+        "enabled": True,
+        "endpoint": " http://collector:4318/v1/traces ",
+        "service-name": "reef-prod",
+        "headers": {"x-team": "ml", "x_team": "a"},
+    }
+    settings = service_config_from_mapping({"reef": {}, "observability": {"tracing": tracing}})
+    config = TracingSettings.from_mapping(settings.tracing_config)
+    assert config.enabled and config.endpoint == "http://collector:4318/v1/traces"
     assert (config.service_name, config.headers) == ("reef-prod", {"x-team": "ml", "x_team": "a"})
     with pytest.raises(ValueError, match=r"observability\.tracing names service-name twice, in both spellings"):
         TracingSettings.from_mapping({"service-name": "a", "service_name": "b"})
@@ -81,38 +91,12 @@ def test_tracing_credential_comes_from_config_or_environment_and_stays_out_of_re
 
 
 @pytest.mark.unit
-def test_tracing_settings_parses_every_setting() -> None:
-    config = TracingSettings.from_mapping(
-        {
-            "enabled": True,
-            "endpoint": " http://collector:4318/v1/traces ",
-            "authorization": "Basic abc",
-            "headers": {"x-team": "ml"},
-            "service_name": "reef-prod",
-        }
-    )
-    assert config == TracingSettings(
-        enabled=True,
-        endpoint="http://collector:4318/v1/traces",
-        authorization="Basic abc",
-        headers={"x-team": "ml"},
-        service_name="reef-prod",
-    )
-
-
-@pytest.mark.unit
-def test_service_config_carries_the_tracing_section() -> None:
-    settings = service_config_from_mapping(
-        {"reef": {}, "observability": {"tracing": {"enabled": True, "endpoint": "http://c:4318"}}}
-    )
-    assert settings.tracing_config == {"enabled": True, "endpoint": "http://c:4318"}
-    assert service_config_from_mapping({"reef": {}}).tracing_config == {}
-
-
-@pytest.mark.unit
 def test_disabled_tracing_builds_no_observer_and_needs_no_sdk() -> None:
     assert build_record_observer(None) is None
-    assert build_record_observer({"enabled": False, "endpoint": "http://c:4318"}) is None
+    for config in ({}, {"observability": {"tracing": {"enabled": False, "endpoint": "http://c:4318"}}}):
+        settings = service_config_from_mapping({"reef": {}, **config})
+        assert settings.tracing_config == config.get("observability", {}).get("tracing", {})
+        assert build_record_observer(settings.tracing_config) is None
 
 
 # -- OpenTelemetry exporter ----------------------------------------------------
@@ -134,16 +118,54 @@ def finished_spans(observer, exporter):
     return {span.name: span for span in exporter.get_finished_spans()}
 
 
-@pytest.mark.unit
-def test_enabled_tracing_builds_the_opentelemetry_observer() -> None:
+@pytest.mark.integration
+def test_service_tracing_settings_reach_the_otlp_collector(monkeypatch) -> None:
     pytest.importorskip("opentelemetry.sdk")
-    from reef.observability.open_telemetry import OpenTelemetryRecordObserver
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
-    observer = build_record_observer({"enabled": True, "endpoint": "http://127.0.0.1:1/v1/traces"})
-    try:
-        assert isinstance(observer, OpenTelemetryRecordObserver)
-    finally:
-        observer.close()
+    # Read the protobuf as sent by the SDK, independently of any operator's compression settings.
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_COMPRESSION", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", raising=False)
+    requests = []
+
+    class Collector(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append((self.path, self.headers, body))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-protobuf")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Collector) as server:
+        tracing = {
+            "enabled": True,
+            "endpoint": f"  http://127.0.0.1:{server.server_port}/collector/traces  ",
+            "headers": {"x-team": "ml"},
+            "service_name": "reef-prod",
+        }
+        settings = service_config_from_mapping({"reef": {}, "observability": {"tracing": tracing}})
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            observer = build_record_observer(
+                settings.tracing_config, environ={"REEF_TRACING_AUTHORIZATION": "Basic env"}
+            )
+            assert observer is not None
+            with closing(observer):
+                observer.record_accepted(token_inference("i1", model="qwen"))
+        finally:
+            server.shutdown()
+            worker.join()
+
+    ((path, headers, body),) = requests
+    assert path == "/collector/traces"
+    assert headers["x-team"] == "ml" and headers["Authorization"] == "Basic env"
+    (batch,) = ExportTraceServiceRequest.FromString(body).resource_spans
+    assert {a.key: a.value.string_value for a in batch.resource.attributes}["service.name"] == "reef-prod"
+    (span,) = [span for scope in batch.scope_spans for span in scope.spans]
+    assert span.name == "chat qwen"
+    assert {a.key: a.value.string_value for a in span.attributes}["reef.agent_record_id"] == "i1"
 
 
 @pytest.mark.unit

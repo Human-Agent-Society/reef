@@ -89,7 +89,6 @@ from reef.storage.sql.data import store as sql_data
 from reef.storage.sql.data.schema import USES_TABLE
 from reef.storage.sql.data.store import ITEM_INSERT_ROWS, READ_CONNECTIONS, PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.data.trajectory_nodes import PROBED_PREFIXES, TrajectoryNodes
-from reef.storage.sql.setup import prefix_upper_bound
 from reef.storage.sql.tables import IN_LIST_SIZE
 
 ATIF = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1, "message": "hi"}]}
@@ -1013,27 +1012,19 @@ def test_a_query_before_a_sequence_pages_backward_newest_first(store):
             store.query("acme", ItemFilter(), before=before)
 
 
-def test_a_prefix_query_keeps_the_ids_at_the_edges_of_its_range(store):
-    # The query is the range from the prefix to prefix_upper_bound: "e1;" is the upper bound of "e1:", and an ID
-    # with a character after "e1:" that is larger than any ASCII character is still in the range.
-    item_ids = ("e1", "e1:", "e1:\U0010ffff", "e1;", "e1:\u00e9", "E1:0", "e10", "e1_1", "e1%1")
-    store.create("acme", [trajectory(item_id) for item_id in item_ids])
-    assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1:"))] == [
-        "e1:",
-        "e1:\U0010ffff",
-        "e1:\u00e9",
-    ]
-    # A SQL pattern gives _ and % a meaning: the prefix matches them as characters only.
-    assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1_"))] == ["e1_1"]
-    assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1%"))] == ["e1%1"]
+def test_prefix_queries_and_counts_match_literal_string_prefixes(store):
+    # Include SQL wildcards, the gap between Unicode scalar ranges, and prefixes with no finite upper bound.
+    prefixes = ("e1:", "e1_", "e1%", "a\ud7ff", "a\U0010ffff\U0010ffff", "\U0010ffff")
+    ids = ["e1", "E1:0", "e1;", "e10", "a\ue000", "b"]
+    ids.extend(prefix + tail for prefix in prefixes for tail in ("", "é", "\U0010ffff"))
+    store.create("acme", [trajectory(item_id) for item_id in ids])
+    store.create("other", [trajectory("e1:other")])
 
-
-@pytest.mark.parametrize(
-    ("prefix", "bound"),
-    [("e1:", "e1;"), ("a\ud7ff", "a\ue000"), ("a\U0010ffff\U0010ffff", "b"), ("\U0010ffff", None), ("", None)],
-)
-def test_the_upper_bound_of_a_prefix_is_the_next_string_after_its_strings(prefix, bound):
-    assert prefix_upper_bound(prefix) == bound
+    for prefix in (*prefixes, "e1", "absent"):
+        expected = [item_id for item_id in ids if item_id.startswith(prefix)]
+        query = ItemFilter(id_prefix=prefix)
+        assert [item.item_id for item in store.query("acme", query)] == expected, prefix
+        assert store.count("acme", query) == len(expected), prefix
 
 
 def test_record_items_that_share_messages_read_back_exactly(store):

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import threading
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from itertools import permutations
 from pathlib import Path
 from typing import Any
 
@@ -56,26 +58,33 @@ class _RecordingValidator(ArtifactValidator):
 
 
 @pytest.mark.unit
-def test_manifest_preserves_component_ids_without_a_combination_identity() -> None:
-    single = SnapshotComponents({WEIGHTS: ComponentEntry("w1")})
-    assert single.single
-    assert single.artifact_ids("snapshot") == {WEIGHTS: "w1"}
-    assert single.relative_path(WEIGHTS) == Path(".")
+def test_component_ids_and_layout_survive_manifest_storage_and_a_new_revision() -> None:
+    ids = {WEIGHTS: "w1", HARNESS: "h1", "tools": "t1"}
+    for size in range(1, len(ids) + 1):
+        for names in permutations(ids, size):
+            entries = {name: ComponentEntry(ids[name], {"note": name}) for name in names}
+            manifest = SnapshotComponents(entries)
+            metadata = json.loads(json.dumps({COMPONENTS_METADATA_KEY: manifest.to_dict()}))
+            restored = snapshot_components(metadata)
+            assert restored == manifest
+            carried = restored.carried_from("snapshot")
+            assert carried.names == names
+            assert carried.artifact_ids("new-snapshot") == {name: ids[name] for name in names}
+            assert carried.entries == entries
+            assert carried.single == (size == 1)
+            for name in names:
+                assert carried.relative_path(name) == (Path(".") if size == 1 else Path(name))
 
-    both = SnapshotComponents({WEIGHTS: ComponentEntry("w1"), HARNESS: ComponentEntry("h1", {"note": "seed"})})
-    assert not both.single
-    assert both.names == (WEIGHTS, HARNESS)
-    assert both.artifact_ids("snapshot") == {WEIGHTS: "w1", HARNESS: "h1"}
-    reordered = SnapshotComponents({HARNESS: ComponentEntry("h1"), WEIGHTS: ComponentEntry("w1")})
-    assert reordered.artifact_ids("other-snapshot") == both.artifact_ids("snapshot")
-    assert both.relative_path(HARNESS) == Path(HARNESS)
-    assert SnapshotComponents.from_dict(both.to_dict()) == both
-    assert snapshot_components({COMPONENTS_METADATA_KEY: both.to_dict()}) == both
+
+@pytest.mark.unit
+def test_absent_and_invalid_component_manifests() -> None:
     assert snapshot_components(None) is None
     assert snapshot_components({"runtime_load_id": "inc:1"}) is None
 
     with pytest.raises(KeyError):
-        both.relative_path("config")
+        SnapshotComponents({WEIGHTS: ComponentEntry("w1")}).relative_path("config")
+    with pytest.raises(ValueError, match="one artifact ID"):
+        SnapshotComponents({WEIGHTS: ComponentEntry("w1"), HARNESS: ComponentEntry("w1")})
     with pytest.raises(ValueError, match="directory name"):
         SnapshotComponents({"../escape": ComponentEntry("x")})
     with pytest.raises(ValueError, match="at least one"):

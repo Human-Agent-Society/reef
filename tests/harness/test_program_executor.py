@@ -19,6 +19,7 @@ from reef.core.plugins import PluginConfigError
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.config import build_executor, host_sandbox
 from reef.execution.sandbox.process import (
+    ISOLATION_ENV,
     LocalExecutor,
     ProcessOutcome,
     SandboxExecutor,
@@ -36,12 +37,15 @@ def _script(tmp_path: Path, body: str, name: str = "prog") -> Path:
     return path
 
 
-def test_local_executor_runs_in_the_workspace_and_returns_the_outcome(tmp_path: Path) -> None:
+@pytest.mark.parametrize("settings", [None, {"provider": "none"}], ids=["default", "explicit"])
+def test_local_executor_runs_in_the_workspace_and_returns_the_outcome(tmp_path: Path, settings) -> None:
+    executor = build_executor(settings)
+    assert isinstance(executor, LocalExecutor)
     root = tmp_path / "root"
     workspace = root / "workspace"
     workspace.mkdir(parents=True)
     prog = _script(tmp_path, "import os; print(os.getcwd()); print('err', file=__import__('sys').stderr)")
-    outcome = LocalExecutor().launch([sys.executable, str(prog)], root=root, workspace=workspace, env={}, timeout=10.0)
+    outcome = executor.launch([sys.executable, str(prog)], root=root, workspace=workspace, env={}, timeout=10.0)
     assert outcome.exit_code == 0
     assert outcome.stdout.strip() == str(workspace)
     assert "err" in outcome.stderr
@@ -97,11 +101,6 @@ def test_local_executor_finds_a_runner_beside_the_interpreter_after_path(tmp_pat
     monkeypatch.setenv("PATH", os.pathsep.join([str(first), "/usr/bin", "/bin"]))
     outcome = LocalExecutor().launch(["reef-runner"], root=root, workspace=root / "workspace", env={}, timeout=10.0)
     assert outcome.stdout.strip() == "on PATH"
-
-
-def test_build_executor_defaults_to_local() -> None:
-    assert isinstance(build_executor(None), LocalExecutor)
-    assert isinstance(build_executor({"provider": "none"}), LocalExecutor)
 
 
 def test_build_executor_rejects_an_unknown_kind() -> None:
@@ -250,30 +249,44 @@ def test_a_launch_fails_when_the_host_stops_isolating_after_a_probe_passed(
         sandbox().launch(["true"], **launch)
 
 
-def test_sandbox_argv_isolates_the_filesystem_env_and_network(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setattr("reef.execution.sandbox.bwrap.shutil.which", lambda name: "/usr/bin/bwrap")
-    monkeypatch.setattr("reef.execution.sandbox.bwrap.os.environ", {"PATH": "/usr/bin"})
-    root = tmp_path / "root"
-    workspace = root / "workspace"
-    workspace.mkdir(parents=True)
-    sandbox = BwrapExecutor()
-    argv = sandbox.bwrap_argv([sys.executable, "-c", "pass"], root=root, workspace=workspace, env={"A": "b"})
-
+@pytest.mark.parametrize("egress", [[], ["127.0.0.1:8000"]], ids=["offline", "allowlisted"])
+def test_host_settings_control_the_run_environment_and_network(monkeypatch, tmp_path: Path, egress) -> None:
+    monkeypatch.setattr("reef.execution.sandbox.config.host_sandbox", lambda: BwrapExecutor)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/bwrap")
+    monkeypatch.setenv("UNRELATED_SECRET", "must-not-leak")
+    _probe_result(monkeypatch, 0)
+    executor = build_executor(
+        {
+            "provider": "host",
+            "egress_hosts": egress,
+            "limits": {"cpu_seconds": 30, "memory_bytes": 1 << 30},
+            "env_from": ["REMOTE_KEY"],
+        },
+        environ={"REMOTE_KEY": "deliberately-forwarded", "UNRELATED_SECRET": "must-not-leak"},
+    )
+    assert isinstance(executor, BwrapExecutor)
+    assert executor.egress_hosts == tuple(egress)
+    assert executor.limits == SandboxLimits(cpu_seconds=30, memory_bytes=1 << 30)
+    assert "deliberately-forwarded" not in repr(executor)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    argv = executor.bwrap_argv(
+        ["true"],
+        root=tmp_path,
+        workspace=workspace,
+        env={"A": "b", ISOLATION_ENV: "forged", "REEF_NATIVE_ENFORCE": "forged"},
+    )
     assert argv[0] == "bwrap"
-    assert "--unshare-net" in argv  # no egress hosts: network is denied
-    assert "--die-with-parent" in argv
-    assert "--clearenv" in argv
-    # The root is read-only, its workspace writable.
-    ro = [argv[i + 2] for i, tok in enumerate(argv) if tok == "--ro-bind" and argv[i + 1] == str(root)]
-    rw = [argv[i + 2] for i, tok in enumerate(argv) if tok == "--bind" and argv[i + 1] == str(workspace)]
-    assert ro == [str(root)]
-    assert rw == [str(workspace)]
-    # The overlay env is passed; host secrets are not (only PATH from inherited).
-    assert "--setenv" in argv
-    joined = " ".join(argv)
-    assert "A b" in joined
-    # The native loop reads this and holds each tool call to its declared capabilities.
-    assert "--setenv REEF_NATIVE_ENFORCE bwrap" in joined
+    assert ("--unshare-net" in argv) == (not egress)
+    assert "--die-with-parent" in argv and "--clearenv" in argv
+    mounts = [(flag, argv[i + 1], argv[i + 2]) for i, flag in enumerate(argv) if flag in ("--bind", "--ro-bind")]
+    assert ("--ro-bind", str(tmp_path), str(tmp_path)) in mounts
+    assert [(src, dst) for flag, src, dst in mounts if flag == "--bind"] == [(str(workspace), str(workspace))]
+    env = {argv[i + 1]: argv[i + 2] for i, token in enumerate(argv) if token == "--setenv"}
+    assert env["REMOTE_KEY"] == "deliberately-forwarded"
+    assert env["A"] == "b"
+    assert env[ISOLATION_ENV] == env["REEF_NATIVE_ENFORCE"] == "bwrap"
+    assert "UNRELATED_SECRET" not in env
 
 
 def test_sandbox_opens_the_workspace_and_runtime_state_but_rebinds_inputs_read_only(
@@ -309,49 +322,7 @@ def test_sandbox_opens_the_workspace_and_runtime_state_but_rebinds_inputs_read_o
     )
 
 
-def test_sandbox_shares_the_network_when_egress_is_allowlisted(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setattr("reef.execution.sandbox.bwrap.shutil.which", lambda name: "/usr/bin/bwrap")
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    sandbox = BwrapExecutor(egress_hosts=("127.0.0.1:8000",))
-    argv = sandbox.bwrap_argv(["true"], root=tmp_path, workspace=workspace, env={})
-    assert "--unshare-net" not in argv
-
-
-def test_build_executor_reads_sandbox_limits(monkeypatch) -> None:
-    monkeypatch.setattr("reef.execution.sandbox.config.host_sandbox", lambda: BwrapExecutor)
-    monkeypatch.setattr("reef.execution.sandbox.bwrap.shutil.which", lambda name: "/usr/bin/bwrap")
-    _probe_result(monkeypatch, 0)
-    executor = build_executor(
-        {
-            "provider": "host",
-            "egress_hosts": ["127.0.0.1:8000"],
-            "limits": {"cpu_seconds": 30, "memory_bytes": 1 << 30},
-        }
-    )
-    assert isinstance(executor, BwrapExecutor)
-    assert executor.egress_hosts == ("127.0.0.1:8000",)
-    assert executor.limits == SandboxLimits(cpu_seconds=30, memory_bytes=1 << 30)
-
-
-def test_sandbox_explicit_environment_and_isolation_marker(monkeypatch, tmp_path: Path) -> None:
-    from reef.execution.sandbox.process import ISOLATION_ENV
-
-    monkeypatch.setattr("reef.execution.sandbox.config.host_sandbox", lambda: BwrapExecutor)
-    monkeypatch.setattr(BwrapExecutor, "preflight", lambda self: None)
-    executor = build_executor(
-        {"provider": "host", "env_from": ["REMOTE_KEY"]},
-        environ={"REMOTE_KEY": "deliberately-forwarded", "UNRELATED_SECRET": "must-not-leak"},
-    )
-    assert isinstance(executor, BwrapExecutor)
-    argv = executor.bwrap_argv(
-        ["true"], root=tmp_path, workspace=tmp_path / "workspace", env={ISOLATION_ENV: "forged"}
-    )
-    env = {argv[i + 1]: argv[i + 2] for i, token in enumerate(argv) if token == "--setenv"}
-    assert env["REMOTE_KEY"] == "deliberately-forwarded"
-    assert env[ISOLATION_ENV] == "bwrap"
-    assert "UNRELATED_SECRET" not in env
-    assert "deliberately-forwarded" not in repr(executor)
+def test_sandbox_refuses_a_missing_environment_variable() -> None:
     with pytest.raises(ReefError, match="requires environment variable 'REMOTE_KEY'"):
         build_executor({"provider": "host", "env_from": ["REMOTE_KEY"]}, environ={})
 

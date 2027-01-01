@@ -11,6 +11,7 @@ from reef.config.service_sections import (
     DataSection,
     EvaluationSection,
     InferenceSection,
+    ObservabilitySection,
     ServerSection,
     StorageSection,
     TeacherSection,
@@ -31,27 +32,31 @@ def test_sections_form_disjoint_partition_of_service_settings() -> None:
 NAMED_MODEL = {"url": "https://models.example/v1", "model": "judge-1", "api_key_env": "JUDGE_KEY"}
 
 
-def test_from_sections_round_trips_with_flat_service_settings() -> None:
-    settings = ServiceSettings.from_sections(
-        server=ServerSection(host="127.0.0.1", port=9001),
-        inference=InferenceSection(
+def test_section_overrides_round_trip_without_changing_any_other_settings() -> None:
+    overrides = {
+        "server": ServerSection(host="127.0.0.1", port=9001),
+        "inference": InferenceSection(
             inference_timeout_s=45.0, inference_max_loaded_adapters=3, inference_models={"judge": NAMED_MODEL}
         ),
-        training=TrainingSection(training_max_jobs=2),
-        teacher=TeacherSection(teacher_model_path="/models/teacher", teacher_num_gpus=2),
-        storage=StorageSection(work_max_attempts=5),
-        data=DataSection(max_task_archive_bytes=4096),
-        evaluation=EvaluationSection(evaluation_max_sandboxes=8),
-    )
-    assert settings.server.host == "127.0.0.1"
-    assert settings.inference.inference_max_loaded_adapters == 3
-    assert settings.inference_models == settings.inference.inference_models == {"judge": NAMED_MODEL}
-    assert settings.training.training_max_jobs == 2
-    assert settings.teacher.teacher_model_path == "/models/teacher"
-    assert settings.storage.work_max_attempts == 5
-    assert settings.max_task_archive_bytes == settings.data.max_task_archive_bytes == 4096
-    assert settings.evaluation.evaluation_max_sandboxes == 8
-    assert dataclasses.asdict(settings)["port"] == 9001
+        "training": TrainingSection(training_max_jobs=2),
+        "teacher": TeacherSection(teacher_model_path="/models/teacher", teacher_num_gpus=2),
+        "storage": StorageSection(work_max_attempts=5),
+        "data": DataSection(max_task_archive_bytes=4096),
+        "evaluation": EvaluationSection(evaluation_max_sandboxes=8),
+        "observability": ObservabilitySection(tracing_config={"enabled": True}),
+    }
+    defaults = {name: section() for name, section in SERVICE_SECTION_TYPES.items()}
+    assert overrides.keys() == defaults.keys()
+    individual = [{name: value} for name, value in overrides.items()]
+    for given in [{}, *individual, overrides]:
+        settings = ServiceSettings.from_sections(**given)
+        expected = {**defaults, **given}
+        assert {name: getattr(settings, name) for name in expected} == expected
+        assert dataclasses.asdict(settings) == {
+            key: value for section in expected.values() for key, value in dataclasses.asdict(section).items()
+        }
+
+    settings = ServiceSettings.from_sections(**overrides)
     assert dataclasses.replace(settings, port=9002).server.port == 9002
     assert settings.routed_service().inference_timeout_seconds == 45.0
 

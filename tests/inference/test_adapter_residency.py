@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import permutations
 from pathlib import Path
 
 import pytest
@@ -60,22 +61,46 @@ def current(manager: AdapterResidencyManager, scenario: str) -> str | None:
     return block["current"]["runtime_load_id"]
 
 
-def test_activation_loads_then_advances_the_scenario_current(engine: FakeEngine) -> None:
-    manager = AdapterResidencyManager(capacity=4)
-    name = manager.activate("a", "v1", engine, files=FILES)
-    assert name == adapter_name("a", "v1")
-    assert engine.loaded == [name] and engine.files == [FILES]
-    assert current(manager, "a") == "v1" and manager.status()["protected"] == 1
+@pytest.mark.parametrize("capacity", [4, None])
+@pytest.mark.parametrize("restore_first", [False, True])
+def test_adapter_protection_and_eviction_follow_activation_order(capacity: int | None, restore_first: bool) -> None:
+    # Interleave two scenarios and two revisions every way. The first load may still
+    # be protected when its peer needs room. Reusing a resident revision must not age it.
+    for order in permutations([("a", "v1"), ("a", "v2"), ("b", "v1"), ("b", "v2")]):
+        engine = FakeEngine()
+        manager = AdapterResidencyManager() if capacity is None else AdapterResidencyManager(capacity=capacity)
+        serving = {}
+        for scenario, revision in order:
+            name = manager.activate(scenario, revision, engine, files=FILES)
+            assert name == adapter_name(scenario, revision)
+            serving[scenario] = revision
+            assert current(manager, scenario) == revision
+            assert manager.status()["protected"] == len(serving)
+            assert manager.activate(scenario, revision, engine, files=FILES) == name
 
-
-def test_two_scenarios_with_the_same_revision_label_do_not_collide(engine: FakeEngine) -> None:
-    manager = AdapterResidencyManager(capacity=4)
-    a = manager.activate("a", "v1", engine, files=FILES)
-    b = manager.activate("b", "v1", engine, files=FILES)
-    assert a != b
-    assert engine.resident == {a, b}
-    scenarios = manager.status()["scenarios"]
-    assert scenarios["a"]["current"]["adapter"] == a and scenarios["b"]["current"]["adapter"] == b
+        # Re-activate the oldest revision of one scenario. Its newer peer now
+        # becomes eligible for eviction, without changing original load order.
+        if restore_first:
+            first_scenario, first_revision = order[0]
+            manager.activate(first_scenario, first_revision, engine, files=FILES)
+            serving[first_scenario] = first_revision
+        manager.activate("c", "v1", engine, files=FILES)
+        serving["c"] = "v1"
+        loaded = (*order, ("c", "v1"))
+        names = [adapter_name(*pair) for pair in loaded]
+        assert engine.loaded == names and engine.files == [FILES] * 5
+        victim = next((owner, rev) for owner, rev in order if serving[owner] != rev)
+        assert engine.unloaded == ([] if capacity is None else [adapter_name(*victim)])
+        status = manager.status()
+        assert status["capacity"] == capacity and status["protected"] == len(serving)
+        assert status["resident"] == len(engine.resident) == (5 if capacity is None else 4)
+        assert status["counters"]["evictions"] == len(engine.unloaded)
+        for scenario, revision in serving.items():
+            block = status["scenarios"][scenario]
+            assert block["current"] == {"runtime_load_id": revision, "adapter": adapter_name(scenario, revision)}
+            assert block["resident"] == [
+                rev for owner, rev in loaded if owner == scenario and adapter_name(owner, rev) in engine.resident
+            ]
 
 
 def test_load_failure_leaves_the_incumbent_active_and_no_phantom_slot(engine: FakeEngine) -> None:
@@ -104,19 +129,6 @@ def test_an_owner_fence_is_not_wrapped_as_a_retryable_residency_error(engine, mo
     with pytest.raises(InferenceOwnerLostError) as caught:
         manager.activate("a", "v2", engine, files=FILES, supersede=True)
     assert caught.value is fence
-
-
-def test_eviction_is_oldest_unprotected_first_across_scenarios(engine: FakeEngine) -> None:
-    manager = AdapterResidencyManager(capacity=4)
-    first = manager.activate("a", "a1", engine, files=FILES)
-    manager.activate("b", "b1", engine, files=FILES)
-    manager.activate("a", "a2", engine, files=FILES)
-    manager.activate("b", "b2", engine, files=FILES)
-    manager.activate("c", "c1", engine, files=FILES)
-
-    assert engine.unloaded == [first]
-    assert (current(manager, "a"), current(manager, "b"), current(manager, "c")) == ("a2", "b2", "c1")
-    assert manager.status()["counters"]["evictions"] == 1
 
 
 def test_capacity_exhaustion_fails_closed_when_every_slot_is_protected(engine: FakeEngine) -> None:
@@ -184,32 +196,6 @@ def test_failed_eviction_leaks_one_slot_and_reclaims_it_first_on_retry(engine: F
     manager.activate("b", "b3", engine, files=FILES)
     assert engine.unloaded == [leaked]
     assert manager.status()["leaked"] == 0
-
-
-def test_reactivating_the_resident_revision_is_idempotent(engine: FakeEngine) -> None:
-    manager = AdapterResidencyManager(capacity=1)
-    manager.activate("a", "a1", engine, files=FILES)
-    manager.activate("a", "a1", engine, files=FILES)
-    assert engine.loaded == [adapter_name("a", "a1")]
-
-
-def test_unbounded_manager_never_evicts(engine: FakeEngine) -> None:
-    manager = AdapterResidencyManager()
-    for index in range(5):
-        manager.activate("a", f"v{index}", engine, files=FILES)
-    assert engine.unloaded == [] and len(engine.resident) == 5
-
-
-def test_status_is_bounded_and_per_scenario(engine: FakeEngine) -> None:
-    manager = AdapterResidencyManager(capacity=3)
-    manager.activate("a", "a1", engine, files=FILES)
-    manager.activate("a", "a2", engine, files=FILES)
-    manager.activate("b", "b1", engine, files=FILES)
-    status = manager.status()
-    assert status["capacity"] == 3 and status["resident"] == 3 and status["protected"] == 2
-    assert status["scenarios"]["a"]["current"] == {"runtime_load_id": "a2", "adapter": adapter_name("a", "a2")}
-    assert status["scenarios"]["a"]["resident"] == ["a1", "a2"]
-    assert status["scenarios"]["b"]["resident"] == ["b1"]
 
 
 def test_capacity_and_names_must_be_well_formed(engine: FakeEngine) -> None:

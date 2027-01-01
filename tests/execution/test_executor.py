@@ -229,24 +229,6 @@ def test_executor_launch_rejects_malformed_fields(fields):
         ExecutorLaunch(**fields)
 
 
-def test_configs_snapshot_launch_arguments():
-    args = [1]
-    kwargs = {"offset": 2}
-    options = {"num_cpus": 1}
-    spec = WorkerSpec(Worker, args=args, kwargs=kwargs, options=options)
-    workers = [spec]
-    config = ExecutorLaunch(workers=workers, options=options)
-    args.append(3)
-    kwargs["offset"] = 10
-    options["num_cpus"] = 100
-    workers.clear()
-    assert spec.args == (1,)
-    assert spec.kwargs == {"offset": 2}
-    assert spec.options == {"num_cpus": 1}
-    assert config.workers == (spec,)
-    assert config.options == {"num_cpus": 1}
-
-
 def test_local_executor_runs_in_process_without_importing_ray():
     code = """
 import builtins
@@ -356,13 +338,19 @@ def test_local_rejects_gpu_resource_options():
         Executor.create(ExecutorLaunch(backend="uni", workers=(WorkerSpec(Worker, options={"num_gpus": 1}),)))
 
 
-def test_ray_launch_passes_resource_options_and_collective_fans_out(fake_ray):
-    executor = Executor.create(
-        ExecutorLaunch(
-            workers=(WorkerSpec(Worker, (0,)), WorkerSpec(f"{__name__}:Worker", (1,), options={"num_gpus": 2})),
-            options={"num_cpus": 2, "num_gpus": 1},
-        )
-    )
+def test_ray_launch_uses_the_original_arguments_and_resources_for_each_rank(fake_ray):
+    args, kwargs = [1], {"offset": 2}
+    defaults, overrides = {"num_cpus": 2, "num_gpus": 1}, {"num_gpus": 2}
+    workers = [WorkerSpec(Worker, (0,)), WorkerSpec(f"{__name__}:Worker", args, kwargs, overrides)]
+    launch = ExecutorLaunch(workers=workers, options=defaults)
+    # The caller reuses the containers before the workers are launched.
+    args.clear()
+    kwargs.clear()
+    overrides.clear()
+    workers.clear()
+    defaults.clear()
+
+    executor = Executor.create(launch)
     assert fake_ray.options == [
         {"num_cpus": 2, "num_gpus": 1, "max_restarts": 0, "max_task_retries": 0},
         {"num_cpus": 2, "num_gpus": 2, "max_restarts": 0, "max_task_retries": 0},
@@ -370,9 +358,9 @@ def test_ray_launch_passes_resource_options_and_collective_fans_out(fake_ray):
     fake_ray.events.clear()
     future = executor.collective_rpc("compute", args=(4,), non_block=True)
     assert fake_ray.events == [("submit", 0, "compute"), ("submit", 1, "compute")]
-    assert resolve(future, timeout=5) == [(0, 4), (1, 4)]
+    assert resolve(future, timeout=5) == [(0, 4), (1, 6)]
     assert fake_ray.events[-1][0] == "wait"
-    assert executor.rpc(1, "compute", args=(3,), kwargs={"scale": 2}) == (1, 6)
+    assert executor.rpc(1, "compute", args=(3,), kwargs={"scale": 2}) == (1, 10)
     executor.shutdown()
     assert fake_ray.killed == list(executor.workers)
 
@@ -524,13 +512,17 @@ def test_ray_rejects_automatic_mutation_retries(fake_ray):
     assert fake_ray.created == []
 
 
-@pytest.mark.parametrize("executor_cls", [UniProcExecutor, RayExecutor])
-@pytest.mark.parametrize("rank", [-1, 1, True, "0"])
-def test_rpc_rejects_invalid_rank(executor_cls, rank):
-    executor = executor_cls.from_workers([Worker()])
+@pytest.mark.parametrize(("backend", "size"), [("uni", 1), ("ray", 1), ("ray", 4)])
+def test_rpc_dispatches_only_to_valid_integer_ranks(fake_ray, backend, size):
+    workers = tuple(WorkerSpec(Worker, (rank,)) for rank in range(size))
+    executor = Executor.create(ExecutorLaunch(backend=backend, workers=workers))
     try:
-        with pytest.raises(IndexError, match="outside the executor group"):
-            executor.rpc(rank, "compute", args=(0,))
+        for rank in (-size, -1, size, size + 1, False, True, "0", 0.0):
+            with pytest.raises(IndexError, match="outside the executor group"):
+                executor.rpc(rank, "compute", args=(0,))
+        for rank in range(size):
+            assert executor.rpc(rank, "compute", args=(42,)) == (rank, 42)
+        assert executor.failure is None
     finally:
         executor.shutdown()
 

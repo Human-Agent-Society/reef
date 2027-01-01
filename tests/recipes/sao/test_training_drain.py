@@ -40,11 +40,18 @@ def ready(artifact_id: str, state: str = "ready") -> dict:
     return {"state": state, "artifact_id": artifact_id}
 
 
-def progress(monkeypatch: pytest.MonkeyPatch, answers: dict[str, list], *, timeout_s: float = 20):
+def progress(
+    monkeypatch: pytest.MonkeyPatch,
+    answers: dict[str, list],
+    *,
+    timeout_s: float = 20,
+    clock: list[float] | None = None,
+):
     """A ``TrainingProgress`` on a clock that each sleep moves by one second. ``answers`` holds the answers of each
     route, given one after the other; the last one stays, and an exception is raised."""
     state = load("training_state")
-    clock = [0.0]
+    if clock is None:
+        clock = [0.0]
     given = {
         "inference/status": [ready("a0")],
         "recipe-runs": [RUNNING],
@@ -77,19 +84,14 @@ def rounds(*failed: int) -> dict:
 
 
 @pytest.mark.unit
-def test_only_versions_that_served_count_once_the_engines_answer_with_the_active_one() -> None:
-    state = load("training_state")
-    rows = artifacts("waits", "trained", "trained", "created")["artifacts"]
-    assert state.served_steps(rows, ready("a1")) == 2
-    assert state.served_steps(rows, ready("a1", "loading")) is None
-    assert state.served_steps(rows, ready("a2")) is None
-
-
-@pytest.mark.unit
-def test_a_wait_counts_from_the_start_of_the_driver(monkeypatch, capsys) -> None:
-    listed = [artifacts("trained", "created"), artifacts("trained", "trained", "created")]
-    waited = progress(monkeypatch, {"artifacts": listed})
+def test_only_new_served_versions_count_once_the_engines_load_the_active_one(monkeypatch, capsys) -> None:
+    # Start with a previously trained version. The newest training result still awaits activation.
+    listed = [artifacts("trained", "created"), artifacts("waits", "trained", "trained", "created")]
+    statuses = [ready("a0"), ready("a1", "loading"), ready("a2"), ready("a1")]
+    waited = progress(monkeypatch, {"artifacts": listed, "inference/status": statuses})
     assert waited.base == 1
+    assert waited.check() == 0  # loading
+    assert waited.check() == 0  # still serving the previous version
     waited.wait(1)
     assert "trained: 1/1 steps served" in capsys.readouterr().out
 
@@ -156,15 +158,20 @@ def test_a_long_load_of_a_version_and_short_silences_do_not_end_the_wait(monkeyp
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("unread_s", "gone"), [(2000, False), (15, True)], ids=["a trial between", "checks go on"])
-def test_only_a_time_without_reads_ends_a_silence(monkeypatch, unread_s: int, gone: bool) -> None:
+@pytest.mark.parametrize("gap", [180, 181])
+def test_a_gap_longer_than_three_minutes_resets_the_silence(monkeypatch, gap: int) -> None:
+    clock = [0.0]
     waited = progress(
-        monkeypatch, {"artifacts": [artifacts("created"), None, None, artifacts("trained", "created")]}, timeout_s=5000
+        monkeypatch,
+        {"artifacts": [artifacts("created"), *[None] * 8, artifacts("trained", "created")]},
+        timeout_s=5000,
+        clock=clock,
     )
-    waited.check()
-    # The silence began long ago, and the last read was unread_s ago.
-    waited.silent_since, waited.read_at = -1500.0, waited.read_at - unread_s
-    if gone:
+    # Seven failed reads span 1080s. The eighth reaches the 1200s silence limit unless a trial interrupted polling.
+    for interval in [180] * 6 + [gap]:
+        assert waited.check() == 0
+        clock[0] += interval
+    if gap == 180:
         with pytest.raises(RuntimeError, match="no full answer"):
             waited.wait(1)
     else:

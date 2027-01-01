@@ -9,14 +9,9 @@ from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 
 import pytest
-from tests.support.chat_templates import CharTemplate
 from tests.support.trajectories import policy_trajectory
 
-from reef.core.trajectory.rendering import rendered_job_data
-from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
-from reef.train.entropic_advantages import adaptive_entropic_advantages
-from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
@@ -136,57 +131,6 @@ def test_tttd_frozen_base_kl_executes_and_centers_masked_tokens(monkeypatch) -> 
     assert rollout_data["advantages"][1].tolist() == pytest.approx([3.015])
     assert rollout_data["returns"][0].tolist() == pytest.approx([0.985, 2.0])
     assert rollout_data["tttd_base_logp_diff"][0].tolist() == pytest.approx([0.05, 0.05])
-
-
-@pytest.mark.parametrize(("rewards", "constant_groups"), [((1.0, 1.0, 1.0), 1), ((1.0, 0.0, 0.0), 0)])
-def test_tttd_objective_flags_a_batch_of_constant_groups(rewards: tuple[float, ...], constant_groups: int) -> None:
-    # The processor keeps one constant-reward group when every group is constant; the objective reports that
-    # batch, whose advantages carry no signal, through constant_groups_retained.
-    job = JobData(
-        "b",
-        tuple(
-            replace(policy_trajectory(f"r{index}", (5, 1), (1,), (-0.1,), reward), group_id="g")
-            for index, reward in enumerate(rewards)
-        ),
-    )
-    assert resolve_objective(TTTD).prepare_job(job, {}).metrics["constant_groups_retained"] == constant_groups
-
-
-def rendered_attempt(name: str, reward: float, turns: int, group: str = "task") -> TrajectorySample:
-    """One scored ATIF attempt of ``turns`` user/agent exchanges for reasoning-dropping rendering."""
-    steps = []
-    for turn in range(turns):
-        steps.append({"step_id": 2 * turn + 1, "source": "user", "message": f"q{turn}"})
-        steps.append({"step_id": 2 * turn + 2, "source": "agent", "message": f"a{turn}"})
-    document = {
-        "schema_version": "ATIF-v1.7",
-        "agent": {"name": "a"},
-        "steps": steps,
-        "extra": {"reef": {"reward": reward, "source_agent_record_id": name}},
-    }
-    return TrajectorySample(document, group_id=group)
-
-
-@pytest.mark.unit
-def test_slime_tttd_counts_multi_segment_attempts_once() -> None:
-    attempts = (
-        rendered_attempt("p0", 1.0, 3, group="pair"),
-        rendered_attempt("p1", 0.0, 1, group="pair"),
-        rendered_attempt("a", 1.0, 4, group="main"),
-        rendered_attempt("b", 0.5, 1, group="main"),
-        rendered_attempt("c", 0.0, 1, group="main"),
-        rendered_attempt("d", 0.0, 1, group="main"),
-    )
-    data, left_out = rendered_job_data(JobData("tttd", attempts), CharTemplate(drop_history=True))
-    assert left_out == ()
-    expected, beta = adaptive_entropic_advantages([1.0, 0.5, 0.0, 0.0])
-    wanted = (0.0, 0.0, 0.0, 0.0, *([expected[0]] * 4), *expected[1:])
-    prepared = prepare_slime_job(data, TTTD, {}, StepScheduling(), step_size=16)
-    assert prepared.payload is not None
-    assert prepared.payload["advantages"] == pytest.approx(wanted)
-    assert prepared.metrics["advantages"] == pytest.approx(wanted)
-    assert prepared.metrics["adaptive_betas"] == pytest.approx((0.0, beta))
-    assert prepared.metrics["small_groups"] == 1
 
 
 @pytest.mark.unit

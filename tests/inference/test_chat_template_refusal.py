@@ -95,19 +95,9 @@ def test_a_refusing_chat_template_answers_400_with_the_reason_of_the_template(
                 assert (
                     response.status == 400
                 ), f"{handler_class.__name__} {case}: {response.status} {await response.text()}"
-                assert reason in await response.text()
+                assert f"refuses these messages: {reason}" in await response.text()
 
     asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_a_refusing_chat_template_raises_a_value_error_with_the_reason() -> None:
-    """The render raises ``ValueError`` with the template's reason, so ``translate_errors`` answers 400."""
-    handler = SGLangInferenceHandler("http://127.0.0.1:9", model_path="m", tokenizer=RefusingTokenizer())
-    with pytest.raises(ValueError, match=r"refuses these messages: System message must be at the beginning\."):
-        handler._render_prompt({"messages": [USER, SYSTEM]})
-    with pytest.raises(ValueError, match=r"refuses these messages: No user query found in messages\."):
-        handler._render_prompt({"messages": [SYSTEM]})
 
 
 class BrokenTokenizer(RefusingTokenizer):

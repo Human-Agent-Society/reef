@@ -206,8 +206,9 @@ def test_a_read_of_settings_that_no_one_changed_runs_no_statement_and_a_change_i
     assert second.read_settings("math").owner == "acme"
     assert statements == []
     # A write of another service, a write of this one, and a write of a connection that is not Reef's.
-    first.write_settings("math", ScenarioSettings(owner="beta"))
-    assert second.read_settings("math").owner == "beta"
+    updated = ScenarioSettings(owner="beta", serves=False)
+    first.write_settings("math", updated)
+    assert second.read_settings("math") == updated
     second.write_settings("math", ScenarioSettings(owner="gamma"))
     assert second.read_settings("math").owner == "gamma"
     assert first.read_settings("math").owner == "gamma"
@@ -404,54 +405,20 @@ def test_repeated_read_settings_reuses_cached_database(tmp_path: Path, monkeypat
     with closing(SQLiteScenarioStorage(tmp_path)) as storage:
         storage.write_settings("math", expected)
         assert storage.read_settings("math") == expected
-        ((_, cached_db),) = storage.settings_databases.values()
 
-        engine_calls = 0
-        upgrade_calls = 0
-        statements: list[str] = []
-        real_create_engine = sqlite_module.create_engine
-        real_upgrade_schema = sqlite_module.upgrade_schema
+        def refuse_reopen(*args, **kwargs):
+            pytest.fail("a warm read must reuse the open database without upgrading it")
 
-        def count_create_engine(*args, **kwargs):
-            nonlocal engine_calls
-            engine_calls += 1
-            return real_create_engine(*args, **kwargs)
-
-        def count_upgrade_schema(*args, **kwargs):
-            nonlocal upgrade_calls
-            upgrade_calls += 1
-            return real_upgrade_schema(*args, **kwargs)
-
-        def record_statement(_conn, _cursor, statement: str, _params, _context, _executemany) -> None:
-            statements.append(statement)
-
-        monkeypatch.setattr(sqlite_module, "create_engine", count_create_engine)
-        monkeypatch.setattr(sqlite_module, "upgrade_schema", count_upgrade_schema)
-        event.listen(cached_db._engine, "before_cursor_execute", record_statement)
-        try:
+        monkeypatch.setattr(sqlite_module, "create_engine", refuse_reopen)
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite_module, "upgrade_schema", refuse_reopen)
             for _ in range(5):
                 assert storage.read_settings("math") == expected
-            assert engine_calls == 0
-            assert upgrade_calls == 0
-            assert not any("BEGIN IMMEDIATE" in statement.upper() for statement in statements)
 
-            advanced = ScenarioSettings(owner="acme", owner_change_step="copy")
-            assert storage.advance_owner_change("math", expected) == advanced
-            storage.write_settings("math", ScenarioSettings(owner="acme"))
-            assert engine_calls == 0
-        finally:
-            event.remove(cached_db._engine, "before_cursor_execute", record_statement)
-
-
-@pytest.mark.unit
-def test_cached_settings_database_sees_cross_instance_writes(tmp_path: Path) -> None:
-    with closing(SQLiteScenarioStorage(tmp_path)) as first, closing(SQLiteScenarioStorage(tmp_path)) as second:
-        initial = ScenarioSettings(owner="acme")
-        updated = ScenarioSettings(owner="beta", serves=False)
-        first.write_settings("math", initial)
-        assert first.read_settings("math") == initial
-        second.write_settings("math", updated)
-        assert first.read_settings("math") == updated
+        advanced = ScenarioSettings(owner="acme", owner_change_step="copy")
+        assert storage.advance_owner_change("math", expected) == advanced
+        storage.write_settings("math", ScenarioSettings(owner="acme"))
+        assert storage.read_settings("math") == ScenarioSettings(owner="acme")
 
 
 @pytest.mark.unit

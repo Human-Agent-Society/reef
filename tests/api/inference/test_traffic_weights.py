@@ -82,13 +82,13 @@ def test_invalid_weights_are_refused(value: object) -> None:
 
 
 @pytest.mark.unit
-def test_a_changed_ratio_moves_only_the_buckets_that_go_to_another_artifact() -> None:
-    before = TrafficWeights({"a": 90, "b": 10})
-    after = TrafficWeights({"a": 80, "b": 20})
-    moved = [bucket for bucket in range(BUCKET_COUNT) if before.artifact_for(bucket) != after.artifact_for(bucket)]
-    assert len(moved) == 10
-    assert all(before.artifact_for(bucket) == "a" and after.artifact_for(bucket) == "b" for bucket in moved)
-    assert TrafficWeights({"a": 0, "b": 100}).artifact_for(0) == "b"
+def test_every_two_artifact_split_gives_each_artifact_its_exact_range_in_id_order() -> None:
+    # Moving the boundary by one point must change exactly one bucket. The client's key order is immaterial.
+    for weight in range(BUCKET_COUNT + 1):
+        other = BUCKET_COUNT - weight
+        for mapping in ({"a": weight, "b": other}, {"b": other, "a": weight}):
+            split = TrafficWeights.from_json(mapping)
+            assert [split.artifact_for(i) for i in range(BUCKET_COUNT)] == ["a"] * weight + ["b"] * other
 
 
 @pytest.mark.unit
@@ -289,8 +289,10 @@ def test_a_separate_inference_service_follows_a_ratio_change_without_a_restart(t
             return list(handler.artifact_ids)
 
         def expected(weights: dict[str, int]) -> list[str]:
-            split = TrafficWeights(weights)
-            return [split.artifact_for(conversation_bucket("math", chat(f"user {n}"))) for n in range(40)]
+            first, second = sorted(weights)
+            return [
+                first if conversation_bucket("math", chat(f"user {n}")) < weights[first] else second for n in range(40)
+            ]
 
         try:
             mostly_newest = {newest["artifact_id"]: 90, older["artifact_id"]: 10}

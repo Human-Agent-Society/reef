@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
@@ -65,24 +66,17 @@ def test_autofill_leaves_gqa_off_for_multi_head_attention() -> None:
 
 
 @pytest.mark.unit
-def test_autofill_respects_explicit_group_query_attention_flag() -> None:
-    # If the caller passed --group-query-attention, auto-fill must not override
-    # the parsed value (leaving mismatches for validation, like other fields).
-    arguments = ["--group-query-attention"]
-    result = hf_architecture_arguments(arguments, _dense_hf_config(num_attention_heads=32, num_key_value_heads=8))
-
-    assert result.count("--group-query-attention") == 1
-
-
-@pytest.mark.unit
-def test_autofill_does_not_touch_explicitly_passed_flags() -> None:
-    result = hf_architecture_arguments(["--num-layers", "99"], _dense_hf_config())
-    flags = _flags(result)
-
-    assert result[:2] == ["--num-layers", "99"]
-    assert result.count("--num-layers") == 1
-    assert flags["--hidden-size"] == "4096"
-    assert flags["--num-attention-heads"] == "32"
+def test_autofill_preserves_every_explicit_flag_and_is_idempotent() -> None:
+    config = _dense_hf_config(model_type="qwen3", vocab_size=4096, head_dim=128)
+    defaults = hf_architecture_arguments([], config)
+    for argument in defaults:
+        flag, separator, _ = argument.partition("=")
+        spellings = ([flag, "99"], [f"{flag}=99"]) if separator else ([flag],)
+        for explicit in spellings:
+            arguments = hf_architecture_arguments(explicit, config)
+            assert arguments[: len(explicit)] == explicit
+            assert sorted(arguments[len(explicit) :]) == sorted(item for item in defaults if item != argument)
+            assert hf_architecture_arguments(arguments, config) == arguments
 
 
 @pytest.mark.unit
@@ -113,41 +107,17 @@ def test_autofill_writes_no_untie_flag_for_tied_embeddings() -> None:
 
 
 @pytest.mark.unit
-def test_autofill_fills_moe_fields_and_expert_count() -> None:
-    hf = SimpleNamespace(
-        num_hidden_layers=28,
-        hidden_size=2048,
-        num_attention_heads=16,
-        moe_intermediate_size=1408,
-        shared_expert_intermediate_size=2048,
-        n_routed_experts=64,
-        rms_norm_eps=1e-6,
-        rope_theta=10000,
+def test_autofill_supplies_dense_ffn_size_exactly_when_a_layer_is_dense() -> None:
+    hf = _dense_hf_config(
+        num_hidden_layers=4, moe_intermediate_size=1408, shared_expert_intermediate_size=2048, n_routed_experts=64
     )
-    flags = _flags(hf_architecture_arguments([], hf))
-
-    assert flags["--moe-ffn-hidden-size"] == "1408"
-    assert flags["--moe-shared-expert-intermediate-size"] == "2048"
-    assert flags["--num-experts"] == "64"
-
-
-@pytest.mark.unit
-def test_autofill_skips_dense_ffn_size_for_pure_moe_models() -> None:
-    # Pure-MoE layout (no dense layer): every layer has moe_layer_freq 1.
-    hf = SimpleNamespace(
-        num_hidden_layers=4,
-        hidden_size=2048,
-        intermediate_size=4096,  # present but must NOT be used for dense FFN
-        num_attention_heads=16,
-        moe_intermediate_size=1408,
-        n_routed_experts=8,
-        rms_norm_eps=1e-6,
-        rope_theta=10000,
-    )
-    flags = _flags(hf_architecture_arguments(["--moe-layer-freq=[1,1,1,1]"], hf))
-
-    assert "--ffn-hidden-size" not in flags
-    assert flags["--moe-ffn-hidden-size"] == "1408"
+    for layout in (None, *product((0, 1), repeat=4)):
+        arguments = [] if layout is None else [f"--moe-layer-freq={list(layout)}"]
+        flags = _flags(hf_architecture_arguments(arguments, hf))
+        assert flags["--moe-ffn-hidden-size"] == "1408"
+        assert flags["--moe-shared-expert-intermediate-size"] == "2048"
+        assert flags["--num-experts"] == "64"
+        assert flags.get("--ffn-hidden-size") == ("11008" if layout is None or 0 in layout else None), layout
 
 
 @pytest.mark.unit

@@ -3,6 +3,7 @@
 import asyncio
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from enum import Enum
 from types import SimpleNamespace
@@ -1398,74 +1399,53 @@ def test_sampler_serializes_concurrent_base_client_initialization(client, sample
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("sampler_path", [None, "tinker://run/sampler"])
-def test_sampler_poison_eviction_keeps_concurrent_replacement(client, sampler, monkeypatch, sampler_path):
+@pytest.mark.parametrize("operation", ["base", "checkpoint", "kl"])
+def test_late_failure_of_a_poisoned_sampler_keeps_the_concurrent_replacement(client, sampler, operation):
+    # Two calls fail on the same sampler. One failure arrives only after the other has already replaced it.
     both_entered = threading.Barrier(2, timeout=5)
     replacement_ready = threading.Event()
-    role_lock = threading.Lock()
-    entered_count = 0
-    calls = 0
-    results: dict[str, SampleResult] = {}
-    errors: dict[str, BaseException] = {}
 
-    class RacingPoisonedSampler(Sampler):
-        def sample(self, *, prompt, num_samples, sampling_params, topk_sample_logprobs):
-            nonlocal entered_count
-            with role_lock:
-                entered_count += 1
-                is_first = entered_count == 1
-            both_entered.wait()
-            if not is_first:
+    class PoisonedSampler(Sampler):
+        def fail(self, *args, **kwargs):
+            if both_entered.wait() == 1:
                 assert replacement_ready.wait(timeout=5)
             raise BadRequestError(POISONED)
 
-    class ReadySampler(Sampler):
-        def sample(self, *, prompt, num_samples, sampling_params, topk_sample_logprobs):
-            replacement_ready.set()
-            return super().sample(
-                prompt=prompt,
-                num_samples=num_samples,
-                sampling_params=sampling_params,
-                topk_sample_logprobs=topk_sample_logprobs,
-            )
+        sample = compute_logprobs = fail
 
-    poisoned = RacingPoisonedSampler(client._sdk.events)
+    class ReadySampler(Sampler):
+        def sample(self, **kwargs):
+            replacement_ready.set()
+            return super().sample(**kwargs)
+
+        def compute_logprobs(self, prompt):
+            replacement_ready.set()
+            return super().compute_logprobs(prompt)
+
+    path = "tinker://run/sampler" if operation == "checkpoint" else None
+    poisoned = PoisonedSampler(client._sdk.events)
     replacement = ReadySampler(client._sdk.events)
     client._service.sampler = replacement
-
-    def create_sampling_client(self, *, model_path=None, base_model=None):
-        nonlocal calls
-        with role_lock:
-            calls += 1
-        self.events.append(("sampler", model_path) if base_model is None else ("base_sampler", base_model))
-        return self.sampler
-
-    def run(name: str) -> None:
-        try:
-            results[name] = sampler.sample(sampler_path, [10, 11], {"max_tokens": 2}, topk_logprobs=0)
-        except BaseException as exc:
-            errors[name] = exc
-
-    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
-    if sampler_path is None:
-        sampler.base_client = poisoned
+    owner = client if operation == "kl" else sampler
+    if path:
+        sampler.clients[path] = poisoned
     else:
-        sampler.clients[sampler_path] = poisoned
-    first = threading.Thread(target=run, args=("first",))
-    second = threading.Thread(target=run, args=("second",))
-    first.start()
-    second.start()
-    first.join(timeout=5)
-    second.join(timeout=5)
-    assert not first.is_alive() and not second.is_alive()
-    assert errors == {}
-    assert results["first"].tokens == (20, 21)
-    assert results["second"].tokens == (20, 21)
-    assert calls == 1
-    if sampler_path is None:
-        assert sampler.base_client is replacement
-    else:
-        assert sampler.clients[sampler_path] is replacement
+        owner.base_client = poisoned
+
+    def invoke():
+        if operation == "kl":
+            row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+            return client._base_logprobs([row])
+        return sampler.sample(path, [10, 11], {"max_tokens": 2}, topk_logprobs=0).tokens
+
+    expected = [[-0.5, -0.7]] if operation == "kl" else (20, 21)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [pool.submit(invoke) for _ in range(2)]
+        assert [future.result(timeout=10) for future in pending] == [expected, expected]
+    assert (sampler.clients[path] if path else owner.base_client) is replacement
+    assert invoke() == expected
+    creations = [event for event in client._sdk.events if event[0] in {"base_sampler", "sampler"}]
+    assert creations == [("sampler", path) if path else ("base_sampler", client._model)]
 
 
 @pytest.mark.unit
@@ -1549,65 +1529,6 @@ def test_kl_client_serializes_concurrent_base_client_initialization(client, monk
         assert errors == {}
         assert results["chat_template"].tokenizer is not None
     assert results["base_logprobs"] == [[-0.5, -0.7]]
-    assert client.base_client is replacement
-
-
-@pytest.mark.unit
-def test_kl_client_poison_eviction_keeps_concurrent_replacement(client, monkeypatch):
-    both_entered = threading.Barrier(2, timeout=5)
-    replacement_ready = threading.Event()
-    role_lock = threading.Lock()
-    entered_count = 0
-    calls = 0
-    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
-    results: dict[str, list[list[float]]] = {}
-    errors: dict[str, BaseException] = {}
-
-    class RacingPoisonedSampler(Sampler):
-        def compute_logprobs(self, prompt):
-            nonlocal entered_count
-            with role_lock:
-                entered_count += 1
-                is_first = entered_count == 1
-            both_entered.wait()
-            if not is_first:
-                assert replacement_ready.wait(timeout=5)
-            raise BadRequestError(POISONED)
-
-    class ReadySampler(Sampler):
-        def compute_logprobs(self, prompt):
-            replacement_ready.set()
-            return super().compute_logprobs(prompt)
-
-    poisoned = RacingPoisonedSampler(client._sdk.events)
-    replacement = ReadySampler(client._sdk.events)
-    client._service.sampler = replacement
-
-    def create_sampling_client(self, *, model_path=None, base_model=None):
-        nonlocal calls
-        with role_lock:
-            calls += 1
-        self.events.append(("base_sampler", base_model))
-        return self.sampler
-
-    def run(name: str) -> None:
-        try:
-            results[name] = client._base_logprobs([row])
-        except BaseException as exc:
-            errors[name] = exc
-
-    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
-    client.base_client = poisoned
-    first = threading.Thread(target=run, args=("first",))
-    second = threading.Thread(target=run, args=("second",))
-    first.start()
-    second.start()
-    first.join(timeout=5)
-    second.join(timeout=5)
-    assert not first.is_alive() and not second.is_alive()
-    assert errors == {}
-    assert results == {"first": [[-0.5, -0.7]], "second": [[-0.5, -0.7]]}
-    assert calls == 1
     assert client.base_client is replacement
 
 

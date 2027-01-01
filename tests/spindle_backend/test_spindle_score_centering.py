@@ -9,16 +9,14 @@ import urllib.request
 
 import pytest
 from tests.support.job_data import job_data_ref
-from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient
+from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient, settings
 
 from reef.core.errors import DeployConfigError
-from reef.core.plugins import class_reference
 from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.protocol.samples import TaskSample, TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
-from reef.train.objectives import TrainingSignal
 from reef.train.spindle_backend.component import SpindleFullTrainingComponent
 from reef.train.spindle_backend.settings import SpindleFullSettings
 from reef.train.step_scheduling import StepScheduling
@@ -26,13 +24,7 @@ from reef.train.task_rollouts import ROLLOUT_ID_HEADER, ChatEndpoint, RolloutTok
 from reef.train.tinker_backend import component as component_module
 from reef.train.tinker_backend.launch import service_settings
 from reef.train.tinker_backend.objectives.base import MatrixInput, TokenRow
-from reef.train.tinker_backend.objectives.losses import (
-    UNTRAINED_LOGPROB,
-    CrossEntropyLoss,
-    ImportanceSamplingLoss,
-    ScoreCenteredLoss,
-)
-from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
+from reef.train.tinker_backend.objectives.losses import UNTRAINED_LOGPROB, CrossEntropyLoss, ScoreCenteredLoss
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.rollouts import SamplerChat
 from reef.train.tinker_backend.settings import ScoreCentering
@@ -54,38 +46,10 @@ def trajectory(group: str = "g", reward: float = 1.0, **training: object) -> Tra
     )
 
 
-class Objective(ImportanceSamplingLoss):
-    name = "score-centering-test-objective"
-
-    def prepare_job(self, batch, state):
-        return TrainingSignal("train", {}, advantages=tuple(1.0 for _ in batch.samples))
-
-
-class SftObjective(CrossEntropyLoss):
-    name = "score-centering-test-sft"
-
-    def prepare_job(self, batch, state):
-        return TrainingSignal("train", {})
-
-
-class TttdObjective(TttdTinkerAlgorithm):
-    """Another name for TTTD's loss, whose ``loss_fn`` is ``importance_sampling`` but whose family is ``tttd``."""
-
-    name = "score-centering-test-tttd"
-
-    def prepare_job(self, batch, state):
-        return TrainingSignal("train", {}, advantages=tuple(1.0 for _ in batch.samples))
-
-
-@pytest.fixture
-def objectives():
-    return Objective(), SftObjective(), TttdObjective()
-
-
-def prepare(objective: ImportanceSamplingLoss | CrossEntropyLoss | TttdTinkerAlgorithm, *items: TrajectorySample):
+def prepare(objective: str, *items: TrajectorySample):
     return prepare_tinker_job(
         JobData("d", items),
-        class_reference(type(objective)),
+        objective,
         {},
         StepScheduling(),
         batch_size=len(items),
@@ -94,14 +58,9 @@ def prepare(objective: ImportanceSamplingLoss | CrossEntropyLoss | TttdTinkerAlg
     )
 
 
-def spindle(tmp_path, **options: object) -> SpindleFullSettings:
-    values = {"state_dir": str(tmp_path / "state"), "base_url": SPINDLE, "base": BASE, "release_repo": RELEASES}
-    return SpindleFullSettings(**{**values, **options})
-
-
 @pytest.mark.unit
 def test_the_option_is_off_by_default_and_parses_from_training_options(tmp_path):
-    assert spindle(tmp_path).score_centering_settings is None
+    assert settings(tmp_path).score_centering_settings is None
     parsed = service_settings(
         {
             "state-dir": str(tmp_path / "state"),
@@ -134,35 +93,36 @@ def test_invalid_score_centering_values_are_refused_even_when_it_is_off(tmp_path
         service_settings({**values, **options}, SpindleFullSettings)
 
 
-@pytest.mark.unit
-def test_the_loss_sends_cispo_with_the_sampler_head_of_each_trained_token():
-    row = TokenRow(
-        (1, 2, 3, 7, 8, 9),
-        (1, 0, 1),
-        (-0.1, 0.0, -0.3),
-        0.5,
-        ((7, 3, 4), (), (9, 5)),
-        ((-0.1, -2.5, -3.0), (), (-0.3, -1.0)),
+@pytest.mark.integration
+def test_score_centering_keeps_sampler_heads_aligned_with_the_trained_tokens():
+    first = trajectory(
+        tokens=[1, 2, 3, 7, 8, 9],
+        loss_mask=[1, 0, 1],
+        rollout_log_probs=[-0.1, 0.0, -0.3],
+        topk_indices=[[7, 3, 4], [], [9, 5]],
+        topk_log_probs=[[-0.1, -2.5, -3.0], [], [-0.3, -1.0]],
     )
+    centered = prepare("group_mean_baseline", first, trajectory(reward=0.0, **HEADS))
+    assert isinstance(centered.loss, ScoreCenteredLoss)
+    (step,) = centered.steps
+    assert step[1].topk_indices == ((7, 3, 4), (8, 1, 2))
+    inputs, other = centered.loss.inputs(step, [], kl_coef=0.0)
 
-    (inputs,) = ScoreCenteredLoss(CENTERING).inputs([row], [], kl_coef=0.0)
-
-    assert ScoreCenteredLoss(CENTERING).loss_fn == "cispo"
-    assert ScoreCenteredLoss(CENTERING).loss_fn_config == {
+    assert centered.loss.loss_fn == "cispo"
+    assert centered.loss.loss_fn_config == {
         "score_centering": 1.0,
         "score_centering_min_tail_mass": 1e-6,
         "clip_low_threshold": 1.0,
         "clip_high_threshold": 1.0,
     }
-    # Two prompt positions predict the first two prompt tokens; the response's untrained token weighs 0.
+    # The group mean is 0.5. Prompt and masked positions carry no advantage or sampler head.
     assert inputs["weights"] == [0.0, 0.0, 1.0, 0.0, 1.0]
     assert inputs["advantages"] == [0.0, 0.0, 0.5, 0.0, 0.5]
     assert inputs["sampler_topk_token_ids"] == MatrixInput(((0, 0), (0, 0), (7, 3), (0, 0), (9, 5)), "int64")
-    assert inputs["sampler_topk_logprobs"].rows[2:] == (
-        (-0.1, -2.5),
-        (UNTRAINED_LOGPROB, UNTRAINED_LOGPROB),
-        (-0.3, -1.0),
-    )
+    empty = (UNTRAINED_LOGPROB, UNTRAINED_LOGPROB)
+    assert inputs["sampler_topk_logprobs"] == MatrixInput((empty, empty, (-0.1, -2.5), empty, (-0.3, -1.0)), "float32")
+    assert other["advantages"] == [0.0, 0.0, -0.5, -0.5]
+    assert other["sampler_topk_token_ids"].rows[-2:] == ((7, 3), (8, 1))
 
 
 @pytest.mark.unit
@@ -173,17 +133,12 @@ def test_a_trained_token_with_a_narrower_head_is_refused():
 
 
 @pytest.mark.unit
-def test_score_centering_trains_importance_sampling_as_cispo_and_leaves_sft_alone(objectives):
-    policy, sft, tttd = objectives
-
-    centered = prepare(policy, trajectory(**HEADS))
-    assert isinstance(centered.loss, ScoreCenteredLoss)
-    assert centered.steps[0][0].topk_indices == ((7, 3, 4), (8, 1, 2))
-    assert isinstance(prepare(sft, trajectory()).loss, CrossEntropyLoss)
+def test_score_centering_leaves_sft_alone_and_rejects_incompatible_jobs():
+    assert isinstance(prepare("sft", trajectory()).loss, CrossEntropyLoss)
     with pytest.raises(ValueError, match="importance_sampling family only, not 'tttd'"):
-        prepare(tttd, trajectory(**HEADS))
+        prepare("tttd", *(trajectory(reward=reward, **HEADS) for reward in (1.0, 0.5, 0.0)))
     with pytest.raises(ValueError, match="needs the sampler's top-k log probabilities of every response token"):
-        prepare(policy, trajectory())
+        prepare("group_mean_baseline", trajectory(), trajectory(reward=0.0, **HEADS))
 
 
 class TopkSampler(TinkerSampler):
@@ -250,8 +205,8 @@ class Client(SpindleClient):
         return super().train(start, steps, loss, learning_rates, kl_coef=kl_coef)
 
 
-@pytest.mark.unit
-def test_a_task_job_samples_the_head_and_trains_score_centered_cispo(tmp_path, monkeypatch, objectives):
+@pytest.mark.integration
+def test_a_task_job_samples_the_head_and_trains_score_centered_cispo(tmp_path, monkeypatch):
     widths = []
 
     def fake_roll_out(tasks, settings, rollout_chat, **options):
@@ -266,7 +221,7 @@ def test_a_task_job_samples_the_head_and_trains_score_centered_cispo(tmp_path, m
     client = Client()
     component = SpindleFullTrainingComponent(
         MODEL,
-        spindle(tmp_path, score_centering=True, score_centering_top_k=3),
+        settings(tmp_path, score_centering=True, score_centering_top_k=3),
         client,
         Exporter(),
         sampler=client,
@@ -277,7 +232,7 @@ def test_a_task_job_samples_the_head_and_trains_score_centered_cispo(tmp_path, m
         task.mkdir()
         (task / "task.toml").write_text('version = "1.0"\n')
         parameters = {
-            "objective": class_reference(Objective),
+            "objective": "group_mean_baseline",
             "rollout": {"rollouts_per_task": 2},
             "batch_size": 2,
         }

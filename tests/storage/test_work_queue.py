@@ -241,16 +241,22 @@ def test_prefix_changes_rejects_invalid_arguments():
                 WorkQueue.prefix_changes(queue, **{**valid, field: value})
 
 
-def test_bulk_reads_preserve_id_order_and_duplicates_and_skip_missing_items(open_coordination):
+@pytest.mark.unit
+def test_bulk_reads_preserve_order_and_duplicates_and_skip_missing_items(open_coordination):
     queue = open_coordination().queue
-    first = queue.append(job("a"))
-    second = queue.append(job("b"))
-    queue.append(NewWork("other", "missing", "s", "task", {}))
-    item_ids = ["b", "missing", "a", "b"]
+    first = queue.append(NewWork("jobs", "a", "s", "rollout", {"tree": {"files": {"a.md": "x" * 1000}}}))
+    second = queue.append(NewWork("jobs", "b", "s", "rollout", {"task_index": 4}))
+    queue.append(NewWork("other", "missing", "s", "rollout", {}))
 
-    assert queue.read_items("jobs", item_ids) == (second, first, second)
-    assert WorkQueue.read_items(queue, "jobs", item_ids) == (second, first, second)
-    assert queue.read_items("jobs", []) == ()
+    for payload in (True, False):
+        stored = {item.id: item if payload else dataclasses.replace(item, payload={}) for item in (first, second)}
+        assert queue.items("jobs", payload=payload) == tuple(stored.values())
+        assert queue.items("jobs", id_prefix="b", payload=payload) == (stored["b"],)
+        for ids in ([], ["missing"], ["b", "missing", "a", "b"], ["a", "a", "b"]):
+            expected = tuple(stored[key] for key in ids if key in stored)
+            assert queue.read_items("jobs", ids, payload=payload) == expected
+            assert WorkQueue.read_items(queue, "jobs", ids, payload=payload) == expected
+    assert queue.read_items("jobs", ["b", "a"]) == (second, first)
 
 
 def test_the_items_of_an_id_prefix_are_the_items_whose_id_starts_with_it(open_coordination):
@@ -306,22 +312,6 @@ def test_item_pages_resume_by_creation_sequence_with_filters_and_without_payload
         queue.items("jobs", after_sequence=-1)
     with pytest.raises(ValueError, match="limit"):
         queue.items("jobs", limit=0)
-
-
-@pytest.mark.unit
-def test_a_read_without_payload_gives_items_with_an_empty_payload(open_coordination):
-    queue = open_coordination().queue
-    first = queue.append(NewWork("jobs", "rollout:e1:0", "s", "rollout", {"tree": {"files": {"a.md": "x" * 1000}}}))
-    second = queue.append(NewWork("jobs", "rollout:e1:1", "s", "rollout", {"task_index": 4}))
-    # Only the payload differs from the stored items.
-    empty = (dataclasses.replace(first, payload={}), dataclasses.replace(second, payload={}))
-
-    assert queue.items("jobs", id_prefix="rollout:e1:", payload=False) == empty
-    assert queue.items("jobs", id_prefix="rollout:e1:") == (first, second)
-    ids = ["rollout:e1:1", "missing", "rollout:e1:0"]
-    assert queue.read_items("jobs", ids, payload=False) == empty[::-1]
-    assert WorkQueue.read_items(queue, "jobs", ids, payload=False) == empty[::-1]
-    assert queue.read_items("jobs", ids) == (second, first)
 
 
 def job(

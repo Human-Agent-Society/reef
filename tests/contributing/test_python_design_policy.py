@@ -85,9 +85,10 @@ class TransportProtocol:
     assert policy.inspect_source(source, "example.py") == []
 
 
-@pytest.mark.parametrize(
-    "relative",
-    [
+def test_design_check_reports_every_owned_protocol_and_ignores_dependencies_and_fixtures(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    owned = (
         "reef/example.py",
         "recipes/demo/examples/main.py",
         "tests/test_example.py",
@@ -97,29 +98,8 @@ class TransportProtocol:
         ".github/scripts/check_example.py",
         "new_package/example.py",
         "setup.py",
-    ],
-)
-def test_protocol_ban_cannot_be_baselined(tmp_path, monkeypatch, capsys, relative: str) -> None:
-    path = tmp_path / relative
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("from typing_extensions import Protocol as Interface\n")
-    baseline = tmp_path / "baseline.txt"
-    baseline.write_text(f"PYD005|{relative}|<module>|Protocol\n")
-    roots = tuple(tmp_path / name for name in ("reef", "recipes", "tests"))
-    monkeypatch.setattr(policy, "ROOT", tmp_path)
-    monkeypatch.setattr(policy, "BASELINE", baseline)
-    monkeypatch.setattr(policy, "DESIGN_ROOTS", roots)
-    monkeypatch.setattr(policy, "REQUIRED_ROOTS", roots)
-
-    assert policy.main() == 1
-    output = capsys.readouterr().out
-    assert f"{relative}:1: PYD005" in output
-    assert "Stale Python design baseline entries" in output
-
-
-@pytest.mark.parametrize(
-    "relative",
-    [
+    )
+    excluded = (
         "third_party/library/example.py",
         ".venv/lib/example.py",
         ".venv-extra/lib/example.py",
@@ -132,48 +112,38 @@ def test_protocol_ban_cannot_be_baselined(tmp_path, monkeypatch, capsys, relativ
         "recipes/tttd/examples/tttd/harbor/circle_packing_10/environment/score.py",
         "recipes/tttd/examples/tttd/results/run/best_solution.py",
         "tests/harness/data/harness_goldens/native/example.py",
-    ],
-)
-def test_protocol_discovery_preserves_dependency_and_fixture_boundaries(tmp_path, monkeypatch, relative: str) -> None:
-    excluded = tmp_path / relative
-    excluded.parent.mkdir(parents=True)
-    excluded.write_text("from typing import Protocol\n")
-    owned = tmp_path / "tutorials" / "owned.py"
-    owned.parent.mkdir(parents=True, exist_ok=True)
-    owned.write_text("from abc import ABC\n")
-    monkeypatch.setattr(policy, "ROOT", tmp_path)
-
-    assert list(policy._protocol_python_files()) == [owned]
-
-
-def test_protocol_discovery_prunes_custom_virtual_environment(tmp_path, monkeypatch) -> None:
-    environment = tmp_path / "custom-python"
-    environment.mkdir()
-    (environment / "pyvenv.cfg").write_text("home = /python\n")
-    (environment / "package.py").write_text("from typing import Protocol\n")
-    monkeypatch.setattr(policy, "ROOT", tmp_path)
-
-    assert list(policy._protocol_python_files()) == []
-
-
-@pytest.mark.parametrize("relative", ["tutorials/example.py", ".github/scripts/example.py", "setup.py"])
-def test_protocol_scope_does_not_expand_legacy_design_rules(tmp_path, monkeypatch, relative: str) -> None:
-    path = tmp_path / relative
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        "from typing import TYPE_CHECKING, Callable\n"
-        "class Service:\n"
-        "    def __init__(self, load: Callable[[], str]):\n"
-        "        self.load = load\n"
+        "custom-python/package.py",
     )
+    for relative in (*owned, *excluded):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("from typing_extensions import Protocol as Interface\n")
+    (tmp_path / "custom-python/pyvenv.cfg").write_text("home = /python\n")
+
     baseline = tmp_path / "baseline.txt"
-    baseline.write_text("")
+    baseline.write_text("".join(f"PYD005|{path}|<module>|Protocol\n" for path in owned))
     roots = tuple(tmp_path / name for name in ("reef", "recipes", "tests"))
     monkeypatch.setattr(policy, "ROOT", tmp_path)
     monkeypatch.setattr(policy, "BASELINE", baseline)
     monkeypatch.setattr(policy, "DESIGN_ROOTS", roots)
     monkeypatch.setattr(policy, "REQUIRED_ROOTS", roots)
 
+    assert policy.main() == 1
+    output = capsys.readouterr().out
+    assert {line.split(":")[0] for line in output.splitlines() if ":1: PYD005" in line} == set(owned)
+    assert "Stale Python design baseline entries" in output
+
+    # Fix only first-party files. Rules other than the protocol ban stay scoped to the design roots.
+    baseline.write_text("")
+    for relative in owned:
+        (tmp_path / relative).write_text("from abc import ABC\n")
+    for relative in ("tutorials/demo/main.py", ".github/scripts/check_example.py", "setup.py"):
+        (tmp_path / relative).write_text(
+            "from typing import TYPE_CHECKING, Callable\n"
+            "class Service:\n"
+            "    def __init__(self, load: Callable[[], str]):\n"
+            "        self.load = load\n"
+        )
     assert policy.main() == 0
 
 

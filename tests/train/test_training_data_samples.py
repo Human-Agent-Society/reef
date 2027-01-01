@@ -95,6 +95,7 @@ def test_harness_projection_reads_external_atif_without_reef_records():
     assert payload["response"]["choices"][0]["message"] == {"role": "assistant", "content": "The answer is 42."}
     assert item.metadata["feedback"] == "correct"
     assert source_record_id(item) == "rollout-1"
+    assert item.artifact_id is None
 
 
 def test_call_settings_and_feedback_survive_json_roundtrip():
@@ -206,7 +207,7 @@ def test_policy_backend_reports_missing_training_data_without_inventing_tokens()
     assert item.training == {}
 
 
-def test_groups_preserve_row_and_advantage_order():
+def test_groups_preserve_source_order_even_when_group_names_sort_differently():
     items = tuple(
         replace(captured_trajectory(str(index), reward), group_id="z" if index < 3 else "a")
         for index, reward in enumerate((0.0, 2.0, 1.0, 3.0, 1.0, 0.0))
@@ -214,16 +215,6 @@ def test_groups_preserve_row_and_advantage_order():
     batch = JobData("groups", items)
     assert trajectories(batch) == items
     assert trajectory_groups(batch) == (items[:3], items[3:])
-    from reef.train.entropic_advantages import adaptive_entropic_advantages
-    from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
-
-    algorithm = TttdAlgorithm()
-    expected = tuple(
-        value
-        for group in (items[:3], items[3:])
-        for value in adaptive_entropic_advantages([trajectory_reward(item) for item in group])[0]
-    )
-    assert algorithm.prepare_job(batch, {}).advantages == expected
 
 
 def test_noncontiguous_groups_fail_before_misaligned_training():

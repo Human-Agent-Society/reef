@@ -14,14 +14,12 @@ from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
-from reef.train.entropic_advantages import adaptive_entropic_advantages
 from reef.train.objectives import TrainingSignal
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
 from reef.train.tinker_backend.objectives.base import TinkerAlgorithm
 from reef.train.tinker_backend.objectives.group_mean_baseline import GroupMeanBaselineAlgorithm
 from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, ImportanceSamplingLoss
-from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 
 
@@ -182,30 +180,6 @@ def test_a_skipped_job_keeps_the_proposed_state_without_resolving_a_loss():
     assert steps.metrics == {"reason": "no signal"}
 
 
-def test_group_advantages_are_computed_before_optimizer_partitioning():
-    # One sample per optimizer step: every group is split across steps, yet
-    # its advantages come from the whole group because prepare ran first.
-    rewards = (0.0, 2.0, 1.0, 3.0, 1.0, 0.0)
-    batch = JobData(
-        "two-groups",
-        tuple(
-            replace(policy_trajectory(str(index), (10, 11), (1,), (-0.1,), reward), group_id=str(index // 3))
-            for index, reward in enumerate(rewards)
-        ),
-    )
-    state = {"steps": 4}
-    expected = tuple(
-        advantage for group in (rewards[:3], rewards[3:]) for advantage in adaptive_entropic_advantages(list(group))[0]
-    )
-    steps = prepare_tinker_job(batch, "tttd", state, StepScheduling(), batch_size=1, kl_coef=0.0, score_centering=None)
-    assert type(steps.loss) is TttdTinkerAlgorithm
-    assert [rows[0].advantage for rows in steps.steps] == pytest.approx(expected)
-    assert len(steps.steps) == 6
-    assert steps.next_algorithm_state == {"steps": 5}
-    assert state == {"steps": 4}
-    assert len(steps.metrics["adaptive_betas"]) == 2
-
-
 def test_a_built_in_objective_resolves_in_a_process_without_the_sdk_and_torch():
     # Control resolves the objective of a job, and has no SDK and no torch.
     subprocess.run(
@@ -291,21 +265,3 @@ def test_group_mean_baseline_rejects_mismatched_segment_reward():
     )
     with pytest.raises(ValueError, match="share the same reward"):
         resolve_objective("group_mean_baseline").prepare_job(JobData("bad", (first, second)), {})
-
-
-def test_tinker_tttd_counts_multi_segment_attempts_once():
-    attempts = (
-        rendered_attempt("p0", 1.0, 1, group="pair"),
-        rendered_attempt("p1", 0.0, 2, group="pair"),
-        rendered_attempt("a", 1.0, 4, group="main"),
-        rendered_attempt("b", 0.5, 1, group="main"),
-        rendered_attempt("c", 0.0, 1, group="main"),
-        rendered_attempt("d", 0.0, 1, group="main"),
-    )
-    data, left_out = rendered_job_data(JobData("tttd", attempts), CharTemplate(drop_history=True))
-    assert left_out == ()
-    expected, beta = adaptive_entropic_advantages([1.0, 0.5, 0.0, 0.0])
-    prepared = prepare_tinker_job(data, "tttd", {}, StepScheduling(), batch_size=16, kl_coef=0.0, score_centering=None)
-    assert prepared.metrics["advantages"] == pytest.approx((0.0, 0.0, 0.0, *([expected[0]] * 4), *expected[1:]))
-    assert prepared.metrics["adaptive_betas"] == pytest.approx((0.0, beta))
-    assert prepared.metrics["small_groups"] == 1

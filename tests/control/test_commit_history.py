@@ -91,85 +91,41 @@ def open_history(tmp_path):
         store.close()
 
 
-@pytest.mark.unit
-def test_commit_record_round_trips_through_the_history(open_history) -> None:
+@pytest.mark.integration
+def test_commit_records_round_trip_through_json_and_a_reopened_history(open_history) -> None:
     log = open_history()
-    log.append(sample_record(commit_number=1))
-    metrics = {"changed": "config/format.json", "wins": 3, "losses": 1, "ties": 0, "published": True}
-    log.append(sample_record(commit_number=2, snapshot_label="w2", metrics=metrics, training_job_id="job-1"))
-
-    records = log.records()
-    assert [record.commit_number for record in records] == [1, 2]
-    first, second = records
-    assert first.scenario == "math"
-    assert first.snapshot == SnapshotRef("snapshot:w1:1", "base")
-    assert first.checkpoint is False
-    assert first.algorithm_state == {"steps": 1}
-    assert first.high_water_sequence == 2
-    assert first.high_water_offset == 2
-    assert first.consumed_ids == frozenset({"i1"})
-    assert first.recorded_at == 1001.0
-    assert first.metrics is None  # pre-metrics records stay readable
-    assert first.training_job_id is None
-    assert second.metrics == metrics
-    assert second.training_job_id == "job-1"
-    assert second.to_dict()["training_job_id"] == "job-1"
-    # The stored record names the commit number "commit_number".
-    encoded = second.to_dict()
-    assert encoded["commit_number"] == 2 and "step" not in encoded
-    assert CommitRecord.from_dict(encoded) == second
-    # A fresh reader over the same database sees the same history.
-    assert open_history().records() == records
-
-
-@pytest.mark.unit
-def test_commit_record_detaches_nested_metrics() -> None:
-    metrics = {"selection": {"selected": True}}
-    record = sample_record(metrics=metrics)
-
+    first = sample_record()
+    metrics = {"selection": {"selected": True}, "changed": "config/format.json", "wins": 3}
+    second = sample_record(commit_number=2, snapshot_label="w2", metrics=metrics, training_job_id="job-1")
+    # Neither the caller's metrics nor a serialization of them can change the commit.
     metrics["selection"]["selected"] = False
-    encoded = record.to_dict()
-    encoded["metrics"]["selection"]["selected"] = False
+    second.to_dict()["metrics"]["selection"]["selected"] = False
+    assert second.metrics["selection"]["selected"] is True
 
-    assert record.metrics == {"selection": {"selected": True}}
+    for record in (first, second):
+        encoded = record.to_dict()
+        assert encoded["commit_number"] == record.commit_number and "step" not in encoded
+        assert CommitRecord.from_dict(json.loads(json.dumps(encoded))) == record
+        log.append(record)
+    assert "metrics" not in first.to_dict() and "training_job_id" not in first.to_dict()
+    assert second.to_dict()["training_job_id"] == "job-1"
+    assert log.records() == open_history().records() == (first, second)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_commit_history_tracks_the_current_training_run_position(open_history) -> None:
     log = open_history()
-    log.append(sample_record(commit_number=1))
-    log.append(sample_record(commit_number=2, snapshot_label="w2"))
-    assert log.training_run_position() == (0, 2)
-
-    start = CommitRecord(
-        scenario="math",
-        commit_number=3,
-        snapshot=SnapshotRef("checkpoint:1", None),
-        checkpoint=False,
-        algorithm_state=None,
-        high_water_sequence=0,
-        high_water_offset=0,
-        operation="train_from",
-    )
-    log.append(start)
-    assert log.training_run_position() == (3, 0)
-
-    log.append(sample_record(commit_number=4, snapshot_label="w4"))
-    assert log.training_run_position() == (3, 1)
-    # An activation changes what serves, not the training run.
-    log.append(
-        CommitRecord(
-            scenario="math",
-            commit_number=5,
-            snapshot=SnapshotRef("checkpoint:1", None),
-            checkpoint=False,
-            algorithm_state=None,
-            high_water_sequence=0,
-            high_water_offset=0,
-            operation="activate",
-        )
-    )
-    assert log.training_run_position() == (3, 1)
+    # A new training start resets the count. Activations leave both the start and the count alone.
+    for record, position in (
+        (sample_record(), (0, 1)),
+        (sample_record(commit_number=2, snapshot_label="w2"), (0, 2)),
+        (operation_record("train_from", 3, "checkpoint:1"), (3, 0)),
+        (sample_record(commit_number=4, snapshot_label="w4"), (3, 1)),
+        (operation_record("activate", 5, "checkpoint:1"), (3, 1)),
+        (operation_record("train_from", 6, "checkpoint:2"), (6, 0)),
+    ):
+        log.append(record)
+        assert log.training_run_position() == open_history().training_run_position() == position
 
 
 def operation_record(operation: str, commit_number: int, revision: str, **changes) -> CommitRecord:

@@ -195,59 +195,18 @@ def test_server_stays_in_the_actor_process_group_and_shutdown_kills_the_tree(mon
                     survivor.kill()
 
 
-def test_shutdown_stops_orphaned_child_after_server_is_killed(monkeypatch):
-    real_popen = subprocess.Popen
-    child_script = "import json, os, time\nprint(json.dumps(os.getpid()), flush=True)\ntime.sleep(60)\n"
-    server_script = (
-        "import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', sys.argv[1]])\ntime.sleep(60)\n"
-    )
-
-    def launch_fixture(command, **options):
-        return real_popen([sys.executable, "-c", server_script, child_script], stdout=subprocess.PIPE, **options)
-
-    with monkeypatch.context() as patches:
-        patches.setattr(process_module.subprocess, "Popen", launch_fixture)
-        process = process_module.launch_server("model", ["--port", "1"], {"CUDA_VISIBLE_DEVICES": "3"})
-    server = psutil.Process(process.pid)
-    output = process._process.stdout
-    child = None
-    try:
-        assert select.select([output], [], [], 30)[0], "the engine child did not become ready"
-        child_pid = json.loads(output.readline())
-        child = psutil.Process(child_pid)
-        assert child.ppid() == process.pid
-        assert os.getpgid(process.pid) == os.getpgrp()
-
-        process._process.kill()
-        process._process.wait(timeout=10)
-        assert not process.is_alive()
-        assert child.is_running() and child.status() != psutil.STATUS_ZOMBIE
-        assert process.has_live_processes()
-
-        process.shutdown(timeout=5)
-        assert not process.has_live_processes()
-        with suppress(psutil.NoSuchProcess):
-            assert child.status() == psutil.STATUS_ZOMBIE
-        process.shutdown()  # idempotent
-    finally:
-        output.close()
-        for survivor in (child, server):
-            with suppress(psutil.NoSuchProcess):
-                if survivor is not None:
-                    survivor.kill()
-
-
-@pytest.mark.skipif(
-    sys.platform == "darwin",
-    reason="macOS KERN_PROCARGS2 hides environ after setproctitle even with SPT_NOENV=1",
-)
-def test_shutdown_stops_orphaned_child_after_setproctitle_and_server_kill(monkeypatch):
-    pytest.importorskip("setproctitle")
+@pytest.mark.parametrize("rename", [False, True], ids=["plain", "setproctitle"])
+def test_shutdown_stops_orphaned_child_after_server_is_killed(monkeypatch, rename: bool):
+    if rename:
+        if sys.platform == "darwin":
+            pytest.skip("macOS KERN_PROCARGS2 hides environ after setproctitle even with SPT_NOENV=1")
+        pytest.importorskip("setproctitle")
     real_popen = subprocess.Popen
     child_script = (
         "import json, os, time\n"
-        "import setproctitle\n"
-        "setproctitle.setproctitle('VLLM::EngineCore')\n"
+        f"if {rename}:\n"
+        "    import setproctitle\n"
+        "    setproctitle.setproctitle('VLLM::EngineCore')\n"
         "print(json.dumps([os.getpid(), os.getenv('SPT_NOENV')]), flush=True)\n"
         "time.sleep(60)\n"
     )
@@ -270,6 +229,7 @@ def test_shutdown_stops_orphaned_child_after_setproctitle_and_server_kill(monkey
         assert spt_noenv == "1"
         child = psutil.Process(child_pid)
         assert child.ppid() == process.pid
+        assert os.getpgid(process.pid) == os.getpgrp()
 
         process._process.kill()
         process._process.wait(timeout=10)

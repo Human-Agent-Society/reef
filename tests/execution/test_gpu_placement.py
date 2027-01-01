@@ -9,22 +9,21 @@ from reef.execution.executor.placement import GpuBundles, ModelGpuLayout, ModelG
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("layout", "total", "training", "inference"),
-    [
-        (ModelGpuLayout(2, 2), 4, [0, 1], [2, 3]),
-        (ModelGpuLayout(2, 0), 2, [0, 1], []),
-        (ModelGpuLayout(0, 2), 2, [], [0, 1]),
-    ],
-)
-def test_layout_slices_one_reservation_into_disjoint_bundles(layout, total, training, inference):
-    assert layout.total == total
-    bundles = GpuBundles(SimpleNamespace(id="pg"), list(range(total)), [10 + index for index in range(total)])
-    reservation = ModelGpuReservation(bundles, layout)
-    assert reservation.training.bundle_indices == training
-    assert reservation.inference.bundle_indices == inference
-    assert reservation.inference.gpu_ids == [10 + index for index in inference]
-    assert reservation.training.group is reservation.inference.group is bundles.group
+@pytest.mark.parametrize("total", [1, 2, 3, 4, 8])
+def test_every_layout_partitions_the_ordered_bundles_without_reassigning_devices(total: int) -> None:
+    # Placement indices need not follow GPU order; different nodes can repeat device IDs.
+    indices = list(reversed(range(total)))
+    devices = [index % 4 for index in range(total)]
+    for training in range(total + 1):
+        layout = ModelGpuLayout(training, total - training)
+        assert layout.total == total
+        bundles = GpuBundles(object(), indices.copy(), devices.copy())
+        reservation = ModelGpuReservation(bundles, layout)
+        train, serve = reservation.training, reservation.inference
+        assert train.group is serve.group is bundles.group
+        assert len(train.bundle_indices) == len(train.gpu_ids) == training
+        assert train.bundle_indices + serve.bundle_indices == indices
+        assert train.gpu_ids + serve.gpu_ids == devices
 
 
 @pytest.mark.unit

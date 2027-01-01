@@ -65,16 +65,16 @@ def in_child(arguments: list[str], env: dict[str, str]) -> subprocess.CompletedP
 
 
 @pytest.mark.unit
-def test_a_script_leaves_nothing_to_the_next_one() -> None:
-    program = "import json, sys; print(getattr(json, 'left', 'nothing')); json.left = 'something'"
-    outputs = {run_script(["-c", program], env=dict(os.environ), timeout=30).stdout for _ in range(4)}
-    assert outputs == {"nothing\n"}
-
-
-@pytest.mark.unit
-def test_two_runs_in_a_row_have_different_hash_seeds() -> None:
-    first, second = (run_script(["-c", "print(hash('a'))"], env=dict(os.environ), timeout=30) for _ in range(2))
-    assert first.stdout != second.stdout
+def test_consecutive_scripts_have_isolated_modules_and_different_hash_seeds() -> None:
+    program = "import json; print(getattr(json, 'left', 'nothing'), hash('a')); json.left = 'something'"
+    previous = None
+    for _ in range(4):
+        result = run_script(["-c", program], env=dict(os.environ), timeout=30)
+        assert result.returncode == 0, result.stderr
+        state, seed = result.stdout.split()
+        assert state == "nothing"
+        assert seed != previous
+        previous = seed
 
 
 @pytest.mark.unit

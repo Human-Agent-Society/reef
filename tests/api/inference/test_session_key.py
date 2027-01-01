@@ -7,7 +7,6 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -32,14 +31,6 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 SCENARIO = "math"
 BODY = {"model": ACTIVE, "messages": [{"role": "user", "content": "hi"}]}
-
-
-@dataclass(frozen=True)
-class CallResult:
-    """The status of one call, and the session keys that the route's task saw after ``answer``: one for each call."""
-
-    status: int
-    after: list[str | None]
 
 
 class SessionKeyHandler(InferenceHandler):
@@ -103,47 +94,29 @@ def replica_client(
     return TestClient(TestServer(app))
 
 
-def call(tmp_path: Path, handler: InferenceHandler, headers: dict[str, str], body: dict[str, Any]) -> CallResult:
-    """Send ``body`` with ``headers`` through the route of ``replica_client``."""
-
-    async def run() -> CallResult:
-        after: list[str | None] = []
-        async with replica_client(tmp_path, handler, after) as client:
-            response = await client.post(
-                "/v1/chat/completions", json=body, headers={"x-reef-scenario": SCENARIO, **headers}
-            )
-            await response.read()
-        return CallResult(response.status, after)
-
-    return asyncio.run(run())
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("stream", [False, True])
-def test_the_handler_sees_the_session_key_of_the_header_and_the_key_is_reset_after_the_call(
-    tmp_path: Path, stream: bool
-) -> None:
-    handler = SessionKeyHandler()
-    reply = call(tmp_path, handler, {"x-reef-session-key": "session-1"}, {**BODY, "stream": stream})
-    assert reply == CallResult(200, [None])
-    assert handler.session_keys == ["session-1"] * (2 if stream else 1)
+def test_the_session_key_is_scoped_to_one_call_even_after_an_engine_failure(tmp_path: Path, stream: bool) -> None:
+    async def run() -> None:
+        handler = SessionKeyHandler()
+        after: list[str | None] = []
+        calls = (("first", False), ("error", True), (None, False), ("", False), ("last", False))
+        async with replica_client(tmp_path, handler, after) as client:
+            for key, fails in calls:
+                headers = {"x-reef-scenario": SCENARIO}
+                if key is not None:
+                    headers["x-reef-session-key"] = key
+                handler.failure = web.HTTPBadGateway(text="the engine failed") if fails else None
+                handler.session_keys.clear()
+                response = await client.post("/v1/chat/completions", json={**BODY, "stream": stream}, headers=headers)
+                await response.read()
+                assert response.status == (502 if fails else 200)
+                # A successful stream reads the same key again when it produces its chunks.
+                assert handler.session_keys == [key or None] * (2 if stream and not fails else 1)
 
+        assert after == [None] * len(calls)
 
-@pytest.mark.unit
-@pytest.mark.parametrize("headers", [{}, {"x-reef-session-key": ""}])
-def test_a_call_without_a_session_key_header_has_no_session_key(tmp_path: Path, headers: dict[str, str]) -> None:
-    handler = SessionKeyHandler()
-    reply = call(tmp_path, handler, headers, BODY)
-    assert reply == CallResult(200, [None])
-    assert handler.session_keys == [None]
-
-
-@pytest.mark.unit
-def test_the_session_key_is_reset_after_a_call_that_fails(tmp_path: Path) -> None:
-    handler = SessionKeyHandler(failure=web.HTTPBadGateway(text="the engine failed"))
-    reply = call(tmp_path, handler, {"x-reef-session-key": "session-1"}, BODY)
-    assert reply == CallResult(502, [None])
-    assert handler.session_keys == ["session-1"]
+    asyncio.run(run())
 
 
 #: The tenant of the request that runs in this context, or None: a context variable of the deployment, not of Reef.

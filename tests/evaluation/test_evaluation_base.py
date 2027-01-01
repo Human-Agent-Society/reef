@@ -7,6 +7,7 @@ that subclasses ``Evaluation`` alone runs in both kinds of recipe.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from itertools import product
 from typing import Any, cast
 
 import pytest
@@ -138,20 +139,27 @@ def one_task(*values: float | None) -> RolloutScores:
 
 
 @pytest.mark.unit
-def test_a_mean_comparison_covers_the_rollout_pairs_that_both_versions_scored() -> None:
-    # One task, three repeats. Only the first pair has two scores: 0.5 against 0.6.
-    probe = VersionScores(one_task(0.5, 1.0, None), one_task(0.6, None, 0.0))
-    assert probe.paired_means() == PairedMeans(0.5, 0.6, paired=1, dropped=2)
-    assert not BetterMean().accepts(probe)
-    assert not ComparePolicy(cast(HarnessCandidateEvaluator, None), statistic="mean").accepts(probe)
-    # The score of each version stays the mean of its own scored runs.
-    assert (probe.mean_score, probe.current_mean_score) == (pytest.approx(0.75), pytest.approx(0.3))
+def test_mean_comparisons_use_only_complete_pairs_but_each_side_keeps_its_own_mean() -> None:
+    policy = ComparePolicy(cast(HarnessCandidateEvaluator, None), statistic="mean")
+    # Vary each score independently. Failed runs can change the sign of a comparison if paired incorrectly.
+    for values in product((None, 0.0, 1.0), repeat=6):
+        candidate, current = values[:3], values[3:]
+        versions = VersionScores(one_task(*candidate), one_task(*current))
+        pairs = [(a, b) for a, b in zip(candidate, current, strict=True) if a is not None and b is not None]
+        count = len(pairs)
+        left = sum(a for a, _ in pairs)
+        right = sum(b for _, b in pairs)
+        assert versions.paired_means() == PairedMeans(
+            left / count if count else None, right / count if count else None, paired=count, dropped=3 - count
+        ), values
+        assert BetterMean().accepts(versions) == policy.accepts(versions) == (left > right), values
+        for side, mean in ((candidate, versions.mean_score), (current, versions.current_mean_score)):
+            scored = [score for score in side if score is not None]
+            assert mean == (sum(scored) / len(scored) if scored else None), side
 
-    # Without a complete pair there are no means, and the comparison accepts nothing.
-    disjoint = VersionScores(one_task(1.0, None), one_task(None, 0.0))
-    assert disjoint.paired_means() == PairedMeans(None, None, paired=0, dropped=2)
-    assert not BetterMean().accepts(disjoint)
 
+@pytest.mark.unit
+def test_a_missing_side_and_unequal_repeat_counts_have_no_comparison() -> None:
     # A side that did not run has no comparison; sides that do not pair raise.
     assert VersionScores(one_task(1.0)).paired_means() is None
     with pytest.raises(ValueError, match="same tasks the same number of times"):

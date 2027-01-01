@@ -12,75 +12,38 @@ from reef.core.plain_files import copy_plain_tree, open_plain, read_plain_text, 
 
 
 @pytest.mark.unit
-def test_read_plain_text_reads_a_regular_file(tmp_path: Path) -> None:
-    path = tmp_path / "note.txt"
-    path.write_text("hello\n", encoding="utf-8")
-    assert read_plain_text(path) == "hello\n"
-
-
-@pytest.mark.unit
-def test_read_plain_text_gives_none_for_a_missing_file(tmp_path: Path) -> None:
-    assert read_plain_text(tmp_path / "missing.txt") is None
-
-
-@pytest.mark.unit
-def test_read_plain_text_gives_none_for_a_link_to_a_regular_file(tmp_path: Path) -> None:
-    target = tmp_path / "secret.txt"
-    target.write_text("not for the reader", encoding="utf-8")
-    link = tmp_path / "note.txt"
-    link.symlink_to(target)
-    assert read_plain_text(link) is None
-
-
-@pytest.mark.unit
-def test_read_plain_text_gives_none_for_a_directory_and_a_pipe(tmp_path: Path) -> None:
-    directory = tmp_path / "dir"
-    directory.mkdir()
-    assert read_plain_text(directory) is None
+def test_only_regular_files_can_be_read_as_descriptors_or_text(tmp_path: Path) -> None:
+    regular = tmp_path / "note.txt"
+    regular.write_text("海\n", encoding="utf-8")
+    link = tmp_path / "link"
+    link.symlink_to(regular)
     pipe = tmp_path / "pipe"
     os.mkfifo(pipe)
-    assert read_plain_text(pipe) is None
+    for path in (tmp_path / "missing", link, tmp_path, pipe):
+        assert open_plain(path) is None, path
+        assert read_plain_text(path) is None, path
 
-
-@pytest.mark.unit
-def test_open_plain_gives_none_for_a_link_and_a_directory(tmp_path: Path) -> None:
-    target = tmp_path / "secret.txt"
-    target.write_text("not for the reader", encoding="utf-8")
-    link = tmp_path / "note.txt"
-    link.symlink_to(target)
-    assert open_plain(link) is None
-    assert open_plain(tmp_path) is None
-    assert open_plain(tmp_path / "missing.txt") is None
-
-
-@pytest.mark.unit
-def test_open_plain_returns_a_descriptor_to_a_regular_file(tmp_path: Path) -> None:
-    path = tmp_path / "note.txt"
-    path.write_text("hello\n", encoding="utf-8")
-    descriptor = open_plain(path)
+    descriptor = open_plain(regular)
     assert descriptor is not None
     with os.fdopen(descriptor, encoding="utf-8") as file:
-        assert file.read() == "hello\n"
+        assert file.read() == read_plain_text(regular) == "海\n"
 
 
 @pytest.mark.unit
-def test_write_new_text_replaces_a_link_without_touching_its_target(tmp_path: Path) -> None:
-    target = tmp_path / "secret.txt"
-    target.write_text("keep me", encoding="utf-8")
-    link = tmp_path / "command.json"
-    link.symlink_to(target)
-    write_new_text(link, '{"exit_code": 0}\n')
-    assert target.read_text(encoding="utf-8") == "keep me"
-    assert not link.is_symlink()
-    assert link.read_text(encoding="utf-8") == '{"exit_code": 0}\n'
-
-
-@pytest.mark.unit
-def test_write_new_text_replaces_a_regular_file(tmp_path: Path) -> None:
+def test_writing_new_text_replaces_the_entry_and_preserves_earlier_files(tmp_path: Path) -> None:
+    original = tmp_path / "original"
+    original.write_text("keep me", encoding="utf-8")
     path = tmp_path / "command.json"
-    path.write_text("old", encoding="utf-8")
-    write_new_text(path, "new")
-    assert path.read_text(encoding="utf-8") == "new"
+    path.symlink_to(original)
+    write_new_text(path, '{"exit_code": 0}\n')
+    assert original.read_text(encoding="utf-8") == "keep me"
+    assert not path.is_symlink()
+
+    # A reader that already opened the first version still sees it after the next write.
+    with path.open(encoding="utf-8") as first:
+        write_new_text(path, "new")
+        assert first.read() == '{"exit_code": 0}\n'
+        assert read_plain_text(path) == "new"
 
 
 @pytest.mark.unit
@@ -104,28 +67,23 @@ def test_copy_plain_tree_copies_regular_files_and_leaves_out_links(tmp_path: Pat
     assert (target / "sub" / "nested.jsonl").read_text(encoding="utf-8") == '{"type": "message"}\n'
     assert not (target / "pulled").exists()
     assert not (target / "sub" / "pulled").exists()
-    assert not (target / "dangling").exists()
+    assert not (target / "dangling").exists() and not (target / "dangling").is_symlink()
     assert not (target / "pipe").exists()
     assert outside.read_text(encoding="utf-8") == "not for the copy"
 
 
 @pytest.mark.unit
-def test_copy_plain_tree_gives_no_target_for_a_missing_source(tmp_path: Path) -> None:
-    target = tmp_path / "target"
-    copy_plain_tree(tmp_path / "missing", target)
-    assert not target.exists()
-
-
-@pytest.mark.unit
-def test_copy_plain_tree_gives_no_target_for_a_link_source(tmp_path: Path) -> None:
+def test_copy_plain_tree_creates_a_target_only_for_a_directory(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
-    (source / "session.jsonl").write_text('{"type": "session"}\n', encoding="utf-8")
+    regular = source / "session.jsonl"
+    regular.write_text("{}")
     link = tmp_path / "link"
     link.symlink_to(source, target_is_directory=True)
     target = tmp_path / "target"
-    copy_plain_tree(link, target)
-    assert not target.exists()
+    for invalid in (tmp_path / "missing", link, regular):
+        copy_plain_tree(invalid, target)
+        assert not target.exists(), invalid
 
 
 def test_open_plain_gives_none_for_a_directory_without_permissions(

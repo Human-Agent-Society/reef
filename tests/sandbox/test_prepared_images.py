@@ -27,17 +27,6 @@ ENTRY: dict[str, str | None] = {
 
 
 @pytest.mark.unit
-def test_a_list_of_prepared_images_reads_back_as_it_was_written() -> None:
-    verifier = {**ENTRY, "directory": "steps/build/tests", "template_id": None, "start": None, "ready": None}
-    images = prepared_images_from_json([ENTRY, verifier])
-    assert [image.to_json() for image in images] == [ENTRY, verifier]
-    assert images[1] == PreparedImage("steps/build/tests", None, IMAGE, None, None, None)
-    # Two configurations of one directory differ by their source image.
-    other = {**ENTRY, "source_image": "registry.example/tasks/add:1"}
-    assert len(prepared_images_from_json([ENTRY, other])) == 2
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "entry",
     [
@@ -117,27 +106,32 @@ def test_an_environment_selects_the_image_of_its_own_directory_and_source_image(
     task = tmp_path / "task"
     for directory in ("environment", "tests", "steps/build/tests"):
         (task / directory).mkdir(parents=True)
-    images = prepared_images_from_json(
-        [
-            ENTRY,
-            {**ENTRY, "source_image": "registry.example/tasks/add:1", "image": IMAGE.replace("add", "pinned")},
-            {**ENTRY, "directory": "tests", "image": IMAGE.replace("add", "tests")},
-            {**ENTRY, "directory": "steps/build/tests", "image": IMAGE.replace("add", "step")},
-        ]
-    )
-    assert select_prepared_image(images, task, task / "environment", None) == images[0]
-    assert select_prepared_image(images, task, task / "environment", "registry.example/tasks/add:1") == images[1]
-    assert select_prepared_image(images, task, task / "environment", images[1].image) == images[1]
+    source = "registry.example/tasks/add:1"
+    entries = [
+        ENTRY,
+        {**ENTRY, "source_image": source, "image": IMAGE.replace("add", "pinned")},
+        {**ENTRY, "directory": "tests", "image": IMAGE.replace("add", "tests")},
+        {**ENTRY, "directory": "steps/build/tests", "template_id": None, "start": None, "ready": None},
+    ]
+    images = prepared_images_from_json(entries)
+    assert [image.to_json() for image in images] == entries
+    assert images[-1] == PreparedImage("steps/build/tests", None, IMAGE, None, None, None)
+    linked = tmp_path / "linked"
+    linked.symlink_to(task)
+    # Both the original reference and the rewritten digest select the same image, within its own directory.
+    for image in images:
+        for reference in (image.source_image, image.image):
+            for root in (task, linked):
+                assert select_prepared_image(images, root, task / image.directory, reference) == image
+        assert select_prepared_image(images, task, task / image.directory, "registry.example/tasks/add:2") is None
+        assert select_prepared_image(images, task, tmp_path / image.directory, image.source_image) is None
     assert select_prepared_image(images, task, task / "tests", images[1].image) is None
-    assert select_prepared_image(images, task, task / "tests", None) == images[2]
-    assert select_prepared_image(images, task, task / "steps" / "build" / "tests", None) == images[3]
-    # Another source image, a directory without an image, and a directory outside the task have none.
-    assert select_prepared_image(images, task, task / "environment", "registry.example/tasks/add:2") is None
     assert select_prepared_image(images, task, task / "steps" / "build", None) is None
-    assert select_prepared_image(images, task, tmp_path / "environment", None) is None
-    # A task reached through a link finds the same directories.
-    (tmp_path / "linked").symlink_to(task)
-    assert select_prepared_image(images, tmp_path / "linked", task / "tests", None) == images[2]
+
+    # A digest shared by two sources in one directory cannot select between them.
+    shared = prepared_images_from_json([ENTRY, {**ENTRY, "source_image": source}])
+    assert select_prepared_image(shared, task, task / "environment", IMAGE) is None
+    assert select_prepared_image(shared, task, task / "environment", source) == shared[1]
 
 
 @pytest.mark.unit

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -70,21 +71,25 @@ def test_a_tree_is_an_immutable_sorted_value_and_refuses_a_file_that_is_also_a_d
     assert HarnessTree({}).files == {}
 
 
-def test_apply_writes_and_removes_and_diff_is_its_smallest_inverse() -> None:
-    head = HarnessTree({"rules.md": "old", "skills/a/SKILL.md": "a"})
-    patch = TreePatch({"rules.md": "new", "skills/a/SKILL.md": None, "skills/b/SKILL.md": "b", "gone.md": None})
-    after = head.apply(patch)
-    assert dict(after.files) == {"rules.md": "new", "skills/b/SKILL.md": "b"}
-    assert dict(head.files) == {"rules.md": "old", "skills/a/SKILL.md": "a"}
-    diff = head.diff(after)
-    assert dict(diff.changes) == {"rules.md": "new", "skills/a/SKILL.md": None, "skills/b/SKILL.md": "b"}
-    assert head.apply(diff) == after
-    assert not after.diff(after).changes
+def test_a_json_patch_reaches_its_target_and_a_diff_changes_only_the_files_that_differ() -> None:
+    # Each file can be absent, empty or nonempty on either side of an edit.
+    paths = ("rules.md", "skills/a/SKILL.md", "skills/b/SKILL.md")
+    states = [dict(zip(paths, values, strict=True)) for values in product((None, "", "é\n"), repeat=len(paths))]
+    for before, after in product(states, repeat=2):
+        original = {path: text for path, text in before.items() if text is not None}
+        target = {path: text for path, text in after.items() if text is not None}
+        head = HarnessTree(original)
+        # Even a patch that repeats writes and deletes missing files must reach the same tree.
+        assert head.apply(TreePatch.from_json(after)).files == target
+        diff = head.diff(HarnessTree(target))
+        assert diff.changes == {path: after[path] for path in paths if before[path] != after[path]}
+        decoded = TreePatch.from_json(json.loads(json.dumps(diff.to_json())))
+        assert decoded == diff
+        assert head.apply(decoded).files == target
+        assert head.files == original
 
 
-def test_a_patch_round_trips_through_json_and_refuses_another_shape() -> None:
-    patch = TreePatch({"rules.md": "text", "skills/a/SKILL.md": None})
-    assert TreePatch.from_json(json.loads(json.dumps(patch.to_json()))) == patch
+def test_a_patch_refuses_malformed_json_entries() -> None:
     with pytest.raises(ValueError, match="JSON object"):
         TreePatch.from_json(["rules.md"])
     with pytest.raises(ValueError):

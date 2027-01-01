@@ -113,32 +113,27 @@ def test_the_checksum_covers_the_files_and_their_paths_only(tmp_path: Path) -> N
 
 
 @pytest.mark.unit
-def test_a_file_uri_opens_an_absolute_directory_without_a_version(tmp_path: Path) -> None:
-    source = write_tree(tmp_path / "source", {"config.json": b"{}", "sub/weights.bin": b"w"})
+def test_a_file_uri_import_survives_source_edits_and_keeps_ordinary_permissions(tmp_path: Path) -> None:
+    originals = {"config.json": b"{}", "sub/weights.bin": b"w", "run.sh": b"#!/bin/sh\n"}
+    source = write_tree(tmp_path / "my source", originals)
+    (source / "run.sh").chmod(0o755 | stat.S_ISUID | stat.S_ISGID)
+    assert "%20" in source.as_uri()
     files = ArtifactSources.from_setting(()).open(source.as_uri())
-    assert (files.version, files.reference, files.paths()) == ("", None, ("config.json", "sub/weights.bin"))
-    assert directory_checksum(copied(files, tmp_path / "target")) == files.checksum()
+    assert (files.version, files.reference, files.paths()) == ("", None, tuple(sorted(originals)))
+    checksum = files.checksum()
+    target = copied(files, tmp_path / "target")
+    for name, content in originals.items():
+        (source / name).write_bytes(b"changed")
+        assert (target / name).read_bytes() == content
+    assert directory_checksum(target) == checksum
+    assert stat.S_IMODE((target / "run.sh").stat().st_mode) == 0o755
+
+
+@pytest.mark.unit
+def test_a_file_uri_requires_an_absolute_directory(tmp_path: Path) -> None:
     for uri in ("file://relative/path", (tmp_path / "missing").as_uri()):
         with pytest.raises(ValueError, match="absolute directory"):
             FileReader().open(uri)
-
-
-@pytest.mark.unit
-def test_a_file_uri_copies_so_a_later_edit_of_the_source_changes_nothing(tmp_path: Path) -> None:
-    source = write_tree(tmp_path / "my source", {"harness.txt": b"harness v1\n"})
-    assert "%20" in source.as_uri()
-    target = copied(FileReader().open(source.as_uri()), tmp_path / "target")
-    with (source / "harness.txt").open("r+b") as file:
-        file.write(b"changed v2\n")
-    assert (target / "harness.txt").read_bytes() == b"harness v1\n"
-
-
-@pytest.mark.unit
-def test_a_file_uri_copy_keeps_the_mode_but_drops_setuid_and_setgid(tmp_path: Path) -> None:
-    source = write_tree(tmp_path / "source", {"run.sh": b"#!/bin/sh\n"})
-    (source / "run.sh").chmod(0o755 | stat.S_ISUID | stat.S_ISGID)
-    target = copied(FileReader().open(source.as_uri()), tmp_path / "target")
-    assert stat.S_IMODE((target / "run.sh").stat().st_mode) == 0o755
 
 
 @pytest.mark.unit

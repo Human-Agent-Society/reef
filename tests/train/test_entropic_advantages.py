@@ -5,14 +5,23 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from itertools import batched
 
 import pytest
+from tests.support.chat_templates import CharTemplate
+from tests.support.conversations import conversation
 from tests.support.trajectories import recorded_trajectory
 
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.rendering import rendered_job_data
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.train.entropic_advantages import adaptive_entropic_advantages, comparison_set_advantages
 from reef.train.objectives import attempt_reward, group_attempts
+from reef.train.slime_backend.preparation import prepare_slime_job
+from reef.train.step_scheduling import StepScheduling
+from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
+from reef.train.tinker_backend.preparation import prepare_tinker_job
 
 
 @pytest.mark.unit
@@ -67,33 +76,6 @@ def test_adaptive_entropic_advantages_are_bounded_for_three_rollouts_and_ties(re
     advantages, _ = adaptive_entropic_advantages(rewards)
 
     assert advantages == pytest.approx(expected, rel=1e-9, abs=1e-9)
-
-
-def job_of(*groups: list[float]) -> JobData:
-    """A job with one comparison set for each list of rewards."""
-    return JobData(
-        "job",
-        tuple(
-            replace(recorded_trajectory(f"{number}-{place}", {}, reward), group_id=f"group-{number}")
-            for number, rewards in enumerate(groups)
-            for place, reward in enumerate(rewards)
-        ),
-    )
-
-
-@pytest.mark.unit
-def test_a_set_that_lost_rollouts_gets_no_advantage_and_the_others_train() -> None:
-    advantages, metrics = comparison_set_advantages(job_of([1.0, 0.0], [1.0, 0.0, 0.0], [1.0]))
-
-    assert advantages == (0.0, 0.0, *adaptive_entropic_advantages([1.0, 0.0, 0.0])[0], 0.0)
-    assert [beta > 0 for beta in metrics["adaptive_betas"]] == [False, True, False]
-    assert metrics["small_groups"] == 2
-
-
-@pytest.mark.unit
-def test_a_job_whose_sets_are_all_too_small_says_so() -> None:
-    with pytest.raises(ValueError, match=r"no comparison set of the job has 3 rollouts .* the sets have \[2, 1\]"):
-        comparison_set_advantages(job_of([1.0, 0.0], [1.0]))
 
 
 @pytest.mark.unit
@@ -184,54 +166,55 @@ def test_group_attempts_refuses_segments_crossing_group_id() -> None:
 
 
 @pytest.mark.unit
-def test_comparison_set_advantages_counts_multi_segment_attempt_once() -> None:
-    samples = (
-        *segmented_attempt("a", 1.0, 4, group="main"),
-        *segmented_attempt("b", 0.5, 1, group="main"),
-        *segmented_attempt("c", 0.0, 1, group="main"),
-        *segmented_attempt("d", 0.0, 1, group="main"),
-    )
-    expected, expected_beta = adaptive_entropic_advantages([1.0, 0.5, 0.0, 0.0])
-    advantages, metrics = comparison_set_advantages(JobData("segmented", samples))
-    assert advantages == pytest.approx((expected[0],) * 4 + expected[1:])
-    assert metrics["adaptive_betas"] == pytest.approx((expected_beta,))
-    assert metrics["small_groups"] == 0
-    assert metrics["constant_groups_retained"] == 0
-
-    # A 3-segment attempt and a 1-segment attempt form only 2 attempts (< MIN_COMPARED_ROLLOUTS).
-    pair = (*segmented_attempt("p0", 1.0, 3, group="pair"), *segmented_attempt("p1", 0.0, 1, group="pair"))
-    with pytest.raises(ValueError, match=r"the sets have \[2\]"):
-        comparison_set_advantages(JobData("pair-only", pair))
-    advantages, metrics = comparison_set_advantages(JobData("pair-and-main", (*pair, *samples)))
-    assert advantages == pytest.approx(
-        (0.0, 0.0, 0.0, 0.0, expected[0], expected[0], expected[0], expected[0], *expected[1:])
-    )
-    assert metrics["adaptive_betas"] == pytest.approx((0.0, expected_beta))
-    assert metrics["small_groups"] == 1
+def test_small_groups_count_attempts_even_when_their_segments_could_fill_a_group() -> None:
+    pair = (*segmented_attempt("a", 1.0, 3, group="pair"), *segmented_attempt("b", 0.0, 1, group="pair"))
+    solo = segmented_attempt("c", 1.0, 3, group="solo")
+    for samples, sizes in ((pair, "[2]"), (solo, "[1]"), (pair + solo, "[2, 1]")):
+        with pytest.raises(ValueError, match="no comparison set of the job has 3 rollouts") as refused:
+            comparison_set_advantages(JobData("small", samples))
+        assert f"the sets have {sizes}" in str(refused.value)
 
 
-@pytest.mark.unit
-def test_comparison_set_advantages_handles_single_and_constant_multi_segment_groups() -> None:
-    single = segmented_attempt("solo", 1.0, 3, group="solo")
-    with pytest.raises(ValueError, match=r"the sets have \[1\]"):
-        comparison_set_advantages(JobData("solo-only", single))
+@pytest.mark.integration
+@pytest.mark.parametrize("constant", [False, True], ids=["mixed", "constant"])
+@pytest.mark.parametrize("drop_history", [False, True], ids=["whole", "segmented"])
+def test_each_backend_preserves_attempt_advantages_through_rendering_and_optimizer_steps(constant, drop_history):
+    # Compare each set in isolation to a job containing all sets, including two too small to train.
+    # The template that drops earlier replies renders one separate segment per turn.
+    groups = [
+        ("pair", [1.0, 0.0], (3, 1)),
+        ("main", [1.0, 0.5, 0.0, 0.0], (4, 1, 2, 3)),
+        ("another", [0.0, 2.0, 1.0], (1, 2, 1)),
+        ("solo", [1.0], (3,)),
+    ]
+    attempts, expected, betas = [], [], []
+    for group, scores, turns in groups:
+        rewards = [scores[0]] * len(scores) if constant else scores
+        advantages, beta = adaptive_entropic_advantages(rewards) if len(scores) >= 3 else ((0.0,) * len(scores), 0.0)
+        betas.append(beta)
+        for index, (count, reward, advantage) in enumerate(zip(turns, rewards, advantages, strict=True)):
+            calls = (conversation(f"{group}-{index}-{turn}", turn) for turn in range(1, 2 * count, 2))
+            attempts.append(replace(make_trajectory(calls, reward), group_id=group))
+            expected.extend([advantage] * (count if drop_history else 1))
 
-    constant = (
-        *segmented_attempt("c0", 1.0, 3, group="constant"),
-        *segmented_attempt("c1", 1.0, 1, group="constant"),
-        *segmented_attempt("c2", 1.0, 1, group="constant"),
-    )
-    expected_constant, expected_beta = adaptive_entropic_advantages([1.0, 1.0, 1.0])
-    advantages, metrics = comparison_set_advantages(JobData("solo-and-constant", (*single, *constant)))
-    assert advantages == (
-        0.0,
-        0.0,
-        0.0,
-        expected_constant[0],
-        expected_constant[0],
-        expected_constant[0],
-        *expected_constant[1:],
-    )
-    assert metrics["adaptive_betas"] == (0.0, expected_beta)
-    assert metrics["small_groups"] == 1
-    assert metrics["constant_groups_retained"] == 1
+    data, omitted = rendered_job_data(JobData("tttd", tuple(attempts)), CharTemplate(drop_history=drop_history))
+    assert omitted == ()
+    state = {"steps": 4}
+    for size in (1, 3, len(expected)):
+        slime = prepare_slime_job(data, "tttd", state, StepScheduling(), step_size=size)
+        tinker = prepare_tinker_job(
+            data, "tttd", state, StepScheduling(), batch_size=size, kl_coef=0.0, score_centering=None
+        )
+        assert slime.payload["loss"] == "tttd"
+        assert type(tinker.loss) is TttdTinkerAlgorithm
+        assert slime.payload["advantages"] == pytest.approx(expected)
+        assert slime.payload["external_step_sizes"] == [len(step) for step in batched(expected, size)]
+        for step, wanted in zip(tinker.steps, batched(expected, size), strict=True):
+            assert [row.advantage for row in step] == pytest.approx(wanted)
+        for prepared in (slime, tinker):
+            assert prepared.next_algorithm_state == {"steps": 5}
+            assert prepared.metrics["advantages"] == pytest.approx(expected)
+            assert prepared.metrics["adaptive_betas"] == pytest.approx(betas)
+            assert prepared.metrics["small_groups"] == 2
+            assert prepared.metrics["constant_groups_retained"] == int(constant)
+        assert state == {"steps": 4}

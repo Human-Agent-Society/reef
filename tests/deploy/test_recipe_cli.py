@@ -24,7 +24,7 @@ from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.errors import DeployConfigError
 from reef.core.work.recipe_rounds import RoundOutput, ScriptOutput
-from reef.deploy.recipe_cli import ReefServer, pack_recipe_directory, read_config, read_deadline, run_recipe
+from reef.deploy.recipe_cli import ReefServer, pack_recipe_directory, run_recipe
 
 TOKEN = "service-token"
 MANIFEST = """\
@@ -68,22 +68,20 @@ def test_a_packed_directory_has_the_same_bytes_every_time_and_leaves_out_caches(
         pack_recipe_directory(directory)
 
 
-@pytest.mark.unit
-def test_a_config_is_a_json_object_or_a_file_of_one(tmp_path: Path) -> None:
-    (tmp_path / "config.json").write_text('{"job_samples": 8}')
-    assert read_config('{"min_score": 0.5}') == {"min_score": 0.5}
-    assert read_config(f"@{tmp_path / 'config.json'}") == {"job_samples": 8}
-    for bad in ("[1]", "not json", f"@{tmp_path / 'missing.json'}"):
-        with pytest.raises(DeployConfigError, match="--config"):
-            read_config(bad)
-
-
-@pytest.mark.unit
-def test_a_deadline_is_a_time_with_a_time_zone() -> None:
-    assert read_deadline("2027-01-31T01:00:00+01:00") == read_deadline("2027-01-31T00:00:00Z") == 1801353600.0
-    for bad in ("2027-01-31T00:00:00", "tomorrow", ""):
-        with pytest.raises(DeployConfigError, match="--deadline is an ISO 8601 time with a time zone"):
-            read_deadline(bad)
+@pytest.mark.integration
+def test_recipe_run_refuses_bad_config_and_deadline_before_upload(tmp_path: Path, capsys) -> None:
+    directory = recipe_directory(tmp_path)
+    options = ["recipe", "run", "s", str(directory), "--url", "http://127.0.0.1:9"]
+    for option, values, expected in (
+        ("--config", ("[1]", "not json", f"@{tmp_path / 'missing.json'}"), "--config is a JSON object or @PATH"),
+        ("--deadline", ("2027-01-31T00:00:00", "tomorrow", ""), "--deadline is an ISO 8601 time with a time zone"),
+    ):
+        for bad in values:
+            with pytest.raises(SystemExit) as exited:
+                cli_main([*options, option, bad])
+            captured = capsys.readouterr()
+            assert exited.value.code == 2 and captured.out == ""
+            assert expected in captured.err
 
 
 @pytest.mark.integration
@@ -104,13 +102,26 @@ def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_pat
             url = str(server.make_url("")).rstrip("/")
             reef = ReefServer(url, TOKEN)
             base = ["--url", url, "--token", TOKEN]
-            start = ["recipe", "run", "s", str(directory), "--config", '{"min_score": 0.5}']
-            await asyncio.to_thread(cli_main, [*start, "--deadline", "2096-10-02T07:06:40Z", *base])
-            run = json.loads(capsys.readouterr().out)
+            config = tmp_path / "config.json"
+            config.write_text('{"min_score": 0.5}')
             digest = source_digest(pack_recipe_directory(directory))
+
+            async def start(name: str, settings: str, deadline: str) -> dict:
+                command = ["recipe", "run", name, str(directory), "--config", settings, "--deadline", deadline]
+                await asyncio.to_thread(cli_main, [*command, *base])
+                return json.loads(capsys.readouterr().out)
+
+            # A file and an offset timestamp must give the same run settings as inline JSON and UTC.
+            run = await start("s", config.read_text(), "2096-10-02T07:06:40Z")
+            other = await start("other", f"@{config}", "2096-10-02T08:06:40+01:00")
             assert sources.contains(digest)
-            assert (run["source"], run["state"], run["config"]["min_score"]) == (digest, "running", 0.5)
-            assert (run["deadline"], run["labels"]) == (4e9, {})
+            for started in (run, other):
+                assert (started["source"], started["state"], started["config"]["min_score"]) == (
+                    digest,
+                    "running",
+                    0.5,
+                )
+                assert (started["deadline"], started["labels"]) == (4e9, {})
             # The commands of the CLI read and stop it.
             await asyncio.to_thread(cli_main, ["recipe", "status", "s", *base])
             assert json.loads(capsys.readouterr().out)["runs"][0]["run_id"] == run["run_id"]
@@ -155,7 +166,7 @@ def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_pat
             manifest.write_text(MANIFEST.replace("config:", "target: harness\nconfig:").replace("[sft]", "[reefine]"))
             with pytest.raises(DeployConfigError, match="does not declare"):
                 await asyncio.to_thread(run_recipe, reef, "refused", directory)
-            assert dispatcher.lifecycle.registry.directory.names() == ("s",)
+            assert set(dispatcher.lifecycle.registry.directory.names()) == {"s", "other"}
             # A refusal names what Reef said.
             unauthorized = r"^Reef refused PUT \S+ \(401\): unauthenticated: invalid service token"
             with pytest.raises(DeployConfigError, match=f"{unauthorized}$"):
