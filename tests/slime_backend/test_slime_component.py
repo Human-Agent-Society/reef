@@ -3049,7 +3049,7 @@ def test_a_job_with_other_parameters_follows_the_serving_session(
 
     monkeypatch.setattr(slime_runner, "create_train_groups", create_groups)
     monkeypatch.setattr(
-        slime_runner, "prepare_checkpoint_storage", lambda args, retention: checkpoint_storage(tmp_path)
+        slime_runner, "prepare_checkpoint_storage", lambda args, retention, **_: checkpoint_storage(tmp_path)
     )
     if second_load_optimizer_state is True:
         started_jobs = 0
