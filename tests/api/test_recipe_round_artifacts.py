@@ -16,13 +16,6 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.component_trainers import HARNESS, WEIGHTS
-from tests.support.component_trainers import _dispatcher as two_trainer_dispatcher
-from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_jobs
-from tests.support.harness_service import create_harness_scenario, harness_dispatcher
-from tests.support.recipe_sources import tar_gz
-from tests.support.round_scripts import TOKEN, bearer
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.components import ComponentSpec
@@ -47,6 +40,13 @@ from reef.harness.adapters import get_adapter
 from reef.harness.sync import HarnessFiles, HarnessLayout
 from reef.harness.tree.tree import HarnessTree
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from tests.support.component_trainers import HARNESS, WEIGHTS
+from tests.support.component_trainers import _dispatcher as two_trainer_dispatcher
+from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_jobs
+from tests.support.harness_service import create_harness_scenario, harness_dispatcher
+from tests.support.recipe_sources import tar_gz
+from tests.support.round_scripts import TOKEN, bearer
+from tests.support.trajectory_uploads import dispatcher_for
 
 SKILL = {"skills/notes/SKILL.md": "---\nname: notes\ndescription: Take notes.\n---\nWrite it down.\n"}
 ROUND = "/reef/scenarios/s/rounds/v1"

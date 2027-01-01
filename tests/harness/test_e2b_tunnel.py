@@ -25,7 +25,6 @@ from typing import override
 from unittest.mock import Mock
 
 import pytest
-from tests.support.polling import wait_until
 
 from reef.execution.sandbox import relay as relay_module
 from reef.execution.sandbox import remote as remote_module
@@ -48,6 +47,7 @@ from reef.execution.sandbox.remote import (
     unpack,
 )
 from reef.harness.harbor import bridge_client
+from tests.support.polling import wait_until
 
 
 @pytest.mark.integration
@@ -67,6 +67,7 @@ def test_disconnected_process_resumes_only_within_both_retry_and_time_budgets(
     pytest.importorskip("e2b")
     rpc = pytest.importorskip("connectrpc.errors")
     from connectrpc.code import Code
+
     from reef.execution.sandbox.e2b import commands, executor
 
     events = []

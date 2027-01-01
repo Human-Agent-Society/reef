@@ -9,9 +9,6 @@ from unittest.mock import Mock, patch
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.component_trainers import Dispatchers, _repository, _scenario
-from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.evaluations import results
 from reef.control.operations.recipe_rounds import open_round
@@ -20,6 +17,9 @@ from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_re
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.auth import RoundCredential
+from tests.support.component_trainers import Dispatchers, _repository, _scenario
+from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime
+from tests.support.trajectory_uploads import dispatcher_for
 
 
 # Fixes: 5dc04ef32

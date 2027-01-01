@@ -28,16 +28,6 @@ from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from multidict import CIMultiDict
-from tests.routing.routing_fakes import (
-    OPEN_DEADLINE,
-    ROUTER_HASH,
-    SELECTION_TOKEN,
-    SERVICE_TOKEN,
-    FakeSemanticRouter,
-    routing_dispatcher,
-    routing_headers,
-    running_router,
-)
 
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import CONTROL_APPLICATION, create_app
@@ -51,6 +41,16 @@ from reef.routing.lifecycle import LifecycleSettings
 from reef.routing.lifecycle_app import REQUEST_ACCEPTANCE
 from reef.routing.manifest import PREVIEW_BODY_LIMIT_BYTES, RoutingRequestError, RoutingSnapshot, check_policy_change
 from reef.routing.preview import EXPECTED_HASH_HEADER
+from tests.routing.routing_fakes import (
+    OPEN_DEADLINE,
+    ROUTER_HASH,
+    SELECTION_TOKEN,
+    SERVICE_TOKEN,
+    FakeSemanticRouter,
+    routing_dispatcher,
+    routing_headers,
+    running_router,
+)
 
 NEW_ROUTER_HASH = "2" * 64
 CONTROL_HEADERS = {"Authorization": "Bearer control"}
@@ -292,7 +292,7 @@ def receipt_of(text: str, headers: Mapping[str, str], stream: bool) -> str:
 )
 @example(actions=[("auto", False, False), ("auto", True, False), ("teacher", True, False), ("auto", True, True)])
 def test_automatic_and_pinned_chat_histories_bind_every_preview_provider_call_and_receipt(
-    actions: list[tuple[str, bool, bool]]
+    actions: list[tuple[str, bool, bool]],
 ) -> None:
     async def run(tmp_path: Path) -> None:
         async with routed_service(tmp_path) as service:

@@ -14,7 +14,6 @@ import pytest
 import yaml
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.routing.routing_fakes import FakeControl, FakeRuntime, controller_case, opened
 
 from reef.config.settings import ServiceSettings
 from reef.deploy import orchestrator
@@ -25,6 +24,7 @@ from reef.routing.managed.deployment_controller_policy import RoutingDeploymentE
 from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingControlError
 from reef.routing.managed.registry import DeploymentOwnership
 from reef.routing.managed.settings import RoutingDeploymentSettings
+from tests.routing.routing_fakes import FakeControl, FakeRuntime, controller_case, opened
 
 
 def deployment_config(directory: Path) -> Path:

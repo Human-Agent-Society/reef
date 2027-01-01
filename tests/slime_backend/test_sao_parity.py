@@ -56,14 +56,13 @@ _install_single_rank_mpu()
 
 from argparse import Namespace
 
-from tests.support.reference_algorithms import sao
-
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.sao.worker import (
     compute_sao_loss,
     get_skip_observation_advantages_and_returns,
     sao_advantages,
 )
+from tests.support.reference_algorithms import sao
 
 pytestmark = pytest.mark.usefixtures("without_torch_compile")
 

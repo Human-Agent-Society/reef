@@ -18,7 +18,6 @@ import yaml
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.routing.routing_fakes import routing_dispatcher
 
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_app
@@ -29,6 +28,7 @@ from reef.deploy.stack import _Stack
 from reef.routing.lifecycle_app import REQUEST_ACCEPTANCE
 from reef.routing.managed.containers import ContainerRuntime
 from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
+from tests.routing.routing_fakes import routing_dispatcher
 
 #: A managed owner run in its own process: the real ``_run_orchestrator`` and ``_Stack`` signal handling,
 #: run loop and shutdown, with a fake routing controller and no service start, so nothing touches Docker.
@@ -183,7 +183,6 @@ def test_ordinary_server_excludes_private_control_and_stops_on_hangup(
     monkeypatch.setattr(orchestrator.signal, "signal", install)
 
     class Stack(_Stack):
-
         def start(self) -> None:
             dispatcher = routing_dispatcher(tmp_path)
 

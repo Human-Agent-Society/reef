@@ -4,10 +4,6 @@ import copy
 from pathlib import Path
 
 import pytest
-from tests.support.coordination import memory_coordination
-from tests.support.git_lfs import fake_git_lfs
-from tests.support.harness_jobs import changed_rules, harness_jobs, rebuilt_live
-from tests.support.harness_service import checkpoint_result, create_harness_scenario, file_request
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPublicationError
 from reef.artifact.backend import ArtifactBackend
@@ -19,6 +15,10 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.harness.tree.tree import TreePatch
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.git_lfs import fake_git_lfs
+from tests.support.harness_jobs import changed_rules, harness_jobs, rebuilt_live
+from tests.support.harness_service import checkpoint_result, create_harness_scenario, file_request
 
 __all__ = ["fake_git_lfs"]
 

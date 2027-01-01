@@ -13,7 +13,6 @@ from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyM
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 
-
 EVALUATION = PolicyEvaluation(
     PolicyHarness("terminus-2"),
     PolicyModel("demo"),

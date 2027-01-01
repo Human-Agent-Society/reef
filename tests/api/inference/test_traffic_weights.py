@@ -6,16 +6,16 @@ from __future__ import annotations
 import asyncio
 import copy
 from collections import Counter
+from contextlib import asynccontextmanager, closing
 from itertools import combinations
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.api.inference.served_artifacts import ArtifactEcho, two_artifacts
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
-from tests.support.serving import wait_for_serving
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.control.api.app import create_app
 from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
@@ -26,8 +26,11 @@ from reef.inference.api.served_models import conversation_bucket
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.types import full_weight_name
-from reef.protocol.records import AgentRecord
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.api.inference.served_artifacts import ArtifactEcho, two_artifacts
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
+from tests.support.serving import wait_for_serving
 
 HEADERS = {"x-reef-scenario": "math"}
 #: The model name of each row of the retry tests, by (engine, artifact): the full-weight name of the runtime load that
@@ -129,9 +132,11 @@ def test_billing_header_system_blocks_keep_one_bucket_without_mutating_payload()
     # Insert one or two transient blocks in every position. Removing them should recover the
     # same conversation, including when the system text came from a fallback message.
     header = "x-anthropic-billing-header: cc_version=1.0; cch="
+    history = chat("hi")["messages"]
+    assert isinstance(history, list)
     for system in ([], [{"type": "text", "text": "be brief"}], ["ignored", {"type": "text", "text": "be brief"}]):
-        for messages in (chat("hi")["messages"], [{"role": "system", "content": "fallback"}, *chat("hi")["messages"]]):
-            plain = {"messages": messages}
+        for messages in (history, [{"role": "system", "content": "fallback"}, *history]):
+            plain: dict[str, object] = {"messages": messages}
             if system:
                 plain["system"] = "be brief"
             expected = conversation_bucket("math", plain)
@@ -165,9 +170,15 @@ def test_billing_header_system_blocks_keep_one_bucket_without_mutating_payload()
     )
 
 
+def chat_bucket(payload, key=None) -> int:
+    bucket = conversation_bucket("math", payload, key)
+    assert bucket is not None
+    return bucket
+
+
 @pytest.mark.property
 def test_every_traffic_split_tracks_its_share_of_conversations() -> None:
-    counts = Counter(conversation_bucket("math", chat(f"user {n}")) for n in range(5000))
+    counts = Counter(chat_bucket(chat(f"user {n}")) for n in range(5000))
     assert set(counts) == set(range(BUCKET_COUNT))
     for percent in range(BUCKET_COUNT + 1):
         split = TrafficWeights({"a": 100 - percent, "b": percent})
@@ -175,79 +186,86 @@ def test_every_traffic_split_tracks_its_share_of_conversations() -> None:
         assert abs(actual / 5000 - percent / 100) < 0.02, percent
 
 
-@pytest.mark.unit
-def test_weights_split_requests_and_each_record_names_the_artifact_that_answered(tmp_path) -> None:
-    async def run() -> None:
-        value, _, _, newest, older = two_artifacts(tmp_path)
-        handler = ArtifactEcho()
-        client = TestClient(TestServer(create_app(value, inference_handler=handler)))
-        await client.start_server()
-        try:
-            # The larger weight keeps the newest artifact active; the mapping starts the older one.
-            weights = {newest["artifact_id"]: 60, older["artifact_id"]: 40}
+@asynccontextmanager
+async def deployed_split(root):
+    value, _, _, newest, older = two_artifacts(root)
+    handler = ArtifactEcho()
+    try:
+        app = create_app(value, inference_handler=handler)
+        async with TestClient(TestServer(app)) as client:
+            yield value, client, handler, newest["artifact_id"], older["artifact_id"]
+    finally:
+        value.close()
+
+
+async def post_chat(client, body, headers=HEADERS):
+    response = await client.post("/v1/chat/completions", json=body, headers=headers)
+    assert response.status == 200, await response.text()
+    return response.headers
+
+
+@pytest.mark.integration
+def test_every_bucket_reaches_its_assigned_artifact_and_the_record_matches_the_wire_receipt(tmp_path):
+    async def run():
+        async with deployed_split(tmp_path) as (value, client, handler, newest, older):
+            weights = {newest: 60, older: 40}
             update = await client.post("/reef/scenarios/math/update", json={"served": weights})
-            assert update.status == 200
-            assert (await update.json())["served"] == weights
+            assert update.status == 200 and (await update.json())["served"] == weights
             settings = await (await client.get("/reef/scenarios/math/settings")).json()
             assert settings["served"] == {"weights": weights}
             wait_for_serving(value)
+            records = value.lifecycle.registry.get_or_create("math").records
+            first, second = sorted(weights)
+            receipts = set()
 
-            answers = []
-            for n in range(60):
-                answer = await client.post("/v1/chat/completions", json=chat(f"user {n}"), headers=HEADERS)
-                assert answer.status == 200
-                answers.append(answer.headers["x-reef-agent-record-id"])
-            assert set(handler.artifact_ids) == set(weights)
+            async def check(body, key=None):
+                headers = HEADERS if key is None else {**HEADERS, "x-reef-session-key": key}
+                reply = await post_chat(client, body, headers)
+                receipt = reply[RECORD_HEADER]
+                assert receipt not in receipts
+                receipts.add(receipt)
+                record = records.read("math", receipt)
+                bucket = chat_bucket(body, key)
+                expected = first if bucket < weights[first] else second
+                assert handler.artifact_ids[-1] == reply[ARTIFACT_HEADER] == record.artifact_id == expected
+                assert record.payload["metadata"]["traffic"] == {"bucket": bucket, "weights": weights}
+                return bucket, expected
 
-            # Each record names the artifact that answered.
-            scenario = value.lifecycle.registry.get_or_create("math")
-            stored = [scenario.records.read("math", record_id) for record_id in answers]
-            assert [item.artifact_id for item in stored] == handler.artifact_ids
-            assert stored[0].payload["metadata"]["traffic"]["weights"] == weights
+            # Preserve the first 60 conversations and fill gaps with one prompt for every untouched bucket.
+            covered = {}
+            for n in range(5000):
+                payload = chat(f"user {n}")
+                if n < 60 or chat_bucket(payload) not in covered:
+                    bucket, artifact = await check(payload)
+                    covered[bucket] = artifact
+                if len(covered) == BUCKET_COUNT:
+                    break
+            assert Counter(covered.values()) == weights and len(receipts) == len(handler.artifact_ids)
+            turns = [chat("user 0"), chat("user 0", "more"), chat("user 0", "more", "again")]
+            assert len({await check(turn) for turn in turns}) == 1
+            assert len({await check(chat(text), "session-1") for text in ("one", "two", "three", "four")}) == 1
 
-            # The later turns of a conversation stay on one artifact.
-            handler.artifact_ids.clear()
-            for later in (chat("user 0"), chat("user 0", "more"), chat("user 0", "more", "again")):
-                await client.post("/v1/chat/completions", json=later, headers=HEADERS)
-            assert len(set(handler.artifact_ids)) == 1
-
-            # The session key decides the artifact, whatever the messages say.
-            handler.artifact_ids.clear()
-            keyed = {**HEADERS, "x-reef-session-key": "session-1"}
-            for text in ("one", "two", "three", "four"):
-                await client.post("/v1/chat/completions", json=chat(text), headers=keyed)
-            assert len(set(handler.artifact_ids)) == 1
-
-            # A request with previous_response_id and no key goes to the active artifact.
+            # The response API lacks a stable conversation without a key. Pins and rollouts bypass the split.
             handler.artifact_ids.clear()
             for n in range(20):
                 later = {"model": "active", "input": f"turn {n}", "previous_response_id": "r-1"}
-                await client.post("/v1/responses", json=later, headers=HEADERS)
-            assert set(handler.artifact_ids) == {newest["artifact_id"]}
-
-            # A request that names an artifact, and a rollout call, do not use the weights.
-            handler.artifact_ids.clear()
-            pinned = {"model": older["artifact_id"], "messages": chat()["messages"]}
-            await client.post("/v1/chat/completions", json=pinned, headers=HEADERS)
+                response = await client.post("/v1/responses", json=later, headers=HEADERS)
+                assert response.status == 200 and response.headers[ARTIFACT_HEADER] == newest
+            assert handler.artifact_ids == [newest] * 20
+            pin = await post_chat(client, {**chat(), "model": older})
+            assert pin[ARTIFACT_HEADER] == handler.artifact_ids[-1] == older
             for n in range(20):
-                await client.post(
-                    "/v1/chat/completions", json=chat(f"rollout {n}"), headers={**HEADERS, "x-reef-rollout": "1"}
-                )
-            assert handler.artifact_ids[0] == older["artifact_id"]
-            assert set(handler.artifact_ids[1:]) == {newest["artifact_id"]}
+                rollout = await post_chat(client, chat(f"rollout {n}"), {**HEADERS, "x-reef-rollout": "1"})
+                assert RECORD_HEADER not in rollout and rollout[ARTIFACT_HEADER] == newest
+            assert handler.artifact_ids[-20:] == [newest] * 20
 
-            # One weight above 0 ends the split: the active artifact answers everything.
-            handler.artifact_ids.clear()
-            whole = {newest["artifact_id"]: 100, older["artifact_id"]: 0}
-            cleared = await client.post("/reef/scenarios/math/update", json={"served": whole})
-            assert cleared.status == 200
-            assert value.coordination.served_models.read_traffic_weights("math") == {}
+            cleared = await client.post("/reef/scenarios/math/update", json={"served": {newest: 100, older: 0}})
+            assert cleared.status == 200 and value.coordination.served_models.read_traffic_weights("math") == {}
             for n in range(20):
-                await client.post("/v1/chat/completions", json=chat(f"user {n}"), headers=HEADERS)
-            assert set(handler.artifact_ids) == {newest["artifact_id"]}
-        finally:
-            await client.close()
-            value.close()
+                reply = await post_chat(client, chat(f"user {n}"))
+                assert reply[ARTIFACT_HEADER] == newest
+                assert "traffic" not in records.read("math", reply[RECORD_HEADER]).payload.get("metadata", {})
+            assert handler.artifact_ids[-20:] == [newest] * 20
 
     asyncio.run(run())
 
@@ -271,9 +289,7 @@ def test_a_separate_inference_service_follows_a_ratio_change_without_a_restart(t
 
         def expected(weights: dict[str, int]) -> list[str]:
             first, second = sorted(weights)
-            return [
-                first if conversation_bucket("math", chat(f"user {n}")) < weights[first] else second for n in range(40)
-            ]
+            return [first if chat_bucket(chat(f"user {n}")) < weights[first] else second for n in range(40)]
 
         try:
             mostly_newest = {newest["artifact_id"]: 90, older["artifact_id"]: 10}
@@ -291,83 +307,85 @@ def test_a_separate_inference_service_follows_a_ratio_change_without_a_restart(t
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_an_artifact_gets_its_weight_before_its_route_and_the_active_artifact_answers_until_then(tmp_path) -> None:
-    async def run() -> None:
-        value, _, _, newest, older = two_artifacts(tmp_path)
-        wait_for_serving(value)
-        handler = ArtifactEcho()
-        client = TestClient(TestServer(create_app(value, inference_handler=handler)))
-        await client.start_server()
-        table = value.coordination.served_models
-
-        async def answered_by() -> set[str]:
-            handler.artifact_ids.clear()
-            for n in range(20):
-                answer = await client.post("/v1/chat/completions", json=chat(f"user {n}"), headers=HEADERS)
-                assert answer.status == 200
-            return set(handler.artifact_ids)
-
-        try:
-            # The state while an artifact starts: the split names it, and it has no route. No request fails.
-            waiting = {newest["artifact_id"]: 0, older["artifact_id"]: 100}
+@pytest.mark.integration
+def test_missing_route_falls_back_until_a_valid_update_publishes_both_artifacts_and_invalid_updates_are_atomic(
+    tmp_path,
+):
+    async def run():
+        async with deployed_split(tmp_path) as (value, client, handler, newest, older):
+            wait_for_serving(value)
+            table = value.coordination.served_models
+            scenario = value.lifecycle.registry.get_or_create("math")
+            waiting = {newest: 0, older: 100}
             value.lifecycle.publisher.write_traffic_weights("math", waiting)
             assert table.read_traffic_weights("math") == waiting
-            assert older["artifact_id"] not in table.read_scenario("math")
-            assert await answered_by() == {newest["artifact_id"]}
+            assert older not in table.read_scenario("math")
 
-            # Weights that do not sum to 100 are refused, and the split stays.
-            refused = await client.post("/reef/scenarios/math/update", json={"served": {newest["artifact_id"]: 50}})
-            assert refused.status == 400
-            assert table.read_traffic_weights("math") == waiting
-            assert not value.lifecycle.registry.get_or_create("math").artifact_catalog.served_beside()
+            async def answers():
+                handler.artifact_ids.clear()
+                for n in range(20):
+                    reply = await post_chat(client, chat(f"user {n}"))
+                    assert reply[ARTIFACT_HEADER] == handler.artifact_ids[-1]
+                return list(handler.artifact_ids)
 
-            # A mapping gives an artifact without a route its weight, and starts the artifact.
-            weights = {newest["artifact_id"]: 50, older["artifact_id"]: 50}
-            accepted = await client.post("/reef/scenarios/math/update", json={"served": weights})
+            assert await answers() == [newest] * 20
+            route = "/reef/scenarios/math/update"
+            before = table.read_scenario("math")
+            refused = await client.post(route, json={"served": {newest: 50}})
+            assert refused.status == 400 and table.read_traffic_weights("math") == waiting
+            assert not scenario.artifact_catalog.served_beside() and table.read_scenario("math") == before
+
+            weights = {newest: 50, older: 50}
+            accepted = await client.post(route, json={"served": weights})
             assert accepted.status == 200, await accepted.text()
             assert table.read_traffic_weights("math") == weights
             assert value.settings.scenario_settings("math")["served"] == {"weights": weights}
-            assert set(value.lifecycle.registry.get_or_create("math").artifact_catalog.served_beside()) == set(
-                weights
-            ) - {min(weights)}
+            assert set(scenario.artifact_catalog.served_beside()) == {max(weights)}
             wait_for_serving(value)
-            assert await answered_by() == set(weights)
-        finally:
-            await client.close()
-            value.close()
+            expected = [min(weights) if chat_bucket(chat(f"user {n}")) < 50 else max(weights) for n in range(20)]
+            assert await answers() == expected and set(expected) == set(weights)
+            published = table.read_scenario("math")
+            assert (await client.post(route, json={"served": {newest: 50, older: 51}})).status == 400
+            assert table.read_traffic_weights("math") == weights and table.read_scenario("math") == published
+            assert await answers() == expected
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_an_artifact_that_stops_serving_sends_its_requests_to_the_active_artifact(tmp_path) -> None:
-    async def run() -> None:
-        value, _, _, newest, older = two_artifacts(tmp_path)
-        weights = {newest["artifact_id"]: 90, older["artifact_id"]: 10}
-        value.serving.set_served("math", weights)
-        # An activation moves the active artifact alone: the newest artifact stops serving, and the split stays.
-        value.serving.activate("math", older["artifact_id"])
-        wait_for_serving(value)
-        table = value.coordination.served_models
-        assert table.read_traffic_weights("math") == weights
-        assert newest["artifact_id"] not in table.read_scenario("math")
-        handler = ArtifactEcho()
-        client = TestClient(TestServer(create_app(value, inference_handler=handler)))
-        await client.start_server()
-        try:
+@pytest.mark.property
+@settings(max_examples=3, deadline=None)
+@given(activate_newest=st.booleans(), share=st.integers(51, 99), published=st.booleans())
+@example(activate_newest=False, share=90, published=False)
+@example(activate_newest=True, share=90, published=True)
+def test_activation_keeps_weights_but_moves_all_calls_to_the_remaining_route_until_deletion(
+    activate_newest, share, published
+):
+    async def run(root):
+        async with deployed_split(root) as (value, client, handler, newest, older):
+            target, retired = (newest, older) if activate_newest else (older, newest)
+            weights = {retired: share, target: 100 - share}
+            value.serving.set_served("math", weights)
+            if published:
+                wait_for_serving(value)
+            value.serving.activate("math", target)
+            wait_for_serving(value)
+            table = value.coordination.served_models
+            assert table.read_traffic_weights("math") == weights
+            assert retired not in table.read_scenario("math")
             for n in range(20):
-                answer = await client.post("/v1/chat/completions", json=chat(f"user {n}"), headers=HEADERS)
-                assert answer.status == 200
-            assert set(handler.artifact_ids) == {older["artifact_id"]}
-            # The settings show the stopped artifact's weight on the active artifact, which answers its requests.
+                reply = await post_chat(client, chat(f"user {n}"))
+                assert reply[ARTIFACT_HEADER] == target
+            assert handler.artifact_ids == [target] * 20
             settings = await (await client.get("/reef/scenarios/math/settings")).json()
-            assert settings["served"] == {"weights": {older["artifact_id"]: 100}}
-        finally:
-            await client.close()
-            value.close()
+            assert settings["served"] == {"weights": {target: 100}}
+            assert value.settings.scenario_settings("math")["served"] == settings["served"]
+            value.lifecycle.delete_scenario("math")
+            assert table.read_traffic_weights("math") == {} and table.read_scenario("math") == {}
+            stale = await client.post("/v1/chat/completions", json=chat(), headers=HEADERS)
+            assert stale.status == 404 and handler.artifact_ids == [target] * 20
 
-    asyncio.run(run())
+    with TemporaryDirectory() as root:
+        asyncio.run(run(Path(root)))
 
 
 def expected_calls(*rows: tuple[str, str]) -> list[tuple[str, str, str, str]]:
@@ -380,24 +398,39 @@ def expected_calls(*rows: tuple[str, str]) -> list[tuple[str, str, str, str]]:
     ]
 
 
-def retried_request(
-    tmp_path: Path, *, selection: str, stream: bool, cause: str, after: str
-) -> tuple[int, dict[str, str], bytes, list[tuple[str, str | None, str, str | None]], list[AgentRecord]]:
-    """Send one request to a separate inference service while a promotion changes the rows of its first engine call.
-
-    Before the promotion, ``active`` is A on the old engine and ``artifact-x`` is X there, each under its name in
-    ``ROW_NAMES``; the ``split`` selection sends every conversation to X. At the first call the old engine refuses the
-    model name (``cause`` "refuse": HTTP 421) or aborts, and the promotion makes ``active`` B on the new engine; with
-    ``after`` "reloaded", it is A again there, under a new load. X moves to the new engine, and ``after`` "refused"
-    also makes the new engine refuse; "removed" stops serving X instead. Return the answer's status, headers (lowercase
-    names) and body, the engine calls in the form of ``expected_calls``, and the stored records.
-    """
-    coordination = memory_coordination()
-    table = coordination.served_models
-    lease = coordination.control_lease.acquire("control").number
-    storage = SQLiteScenarioStorage(tmp_path / "records")
+@pytest.mark.property
+@pytest.mark.parametrize(("cause", "stream"), [("refuse", False), ("refuse", True), ("abort", False)])
+@settings(max_examples=6, deadline=None)
+@given(
+    selection=st.sampled_from(tuple(RETRY_CALLS)),
+    after=st.sampled_from(["moved", "reloaded", "removed", "refused"]),
+    prompt=st.text(max_size=40),
+)
+@example(selection="active", after="moved", prompt="hi")
+@example(selection="split", after="moved", prompt="hi")
+@example(selection="named", after="moved", prompt="hi")
+@example(selection="body_artifact", after="moved", prompt="hi")
+@example(selection="body_active", after="reloaded", prompt="hi")
+@example(selection="split", after="removed", prompt="hi")
+@example(selection="named", after="removed", prompt="hi")
+@example(selection="body_artifact", after="removed", prompt="hi")
+@example(selection="body_active", after="removed", prompt="hi")
+@example(selection="split", after="refused", prompt="hi")
+@example(selection="active", after="failed_again", prompt="hi")
+@example(selection="body_active", after="refused", prompt="")
+def test_a_retry_preserves_its_selection_across_promotion_and_the_next_request_observes_the_new_active_row(
+    cause: str, stream: bool, selection: str, after: str, prompt: str
+) -> None:
+    active = "artifact-a" if after == "reloaded" else "artifact-b"
+    route, model, first, retried = RETRY_CALLS[selection]
+    if selection == "active":
+        retried = ("new", active)
+    pinned_gone = (selection == "body_active" and active != "artifact-a") or (
+        first[1] == "artifact-x" and after == "removed"
+    )
     calls: list[tuple[str, str | None, str, str | None]] = []
     urls: dict[str, str] = {}
+    initial_request = True
 
     def serve(name: str, artifact_id: str, engine: str) -> None:
         served = ServedArtifact(artifact_id, urls[engine], ROW_NAMES[engine, artifact_id])
@@ -409,14 +442,19 @@ def retried_request(
             artifact_header = request.headers.get("x-reef-artifact-id")
             calls.append((engine, artifact_header, payload["model"], request.headers.get("x-reef-served-model")))
             if engine == "old":
-                serve(ACTIVE, "artifact-a" if after == "reloaded" else "artifact-b", "new")
+                serve(ACTIVE, active, "new")
+                # A promotion also ends the split. A retry must keep its first choice and its original metadata.
+                if selection == "split":
+                    table.write_traffic_weights("math", {}, control_lease_number=lease)
                 if after == "removed":
                     table.delete(ScenarioModel("math", "artifact-x"), control_lease_number=lease)
                 else:
                     serve("artifact-x", "artifact-x", "new")
                 if cause == "abort":
                     return web.json_response({"choices": [{"message": {"content": ""}, "finish_reason": "abort"}]})
-            if engine == "old" or after == "refused":
+            if engine == "new" and after == "failed_again" and initial_request and cause == "abort":
+                return web.json_response({"choices": [{"message": {"content": ""}, "finish_reason": "abort"}]})
+            if engine == "old" or (after in ("refused", "failed_again") and initial_request):
                 return web.json_response({"error": {"message": "the engine does not serve this model"}}, status=421)
             if payload.get("stream") is True:
                 return web.Response(
@@ -429,109 +467,64 @@ def retried_request(
         app.router.add_post("/v1/chat/completions", chat_completions)
         return app
 
-    async def run() -> tuple[int, dict[str, str], bytes]:
+    async def run():
+        nonlocal initial_request
         async with TestServer(engine_app("old")) as old, TestServer(engine_app("new")) as new:
             urls.update(old=str(old.make_url("")).rstrip("/"), new=str(new.make_url("")).rstrip("/"))
             serve(ACTIVE, "artifact-a", "old")
             serve("artifact-x", "artifact-x", "old")
+            weights = {"artifact-x": 100}
             if selection == "split":
-                table.write_traffic_weights("math", {"artifact-x": 100}, control_lease_number=lease)
-            # No runtime: each row's URL gets its own proxy handler, as for independently configured endpoints.
+                table.write_traffic_weights("math", weights, control_lease_number=lease)
             engines = DeploymentEngineClients(None, provider_key=None, timeout_seconds=30.0)
             app = build_inference_app(coordination, storage, engines, tokens=None)
-            route, model = RETRY_CALLS[selection][:2]
+            records = store.records
             async with TestClient(TestServer(app)) as client:
-                answer = await client.post(route, json={**chat(), "model": model, "stream": stream}, headers=HEADERS)
-                headers = {name.lower(): value for name, value in answer.headers.items()}
-                return answer.status, headers, await answer.read()
+                payload = {**chat(prompt), "model": model, "stream": stream}
+                response = await client.post(route, json=payload, headers=HEADERS)
+                body = await response.read()
+                assert calls == (expected_calls(first) if pinned_gone else expected_calls(first, retried))
+                stored = list(records.replay("math"))
+                if pinned_gone or after in ("refused", "failed_again"):
+                    if after == "failed_again" and cause == "abort":
+                        assert response.status == 409
+                    else:
+                        assert (response.status, response.headers.get("Retry-After")) == (503, "1")
+                    assert not stored and RECORD_HEADER not in response.headers
+                else:
+                    assert response.status == 200
+                    (record,) = stored
+                    assert response.headers[ARTIFACT_HEADER] == record.artifact_id == retried[1]
+                    if stream:
+                        assert record.agent_record_id.encode() in body and b"data: [DONE]" in body
+                    else:
+                        assert response.headers[RECORD_HEADER] == record.agent_record_id
+                    split = {"bucket": chat_bucket(chat(prompt)), "weights": weights}
+                    assert record.payload.get("metadata", {}).get("traffic") == (
+                        split if selection == "split" else None
+                    )
+                assert not table.read_traffic_weights("math")
+                initial_request = False
+                before = list(calls)
+                receipt = await post_chat(client, chat(prompt))
+                assert calls == before + expected_calls(("new", active))
+                reread = list(records.replay("math"))
+                assert len(reread) == len(stored) + 1 and reread[:-1] == stored
+                latest = reread[-1]
+                assert latest.agent_record_id == receipt[RECORD_HEADER]
+                assert latest.artifact_id == receipt[ARTIFACT_HEADER] == active
+                assert "traffic" not in latest.payload.get("metadata", {})
 
-    try:
-        status, headers, body = asyncio.run(run())
-        store = storage.open("math")
+    with TemporaryDirectory() as root:
+        storage = SQLiteScenarioStorage(Path(root) / "records")
+        coordination = memory_coordination()
+        table = coordination.served_models
         try:
-            records = list(store.records.replay("math"))
+            acquired = coordination.control_lease.acquire("control")
+            assert acquired is not None
+            lease = acquired.number
+            with closing(storage.open("math")) as store:
+                asyncio.run(run())
         finally:
-            store.close()
-    finally:
-        storage.close()
-        coordination.close()
-    return status, headers, body, calls, records
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("selection", "after"),
-    [
-        ("active", "moved"),
-        ("split", "moved"),
-        ("named", "moved"),
-        ("body_artifact", "moved"),
-        # Only ``active`` serves A: its retry needs no row named A, only a row that still serves A.
-        ("body_active", "reloaded"),
-    ],
-)
-@pytest.mark.parametrize(("cause", "stream"), [("refuse", False), ("refuse", True), ("abort", False)])
-def test_a_retry_reads_the_row_of_its_selection_again(tmp_path, selection, after, cause, stream) -> None:
-    status, headers, body, calls, records = retried_request(
-        tmp_path, selection=selection, stream=stream, cause=cause, after=after
-    )
-    first, retried = RETRY_CALLS[selection][2:]
-    assert status == 200
-    # The retry reaches the row's new load on the new engine: the body's model and the pin header both name it. A
-    # request for the active artifact reaches B. A request that selected its artifact keeps it, though B now serves
-    # on the same engine.
-    assert calls == expected_calls(first, retried)
-    [stored] = records
-    assert headers[ARTIFACT_HEADER] == stored.artifact_id == retried[1]
-    if stream:
-        assert stored.agent_record_id.encode() in body
-    else:
-        assert headers[RECORD_HEADER] == stored.agent_record_id
-    split = {"bucket": conversation_bucket("math", chat()), "weights": {"artifact-x": 100}}
-    assert stored.payload.get("metadata", {}).get("traffic") == (split if selection == "split" else None)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("selection", ["split", "named", "body_artifact", "body_active"])
-@pytest.mark.parametrize(("cause", "stream"), [("refuse", False), ("refuse", True), ("abort", False)])
-def test_a_retry_whose_artifact_stopped_serving_answers_503_instead_of_moving(
-    tmp_path, selection, cause, stream
-) -> None:
-    answer = retried_request(tmp_path, selection=selection, stream=stream, cause=cause, after="removed")
-    status, headers = answer[:2]
-    calls, records = answer[3:]
-    # The selected artifact has no row any more, and the active row now serves B: no call reaches B.
-    assert (status, headers.get("retry-after")) == (503, "1")
-    assert calls == expected_calls(RETRY_CALLS[selection][2])
-    assert records == []
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("stream", [False, True])
-def test_a_second_refusal_answers_503_without_a_record(tmp_path, stream) -> None:
-    answer = retried_request(tmp_path, selection="split", stream=stream, cause="refuse", after="refused")
-    status, headers = answer[:2]
-    calls, records = answer[3:]
-    first, retried = RETRY_CALLS["split"][2:]
-    assert (status, headers.get("retry-after")) == (503, "1")
-    assert calls == expected_calls(first, retried)
-    assert records == []
-
-
-@pytest.mark.unit
-def test_an_activation_keeps_the_split_and_a_deletion_removes_it(tmp_path) -> None:
-    value, _, _, newest, older = two_artifacts(tmp_path)
-    try:
-        weights = {newest["artifact_id"]: 10, older["artifact_id"]: 90}
-        value.serving.set_served("math", weights)
-        wait_for_serving(value)
-        # The newest artifact is served beside the active one, so it keeps its route and its weight.
-        value.serving.activate("math", newest["artifact_id"])
-        wait_for_serving(value)
-        table = value.coordination.served_models
-        assert table.read_traffic_weights("math") == weights
-        assert value.settings.scenario_settings("math")["served"] == {"weights": {newest["artifact_id"]: 100}}
-        value.lifecycle.delete_scenario("math")
-        assert table.read_traffic_weights("math") == {}
-    finally:
-        value.close()
+            storage.close()
+            coordination.close()

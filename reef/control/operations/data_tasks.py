@@ -58,8 +58,7 @@ def create_task_references(data: DataAccess, owner: str, body: Mapping[str, Any]
     tasks = body.get("tasks")
     if not body.keys() <= {"tasks", "metadata", "set_instances"} or not isinstance(tasks, list):
         raise ValueError(
-            "the body holds 'tasks', an array of {name, digest} objects, and optionally 'metadata' and"
-            " 'set_instances'"
+            "the body holds 'tasks', an array of {name, digest} objects, and optionally 'metadata' and 'set_instances'"
         )
     if not 1 <= len(tasks) <= MAX_TASKS_PER_UPLOAD:
         raise ValueError(f"a create by reference holds 1 to {MAX_TASKS_PER_UPLOAD} tasks")

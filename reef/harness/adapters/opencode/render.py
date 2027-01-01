@@ -451,8 +451,7 @@ def validate_merged_agents(config: Mapping[str, object]) -> dict[str, str]:
     elif all(mode == "subagent" or name in hidden for name, mode in agents.items()):
         # With no default_agent opencode starts a run with the first agent that is neither, and fails with none.
         raise RenderError(
-            "opencode harness tree leaves no agent that can start a run: every agent it keeps is a subagent or "
-            "hidden"
+            "opencode harness tree leaves no agent that can start a run: every agent it keeps is a subagent or hidden"
         )
     commands = config.get("command")
     for name, command in commands.items() if isinstance(commands, dict) else ():

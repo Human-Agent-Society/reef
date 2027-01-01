@@ -24,8 +24,6 @@ from typing import Any
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.git_lfs import GitLFSServer
-from tests.support.polling import became_true
 
 from reef.artifact import git_lfs_workspace
 from reef.artifact.artifact import (
@@ -57,6 +55,8 @@ from reef.artifact.repository import Repository
 from reef.core.plugins import PluginConfigError
 from reef.core.snapshot import SnapshotRef
 from reef.storage import durable_files
+from tests.support.git_lfs import GitLFSServer
+from tests.support.polling import became_true
 
 
 def link_model_files(snapshot: Path, directory: Path) -> None:
@@ -4384,6 +4384,7 @@ def test_scenario_cleanup_honors_a_second_services_checkout(tmp_path, fake_git_l
 @given(replacements=st.integers(1, 5))
 def test_forget_marks_the_current_checkout_when_trim_replaces_the_open_marker(replacements):
     import fcntl
+
     from reef.artifact.git_lfs_cache import forget_checkout, pin_checkout
 
     with TemporaryDirectory() as root, pytest.MonkeyPatch.context() as patch:

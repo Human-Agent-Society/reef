@@ -34,7 +34,6 @@ from typing import Any
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from tests.support.harness_render import NATIVE_SEED_FILES, native_json, native_loop
 
 from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, RenderError
@@ -45,6 +44,7 @@ from reef.harness.sync import TOKEN_PLACEHOLDER, layer_install
 from reef.harness.tree.render import binding_leaves, render_tree
 from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.validate import validate_tree
+from tests.support.harness_render import NATIVE_SEED_FILES, native_json, native_loop
 
 OTHER_URL = "http://127.0.0.1:9/v1"
 BOUND_KEY = "k-contract-bound"

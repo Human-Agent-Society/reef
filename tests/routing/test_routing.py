@@ -16,7 +16,6 @@ from types import SimpleNamespace
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.routing.routing_fakes import preview_reply
 
 from reef.core.http.errors import translate_model_error
 from reef.inference.http import HttpInferenceHandler
@@ -30,6 +29,7 @@ from reef.routing.manifest import (
     check_policy_change,
 )
 from reef.routing.preview import checked_selection
+from tests.routing.routing_fakes import preview_reply
 
 ROUTER_HASH = "3" * 64
 
@@ -922,7 +922,7 @@ def test_native_domain_trace_cannot_override_the_manifest_or_selected_target(
         ("default", student, teacher, label, "default"),
     ):
         reply = native_domain_reply(scenario_id, name, target, domain)
-        reply["signal_confidences"] = {f"domain:{domain if name=='default' else name}": confidence}
+        reply["signal_confidences"] = {f"domain:{domain if name == 'default' else name}": confidence}
         decision = checked_selection(adapter, scenario, reply, [ROUTER_HASH])
         assert (decision.reason, decision.rule_name, decision.target.target_id) == (reason, name, target)
         assert decision.metadata()["policy_id"] == "static"

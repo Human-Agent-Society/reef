@@ -17,6 +17,15 @@ from pathlib import Path
 
 from hypothesis import given
 from hypothesis import strategies as st
+
+from reef.core.training_request import TrainingRequest
+from reef.harness.adapters import get_adapter
+from reef.harness.runs.model_binding import ModelBindings
+from reef.protocol.training.job_data import JobData
+from reef.protocol.training.requirements import MAX_REQUIRES, parse_requires
+from reef.train.harness_backend.methods.reefine import answer as reefine_answer
+from reef.train.harness_backend.methods.reefine import answer_formatting as reefine_formatting
+from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 from tests.support.trajectories import recorded_trajectory
 from tests.train.harness_backend.methods.reefine.support import (
     DESIGN,
@@ -35,15 +44,6 @@ from tests.train.harness_backend.methods.reefine.support import (
     skill,
     step_workspace,
 )
-
-from reef.core.training_request import TrainingRequest
-from reef.harness.adapters import get_adapter
-from reef.harness.runs.model_binding import ModelBindings
-from reef.protocol.training.job_data import JobData
-from reef.protocol.training.requirements import MAX_REQUIRES, parse_requires
-from reef.train.harness_backend.methods.reefine import answer as reefine_answer
-from reef.train.harness_backend.methods.reefine import answer_formatting as reefine_formatting
-from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 
 #: An extension pi's validation refuses: it writes to the session's stdout while it has a UI.
 PI_LAYOUT = get_adapter("pi").layout

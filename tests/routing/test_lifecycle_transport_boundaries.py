@@ -16,6 +16,10 @@ from pathlib import Path
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
+
+from reef.control.api.app import CONTROL_APPLICATION, create_app
+from reef.control.dispatcher import Dispatcher
+from reef.routing.lifecycle import LifecycleSettings
 from tests.routing.routing_fakes import (
     OPEN_DEADLINE,
     ROUTER_HASH,
@@ -26,10 +30,6 @@ from tests.routing.routing_fakes import (
     routing_headers,
     running_router,
 )
-
-from reef.control.api.app import CONTROL_APPLICATION, create_app
-from reef.control.dispatcher import Dispatcher
-from reef.routing.lifecycle import LifecycleSettings
 
 CHAT_PATH = "/v1/chat/completions"
 LARGE_PROMPT = "transport-large-response"

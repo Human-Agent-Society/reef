@@ -17,7 +17,6 @@ import pytest
 import yaml
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.routing.routing_fakes import DOMAIN_LABELS, FakeRuntime, write_domain_classifier
 
 from reef.config.parsing import normalize_service_config, service_config_from_mapping
 from reef.config.settings import ServiceSettings
@@ -25,6 +24,7 @@ from reef.routing.managed.deployment_controller import RoutingDeploymentControll
 from reef.routing.managed.renderer import ManagedRoutingRender, generate, render_external
 from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import RoutingSnapshot
+from tests.routing.routing_fakes import DOMAIN_LABELS, FakeRuntime, write_domain_classifier
 
 LABELS = {
     "io.reef.routing.deployment": "test-routing",
