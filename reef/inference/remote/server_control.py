@@ -3,7 +3,7 @@
 import asyncio
 import hmac
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 
 from aiohttp import web
 
@@ -34,8 +34,8 @@ async def control_call[T](group: EngineGroup, function: Callable[[], T], *, muta
             group.pins.quarantine()
         await wait_ended(task)
         # Retrieve a thread exception; the cancellation is the outcome of this call.
-        with suppress(Exception):
-            task.result()
+        if not task.cancelled():
+            task.exception()
         raise
 
 

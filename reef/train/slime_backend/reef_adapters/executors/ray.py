@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
-
 from reef.execution.executor.delegating import DelegatingExecutor
 from reef.execution.executor.ray import RayExecutor
+from reef.execution.lifecycle import release_after_failure
 
 
 class SlimeRayExecutor(DelegatingExecutor):
@@ -22,9 +21,8 @@ class SlimeRayExecutor(DelegatingExecutor):
         self._launcher = RayTrainGroup(**dict(self.config.options))
         try:
             self._launcher._allocate_gpus_for_actor(self._launcher._pg, self._launcher._num_gpus_per_actor)
-        except BaseException:
-            with suppress(Exception):
-                self._launcher.release()
+        except BaseException as failure:
+            release_after_failure(failure, self._launcher.release)
             raise
         self._rpc = RayExecutor.from_workers(self._launcher._actor_handlers)
         self._closed = False

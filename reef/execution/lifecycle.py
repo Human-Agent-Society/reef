@@ -2,6 +2,8 @@
 
 import math
 from abc import ABC, abstractmethod
+from collections.abc import Callable
+from contextlib import ExitStack
 
 
 class Execution(ABC):
@@ -37,3 +39,17 @@ def validate_wait_timeout(timeout_seconds: float | None) -> None:
         or timeout_seconds < 0
     ):
         raise ValueError("timeout_seconds must be finite and nonnegative, or None")
+
+
+def release_after_failure(failure: BaseException, *actions: Callable[[], object]) -> None:
+    """Run each release action in order, keeping the startup failure primary if cleanup also fails.
+
+    A worker or plugin can raise its own exception type while closing. ExitStack gives every remaining
+    action a chance, and the exception chain retains the cleanup failures for diagnosis.
+    """
+    try:
+        with ExitStack() as cleanup:
+            for action in reversed(actions):
+                cleanup.callback(action)
+    except Exception as error:
+        raise failure from error

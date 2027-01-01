@@ -13,9 +13,9 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
-from contextlib import suppress
 from typing import Any
 
+from reef.execution.lifecycle import release_after_failure
 from reef.inference.engines.process import retire_engines
 from reef.inference.engines.recovery import InferenceControl, InferenceEngineGroup
 
@@ -106,9 +106,8 @@ class EngineWorker(ABC):
         try:
             self.start_engines()
             self.control = InferenceControl(EngineSlots(self))
-        except BaseException:
-            with suppress(Exception):
-                self.shutdown()
+        except BaseException as failure:
+            release_after_failure(failure, self.shutdown)
             raise
 
     @abstractmethod

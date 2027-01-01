@@ -3,8 +3,8 @@
 # GSM8K stream through reef-eval. Setup (once): see README. State goes to $RUN_DIR.
 #
 # The stack is left running and a healthy one is reused, so a re-run continues
-# where the lab left off. `run.sh stop` stops the Reef that this script started and the two models. A
-# trained stack is bound to its scenario, so switching STREAM_NAME or RUN_DIR needs a restart.
+# where the lab left off. `run.sh stop` stops the Reef that this script started and the two models.
+# A new stream selects another scenario. Stop the stack before changing RUN_DIR.
 set -euo pipefail
 cd "$(dirname "$0")"
 

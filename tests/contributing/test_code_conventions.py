@@ -20,6 +20,10 @@ def policy(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 @pytest.mark.parametrize(
     ("source", "rule"),
     [
+        ("with suppress(Exception): pass", "broad-except"),
+        ("with contextlib.suppress(OSError, BaseException): pass", "broad-except"),
+        ("from contextlib import suppress as ignore\nwith ignore(Exception): pass", "broad-except"),
+        ("import contextlib as ctx\nwith ctx.suppress(Exception): pass", "broad-except"),
         ("_limit = 1", "underscore-name"),
         ("def _load(): ...", "underscore-name"),
         ("class _Store:\n    '''A store.'''", "underscore-name"),
@@ -68,6 +72,7 @@ def test_a_break_of_a_convention_is_found(policy: ModuleType, source: str, rule:
         "try:\n    run()\nexcept Exception as error:\n    if error.args:\n        raise\n    else:\n        raise RunError",
         "def investigate(): ...\ndelegate = aggregate = navigates = 1",
         "message = '# noqa'",
+        "with suppress(OSError, ValueError): pass",
         "gate_proj = 1",
     ],
 )

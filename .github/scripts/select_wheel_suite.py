@@ -91,19 +91,28 @@ class Selection:
             raise ValueError("a selection runs the full suite exactly when it gives a reason")
 
 
-def top_level_imports(source: str) -> set[str]:
+def top_level_imports(source: str, *, eager: bool = False) -> set[str]:
     """The top-level module of each absolute import in ``source``. Raises ``SyntaxError`` if it does not parse.
 
     An import is an import statement, a call of ``importlib.import_module`` or ``__import__``, under any name that
     ``source`` gives it, with a literal module name, or a literal class reference such as ``"package.module:Class"``,
-    which Reef's plugin loader imports."""
+    which Reef's plugin loader imports. With ``eager``, skip deferred function bodies but include class bodies,
+    function defaults and decorators, which run when their enclosing module loads."""
     tree = ast.parse(source)
     loaders = {"__import__", "import_module", "importlib.import_module"}
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module == "importlib":
             loaders.update(alias.asname for alias in node.names if alias.name == "import_module" and alias.asname)
     names = set()
-    for node in ast.walk(tree):
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        if eager and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            pending.append(node.args)
+            if not isinstance(node, ast.Lambda):
+                pending.extend(node.decorator_list)
+        else:
+            pending.extend(ast.iter_child_nodes(node))
         if isinstance(node, ast.Import):
             names.update(alias.name.partition(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
@@ -195,6 +204,7 @@ def python_change_reasons(
     """
     try:
         new_imports = top_level_imports(head_source) - top_level_imports(base_source)
+        new_imports |= top_level_imports(head_source, eager=True) - top_level_imports(base_source, eager=True)
         new_paths = literal_paths(head_source) - literal_paths(base_source)
         new_names = checkout_names(head_source, fragments) - checkout_names(base_source, fragments)
     except SyntaxError:
