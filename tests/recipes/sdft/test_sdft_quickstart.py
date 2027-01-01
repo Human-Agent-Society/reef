@@ -62,3 +62,29 @@ def test_the_quickstart_keeps_recipe_directories_and_gives_the_rounds_its_addres
     settings = service_config_from_mapping(load_deployment(QUICKSTART / "serve.yaml"))
     assert settings.recipe_sources is not None
     assert settings.recipe_api_url == "http://host.docker.internal:8900"
+
+
+@pytest.mark.unit
+def test_last_loss_follows_the_commit_cursor_and_keeps_a_loss_from_an_earlier_page(monkeypatch) -> None:
+    import runpy
+    from unittest.mock import Mock
+
+    import reef_client
+
+    client = Mock()
+    client.get.return_value = {"state": "ready"}
+    client.inference_with_record.return_value = ({"choices": [{"message": {"content": "ok"}}]}, "id")
+    monkeypatch.setattr(reef_client, "ReefClient", lambda *args, **kwargs: client)
+    monkeypatch.setenv("REEF_TOKEN", "test-token")
+    monkeypatch.setenv("SDFT_STEPS", "0")
+    last_loss = runpy.run_path(str(QUICKSTART / "client.py"))["last_loss"]
+    client.get.side_effect = [
+        {"commits": [{"metrics": {"train/loss": 1}}], "next_after_commit_number": 50},
+        {"commits": [{"metrics": {"train/loss": 0}}], "next_after_commit_number": 100},
+        {"commits": [{"metrics": None}], "next_after_commit_number": None},
+    ]
+    assert last_loss() == 0
+    assert [call.args[0].split("?")[-1] for call in client.get.call_args_list[-2:]] == [
+        "after_commit_number=50",
+        "after_commit_number=100",
+    ]

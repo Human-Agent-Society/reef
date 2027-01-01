@@ -52,7 +52,7 @@ TASK_CONFIG: dict[str, dict[str, Any]] = {
 PARENT_LIMITS = {
     "agent": ("timeout_sec",),
     "verifier": ("timeout_sec",),
-    "environment": ("cpus", "memory_mb", "storage_mb", "gpus"),
+    "environment": ("cpus", "memory_mb", "storage_mb", "memory", "storage", "gpus"),
 }
 
 

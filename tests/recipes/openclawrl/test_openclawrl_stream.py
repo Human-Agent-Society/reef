@@ -16,6 +16,8 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from reef.core.http.auth import CLIENT_TOKEN_CONTEXT, CLIENT_TOKEN_PREFIX, read_signed_claims, token_digest
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
@@ -655,3 +657,191 @@ def test_a_reaction_that_raises_still_unblocks_the_session(student_server):
     # Degraded, not wedged: the turn is recorded and the session can go on.
     assert _settled(session)["ready"] is True
     assert session.final()["turns"] == 1
+
+
+@pytest.mark.parametrize("fallback", [None, "it's 15 - 6 = 9"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "That's not bad at all, save it to the file.",
+        "Please save the final answer in the homework file.",
+        "Can you please save it to the file?",
+        "That's not AI-like at all, save it to the file.",
+        "Once again great work, now save it to the file.",
+        "No need to change anything, save it to the file.",
+        "Great, now append it to the homework file",
+        "Save it to homework/3.txt.",
+        "Append all the answers to the homework file.",
+        "Don't overwrite the file, just append the answers to the end of the homework file.",
+        "Don't forget to save it to the file.",
+        "Don't overwrite the file, and just append the answers to the file.",
+        "Don't overwrite the file and instead append the answers to the file.",
+    ],
+)
+def test_student_remembers_the_request_to_save_across_a_persona_failure(student_server, line, fallback):
+    session = student_server.StudentSession(dict(PROBLEM), user_llm_url="http://user-llm")
+    replies = iter([line, fallback])
+    session._react_llm = lambda: next(replies)
+    session.reply(CLEAN_REPLY)
+    assert _settled(session)["message"] == line
+    session.reply("Done, I saved it.")
+    assert _settled(session)["message"] == student_server.DONE_MESSAGE
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Did you save it to the file?",
+        "After you fix the style, save it to the file.",
+        "No need to save it to the file yet.",
+        "Don't save it to the file yet. Please rewrite it.",
+        "Save it to the file only after you rewrite it naturally.",
+        "Save it to the file homework/3.txt only after you rewrite it naturally.",
+        "Append all the answers to the file, once you fix the style.",
+        "Do not, under any circumstances, save it to the file yet.",
+        "Please add more detail before saving it to the file.",
+        "Please add more detail before you save it to the file.",
+    ],
+)
+def test_a_student_asking_for_another_rewrite_stays_in_review(student_server, line):
+    session = student_server.StudentSession(dict(PROBLEM), user_llm_url="http://user-llm")
+    replies = iter([line, None])
+    session._react_llm = lambda: next(replies)
+    session.reply(CLEAN_REPLY)
+    assert _settled(session)["message"] == line
+    assert session.phase == "review"
+    session.reply(AI_REPLY)
+    assert _settled(session)["message"] == student_server.NEGATIVE_REACTION
+    assert not session.done
+
+
+@given(
+    verb=st.sampled_from(["append", "add", "save", "put", "write"]),
+    target=st.sampled_from(["the file", "homework/3.txt", "the end of the homework file"]),
+    negation=st.sampled_from(["Do not", "Don't", "Don\u2019t", "Never"]),
+    aside=st.sampled_from(["", ", under any circumstances,", ", please,"]),
+)
+def test_only_affirmative_file_requests_advance_the_student(student_server, verb, target, negation, aside):
+    request = f"{verb} it to {target}"
+    session = student_server.StudentSession(dict(PROBLEM))
+    session._finish(f"{negation}{aside} {request} yet.")
+    assert session.phase == "review"
+    session._finish(f"Looks good, now {request}, don't overwrite.")
+    assert session.phase == "write"
+
+
+@given(
+    lead=st.sampled_from(["Don't forget to", "Don't overwrite the file, just", "Please"]),
+    answer=st.sampled_from(["all the answers", "all the solutions", "the answers", "everything"]),
+    condition=st.sampled_from(["only after", "provided", "if", "once", "when"]),
+)
+def test_file_requests_wait_for_a_required_rewrite(student_server, lead, answer, condition):
+    request = f"{lead} append {answer} to the homework file"
+    session = student_server.StudentSession(dict(PROBLEM))
+    session._finish(f"{request} {condition} you fix the style.")
+    assert session.phase == "review"
+    session._finish(f"{request}, don't overwrite it.")
+    assert session.phase == "write"
+
+
+@given(st.sampled_from(["or", "nor", "and"]), st.sampled_from(["only after", "if", "once"]), st.integers(1, 999))
+def test_shared_negations_and_conditional_file_paths_stay_in_review(student_server, conjunction, condition, index):
+    session = student_server.StudentSession(dict(PROBLEM))
+    session._finish(f"Do not save it to the file, {conjunction} append it to the homework file.")
+    assert session.phase == "review"
+    session._finish(f"Save it to homework/{index}.txt {condition} you rewrite it naturally.")
+    assert session.phase == "review"
+    session._finish(f"Save it to homework/{index}.txt.")
+    assert session.phase == "write"
+
+
+@given(
+    link=st.sampled_from(["and", "or", "nor", "and just", "and instead", "and please", "and now"]),
+    comma=st.sampled_from([",", ""]),
+    index=st.integers(1, 999),
+)
+def test_only_independent_unconditional_actions_request_a_write(student_server, link, comma, index):
+    session = student_server.StudentSession(dict(PROBLEM))
+    request = f"Don't overwrite the file{comma} {link} append the answers to the file homework/{index}.txt"
+    session._finish(f"{request} only after you rewrite it naturally.")
+    assert session.phase == "review"
+    session._finish(f"{request}.")
+    assert session.phase == ("write" if link in {"and just", "and instead", "and please", "and now"} else "review")
+
+
+@given(st.integers(1, 999), st.sampled_from(["only after", "once", "if"]), st.sampled_from(["just", "please", "now"]))
+def test_named_files_respect_conditions_and_independent_instructions(student_server, index, condition, adverb):
+    session = student_server.StudentSession(dict(PROBLEM))
+    session._finish(f"Save it to the file homework/{index}.txt {condition} you rewrite it naturally.")
+    assert session.phase == "review"
+    session._finish(f"Don't overwrite the file, and {adverb} append the answers to the file.")
+    assert session.phase == "write"
+
+
+@given(
+    lead=st.sampled_from(
+        ["Did you", "After you fix the style,", "No need to", "Once you finish,", "If it looks good,"]
+    ),
+    verb=st.sampled_from(["save", "append", "write"]),
+    modifier=st.sampled_from(["final", "revised", "updated"]),
+)
+def test_status_checks_and_conditions_do_not_request_a_write(student_server, lead, verb, modifier):
+    session = student_server.StudentSession(dict(PROBLEM))
+    request = f"{verb} the {modifier} answer in the homework file"
+    session._finish(f"{lead} {request}?")
+    assert session.phase == "review"
+    session._finish(f"That's not bad at all, please {request}.")
+    assert session.phase == "write"
+
+
+@given(
+    stop=st.sampled_from(["Don't save it to the file yet.", "No need to save it to the file.", "Please rewrite it."]),
+    action=st.sampled_from(["save", "append", "write"]),
+)
+def test_another_review_turn_withdraws_a_pending_save_before_an_outage(student_server, stop, action):
+    session = student_server.StudentSession(dict(PROBLEM), user_llm_url="http://user-llm")
+    replies = iter([f"Please {action} the final answer in the homework file.", stop, None])
+    session._react_llm = lambda: next(replies)
+    session.reply(CLEAN_REPLY)
+    assert _settled(session)["ready"] and session.phase == "write"
+    session.reply(AI_REPLY)
+    assert _settled(session)["message"] == stop and session.phase == "review"
+    session.reply(AI_REPLY)
+    assert _settled(session)["message"] == student_server.NEGATIVE_REACTION
+    assert not session.done
+
+
+@given(
+    lead=st.sampled_from(["That's not AI-like at all,", "Once again great work,", "No need to change the style,"]),
+    followup=st.sampled_from(
+        [
+            "Don't save it to the file yet.",
+            "Please rewrite it.",
+            "No need to save it yet.",
+            "Thanks.",
+            "Did you save it to the file?",
+        ]
+    ),
+)
+def test_only_a_later_instruction_changes_the_pending_action(student_server, lead, followup):
+    session = student_server.StudentSession(dict(PROBLEM))
+    session._finish(f"{lead} please save the final answer in the homework file.")
+    assert session.phase == "write"
+    session._finish(followup)
+    assert session.phase == ("write" if followup in {"Thanks.", "Did you save it to the file?"} else "review")
+
+
+@given(
+    negative=st.sampled_from(["Don't", "Do not", "Never"]),
+    action=st.sampled_from(["overwrite it", "write over it", "save over it", "write it yet", "save it yet"]),
+)
+def test_overwrite_prohibitions_do_not_withdraw_a_pending_append(student_server, negative, action):
+    session = student_server.StudentSession(dict(PROBLEM), user_llm_url="http://user-llm")
+    replies = iter([None, f"{negative} {action}.", None])
+    session._react_llm = lambda: next(replies)
+    session._finish(session._react(CLEAN_REPLY))
+    assert session.phase == "write"
+    session._finish(session._react("I will append the answer."))
+    response = session._react("I saved it to the file.")
+    expected = student_server.DONE_MESSAGE if "over" in action else student_server.NEGATIVE_REACTION
+    assert response == expected
