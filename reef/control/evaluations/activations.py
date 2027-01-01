@@ -188,6 +188,15 @@ class EvaluationActivations:
             if entry not in entries:
                 entries.append(entry)
 
+    def finish_marker(
+        self, scenario: str, request: ArtifactEvaluationRequest, evaluation_id: str
+    ) -> tuple[str, float | None] | None:
+        """Capture this end's marker before releasing the settlement lock, even on a repeated finish."""
+        artifact_id, component = request.evaluated_artifact()
+        with self.due_settles_lock:
+            entries = self.pending_activation_evaluations.get((scenario, component, artifact_id), [])
+            return next((entry for entry in reversed(entries) if entry[0] == evaluation_id), None)
+
     def ready_markers(self, current: Scenario) -> tuple[StoredEvaluation, ...]:
         """Under the scenario lock, defer markers whose scores an accepted rerun can still replace.
 
@@ -222,6 +231,40 @@ class EvaluationActivations:
                 "could not clear pending activation of evaluation %s in %s: %s", evaluation_id, scenario, exc
             )
 
+    def validate_markers(
+        self, current: Scenario, activation_key: tuple[str, str, str]
+    ) -> list[tuple[str, float | None]]:
+        """Under the scenario lock, keep only tracked markers still eligible for this artifact."""
+        pending = {(stored.evaluation_id, stored.finished_at) for stored in self.ready_markers(current)}
+        with self.due_settles_lock:
+            entries = self.pending_activation_evaluations.get(activation_key, [])
+            kept = [entry for entry in entries if entry in pending]
+            if kept:
+                self.pending_activation_evaluations[activation_key] = kept
+            else:
+                self.pending_activation_evaluations.pop(activation_key, None)
+                self.activation_commit_numbers.pop(activation_key, None)
+                self.due_activations.pop(activation_key, None)
+        return kept
+
+    def activate_finished(
+        self, scenario: str, request: ArtifactEvaluationRequest, marker: tuple[str, float | None]
+    ) -> None:
+        """Validate the exact end again after settlement, holding the lock through the serving change.
+
+        Even without an artifact commit number, a retry can have reopened the evaluation or journaled
+        its intent. Another eligible evaluation of this artifact can still activate on its own behalf.
+        """
+        artifact_id, component = request.evaluated_artifact()
+        try:
+            with self.access.locked(scenario) as current:
+                if marker in self.validate_markers(current, (scenario, component, artifact_id)):
+                    self.activate(scenario, request)
+        except (ReefError, SQLAlchemyError, OSError, RuntimeError, ValueError):
+            # A failed marker read leaves a finished evaluation that rollout settlement will skip.
+            self.reconcile_later(scenario)
+            raise
+
     def activate_due(
         self,
         activation_key: tuple[str, str, str],
@@ -247,17 +290,8 @@ class EvaluationActivations:
         validated = False
         try:
             with self.access.locked(scenario) as current:
-                pending = {(stored.evaluation_id, stored.finished_at) for stored in self.ready_markers(current)}
-                still_tracked = [entry for entry in tracked if entry in pending]
-                with self.due_settles_lock:
-                    current_entries = self.pending_activation_evaluations.get(activation_key, [])
-                    kept = [entry for entry in current_entries if entry in pending]
-                    if kept:
-                        self.pending_activation_evaluations[activation_key] = kept
-                    else:
-                        self.pending_activation_evaluations.pop(activation_key, None)
-                        self.activation_commit_numbers.pop(activation_key, None)
-                if not still_tracked:
+                kept = self.validate_markers(current, activation_key)
+                if not any(entry in kept for entry in tracked):
                     return
                 validated = True
                 self.activate(scenario, retry[0], tries=retry[1], order=retry[3])

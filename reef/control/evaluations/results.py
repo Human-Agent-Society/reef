@@ -457,7 +457,6 @@ class EvaluationResults:
         of the evaluation runs in its place. The settle asks ``read_results`` to run again at that time
         (``settle_after``). Queued again, it keeps its deferral count, which ``WorkQueue.retry`` resets, so that its
         next wait for capacity is longer."""
-        activates = False
         with self.access.locked(scenario) as current:
             evaluations = current.store.evaluations
             stored = evaluations.read(evaluation_id)
@@ -557,9 +556,11 @@ class EvaluationResults:
                 return
 
             # Commit under the same lock as the snapshot so a retry cannot invalidate these scores.
-            activates = self.end(current, evaluation_id, request, plan)
-        if activates:
-            self.activations.activate(scenario, request)
+            if not self.end(current, evaluation_id, request, plan):
+                return
+            marker = self.activations.finish_marker(scenario, request, evaluation_id)
+        if marker is not None:
+            self.activations.activate_finished(scenario, request, marker)
 
     def stop(
         self,
@@ -593,8 +594,9 @@ class EvaluationResults:
     ) -> bool:
         """Persist final scores or failure under the scenario lock. Return whether to activate after release.
 
-        A retry cannot change the rollouts between the read and the write. Activation can wait for a
-        commit that needs this lock, so the caller activates outside it.
+        A retry cannot change the rollouts between the read and the write. Release this lock before
+        attempting activation so a pending commit can proceed. The serving change has its own lock
+        scope, which must revalidate the marker in case a retry intervened.
         """
         activates = False
         commit_number: int | None = None

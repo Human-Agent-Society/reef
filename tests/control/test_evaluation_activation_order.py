@@ -300,7 +300,8 @@ def test_reconcile_chooses_newest_commit_independently_of_store_and_finish_order
 
 
 @pytest.mark.unit
-def test_a_valid_activation_does_not_retire_a_pending_rerun_of_the_same_artifact() -> None:
+@pytest.mark.parametrize("direct", [False, True])
+def test_a_valid_activation_does_not_retire_a_pending_rerun_of_the_same_artifact(direct: bool) -> None:
     evaluations = FakeEvaluations()
     current = FakeScenario("s", {("a", "weights"): 1}, {}, evaluations)
     target = ActivationScenario(current)
@@ -311,7 +312,14 @@ def test_a_valid_activation_does_not_retire_a_pending_rerun_of_the_same_artifact
     evaluations.pending[blocked.evaluation_id] = blocked
     evaluations.pending["sibling"] = FakePending("sibling", 2.0, request)
 
-    activations.reconcile_pending_activations()
+    if direct:
+        activations.remember_pending_activation("s", request, "interrupted", 1.0)
+        activations.remember_pending_activation("s", request, "sibling", 2.0)
+        activations.activate_finished("s", request, ("interrupted", 1.0))
+        assert not target.activated
+        activations.activate_finished("s", request, ("sibling", 2.0))
+    else:
+        activations.reconcile_pending_activations()
     assert target.activated == [("s", "a", "weights")]
     assert evaluations.pending == {"interrupted": blocked}
     assert set(activations.reconcile_at) == {"s"}
