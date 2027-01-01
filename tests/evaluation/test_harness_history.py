@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from reef.evaluation.harness.history import RUNS_FILE, DecisionRecord, History, RunRecord
+import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+
+from reef.evaluation.harness.history import RUNS_FILE, DecisionRecord, History, RunRecord, append_jsonl, read_jsonl
 from reef.evaluation.harness.scoring import FailureObservation
 from reef.harness.tree.tree import HarnessTree
 from reef.protocol.evaluation.scores import RolloutScore
@@ -84,3 +91,25 @@ def test_the_empty_tree_is_a_candidate(tmp_path: Path) -> None:
     history = History.open(tmp_path)
     record = history.add_candidate(HarnessTree({}), step=1, origin="seed")
     assert History(tmp_path).tree(record.tree) == HarnessTree({})
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.integers(1, 12), st.booleans())
+@example(1, False)
+@example(3, True)
+def test_a_short_append_cannot_join_the_next_history_record(prefix, raises):
+    write = os.write
+
+    def interrupted(fd, data):
+        amount = write(fd, data[:prefix])
+        if raises:
+            raise OSError("disk full")
+        return amount
+
+    with TemporaryDirectory() as root:
+        path = Path(root) / RUNS_FILE
+        append_jsonl(path, {"run": "before"})
+        with patch("os.write", interrupted), pytest.raises(OSError):
+            append_jsonl(path, {"run": "incomplete"})
+        append_jsonl(path, {"run": "after"})
+        assert read_jsonl(path) == [{"run": "before"}, {"run": "after"}]

@@ -19,6 +19,7 @@ from reef.core.evaluation.requests import rename_legacy_sandbox_key
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAUSES
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.samples.generator import TaskRollout
+from reef.storage.durable_files import append_line
 from reef.train.slime_backend.parameters import without_step_deadline
 from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError
 
@@ -565,9 +566,9 @@ def append_rollout_row(directory: Path, row: Mapping[str, Any]) -> None:
 
     The lock ends when the file closes, after the line is written, or when the process ends.
     """
-    with (directory / TASK_ROLLOUTS_FILE).open("a", encoding="utf-8") as results:
+    with (directory / TASK_ROLLOUTS_FILE).open("ab", buffering=0) as results:
         fcntl.flock(results, fcntl.LOCK_EX)
-        results.write(json.dumps(row) + "\n")
+        append_line(results.fileno(), json.dumps(row), sync=False)
 
 
 def read_task_rollout_results(directory: Path) -> tuple[TaskRolloutResult, ...]:
