@@ -456,11 +456,13 @@ class RemoteInferenceServer:
         try:
             return await asyncio.shield(relay_task)
         except asyncio.CancelledError:
-            try:
-                if not relay_task.done():
-                    await generation.disconnect(session, upstream_url)
-            finally:
-                await wait_ended(relay_task)
-                if not relay_task.cancelled():
-                    relay_task.exception()
+            # A second cancellation must not interrupt the bounded abort request.
+            if not relay_task.done():
+                abort = asyncio.create_task(generation.disconnect(session, upstream_url))
+                await wait_ended(abort)
+                if not abort.cancelled() and (error := abort.exception()) is not None:
+                    logger.warning("Could not abort the disconnected generation", exc_info=error)
+            await wait_ended(relay_task)
+            if not relay_task.cancelled():
+                relay_task.exception()
             raise

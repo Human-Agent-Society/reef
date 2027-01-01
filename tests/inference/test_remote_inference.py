@@ -2969,7 +2969,7 @@ async def forwarded(server: RemoteInferenceServer, *, hold: bool):
                 await session.close()
 
 
-def test_cancelled_pinned_forward_keeps_draining_and_preserves_binding(component, server, tmp_path):
+def test_cancelled_pinned_forward_keeps_draining_and_preserves_binding(component, server, tmp_path, monkeypatch):
     backend = pinned_service(component, server)[1]
     load_marker(backend, tmp_path, "A", "owner:6")
     backend.resume()
@@ -2977,11 +2977,25 @@ def test_cancelled_pinned_forward_keeps_draining_and_preserves_binding(component
     engine = component[3][-1].engines
 
     async def run():
+        entered, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def disconnect(generation, session, upstream_url):
+            generation.disconnected = True
+            entered.set()
+            await release.wait()
+            completed.set()
+
+        monkeypatch.setattr(PinnedGeneration, "disconnect", disconnect)
         async with forwarded(server, hold=True) as task:
             assert await asyncio.to_thread(engine.generation_started.wait, 5)
             assert len(pins.active) == 1
             task.cancel()
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(entered.wait(), 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.wait_for(completed.wait(), 5)
+            assert not task.done()
             assert len(pins.active) == 1 and not pins.uncertain
             engine.release_generation.set()
             with pytest.raises(asyncio.CancelledError):
