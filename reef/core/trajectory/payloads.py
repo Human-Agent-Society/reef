@@ -182,14 +182,34 @@ def provider_content(message: Any, provider: str, *, assistant: bool = False) ->
 
 def atif_tool_call(call_id: Any, name: Any, arguments: Any) -> dict[str, Any]:
     """The ATIF tool call of a provider call; a JSON-string ``arguments`` is parsed into an object."""
+    original = arguments
     if isinstance(arguments, str):
         try:
             arguments = arguments_value(arguments)
         except ValueError:
-            arguments = {"raw_arguments": arguments}
-    if not isinstance(arguments, Mapping):
-        arguments = {"raw_arguments": arguments}
-    return {"tool_call_id": str(call_id), "function_name": str(name), "arguments": dict(arguments)}
+            arguments = None
+    call = {"tool_call_id": str(call_id), "function_name": str(name)}
+    if isinstance(arguments, Mapping):
+        return {**call, "arguments": dict(arguments)}
+    # ATIF requires an object. Mark our wrapper so a real parameter named raw_arguments is never mistaken for it.
+    return {**call, "arguments": {"raw_arguments": original}, "extra": {"reef": {"wrapped_arguments": True}}}
+
+
+def wrapped_arguments(call: Mapping[str, Any]) -> bool:
+    """Whether the call's arguments are Reef's lossless wrapper, rather than the model's own object."""
+    extra = call.get("extra")
+    reef = extra.get("reef") if isinstance(extra, Mapping) else None
+    return isinstance(reef, Mapping) and reef.get("wrapped_arguments") is True
+
+
+def chat_arguments(call: Mapping[str, Any]) -> str:
+    """The argument string for a projected Chat tool call, including non-object provider values."""
+    if not wrapped_arguments(call):
+        return json.dumps(call["arguments"])
+    raw = call["arguments"].get("raw_arguments")
+    if raw is None or raw == "":
+        return "{}"
+    return raw if isinstance(raw, str) else json.dumps(raw)
 
 
 def arguments_value(text: str) -> JsonValue:
@@ -198,7 +218,7 @@ def arguments_value(text: str) -> JsonValue:
     escaped emoji."""
     try:
         value: JsonValue = json.loads(text)
-        json.dumps(value, ensure_ascii=False).encode()
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
     except RecursionError as error:
         raise ValueError("the tool arguments are nested too deep") from error
     return value
