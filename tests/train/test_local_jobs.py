@@ -351,7 +351,23 @@ def assert_used_submission(worker, job):
 @pytest.mark.integration
 @pytest.mark.skipif(os.name == "nt", reason="requires POSIX fcntl.flock")
 @pytest.mark.parametrize("ending", ["finish", "release", "crash", "cancel", "close"])
-def test_a_contender_can_only_publish_after_the_lock_owner_leaves_an_unfinished_job(tmp_path, make_component, ending):
+def test_a_contender_can_only_publish_after_the_lock_owner_leaves_an_unfinished_job(
+    tmp_path, make_component, ending, monkeypatch
+):
+    import fcntl
+
+    contended = threading.Event()
+    flock = fcntl.flock
+
+    def observe(descriptor, operation):
+        try:
+            return flock(descriptor, operation)
+        except BlockingIOError:
+            if operation & fcntl.LOCK_NB:
+                contended.set()
+            raise
+
+    monkeypatch.setattr(fcntl, "flock", observe)
     first = make_component(tmp_path)
     job = training_job("a")
     first.submit(on_host(job, tmp_path / "first", tasks=0))
@@ -366,7 +382,8 @@ def test_a_contender_can_only_publish_after_the_lock_owner_leaves_an_unfinished_
         contender.submit(adopted)
         contender.submit(training_job("b"))
         wait_until(lambda: "a" in contender.active_jobs)
-        assert not contender.started.wait(0.2)
+        assert contended.wait(WAIT_SECONDS)
+        assert not contender.started.is_set()
         assert not contender.runs and read_json(directory / JOB_FILE) == before
         if ending == "close":
             closer = threading.Thread(target=contender.close)
@@ -608,3 +625,48 @@ def test_an_unstartable_job_yields_to_ready_work_without_losing_its_submission(
     assert not second.active_jobs and not second.queue and not second.adopted_submissions
     assert second.runs == ["b", "c", "a"]
     assert_used_submission(second, adopted)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX fcntl.flock")
+def test_restart_after_process_death_during_result_write_keeps_all_saved_steps(tmp_path, make_component):
+    script = """
+from pathlib import Path
+import sys
+import threading
+from reef.train import local_jobs
+from tests.support.local_jobs import GatedComponent, training_job
+
+root = Path(sys.argv[1])
+worker = GatedComponent(root, checkpoint_count=2)
+original = local_jobs.write_json
+def pause_result(path, value):
+    if path == worker.job_directory("a") / local_jobs.RESULT_FILE:
+        (root / "publishing").touch()
+        threading.Event().wait()
+    original(path, value)
+local_jobs.write_json = pause_result
+worker.start_jobs(resume_existing=False)
+worker.submit(training_job("a"))
+threading.Event().wait()
+"""
+    worker = subprocess.Popen([sys.executable, "-c", script, str(tmp_path)], cwd=Path(__file__).resolve().parents[2])
+    successor = make_component(tmp_path, checkpoint_count=2)
+    directory = successor.job_directory("a")
+    try:
+        wait_until(
+            lambda: (tmp_path / "publishing").exists() or worker.poll() is not None, timeout_seconds=WAIT_SECONDS
+        )
+        assert worker.poll() is None
+        assert not (directory / RESULT_FILE).exists()
+        saved = (directory / CHECKPOINTS_FILE).read_bytes()
+    finally:
+        worker.kill()
+        worker.wait(timeout=WAIT_SECONDS)
+    successor.start_jobs()
+    wait_ended(successor, "a")
+    successor.close()
+    assert successor.resumed_from == {"a": 2}
+    assert successor.status("a").state == "finished"
+    assert [checkpoint.step for checkpoint in successor.status("a").checkpoints] == [1, 2]
+    assert (directory / CHECKPOINTS_FILE).read_bytes() == saved
