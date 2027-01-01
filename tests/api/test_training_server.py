@@ -115,14 +115,6 @@ def service_settings(**overrides) -> ServiceSettings:
     return ServiceSettings(**values)
 
 
-@pytest.fixture
-def stub_repository(monkeypatch):
-    """Build no Git LFS repository: every scenario's backend is a placeholder."""
-    monkeypatch.setattr(
-        GitLFSArtifactBackend, "from_config", lambda *args, **kwargs: InMemoryRepositoryBackend.factory()
-    )
-
-
 def build(tmp_path: Path, **overrides) -> Dispatcher:
     """``build_dispatcher`` of ``service_settings(**overrides)``, with its records under ``tmp_path``."""
     return build_dispatcher(service_settings(agent_record_dir=str(tmp_path / "agent-record"), **overrides), environ={})

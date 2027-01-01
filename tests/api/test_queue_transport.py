@@ -1210,7 +1210,7 @@ def test_oversized_claim_recovery_skips_only_oversized_item_after_requeue_at_bac
     asyncio.run(run())
 
 
-def test_read_logs_heartbeat_logs_and_idle_polls_skip_work_sequence_and_receipts(tmp_path, monkeypatch):
+def test_read_logs_heartbeat_logs_and_idle_polls_skip_work_sequence_and_receipts(tmp_path):
     import sqlalchemy
 
     from reef.core.http.data import utc_time
