@@ -305,30 +305,58 @@ class ServingWorker(QueueWorker):
 
     def take_next(self) -> WorkItem | None:
         """Claim queued ``SERVING_KIND`` work for prioritized scenarios before falling back to queue order."""
-        while True:
-            with self.priority_lock:
-                if not self.priority_scenarios:
-                    break
-                scenario = self.priority_scenarios.popleft()
-                self.priority_scenarios_set.discard(scenario)
-            queued = self.queue.items(
-                SERVING_QUEUE,
-                scenario=scenario,
-                kind=SERVING_KIND,
-                states=frozenset({"queued"}),
-                payload=False,
-            )
-            if not queued:
-                continue
-            item = self.queue.take(
-                SERVING_QUEUE,
-                self.worker_id,
-                [SERVING_KIND],
-                run_scope=self.run_scope,
-                item_ids=[entry.id for entry in queued],
-            )
-            if item is not None:
-                return item
+        attempted: set[str] = set()
+        deferred: list[str] = []
+        deferred_set: set[str] = set()
+        try:
+            while True:
+                with self.priority_lock:
+                    while self.priority_scenarios and self.priority_scenarios[0] in attempted:
+                        skipped = self.priority_scenarios.popleft()
+                        self.priority_scenarios_set.discard(skipped)
+                        if skipped not in deferred_set:
+                            deferred.append(skipped)
+                            deferred_set.add(skipped)
+                    if not self.priority_scenarios:
+                        break
+                    scenario = self.priority_scenarios.popleft()
+                    self.priority_scenarios_set.discard(scenario)
+                attempted.add(scenario)
+                queued = self.queue.items(
+                    SERVING_QUEUE,
+                    scenario=scenario,
+                    kind=SERVING_KIND,
+                    states=frozenset({"queued"}),
+                    payload=False,
+                )
+                if not queued:
+                    continue
+                item = self.queue.take(
+                    SERVING_QUEUE,
+                    self.worker_id,
+                    [SERVING_KIND],
+                    run_scope=self.run_scope,
+                    item_ids=[entry.id for entry in queued],
+                )
+                if item is not None:
+                    return item
+                still_queued = self.queue.items(
+                    SERVING_QUEUE,
+                    scenario=scenario,
+                    kind=SERVING_KIND,
+                    states=frozenset({"queued"}),
+                    payload=False,
+                )
+                if still_queued and scenario not in deferred_set:
+                    deferred.append(scenario)
+                    deferred_set.add(scenario)
+        finally:
+            if deferred:
+                with self.priority_lock:
+                    for scenario in reversed(deferred):
+                        if scenario not in self.priority_scenarios_set:
+                            self.priority_scenarios.appendleft(scenario)
+                            self.priority_scenarios_set.add(scenario)
         return super().take_next()
 
     def run_once(self) -> bool:

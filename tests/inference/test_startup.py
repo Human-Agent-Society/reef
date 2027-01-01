@@ -2351,3 +2351,49 @@ def test_serving_worker_prioritizes_requested_scenario_ahead_of_recovery_queue(
         restarted_worker.stop()
         initial_worker.stop()
         control.close()
+
+
+@pytest.mark.unit
+def test_serving_worker_preserves_priority_while_serial_key_blocks_claim(tmp_path) -> None:
+    """A prioritized scenario stays ahead of background queue order when its queued item is blocked by a running
+    predecessor sharing its serial key, and scenarios with no queued items are discarded."""
+    from reef.core.work.inference import serving_serial_key
+
+    runtime = PausedRuntime()
+    runtime.release.set()
+    live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
+    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    coordination = memory_coordination()
+    queue = coordination.work_queue
+    worker = ServingWorker(
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+    )
+    try:
+        queue.append(NewWork(SERVING_QUEUE, "s2-running", "s2", SERVING_KIND, {}, serial_key=serving_serial_key("s2")))
+        running_s2 = queue.take(SERVING_QUEUE, "other-worker", [SERVING_KIND])
+        assert running_s2 is not None and running_s2.id == "s2-running"
+
+        queue.append(NewWork(SERVING_QUEUE, "s0-queued", "s0", SERVING_KIND, {}, serial_key=serving_serial_key("s0")))
+        queue.append(NewWork(SERVING_QUEUE, "s1-queued", "s1", SERVING_KIND, {}, serial_key=serving_serial_key("s1")))
+        queue.append(NewWork(SERVING_QUEUE, "s2-queued", "s2", SERVING_KIND, {}, serial_key=serving_serial_key("s2")))
+
+        worker.prioritize_scenario("missing")
+        worker.prioritize_scenario("s2")
+
+        first = worker.take_next()
+        assert first is not None and first.scenario == "s0"
+        assert list(worker.priority_scenarios) == ["s2"]
+        assert "s2" in worker.priority_scenarios_set
+        assert "missing" not in worker.priority_scenarios_set
+
+        queue.finish(SERVING_QUEUE, running_s2.id, "other-worker", {}, claim=running_s2)
+
+        second = worker.take_next()
+        assert second is not None and second.scenario == "s2" and second.id == "s2-queued"
+        assert list(worker.priority_scenarios) == []
+        assert "s2" not in worker.priority_scenarios_set
+
+        third = worker.take_next()
+        assert third is not None and third.scenario == "s1"
+    finally:
+        worker.stop()
