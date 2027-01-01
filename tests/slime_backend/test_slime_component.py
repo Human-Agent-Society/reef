@@ -1662,7 +1662,7 @@ def test_an_unknown_producing_artifact_never_shifts_other_rows(known, index):
 )
 @example(prompt="q", reply="ab", reward=1.0)
 @example(prompt="q", reply="ab", reward=None)
-def test_sft_renders_recorded_and_uploaded_rows_with_identical_masks_and_provenance(prompt, reply, reward):
+def test_sft_renders_recorded_and_uploaded_rows_with_identical_masks_and_artifact_ids(prompt, reply, reward):
     steps = [{"step_id": 1, "source": "user", "message": prompt}, {"step_id": 2, "source": "agent", "message": reply}]
     row = {"schema_version": "ATIF-v1.7", "agent": {"name": "a"}, "steps": steps}
     tokens = [2, *(100 + ord(c) for c in prompt), 9, *(100 + ord(c) for c in reply)]
