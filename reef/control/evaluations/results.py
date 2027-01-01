@@ -61,6 +61,7 @@ from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import NewWork, WorkItem
 from reef.evaluation.service.worker import SERVE_POLL_S, SERVE_WAIT_S
 from reef.protocol.base import ReefError
+from reef.storage.scenario.automatic import AUTOMATIC_START_PREFIX
 from reef.storage.scenario.evaluations import EvaluationStore, KeyedEvaluationStore, StoredEvaluation
 
 logger = logging.getLogger(__name__)
@@ -80,7 +81,8 @@ class EvaluationResults:
     Service settings require a positive, finite interval.
     For a pending start with missing initial work, start_work_expired compares the evaluation's age
     with that interval. At or beyond the interval, recovery fails the evaluation because the queue
-    may have removed completed work. Below it, recovery appends the missing work.
+    may have removed completed work. Journaled automatic starts stay protected while active.
+    For these and for younger starts, recovery appends the missing work.
 
     The optional thread runs read_results until the stopped event is set. The due_settles map holds
     times of the queue (``WorkQueue.current_time``) by scenario and evaluation ID. Its lock, due_settles_lock, also guards
@@ -705,7 +707,14 @@ class EvaluationResults:
         """Publish the pending work under the scenario lock, or fail if the queue could have removed it."""
         work = NewWork(**json.loads(first_work_json))
         if self.reads.queue.read(work.queue, work.id) is None:
-            if self.start_work_expired(stored):
+            # The retention sweeper protects initial work while its automatic evaluation is active.
+            # A journaled start can therefore recover a failed append even after a long outage.
+            expired = self.start_work_expired(stored)
+            if expired and evaluations.start_ids([stored.evaluation_id]).get(stored.evaluation_id, "").startswith(
+                AUTOMATIC_START_PREFIX
+            ):
+                expired = False
+            if expired:
                 stored = evaluations.fail(
                     stored.evaluation_id, error=STOPPED_ERROR, finished_at=time.time(), stop_reason="service_stopped"
                 )

@@ -7,11 +7,14 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.artifact_evaluations import (
     AUTH,
     TOKEN,
@@ -222,9 +225,32 @@ def test_an_interrupted_automatic_start_keeps_supersession_until_an_operator_tak
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume: bool
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    exercise_interrupted_start(dispatcher, tmp_path, monkeypatch, resume=resume)
+
+
+@pytest.mark.integration
+@settings(deadline=None, max_examples=4)
+@given(terminal=st.booleans(), restarted=st.booleans())
+def test_unacknowledged_automatic_work_survives_the_retention_window(terminal, restarted):
+    with (
+        TemporaryDirectory() as folder,
+        dispatcher_for(Path(folder), live=served_weights_live(ArtifactRuntime())) as dispatcher,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        reason, replacement, pending = exercise_interrupted_start(
+            dispatcher, Path(folder), patch, resume=False, terminal=terminal, expired=True, restart=restarted
+        )
+        assert reason == "cancelled"
+        assert replacement == ("failed" if terminal else "queued")
+        assert pending is None
+
+
+def exercise_interrupted_start(
+    dispatcher, tmp_path, monkeypatch, *, resume, terminal=False, expired=False, restart=False
+):
     evaluations = assemble_evaluations(dispatcher)
 
-    async def run() -> None:
+    async def run():
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
             artifact_id = await created(client, tmp_path, "add")
             evaluations.configure(
@@ -263,7 +289,11 @@ def test_an_interrupted_automatic_start_keeps_supersession_until_an_operator_tak
             document = journal.state_document(second.key)
             assert document is not None
 
+            append = evaluations.queue.append
+
             def fail_append(work):
+                if terminal:
+                    append(work)
                 raise OSError("queue interrupted")
 
             with monkeypatch.context() as patch:
@@ -273,12 +303,32 @@ def test_an_interrupted_automatic_start_keeps_supersession_until_an_operator_tak
             [interrupted, still_running] = store.active()
             assert still_running.evaluation_id == older.evaluation_id
             assert journal.state_document(second.key) == document
-            evaluations.automatic.deliver(second)
-            assert store.read(older.evaluation_id).stop_reason == "cancelled"
+            if terminal:
+                store.fail(interrupted.evaluation_id, error="worker failed", finished_at=time.time())
+            reader = assemble_evaluations(dispatcher) if restart else evaluations
+            if expired:
+                reader.results.work_retention_seconds = 1e-9
+            if restart:
+                reader.results.fail_stopped()
+            reader.automatic.deliver(second)
+            outcome = (
+                store.read(older.evaluation_id).stop_reason,
+                store.read(interrupted.evaluation_id).state,
+                journal.state_document(second.key),
+            )
+            assert outcome[0] == "cancelled"
+            assert outcome[2] is None
+            if terminal:
+                assert not store.active()
+                assert store.read(interrupted.evaluation_id).error == "worker failed"
+                assert interrupted.evaluation_id not in reader.automatic.automatic_evaluations.get(
+                    ("s", "weights"), ()
+                )
+                return outcome
             [replayed] = store.active()
             assert replayed.evaluation_id == interrupted.evaluation_id
             assert journal.state_document(second.key) is None
-            assert replayed.evaluation_id in evaluations.automatic.automatic_evaluations["s", "weights"]
+            assert replayed.evaluation_id in reader.automatic.automatic_evaluations["s", "weights"]
             store.begin(replayed.evaluation_id)
             if resume:
                 evaluations.cancel("s", replayed.evaluation_id)
@@ -292,7 +342,9 @@ def test_an_interrupted_automatic_start_keeps_supersession_until_an_operator_tak
             assert previous.state == ("running" if resume else "failed")
             assert len(store.newest()) == 3
 
-    asyncio.run(run())
+            return outcome
+
+    return asyncio.run(run())
 
 
 def test_an_activation_that_waits_for_a_commit_is_tried_again_until_the_commit_is_done(

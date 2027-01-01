@@ -19,7 +19,7 @@ from reef.core.evaluation.requests import ArtifactEvaluationSettings
 from reef.core.work.evaluation import preparation_id
 from reef.core.work.inference import SERVING_QUEUE
 from reef.protocol.base import ReefError
-from reef.storage.scenario.automatic import PENDING_EVALUATIONS, NewArtifact
+from reef.storage.scenario.automatic import AUTOMATIC_START_PREFIX, PENDING_EVALUATIONS, NewArtifact
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import KeyedEvaluationStore, StoredEvaluation
 from reef.storage.scenario.observer import CommitObserver
@@ -28,7 +28,6 @@ logger = logging.getLogger(__name__)
 
 #: The wait before a new artifact whose scenario has not loaded its model yet is tried again, in seconds.
 MODEL_RETRY_SECONDS = 10.0
-AUTOMATIC_START_PREFIX = "reef-automatic:"
 RELEASED_AUTOMATIC = "released-automatic-evaluations"
 
 
@@ -172,7 +171,7 @@ class AutomaticEvaluations:
                 if isinstance(new, str):
                     # Only this scenario could have lost a commit notification. Its durable journal
                     # contains every outstanding publication in commit order, including earlier retries.
-                    if new not in unread:
+                    if new not in unread and self.access.registry.storage.journals_automatic_evaluations:
                         unread[new] = 0.0
                         retry_at = 0.0
                         due = [item for item in due if item.scenario != new]
@@ -265,13 +264,14 @@ class AutomaticEvaluations:
                 previous = evaluations.read_started(*start)
                 if previous is not None:
                     accepted, work = previous
-                    if accepted.state not in ("queued", "running"):
-                        return accepted
-                    if work is not None:
+                    # A lost queue acknowledgement can arrive after the replacement finished.
+                    # Skip work publication in that case, but still supersede the older evaluations.
+                    if accepted.state in ("queued", "running") and work is not None:
                         accepted = self.admission.results.publish_start(evaluations, accepted, work)
             if previous is None:
                 accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued", start=start)
-            self.admission.results.settle(new.scenario, accepted.evaluation_id)
+            if accepted.state in ("queued", "running"):
+                self.admission.results.settle(new.scenario, accepted.evaluation_id)
         if accepted is None:
             return None
         _, component = accepted.request.evaluated_artifact()
@@ -283,8 +283,9 @@ class AutomaticEvaluations:
                 released = current.store.states.open(RELEASED_AUTOMATIC)
                 if released.state_document(accepted.evaluation_id) is not None:
                     return accepted
-            with self.automatic_lock:
-                self.automatic_evaluations.setdefault(key, set()).add(accepted.evaluation_id)
+            if accepted.state in ("queued", "running"):
+                with self.automatic_lock:
+                    self.automatic_evaluations.setdefault(key, set()).add(accepted.evaluation_id)
         if settings.supersede_older:
             try:
                 self.supersede_older_automatic(new.scenario, accepted)
@@ -420,7 +421,7 @@ class AutomaticEvaluations:
                 for evaluation_id, start_id in store.start_ids(peers).items():
                     if start_id.startswith(AUTOMATIC_START_PREFIX):
                         recovered.add(evaluation_id)
-        active_tracked: set[str] = {accepted.evaluation_id}
+        active_tracked = {item.evaluation_id for item in active if item.evaluation_id == accepted.evaluation_id}
         to_cancel: list[str] = []
         for other in active:
             if other.evaluation_id == accepted.evaluation_id:

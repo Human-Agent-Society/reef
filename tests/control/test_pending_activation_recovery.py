@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubInferenceRuntime, served_weights_live
 from tests.support.trajectory_uploads import dispatcher_for
 
@@ -407,6 +408,10 @@ def test_startup_reconciliation_retries_a_failed_scenario_list(dispatcher_stack,
         dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
     )
     results = assemble_evaluations(dispatcher).results
+    dispatcher.lifecycle.create_scenario("s")
+    with dispatcher.lifecycle.access.locked("s") as current:
+        store = current.store.evaluations
+        store.create(evaluation_id="lost", owner="u", request=_request("a"), created_at=1.0, state="queued")
     listed = threading.Event()
     names = results.access.registry.directory.names
     attempts = []
@@ -423,6 +428,8 @@ def test_startup_reconciliation_retries_a_failed_scenario_list(dispatcher_stack,
     results.open()
     try:
         assert listed.wait(timeout=4)
+        wait_until(lambda: store.read("lost").state == "failed", timeout_seconds=4)
+        assert store.read("lost").stop_reason == "service_stopped"
         assert results.thread.is_alive()
     finally:
         results.close()
@@ -581,3 +588,19 @@ def test_scheduled_check_keeps_a_shared_hot_retry_when_one_evaluation_reopens(di
     activations.activate_due(key, retry)
     assert calls == ["candidate", "candidate"]
     assert not evaluations.pending_activations()
+
+
+def test_retryable_superseded_marker_cleanup_rearms_reconciliation(dispatcher_stack, tmp_path, monkeypatch):
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
+    )
+    dispatcher.lifecycle.create_scenario("s")
+    activations = assemble_evaluations(dispatcher).results.activations
+    with dispatcher.lifecycle.access.locked("s") as current:
+
+        def unavailable():
+            raise ServiceUnavailableError("read interrupted")
+
+        monkeypatch.setattr(current.store.evaluations, "pending_activations", unavailable)
+        activations.clear_older_pending_activations("s", "weights", 1.0)
+    assert set(activations.reconcile_at) == {"s"}

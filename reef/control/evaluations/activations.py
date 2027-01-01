@@ -480,6 +480,8 @@ class EvaluationActivations:
         except InternalError:
             raise
         except (ReefError, ScenarioNotFoundError, ValueError) as exc:
+            if isinstance(exc, ReefError) and exc.retryable:
+                self.reconcile_later(scenario)
             logger.warning("could not clear superseded pending activations of %s/%s: %s", scenario, component, exc)
 
     def reconcile_pending_activations(

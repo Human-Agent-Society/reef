@@ -7,6 +7,7 @@ from typing import Self
 
 from reef.storage.scenario.commits import CommitRecord
 
+AUTOMATIC_START_PREFIX = "reef-automatic:"
 PENDING_EVALUATIONS = "pending-automatic-evaluations"
 
 
@@ -42,7 +43,8 @@ class NewArtifact:
         revision = commit.snapshot.revision
         selected = commit.artifact_ids
         if selected is None:
-            raise ValueError(f"commit {commit.commit_number} made an artifact and names no artifact ID")
+            # A recovered local snapshot has no catalog artifact to evaluate.
+            return ()
         names = tuple(selected) if commit.component is None else (commit.component,)
         made = []
         for name in names:

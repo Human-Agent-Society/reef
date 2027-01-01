@@ -40,12 +40,7 @@ from typing import Literal, cast
 from reef.control.dispatcher_settings import DispatcherSettings
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason, template_work
 from reef.control.evaluations.admission import EvaluationAdmission
-from reef.control.evaluations.automatic import (
-    AUTOMATIC_START_PREFIX,
-    RELEASED_AUTOMATIC,
-    AutomaticEvaluations,
-    NewArtifacts,
-)
+from reef.control.evaluations.automatic import RELEASED_AUTOMATIC, AutomaticEvaluations, NewArtifacts
 from reef.control.evaluations.retries import RolloutAdmission, plan_rerun
 from reef.control.evaluations.scheduling import apply_admission
 from reef.control.scenario.scenario import Scenario
@@ -61,6 +56,7 @@ from reef.core.work.evaluation import DECIDED_STOP_BYPASS_METADATA, EVALUATIONS_
 from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import NewWork, WorkItem
 from reef.execution.sandbox.task_environment import package_capabilities
+from reef.storage.scenario.automatic import AUTOMATIC_START_PREFIX
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
     EvaluationStartConflictError,
@@ -377,9 +373,12 @@ class ArtifactEvaluations:
 
             # A replay of the automatic start must never reclaim a run taken over by an operator.
             # Keep the release across restarts, before making any of the operator's work runnable.
-            if start_store is not None and self.access.registry.storage.journals_automatic_evaluations:
+            if start_store is not None:
                 start_id = start_store.start_ids([evaluation_id]).get(evaluation_id, "")
-                if start_id.startswith(AUTOMATIC_START_PREFIX):
+                if (
+                    start_id.startswith(AUTOMATIC_START_PREFIX)
+                    and self.access.registry.storage.journals_automatic_evaluations
+                ):
                     current.store.states.open(RELEASED_AUTOMATIC).write_state_document(
                         key=evaluation_id, document="true"
                     )

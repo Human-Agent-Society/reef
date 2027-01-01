@@ -534,8 +534,8 @@ def test_publication_and_the_pending_evaluation_commit_and_roll_back_together(re
 
 @pytest.mark.integration
 @settings(deadline=None, max_examples=6)
-@given(commit_number=st.integers(1, 100), retries=st.integers(0, 3))
-def test_lazy_checkpoint_recovery_wakes_the_automatic_reader_once(commit_number, retries):
+@given(commit_number=st.integers(1, 100), retries=st.integers(0, 3), local=st.booleans())
+def test_lazy_checkpoint_recovery_wakes_the_automatic_reader_once(commit_number, retries, local):
     observer = NewArtifacts()
     with (
         TemporaryDirectory() as directory,
@@ -553,8 +553,14 @@ def test_lazy_checkpoint_recovery_wakes_the_automatic_reader_once(commit_number,
             high_water_offset=0,
         )
         with contextlib.closing(storage.open("s")) as session:
+            if local:
+                commit = replace(commit, selection=None)
             for _ in range(retries + 1):
                 assert session.recover(checkpoint=commit) == commit
+            if local:
+                assert observer.queue.empty()
+                assert not session.states.open(PENDING_EVALUATIONS).state_document_keys()
+                return
             new = observer.queue.get_nowait()
             assert new == NewArtifact("s", "a1", None, "rev", commit_number)
             assert observer.queue.empty()
@@ -768,3 +774,24 @@ def test_shutdown_waits_for_the_current_automatic_delivery_and_starts_no_more(id
     finally:
         evaluations.close()
     assert delivered == ["first", "restarted"]
+
+
+def test_recovery_notice_without_a_journal_cannot_drop_waiting_publications(monkeypatch):
+    from reef.control.evaluations.admission import ModelNotReadyError
+
+    registry = SimpleNamespace(storage=SimpleNamespace(journals_automatic_evaluations=False))
+    reader = AutomaticEvaluations(SimpleNamespace(access=SimpleNamespace(registry=registry)))
+    observer = NewArtifacts()
+    attempts = []
+
+    def deliver(new):
+        attempts.append(new.artifact_id)
+        if len(attempts) == 1:
+            raise ModelNotReadyError("model unavailable")
+
+    monkeypatch.setattr(reader, "deliver", deliver)
+    observer.queue.put(NewArtifact("s", "one", None, "rev"))
+    observer.reconcile_commits("s")
+    observer.queue.put(None)
+    reader.read_new_artifacts(observer)
+    assert attempts == ["one", "one"]
