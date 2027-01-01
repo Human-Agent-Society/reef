@@ -305,9 +305,29 @@ try:
     may_fail()
     {alias} = other
 finally:
+    {alias}: object
     with {alias}({error}):
         cleanup()
 with {alias}({error}):
     finish()
 """
     assert [finding.rule for finding in policy.inspect_source(source, "reef/example.py")] == ["broad-except"]
+
+
+@pytest.mark.unit
+@given(alias=st.sampled_from(["quiet", "ignore"]), nested=st.booleans())
+def test_only_reimports_at_the_cleanup_scope_survive_normal_completion(
+    policy: ModuleType, alias: str, nested: bool
+) -> None:
+    statement = f"from contextlib import suppress as {alias}"
+    cleanup = f'class Nested:\n        """An independent namespace."""\n        {statement}' if nested else statement
+    source = f"""{statement}
+try:
+    may_fail()
+    {alias} = other
+finally:
+    {cleanup}
+with {alias}(Exception):
+    finish()
+"""
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(not nested)

@@ -197,6 +197,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     functions: dict[str, list[set[str]]] = {}
     # A nested class or comprehension body sees the enclosing function or module.
     class_parents: list[set[str]] = []
+    cleanup_scopes: list[tuple[int, set[str]]] = []
 
     def enclosing(names: set[str]) -> set[str]:
         return class_parents[-1] if class_parents else names
@@ -250,11 +251,10 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     # An unhandled exception also runs finally, but cannot continue past it.
                     temporary = exceptional - names
                     names.update(temporary)
-                    cleanup_imports: set[str] = set()
-                    yield from scan(node.finalbody, names, cleanup_imports)
-                    if local_imports is not None:
-                        local_imports.update(cleanup_imports)
-                    names.difference_update(alias for alias in temporary if alias.split(".")[0] not in cleanup_imports)
+                    cleanup_scopes.append((len(class_parents), temporary))
+                    yield from scan(node.finalbody, names, local_imports)
+                    cleanup_scopes.pop()
+                    names.difference_update(temporary)
             elif isinstance(node, ast.Match):
                 yield from scan([node.subject], names, local_imports)
                 cases: list[list[ast.AST]] = [[case] for case in node.cases]
@@ -327,9 +327,16 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     if local_imports is not None:
                         local_imports.add(name)
                     if isinstance(node, ast.Import) and alias.name == "contextlib":
-                        names.add(f"{name}.suppress")
+                        binding = f"{name}.suppress"
                     elif isinstance(node, ast.ImportFrom) and node.module == "contextlib" and alias.name == "suppress":
-                        names.add(name)
+                        binding = name
+                    else:
+                        continue
+                    names.add(binding)
+                    # An explicit import in cleanup survives on normal continuation too.
+                    for depth, temporary in cleanup_scopes:
+                        if depth == len(class_parents):
+                            temporary.discard(binding)
             else:
                 if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
                     bind(names, node.id)
