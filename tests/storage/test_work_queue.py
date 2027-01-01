@@ -3007,16 +3007,22 @@ def test_invalid_error_types_do_not_release_a_claim_or_partially_cancel_a_batch(
 @settings(max_examples=12, deadline=None)
 @given(st.lists(st.sampled_from(("cancel", "give_back", "finish")), min_size=1, max_size=7))
 def test_training_stops_keep_only_unconfirmed_cancelled_attempts(history):
+    from reef.plugins import training_backend, work_queue
+
     with closing(SQLiteCoordinationDatabase(None)) as database:
         queue = SQLWorkQueue(database, lease_seconds=60)
         stops = queue.training_stops
+        assert isinstance(stops, work_queue.TrainingStops)
+        assert work_queue.TrainingAttempt is training_backend.TrainingAttempt
         kind = "training_job:external"
         queue.append(NewWork("jobs", "job", "s", kind, {}))
         active = []
         pending = []
         for action in history:
             item = queue.take("jobs", "worker", [kind], run_scope="scope")
-            active.append(stops.record(item))
+            dispatched = stops.record(item)
+            assert dispatched == work_queue.TrainingAttempt(item.id, item.created_sequence, item.attempt_count)
+            active.append(dispatched)
             if action == "give_back":
                 queue.give_back("jobs", "job", "worker", claim=item)
             else:

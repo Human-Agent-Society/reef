@@ -818,9 +818,14 @@ Cancellation ends the queue item immediately. It also makes the possible dispatc
 ``stop_attempt(attempt)``, even after queue retention. This call can race submission and repeat
 after success. Block any delayed submission, stop the attempt and release its resources before
 returning ``True``. Return ``False`` on uncertainty. Use a bounded backend timeout. Failures retry
-after one second, doubling to a minute. Check the worker health counters
-``training_stops_pending`` and ``training_stops_repeated`` before retiring a backend scope.
-Keep a compatible worker running until its pending stops reach zero.
+after one second, doubling to a minute. For a checkpoint refusal during training, the worker
+waits for the attempt to stop before collecting its records. Keep the ended attempt's records
+available to ``job_records`` after releasing its resources.
+
+The health counters ``training_stops_pending`` and ``training_stops_repeated`` exclude running
+jobs whose stop has yet to be requested. To retire a backend scope, first stop submitting new
+work to it. Finish or cancel every outstanding job while a compatible worker is still running.
+Then wait for ``training_stops_pending`` to reach zero before stopping the last compatible worker.
 
 The arguments and results:
 

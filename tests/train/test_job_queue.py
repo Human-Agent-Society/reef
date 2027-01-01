@@ -649,19 +649,30 @@ class RefuseSecondStep(ComponentChecks):
 class ExternalSteps(StepComponent, RecoverableTrainingComponent):
     """An external backend whose run and stop markers survive process replacement."""
 
+    provider_lock = threading.Lock()
+
     def __init__(self, root: Path) -> None:
         super().__init__(root / "jobs")
         self.marker = root / "running"
-        self.fence = root / "stopped"
+        self.latest = root / "latest"
         self.submitting = threading.Event()
         self.release = threading.Event()
         self.calls: list[TrainingAttempt] = []
         self.reply = True
 
+    def fence(self, attempt: TrainingAttempt) -> Path:
+        return self.marker.with_name(f"stopped-{attempt.job_id}-{attempt.created_sequence}-{attempt.attempt_count}")
+
     def submit_attempt(self, job: TrainingJob, attempt: TrainingAttempt) -> None:
         self.submitting.set()
         assert self.release.wait(WAIT_SECONDS)
-        if not self.fence.exists():
+        with self.provider_lock:
+            identity = (attempt.created_sequence, attempt.attempt_count)
+            if self.fence(attempt).exists():
+                return
+            if self.latest.exists() and identity < tuple(map(int, self.latest.read_text().split())):
+                return
+            self.latest.write_text(f"{attempt.created_sequence} {attempt.attempt_count}")
             self.marker.write_text(repr(attempt))
 
     def status(self, job_id: str) -> JobStatus:
@@ -671,8 +682,10 @@ class ExternalSteps(StepComponent, RecoverableTrainingComponent):
         self.calls.append(attempt)
         if not self.reply:
             return False
-        self.fence.write_text(repr(attempt))
-        self.marker.unlink(missing_ok=True)
+        with self.provider_lock:
+            self.fence(attempt).touch()
+            if self.marker.exists() and self.marker.read_text() == repr(attempt):
+                self.marker.unlink()
         return True
 
     def cancel(self, job_id: str) -> None:
@@ -702,13 +715,105 @@ def test_external_stop_precedes_delayed_submission(tmp_path):
     try:
         assert component.submitting.wait(WAIT_SECONDS)
         assert queue.cancel(JOBS_QUEUE, "j1", "cancelled").cancelled
-        wait_until(component.fence.exists)
+        wait_until(lambda: bool(component.calls) and component.fence(component.calls[0]).exists())
         wait_until(lambda: worker.health_snapshot()["training_stops_pending"] == 0)
     finally:
         component.release.set()
         worker.stop()
     assert len(component.calls) == 1
     assert not component.marker.exists()
+
+
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(st.booleans(), st.integers(1, 4), st.booleans())
+def test_a_new_external_attempt_survives_late_stops_of_its_predecessor(stop_first, repeats, recreate):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        submitted = job("j1")
+        first = TrainingAttempt("j1", 1, 1)
+        successor = TrainingAttempt("j1", 2, 1) if recreate else TrainingAttempt("j1", 1, 2)
+        original = ExternalSteps(root)
+        original.release.set()
+        original.submit_attempt(submitted, first)
+        if stop_first:
+            assert original.stop_attempt(first)
+        replacement = ExternalSteps(root)
+        replacement.release.set()
+        replacement.submit_attempt(submitted, successor)
+        original.submit_attempt(submitted, first)
+        assert replacement.marker.read_text() == repr(successor)
+        for _ in range(repeats):
+            assert original.stop_attempt(first)
+            original.submit_attempt(submitted, first)
+            assert replacement.marker.read_text() == repr(successor)
+        assert replacement.stop_attempt(successor)
+        assert not replacement.marker.exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("interruption", ["unconfirmed", "lost_reply", "cancel"])
+def test_refusal_reads_external_records_only_after_the_attempt_confirms_termination(
+    tmp_path, monkeypatch, interruption
+):
+    queue = memory_coordination(lease_seconds=30).work_queue
+    backends = registered_backends(tmp_path / "artifacts")
+    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+    component = ExternalSteps(tmp_path)
+    component.release.set()
+    worker = external_worker(tmp_path, component, queue, backends)
+    worker.checks = RefuseSecondStep()
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "weights.txt").write_text("step 2")
+    saved = SavedCheckpoint(2, str(checkpoint), str(checkpoint), {})
+    monkeypatch.setattr(component, "status", lambda job_id: JobStatus(job_id, "running", (saved,)))
+    records = tmp_path / "records"
+    records.mkdir()
+    (records / "reason.txt").write_text("refused")
+    reads = []
+    uploads = []
+    store = worker.store_content
+    locked = noted_row_locks(monkeypatch, queue)
+    stop = component.stop_attempt
+
+    def confirm_on_retry(attempt):
+        assert not locked
+        if not component.calls:
+            if interruption == "cancel":
+                assert queue.cancel(JOBS_QUEUE, "j1", "cancelled").cancelled
+            elif interruption == "lost_reply":
+                assert stop(attempt)
+                raise ConnectionError("lost reply")
+        component.reply = interruption != "unconfirmed" or bool(component.calls)
+        return stop(attempt)
+
+    def after_stop(job_id):
+        reads.append((job_id, component.marker.exists()))
+        return None if component.marker.exists() else records
+
+    def save(item, name, directory):
+        uploads.append(name)
+        store(item, name, directory)
+
+    monkeypatch.setattr(component, "stop_attempt", confirm_on_retry)
+    monkeypatch.setattr(component, "job_records", after_stop)
+    monkeypatch.setattr(worker, "store_content", save)
+    try:
+        assert worker.run_once()
+        item = queue.read(JOBS_QUEUE, "j1")
+        if interruption == "cancel":
+            assert item.cancelled and not reads and not uploads
+            worker.stop_worker.run_round()
+            assert worker.health_snapshot()["training_stops_pending"] == 0
+            return
+        assert item.state == "failed" and "refused checkpoint 2" in item.error
+        assert reads == [("j1", False)]
+        assert component.calls == [TrainingAttempt("j1", item.created_sequence, item.attempt_count)] * 2
+        [name] = uploads
+        assert (backends("s").contents.materialize(name) / "reason.txt").read_text() == "refused"
+    finally:
+        worker.stop()
 
 
 @pytest.mark.unit

@@ -85,6 +85,7 @@ from typing import cast
 from reef.artifact.artifact import ArtifactError
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ComponentChecks
+from reef.core.training_jobs import TrainingAttempt
 from reef.core.work.jobs import ArchiveCheckPayload, CheckResult, JobCheckPayload, JobResult, StoredCheckpoint
 from reef.core.work.queue import FINAL_STATES, WorkItem
 from reef.core.work.training import (
@@ -322,6 +323,35 @@ class TrainingJobWorker(QueueWorker):
                 self.releasing_runs.add(job_id)
         return resources
 
+    def stop_refused_attempt(
+        self,
+        item: WorkItem,
+        lease_lost: threading.Event,
+        component: RecoverableTrainingComponent,
+        attempt: TrainingAttempt,
+    ) -> None:
+        """Wait for external records to become final while this worker still owns the job.
+
+        The call may block or repeat, so take no queue lock across it. A concurrent cancellation
+        activates durable stop delivery and takes away our right to publish records.
+        """
+        delay = 1.0
+        while not self.stopped.is_set():
+            if lease_lost.is_set():
+                raise WorkLeaseLostError(f"job {item.id} is no longer held by {self.worker_id}")
+            self.check_job_claim(item, self.queue.read(JOBS_QUEUE, item.id))
+            try:
+                stopped = component.stop_attempt(attempt)
+            except (OSError, ReefError, RuntimeError):
+                logger.warning("will retry stopping refused training attempt %s", attempt, exc_info=True)
+            else:
+                if stopped is True:
+                    self.check_job_claim(item, self.queue.read(JOBS_QUEUE, item.id))
+                    return
+            self.stopped.wait(delay)
+            delay = min(60.0, delay * 2)
+        raise WorkerStoppedError
+
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
         """Run the job of ``item`` on the component, and store and record its checkpoints, by step.
 
@@ -377,12 +407,15 @@ class TrainingJobWorker(QueueWorker):
                         try:
                             self.checks.validate(job.scenario, job.component, artifact_dir)
                         except (ValueError, ReefError) as exc:
-                            with self.queue.locked_item(JOBS_QUEUE, item.id) as current:
-                                self.check_job_claim(item, current)
-                                if self.stop_worker is None:
+                            if self.stop_worker is None:
+                                with self.queue.locked_item(JOBS_QUEUE, item.id) as current:
+                                    self.check_job_claim(item, current)
                                     self.component.cancel(job.job_id)
+                            elif status.state == "running":
+                                self.stop_refused_attempt(item, lease_lost, self.stop_worker.component, attempt)
                             # A person reads the records of a refused job first.
-                            self.store_records(item, job)
+                            if status.state == "running":
+                                self.store_records(item, job)
                             raise ItemFailedError(
                                 f"the scenario's check refused checkpoint {checkpoint.step} of job {job.job_id}: {exc}"
                             ) from exc
