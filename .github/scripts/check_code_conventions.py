@@ -278,6 +278,26 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> tuple[set[s
     return overwritten, aliases
 
 
+def lexical_bindings(body: list[ast.stmt]) -> tuple[set[str], set[str]]:
+    """Collect bindings and global declarations without entering nested namespaces."""
+    bound: set[str] = set()
+    declared: set[str] = set()
+    pending: list[ast.AST] = list(body)
+    while pending:
+        part = pending.pop()
+        if isinstance(part, ast.Global):
+            declared.update(part.names)
+        elif isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(part.name)
+        elif isinstance(part, (ast.Import, ast.ImportFrom)):
+            bound.update(name for name, _ in suppression_imports(part))
+        elif isinstance(part, ast.Name) and isinstance(part.ctx, (ast.Store, ast.Del)):
+            bound.add(part.id)
+        elif not isinstance(part, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            pending.extend(ast.iter_child_nodes(part))
+    return bound - declared, declared
+
+
 def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call]:
     """Track possible contextlib aliases in execution order, deferring only function and generator bodies."""
     delayed: dict[ast.AST, set[str]] = {}
@@ -584,19 +604,24 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 body = outer | {f"@outer:{key}" for key in outer}
                 # An unbound entry can still fall back to globals after a conditional shadow.
                 body.update(f"@fallback:{part.id}" for part in ast.walk(node) if isinstance(part, ast.Name))
-                # Global declarations apply to the whole class, excluding nested scopes.
-                declared: set[str] = set()
-                pending_nodes: list[ast.AST] = list(node.body)
-                while pending_nodes:
-                    part = pending_nodes.pop()
-                    if isinstance(part, ast.Global):
-                        declared.update(part.names)
-                    elif not isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                        pending_nodes.extend(ast.iter_child_nodes(part))
+                _, declared = lexical_bindings(node.body)
+                # A class global bypasses a same-named local in the enclosing function.
+                # Keep the lexical environment for methods and the function continuation.
+                shadowed = declared & function_locals
+                for name in shadowed:
+                    for key in (name, f"{name}.suppress"):
+                        body.discard(key)
+                        if f"@module:{key}" in outer:
+                            body.add(key)
                 body.update(f"@fallback:{name}" for name in declared)
-                class_globals.append(declared)
+                class_globals.append(declared - shadowed)
                 yield from scan(node.body, body, None)
                 updated = enclosing(body)
+                for name in shadowed:
+                    for key in (name, f"{name}.suppress"):
+                        updated.discard(f"@module:{key}")
+                        if key in body:
+                            updated.add(f"@module:{key}")
                 class_globals.pop()
                 publish_outer(names, updated)
                 bind(names, node.name)
@@ -763,7 +788,12 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     continue
                 yield from scan(ast.iter_child_nodes(node), names, local_imports)
 
+    function_locals: set[str] = set()
     names = {name for name in inherited if "@" not in name}
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        function_locals, _ = lexical_bindings(scope.body)
+        function_locals.update(arg.arg for arg in ast.iter_child_nodes(scope.args) if isinstance(arg, ast.arg))
+        names.update({f"@module:{key}" for key in names if key.partition(".")[0] in function_locals})
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         # The enclosing scope has already evaluated the signature.
         for parameter in ast.iter_child_nodes(scope.args):

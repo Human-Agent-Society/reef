@@ -1101,3 +1101,24 @@ ignore{".suppress" if module else ""}(Exception)
 """
     findings = policy.inspect_source(source, "reef/example.py")
     assert [f.line for f in findings if f.rule == "broad-except"] == ([] if reset else [8])
+
+
+@pytest.mark.unit
+@given(local=st.booleans(), initial=st.booleans(), update=st.booleans())
+def test_class_globals_bypass_function_bindings(policy, local, initial, update):
+    alias = "from contextlib import suppress as ignore"
+    reset = "ignore = print"
+    source = f"""{alias if initial else reset}
+def run():
+    {alias if local else reset}
+    class Switch:
+        global ignore
+        ignore(Exception)
+        {alias if update else reset}
+        ignore(Exception)
+    ignore(Exception)
+run()
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    expected = [line for line, active in [(6, initial), (8, update), (9, local)] if active]
+    assert [f.line for f in findings if f.rule == "broad-except"] == expected
