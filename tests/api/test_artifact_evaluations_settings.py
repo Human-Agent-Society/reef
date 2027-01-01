@@ -564,8 +564,7 @@ def test_a_failed_waiting_activation_does_not_stop_the_results_reader(
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
     monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RETRY_SECONDS", 0.01)
     request = ArtifactEvaluationRequest("a1", "weights", harness={"name": "terminus-2"})
-    with results.due_settles_lock:
-        results.activations.due_activations[("s", "weights", "a1")] = (request, 1, 0.0, 1, None)
+    results.activations.retry_later("s", request, tries=1, order=1, commit_number=None)
     results.open()
     try:
         wait_until(lambda: bool(called) and not results.activations.due_activations)
