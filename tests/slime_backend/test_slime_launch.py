@@ -50,6 +50,8 @@ def test_relative_paths_in_the_slime_options_resolve_against_the_working_directo
             "save-hf": "${reef.checkpoints}/hf/{rollout_id}",
             "load": "~/megatron",
             "ref-load": "/models/ref",
+            "eval-config": "data/eval.yml",
+            "sglang-config": "data/engines.yml",
             "eval-prompt-data": ["aime", "data/aime.jsonl", "gsm8k", "/data/gsm8k.jsonl"],
             # A dotted reference and a value of another option stay as written.
             "custom-rm-path": "recipes.demo.reward:score",
@@ -60,6 +62,8 @@ def test_relative_paths_in_the_slime_options_resolve_against_the_working_directo
         f"--save-hf={tmp_path}/work/checkpoints/hf/{{rollout_id}}",
         f"--load={tmp_path}/home/megatron",
         "--ref-load=/models/ref",
+        f"--eval-config={tmp_path}/data/eval.yml",
+        f"--sglang-config={tmp_path}/data/engines.yml",
         "--eval-prompt-data",
         "aime",
         f"{tmp_path}/data/aime.jsonl",
