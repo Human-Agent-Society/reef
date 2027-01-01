@@ -601,3 +601,21 @@ except OSError:
     ignore(Exception)
 """
     assert [finding.line for finding in policy.inspect_source(source, "reef/example.py")] == [12]
+
+
+@pytest.mark.unit
+@given(exit_kind=st.sampled_from(["break", "continue", "pass", "for x in xs: break"]), reset=st.booleans())
+def test_a_loop_exit_in_finally_can_cancel_a_pending_exception(policy, exit_kind, reset):
+    source = f"""ignore = print
+for item in items:
+    try:
+        from contextlib import suppress as ignore
+        raise OSError
+    finally:
+        {exit_kind}
+else:
+    {"ignore = print" if reset else "pass"}
+ignore(Exception)
+"""
+    reaches = exit_kind == "break" or (exit_kind == "continue" and not reset)
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(reaches)

@@ -223,6 +223,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     class_parents: list[set[str]] = []
     cleanup_scopes: list[tuple[int, set[str]]] = []
     exception_scopes: list[tuple[int, set[str]]] = []
+    loop_exits: list[tuple[set[str], set[str]]] = []
 
     def enclosing(names: set[str]) -> set[str]:
         return class_parents[-1] if class_parents else names
@@ -416,8 +417,19 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 else:
                     yield from scan([node.iter], names, local_imports)
                     iteration = [node.target, *node.body]
+                loop_exits.append((set(), set()))
                 yield from alternatives([[], iteration], names, local_imports)
+                broken, continued = loop_exits.pop()
+                names.update(continued)
                 yield from scan(node.orelse, names, local_imports)
+                names.update(broken)
+            elif isinstance(node, (ast.Break, ast.Continue)) and loop_exits and cleanup_scopes:
+                # Leaving finally cancels a pending exception. Carry the bindings
+                # to the innermost loop exit, bypassing its else only for break.
+                broken, continued = loop_exits[-1]
+                (broken if isinstance(node, ast.Break) else continued).update(names)
+                names.clear()
+                break
             elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.AugAssign)):
                 # Python evaluates the right side before binding targets, unlike AST field order.
                 if node.value is not None:
