@@ -723,7 +723,8 @@ def test_a_request_fails_when_the_samples_of_its_accepted_job_are_unknown(
     write = RequestJobData.write
 
     def write_one(self: RequestJobData, asked: TrainingRequest) -> WrittenRequest:
-        return write(self, replace(asked, samples=("t1",), sources=()))
+        # Simulate a partial submission made before control bound requests to a listing.
+        return write(self, replace(asked, samples=("t1",), sources=(), selection_digest=None))
 
     checks = deployment.check_worker(dispatcher, training)
     checks.start()
@@ -749,6 +750,17 @@ def delete_samples(samples: SampleStore, tmp_path: Path) -> None:
         samples.data.delete(samples.owner, name)
 
 
+def delete_one_sample(samples: SampleStore, tmp_path: Path) -> None:
+    samples.data.delete(samples.owner, "t2")
+
+
+def replace_one_sample(samples: SampleStore, tmp_path: Path) -> None:
+    stored = samples.data.read(samples.owner, "t2")
+    samples.data.replace_trajectory(
+        samples.owner, "t2", {**stored.content, "steps": [{"step_id": 1, "message": "new"}]}
+    )
+
+
 def split_group(samples: SampleStore, tmp_path: Path) -> None:
     """``t1`` trains twice and ``t2`` once: the two become one comparison group."""
     samples.data.update(samples.owner, ["t1", "t2"], {"group_id": "g"})
@@ -766,6 +778,8 @@ def lose_task_files(samples: SampleStore, tmp_path: Path) -> None:
 
 #: What makes the queued request give no job data: the samples that it names, the change, and the words of its error.
 UNUSABLE = {
+    "one-deleted": (("t1", "t2"), delete_one_sample, "holds no samples ['t2']"),
+    "same-id-replaced": (("t1", "t2"), replace_one_sample, "selected samples changed after admission"),
     "no-sample-left": (("t1", "t2"), delete_samples, "uses no sample of the request any more: 't1', 't2'"),
     "repeats-of-a-group": (("t1", "t2"), split_group, "'t1' trains 2 times and 't2' 1 times"),
     "eval-task": (("task",), make_eval_task, "cannot train the samples ['task']"),
@@ -1352,3 +1366,24 @@ def test_a_failed_request_of_a_scenario_that_is_gone_starts_no_worker(
     dispatcher.lifecycle.local_workers.wake(old)
     with dispatcher.lifecycle.local_workers.lock:
         assert dispatcher.lifecycle.local_workers.workers == {}
+
+
+@pytest.mark.unit
+def test_admission_replay_keeps_the_original_members_and_identity(tmp_path: Path, deployment: Deployment) -> None:
+    dispatcher = deployment.open(HeldJobs(tmp_path / "checkpoints"), components=WITHOUT_TRAINING)
+    scenario = loaded(dispatcher)
+    samples = queue_named(scenario, tmp_path, ("t1", "t2"), "original")
+    original = scenario.training_requests.get("original")
+    assert original.payload["selection_digest"]
+    sets = [{"name": "set-t1", "repeat": 2}, {"name": "set-t2"}]
+    add_trajectories(samples, "math", "later", trajectory_sets=["set-t2"])
+    retry = ingest.file_request(scenario, "original", request_body("", sets=sets), samples)
+    assert retry == original
+    request = scenario.training_requests.queued()[0]
+    written = scenario.trainer.job_data.write(request)
+    assert written.sample_ids == ("t1", "t2")
+    assert written.directory.sample_count == 3
+    replace_one_sample(samples, tmp_path)
+    assert ingest.file_request(scenario, "original", request_body("", sets=sets), samples) == original
+    with pytest.raises(RequestDataError, match="changed after admission"):
+        scenario.trainer.job_data.write(request)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import batched
@@ -143,9 +145,9 @@ class RequestJobData:
     ``requests`` holds the requests that the scenario gave the trainer. ``written`` is what the trainer wrote last, or
     None.
 
-    A job trains one request: the samples that it names and the scenario still uses, each once in the order of the
-    store, or as often as the request asks. The trainer reserves the oldest request (``TrainerJobs.reserve_job``) and
-    writes its data at the submission (``write``). A request that gives no job data fails, so it does not hold the
+    A job trains one request with its admitted samples in store order and their requested repeats. A request
+    persisted before selection digests may train the samples it still holds. The trainer reserves the oldest
+    request (``TrainerJobs.reserve_job``) and writes its data at the submission (``write``). A request that gives no job data fails, so it does not hold the
     requests behind it (``RequestDataError``). The trainer's lock covers ``requests``. ``write`` runs without the lock,
     in the one cycle that the scenario runs at a time; ``written`` belongs to that cycle.
     Purpose: ``Trainer`` owns one as ``job_data``.
@@ -194,7 +196,8 @@ class RequestJobData:
         listed = self.samples.listed(request.samples)
         used = {entry.sample_id for entry in listed}
         unknown = sorted(set(request.samples) - used)
-        if all_stored and unknown:
+        # Keep the specific all-deleted error at dispatch, even for an exact selection.
+        if all_stored and unknown and (listed or request.selection_digest is None):
             raise RequestDataError(f"the scenario holds no samples {unknown}")
         if not listed:
             raise RequestDataError(
@@ -219,10 +222,23 @@ class RequestJobData:
             )
         return listed
 
-    def check_request(self, request: TrainingRequest) -> None:
-        """Raise ``RequestDataError`` unless this trainer can run ``request``: the scenario uses each sample that it
-        names, and this trainer trains them (``listed_samples``)."""
-        self.listed_samples(request, all_stored=True)
+    def selection_digest(self, request: TrainingRequest, listed: Sequence[ListedSample]) -> str:
+        """Bind the resolved training order, repeats and route without reading any sample content."""
+        store = self.samples.store
+        repeats = request.repeated_samples
+        rows = [(entry.sample_id, entry.identity, repeats.get(entry.sample_id, 1)) for entry in listed]
+        fields = [store.owner, store.scenario, self.samples.trainer, request.component, rows]
+        return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+    def check_request(self, request: TrainingRequest) -> TrainingRequest:
+        """Check the request and keep the identity of this listing with it for dispatch."""
+        listed = self.listed_samples(request, all_stored=True)
+        if not listed:
+            return request
+        digest = self.selection_digest(request, listed)
+        if request.selection_digest is not None and request.selection_digest != digest:
+            raise RequestDataError("the selected samples changed after admission, send a new request")
+        return replace(request, selection_digest=digest)
 
     # ------------------------------------------------------------ job data
 
@@ -251,12 +267,15 @@ class RequestJobData:
         whose files the task file store does not hold. Raise ``InternalError`` when a sample changed after its check
         (``RequestBatches.read_batch``), so the job trains only what was checked. An error of a store propagates.
         """
-        listed = self.listed_samples(request, all_stored=False)
+        # Older queue items only stored IDs, so they keep their previous subset policy.
+        listed = self.listed_samples(request, all_stored=request.selection_digest is not None)
+        batches = RequestBatches.of(self.samples, listed, request.repeated_samples)
+        if request.selection_digest is not None and self.selection_digest(request, listed) != request.selection_digest:
+            raise RequestDataError("the selected samples changed after admission, send a new request")
         identities = tuple(entry.identity for entry in listed)
         written = self.written
         if written is not None and (written.request, written.identities) == (request, identities):
             return written
-        batches = RequestBatches.of(self.samples, listed, request.repeated_samples)
         try:
             directory = self.job_directories.write_batches(self.data_id(request), batches)
             self.copy_task_files(directory)

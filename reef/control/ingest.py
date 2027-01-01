@@ -99,7 +99,7 @@ def file_request(
             refusal = training_request_refusal(request.text, request.requires)
             if refusal is not None:
                 raise ValueError(refusal)
-            check_request(trainers, request)
+            request = check_request(trainers, request)
             for request_trainer in trainers:
                 # Its job would meet another scenario's training (``TrainingSlot``): fail before it queues.
                 request_trainer.job_loop_required().check_training()
@@ -253,6 +253,7 @@ def replay_selection(
         sources=saved.sources,
         extra_positions=saved.extra_positions,
         component=saved.component,
+        selection_digest=saved.selection_digest,
     )
 
 
@@ -385,13 +386,12 @@ def task_sources(use: ItemUse, scenario: str) -> Iterator[TrainingSource]:
     yield from (TrainingSource("benchmark", key) for key in benchmarks)
 
 
-def check_request(trainers: Sequence[Trainer], request: TrainingRequest) -> None:
+def check_request(trainers: Sequence[Trainer], request: TrainingRequest) -> TrainingRequest:
     """Raise ``ValueError`` unless one of ``trainers`` can run ``request``, with the first trainer's reason."""
     reasons: list[str] = []
     for trainer in trainers:
         try:
-            trainer.check_request(request)
-            return
+            return trainer.check_request(request)
         except ValueError as exc:
             reasons.append(str(exc))
     raise ValueError(reasons[0])

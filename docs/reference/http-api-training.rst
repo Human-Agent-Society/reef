@@ -143,16 +143,18 @@ Each entry of ``requires`` has:
 **When a request fails.** A failed request does not run again. Its commit has ``skipped: "request failed"`` and
 ``error``, and the samples stay untrained. Reef cancels a job that the training service holds for it.
 
-**When the data changed before the job.** A request waits in the queue, and its samples can change meanwhile. A sample
-that was deleted or left the scenario is left out, and the job trains the others. The request fails with
-``RequestDataError`` in these cases, and ``error`` names the data and says what to do:
+**When the data changed before the job.** Control saves a fingerprint of the accepted sample listing
+with the resolved IDs, repeats and trainer. Admission reads no sample content. Before submitting a new job,
+control requires all selected samples in the original training order with their original content digests, splits
+and metadata. Adding unrelated members to a set cannot expand an accepted request. Replaying the same request
+ID and selectors retains the original selection.
 
-- No sample is left.
-- A sample became an ``eval`` task.
-- The trajectories of one comparison group have different repeats.
-- The task file store holds no files of a task.
+A missing or changed sample, incompatible group repeats or missing task files fail the request with
+``RequestDataError``. No partial job is submitted. The next request can then run. A sample change during a
+batch read interrupts the write and the next attempt checks the original selection again.
 
-The next request runs then.
+Older queue entries without a fingerprint retain their previous behavior. They use the current versions of
+the selected IDs that remain and fail if none remain. Upgrade every control before relying on exact selection.
 
 **When Reef cannot submit the job.** Control writes the data of a request to the store and submits its job to the
 training service. An error of the store or a lost connection does not fail the request at once. The request stays

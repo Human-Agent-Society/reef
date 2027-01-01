@@ -333,9 +333,9 @@ def test_a_resend_is_the_same_request_whether_it_names_the_component_or_not(tmp_
         for fields in ({}, {"component": "weights"}, {}):
             await train(client, agent_record_id="one", **fields)
         await train(client, 409, agent_record_id="one", component="harness")
-        # A request that an older Reef queued names no component, and its owner trains it.
+        # Older requests named no component and carried no selection digest. Their owner still trains them.
         requests = dispatcher.lifecycle.registry.get_or_create("s").training_requests
-        older = replace(request_of(requests.get("one")), id="older", component=None)
+        older = replace(request_of(requests.get("one")), id="older", component=None, selection_digest=None)
         requests.file(older)
         await train(client, agent_record_id="older", component="weights")
         await train(client, 409, agent_record_id="older", component="harness")

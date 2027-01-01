@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from itertools import batched
 from pathlib import Path
 from typing import Any
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.harbor_tasks import task_for
 from tests.support.samples import open_sample_store
 
@@ -78,7 +81,7 @@ def test_a_request_names_stored_samples_of_one_kind_that_the_trainer_can_train(t
         job_data.check_request(training_request("missing"))
     with pytest.raises(ValueError, match="names no samples"):
         job_data.check_request(training_request())
-    # A sample that left the scenario after the request was filed is left out of its job.
+    # A legacy request without a saved digest keeps its subset policy.
     assert job_data.write(training_request("upload", "gone")).sample_ids == ("upload",)
 
 
@@ -120,7 +123,8 @@ def test_a_large_request_lists_then_queues_then_writes_each_sample_once(
     # The request crosses a page boundary in the opposite order to the stored trajectories.
     request = training_request(*reversed(names))
     pages = [(MAX_QUERY_LIMIT, False), (1, False)]
-    job_data.check_request(request)
+    request = job_data.check_request(request)
+    assert request.selection_digest
     assert reads == pages, "the check reads the listing of the samples, one page at a time, without content"
     job_data.requests.refresh([request], None)
     assert job_data.next_request() == request
@@ -239,3 +243,44 @@ def test_a_request_trains_an_imported_train_task_and_no_eval_task(tmp_path: Path
     trajectories = RequestJobData(job_data.samples, RequestInputs(request_text=True))
     with pytest.raises(ValueError, match=r"\['task-a'\]: its requests take trajectories, not tasks"):
         trajectories.check_request(training_request("task-a"))
+
+
+@pytest.mark.unit
+@settings(max_examples=16, deadline=None)
+@given(
+    st.permutations(["a", "b", "c"]),
+    st.sampled_from(["a", "b", "c"]),
+    st.sampled_from(["delete", "group", "replace", "route"]),
+)
+def test_dispatch_rejects_drift_in_the_original_listing_without_writing_a_subset(order, changed, action):
+    data = request_job_data()
+    samples = data.samples.store
+    upload(samples, *order)
+    selected = data.check_request(training_request("a", "b", "c"))
+    assert selected.selection_digest
+    assert "selection_digest" not in request_parameter(selected)
+    recovered = TrainingRequest.from_json(selected.to_json(), request_id=selected.id)
+    assert recovered == selected
+    assert data.write(recovered).sample_ids == tuple(order)
+    if action == "delete":
+        samples.data.delete(samples.owner, changed)
+    elif action == "group":
+        samples.data.update(samples.owner, [changed], {"group_id": "new-group"})
+    elif action == "route":
+        recovered = replace(recovered, component="another")
+    else:
+        document = {**TRAJECTORY.trajectory, "steps": [{"step_id": 1, "message": "new"}]}
+        samples.data.replace_trajectory(samples.owner, changed, document)
+    with pytest.raises(RequestDataError):
+        data.write(recovered)
+    assert data.written.request == selected
+
+
+@pytest.mark.unit
+def test_only_a_stored_request_can_supply_its_selection_digest():
+    body = {"text": "train", "session": "s", "artifact_id": "a", "selection_digest": "0" * 64}
+    with pytest.raises(ValueError, match="select training data"):
+        TrainingRequest.from_command(body)
+    for invalid in (None, "not-a-digest", [], 0):
+        with pytest.raises(ValueError, match="selection_digest"):
+            TrainingRequest.from_json({**body, "samples": ["one"], "selection_digest": invalid})
