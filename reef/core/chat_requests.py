@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
@@ -317,7 +318,10 @@ def responses_chat_request(payload: Mapping[str, Any]) -> dict[str, Any]:
         # The hosted provider removes unsupported schema fields such as strict, even when the Responses
         # adapter has filled them by default.
         tools = HostedVLLMChatConfig().map_openai_params({"tools": converted.get("tools")}, {}, model, False)
-    except BadRequestError as error:
+    except (BadRequestError, AttributeError) as error:
+        # Imported JSONL bypasses serving validation. LiteLLM calls .get on input and
+        # tool items before validating that they are objects. Let ATIF use the native form.
+        logging.getLogger(__name__).warning("Could not convert the recorded Responses request to chat messages")
         raise ValueError("unsupported Responses request") from error
     return {"messages": converted["messages"], **tools}
 
@@ -336,7 +340,9 @@ def responses_reply(output: list[dict[str, Any]]) -> dict[str, Any]:
         messages = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=cast(ResponseInputParam, output), responses_api_request={}, replay_reasoning=True
         )
-    except BadRequestError as error:
+    except (BadRequestError, AttributeError) as error:
+        # The same SDK reader handles output items when they are replayed as history.
+        logging.getLogger(__name__).warning("Could not convert the recorded Responses reply to chat messages")
         raise ValueError("unsupported Responses reply") from error
     content: list[dict[str, Any]] = []
     reasoning: list[str] = []
