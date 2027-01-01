@@ -214,6 +214,7 @@ class ItemSets(ScenarioHolds):
         the uses of its items through the set. The caller holds ``HOLDS_LOCK`` and the locks of the scenarios."""
         after = self.effective_holds(connection, owner, before, collections)
         items, uses, item_sets = self.database.items_table, self.database.uses_table, self.database.item_sets_table
+        self.database.mark_sync(connection, owner, (name for name in before if before[name] != after[name]))
         for scenario in sorted(before):
             for kind, name, split in sorted(after[scenario] - before[scenario]):
                 # One statement writes the use of each member, in the order of the items.

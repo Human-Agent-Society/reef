@@ -21,14 +21,20 @@ from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.commit_sequence import CommitSequence
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.trainers.trainer import ComponentTrainer
-from reef.control.trainers.trainer_types import owns_record
+from reef.control.trainers.trainer_types import checkpoint_step, owns_record
 from reef.core.artifact_selection import ArtifactSelection, validate_component_name
 from reef.core.components import COMPONENTS_METADATA_KEY, RECORDS_COMPONENT, ComponentEntry, SnapshotComponents
 from reef.core.errors import CommitPendingError
 from reef.core.snapshot import SCENARIO_METADATA_KEY, SnapshotRef
 from reef.core.trainer_stores import TrainerStores
 from reef.protocol.base import ReefError
-from reef.storage.scenario.commits import CommitRecord, RecordProgress, active_record, scenario_metadata_for
+from reef.storage.scenario.commits import (
+    CommitHistoryError,
+    CommitRecord,
+    RecordProgress,
+    active_record,
+    scenario_metadata_for,
+)
 from reef.train.types.commits import PreparedCommit
 from reef.train.types.results import SavedArtifactPublication
 
@@ -237,6 +243,41 @@ class CommitArtifacts:
             }
         return status
 
+    def late_checkpoint_parent(self, component: str, job_id: str, step: int) -> str:
+        """A late checkpoint branches from the greatest already published lower step, or the job's original start.
+
+        Existing artifacts keep their recorded parent. Only the late branch needs to consult earlier commits.
+        """
+        records = self.commits.store.history()
+        first: int | None = None
+        previous: dict[int, CommitRecord] = {}
+        for index, record in enumerate(records):
+            if not record.trained_artifact or record.training_job_id != job_id or not self.owns(record, component):
+                continue
+            if first is None:
+                first = index
+            saved = checkpoint_step(record)
+            if saved < step:
+                previous[saved] = record
+        if previous:
+            parent = previous[max(previous)]
+            bound = parent.artifact_ids or self.commits.snapshot_queries.bound_artifact_ids(
+                parent.snapshot.revision, self.component_names(), self.commits.commit_number
+            )
+            artifact_id = bound.get(component)
+        elif first is not None:
+            # A prior job may have made this start. Its snapshot is no longer the active selection.
+            start = self.start_record(records[:first], component)
+            if start is not None and start.artifact_ids is not None:
+                artifact_id = start.artifact_ids.get(component)
+            else:
+                artifact_id = self.artifact_status(records[:first])[component]["training_start"]
+        else:
+            artifact_id = None
+        if artifact_id is None:
+            raise CommitHistoryError(f"cannot find training parent of late checkpoint {job_id}:{step}")
+        return artifact_id
+
     def was_active(self, artifact_id: str, component: str, commit_number: int, last: int | None = None) -> bool:
         """Whether ``artifact_id`` was the active artifact of ``component`` right after the commit ``commit_number`` or
         after a later one, as the commit history tells. ``last`` is the last commit that counts, None for each one of
@@ -386,6 +427,22 @@ class CommitArtifacts:
         artifact_ids[selected.component] = selected.artifact_id
         return repository.select(ArtifactSelection(artifact_ids))
 
+    def training_start_snapshot(self, start: str, component: str) -> SnapshotRef:
+        """Resolve a publication's parent, including an inactive artifact retained in memory.
+
+        Public projections expose only the creation and current selection without a durable store. The
+        component that published a checkpoint, sync or import can still use it as a training start.
+        """
+        if not self.commits.store.durable:
+            for record in self.commits.store.history():
+                if (
+                    record.made_artifact
+                    and self.owns(record, component)
+                    and (record.artifact_ids or {}).get(component) == start
+                ):
+                    return record.snapshot
+        return self.artifact_snapshot(start, component)[1]
+
     def with_training_starts(
         self, publication: SavedArtifactPublication, train_from: str | None
     ) -> SavedArtifactPublication:
@@ -402,7 +459,7 @@ class CommitArtifacts:
         if start is None:
             return publication
         # The start's own metadata names its starts; its files stay in the artifact store.
-        _, ref = self.artifact_snapshot(start, component)
+        ref = self.training_start_snapshot(start, component)
         metadata = self.commits.repository.snapshot_metadata(ref)
         if not self.binding.components.single:
             snapshot = Artifact(ref, None, metadata=metadata)

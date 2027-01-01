@@ -5,8 +5,9 @@ it, runs it and writes its result. ``WorkQueue`` is Reef's store of the queues, 
 (``storage.coordination_backend``); a deployment's service appends and reads items through it, and
 reads the number of open items of a queue in all scenarios (``WorkQueue.backlog``). Its part ``logs``
 (``WorkLogs``) keeps the log lines of the attempts, and its part ``maintenance`` (``WorkMaintenance``) returns expired
-work and deletes old final items. Implement a
-``QueueWorker`` to take the items of some kinds of one queue. Each payload, result and progress entry is a
+work and deletes old final items. A queue with ``training_stops`` (``TrainingStops``) records each
+``TrainingAttempt`` before dispatch and keeps its stop request until a worker confirms it.
+Implement a ``QueueWorker`` to take the items of some kinds of one queue. Each payload, result and progress entry is a
 ``Message``.
 
 The base classes of this kind: ``QueueWorker``.
@@ -17,6 +18,7 @@ from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.messages import Message
+from reef.core.training_jobs import TrainingAttempt
 from reef.core.training_request import TrainingRequest
 from reef.core.work.data import DATA_EXPORT_KIND, DATA_EXPORT_KIND_CONTRACT, DATA_QUEUE, DataExportRequest, ItemCount
 from reef.core.work.evaluation import (
@@ -46,6 +48,7 @@ from reef.execution.workers import (
 from reef.storage.coordination.store import instance_id
 from reef.storage.coordination.work_queue import (
     PrefixChanges,
+    TrainingStops,
     WorkBacklog,
     WorkConflictError,
     WorkLeaseLostError,
@@ -89,8 +92,10 @@ __all__ = [
     "ServiceWorker",
     "StartupReport",
     "TaskTemplateWorker",
+    "TrainingAttempt",
     "TrainingJob",
     "TrainingRequest",
+    "TrainingStops",
     "WorkBacklog",
     "WorkConflictError",
     "WorkItem",

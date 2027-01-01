@@ -1867,3 +1867,35 @@ def test_metadata_updates_enforce_expected_revisions(tmp_path: Path, monkeypatch
         ).status == 200
 
     served(dispatcher, check)
+
+
+def test_a_sync_repair_is_scoped_to_one_known_scenario_and_changes_no_item(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+
+    async def check(client: TestClient) -> None:
+        base = "/reef/namespaces/acme/data"
+        route = f"{base}/sync"
+        for scenario, owner in (("math", "acme"), ("other", "beta")):
+            response = await client.post("/reef/scenarios", headers=AUTH, json={"name": scenario, "owner": owner})
+            assert response.status == 201, await response.text()
+        await upload_trajectories(client, AUTH, "t", scenario="math", base=base)
+        store = dispatcher.data.require_store()
+        before = store.uses.page("acme", "math", kinds=["trajectory"])
+        initial = store.uses.sync_revisions([("acme", "math")])
+        assert (await client.post(route, json={"scenario": "math"})).status == 401
+        for body in ({}, {"scenario": "a/b"}, {"scenario": ["math"]}, {"scenario": "math", "extra": 1}):
+            assert (await client.post(route, headers=AUTH, json=body)).status == 400
+        for scenario in ("unknown", "other"):
+            response = await client.post(route, headers=AUTH, json={"scenario": scenario})
+            assert response.status == 404
+            assert "beta" not in await response.text()
+        assert store.uses.sync_revisions([("acme", "math")]) == initial
+        response = await client.post(route, headers=AUTH, json={"scenario": "math"})
+        assert response.status == 202, await response.text()
+        receipt = await response.json()
+        assert receipt["owner"] == "acme" and receipt["scenario"] == "math"
+        assert receipt["recorded"] and receipt["sync_id"]
+        assert store.uses.sync_revisions([("acme", "math")]) != initial
+        assert store.uses.page("acme", "math", kinds=["trajectory"]) == before
+
+    served(dispatcher, check)

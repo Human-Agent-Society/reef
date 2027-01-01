@@ -34,6 +34,7 @@ from typing import ClassVar, Literal
 
 FairGroup = Literal["scenario", "id_prefix"]
 
+from reef.core.training_jobs import TrainingAttempt
 from reef.core.work.queue import HELD_STATES, OPEN_STATES, WORK_STATES, NewWork, WorkItem, WorkLogLine
 from reef.protocol.base import JsonValue, ReefError, require_integer, require_text
 
@@ -50,6 +51,40 @@ class WorkLeaseLostError(ReefError):
 
 class WorkRefusedError(ReefError, ValueError):
     """The service that keeps the queue refused the content of a request, such as a message of another release."""
+
+
+class TrainingStops(ABC):
+    """Durable dispatch and stop delivery for external training attempts.
+
+    Values: possible dispatches and undelivered stops in this coordination store, scoped by job kind and run scope.
+
+    Purpose: the training worker registers under the job lease. Cancellation promotes the dispatches
+    to stops in its own transaction. A compatible worker claims each stop until confirmed.
+    """
+
+    @abstractmethod
+    def record(self, item: WorkItem) -> TrainingAttempt:
+        """Record possible dispatch only while the given attempt still holds the job."""
+
+    @abstractmethod
+    def request_stop(self, item: WorkItem) -> None:
+        """Make the recorded attempt's stop due under its current claim, preserving any earlier delivery."""
+
+    @abstractmethod
+    def pending(self, attempt: TrainingAttempt) -> bool:
+        """Whether a requested stop still awaits acknowledgement."""
+
+    @abstractmethod
+    def take(self, kind: str, scope: str) -> TrainingAttempt | None:
+        """Claim one due stop for a bounded interval, or return None."""
+
+    @abstractmethod
+    def acknowledge(self, kind: str, scope: str, attempt: TrainingAttempt) -> None:
+        """Forget only the confirmed stop. Repeated acknowledgement is harmless."""
+
+    @abstractmethod
+    def counts(self, kind: str, scope: str) -> tuple[int, int]:
+        """Count pending stops and the subset delivered more than once."""
 
 
 class WorkLogs(ABC):
@@ -204,6 +239,8 @@ class WorkQueue(ABC):
     When an operation accepts both ``claim`` and ``attempt``, both constraints apply. The queue checks them under
     the write lock. A missing item, invalid lease, or mismatch raises ``WorkLeaseLostError`` without mutation.
     """
+
+    training_stops: TrainingStops | None = None
 
     #: Store access failures that can also prevent cleanup after a queue operation failed.
     unavailable_errors: ClassVar[tuple[type[Exception], ...]] = (OSError,)
@@ -502,7 +539,20 @@ class WorkQueue(ABC):
         string.
 
         The queue reserves ``TAKE_RESERVED_METADATA`` for take. Setting one here raises ValueError.
+        Registering a record upload requires the current jobs claim, including its creation sequence.
         """
+
+    @abstractmethod
+    def retained_job_records(self, scenario: str, job_id: str) -> str | None:
+        """The name of the selected job records, None for explicit absence, or the legacy name for old history.
+
+        A worker's terminal finish or failure selects the records of its own attempt in the same transaction.
+        The selection stays until the scenario is deleted, even after the job expires.
+        """
+
+    @abstractmethod
+    def forget_job_records(self, scenario: str) -> None:
+        """Forget the selected job records of a deleted scenario after its jobs have been cancelled."""
 
     @abstractmethod
     def read(self, queue: str, item_id: str) -> WorkItem | None:

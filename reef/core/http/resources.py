@@ -187,7 +187,7 @@ def operations() -> Iterator[tuple[Route, str, str]]:
             yield Route("POST", ROOT + collection + "/" + action), name, action
         for action in (*WORKER_ACTIONS[1:], *PRODUCER_ACTIONS):
             yield Route("POST", ROOT + item + "/" + action), name, action
-    for action in ("retention", "requeue-expired"):
+    for action in ("retention", "requeue-expired", "job-records", "forget-job-records"):
         yield Route("POST", ROOT + "/maintenance/" + action), "maintenance", action
     for action in SERVING_ACTIONS:
         yield Route("POST", ROOT + "/serving/" + action), "serving", action

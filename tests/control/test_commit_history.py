@@ -27,8 +27,9 @@ from hypothesis import strategies as st
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory_recovery import recovered_trainer_states
 from reef.control.scenario.scenario import Scenario
-from reef.control.trainers.job_loop import JobLoopState
+from reef.control.trainers.job_loop import JobLoopState, RunningJob
 from reef.control.workers import training as training_workers
 from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import SavedCheckpoint
@@ -463,6 +464,45 @@ def checkpoint_commit(scenario: Scenario) -> TrainingCommit:
     wait_until(reported, message="the training worker did not report the job's checkpoint")
     assert results[0].artifact is not None
     return results[0]
+
+
+@pytest.mark.property
+@given(st.lists(st.integers(1, 1000), min_size=1, max_size=6, unique=True))
+@example([8])
+@example([8, 2, 6])
+def test_legacy_checkpoint_recovery_requires_matching_durable_events(steps):
+    state = JobLoopState("base", (RunningJob("one", "base", len(steps)),)).to_dict()
+
+    def checkpoint(index, step):
+        event = {"job_id": "one", "event": "checkpoint", "step": step}
+        return sample_record(
+            commit_number=index, checkpoint=True, training_job_id="one", metrics={"training_job": event}
+        )
+
+    records = [checkpoint(index, step) for index, step in enumerate(steps, 1)]
+    latest = replace(sample_record(commit_number=len(steps) + 2), algorithm_state=state)
+    original = json.dumps(state, sort_keys=True)
+    recovered = recovered_trainer_states([*records, latest], ["weights"], None)["weights"]
+    assert JobLoopState.from_dict(recovered.algorithm_state).jobs[0].checkpoint_steps == tuple(sorted(steps))
+    # Once recovered, a compacted log containing just the latest state suffices.
+    for current in (recovered.algorithm_state, JobLoopState("base", (RunningJob("one", "base"),)).to_dict()):
+        only = replace(latest, algorithm_state=current)
+        assert recovered_trainer_states([only], ["weights"], None)["weights"].algorithm_state == current
+
+    last = records[-1]
+    event = last.metrics["training_job"]
+    invalid = [
+        [replace(last, training_job_id="two")],
+        [replace(last, checkpoint=False)],
+        [last, checkpoint(len(steps) + 1, steps[0])],
+        [last, checkpoint(len(steps) + 1, max(steps) + 1)],
+    ]
+    for wrong in ({"job_id": "two"}, {"event": "submitted"}, {"step": True}):
+        invalid.append([replace(last, metrics={"training_job": {**event, **wrong}})])
+    for suffix in invalid:
+        with pytest.raises(CommitHistoryError, match="checkpoint"):
+            recovered_trainer_states([*records[:-1], *suffix, latest], ["weights"], None)
+        assert json.dumps(latest.algorithm_state, sort_keys=True) == original
 
 
 @pytest.mark.integration
