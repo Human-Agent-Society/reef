@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from sqlalchemy import Column, FromClause, Table, and_, exists, func, select
+from sqlalchemy import FromClause, Table, and_, exists, func, select
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -137,7 +137,7 @@ class ItemReads:
 
     def filtered(
         self, owner: str, item_filter: ItemFilter, after: int
-    ) -> tuple[FromClause, Column[int], list[ColumnElement[bool]]]:
+    ) -> tuple[FromClause, ColumnElement[int], list[ColumnElement[bool]]]:
         """The rows of the items of ``owner`` in ``item_filter`` with a sequence above ``after``: a FROM clause, its
         column of the item sequence, and the conditions on its rows. ``query``, ``count`` and ``last_sequence`` read
         these rows, so they keep the same items. The ID of a record item starts with the scenario that made it
@@ -171,7 +171,7 @@ class ItemReads:
             conditions.append(items.c.request_type == item_filter.request_type)
         if item_filter.scenario is None:
             source: FromClause = items
-            sequence = items.c.sequence
+            sequence: ColumnElement[int] = items.c.sequence
             if item_filter.origin is not None:
                 conditions.append(self.database.has_id_prefix(f"{item_filter.origin}/"))
         else:

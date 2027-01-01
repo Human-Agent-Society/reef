@@ -19,7 +19,6 @@ from typing import Any
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.chat_backend import MESSAGE, RESPONSES_BODY, ChatBackend
 
 from reef.core.chat_requests import BILLING_HEADER
 from reef.core.trajectory.atif import make_trajectory
@@ -29,6 +28,7 @@ from reef.inference.anthropic import anthropic_request
 from reef.inference.dialects import CHAT_COMPLETIONS_PATH, MESSAGES_PATH, RESPONSES_PATH, model_call
 from reef.inference.types import InferenceArtifact
 from reef.protocol.records import AgentRecord, RequestType
+from tests.support.chat_backend import MESSAGE, RESPONSES_BODY, ChatBackend
 
 TOOLS = {
     CHAT_COMPLETIONS_PATH: [

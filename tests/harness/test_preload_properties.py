@@ -17,7 +17,7 @@ from reef.core.errors import ScenarioCapacityFullError
 @given(st.lists(st.tuples(st.sampled_from(["loaded", "gone", "error"]), st.booleans()), max_size=10))
 @example([("gone", True), ("loaded", False), ("error", True), ("loaded", True)])
 def test_preload_retries_only_deferred_names_and_never_recreates_deleted_scenarios(
-    outcomes: list[tuple[str, bool]]
+    outcomes: list[tuple[str, bool]],
 ) -> None:
     lifecycle = DispatcherLifecycle(
         Mock(),

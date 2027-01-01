@@ -14,7 +14,6 @@ import pytest
 import yaml
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.harness_render import descriptor_data, write_descriptor
 
 from reef.core.model_metadata import ModelMetadata
 from reef.execution.sandbox.process import ProgramLaunchError
@@ -30,6 +29,7 @@ from reef.harness.runs.run import headless_argv
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.validate import validate_tree
+from tests.support.harness_render import descriptor_data, write_descriptor
 
 GOLDENS = Path(__file__).parent / "data" / "harness_goldens"
 

@@ -28,7 +28,6 @@ from unittest.mock import Mock
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.polling import wait_until
 
 from reef.execution.sandbox import relay as relay_module
 from reef.execution.sandbox import remote as remote_module
@@ -51,6 +50,7 @@ from reef.execution.sandbox.remote import (
     unpack,
 )
 from reef.harness.harbor import bridge_client
+from tests.support.polling import wait_until
 
 
 @pytest.mark.integration

@@ -21,7 +21,6 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
-from tests.support.records import memory_records
 
 from reef.core.errors import ScenarioDeletedError
 from reef.core.snapshot import SnapshotRef
@@ -38,6 +37,7 @@ from reef.storage.scenario.records import AppendResult, RecordConflictError
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStoreConflictError
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
+from tests.support.records import memory_records
 
 
 def record(record_id: str, *, scenario: str = "math") -> AgentRecord:

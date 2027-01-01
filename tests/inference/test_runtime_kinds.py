@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import pytest
-from tests.support.runtime_stubs import StubInferenceRuntime
 
 from reef.core.errors import RuntimeConfigError
 from reef.core.plugins import PluginConfigError
 from reef.inference.null import NullRuntimeFactory
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
+from tests.support.runtime_stubs import StubInferenceRuntime
 
 
 class ProxyFactory(RuntimeFactory):

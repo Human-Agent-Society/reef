@@ -20,7 +20,6 @@ from reef.harness.runs.trajectory import final_assistant_text, reader_for
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 
-
 names = st.from_regex(r"[a-z][a-z0-9]{1,12}", fullmatch=True)
 windows = st.integers(2048, 2_000_000)
 
@@ -210,7 +209,7 @@ def test_loader_refreshes_changed_declarations_on_disk_without_importing_the_mod
         path = Path(directory) / "example.py"
         path.write_text(source, encoding="utf-8")
         declaration = tool_from_source(path).declaration()
-        path.write_text(source + f"NAME = {name+'new'!r}\nDESCRIPTION = 'updated'\n")
+        path.write_text(source + f"NAME = {name + 'new'!r}\nDESCRIPTION = 'updated'\n")
         updated = tool_from_source(path).declaration()
         assert updated["function"]["name"] == name + "new"
         assert updated["function"]["description"] == "updated"

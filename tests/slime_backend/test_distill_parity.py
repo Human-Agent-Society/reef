@@ -23,11 +23,6 @@ from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
 
-from tests.support.distill_cpu import ROWS as _ROWS
-from tests.support.distill_cpu import FakeActor
-from tests.support.distill_cpu import student_and_teacher_rows as _rows
-from tests.support.reference_algorithms import distill
-
 from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithmSettings
 from reef.train.slime_backend.objectives.distill.objective import (
     chunked_token_divergence,
@@ -45,6 +40,10 @@ from reef.train.slime_backend.objectives.distill.teacher import (
     teacher_weights,
 )
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, native_topk_ids
+from tests.support.distill_cpu import ROWS as _ROWS
+from tests.support.distill_cpu import FakeActor
+from tests.support.distill_cpu import student_and_teacher_rows as _rows
+from tests.support.reference_algorithms import distill
 
 _DIVERGENCES = ("forward", "reverse", "jsd")
 

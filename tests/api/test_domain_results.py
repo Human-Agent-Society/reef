@@ -8,11 +8,11 @@ from urllib.parse import quote
 
 from aiohttp import ClientSession
 from aiohttp.test_utils import TestServer
-from tests.support.queue_transport import headers, queue_server
 
 from reef.core.work.evaluation import EvaluationRollout, RolloutResult
 from reef.core.work.jobs import CheckResult
 from reef.protocol.base import JsonValue
+from tests.support.queue_transport import headers, queue_server
 
 
 async def post_resource(

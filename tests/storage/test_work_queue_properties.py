@@ -2,7 +2,7 @@
 
 from contextlib import closing
 from dataclasses import replace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 from hypothesis import example, given, settings
@@ -70,24 +70,53 @@ def test_lease_renewal_never_shortens_a_claim_or_locks_the_change_counter(offset
 
 
 # Fixes: 8f68c686e
-@given(st.integers(1, 120), st.lists(st.booleans(), min_size=1, max_size=8))
-@example(30, [True, True, False])
-def test_transient_failures_shorten_only_the_next_renewal_wait(lease, failures):
-    """Drive the worker loop synchronously until loss of the current claim."""
+@settings(max_examples=20, deadline=None)
+@given(st.integers(1, 120), st.lists(st.booleans(), min_size=1, max_size=8), st.booleans())
+@example(30, [True, True, False], True)
+@example(60, [True, True, False], False)
+@example(6, [True, True, False], False)
+@example(6, [], True)
+def test_transient_failures_shorten_only_the_next_renewal_wait(lease, failures, cancel):
+    """Drive real renewals synchronously until the caller stops or control cancels the job."""
 
-    queue = Mock(lease_seconds=lease)
-    queue.extend_lease.side_effect = [
-        *(OSError() if failed else None for failed in failures),
-        WorkLeaseLostError("lost"),
-    ]
-    extender = LeaseExtender(queue, Mock(id="j", queue="jobs"), "worker")
-    with (
-        patch.object(extender.done, "wait", side_effect=[False] * (len(failures) + 1)) as wait,
-        patch("reef.storage.coordination.work_leases.logger"),
-    ):
-        extender.run()
-        assert [call.args[0] for call in wait.call_args_list] == [
-            lease / 3,
-            *(min(2.0, lease / 10) if failed else lease / 3 for failed in failures),
-        ]
-    assert extender.lease_lost.is_set()
+    with closing(SQLiteCoordinationDatabase(None)) as db:
+        queue = SQLWorkQueue(db, lease_seconds=lease)
+        queue.append(NewWork("jobs", "j", "math", "train", {}), now=0)
+        held = queue.take("jobs", "worker", ["train"], now=0)
+        extender = LeaseExtender(queue, held, "worker")
+        renew = queue.extend_lease
+        attempts = iter([*failures, False])
+
+        def interrupted(*args, **kwargs):
+            if next(attempts):
+                raise OSError("transient")
+            return renew(*args, **kwargs, now=lease / 2)
+
+        waits = []
+
+        def wait(seconds):
+            waits.append(seconds)
+            if len(waits) == len(failures) + 1:
+                if cancel:
+                    queue.cancel("jobs", "j", "stopped")
+                else:
+                    extender.stop()
+            if len(waits) > len(failures) + 1:
+                raise AssertionError("retried after lease loss")
+            return extender.done.is_set()
+
+        with (
+            patch.object(extender.done, "wait", side_effect=wait),
+            patch.object(queue, "extend_lease", side_effect=interrupted) as calls,
+            patch("reef.storage.coordination.work_leases.logger"),
+        ):
+            extender.run()
+        assert waits == [lease / 3, *(min(2.0, lease / 10) if failed else lease / 3 for failed in failures)]
+        assert calls.call_count == len(failures) + int(cancel)
+        assert extender.lease_lost.is_set() == cancel
+        item = queue.read("jobs", "j")
+        if cancel:
+            assert item.state == "failed" and item.worker_id is None
+        else:
+            expiry = lease if all(failures) else lease * 1.5
+            assert item == replace(held, lease_expires_at=expiry)

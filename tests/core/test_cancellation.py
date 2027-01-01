@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from tests.support.cancellation import cancel_twice
 
 from reef.core.cancellation import wait_ended
+from tests.support.cancellation import cancel_twice
 
 pytestmark = pytest.mark.unit
 

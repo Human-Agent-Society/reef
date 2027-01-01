@@ -24,7 +24,6 @@ from reef.harness.harbor.runner import adapter_agent_kwargs, tree_agent
 from reef.harness.harbor.uv_runtime import PYTHON_MINOR, python_pip_platform
 from reef.harness.runs.run import headless_argv
 
-
 machines = st.sampled_from([("x86_64", "x64"), ("amd64", "x64"), ("aarch64", "arm64"), ("arm64", "arm64")])
 names = st.from_regex("[a-z][a-z0-9]{1,10}", fullmatch=True)
 

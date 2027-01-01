@@ -10,9 +10,6 @@ from itertools import batched, product
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from tests.support.chat_templates import CharTemplate
-from tests.support.conversations import conversation
-from tests.support.trajectories import recorded_trajectory
 
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import rendered_job_data
@@ -24,6 +21,9 @@ from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 from reef.train.tinker_backend.preparation import prepare_tinker_job
+from tests.support.chat_templates import CharTemplate
+from tests.support.conversations import conversation
+from tests.support.trajectories import recorded_trajectory
 
 
 @pytest.mark.property
