@@ -14,17 +14,19 @@ Harbor tasks selects an environment by name, instead of naming a provider's pack
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
 from reef.core.values import strict_json_object
 from reef.core.work.images import PreparedImage, PreparedImageJson
 from reef.execution.sandbox.prepared_images import TaskImages
-from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
+from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS, deployment_owner
 
 #: Every Harbor task environment type Reef passes to Harbor: local Docker, and each cloud type in
 #: ``REMOTE_TASK_ENVIRONMENTS``.
@@ -51,6 +53,54 @@ HARBOR_MODAL_ENVIRONMENT = "reef.execution.sandbox.modal.trial:ModalTrialEnviron
 #: The variable of a training process that names the manifest of its tasks' prepared images
 #: (``task_images_from_environ``).
 TASK_IMAGES_VARIABLE = "REEF_TASK_IMAGES"
+
+
+@contextmanager
+def service_trial_sandboxes(provider: str, work_directory: Path) -> Iterator[None]:
+    """Own the configured trial sandboxes for the life of a service process.
+
+    Harbor trials and their child processes inherit one stable owner. A startup can sweep leftovers only
+    while it has exclusive use of the deployment directory. Overlapping replicas share the lock while
+    they serve, so a peer can neither reap live trials nor start trials during an earlier startup sweep.
+    """
+    if provider != "e2b":
+        yield
+        return
+
+    from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, flock
+
+    try:
+        import httpx
+        from e2b import SandboxException
+
+        from reef.execution.sandbox.e2b.trial import TRIAL_OWNER_ENV, reap_trial_sandboxes
+    except ImportError as error:
+        logging.getLogger(__name__).warning("Cannot check E2B trial sandboxes without the provider: %s", error)
+        yield
+        return
+
+    previous = os.environ.get(TRIAL_OWNER_ENV)
+    owner = (previous or "").strip() or deployment_owner(work_directory)
+    work_directory.mkdir(parents=True, exist_ok=True)
+    with (work_directory / ".trial-owner.lock").open("a") as lease:
+        try:
+            flock(lease, LOCK_EX | LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            try:
+                reap_trial_sandboxes(owner)
+            except (SandboxException, httpx.HTTPError, OSError, ValueError) as exc:
+                logging.getLogger(__name__).warning("Could not list E2B trial sandboxes for %s: %s", owner, exc)
+        flock(lease, LOCK_SH)
+        os.environ[TRIAL_OWNER_ENV] = owner
+        try:
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop(TRIAL_OWNER_ENV, None)
+            else:
+                os.environ[TRIAL_OWNER_ENV] = previous
 
 
 def checked_task_environment(environment: object, label: str = "the Harbor environment") -> str:
@@ -335,5 +385,6 @@ __all__ = [
     "environment_config",
     "package_needs_overlay",
     "package_source",
+    "service_trial_sandboxes",
     "task_images_from_environ",
 ]

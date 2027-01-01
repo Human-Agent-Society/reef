@@ -2,8 +2,10 @@
 
 import os
 import resource
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -144,3 +146,46 @@ def test_open_file_limit_never_decreases_or_changes_the_hard_limit(low, extra, i
         for _ in range(2):
             orchestrator.raise_open_file_limit()
             assert limits == (low if refusal else expected, high)
+
+
+@pytest.mark.unit
+@settings(max_examples=8, deadline=None)
+@given(explicit=st.booleans(), starts=st.integers(2, 5))
+@example(explicit=False, starts=2)
+def test_an_evaluation_service_only_reaps_trials_when_no_peer_is_running(explicit, starts):
+    from reef.execution.sandbox.e2b import trial
+
+    with TemporaryDirectory() as folder, patch.dict(os.environ), pytest.MonkeyPatch.context() as changes:
+        changes.setitem(sys.modules, "e2b", SimpleNamespace(SandboxException=RuntimeError))
+        if explicit:
+            changes.setenv(trial.TRIAL_OWNER_ENV, "selected")
+        else:
+            changes.delenv(trial.TRIAL_OWNER_ENV, raising=False)
+        overrides = {
+            "inference.upstream-url": "http://127.0.0.1:9",
+            "reef.host": "127.0.0.1",
+            "reef.port": "7810",
+            "sandbox.tasks.provider": "e2b",
+            "storage.artifact-work-dir": folder,
+        }
+        reaped, launched = [], []
+
+        def serve(app, **options):
+            owner = trial.trial_sandbox_metadata("env", "session").get(trial.TRIAL_OWNER_METADATA_KEY)
+            assert owner and reaped and reaped[-1] == owner
+            launched.append(owner)
+            if len(launched) == 1:
+                assert orchestrator.run_one_service(None, overrides, "evaluation") == 0
+                assert reaped == [owner]
+
+        changes.setattr(trial, "reap_trial_sandboxes", reaped.append)
+        changes.setattr(orchestrator, "raise_open_file_limit", lambda: None)
+        changes.setattr("reef.deploy.server.services.build_service_app", lambda name, settings: settings)
+        changes.setattr("aiohttp.web.run_app", serve)
+        for _ in range(starts):
+            assert orchestrator.run_one_service(None, overrides, "evaluation") == 0
+        assert len(launched) == starts + 1
+        assert reaped == [launched[0]] * starts
+        assert os.environ.get(trial.TRIAL_OWNER_ENV) == ("selected" if explicit else None)
+        if explicit:
+            assert launched[0] == "selected"

@@ -1267,7 +1267,7 @@ def test_only_default_docker_trials_get_an_init_process(
     paths = []
 
     async def start(self, force_build):
-        self._use_prebuilt = not force_build
+        monkeypatch.setattr(self, "_use_prebuilt", not force_build)
         paths.extend(self._docker_compose_paths)
 
     monkeypatch.setattr(DockerEnvironment, "start", start)
