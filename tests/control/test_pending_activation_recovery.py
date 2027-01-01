@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -13,11 +13,18 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from reef.control.api.app import assemble_evaluations
+from reef.control.evaluation_progress import rollout_work
 from reef.control.evaluations.activations import ACTIVATION_ATTEMPTS
 from reef.core.errors import CommitPendingError, ServiceUnavailableError
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
-from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, RETRY_WAIT_METADATA, rollout_item_id
+from reef.core.work.evaluation import (
+    EVALUATION_ROLLOUT_KIND,
+    EVALUATIONS_QUEUE,
+    RETRY_WAIT_METADATA,
+    EvaluationRollout,
+    rollout_item_id,
+)
 from reef.core.work.queue import NewWork
 from reef.evaluation.activation import EvaluatedActivation
 from reef.protocol.base import ReefError
@@ -99,6 +106,148 @@ def test_fail_stopped_reconciles_persisted_pending_activation(
     assert activated == [("s", "a1", "weights")]
     with dispatcher.lifecycle.access.locked("s") as current:
         assert current.store.evaluations.pending_activations() == ()
+
+
+def partly_scored_evaluation(dispatcher):
+    """One success passes the threshold while the other rollout is eligible for retry."""
+    dispatcher.lifecycle.create_scenario("s")
+    control = assemble_evaluations(dispatcher)
+    queue = control.queue
+    request = ArtifactEvaluationRequest("candidate", "weights", harness={"name": "terminus-2"}, task_names=("a", "b"))
+    with dispatcher.lifecycle.access.locked("s") as current:
+        current.set_activation_rule(EvaluatedActivation(0.75))
+        store = current.store.evaluations
+        store.create(evaluation_id="e", owner="s", request=request, created_at=1.0)
+    for index, name in enumerate(request.task_names):
+        rollout = EvaluationRollout(
+            "s",
+            "e",
+            "candidate",
+            "weights",
+            index,
+            name,
+            0,
+            PolicyModel("m"),
+            request.harness,
+            "docker",
+            {"weights": "candidate"},
+        )
+        queue.append(rollout_work(rollout))
+        item = queue.take(EVALUATIONS_QUEUE, "worker", [EVALUATION_ROLLOUT_KIND])
+        if index == 0:
+            queue.finish(EVALUATIONS_QUEUE, item.id, "worker", {"score": 1.0})
+        else:
+            queue.fail(EVALUATIONS_QUEUE, item.id, "worker", "lost", retryable=False)
+    return control, store
+
+
+@pytest.mark.integration
+@settings(max_examples=6, deadline=None)
+@given(commit=st.sampled_from((None, 2)), retry=st.sampled_from(("interrupted", "reopened", "refinished")))
+def test_a_retry_after_settlement_invalidates_the_first_activation(commit, retry):
+    with (
+        TemporaryDirectory() as folder,
+        dispatcher_for(Path(folder), live=served_weights_live(StubInferenceRuntime())) as dispatcher,
+        patch.object(dispatcher.serving, "activate") as activate,
+    ):
+        control, store = partly_scored_evaluation(dispatcher)
+        results = control.results
+        locked = results.access.locked
+        with locked("s") as current:
+            catalog = current.artifact_catalog
+        first = None
+        settling = threading.current_thread()
+
+        @contextmanager
+        def retry_on_release(scenario, **options):
+            nonlocal first
+            with locked(scenario, **options) as current:
+                yield current
+            if first is not None or threading.current_thread() is not settling:
+                return
+            # Run the operator's request just after the settlement releases its lock.
+            (first,) = store.pending_activations()
+            activate.assert_not_called()
+            if retry == "interrupted":
+                with patch.object(store, "reopen", side_effect=OSError("interrupted")), pytest.raises(OSError):
+                    control.run_again("s", "e", "retry")
+            else:
+                control.run_again("s", "e", "retry")
+                if retry == "refinished":
+                    # The replacement has its own marker, to be activated by its own settlement or replay.
+                    again = control.queue.take(EVALUATIONS_QUEUE, "worker", [EVALUATION_ROLLOUT_KIND])
+                    control.queue.finish(EVALUATIONS_QUEUE, again.id, "worker", {"score": 1.0})
+                    with locked("s") as current:
+                        assert results.end(current, "e", first.request, _result())
+
+        with (
+            patch.object(catalog, "artifact_commit_number", return_value=commit),
+            patch.object(results.access, "locked", retry_on_release),
+        ):
+            results.settle("s", "e")
+        assert first is not None
+        activate.assert_not_called()
+        assert not results.activations.due_activations
+        if retry == "refinished":
+            assert store.pending_activations()[0].finished_at != first.finished_at
+            results.activations.reconcile_pending_activations()
+        else:
+            if retry == "interrupted":
+                assert store.pending_activations() == (first,)
+                assert "s" in results.activations.reconcile_at
+            results.settle("s", "e")
+            assert not store.pending_activations()
+            again = control.queue.take(EVALUATIONS_QUEUE, "worker", [EVALUATION_ROLLOUT_KIND])
+            assert again.attempt_count == 2
+            control.queue.finish(EVALUATIONS_QUEUE, again.id, "worker", {"score": 1.0})
+            results.settle("s", "e")
+        activate.assert_called_once_with("s", "candidate", "weights")
+        assert not store.pending_activations()
+
+
+@pytest.mark.integration
+@settings(max_examples=4, deadline=None)
+@given(startup=st.booleans(), passes=st.booleans())
+def test_a_journaled_retry_blocks_previous_scores_until_recovery(startup, passes):
+    with (
+        TemporaryDirectory() as folder,
+        dispatcher_for(Path(folder), live=served_weights_live(StubInferenceRuntime())) as dispatcher,
+        patch.object(dispatcher.serving, "activate") as activate,
+    ):
+        control, store = partly_scored_evaluation(dispatcher)
+        queue = control.queue
+        # One success is enough to pass while the other rollout is unscored.
+        activate.side_effect = CommitPendingError("busy")
+        control.results.settle("s", "e")
+        key, retry = control.results.activations.due_activations.popitem()
+        before = store.pending_activations()
+        assert len(before) == 1
+        activate.reset_mock(side_effect=True)
+        restored = assemble_evaluations(dispatcher).results
+        with patch.object(store, "reopen", side_effect=OSError("interrupted")):
+            with pytest.raises(OSError):
+                control.run_again("s", "e", "retry")
+            if startup:
+                restored.fail_stopped()
+            else:
+                control.results.activations.activate_due(key, retry)
+            activate.assert_not_called()
+            assert store.pending_activations() == before
+            # The first settlement retry also fails. Reconciliation must still wait.
+            with pytest.raises(OSError):
+                restored.settle("s", "e")
+            restored.activations.reconcile_pending_activations()
+            activate.assert_not_called()
+            assert store.pending_activations() == before
+        restored.settle("s", "e")
+        assert not store.pending_activations()
+        second = queue.take(EVALUATIONS_QUEUE, "worker", [EVALUATION_ROLLOUT_KIND])
+        assert second.attempt_count == 2
+        queue.finish(EVALUATIONS_QUEUE, second.id, "worker", {"score": float(passes)})
+        restored.settle("s", "e")
+        restored.activations.reconcile_pending_activations()
+        assert activate.call_count == int(passes)
+        assert not store.pending_activations()
 
 
 def test_exhausted_activation_attempts_stay_pending_until_reconciled(

@@ -36,7 +36,7 @@ from queue import LifoQueue
 from threading import Lock, RLock
 from typing import Any, Literal
 
-from sqlalchemy import URL, LargeBinary, MetaData, Table, case, cast, create_engine, func, select
+from sqlalchemy import URL, LargeBinary, MetaData, case, cast, create_engine, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -70,6 +70,7 @@ from reef.storage.sql.data.retention import RecordRetention
 from reef.storage.sql.data.schema import (
     DATA_SCHEMA_STEPS,
     VERSION_TABLE,
+    DataTables,
     data_tables,
     item_evaluation_id,
     item_id_prefix,
@@ -135,9 +136,7 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def __init__(
         self,
-        tables: tuple[
-            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
-        ],
+        tables: DataTables,
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directories: DirectoryStore | None = None,
@@ -468,6 +467,8 @@ class SQLiteDataStore(SQLDataStore):
                         # never has to upgrade to a write, which SQLite refuses at once under contention.
                         self.connection.exec_driver_sql("BEGIN" if read_only else "BEGIN IMMEDIATE")
                         yield self.connection
+                        if not read_only and not single_read:
+                            self.write_sync_revisions(self.connection)
                     committed = True
                 finally:
                     self.finish_delete_mark(self.connection, committed=committed)
@@ -654,6 +655,8 @@ class PostgresDataStore(SQLDataStore):
                         table = connection.dialect.identifier_preparer.format_table(self.segment_table)
                         connection.exec_driver_sql(f"LOCK TABLE {table} IN {mode} MODE")
                     yield connection
+                    if not read_only and not single_read:
+                        self.write_sync_revisions(connection)
                 committed = True
             finally:
                 self.finish_delete_mark(connection, committed=committed)

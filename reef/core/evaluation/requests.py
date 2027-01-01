@@ -331,7 +331,8 @@ class ArtifactEvaluationSettings:
     ``ArtifactEvaluationRequest`` for supported rules, decided-failure-only stopping, scored-share checks without
     assumed score bounds, and explicit ``resume()`` override behavior.
     Optional ``expected_inputs_digest`` binds the eligible tasks and collection before sampling. A policy carries
-    this condition to each automatic start.
+    this condition to each automatic start. Optional ``expected_collection_revision`` binds the full ordered
+    collection and requires the eval split to hold all its tasks before sampling.
     Purpose: a client's evaluation request is these settings and an artifact ID, and a scenario keeps settings to
     evaluate each new artifact with; ``request`` makes the request of one artifact.
     """
@@ -352,8 +353,16 @@ class ArtifactEvaluationSettings:
     stop_when_decided: bool = False
     benchmark: str | None = None
     expected_inputs_digest: str | None = None
+    expected_collection_revision: str | None = None
 
     def __post_init__(self) -> None:
+        if self.expected_collection_revision is not None:
+            if self.collection is None:
+                raise ValueError("expected_collection_revision requires a collection")
+            if not isinstance(self.expected_collection_revision, str) or not FILES_DIGEST_PATTERN.fullmatch(
+                self.expected_collection_revision
+            ):
+                raise ValueError("expected_collection_revision must be a lowercase SHA-256 hex digest")
         if self.expected_inputs_digest is not None and (
             not isinstance(self.expected_inputs_digest, str)
             or not FILES_DIGEST_PATTERN.fullmatch(self.expected_inputs_digest)
@@ -446,6 +455,8 @@ class ArtifactEvaluationSettings:
         }
         if self.expected_inputs_digest is not None:
             encoded["expected_inputs_digest"] = self.expected_inputs_digest
+        if self.expected_collection_revision is not None:
+            encoded["expected_collection_revision"] = self.expected_collection_revision
         if self.supersede_older:
             encoded["supersede_older"] = True
         if self.stop_when_decided:
@@ -481,12 +492,14 @@ class ArtifactEvaluationSettings:
             "stop_when_decided",
             "benchmark",
             "expected_inputs_digest",
+            "expected_collection_revision",
         }
         unknown = sorted(set(value) - known)
         if unknown:
             raise ValueError(f"artifact evaluation settings take no {unknown}; they take {sorted(known)}")
-        if "expected_inputs_digest" in value and value["expected_inputs_digest"] is None:
-            raise ValueError("omit expected_inputs_digest instead of sending null")
+        for field in ("expected_inputs_digest", "expected_collection_revision"):
+            if field in value and value[field] is None:
+                raise ValueError(f"omit {field} instead of sending null")
         task_names = value.get("task_names", [])
         if not isinstance(task_names, list):
             raise ValueError("task_names is a list of task names")
@@ -507,6 +520,7 @@ class ArtifactEvaluationSettings:
             value.get("stop_when_decided", False),
             value.get("benchmark"),
             value.get("expected_inputs_digest"),
+            value.get("expected_collection_revision"),
         )
 
 

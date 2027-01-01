@@ -22,8 +22,8 @@ CORAL = Path(__file__).resolve().parents[3] / "recipes" / "beta" / "coral"
 EXAMPLES = CORAL / "examples"
 
 
-@pytest.mark.unit
-def test_the_deployment_keeps_recipe_directories_and_gives_the_rounds_its_address(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_a_new_coral_workspace_relocates_both_recipe_storage_and_artifacts(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("REEF_TOKEN", "test-token")
     monkeypatch.setenv("REEF_CORAL_STATE_DIR", str(tmp_path))
     settings = service_config_from_mapping(load_deployment(EXAMPLES / "serve.yaml"))
@@ -31,6 +31,14 @@ def test_the_deployment_keeps_recipe_directories_and_gives_the_rounds_its_addres
     assert settings.recipe_api_url == "http://host.docker.internal:8900"
     assert settings.training_backend == "slime"
     assert settings.inference_profiles["default"]["options"]["router-host"] == "127.0.0.1"
+
+    for root in (tmp_path / "other", tmp_path):
+        monkeypatch.setenv("REEF_CORAL_STATE_DIR", str(root))
+        loaded = service_config_from_mapping(load_deployment(EXAMPLES / "serve.yaml"))
+        assert Path(loaded.recipe_sources["config"]["path"]) == root / "recipe-sources"
+        assert Path(loaded.artifact_work_dir) == root / "artifact-work"
+        assert loaded.recipe_api_url == settings.recipe_api_url
+        assert Path(settings.artifact_work_dir) == tmp_path / "artifact-work"
 
 
 @pytest.mark.integration
@@ -96,26 +104,10 @@ def stand_in_coral(monkeypatch, tmp_path: Path) -> list:
     return managers
 
 
-@pytest.mark.unit
-def test_run_coral_connects_the_adapter_and_the_watcher(monkeypatch, tmp_path: Path) -> None:
-    managers = stand_in_coral(monkeypatch, tmp_path)
-    polled = []
-    monkeypatch.setattr(AttemptWatcher, "poll_once", lambda self: polled.append(self) or [])
-    monkeypatch.setenv("REEF_TOKEN", "client-token")
-    # The reader copies the script into the task's directory.
-    runpy.run_path(shutil.copy(EXAMPLES / "run_coral.py", tmp_path), run_name="__main__")
-
-    (manager,) = managers
-    assert manager.stopped and manager.config_dir == tmp_path
-    assert manager.config.workspace.repo_path == str(tmp_path / "repo")
-    assert isinstance(manager._gateway._middleware.app, ReefGatewayMiddleware)
-    watcher = polled[0]
-    assert (watcher.coral_dir, watcher.token) == (manager.paths.coral_dir, "client-token")
-    assert watcher.scenario == manager._gateway._middleware.app.scenario == "coral-demo"
-
-
-@pytest.mark.unit
-def test_run_coral_stops_the_agents_when_the_watcher_does_not_start(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_a_missing_token_and_a_refused_watcher_do_not_leak_agents_into_the_next_launch(
+    monkeypatch, tmp_path: Path
+) -> None:
     managers = stand_in_coral(monkeypatch, tmp_path)
     script = shutil.copy(EXAMPLES / "run_coral.py", tmp_path)
     # Without a token, no agent starts.
@@ -128,14 +120,30 @@ def test_run_coral_stops_the_agents_when_the_watcher_does_not_start(monkeypatch,
         raise ValueError("no such run")
 
     monkeypatch.setenv("REEF_TOKEN", "client-token")
-    monkeypatch.setattr(AttemptWatcher, "__init__", refuse)
-    with pytest.raises(ValueError, match="no such run"):
-        runpy.run_path(script, run_name="__main__")
+    with monkeypatch.context() as broken:
+        broken.setattr(AttemptWatcher, "__init__", refuse)
+        with pytest.raises(ValueError, match="no such run"):
+            runpy.run_path(script, run_name="__main__")
     assert managers[0].stopped
 
+    polled = []
+    monkeypatch.setattr(AttemptWatcher, "poll_once", lambda self: polled.append(self) or [])
+    monkeypatch.setenv("REEF_TOKEN", "client-token")
+    # The reader copies the script into the task's directory.
+    runpy.run_path(script, run_name="__main__")
 
-@pytest.mark.unit
-def test_run_coral_reports_the_last_attempts_after_an_interrupt(monkeypatch, tmp_path: Path) -> None:
+    failed, manager = managers
+    assert failed is not manager and failed.stopped
+    assert manager.stopped and manager.config_dir == tmp_path
+    assert manager.config.workspace.repo_path == str(tmp_path / "repo")
+    assert isinstance(manager._gateway._middleware.app, ReefGatewayMiddleware)
+    watcher = polled[0]
+    assert (watcher.coral_dir, watcher.token) == (manager.paths.coral_dir, "client-token")
+    assert watcher.scenario == manager._gateway._middleware.app.scenario == "coral-demo"
+
+
+@pytest.mark.integration
+def test_each_interruption_drains_its_own_watcher_after_agent_shutdown(monkeypatch, tmp_path: Path) -> None:
     managers = stand_in_coral(monkeypatch, tmp_path)
     manager_class = sys.modules["coral.agent.manager"].AgentManager
     steps = []
@@ -146,8 +154,15 @@ def test_run_coral_reports_the_last_attempts_after_an_interrupt(monkeypatch, tmp
     monkeypatch.setattr(manager_class, "monitor_loop", interrupt)
     # The thread ends without a report: the poll after the join has to send them.
     monkeypatch.setattr(AttemptWatcher, "run", lambda self, stop: stop.wait(timeout=30))
-    monkeypatch.setattr(AttemptWatcher, "poll_once", lambda self: steps.append(managers[0].stopped) or [])
-    monkeypatch.setenv("REEF_TOKEN", "client-token")
-    with pytest.raises(KeyboardInterrupt):
-        runpy.run_path(shutil.copy(EXAMPLES / "run_coral.py", tmp_path), run_name="__main__")
-    assert steps == [True]  # one poll, after the agents stopped
+
+    monkeypatch.setattr(
+        AttemptWatcher, "poll_once", lambda self: steps.append((self.token, managers[-1].stopped)) or []
+    )
+    script = shutil.copy(EXAMPLES / "run_coral.py", tmp_path)
+    for token in ("client-token", "refreshed-token"):
+        monkeypatch.setenv("REEF_TOKEN", token)
+        with pytest.raises(KeyboardInterrupt):
+            runpy.run_path(script, run_name="__main__")
+        assert len(steps) == len(managers)
+        assert steps[-1] == (token, True)
+    assert len(managers) == 2 and all(manager.stopped for manager in managers)

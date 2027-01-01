@@ -8,13 +8,14 @@ background job, such as a judgment, can make a batch ready.
 
 from __future__ import annotations
 
-import time
 from collections.abc import Mapping
 from dataclasses import replace
 from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.status import TrainingStatus
@@ -124,34 +125,49 @@ def test_status_names_the_served_artifact_and_the_inference_admission() -> None:
                 assert status["inference_admission"] == {"open": opened, "active": active}
 
 
-@pytest.mark.unit
-def test_status_reports_the_running_job_and_the_finished_jobs_of_a_job_trainer() -> None:
-    finished = JobOutcome("job-2", "stub", "finished")
+@pytest.mark.property
+@settings(max_examples=16, deadline=None)
+@given(st.integers(0, 50), st.integers(1, 7), st.integers(1, 20))
+@example(1, 1, 2)
+@example(0, 3, 2)
+def test_status_recovers_the_latest_jobs_after_a_failed_read_without_clearing_training_errors(
+    checkpoints, count, done
+):
     jobs = (
-        RunningJob("job-3", "stub:base", checkpoints_handled=1),
-        RunningJob("job-4", "stub:other", train_from="a1"),
+        RunningJob("job-3", "stub:base", checkpoints_handled=checkpoints),
+        *(RunningJob(f"job-{4 + i}", "stub:other", train_from=f"a{i + 1}") for i in range(count)),
     )
-    running = JobLoopState("stub:base", jobs, finished_jobs=2, last_job=finished)
-    loop = JobLoop(StubTrainingComponent(), scenario="s")
-    reader = training_status(scenario_double(job_loop=loop, state=running.to_dict()))
-
-    status = reader.build()["scenarios"]["s"]
-    assert status["training_jobs"] == [{**job.to_dict(), "backend": "stub"} for job in jobs]
-    assert status["training_jobs"][1] == {
+    finished = JobOutcome("job-2", "stub", "finished")
+    state = JobLoopState("stub:base", jobs, finished_jobs=done, last_job=finished)
+    scenario = scenario_double(job_loop=JobLoop(StubTrainingComponent(), scenario="s"), state=state.to_dict())
+    reader = training_status(scenario)
+    first = reader.build()["scenarios"]["s"]
+    assert first["training_jobs"] == [{**job.to_dict(), "backend": "stub"} for job in jobs]
+    assert first["training_jobs"][1] == {
         "job_id": "job-4",
         "start": "stub:other",
         "checkpoints_handled": 0,
         "train_from": "a1",
         "backend": "stub",
     }
-    assert status["finished_jobs"] == 2
+    assert first["finished_jobs"] == done
 
-    reader.registry.get_optional("s").trainer.state = JobLoopState(
-        "stub:base", finished_jobs=3, last_job=finished
-    ).to_dict()
-    status = reader.build()["scenarios"]["s"]
-    assert status["training_jobs"] == []
-    assert status["finished_jobs"] == 3
+    def fail():
+        raise RuntimeError("processor status is unavailable")
+
+    reader.errors.record("s", "RuntimeError: backend failed", local_error_source(None))
+    scenario.trainer.job_data_ready = fail
+    status = reader.build()
+    assert status["scenarios"] == {}
+    assert status["error"] == "s: RuntimeError: backend failed\ns: RuntimeError: processor status is unavailable"
+    scenario.trainer.job_data_ready = lambda: False
+    scenario.trainer.state = replace(state, jobs=(), finished_jobs=done + 1).to_dict()
+    recovered = reader.build()
+    assert recovered["error"] == "s: RuntimeError: backend failed"
+    assert recovered["scenarios"]["s"]["training_jobs"] == []
+    assert recovered["scenarios"]["s"]["finished_jobs"] == done + 1
+    reader.errors.clear("s", local_error_source(None))
+    assert not reader.build()["error"] and first["finished_jobs"] == done
 
 
 class ResidencyRuntime(StubInferenceRuntime):
@@ -185,27 +201,6 @@ def test_adapter_residency_tracks_only_the_training_runtime_across_capacity_chan
     # A runtime that cannot answer leaves the rest of the status readable.
     failing = live_objects(runtime=ResidencyRuntime(failure=RuntimeError("engines are down")))
     assert serving_status(failing) == {"error": "RuntimeError: engines are down"}
-
-
-@pytest.mark.unit
-def test_status_reports_a_build_failure_beside_a_training_failure_until_it_ends() -> None:
-    reader = training_status(scenario_double())
-    reader.errors.record("s", "RuntimeError: backend failed", local_error_source(None))
-
-    def fail() -> bool:
-        raise RuntimeError("processor status is unavailable")
-
-    reader.registry.get_optional("s").trainer.job_data_ready = fail
-
-    status = reader.build()
-
-    assert status["scenarios"] == {}
-    assert status["error"] == "s: RuntimeError: backend failed\ns: RuntimeError: processor status is unavailable"
-
-    reader.registry.get_optional("s").trainer.job_data_ready = lambda: False
-    recovered = reader.build()
-    assert recovered["error"] == "s: RuntimeError: backend failed"
-    assert "s" in recovered["scenarios"]
 
 
 @pytest.mark.property
@@ -263,41 +258,6 @@ def test_a_worker_polls_only_while_the_trainer_needs_it() -> None:
         assert worker_wait_timeout(scenario) == (training_workers.POLL_SECONDS if polling else None)
 
 
-@pytest.mark.unit
-def test_worker_unregisters_itself_on_unexpected_wait_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    first_failed = Event()
-    second_ran = Event()
-    attempts = [0]
-
-    def flaky_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
-        attempts[0] += 1
-        if attempts[0] == 1:
-            first_failed.set()
-            raise RuntimeError("boom in wait")
-        ready.wait()
-        ready.clear()
-        with self.lock:
-            worker = self.workers.get((scenario, component))
-            return self.phase != "closed" and worker is not None and worker.ready is ready
-
-    monkeypatch.setattr(LocalTrainingWorkers, "wait", flaky_wait)
-    scenario = SimpleNamespace(name="s")
-    workers = LocalTrainingWorkers(registry_double(scenario), TrainingErrors(), held=False)
-    monkeypatch.setattr(workers, "drain", lambda sc, component: second_ran.set())
-    try:
-        workers.start("s", "c")
-        assert first_failed.wait(timeout=30.0)
-        deadline = time.monotonic() + 30.0
-        while ("s", "c") in workers.workers and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert ("s", "c") not in workers.workers, "dead worker remained registered"
-        workers.start("s", "c")
-        assert second_ran.wait(timeout=30.0), "start() did not launch a replacement worker"
-    finally:
-        for worker in workers.begin_close():
-            worker.thread.join(timeout=30.0)
-
-
 @pytest.mark.property
 def test_exiting_worker_does_not_remove_replacement_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     workers = LocalTrainingWorkers(registry_double(SimpleNamespace(name="s")), TrainingErrors(), held=False)
@@ -314,149 +274,84 @@ def test_exiting_worker_does_not_remove_replacement_worker(monkeypatch: pytest.M
                 assert key not in workers.workers
 
 
-@pytest.mark.unit
-def test_concurrent_start_during_worker_teardown_does_not_restart_when_stopping(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    recording = Event()
-    release_record = Event()
+@pytest.mark.property
+def test_failing_worker_transfers_pending_wakes_once_or_discards_them_during_shutdown(caplog):
+    """Block the first failure before or after it reaches the error recorder. Exercise the real wait on recovery."""
 
-    def failing_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
-        raise RuntimeError("boom in wait")
+    @settings(max_examples=16, deadline=None)
+    @given(st.sampled_from(["wait", "record"]), st.integers(0, 5), st.sampled_from(["stop", "run", "launch failure"]))
+    @example("wait", 0, "run")
+    @example("record", 1, "stop")
+    @example("record", 1, "run")
+    @example("wait", 1, "run")
+    @example("record", 1, "launch failure")
+    def check(held, wakes, outcome):
+        reached, release, ran = Event(), Event(), Event()
+        launches, cycles = [], []
+        workers = LocalTrainingWorkers(registry_double(scenario_double()), TrainingErrors(), held=False)
+        record, wait = workers.errors.record, workers.wait
+        key = ("s", "c")
 
-    errors = TrainingErrors()
-    original_record = errors.record
+        def hold(point):
+            if held == point:
+                reached.set()
+                assert release.wait(30)
 
-    def blocking_record(scenario: str, error: str, source: str) -> None:
-        recording.set()
-        assert release_record.wait(timeout=30.0)
-        original_record(scenario, error, source)
+        def fail_first(scenario, component, ready):
+            if len(launches) == 1:
+                hold("wait")
+                raise RuntimeError("boom in wait")
+            return wait(scenario, component, ready)
 
-    monkeypatch.setattr(LocalTrainingWorkers, "wait", failing_wait)
-    monkeypatch.setattr(errors, "record", blocking_record)
-    scenario = SimpleNamespace(name="s")
-    workers = LocalTrainingWorkers(registry_double(scenario), errors, held=False)
-    try:
-        workers.start("s", "c")
-        assert recording.wait(timeout=30.0)
-        first_worker = workers.workers[("s", "c")]
-        workers.start("s", "c")
-        workers.stop()
-        release_record.set()
-        first_worker.thread.join(timeout=30.0)
-        assert not first_worker.thread.is_alive()
-        assert ("s", "c") not in workers.workers
-        assert workers.pending_wakes == set()
-    finally:
-        release_record.set()
-        for worker in workers.begin_close():
-            worker.thread.join(timeout=30.0)
+        def record_error(*args):
+            hold("record")
+            record(*args)
 
+        def drain(scenario, component):
+            cycles.append((scenario, component))
+            ran.set()
 
-@pytest.mark.unit
-@pytest.mark.parametrize("held", ["wait", "record"])
-def test_a_start_while_a_worker_fails_starts_its_replacement(monkeypatch: pytest.MonkeyPatch, held: str) -> None:
-    """The start arrives before the failing ``wait`` raises, or while the worker records its error."""
-    reached, release, second_ran = Event(), Event(), Event()
-    attempts = [0]
+        class WorkerThread(Thread):
+            def start(self):
+                launches.append(self)
+                if wakes and outcome == "launch failure" and len(launches) == 2:
+                    raise RuntimeError("cannot start replacement thread")
+                super().start()
 
-    def hold(point: str) -> None:
-        if point == held:
-            reached.set()
-            assert release.wait(timeout=30.0)
+        caplog.clear()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(training_workers, "Thread", WorkerThread)
+            patch.setattr(workers, "wait", fail_first)
+            patch.setattr(workers.errors, "record", record_error)
+            patch.setattr(workers, "drain", drain)
+            try:
+                workers.start(*key)
+                assert reached.wait(30)
+                for _ in range(wakes):
+                    workers.start(*key)
+                if outcome == "stop":
+                    workers.stop()
+                release.set()
+                launches[0].join(30)
+                assert not launches[0].is_alive() and workers.errors.failure_count("s") == 1
+                assert not workers.pending_wakes
+                if outcome == "stop":
+                    workers.start(*key)
+                    assert not workers.workers and len(launches) == 1 and not cycles
+                    return
+                if not wakes or outcome == "launch failure":
+                    assert not workers.workers and not cycles
+                    if wakes:
+                        assert "cannot start replacement thread" in caplog.text
+                    workers.start(*key)
+                assert ran.wait(30) and cycles == [key]
+                assert workers.workers[key].thread is launches[-1]
+                assert len(launches) == (3 if wakes and outcome == "launch failure" else 2)
+            finally:
+                release.set()
+                for worker in workers.begin_close():
+                    worker.thread.join(30)
+                    assert not worker.thread.is_alive()
+            assert not workers.workers and not workers.pending_wakes
 
-    def flaky_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
-        attempts[0] += 1
-        if attempts[0] == 1:
-            hold("wait")
-            raise RuntimeError("boom in wait")
-        ready.wait()
-        ready.clear()
-        with self.lock:
-            worker = self.workers.get((scenario, component))
-            return self.phase != "closed" and worker is not None and worker.ready is ready
-
-    errors = TrainingErrors()
-    original_record = errors.record
-
-    def held_record(scenario: str, error: str, source: str) -> None:
-        hold("record")
-        original_record(scenario, error, source)
-
-    monkeypatch.setattr(LocalTrainingWorkers, "wait", flaky_wait)
-    monkeypatch.setattr(errors, "record", held_record)
-    workers = LocalTrainingWorkers(registry_double(SimpleNamespace(name="s")), errors, held=False)
-    monkeypatch.setattr(workers, "drain", lambda sc, component: second_ran.set())
-    try:
-        workers.start("s", "c")
-        assert reached.wait(timeout=30.0)
-        first_worker = workers.workers[("s", "c")]
-        workers.start("s", "c")
-        release.set()
-        assert second_ran.wait(timeout=30.0), "the start was lost"
-        assert workers.workers[("s", "c")] is not first_worker
-        assert workers.pending_wakes == set()
-    finally:
-        release.set()
-        for worker in workers.begin_close():
-            worker.thread.join(timeout=30.0)
-
-
-@pytest.mark.unit
-def test_failed_replacement_launch_rolls_back_registration(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    recording = Event()
-    release_record = Event()
-    third_ran = Event()
-    wait_attempts = [0]
-    start_attempts = [0]
-    original_thread_start = Thread.start
-
-    def flaky_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
-        wait_attempts[0] += 1
-        if wait_attempts[0] == 1:
-            raise RuntimeError("boom in wait")
-        ready.wait()
-        ready.clear()
-        with self.lock:
-            worker = self.workers.get((scenario, component))
-            return self.phase != "closed" and worker is not None and worker.ready is ready
-
-    def flaky_thread_start(self: Thread) -> None:
-        start_attempts[0] += 1
-        if start_attempts[0] == 2:
-            raise RuntimeError("cannot start replacement thread")
-        original_thread_start(self)
-
-    errors = TrainingErrors()
-    original_record = errors.record
-
-    def blocking_record(scenario: str, error: str, source: str) -> None:
-        recording.set()
-        assert release_record.wait(timeout=30.0)
-        original_record(scenario, error, source)
-
-    monkeypatch.setattr(LocalTrainingWorkers, "wait", flaky_wait)
-    monkeypatch.setattr(Thread, "start", flaky_thread_start)
-    monkeypatch.setattr(errors, "record", blocking_record)
-    scenario = SimpleNamespace(name="s")
-    workers = LocalTrainingWorkers(registry_double(scenario), errors, held=False)
-    monkeypatch.setattr(workers, "drain", lambda sc, component: third_ran.set())
-    try:
-        with caplog.at_level("ERROR", logger="reef.control.workers.training"):
-            workers.start("s", "c")
-            assert recording.wait(timeout=30.0)
-            first_worker = workers.workers[("s", "c")]
-            workers.start("s", "c")
-            release_record.set()
-            first_worker.thread.join(timeout=30.0)
-        assert ("s", "c") not in workers.workers, "failed replacement remained registered"
-        assert "cannot start replacement thread" in caplog.text
-        assert workers.pending_wakes == set()
-        workers.start("s", "c")
-        assert third_ran.wait(timeout=30.0), "subsequent start() did not retry after failed replacement"
-    finally:
-        release_record.set()
-        for worker in workers.begin_close():
-            worker.thread.join(timeout=30.0)
+    check()

@@ -1327,84 +1327,40 @@ def test_kl_client_does_not_cache_a_failed_base_client_future(client, monkeypatc
 
 @pytest.mark.unit
 @pytest.mark.parametrize("fail_first", [False, True])
-def test_sampler_serializes_concurrent_base_client_initialization(client, sampler, monkeypatch, fail_first):
-    entered = threading.Event()
-    both_entered = threading.Event()
-    release = threading.Event()
+def test_sampler_serializes_concurrent_base_client_initialization(client, sampler, fail_first):
     error = APIStatusError("billing issue", status_code=402)
-    count_lock = threading.Lock()
-    attempts = 0
-    waiters = 0
-    results: dict[str, object] = {}
-    errors: dict[str, BaseException] = {}
+    waiting = threading.Barrier(3, timeout=5)
+    replacement = client._service.sampler
 
     class BlockingFuture(Future):
-        def __init__(self, value, *, fail: bool) -> None:
-            super().__init__(value)
-            self.fail = fail
-
         def result(self, timeout=None):
-            nonlocal waiters
-            with count_lock:
-                waiters += 1
-                entered.set()
-                if waiters == 2:
-                    both_entered.set()
-            assert release.wait(timeout=5)
-            if self.fail:
+            assert sampler.pending_base_client is self
+            waiting.wait()
+            if fail_first:
                 raise error
             return self.value
 
-    def create_sampling_client(self, *, model_path=None, base_model=None):
-        nonlocal attempts
-        with count_lock:
-            attempts += 1
-            call = attempts
-        self.events.append(("base_sampler", base_model))
-        if call == 1:
-            return BlockingFuture(self.sampler, fail=fail_first)
-        return self.sampler
-
-    def run(name: str) -> None:
-        try:
-            results[name] = sampler.base_sampler()
-        except BaseException as exc:
-            errors[name] = exc
-
-    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
     sampler.base_client = None
-    first = threading.Thread(target=run, args=("first",))
-    second = threading.Thread(target=run, args=("second",))
-    first.start()
-    try:
-        assert entered.wait(timeout=5)
-        second.start()
-        assert both_entered.wait(timeout=5)
-        assert attempts == 1
-        assert sampler.pending_base_client is not None
-    finally:
-        release.set()
-        first.join(timeout=5)
-        if second.is_alive():
-            second.join(timeout=5)
-    assert not first.is_alive() and not second.is_alive()
+    client._service.sampler = BlockingFuture(replacement)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        callers = [pool.submit(sampler.base_sampler) for _ in range(2)]
+        waiting.wait()
+        for caller in callers:
+            if fail_first:
+                with pytest.raises(UpstreamStatusError) as caught:
+                    caller.result(timeout=5)
+                assert caught.value.status == 402
+                assert caught.value.__cause__ is error
+            else:
+                assert caller.result(timeout=5) is replacement
+
+    client._service.sampler = replacement
     if fail_first:
-        assert attempts == 1
-        for name in ("first", "second"):
-            assert isinstance(errors[name], UpstreamStatusError)
-            assert errors[name].status == 402
-            assert errors[name].__cause__ is error
-        assert sampler.pending_base_client is None
         assert sampler.base_client is None
-        assert sampler.base_sampler() is client._service.sampler
-        assert attempts == 2
-    else:
-        assert attempts == 1
-        assert errors == {}
-        assert results["first"] is client._service.sampler
-        assert results["second"] is client._service.sampler
+        assert sampler.base_sampler() is replacement
+    assert client._sdk.events.count(("base_sampler", client._model)) == (2 if fail_first else 1)
     assert sampler.pending_base_client is None
-    assert sampler.base_client is client._service.sampler
+    assert sampler.base_client is replacement
 
 
 @pytest.mark.integration
@@ -1465,79 +1421,48 @@ def test_kl_client_serializes_concurrent_base_client_initialization(client, monk
             return TemplateTokenizer({})
 
     entered = threading.Event()
-    second_started = threading.Event()
+    contended = threading.Event()
     release = threading.Event()
     error = APIStatusError("service unavailable", status_code=503)
     replacement = TokenizerSampler(client._sdk.events)
-    client._service.sampler = replacement
-    count_lock = threading.Lock()
-    attempts = 0
     row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
-    results: dict[str, object] = {}
-    errors: dict[str, BaseException] = {}
+    lock = client.base_client_lock
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                contended.set()
+                assert lock.acquire(timeout=5)
+
+        def __exit__(self, *args):
+            lock.release()
 
     class BlockingFuture(Future):
-        def __init__(self, value, *, fail: bool) -> None:
-            super().__init__(value)
-            self.fail = fail
-
         def result(self, timeout=None):
             entered.set()
             assert release.wait(timeout=5)
-            if self.fail:
+            if fail_first:
                 raise error
             return self.value
 
-    def create_sampling_client(self, *, model_path=None, base_model=None):
-        nonlocal attempts
-        with count_lock:
-            attempts += 1
-            call = attempts
-        self.events.append(("base_sampler", base_model))
-        if call == 1:
-            return BlockingFuture(self.sampler, fail=fail_first)
-        return self.sampler
-
-    def run_chat_template() -> None:
-        try:
-            results["chat_template"] = client.chat_template({})
-        except BaseException as exc:
-            errors["chat_template"] = exc
-
-    def run_base_logprobs() -> None:
-        second_started.set()
-        try:
-            results["base_logprobs"] = client._base_logprobs([row])
-        except BaseException as exc:
-            errors["base_logprobs"] = exc
-
-    monkeypatch.setattr(Service, "create_sampling_client", create_sampling_client)
+    monkeypatch.setattr(client, "base_client_lock", ObservedLock())
     client.base_client = None
-    first = threading.Thread(target=run_chat_template)
-    second = threading.Thread(target=run_base_logprobs)
-    first.start()
-    try:
-        assert entered.wait(timeout=5)
-        second.start()
-        assert second_started.wait(timeout=5)
-        threading.Event().wait(0.05)
-        assert attempts == 1
-        assert client.base_client_lock.locked()
-    finally:
-        release.set()
-        first.join(timeout=5)
-        if second.is_alive():
-            second.join(timeout=5)
-    assert not first.is_alive() and not second.is_alive()
-    if fail_first:
-        assert attempts == 2
-        assert errors["chat_template"] is error
-        assert "base_logprobs" not in errors
-    else:
-        assert attempts == 1
-        assert errors == {}
-        assert results["chat_template"].tokenizer is not None
-    assert results["base_logprobs"] == [[-0.5, -0.7]]
+    client._service.sampler = BlockingFuture(replacement)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        template = pool.submit(client.chat_template, {})
+        try:
+            assert entered.wait(timeout=5)
+            client._service.sampler = replacement
+            logprobs = pool.submit(client._base_logprobs, [row])
+            assert contended.wait(timeout=5)
+        finally:
+            release.set()
+        if fail_first:
+            assert template.exception(timeout=5) is error
+        else:
+            assert template.result(timeout=5).tokenizer is not None
+        assert logprobs.result(timeout=5) == [[-0.5, -0.7]]
+    assert client._sdk.events.count(("base_sampler", client._model)) == (2 if fail_first else 1)
     assert client.base_client is replacement
 
 

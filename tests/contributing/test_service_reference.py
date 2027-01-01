@@ -63,6 +63,16 @@ def test_service_docs_regenerate_both_files_and_refuse_a_stale_sibling_without_c
         assert reference.main() == 0
 
 
+@pytest.mark.unit
+def test_queue_metadata_precedes_every_item_subsection(reference: ModuleType) -> None:
+    for queue in QUEUES:
+        if queue.metadata:
+            lines = reference.queue_section(queue)
+            first_kind = min(lines.index(f"``{kind.kind}`` items") for kind in queue.kinds)
+            for key, text in queue.metadata.items():
+                assert lines.index(f"- ``{key}``: {text}") < first_kind
+
+
 @pytest.mark.integration
 def test_every_declared_queue_has_one_registered_service_contract_and_appears_in_both_diagrams():
     assert tuple(service.name for service in SERVICES) == SERVICE_NAMES

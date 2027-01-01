@@ -55,6 +55,7 @@ ROUTES = MappingProxyType(
         "data.get_query": PublicRoute("GET", DATA, access="read"),
         "data.post_read": PublicRoute("POST", DATA + "/read", access="read"),
         "data.post_count": PublicRoute("POST", DATA + "/count", access="read"),
+        "data.post_sync": PublicRoute("POST", DATA + "/sync", access="manage"),
         "data.post_create_trajectories": PublicRoute("POST", DATA + "/trajectories", access="manage"),
         "data.post_create_tasks": PublicRoute("POST", DATA + "/tasks", access="manage"),
         "data.put_replace_task": PublicRoute("PUT", DATA + "/tasks/{item_id}", access="manage"),

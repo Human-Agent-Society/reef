@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 import time
+import tomllib
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -144,18 +145,18 @@ class TestStudentSession:
                 server.shutdown()
                 thread.join(timeout=5)
 
-    @pytest.mark.unit
-    def test_dictating_student_llm_reply_is_rejected_for_the_scripted_line(self, student_server):
-        # The persona LLM sometimes solves the homework itself; that dictated
-        # turn must not become the next state, or the agent gets rewarded for
-        # the student's solution. A reply carrying math or the gold answer
-        # falls back to the decisive scripted reaction.
-        session = student_server.StudentSession(dict(PROBLEM), user_llm_url="http://user-llm")
-        session._react_llm = lambda: "ok so it's 15 minus 6 = 9, just write that down"  # dictation
-        assert session._react(AI_REPLY) == student_server.NEGATIVE_REACTION
-
-        session._react_llm = lambda: "nah that looks too robotic, redo it like a person wrote it"
-        assert session._react(AI_REPLY).startswith("nah")  # style-only reply is kept
+    @pytest.mark.property
+    @given(answer=st.integers(1, 99999), verb=st.sampled_from(["write", "save", "use"]))
+    def test_student_rejects_a_dictated_answer_but_passes_style_feedback(self, student_server, answer, verb):
+        problem = {**PROBLEM, "answer": str(answer)}
+        session = student_server.StudentSession(problem, user_llm_url="http://user-llm")
+        for text in (f"ok so it's 15 minus 6 = {answer}, just write that down", f"please {verb} {answer} instead"):
+            session._react_llm = lambda text=text: text
+            assert session._react(AI_REPLY) == student_server.NEGATIVE_REACTION
+            assert session._react(CLEAN_REPLY) == student_server.POSITIVE_REACTION
+        style = "nah that looks too robotic, redo it like a person wrote it"
+        session._react_llm = lambda: style
+        assert session._react(AI_REPLY) == style
 
     @pytest.mark.property
     def test_reply_dictates_solution_flags_math_and_the_answer(self, student_server):
@@ -233,24 +234,30 @@ class TestStreamTasks:
             compose = (env / "docker-compose.yaml").read_text()
             assert 'command: ["python", "-m", "student_server"]' in compose, task.name
 
-    @pytest.mark.unit
-    def test_tasks_are_stock_harbor_shape_with_a_judge_allowlist(self):
-        for task in sorted((EXAMPLE / "harbor-tasks").glob("gsm8k-s*")):
+    @pytest.mark.property
+    def test_each_task_pairs_its_judge_and_problem_with_the_matching_session(self):
+        tasks = sorted((EXAMPLE / "harbor-tasks").glob("gsm8k-s*"))
+        assert tasks
+        for task in tasks:
             toml = (task / "task.toml").read_text()
-            assert 'network_mode = "allowlist"' in toml
-            assert '"judge"' in toml
+            config = tomllib.loads(toml)
+            assert config["agent"]["allowed_hosts"] == ["judge"]
+            assert config["agent"]["network_mode"] == "allowlist"
             assert (task / "instruction.md").exists()
             assert (task / "tests" / "test.sh").exists()
             problem = json.loads((task / "environment" / "problem.json").read_text())
             assert set(problem) == {"index", "question", "answer"}
+            assert problem["index"] == config["metadata"]["session_index"]
             assert f"gsm8k-s{problem['index']:03d}" == task.name
             assert "hermes-agent" in (task / "environment" / "Dockerfile").read_text()
 
-    @pytest.mark.unit
-    def test_container_scripts_are_stdlib_only(self):
+    @pytest.mark.integration
+    def test_the_judge_and_its_persona_load_in_an_isolated_python_without_site_packages(self):
         """The judge service runs on python:3.12-slim: no third-party imports."""
+        import subprocess
+
         allowed_prefixes = ("personas",)  # baked beside the student service
-        for path in (EXAMPLE / "user_sim" / "student_server.py",):
+        for path in (EXAMPLE / "user_sim").glob("*.py"):
             tree = ast.parse(path.read_text())
             for node in ast.walk(tree):
                 modules = []
@@ -264,16 +271,34 @@ class TestStreamTasks:
                         f"{path.name} imports non-stdlib module {module!r}"
                     )
 
+        subprocess.run(
+            [sys.executable, "-S", "-E", "-c", "import student_server; import personas"],
+            cwd=EXAMPLE / "user_sim",
+            check=True,
+        )
+
 
 class TestHarness:
-    @pytest.mark.unit
-    def test_package_imports_without_harbor(self):
-        sys.path.insert(0, str(REPO_ROOT))
-        try:
-            module = importlib.import_module("recipes.openclawrl.examples.openclawrl.harness")
-            assert "HermesStreamAgent" in module.__all__
-        finally:
-            sys.path.remove(str(REPO_ROOT))
+    @pytest.mark.integration
+    def test_harness_exports_its_agent_in_a_fresh_interpreter_without_importing_harbor(self):
+        import subprocess
+
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                """
+import sys
+sys.path.insert(0,sys.argv[1])
+from recipes.openclawrl.examples.openclawrl import harness
+assert 'HermesStreamAgent' in harness.__all__
+assert not any(name.split('.')[0]=='harbor' for name in sys.modules)
+""",
+                str(REPO_ROOT),
+            ],
+            check=True,
+        )
 
     @pytest.mark.property
     def test_the_first_missing_or_blank_agent_setting_is_reported(self, harbor_runtime, tmp_path):
@@ -295,36 +320,8 @@ class TestHarness:
             else:
                 assert HermesStreamAgent(logs_dir=tmp_path, **arguments).name() == "openclawrl-hermes-stream"
 
-    @pytest.mark.unit
-    def test_a_resumed_stream_needs_a_running_recipe(self, harbor_runtime, monkeypatch):
-        from recipes.openclawrl.examples.openclawrl.harness import HermesStreamAgent
-        from recipes.openclawrl.examples.openclawrl.harness import agent as agent_module
-
-        agent = HermesStreamAgent(logs_dir=Path("/tmp"), **AGENT_ARGUMENTS)
-        runs = [
-            {"run_id": "r1", "state": "stopped", "reason": "a new trial"},
-            {"run_id": "r2", "state": "running", "reason": None},
-        ]
-        read = []
-
-        def get(client, path):
-            read.append(path)
-            return {"runs": runs}
-
-        monkeypatch.setattr(agent_module.ReefClient, "get", get)
-        agent._require_running_recipe("stream-1")
-        assert read == ["/reef/scenarios/stream-1/recipe-runs"]
-        runs.pop()
-        with pytest.raises(
-            RuntimeError, match=r"no recipe runs on scenario 'stream-1' \(run r1 stopped: a new trial\)"
-        ):
-            agent._require_running_recipe("stream-1")
-        runs.clear()
-        with pytest.raises(RuntimeError, match="it never started"):
-            agent._require_running_recipe("stream-1")
-
-    @pytest.mark.unit
-    def test_the_wait_ends_when_the_scenario_serves_with_a_running_recipe(self, harbor_runtime, monkeypatch):
+    @pytest.mark.integration
+    def test_resuming_requires_a_live_run_even_after_serving_recovers(self, harbor_runtime, monkeypatch):
         import asyncio
 
         from reef_client import ReefClientError
@@ -334,11 +331,12 @@ class TestHarness:
 
         agent = HermesStreamAgent(logs_dir=Path("/tmp"), **AGENT_ARGUMENTS)
         run = {"run_id": "r1", "state": "running", "reason": None}
+        runs = [run]
         answers: list[object] = []
 
         def get(client, path):
             if path.endswith("/recipe-runs"):
-                return {"runs": [run]}
+                return {"runs": runs}
             answer = answers.pop(0)
             if isinstance(answer, int):
                 raise ReefClientError(answer, "refused")
@@ -359,9 +357,23 @@ class TestHarness:
         with pytest.raises(RuntimeError, match="run r1 failed: the script exited with 1"):
             asyncio.run(agent._wait_until_serving("stream-1"))
 
-    @pytest.mark.unit
+        runs[:] = [
+            {"run_id": "r1", "state": "stopped", "reason": "a new trial"},
+            {"run_id": "r2", "state": "running", "reason": None},
+        ]
+        answers[:] = ["ready", "ready", "ready"]
+        asyncio.run(agent._wait_until_serving("stream-1"))
+        runs.pop()
+        with pytest.raises(RuntimeError, match=r"no recipe runs on scenario 'stream-1'.*run r1 stopped: a new trial"):
+            asyncio.run(agent._wait_until_serving("stream-1"))
+        runs.clear()
+        with pytest.raises(RuntimeError, match="it never started"):
+            asyncio.run(agent._wait_until_serving("stream-1"))
+        assert not answers
+
+    @pytest.mark.integration
     @pytest.mark.parametrize("stopped", ["before the start", "after the start"])
-    def test_an_attempt_that_stopped_at_the_start_leaves_no_second_run(
+    def test_new_agent_instances_resume_the_same_scenario_across_startup_failures(
         self, harbor_runtime, monkeypatch, tmp_path, stopped
     ):
         import asyncio
@@ -405,25 +417,17 @@ class TestHarness:
             asyncio.run(agent._ensure_scenario(LocalEnvironment()))
         kept = (tmp_path / "state" / "scenario.starting").read_text()
         # The next attempt goes on with that scenario, and so does each later session.
-        assert [asyncio.run(agent._ensure_scenario(LocalEnvironment())) for _ in range(2)] == [kept, kept]
+        for _ in range(2):
+            retry = HermesStreamAgent(logs_dir=tmp_path, **AGENT_ARGUMENTS)
+            monkeypatch.setattr(retry, "_start_recipe", start)
+            assert asyncio.run(retry._ensure_scenario(LocalEnvironment())) == kept
+            assert (tmp_path / "state" / "scenario").read_text() == kept
+            assert not (tmp_path / "state" / "scenario.starting").exists()
         assert list(runs) == [kept]
         assert started == ([kept, kept] if stopped == "before the start" else [kept])
 
-    @pytest.mark.unit
-    def test_a_recipe_that_does_not_start_stops_the_session(self, harbor_runtime, monkeypatch):
-        from types import SimpleNamespace
-
-        from recipes.openclawrl.examples.openclawrl.harness import HermesStreamAgent
-        from recipes.openclawrl.examples.openclawrl.harness import agent as agent_module
-
-        agent = HermesStreamAgent(logs_dir=Path("/tmp"), **AGENT_ARGUMENTS)
-        refused = SimpleNamespace(returncode=1, stderr="Reef refused")
-        monkeypatch.setattr(agent_module.subprocess, "run", lambda *args, **kwargs: refused)
-        with pytest.raises(RuntimeError, match="Reef refused"):
-            agent._start_recipe("stream-1")
-
-    @pytest.mark.unit
-    def test_shim_only_relays_authenticated_chat(self, harbor_runtime, monkeypatch):
+    @pytest.mark.integration
+    def test_the_shim_accounts_for_successful_chats_and_ignores_rejected_requests(self, harbor_runtime, monkeypatch):
         from recipes.openclawrl.examples.openclawrl.harness import agent as agent_module
 
         requests = []
@@ -476,10 +480,21 @@ class TestHarness:
                         response = connection.getresponse()
                         assert response.status == 200
                         assert json.loads(response.read()) == {"choices": []}
+                        connection.request("POST", chat, json.dumps(body), {})
+                        denied = connection.getresponse()
+                        assert denied.status == 401
+                        denied.read()
+                        second = {**body, "messages": [{"role": "user", "content": "next"}]}
+                        connection.request("POST", chat, json.dumps(second), headers)
+                        again = connection.getresponse()
+                        assert again.status == 200
+                        assert json.loads(again.read()) == {"choices": []}
                     finally:
                         connection.close()
                         shim.shutdown()
-                [(path, forwarded, forwarded_body)] = requests
+                [(path, forwarded, forwarded_body), (next_path, following, next_body)] = requests
+                assert (next_path, next_body) == (chat, second)
+                assert following.get_all("X-Reef-Tag-Session") == ["stream-1-s2"]
                 assert (path, forwarded_body) == (chat, body)
                 [authorization] = forwarded.get_all("Authorization")
                 claims = read_signed_claims(
@@ -491,12 +506,14 @@ class TestHarness:
                 assert claims is not None and json.loads(claims)[0] == "stream-1"
                 assert forwarded.get_all("X-Reef-Scenario") == ["stream-1"]
                 assert forwarded.get_all("X-Reef-Tag-Session") == ["stream-1-s2"]
-                assert agent._upstream_health() == (1, "")
+                assert agent._upstream_health() == (2, "")
             finally:
                 upstream.shutdown()
 
-    @pytest.mark.unit
-    def test_session_loop_drives_hermes_against_the_judge(self, harbor_runtime, monkeypatch):
+    @pytest.mark.integration
+    def test_a_refused_launch_starts_no_chat_and_the_next_session_resumes_after_feedback(
+        self, harbor_runtime, monkeypatch
+    ):
         import asyncio
         from types import SimpleNamespace
 
@@ -581,6 +598,15 @@ class TestHarness:
         monkeypatch.setattr(agent, "_upstream_health", lambda: next(health))
         environment = FakeEnvironment()
         context = SimpleNamespace(metadata=None)
+        with monkeypatch.context() as failed:
+            refused = SimpleNamespace(returncode=1, stderr="Reef refused")
+            failed.setattr(agent_module.subprocess, "run", lambda *args, **kwargs: refused)
+            with pytest.raises(RuntimeError, match="Reef refused"):
+                asyncio.run(agent.run("ignored", environment, context))
+            assert not started and not stamped and not read
+            assert not any("hermes chat" in command for command in environment.commands)
+        environment = FakeEnvironment()
+        context = SimpleNamespace(metadata=None)
         asyncio.run(agent.run("ignored", environment, context))
 
         assert context.metadata["openclawrl"]["turns"] == 2
@@ -628,8 +654,8 @@ class TestHarness:
         assert "[ -f" not in config_writes[0]  # rewritten every position, never kept stale
 
 
-@pytest.mark.unit
-def test_reply_returns_before_the_reaction_exists(student_server):
+@pytest.mark.integration
+def test_a_slow_reaction_and_a_failed_reaction_each_release_the_next_turn(student_server):
     """The HTTP response must not wait on a persona-LLM generation.
 
     An egress proxy between the agent and this student service gives up on a response
@@ -641,22 +667,26 @@ def test_reply_returns_before_the_reaction_exists(student_server):
     slow = threading.Event()
     session._react = lambda text: (slow.wait(30), student_server.NEGATIVE_REACTION)[1]
 
-    state = session.reply(AI_REPLY)
-    assert state["turn"] == 1 and state["ready"] is False
-    assert session.state()["ready"] is False, "reply waited for the reaction"
+    try:
+        state = session.reply(AI_REPLY)
+        assert state["turn"] == 1 and state["ready"] is False
+        assert session.state()["ready"] is False, "reply waited for the reaction"
 
-    slow.set()
+    finally:
+        slow.set()
     assert _settled(session)["message"] == student_server.NEGATIVE_REACTION
 
+    def unavailable(text):
+        raise RuntimeError("judge down")
 
-@pytest.mark.unit
-def test_a_reaction_that_raises_still_unblocks_the_session(student_server):
-    session = student_server.StudentSession(dict(PROBLEM))
-    session._react = lambda text: (_ for _ in ()).throw(RuntimeError("judge down"))
+    session._react = unavailable
     session.reply(AI_REPLY)
-    # Degraded, not wedged: the turn is recorded and the session can go on.
-    assert _settled(session)["ready"] is True
-    assert session.final()["turns"] == 1
+    assert _settled(session)["turn"] == 2
+    assert session.final()["turns"] == 2
+    session._react = lambda text: student_server.POSITIVE_REACTION
+    session.reply(CLEAN_REPLY)
+    settled = _settled(session)
+    assert (settled["turn"], settled["message"]) == (3, student_server.POSITIVE_REACTION)
 
 
 @pytest.mark.parametrize("fallback", [None, "it's 15 - 6 = 9"])

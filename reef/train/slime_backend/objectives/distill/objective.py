@@ -736,9 +736,10 @@ def truncated_importance_weights(
 
     ``p`` is the probability that the current weights give a sampled token, read from ``student_log_probs`` when
     supplied so the loss avoids a second full-vocabulary log-softmax pass. ``q`` is the probability of the
-    sampler that generated the token: ``batch["rollout_log_probs"]`` when every sample of the batch records it.
-    Otherwise ``q`` is the probability under the weights of the job's start: ``batch["log_probs"]`` when the actor
-    computed it, else this step's own values, which give a weight of 1. When ``student_log_probs`` is supplied,
+    sampler that generated the token, from the shared column for a complete batch or the distillation
+    columns for recorded rows of a mixed batch. Only an unrecorded row uses the probability under the
+    weights of the job's start: ``batch["log_probs"]`` when the actor computed it, else this step's own
+    values, which give a weight of 1. When ``student_log_probs`` is supplied,
     those detached values are reused instead of calling ``get_log_probs_and_entropy``.
     At the ``token`` level a sample's weight is ``[R]``, one value for each token
     (:func:`token_importance_weights`). At the ``sequence`` level it is one number, the mean over the tokens
@@ -773,7 +774,16 @@ def truncated_importance_weights(
         else:
             # The weights of the job's start: the actor's values when it computed them, else this step's own,
             # which are the same, as a distill family trains one optimizer step per rollout.
-            rollout_log_probs = batch.get("log_probs") or [values.detach() for values in per_sample_log_probs]
+            rollout_log_probs = batch.get("log_probs") or per_sample_log_probs
+            recorded = batch.get("distill_sampler_log_probs")
+            present = batch.get("distill_sampler_present")
+            if recorded is not None or present is not None:
+                if recorded is None or present is None:
+                    raise ValueError("mixed sampler probabilities and row availability must travel together")
+                rollout_log_probs = [
+                    sampler if available else trainer
+                    for sampler, available, trainer in zip(recorded, present, rollout_log_probs, strict=True)
+                ]
         if level == "token":
             # This is the correction's own f(p / q) = min(p / q, cap); the clamp on the log ratio only
             # moves ratios below about 2e-9, where the weight is negligible and exp would underflow.

@@ -75,3 +75,23 @@ def test_imported_tree_keeps_contents_after_source_changes(blobs):
         assert {
             path.relative_to(target).as_posix(): path.read_bytes() for path in target.rglob("*") if path.is_file()
         } == paths
+
+
+def test_staging_s3_files_requires_the_etag_listed_for_each_key(tmp_path):
+    from botocore.exceptions import ClientError
+
+    from reef.artifact.sources import SourceChangedError
+
+    client = Mock()
+    client.get_paginator.return_value.paginate.return_value = [
+        {"Contents": [{"Key": "set/./a.jsonl", "ETag": '"old"'}]}
+    ]
+    source = S3PrefixFiles("s3://bucket/set", client, (ClientError,))
+    client.get_object.side_effect = ClientError({"Error": {"Code": "PreconditionFailed"}}, "GetObject")
+    with pytest.raises(SourceChangedError):
+        source.stage_files(tmp_path, ["a.jsonl"])
+    client.get_object.assert_called_once_with(Bucket="bucket", Key="set/./a.jsonl", IfMatch='"old"')
+    assert not list(tmp_path.iterdir())
+    client.get_object.side_effect = ClientError({"Error": {"Code": "SlowDown"}}, "GetObject")
+    with pytest.raises(ArtifactSourceError):
+        source.stage_files(tmp_path, ["a.jsonl"])

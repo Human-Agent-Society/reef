@@ -153,6 +153,92 @@ def open_durable_store(request, tmp_path):
     task_files.close()
 
 
+def test_sync_revisions_follow_direct_marks_holds_and_lost_uses(open_durable_store, monkeypatch):
+    scopes = [("acme", "direct"), ("acme", "holder")]
+    with closing(open_durable_store()) as store, closing(open_durable_store()) as reader:
+        store.holds.hold("acme", "holder", "trajectory_set", "set", "train")
+        original = trajectory("t", scenarios={"direct": "train"}, trajectory_sets=["set"], note="original")
+        before = reader.uses.sync_revisions(scopes)
+        (first,) = store.create("acme", [original])
+        created = reader.uses.sync_revisions(scopes)
+        assert set(created) == set(scopes)
+        assert all(created[key] != before.get(key) for key in scopes)
+        assert reader.uses.sync_revisions([("other", "direct")]) == {}
+
+        # No use changed on an idempotent retry.
+        store.create("acme", [original])
+        assert reader.uses.sync_revisions(scopes) == created
+        assert store.delete("acme", "t")
+        removed = reader.uses.sync_revisions(scopes)
+        assert all(removed[key][0] != created[key][0] for key in scopes)
+
+        # Fail after recording notifications, before commit. Even a subsequent write cannot leak them.
+        write = store.write_sync_revisions
+
+        def fail(connection):
+            write(connection)
+            raise InterruptedError("before commit")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "write_sync_revisions", fail)
+            with pytest.raises(InterruptedError):
+                store.deleted_items.restore("acme", ["t"])
+        store.create("acme", [trajectory("unmarked")])
+        assert reader.read("acme", "t") is None
+        assert reader.uses.sync_revisions(scopes) == removed
+        store.deleted_items.restore("acme", ["t"])
+        restored = reader.uses.sync_revisions(scopes)
+        assert all(restored[key][0] != removed[key][0] for key in scopes)
+        assert reader.read("acme", "t").metadata == first.metadata
+
+        store.update("acme", ["t"], {"scenarios": {"direct": None}})
+        edited = reader.uses.sync_revisions(scopes)
+        assert edited[scopes[0]] != restored[scopes[0]]
+        assert edited[scopes[1]] == restored[scopes[1]]
+        store.delete_scenario(*scopes[0])
+        assert reader.uses.sync_revisions(scopes) == {scopes[1]: edited[scopes[1]]}
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.sampled_from(["direct", "holder", "other"]), min_size=1, max_size=12))
+def test_sync_repairs_change_only_the_requested_scope_and_preserve_uses(names):
+    with closing(SQLiteDataStore(None, LocalTaskFileStore())) as store:
+        scopes = [("acme", "direct"), ("acme", "holder"), ("other", "direct")]
+        store.holds.hold("acme", "holder", "trajectory_set", "held", "train")
+        store.create("acme", [trajectory("t", scenarios={"direct": "train"}, trajectory_sets=["held"])])
+        original = [store.uses.page(*scope, kinds=["trajectory"]) for scope in scopes]
+        previous = store.uses.sync_revisions(scopes)
+        for name in names:
+            requested = ("other", "direct") if name == "other" else ("acme", name)
+            assert store.uses.request_sync(*requested)
+            current = store.uses.sync_revisions(scopes)
+            assert {scope for scope in scopes if current.get(scope) != previous.get(scope)} == {requested}
+            previous = current
+        assert [store.uses.page(*scope, kinds=["trajectory"]) for scope in scopes] == original
+
+
+@settings(deadline=None, max_examples=6)
+@given(st.integers(1, MAX_QUERY_LIMIT))
+@example(499)
+@example(500)
+@example(MAX_QUERY_LIMIT)
+def test_sync_revision_lookups_bound_the_variables_of_each_scope_pair(count):
+    with closing(LocalTaskFileStore()) as files, closing(SQLiteDataStore(None, files)) as store:
+        with store.transaction(read_only=True) as connection:
+            connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+        scopes = [("acme", f"s{i}") for i in range(count)]
+        # Keep a token in every chunk. Another owner of the same scenario must stay out of the result.
+        selected = {*scopes[:: IN_LIST_SIZE // 2], scopes[-1]}
+        for scope in sorted(selected):
+            store.uses.request_sync(*scope)
+        store.uses.request_sync("other", scopes[-1][1])
+        expected = store.uses.sync_revisions(sorted(selected))
+        assert set(expected) == selected
+        assert store.uses.sync_revisions(scopes) == expected
+        with pytest.raises(ValueError, match="at most"):
+            store.uses.sync_revisions([scopes[0]] * (MAX_QUERY_LIMIT + 1))
+
+
 def test_created_items_keep_their_content_and_arrival_order(store):
     first, second = store.create("acme", [trajectory("t1", "one"), trajectory("t2", "two", note="kept")])
     assert first.sequence < second.sequence
@@ -3359,6 +3445,29 @@ def test_a_scenario_that_holds_a_collection_follows_the_benchmarks_of_the_collec
     assert store.holds.release("acme", "review", "collection", "coding", "train")
     assert store.task_collections.delete("acme", "coding")
     assert uses_of(store, "review") == [("sort", "eval", "full"), ("mul", "eval", "full")]
+
+
+def test_expanded_collection_and_its_task_ids_share_one_snapshot(store, tmp_path, monkeypatch):
+    store.create("acme", [benchmark_task(tmp_path, "z", "a", "b"), benchmark_task(tmp_path, "x", "a")])
+    store.task_collections.write("acme", TaskCollection("inner", ("a", "b")))
+    outer = TaskCollection("outer", ("b", "empty"), ("inner",), "benchmark")
+    store.task_collections.write("acme", outer)
+    with pytest.raises(CollectionNotFoundError):
+        store.task_collections.read_expanded("other", "outer")
+    read_members = store.holds.benchmark_members
+
+    def edit_between_reads(connection, owner, benchmarks):
+        # Only the file-backed stores permit a concurrent write. Make the old expansion stale
+        # before a new task joins it. No snapshot should see both the old collection and this task.
+        if not isinstance(store, SQLiteDataStore) or store.wal_file is not None:
+            store.task_collections.write("acme", TaskCollection("inner", ("b",)))
+            store.create("acme", [benchmark_task(tmp_path, "new", "a")])
+        return read_members(connection, owner, benchmarks)
+
+    monkeypatch.setattr(store.holds, "benchmark_members", edit_between_reads)
+    collection, groups = store.task_collections.read_expanded("acme", "outer")
+    assert collection == outer
+    assert list(groups.items()) == [("b", ("z",)), ("empty", ()), ("a", ("z", "x"))]
 
 
 def test_the_task_counts_of_benchmarks_and_collections_count_a_shared_task_once(store, tmp_path, monkeypatch):

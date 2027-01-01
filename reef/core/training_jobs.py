@@ -11,6 +11,21 @@ JobState = Literal["running", "finished", "failed"]
 
 
 @dataclass(frozen=True)
+class TrainingAttempt:
+    """One dispatch of a training job within a backend's run scope.
+
+    Values: the queue's job ID, creation sequence and attempt number. A retry advances the attempt
+    number. Recreating a retained or deleted job ID gets a new creation sequence.
+
+    Purpose: a recoverable training component binds external work and stop requests to this identity.
+    """
+
+    job_id: str
+    created_sequence: int
+    attempt_count: int
+
+
+@dataclass(frozen=True)
 class SavedCheckpoint:
     """A checkpoint a job saved: the step that saved it, where it is, what Reef publishes of it, and its metrics.
 
