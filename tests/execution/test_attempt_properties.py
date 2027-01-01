@@ -11,6 +11,7 @@ from hypothesis import strategies as st
 from reef.core.work.queue import MAX_LOG_LINES, NewWork, WorkItem, WorkLogLine
 from reef.execution import work_logs
 from reef.execution.workers import QueueWorker
+from reef.protocol.base import failure_text
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
@@ -31,6 +32,7 @@ def make_log_record(message: str) -> logging.LogRecord:
 @settings(max_examples=32, deadline=None)
 @example("\n exhausted\r\n")
 @example("   ")
+@example("\0")
 @given(st.text(max_size=64))
 def test_refusals_release_the_claim_and_leave_the_item_readable(reason):
     now = 100.0
@@ -48,11 +50,11 @@ def test_refusals_release_the_claim_and_leave_the_item_readable(reason):
             row = queue.read("jobs", action)
             assert row.worker_id is None and row.lease_expires_at is None
             if action == "defer":
-                assert row.error == (reason.strip() or "waiting for capacity")
+                assert row.error == failure_text(reason, default="waiting for capacity")
                 assert row.state == "queued" and row.deferred_attempt_count == 1
                 assert row.available_at == now + worker.first_deferral_seconds
             else:
-                assert row.error == (reason.strip() or "the work item failed")
+                assert row.error == failure_text(reason, default="the work item failed")
                 assert row.state == "failed" and row.deferred_attempt_count == 0
 
 
