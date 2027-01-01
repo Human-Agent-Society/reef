@@ -6,6 +6,7 @@ exit monitoring, and reverse-order shutdown.
 
 from __future__ import annotations
 
+import codecs
 import copy
 import json
 import os
@@ -86,6 +87,8 @@ class _Stack:
         self.routing_controller = routing_controller
         self._executors: dict[str, Executor] = {}
         self._log_offsets: dict[str, int] = {}
+        self.log_decoders: dict[str, codecs.IncrementalDecoder] = {}
+        self.log_locks: dict[str, threading.Lock] = {}
         self._stopping = threading.Event()
         self._unexpected_exit = threading.Event()
         self._closed = False
@@ -100,16 +103,30 @@ class _Stack:
         status = executor.rpc(0, "status", timeout=10)
         return name in status and status[name] is None
 
-    def _drain_log(self, name: str) -> None:
+    def _drain_log(self, name: str, *, final: bool = False) -> None:
         executor = self._executors[name]
-        content, offset = executor.rpc(0, "read_log", args=(name, self._log_offsets.get(name, 0)), timeout=10)
-        self._log_offsets[name] = offset
-        if content:
-            with (self.run_dir / f"{name}.log").open("a") as handle:
-                handle.write(content)
-            # The run directory keeps the content when the terminal has hung up.
-            with suppress(OSError):
-                print(content, end="", flush=True)
+        # Shutdown can overlap the watchdog's last RPC. Only one reader can advance this process's offset.
+        with self.log_locks.setdefault(name, threading.Lock()):
+            offset = self._log_offsets.get(name, 0)
+            decoder = self.log_decoders.setdefault(name, codecs.getincrementaldecoder("utf-8")("replace"))
+            # Drain through the first observed end. A busy writer cannot keep a watchdog pass alive forever.
+            end = None
+            while end is None or offset < end:
+                chunk, size = executor.rpc(0, "read_log", args=(name, offset), timeout=10)
+                if end is None:
+                    end = size
+                if not chunk:
+                    break
+                with (self.run_dir / f"{name}.log").open("ab") as handle:
+                    handle.write(chunk)
+                offset += len(chunk)
+                self._log_offsets[name] = offset
+                # A code point can straddle two chunks or two polls. The mirror survives a terminal hangup.
+                with suppress(OSError):
+                    print(decoder.decode(chunk), end="", flush=True)
+            if final:
+                with suppress(OSError):
+                    print(decoder.decode(b"", final=True), end="", flush=True)
 
     def _wait_ready(self, process: Mapping[str, Any], executor: Executor, deadline: float) -> None:
         while not self._stopping.is_set() and not self.stop_requested:
@@ -381,7 +398,7 @@ class _Stack:
             for name, executor in ordered:
                 try:
                     executor.rpc(0, "shutdown", kwargs={"grace": 0}, timeout=15)
-                    self._drain_log(name)
+                    self._drain_log(name, final=True)
                 except Exception as exc:
                     log_status(f"{name}: process cleanup failed: {exc}")
                 finally:
