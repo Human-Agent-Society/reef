@@ -215,7 +215,8 @@ or ``nop``, it takes no ``log_probs`` either.
    409
        ``model_not_ready``: the active version has not loaded yet. Send the request again later. Or a known ``start_id``
        with another body: use a new ID. ``evaluation_inputs_changed`` means that the eligible inputs differ from
-       ``expected_inputs_digest``. Review the change before making a new request.
+       ``expected_inputs_digest``. This includes a task that left the eval split and an empty or missing
+       collection or benchmark. Review the change before making a new request.
    501
        ``start_id`` on a store without keyed starts (`Read evaluation capabilities`_).
 

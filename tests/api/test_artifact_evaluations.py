@@ -1265,6 +1265,11 @@ def test_an_evaluation_on_a_collection_runs_its_eval_tasks_and_scores_each_bench
             for refused in ({**body, "task_names": ["add"]}, {**body, "collection": "missing"}):
                 response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=refused)
                 assert response.status == 400, await response.text()
+            for absent in ({"task_names": ["missing"]}, {"collection": "missing"}, {"benchmark": "missing"}):
+                bound = {"artifact_id": artifact_id, "harness": body["harness"], "expected_inputs_digest": "0" * 64}
+                response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json={**bound, **absent})
+                assert response.status == 409, await response.text()
+                assert (await response.json())["error"]["code"] == "evaluation_inputs_changed"
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
             assert response.status == 202, await response.text()
             accepted = await response.json()
