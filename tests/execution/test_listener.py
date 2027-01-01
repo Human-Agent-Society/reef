@@ -95,7 +95,7 @@ connection.close()
         child.wait()
 
 
-def test_no_inherited_listener_is_none_and_a_wrong_descriptor_is_refused(tmp_path) -> None:
+def test_no_inherited_listener_is_none_and_a_wrong_descriptor_is_refused() -> None:
     assert inherited_listener({}) is None
     with pytest.raises(ValueError, match="does not name an open socket"):
         inherited_listener({LISTENER_FD_ENV: "not a descriptor"})
