@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -158,9 +158,19 @@ def resolved_job(
     return replace(job, start=start)
 
 
+def ordered_checkpoints(entries: Iterable[StoredCheckpoint], *, listing: bool = False) -> list[StoredCheckpoint]:
+    """Read append-only progress in step order, collapsing a replay only if the payload agrees."""
+    steps: dict[int, StoredCheckpoint] = {}
+    for entry in entries:
+        step = entry.checkpoint.step
+        if steps.setdefault(step, entry) != entry and not listing:
+            raise ValueError(f"conflicting saved checkpoints for step {step}")
+    return [steps[step] for step in sorted(steps)]
+
+
 def status_from_item(item: WorkItem) -> JobStatus:
     """The ``JobStatus`` of the job in ``item``: running until the item is final, then finished or failed."""
-    checkpoints = tuple(entry.checkpoint for entry in JOB_KIND_CONTRACT.progress_of(item))
+    checkpoints = tuple(entry.checkpoint for entry in ordered_checkpoints(JOB_KIND_CONTRACT.progress_of(item)))
     result = JOB_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
     if result is not None:
         return JobStatus(item.id, "finished", checkpoints, metrics=result.metrics)
@@ -244,7 +254,8 @@ def listed_checkpoints(item: WorkItem) -> list[StoredCheckpoint]:
             checkpoints.append(StoredCheckpoint.from_json(entry))
         except ValueError:
             continue
-    return checkpoints
+    # A conflicting replay fails this job's status. Keep the first payload visible in the diagnostic listing.
+    return ordered_checkpoints(checkpoints, listing=True)
 
 
 def scenario_job(queue: WorkQueue, scenario: str, job_id: str) -> dict[str, JsonValue] | None:

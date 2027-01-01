@@ -9,7 +9,7 @@ from typing import Literal
 from reef.core.components import WEIGHTS_COMPONENT
 from reef.core.trainer_stores import TrainerStores
 from reef.core.training_request import TrainingRequest
-from reef.storage.scenario.commits import CommitRecord
+from reef.storage.scenario.commits import CommitHistoryError, CommitRecord
 from reef.train.harness_backend.facts import HARNESS_COMPONENT
 from reef.train.types.commits import PreparedCommit
 from reef.train.types.results import TrainingCommit
@@ -61,7 +61,7 @@ class CommittedJob:
     """What a trainer's commits say of one of its jobs.
 
     Values: ``request_id`` is the non-empty ID of the training request whose data the job trained, or None
-    for a job that an older Reef started without one. ``artifact_id`` is the non-empty ID of the artifact that the job's newest committed checkpoint
+    for a job that an older Reef started without one. ``artifact_id`` is the non-empty ID of the artifact that the job's greatest committed step
     published, or None while the job published none. ``outcome`` is ``finished`` or ``failed`` once control
     committed the job's end, and None before: control commits each checkpoint of a job before its end, so a job with
     an outcome has its newest checkpoint committed. ``error`` is the non-empty error of a failed job, and None
@@ -116,12 +116,33 @@ def owns_record(record: CommitRecord, component: str, names: Sequence[str], stor
     return record.component is None or (record.operation == "sync" and record.component == component)
 
 
+def checkpoint_step(record: CommitRecord) -> int:
+    """The step with both checkpoint and job evidence in a retained training commit."""
+    event = (record.metrics or {}).get("training_job")
+    step = event.get("step") if isinstance(event, Mapping) else None
+    if (
+        not record.trained_artifact
+        or not record.training_job_id
+        or not isinstance(event, Mapping)
+        or event.get("job_id") != record.training_job_id
+        or event.get("event") != "checkpoint"
+        or not isinstance(step, int)
+        or isinstance(step, bool)
+        or step < 0
+    ):
+        raise CommitHistoryError(
+            f"cannot recover checkpoint step of job {record.training_job_id} at commit {record.commit_number}"
+        )
+    return step
+
+
 def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
     """The ``CommittedJob`` of each job that ``records`` name, by job ID. ``records`` are the training commits of one
     trainer in commit number order. A commit names its job's request in ``metrics["training_request"]``, a
     commit that saved a checkpoint names the artifact of its trainer's component, and the commit of a job's end
     names its outcome in ``metrics["training_job"]["event"]``."""
     jobs: dict[str, CommittedJob] = {}
+    greatest: dict[str, int] = {}
     for record in records:
         job_id = record.training_job_id
         if job_id is None:
@@ -139,6 +160,14 @@ def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
         # ``checkpoint``.
         event = (record.metrics or {}).get("training_job")
         ended = event.get("event") if isinstance(event, Mapping) else None
+        # Recipe rounds select the furthest checkpoint, even when a lower step became readable later.
+        # Old commits without a step retain their original publication-order behavior.
+        step = event.get("step") if isinstance(event, Mapping) else None
+        if artifact_id and isinstance(step, int) and not isinstance(step, bool):
+            if step <= greatest.get(job_id, -1):
+                artifact_id = None
+            else:
+                greatest[job_id] = step
         outcome: Literal["finished", "failed"] | None = known.outcome
         error = known.error
         if ended == "finished":

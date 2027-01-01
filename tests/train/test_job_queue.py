@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from itertools import permutations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -43,7 +44,14 @@ from reef.core.snapshot import RootSource, SnapshotRef
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
-from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
+from reef.core.work.jobs import (
+    CheckPayload,
+    JobCheckPayload,
+    JobPayload,
+    JobRequestSummary,
+    JobResult,
+    StoredCheckpoint,
+)
 from reef.core.work.queue import FINAL_STATES, NewWork, WorkItem
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, STORED_CONTENT_KEY, ExperimentRun, job_kind
 from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR, TRAINING_REQUESTS_QUEUE, request_work
@@ -217,6 +225,69 @@ def worked(tmp_path):
     yield queue, component, worker
     checks.stop()
     worker.stop()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("order", list(permutations((2, 4, 8))))
+@pytest.mark.parametrize("terminal", ["running", "finished", "failed"])
+@pytest.mark.parametrize("branch", [None, "branch"])
+def test_each_checkpoint_is_committed_once_across_late_arrivals_replays_and_restarts(order, terminal, branch):
+    queue = memory_coordination(lease_seconds=60).work_queue
+    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+    claim = queue.take(JOBS_QUEUE, "worker", [job_kind("steps")])
+    view = JobQueueComponent(StepFacts(), queue)
+    state = JobLoopState("base", (RunningJob("j1", "origin", train_from=branch),))
+    entries = []
+    published = []
+    for number, step in enumerate(order):
+        saved = SavedCheckpoint(step, f"path-{step}", None, {"loss": step}, frozenset({f"p{step}"}), f"stored-{step}")
+        entries.append(StoredCheckpoint(saved).to_json())
+        queue.append_progress(JOBS_QUEUE, "j1", "worker", entries[-1], number=number, claim=claim)
+        if number == 2:
+            # An identical replay and the terminal outcome can both arrive before control next polls.
+            entries.append(entries[-1])
+            queue.append_progress(JOBS_QUEUE, "j1", "worker", entries[-1], number=3, claim=claim)
+            if terminal == "finished":
+                queue.finish(JOBS_QUEUE, "j1", "worker", JobResult().to_json(), claim=claim)
+            if terminal == "failed":
+                queue.fail(JOBS_QUEUE, "j1", "worker", "failure", retryable=False, claim=claim)
+        item = queue.read(JOBS_QUEUE, "j1")
+        assert list(item.progress) == entries
+        expected = sorted(entries[: number + 1], key=lambda row: row["step"])
+        assert job_json(item)["checkpoints"] == expected
+        assert [StoredCheckpoint(c).to_json() for c in view.status("j1").checkpoints] == expected
+        with closing(JobLoop(view, scenario="s")) as loop:
+            publication = loop.poll(state, late_parent=lambda job_id, step: "earlier").result
+        assert publication.artifact.content == saved.content
+        assert publication.metrics["training_job"]["step"] == publication.metrics["loss"] == step
+        late = step < max([*published, step]) and branch is None
+        assert publication.isolated == late
+        assert publication.train_from == ("earlier" if late else branch)
+        published.append(step)
+        state = JobLoopState.from_dict(publication.state)
+        assert state.jobs[0].checkpoint_steps == tuple(sorted(published))
+        assert state.start == ("base" if branch else f"path-{max(published)}")
+        with closing(JobLoop(view, scenario="s")) as loop:
+            if number == 2 and terminal != "running":
+                state = JobLoopState.from_dict(loop.poll(state).result.state)
+                assert not state.jobs and state.finished_jobs == 1 and state.last_job.event == terminal
+            assert loop.poll(state) is None
+
+
+@pytest.mark.integration
+def test_conflicting_checkpoint_replay_fails_that_job_without_hiding_the_original():
+    with closing(memory_coordination()) as coordination:
+        queue = coordination.work_queue
+        queue.append(queued_step())
+        claim = queue.take(JOBS_QUEUE, "worker", [job_kind("steps")])
+        saved = SavedCheckpoint(1, "path", None, content="stored")
+        for number, checkpoint in enumerate((saved, replace(saved, content="other"))):
+            queue.append_progress(
+                JOBS_QUEUE, "j1", "worker", StoredCheckpoint(checkpoint).to_json(), number=number, claim=claim
+            )
+        status = JobQueueComponent(StepFacts(), queue).status("j1")
+        assert status.state == "failed" and "conflicting saved checkpoints" in status.error
+        assert job_json(queue.read(JOBS_QUEUE, "j1"))["checkpoints"] == [StoredCheckpoint(saved).to_json()]
 
 
 @pytest.mark.integration

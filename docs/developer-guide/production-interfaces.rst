@@ -762,7 +762,8 @@ process: the subclass names only its factory.
    * - ``TrainingComponent.submit(job)``, ``status(job_id)``, ``cancel(job_id)``
      - Yes
      - The training service runs a job, polls it, and stops it
-     - ``status`` returns a ``JobStatus`` with the state and the saved checkpoints
+     - ``status`` returns a ``JobStatus`` with the state and the saved checkpoints in increasing step order.
+       A new checkpoint can appear before one reported on an earlier poll. The last poll must include all steps.
    * - ``TrainingComponent.accepted_job(job_id)``
      - No
      - Before control's trainer submits a job

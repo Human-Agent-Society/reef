@@ -28,7 +28,7 @@ from tests.support.request_training import (
     request_body,
     trained_sessions,
 )
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
+from tests.support.runtime_stubs import VERSION_FILE, StubInferenceRuntime, StubTrainingComponent
 from tests.support.serving import wait_for_serving
 
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError
@@ -44,11 +44,12 @@ from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.job_loop import JobLoopState, RunningJob
 from reef.control.trainers.request_job_data import RequestDataError, RequestJobData, WrittenRequest
+from reef.control.trainers.trainer_types import committed_jobs
 from reef.control.workers.training import SUBMISSION_RETRY_SECONDS, LocalTrainingWorkers, SubmissionRepeatedError
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.tasks.harbor import write_harbor_task
-from reef.core.training_jobs import JobStatus
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.core.work.queue import NewWork, WorkItem
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
@@ -330,6 +331,52 @@ def test_restarts_preserve_the_job_and_block_start_changes_until_its_checkpoint_
     recovered = dispatcher.lifecycle.registry.reload("math")
     assert recovered.repository.require_current_artifact().revision == recovered.repository.start_artifact.revision
     assert [event for event in job_events(recovered) if event] == COMPLETED * 2
+
+
+@pytest.mark.integration
+def test_a_late_checkpoint_branches_without_reparenting_or_reactivating_newer_steps(
+    tmp_path: Path, deployment: Deployment
+) -> None:
+    training = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
+    scenario = loaded(dispatcher)
+    root = root_artifact(scenario)
+    queue_request(scenario)
+    submit_job(scenario)
+    [job] = submitted_jobs(training, 1)
+    saved = {}
+    artifacts = {}
+    for step in (8, 4, 2, 6):
+        path = tmp_path / f"step-{step}"
+        path.mkdir()
+        (path / VERSION_FILE).write_text(f"w{step}")
+        saved[step] = SavedCheckpoint(step, str(path), str(path), {"loss": step})
+        status = "finished" if step == 6 else "running"
+        training.statuses[job.job_id] = JobStatus(job.job_id, status, tuple(saved[s] for s in sorted(saved)))
+        result = next_commit(scenario)
+        assert result.metrics["training_job"]["step"] == result.metrics["loss"] == step
+        scenario.training_commits.commit(result)
+        scenario = dispatcher.lifecycle.registry.reload("math")
+        record = scenario.store.history()[-1]
+        artifacts[step] = record.artifact_ids["weights"]
+        assert record.isolated == (step != 8)
+        assert record.activated == (step == 8)
+        assert scenario.artifact_status()["weights"] == {"active": artifacts[8], "training_start": artifacts[8]}
+        assert loop_state(scenario).start == saved[8].path
+        assert loop_state(scenario).jobs[0].checkpoint_steps == tuple(sorted(artifacts))
+        if step != 6:
+            assert scenario.next_commit() is None
+    settle_job(scenario)
+    assert scenario.next_commit() is None
+    assert job_events(scenario) == ["submitted", *(["checkpoint"] * 4), "finished"]
+    assert committed_jobs(scenario.store.history())[job.job_id].artifact_id == artifacts[8]
+    parents = scenario.snapshot_queries.artifact_parents(scenario.commit_number, ("weights",))
+    assert {step: parents[artifact] for step, artifact in artifacts.items()} == {
+        8: root,
+        4: root,
+        2: root,
+        6: artifacts[4],
+    }
 
 
 @pytest.mark.integration
