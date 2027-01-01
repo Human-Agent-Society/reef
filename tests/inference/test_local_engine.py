@@ -80,12 +80,24 @@ def test_the_engine_starts_with_the_first_scenarios_model_and_refuses_another(tm
 
 @pytest.mark.integration
 def test_an_engine_that_exits_fails_the_start_and_the_next_scenario_starts_it_again(tmp_path: Path) -> None:
-    runtime, _ = engine_runtime(tmp_path, "raise SystemExit(3)")
-    with pytest.raises(StartupFailedError, match="exited with code 3"):
-        runtime.endpoint_model_name("first", str(tmp_path))
-    assert runtime.serving_model is None and runtime.process is None
-    with pytest.raises(StartupFailedError, match="no directory on this host"):
-        runtime.endpoint_model_name("second", str(tmp_path / "missing"))
+    runtime, arguments = engine_runtime(tmp_path, "raise SystemExit(3)")
+    try:
+        with pytest.raises(StartupFailedError, match="exited with code 3"):
+            runtime.endpoint_model_name("first", str(tmp_path))
+        assert runtime.serving_model is runtime.process is runtime.process_token is None
+
+        (tmp_path / "engine.py").write_text(ENGINE)
+        model = tmp_path / "replacement"
+        with pytest.raises(StartupFailedError, match="no directory on this host"):
+            runtime.endpoint_model_name("second", str(model))
+        assert not arguments.exists()
+
+        model.mkdir()
+        assert runtime.endpoint_model_name("second", str(model)) == str(model)
+        assert json.loads(arguments.read_text())[1:] == [str(model), str(model)]
+        assert runtime.serving_model == str(model) and health_ok(runtime)
+    finally:
+        runtime.shutdown()
 
 
 def health_ok(runtime: LocalEngineRuntime) -> bool:
@@ -561,38 +573,37 @@ def test_local_engine_retains_process_and_token_when_stop_times_out(
 ) -> None:
     model = tmp_path / "model-a"
     model.mkdir()
-    runtime, _ = engine_runtime(tmp_path)
-
-    class FakeProcess(subprocess.Popen[bytes]):
-        def __init__(self, pid: int, code: int | None) -> None:
-            self.pid = pid
-            self.returncode = code
-
-        def poll(self) -> int | None:
-            return self.returncode
-
-    fake_process = FakeProcess(404, returncode)
-    runtime.process = fake_process
-    runtime.process_token = "tok-keep"
-    runtime.serving_model = str(model)
-    started: list[str] = []
-
-    def fail_stop(process: subprocess.Popen[bytes], *, token: str | None = None, timeout: float = 0.0) -> None:
-        raise TimeoutError("engine process tree did not stop")
-
-    monkeypatch.setattr("reef.inference.local_engine.stop_process_tree", fail_stop)
-    monkeypatch.setattr(runtime, "start", lambda name: started.append(name))
-
-    with pytest.raises(TimeoutError, match="did not stop"):
-        runtime.shutdown()
-    assert runtime.process is fake_process
-    assert runtime.process_token == "tok-keep"
-
-    with serving_work(threading.Event(), redeploy=True), pytest.raises(TimeoutError, match="did not stop"):
+    runtime, arguments = engine_runtime(tmp_path)
+    try:
         runtime.endpoint_model_name("math", str(model))
-    assert runtime.process is fake_process
-    assert runtime.process_token == "tok-keep"
-    assert started == []
+        first, first_token = runtime.process, runtime.process_token
+        assert first is not None and first_token
+        if returncode is not None:
+            first.kill()
+            assert first.wait(timeout=10) == returncode
+        arguments.unlink()
+
+        def fail_stop(process: subprocess.Popen[bytes], *, token: str | None = None, timeout: float = 0.0) -> None:
+            assert process is first and token == first_token
+            raise TimeoutError("engine process tree did not stop")
+
+        with monkeypatch.context() as patch:
+            patch.setattr("reef.inference.local_engine.stop_process_tree", fail_stop)
+            with pytest.raises(TimeoutError, match="did not stop"):
+                runtime.shutdown()
+            assert runtime.process is first and runtime.process_token == first_token
+            with serving_work(threading.Event(), redeploy=True), pytest.raises(TimeoutError, match="did not stop"):
+                runtime.endpoint_model_name("math", str(model))
+            assert runtime.process is first and runtime.process_token == first_token
+            assert not arguments.exists() and first.poll() == returncode
+
+        with serving_work(threading.Event(), redeploy=True):
+            assert runtime.endpoint_model_name("math", str(model)) == str(model)
+        assert first.poll() is not None and runtime.process is not first
+        assert runtime.process_token and runtime.process_token != first_token
+        assert arguments.is_file() and health_ok(runtime)
+    finally:
+        runtime.shutdown()
 
 
 @pytest.mark.property

@@ -324,7 +324,7 @@ def test_an_anthropic_stream_writer_emits_signature_delta_before_closing_thinkin
 
 
 # Fixes: 8eb099207, 4cae813ad
-@pytest.mark.unit
+@pytest.mark.property
 def test_finished_tool_sequences_follow_the_ordered_prefix_model() -> None:
     """Check every pair of lists through length three over this alphabet, including duplicate calls.
 
@@ -338,7 +338,10 @@ def test_finished_tool_sequences_follow_the_ordered_prefix_model() -> None:
     for stream, final in product(streams, completions):
         deltas = [StreamedToolCall(i, name, args) for i, (name, args) in enumerate(stream)]
         relay = openai_relay(*deltas)
-        relay.piece("text", "<tool_call>")
+        sent = tool_deltas(relay.piece("text", "<tool_call>"))
+        assert [(delta["index"], delta["function"]["name"], delta["function"]["arguments"]) for delta in sent] == [
+            (i, *call) for i, call in enumerate(stream)
+        ]
         required = {i for i, call in enumerate(stream) if call in complete}
         kept = next(
             (
@@ -361,7 +364,16 @@ def test_finished_tool_sequences_follow_the_ordered_prefix_model() -> None:
             with pytest.raises(ValueError):
                 relay.reconcile({"tool_calls": calls})
             continue
+        # A matched fragment continues at its original wire index. New calls follow
+        # every announcement, including those discarded by the complete parse.
+        tails = [
+            {"index": i, "function": {"arguments": final[j][1][len(stream[i][1]) :]}}
+            for j, i in enumerate(kept)
+            if i not in required
+        ]
+        fresh = [{"index": i, **call} for i, call in enumerate(calls[len(kept) :], start=len(stream))]
+        expected = [sent[i]["id"] for i in kept] + [call["id"] for call in fresh]
         frames = relay.reconcile({"tool_calls": calls})
-        expected = [relay._tools.ids[i] for i in kept] + [f"new-{i}" for i in range(len(kept), len(final))]
         assert [call["id"] for call in calls] == expected, (stream, final)
+        assert tool_deltas(frames) == tails + fresh, (stream, final)
         assert len(frames) == len(final) - len(required)

@@ -12,6 +12,8 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from tests.support.served_app import Served
 
+from reef.core.recipe_rounds.manifest import read_recipe_manifest
+
 EXAMPLES = Path(__file__).resolve().parents[3] / "recipes" / "minimal" / "examples"
 
 
@@ -24,6 +26,8 @@ def example_server(serve, monkeypatch):
     """Point the example at a local port while preserving the real client and HTTP transport."""
     app = web.Application()
     app.router.add_post("/reef/scenarios", serve)
+    app.router.add_get("/reef/scenarios/demo/artifacts", serve)
+    app.router.add_post("/reef/scenarios/demo/update", serve)
     app.router.add_get("/reef/scenarios/demo/inference/status", serve)
     app.router.add_post("/v1/chat/completions", serve)
     app.router.add_post("/reef/report", serve)
@@ -58,7 +62,8 @@ def test_client_reports_last_call_receipts_and_waits_for_the_new_version(
         def render(self, messages, *, template_kwargs):
             self.thinks = template_kwargs.get("enable_thinking", True)
             left = int(messages[0]["content"].split()[2])
-            self.answer = f"{left} + 2 = {left + 2}"
+            # The first run must be reported, but cannot contribute to the recipe's batch of passing runs.
+            self.answer = "I don't know" if left == 0 else f"{left} + 2 = {left + 2}"
             return [1, 2]
 
         def sample(self, sampler_path, prompt, params, *, topk_logprobs=0):
@@ -76,6 +81,9 @@ def test_client_reports_last_call_receipts_and_waits_for_the_new_version(
         def close(self):
             pass
 
+    scores = [0.0] + [1.0] * read_recipe_manifest(EXAMPLES.parent / "recipe").config["job_samples"]
+    calls_per_run = 2 if script == "agent.py" else 1
+    expected_calls = len(scores) * calls_per_run + (starts and script == "client.py")
     requests = []
     reports = []
     created = []
@@ -92,7 +100,7 @@ def test_client_reports_last_call_receipts_and_waits_for_the_new_version(
         if request.path == "/reef/report":
             reports.append(body)
             return web.json_response({})
-        assert len(requests) < 20, "client looped without disabling thinking"
+        assert len(requests) < expected_calls, "client exceeded the expected number of attempts"
         requests.append(body)
         reply = sample_chat(
             Qwen3Sampler(),
@@ -111,11 +119,48 @@ def test_client_reports_last_call_receipts_and_waits_for_the_new_version(
             with pytest.raises(SystemExit, match="no GPU is free"):
                 runpy.run_path(str(EXAMPLES / script), run_name="__main__")
     assert statuses == [] and created == [{"name": "demo"}]
-    calls_per_run = 2 if script == "agent.py" else 1
-    assert reports == [{"score": 1.0, "references": [f"call-{i * calls_per_run}"]} for i in range(1, 5)]
+    assert reports == [
+        {"score": score, "references": [f"call-{i * calls_per_run}"]} for i, score in enumerate(scores, 1)
+    ]
     assert all(request["chat_template_kwargs"] == {"enable_thinking": False} for request in requests)
-    assert len(requests) == 4 * calls_per_run + (starts and script == "client.py")
+    assert len(requests) == expected_calls
     assert ("a new version serves: a2" in capsys.readouterr().out) == starts
+
+
+@pytest.mark.integration
+def test_versions_routes_all_traffic_to_the_first_artifact_before_calling_it(monkeypatch, capsys):
+    artifacts = [
+        {"artifact_id": "recent", "active": True, "operation": "training"},
+        {"artifact_id": "initial", "active": False, "operation": "creation"},
+    ]
+    states = ["starting", "ready"]
+    calls = []
+
+    async def serve(request):
+        assert request.headers["Authorization"] == "Bearer client-token"
+        calls.append(request.path)
+        if request.path.endswith("/artifacts"):
+            return web.json_response({"artifacts": artifacts})
+        if request.method == "GET":
+            return web.json_response(status(states.pop(0), "initial"))
+        assert request.headers["x-reef-scenario"] == "demo"
+        body = await request.json()
+        if request.path.endswith("/update"):
+            assert body == {"served": {"initial": 100}}
+            return web.json_response(body)
+        assert body["model"] == "active"
+        return web.json_response({}, headers={"x-reef-artifact-id": "initial"})
+
+    with example_server(serve, monkeypatch):
+        runpy.run_path(str(EXAMPLES / "versions.py"), run_name="__main__")
+    assert calls == [
+        "/reef/scenarios/demo/artifacts",
+        "/reef/scenarios/demo/update",
+        "/reef/scenarios/demo/inference/status",
+        "/reef/scenarios/demo/inference/status",
+        "/v1/chat/completions",
+    ]
+    assert "answered by: initial" in capsys.readouterr().out
 
 
 # Fixes: 3e5083f7e

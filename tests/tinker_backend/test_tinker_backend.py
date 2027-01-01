@@ -1325,7 +1325,7 @@ def test_a_runtime_without_a_model_serves_each_scenario_the_model_that_it_names(
 
 
 def fake_tinker_sdk(*, close_error: Exception | None = None):
-    """A minimal Tinker SDK double recording session close statuses and optionally failing ``Service.close``."""
+    """Record optimizer steps, durable saves and session closes, optionally failing ``Service.close``."""
     from types import SimpleNamespace
 
     events: list[tuple[object, ...]] = []
@@ -1345,15 +1345,22 @@ def fake_tinker_sdk(*, close_error: Exception | None = None):
             return Future(SimpleNamespace(metrics={"loss:sum": -1.0}))
 
         def optim_step(self, adam_params):
+            events.append(("step",))
             return Future(None)
 
         def save_state(self, name, ttl_seconds):
-            return Future(SimpleNamespace(path=f"tinker://{name}/state"))
+            path = f"tinker://{name}/state"
+            events.append(("state", path, ttl_seconds))
+            return Future(SimpleNamespace(path=path))
 
         def save_weights_for_sampler(self, name, ttl_seconds):
-            return Future(SimpleNamespace(path=f"tinker://{name}/sampler"))
+            path = f"tinker://{name}/sampler"
+            events.append(("sampler", path, ttl_seconds))
+            return Future(SimpleNamespace(path=path))
 
     class Service:
+        role = "control"
+
         def create_rest_client(self):
             return self
 
@@ -1364,13 +1371,15 @@ def fake_tinker_sdk(*, close_error: Exception | None = None):
             return Future(SimpleNamespace(base_model=MODEL, is_lora=True, lora_rank=32))
 
         def create_training_client_from_state_with_optimizer(self, path):
+            self.role = "training"
             return Trainer()
 
         def create_lora_training_client(self, *, base_model, rank, seed):
+            self.role = "training"
             return Trainer()
 
         def close(self, status):
-            events.append(("close", status))
+            events.append(("close", self.role, status))
             return Future(None, error=close_error)
 
     class FakeModelInput:
@@ -1392,12 +1401,16 @@ def fake_tinker_sdk(*, close_error: Exception | None = None):
     )
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(("save_interval", "steps"), [(None, [3]), (1, [1, 2, 3])])
-def test_a_finished_job_closes_its_session_as_success(tmp_path, monkeypatch, save_interval, steps):
+@pytest.mark.integration
+@pytest.mark.parametrize(("save_interval", "steps"), [(None, [3]), (1, [1, 2, 3]), (2, [2, 3])])
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_a_job_closes_its_session_after_the_last_durable_checkpoint(
+    tmp_path, monkeypatch, caplog, save_interval, steps, close_fails
+):
     from reef.train.tinker_backend.client import TinkerSDKClient
 
-    sdk = fake_tinker_sdk()
+    message = "the session finish did not answer"
+    sdk = fake_tinker_sdk(close_error=TimeoutError(message) if close_fails else None)
     monkeypatch.setattr("reef.train.tinker_backend.client.tinker_sdk", lambda: sdk)
     monkeypatch.setattr("reef.integration.tinker.sampling.tinker_sdk", lambda: sdk)
     monkeypatch.setattr("reef.integration.tinker.service.tinker_sdk", lambda: sdk)
@@ -1405,36 +1418,27 @@ def test_a_finished_job_closes_its_session_as_success(tmp_path, monkeypatch, sav
     sdk_client = TinkerSDKClient(MODEL, settings, "test-only", lora_rank=32, seed=0)
     component = TinkerTrainingComponent(MODEL, settings, SingleModelClients(MODEL, sdk_client))
     component.start_jobs()
-    sdk.events.clear()
     try:
-        status = train(component, batch(3), reference(SampleObjective()), save_interval=save_interval)
+        with caplog.at_level("WARNING", logger="reef.integration.tinker.service"):
+            status = train(component, batch(3), reference(SampleObjective()), save_interval=save_interval)
+        assert status.state == "finished", status.error
+        assert [item.step for item in status.checkpoints] == steps
+        assert (message in caplog.text) is close_fails
+
+        # The job's manifests must describe exactly what the SDK saved before releasing the training session.
+        expected = []
+        previous = 0
+        for item in status.checkpoints:
+            saved = TinkerCheckpoint.read(Path(item.path))
+            assert saved.sampler_path == saved.state_path.removesuffix("/state") + "/sampler"
+            expected.extend([("step",)] * (item.step - previous))
+            expected.extend([("state", saved.state_path, None), ("sampler", saved.sampler_path, None)])
+            previous = item.step
+        expected.append(("close", "training", "success"))
+        assert sdk.events == expected
     finally:
         component.close()
-    closed = [event[1] for event in sdk.events if event[0] == "close"]
-    assert status.state == "finished" and [item.step for item in status.checkpoints] == steps
-    assert closed[:1] == ["success"]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("save_interval", [None, 1])
-def test_a_job_with_saved_weights_finishes_when_session_close_fails(tmp_path, monkeypatch, caplog, save_interval):
-    from reef.train.tinker_backend.client import TinkerSDKClient
-
-    sdk = fake_tinker_sdk(close_error=TimeoutError("the session finish did not answer"))
-    monkeypatch.setattr("reef.train.tinker_backend.client.tinker_sdk", lambda: sdk)
-    monkeypatch.setattr("reef.integration.tinker.sampling.tinker_sdk", lambda: sdk)
-    monkeypatch.setattr("reef.integration.tinker.service.tinker_sdk", lambda: sdk)
-    settings = TinkerSettings(state_dir=str(tmp_path / "state"), train_timeout_s=10)
-    sdk_client = TinkerSDKClient(MODEL, settings, "test-only", lora_rank=32, seed=0)
-    component = TinkerTrainingComponent(MODEL, settings, SingleModelClients(MODEL, sdk_client))
-    component.start_jobs()
-    sdk.events.clear()
-    with caplog.at_level("WARNING", logger="reef.integration.tinker.service"):
-        status = train(component, batch(3), reference(SampleObjective()), save_interval=save_interval)
-    component.close()
-    steps = [item.step for item in status.checkpoints]
-    assert status.state == "finished" and steps == ([3] if save_interval is None else [1, 2, 3])
-    assert "the session finish did not answer" in caplog.text
+    assert sdk.events == [*expected, ("close", "control", "success")]
 
 
 @pytest.mark.unit

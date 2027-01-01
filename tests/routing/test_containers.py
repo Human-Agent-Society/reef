@@ -1097,7 +1097,7 @@ def test_cli_invalid_utf8_is_typed_and_preserves_mutation_uncertainty() -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("encoded", [b"secret-marker invalid JSON", b"\xff"])
+@pytest.mark.parametrize("encoded", [b"secret-marker invalid JSON", b"secret-marker \xff"])
 def test_corrupt_private_state_fails_closed_with_ownership_error(tmp_path: Path, encoded: bytes) -> None:
     with DeploymentRegistry("state", root=tmp_path) as registry:
         ownership = registry.prepare("generation", tmp_path)

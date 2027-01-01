@@ -596,8 +596,8 @@ def test_checkpoint_upload_reloads_its_volume_before_it_reads_a_checkpoint(tmp_p
     assert reloads == [("checkpoints", "research")]
 
 
-@pytest.mark.unit
-def test_modal_exporter_reuses_session_and_resets_on_modal_error(tmp_path, monkeypatch) -> None:
+@pytest.mark.integration
+def test_component_reuses_the_exporter_then_recovers_and_closes_its_session(tmp_path, monkeypatch, client) -> None:
     import sys
 
     class FakeModalError(Exception):
@@ -641,7 +641,8 @@ def test_modal_exporter_reuses_session_and_resets_on_modal_error(tmp_path, monke
         exception=SimpleNamespace(Error=FakeModalError),
     )
     monkeypatch.setitem(sys.modules, "modal", fake_modal)
-    exporter = ModalCheckpointExporter(settings(tmp_path))
+    config = settings(tmp_path)
+    exporter = ModalCheckpointExporter(config)
     base = HuggingFaceRevision(MODEL, COMMIT)
 
     first = exporter.export("tinker://m/weights/s1", base)
@@ -659,20 +660,13 @@ def test_modal_exporter_reuses_session_and_resets_on_modal_error(tmp_path, monke
         exporter.export("tinker://m/weights/s4", base)
     assert (state["runs"], state["exits"]) == (1, 1)
 
-    exporter.export("tinker://m/weights/s5", base)
-    assert (state["runs"], state["exits"]) == (2, 1)
-    exporter.close()
+    # The next snapshot goes through the component, which owns the replacement session.
+    snapshot = tmp_path / "snapshot"
+    checkpoint = TinkerCheckpoint(MODEL, None, "tinker://m/weights/s5", "tinker://m/sampler/s5", service=SPINDLE)
+    checkpoint.write(snapshot)
+    with contextlib.closing(SpindleFullTrainingComponent(MODEL, config, client, exporter)) as component:
+        component.complete_artifact(checkpoint, snapshot)
+        assert (state["runs"], state["exits"]) == (2, 1)
+        assert read_reference(snapshot) == HuggingFaceRevision(RELEASES, f"{5:040x}")
+        assert component.start_at(snapshot) == checkpoint
     assert (state["runs"], state["exits"]) == (2, 2)
-
-
-@pytest.mark.unit
-def test_spindle_component_close_resources_closes_exporter(tmp_path, client) -> None:
-    closed = []
-
-    class ClosingExporter(Exporter):
-        def close(self) -> None:
-            closed.append(True)
-
-    component = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, ClosingExporter())
-    component.close_resources()
-    assert closed == [True]
