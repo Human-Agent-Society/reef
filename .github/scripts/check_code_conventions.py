@@ -230,6 +230,9 @@ def global_writes(function: ast.FunctionDef) -> dict[str, str | None]:
     declared = {name for statement in function.body if isinstance(statement, ast.Global) for name in statement.names}
     writes: dict[str, str | None] = {}
     for statement in function.body:
+        # A call in an expression, assignment or return can undo earlier writes.
+        if writes and any(isinstance(part, (ast.Call, ast.NamedExpr)) for part in ast.walk(statement)):
+            writes.clear()
         if isinstance(statement, (ast.Global, ast.Pass, ast.Expr)):
             continue
         if isinstance(statement, (ast.Assign, ast.AnnAssign)):
@@ -311,6 +314,14 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
 
     def scan(nodes: Iterable[ast.AST], names: set[str], local_imports: set[str] | None) -> Iterator[ast.Call]:
         for node in nodes:
+            # Expression evaluation may fail before any successful call effects or target bindings.
+            if (
+                exception_scopes
+                and exception_scopes[-1][0] == len(class_parents)
+                and isinstance(node, ast.expr)
+                and not isinstance(node, (ast.Constant, ast.Name))
+            ):
+                exception_scopes[-1][1].update(names)
             if isinstance(node, (ast.If, ast.IfExp)):
                 yield from scan([node.test], names, local_imports)
                 yes, no = (node.body, node.orelse) if isinstance(node, ast.If) else ([node.body], [node.orelse])
@@ -544,6 +555,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                         targets = {key: live for key, live in functions.get(node.func.id, {}).items() if key in names}
                         definite = len(targets) == 1 and f"{node.func.id}@other" not in names
                         yield from scan([*node.args, *node.keywords], names, local_imports)
+                        if exception_scopes and exception_scopes[-1][0] == len(class_parents):
+                            exception_scopes[-1][1].update(names)
                         for live in targets.values():
                             live.update(enclosing(names))
                         if definite and not class_parents:

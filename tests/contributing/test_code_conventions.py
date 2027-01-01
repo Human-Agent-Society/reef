@@ -740,3 +740,44 @@ configure()
 {alias}(Exception)
 """
     assert [f.line for f in policy.inspect_source(source, "reef/example.py")] == [8]
+
+
+@pytest.mark.unit
+@given(action=st.sampled_from(["enable()", "return enable()", "x = enable()", "x = (enable(),)"]))
+def test_a_call_can_override_an_earlier_global_write(policy, action):
+    source = f"""from contextlib import suppress as ignore
+def enable():
+    global ignore
+    from contextlib import suppress as ignore
+def configure():
+    global ignore
+    ignore = print
+    {action}
+configure()
+ignore(Exception)
+"""
+    assert [f.line for f in policy.inspect_source(source, "reef/example.py")] == [10]
+
+
+@pytest.mark.unit
+@given(
+    failure=st.sampled_from(["disable()", "{}['missing']", "None.missing", "1 / 0", "-None"]),
+    handler=st.booleans(),
+)
+def test_failed_expressions_carry_prior_aliases_to_outer_handlers(policy, failure, handler):
+    dispatch = "except ValueError:" if handler else "except ValueError: pass\n    else:"
+    source = f"""ignore = print
+def disable():
+    global ignore
+    value = 1 / 0
+    ignore = print
+try:
+    try:
+        {"raise ValueError" if handler else "pass"}
+    {dispatch}
+        from contextlib import suppress as ignore
+        result = {failure}
+except (TypeError, AttributeError, KeyError, ZeroDivisionError):
+    ignore(Exception)
+"""
+    assert len(policy.inspect_source(source, "reef/example.py")) == 1
