@@ -9,11 +9,11 @@ from typing import Any
 
 import pytest
 import yaml
-from tests.recipes.autoenvscaling.rounds import RECIPE
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.tinker_backend.objectives import BUILTIN_ALGORITHMS as TINKER_ALGORITHMS
+from tests.recipes.autoenvscaling.rounds import RECIPE
 
 EXAMPLE = RECIPE.parent / "examples" / "tmax_seeds"
 

@@ -11,7 +11,6 @@ import pytest
 from harbor.models.trajectories import Trajectory
 from hypothesis import example, given
 from hypothesis import strategies as st
-from tests.support.conversations import conversation
 
 from reef.core.records_types import safe_ascii_json
 from reef.core.trajectory import atif
@@ -28,6 +27,7 @@ from reef.core.trajectory.rendering import normalize_tool_call
 from reef.protocol.base import JsonValue, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.images import has_image_content
+from tests.support.conversations import conversation
 
 CHAT = {
     "model": "m",

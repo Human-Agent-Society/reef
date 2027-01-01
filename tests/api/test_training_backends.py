@@ -11,9 +11,6 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tests.support.config_helpers import connect_training_objects
-from tests.support.polling import reef_server_url
-from tests.support.training_deployment import LocalDeployment
 
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
@@ -23,6 +20,9 @@ from reef.deploy import training
 from reef.deploy.inference import command_line_config
 from reef.deploy.orchestrator import load_service_settings, resolve_deployment_config
 from reef.deploy.server.startup_objects import deployment_objects
+from tests.support.config_helpers import connect_training_objects
+from tests.support.polling import reef_server_url
+from tests.support.training_deployment import LocalDeployment
 
 BACKEND = "tests.support.training_deployment:LocalDeployment"
 
@@ -123,9 +123,8 @@ def test_missing_or_ambiguous_backend_does_not_fall_back_to_slime(monkeypatch, p
 
 
 def test_a_component_factory_that_builds_no_training_component_is_refused(monkeypatch):
-    from tests.support.training_deployment import component_factory
-
     from reef.inference.http import InferenceProxyRuntime
+    from tests.support.training_deployment import component_factory
 
     runtime = InferenceProxyRuntime(base_url="http://unused")
     monkeypatch.setattr(type(component_factory), "__call__", lambda *args: runtime)

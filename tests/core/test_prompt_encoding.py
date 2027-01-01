@@ -31,7 +31,6 @@ from tokenizers import (
     trainers,
 )
 
-
 #: The word pattern of Llama 3 and GLM.
 SPLIT_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|"

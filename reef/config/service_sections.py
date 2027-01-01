@@ -357,6 +357,7 @@ class EvaluationSection:
     evaluation_task_template_builder: str | Mapping[str, Any] | None = None
     evaluation_require_prepared_templates: bool = False
     evaluation_pin_task_files: bool = False
+    evaluation_require_pinned_inputs: bool = False
 
     def __post_init__(self) -> None:
         checked_task_environment(self.task_sandbox_provider, "sandbox.tasks.provider")
@@ -384,6 +385,8 @@ class EvaluationSection:
             raise ValueError("evaluation.require-prepared-templates must be true or false")
         if not isinstance(self.evaluation_pin_task_files, bool):
             raise ValueError("evaluation.pin-task-files must be true or false")
+        if not isinstance(self.evaluation_require_pinned_inputs, bool):
+            raise ValueError("evaluation.require-pinned-inputs must be true or false")
         if self.evaluation_task_template_builder is not None:
             TaskTemplateBuilder.referenced_class(
                 TaskTemplateBuilder.reference(

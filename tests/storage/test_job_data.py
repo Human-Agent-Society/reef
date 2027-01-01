@@ -10,8 +10,6 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.job_data import FixedBatches
-from tests.support.trajectories import policy_trajectory
 
 from reef.config.settings import ServiceSettings
 from reef.deploy.server.startup import build_data_store
@@ -39,6 +37,8 @@ from reef.storage.data.job_data import (
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.tasks import TaskStoreError
 from reef.storage.sql.data.store import SQLiteDataStore
+from tests.support.job_data import FixedBatches
+from tests.support.trajectories import policy_trajectory
 
 
 def task_dir(root, name, text="exit 0"):

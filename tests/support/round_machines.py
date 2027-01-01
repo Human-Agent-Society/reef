@@ -9,11 +9,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, Self
 
-from tests.support.remote_sandbox_plugin import StandInRemoteExecutor
-
 from reef.execution.sandbox import round_machine
 from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError
 from reef.execution.sandbox.remote import RelayDestination, RemoteSession
+from tests.support.remote_sandbox_plugin import StandInRemoteExecutor
 
 
 @dataclass

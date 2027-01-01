@@ -7,9 +7,6 @@ import math
 from itertools import product
 
 import pytest
-from tests.support.objectives import SLIME_ALGORITHMS
-from tests.support.slime_launch import sao_args
-from tests.support.trajectories import policy_trajectory
 
 from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight
@@ -24,6 +21,9 @@ from reef.train.slime_backend.objectives.score_centering import (
 )
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
+from tests.support.objectives import SLIME_ALGORITHMS
+from tests.support.slime_launch import sao_args
+from tests.support.trajectories import policy_trajectory
 
 
 def log_probs_fixture(*probabilities: float) -> list[float]:
@@ -310,8 +310,8 @@ def test_bridge_checks_alignment_only_against_recorded_rollout_log_probs() -> No
 @pytest.mark.integration
 def test_the_term_is_added_to_the_family_loss_and_reported(monkeypatch):
     torch = pytest.importorskip("torch")
-    from tests.support.distill_cpu import install_cpu_batch_adapters
     from reef.train.slime_backend.objectives.score_centering import term
+    from tests.support.distill_cpu import install_cpu_batch_adapters
 
     install_cpu_batch_adapters(monkeypatch)
     args = sao_args(score_centering_top_k=3)

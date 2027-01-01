@@ -30,7 +30,6 @@ from typing import Any, Self, TypeVar
 from reef.core.config import Settings
 from reef.core.errors import ConfigError
 
-
 # Resolve stored class paths only at import. Changing the stored parameters can change a retry's job ID.
 OLDER_PLUGIN_CLASSES = {
     "reef.evaluation.harness:ComparePolicy": "reef.evaluation.harness.policy:ComparePolicy",

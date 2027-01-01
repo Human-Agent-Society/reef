@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 
 from aiohttp.test_utils import TestClient
-from tests.support.runtime_stubs import RecordedJob
-from tests.support.trajectory_uploads import DATA, HEADERS, dispatcher_for, served, upload_live, upload_trajectories
 
 from reef.control.trainers import request_job_data
+from tests.support.runtime_stubs import RecordedJob
+from tests.support.trajectory_uploads import DATA, HEADERS, dispatcher_for, served, upload_live, upload_trajectories
 
 AUTH = {"Authorization": HEADERS["Authorization"]}
 

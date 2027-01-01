@@ -12,8 +12,6 @@ from types import SimpleNamespace
 import pytest
 import sqlalchemy
 from aiohttp import ClientSession
-from tests.support.queue_transport import headers, queue_server, remote
-from tests.support.serving import published_round, take_inference_owner
 
 from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher
 from reef.core.artifact_selection import ArtifactSelection
@@ -28,6 +26,8 @@ from reef.storage.coordination.store import Coordination
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.served_models import SQLServedModels
+from tests.support.queue_transport import headers, queue_server, remote
+from tests.support.serving import published_round, take_inference_owner
 
 
 def selection(artifact: str, *, redeploy: int | None = None) -> ServePayload:

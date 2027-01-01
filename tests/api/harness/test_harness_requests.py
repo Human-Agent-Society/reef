@@ -12,16 +12,6 @@ from threading import Event
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import HarnessJobs, changed_rules, harness_backend, harness_jobs
-from tests.support.harness_service import (
-    backend_step,
-    catalog,
-    create_harness_scenario,
-    drive_job,
-    harness_dispatcher,
-    train_request,
-)
-from tests.support.polling import async_wait_until
 
 from reef.control.api.app import create_app
 from reef.control.scenario.live_objects import LiveObjects
@@ -33,6 +23,16 @@ from reef.protocol.training.job_data import JobData
 from reef.protocol.training.requirements import REQUIRE_KINDS, parse_requires
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import Workspace
+from tests.support.harness_jobs import HarnessJobs, changed_rules, harness_backend, harness_jobs
+from tests.support.harness_service import (
+    backend_step,
+    catalog,
+    create_harness_scenario,
+    drive_job,
+    harness_dispatcher,
+    train_request,
+)
+from tests.support.polling import async_wait_until
 
 TEXT = "add a skill that texts me when the run is blocked"
 

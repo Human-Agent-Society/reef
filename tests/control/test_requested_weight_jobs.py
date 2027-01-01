@@ -6,9 +6,9 @@ import asyncio
 import shutil
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,18 +18,6 @@ import pytest
 from aiohttp import web
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.component_trainers import checked_commit, stop_workers, wait_for_job_check
-from tests.support.harbor_tasks import task_for
-from tests.support.polling import became_true
-from tests.support.request_training import (
-    add_trajectories,
-    file_request,
-    queue_request,
-    request_body,
-    trained_sessions,
-)
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
-from tests.support.serving import wait_for_serving
 
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError
 from reef.artifact.backend import ArtifactBackend
@@ -56,6 +44,7 @@ from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.data.http_client import RemoteQueueUnavailableError
 from reef.execution.listener import bind_listener
 from reef.execution.workers import SERVICE_NAMES
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.items import NewItem
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.job_directories import JobDirectories
@@ -70,6 +59,18 @@ from reef.train.component import SnapshotStart
 from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, job_records_content, scenario_requests
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.types.results import TrainingCommit
+from tests.support.component_trainers import checked_commit, stop_workers, wait_for_job_check
+from tests.support.harbor_tasks import task_for
+from tests.support.polling import became_true
+from tests.support.request_training import (
+    add_trajectories,
+    file_request,
+    queue_request,
+    request_body,
+    trained_sessions,
+)
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
+from tests.support.serving import wait_for_serving
 
 #: The services of a dispatcher whose jobs wait in the queue: the test runs the training service itself.
 WITHOUT_TRAINING = frozenset(SERVICE_NAMES) - {"training"}
@@ -126,9 +127,10 @@ class Deployment:
         self.opened.append(dispatcher)
         return dispatcher
 
-    def check_worker(self, dispatcher: Dispatcher, training: StubTrainingComponent) -> TrainingCheckWorker:
+    @contextmanager
+    def checking(self, dispatcher: Dispatcher, training: StubTrainingComponent) -> Iterator[None]:
         """A training service that answers the checks of jobs and runs no job."""
-        return TrainingCheckWorker(
+        worker = TrainingCheckWorker(
             training,
             dispatcher.coordination.work_queue,
             dispatcher.job_directory_store,
@@ -136,6 +138,12 @@ class Deployment:
             worker_id="checks",
             poll_seconds=0.01,
         )
+
+        worker.start()
+        try:
+            yield
+        finally:
+            worker.stop()
 
     def close(self) -> None:
         for dispatcher in reversed(self.opened):
@@ -151,9 +159,21 @@ def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Depl
     opened.close()
 
 
+def scenario_for(dispatcher: Dispatcher, name: str = "math") -> Scenario:
+    scenario = dispatcher.lifecycle.registry.get_or_create(name)
+    assert scenario is not None
+    return scenario
+
+
+def queued_job(queue: WorkQueue, job_id: str) -> WorkItem:
+    item = queue.read(JOBS_QUEUE, job_id)
+    assert item is not None
+    return item
+
+
 def loaded(dispatcher: Dispatcher) -> Scenario:
     """Scenario ``math``, once its selected artifact serves."""
-    scenario = dispatcher.lifecycle.registry.get_or_create("math")
+    scenario = scenario_for(dispatcher)
     wait_for_serving(dispatcher)
     return scenario
 
@@ -200,377 +220,12 @@ def root_artifact(scenario: Scenario) -> str:
     return scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
 
 
-@pytest.mark.unit
-def test_a_restarted_training_worker_runs_again_the_job_that_the_stopped_one_gave_back(
-    tmp_path: Path, deployment: Deployment
-) -> None:
-    """A stopped training worker gives its running job back to the jobs queue. The restarted worker takes it and
-    submits it to its component, which runs it again from its latest checkpoint; a component that lost the job does
-    not end it."""
-    dispatcher = deployment.open(HeldJobs(tmp_path / "checkpoints"))
-    scenario = loaded(dispatcher)
-    queue_request(scenario)
-    submit_job(scenario)
-    dispatcher.close()
-
-    other = HeldJobs(tmp_path / "other-checkpoints")
-    restarted = deployment.open(other, hold_local_cycles=False)
-    restarted.lifecycle.preload_scenarios(("math",))
-    scenario = restarted.lifecycle.registry.get_or_create("math")
-    [job] = submitted_jobs(other, 1)
-    assert job_events(scenario) == ["submitted"]
-    assert [running.job_id for running in loop_state(scenario).jobs] == [job.job_id]
-
-
-@pytest.mark.unit
-def test_a_restart_before_the_trainers_next_commit_imports_its_start_again(
-    tmp_path: Path, deployment: Deployment
-) -> None:
-    """The process stops after the ``train_from`` record and before the trainer's next commit records the start.
-    The trainer's state recovers from its earlier commit, so the restarted scenario names the snapshot again."""
-    training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    queue_request(scenario)
-    submit_job(scenario)
-    training.finish(submitted_jobs(training, 1)[0])
-    settle_job(scenario)
-    served = scenario.repository.require_current_artifact()
-    scenario.artifact_changes.train_from(root_artifact(scenario))
-    named = loop_state(scenario).start
-    assert SnapshotStart.from_text(named) == SnapshotStart(scenario.repository.start_artifact.revision)
-    dispatcher.close()
-
-    scenario = loaded(deployment.open(training))
-    assert scenario.repository.require_current_artifact() == served
-    assert loop_state(scenario).start == named and training.imported == []
-    queue_request(scenario)
-    submit_job(scenario)
-    assert submitted_jobs(training, 2)[-1].start == str(training.imported[-1])
-
-
-class RefusedImports(HeldJobs):
-    """A training component that cannot start a job from the weights of a published snapshot."""
-
-    def check_import_start(self, artifact_dir: Path) -> None:
-        raise ValueError("cannot train from these weights")
-
-
-@pytest.mark.unit
-def test_an_activation_and_a_new_start_wait_for_a_prepared_job_commit(tmp_path: Path, deployment: Deployment) -> None:
-    """A job's checkpoint decision is prepared without reserved job data; both operations still wait for its commit."""
-    training = HeldJobs(tmp_path / "checkpoints")
-    scenario = loaded(deployment.open(training))
-    queue_request(scenario)
-    submit_job(scenario)
-    training.finish(submitted_jobs(training, 1)[0])
-    settle_job(scenario)
-    queue_request(scenario)
-    submit_job(scenario)
-    training.finish(submitted_jobs(training, 2)[-1])
-    decided = next_commit(scenario)
-    assert decided.metrics["training_job"]["event"] == "checkpoint"
-    assert scenario.trainer.pending_request is None and scenario.trainer.has_pending_commit
-    root, served = root_artifact(scenario), scenario.repository.require_current_artifact()
-    with pytest.raises(CommitPendingError, match="waits for its commit"):
-        scenario.artifact_changes.activate(root)
-    with pytest.raises(CommitPendingError, match="waits for its commit"):
-        scenario.artifact_changes.train_from(root)
-    assert scenario.repository.require_current_artifact() == served
-    scenario.training_commits.commit(decided)
-    assert scenario.repository.require_current_artifact() != served
-    scenario.artifact_changes.activate(root)
-    assert scenario.repository.require_current_artifact().revision == scenario.repository.start_artifact.revision
-
-
-@pytest.mark.unit
-def test_deleting_a_scenario_cancels_its_running_training_job(tmp_path: Path, deployment: Deployment) -> None:
-    """Nothing would read the job's checkpoints once its scenario is gone, so the delete cancels the job."""
-    training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    queue_request(scenario)
-    submit_job(scenario)
-    [job] = submitted_jobs(training, 1)
-    dispatcher.lifecycle.delete_scenario("math")
-    assert became_true(lambda: training.statuses[job.job_id].error == "cancelled")
-    assert not dispatcher.scenarios.has("math")
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("deleted", ["after the cycle", "inside the cycle"])
-def test_a_job_that_was_submitted_and_not_committed_is_cancelled_when_its_scenario_is_deleted(
-    tmp_path: Path, deployment: Deployment, deleted: str
-) -> None:
-    """A trainer adds a job to the queue before the commit that records it. A delete of the scenario in between
-    finds the job in no trainer's state: the job must still not run, or it would store a checkpoint and its
-    record files for a scenario that is gone."""
-    training = StubTrainingComponent(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
-    scenario = loaded(dispatcher)
-    queue_request(scenario)
-    checks = deployment.check_worker(dispatcher, training)
-    checks.start()
-    try:
-        if deleted == "after the cycle":
-            # The cycle submitted the job and stopped before its commit.
-            assert checked_commit(scenario) is not None
-            (job,) = dispatcher.coordination.work_queue.items(JOBS_QUEUE)
-            assert job.state == "queued" and scenario.trainer.state["jobs"] == []
-            dispatcher.lifecycle.delete_scenario("math")
-            # Control's sweep cancels the scenario's jobs. No training service answers the archive of the scenario
-            # here, so the sweep stops at once after the cancel instead of waiting for that answer.
-            assert dispatcher.lifecycle.sweeper.deletions is not None
-            dispatcher.lifecycle.sweeper.deletions.answer_seconds = 0.0
-            dispatcher.lifecycle.sweeper.sweep()
-        else:
-            # The delete ends while the cycle is about to add the job to the queue.
-            queued = scenario.trainer.job_loop_required().component
-            submit = queued.submit
-
-            def delete_then_submit(job: TrainingJob) -> None:
-                dispatcher.lifecycle.delete_scenario("math")
-                assert dispatcher.coordination.work_queue.items(JOBS_QUEUE) == ()
-                submit(job)
-
-            wait_for_job_check(scenario)
-            queued.submit = delete_then_submit  # type: ignore[method-assign]
-            dispatcher.open_local_cycles()
-            dispatcher.lifecycle.local_workers.process_step("math")
-            (job,) = dispatcher.coordination.work_queue.items(JOBS_QUEUE)
-    finally:
-        checks.stop()
-    cancelled = dispatcher.coordination.work_queue.read(JOBS_QUEUE, job.id)
-    assert cancelled.state == "failed" and cancelled.error in (SCENARIO_DELETED_ERROR, "cancelled")
-    assert training.submitted == []
-
-
-@pytest.mark.unit
-def test_a_job_queued_after_the_delete_does_not_run_when_the_cycle_stops_before_its_cancel(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The cycle adds its job to the queue after the delete, and its process stops before the cycle cancels the
-    job: here the cycle waits until the test ends. Control's sweep does not run either. The job stays queued, and
-    the training worker that takes it finds no registration of the scenario: it cancels the job before the
-    component runs it."""
-    monkeypatch.setattr(EndedWorkSweeper, "start", lambda self: None)
-    training = StubTrainingComponent(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
-    scenario = loaded(dispatcher)
-    queue_request(scenario)
-    checks = deployment.check_worker(dispatcher, training)
-    checks.start()
-    queued = scenario.trainer.job_loop_required().component
-    submit = queued.submit
-    submitted, stopped = threading.Event(), threading.Event()
-
-    def delete_submit_and_stop(job: TrainingJob) -> None:
-        dispatcher.lifecycle.delete_scenario("math")
-        submit(job)
-        submitted.set()
-        stopped.wait(30)
-
-    try:
-        wait_for_job_check(scenario)
-        queued.submit = delete_submit_and_stop  # type: ignore[method-assign]
-        dispatcher.open_local_cycles()
-        assert submitted.wait(30)
-        (job,) = dispatcher.coordination.work_queue.items(JOBS_QUEUE)
-        assert job.state == "queued"
-
-        worker = TrainingJobWorker(
-            training,
-            dispatcher.coordination.work_queue,
-            dispatcher.job_directory_store,
-            deployment.backends,
-            checks=DeploymentChecks(ScenarioComponents()),
-            worker_id="training",
-        )
-        assert worker.run_once()
-        cancelled = dispatcher.coordination.work_queue.read(JOBS_QUEUE, job.id)
-        assert (cancelled.state, cancelled.error, cancelled.progress) == ("failed", SCENARIO_DELETED_ERROR, ())
-        assert training.submitted == []
-        with pytest.raises(ArtifactNotFoundError):
-            deployment.backends("math").contents.materialize(job_records_content(job.id))
-    finally:
-        stopped.set()
-        checks.stop()
-
-
-@pytest.mark.unit
-def test_a_job_that_waits_for_its_check_holds_nothing_of_the_scenario(tmp_path: Path, deployment: Deployment) -> None:
-    """No training service answers. The job's data is not reserved between two polls, so the scenario's other
-    operations run, and nothing is consumed. Once the check is answered, the next poll submits the job."""
-    training = StubTrainingComponent(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
-    scenario = loaded(dispatcher)
-    queue_request(scenario, "t1", request_id="r1")
-    trainer = scenario.trainer
-    for _ in range(3):
-        assert scenario.next_commit() is None
-    # The worker polls for the answer at its usual interval, and the trainer holds no reservation meanwhile.
-    assert trainer.job_check_waits and trainer.needs_polling() and not trainer.has_pending_commit
-    [check] = dispatcher.coordination.work_queue.items(CHECKS_QUEUE)
-    assert check.state == "queued"
-
-    root = root_artifact(scenario)
-    # Each of these raised CommitPendingError while a waiting job kept its data reserved.
-    scenario.artifact_changes.activate(root)
-    scenario.artifact_changes.train_from(root)
-    assert scenario.store.history()[-1].operation == "train_from"
-    assert all(record.training_job_id is None for record in scenario.store.history())
-    # The job now starts from another start, so it is another job with a check of its own.
-    assert scenario.next_commit() is None
-    first, second = dispatcher.coordination.work_queue.items(CHECKS_QUEUE)
-    assert first.id == check.id and second.state == "queued"
-
-    # The training service comes up and answers; the next poll submits the job of the request that waited.
-    checks = deployment.check_worker(dispatcher, training)
-    checks.start()
-    try:
-        submit_job(scenario)
-    finally:
-        checks.stop()
-    assert not trainer.job_check_waits
-    assert scenario.store.history()[-1].consumed_ids == {"r1", consumed_sample_id("t1")}
-    [queued] = dispatcher.coordination.work_queue.items(JOBS_QUEUE)
-    assert SnapshotStart.from_text(queued.payload["start"]) == SnapshotStart(
-        scenario.repository.start_artifact.revision
-    )
-
-
-@pytest.mark.unit
-def test_a_pass_without_news_does_not_read_the_commit_history(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The trainer keeps what its commits consumed. Only the recovery reads the commits, once for each load."""
-    training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    queue_request(scenario, "t1", request_id="r1")
-    submit_job(scenario)
-    [job] = submitted_jobs(training, 1)
-    # A second request waits behind the running job.
-    queue_request(scenario, "t2", request_id="r2")
-
-    def refuse(session: ScenarioStore) -> tuple[CommitRecord, ...]:
-        raise AssertionError("a pass read the commit history")
-
-    def passes(current: Scenario) -> None:
-        with monkeypatch.context() as patched:
-            patched.setattr(type(current.store), "history", refuse)
-            for _ in range(3):
-                assert current.next_commit() is None
-
-    passes(scenario)
-    assert scenario.trainer.consumed_record_ids == {"r1", consumed_sample_id("t1")}
-    recovered = dispatcher.lifecycle.registry.reload("math")
-    assert recovered.trainer.consumed_record_ids == {"r1", consumed_sample_id("t1")}
-    passes(recovered)
-
-    training.finish(job)
-    settle_job(recovered)
-    submit_job(recovered)
-    training.finish(submitted_jobs(training, 2)[1])
-    settle_job(recovered)
-    # No job runs and no request waits.
-    passes(recovered)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("step", ["requests", "samples", "directory"])
-def test_a_pass_that_fails_changes_nothing_and_the_next_one_submits_the_job(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, step: str
-) -> None:
-    training = HeldJobs(tmp_path / "checkpoints")
-    scenario = loaded(deployment.open(training))
-    queue_request(scenario, "t1", request_id="r1")
-    submit_job(scenario)
-    training.finish(submitted_jobs(training, 1)[0])
-    settle_job(scenario)
-    trainer = scenario.trainer
-    consumed, commits = set(trainer.consumed_record_ids), scenario.commit_number
-    queue_request(scenario, "t2", request_id="r2")
-
-    def refuse(*args: object, **options: object) -> None:
-        raise OSError("the store does not answer")
-
-    target, method = {
-        "requests": (type(scenario.training_requests), "queued"),
-        "samples": (SampleStore, "read"),
-        "directory": (trainer.job_data.job_directories, "write_batches"),
-    }[step]
-    with monkeypatch.context() as patched:
-        patched.setattr(target, method, refuse)
-        for _ in range(2):
-            with pytest.raises(OSError, match="does not answer"):
-                scenario.next_commit()
-    # The queue gave no request in one case. In the others the request stays reserved for the next pass.
-    assert trainer.reserved_request_id == (None if step == "requests" else "r2")
-    assert scenario.commit_number == commits
-    assert trainer.consumed_record_ids == consumed
-
-    submit_job(scenario)
-    assert trainer.consumed_record_ids == {*consumed, "r2", consumed_sample_id("t2")}
-    # The request of the first job does not train again.
-    assert [job.request_id for job in submitted_jobs(training, 2)] == ["r1", "r2"]
-
-
-@pytest.mark.unit
-def test_a_check_that_could_not_run_consumes_no_request(tmp_path: Path, deployment: Deployment) -> None:
-    """The training service cannot run the check. The error is no refusal and no commit is made, and the request
-    trains once the check runs."""
-
-    class Unreachable(StubTrainingComponent):
-        reachable = False
-
-        def check_job(self, job: TrainingJob) -> None:
-            if not self.reachable:
-                raise ConnectionError("the artifact store did not answer")
-
-    training = Unreachable(tmp_path / "checkpoints")
-    scenario = loaded(deployment.open(training))
-    queue_request(scenario, "t1")
-    commits = scenario.commit_number
-    with pytest.raises(RuntimeError, match=r"so nothing was decided about it: .*the artifact store did not answer"):
-        checked_commit(scenario)
-    assert scenario.commit_number == commits and training.submitted == []
-    training.reachable = True
-    submit_job(scenario)
-    assert trained_sessions(submitted_jobs(training, 1)[0]) == ["t1"]
-
-
-@pytest.mark.unit
-def test_a_submission_whose_record_fails_leaves_the_request_to_the_reloaded_trainer(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The trainer submits the job before its record is durable. When that record fails, the reloaded scenario
-    submits the same job again, and the job runs once."""
-    training = StubTrainingComponent(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    request = queue_request(scenario, "t1")
-
-    def fail(*, expected_commit_number: int, commit: CommitRecord) -> CommitRecord:
-        raise OSError("transient store write error")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(scenario.store, "append_commit", fail)
-        with pytest.raises(OSError, match="transient store write error"):
-            submit_job(scenario)
-    rebuilt = dispatcher.lifecycle.registry.reload("math")
-    assert rebuilt is not scenario and rebuilt.commit_number == 0
-    submit_job(rebuilt)
-    settle_job(rebuilt)
-    assert [job.request_id for job in training.submitted] == [request]
-    assert job_events(rebuilt) == ["submitted", "checkpoint", "finished"]
-
-
 def lose_submission_answers(dispatcher: Dispatcher, monkeypatch: pytest.MonkeyPatch, *, count: int = 1) -> list[str]:
     """Lose the answer of the next ``count`` submissions: the jobs queue stores the job, and the caller gets a
     connection error. Return the list that gets the ID of each such job."""
     queue = dispatcher.coordination.work_queue
-    append, lost = queue.append, []
+    append = queue.append
+    lost: list[str] = []
 
     def append_and_lose_the_answer(work: NewWork, *, now: float | None = None) -> WorkItem:
         item = append(work, now=now)
@@ -583,30 +238,962 @@ def lose_submission_answers(dispatcher: Dispatcher, monkeypatch: pytest.MonkeyPa
     return lost
 
 
-@pytest.mark.unit
-def test_a_submission_whose_answer_is_lost_is_repeated_and_records_the_same_job(
+def manual_cycles(dispatcher: Dispatcher, monkeypatch: pytest.MonkeyPatch) -> LocalTrainingWorkers:
+    """The workers of ``dispatcher``, whose cycles the test runs itself: a wake starts no competing worker."""
+    workers = dispatcher.lifecycle.local_workers
+    monkeypatch.setattr(workers, "start", lambda scenario, component=None: None)
+    dispatcher.open_local_cycles()
+    return workers
+
+
+def run_until_submitted(dispatcher: Dispatcher, workers: LocalTrainingWorkers) -> None:
+    """Run cycles until a commit records a submitted job."""
+
+    def submitted() -> bool:
+        workers.process_step("math")
+        return "submitted" in job_events(scenario_for(dispatcher))
+
+    assert became_true(submitted)
+
+
+COMPLETED = ["submitted", "checkpoint", "finished"]
+
+
+def consumed(request: str, *samples: str) -> set[str]:
+    return {request, *(consumed_sample_id(name) for name in samples)}
+
+
+def finish_next(scenario: Scenario, training: HeldJobs, request_id: str, *sessions: str) -> TrainingJob:
+    count = len(training.submitted) + 1
+    submit_job(scenario)
+    job = submitted_jobs(training, count)[-1]
+    assert job.request_id == request_id and trained_sessions(job) == list(sessions)
+    assert scenario.store.history()[-1].consumed_ids == consumed(request_id, *sessions)
+    training.finish(job)
+    settle_job(scenario)
+    return job
+
+
+@pytest.mark.integration
+def test_restarts_preserve_the_job_and_block_start_changes_until_its_checkpoint_commits(
+    tmp_path: Path, deployment: Deployment
+) -> None:
+    first = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(first)
+    scenario = loaded(dispatcher)
+    request = queue_request(scenario, "t1")
+    submit_job(scenario)
+    [original] = submitted_jobs(first, 1)
+    dispatcher.close()
+
+    # The replacement training service has no local state from the first worker.
+    training = HeldJobs(tmp_path / "other-checkpoints")
+    restarted = deployment.open(training, hold_local_cycles=False)
+    restarted.lifecycle.preload_scenarios(("math",))
+    scenario = scenario_for(restarted)
+    [job] = submitted_jobs(training, 1)
+    assert (job.job_id, job.request_id, trained_sessions(job)) == (original.job_id, request, ["t1"])
+    assert job_events(scenario) == ["submitted"]
+    assert [running.job_id for running in loop_state(scenario).jobs] == [job.job_id]
+    training.finish(job)
+    assert became_true(lambda: job_events(scenario) == COMPLETED)
+    assert scenario.store.history()[0].consumed_ids == consumed(request, "t1")
+    served = scenario.repository.require_current_artifact()
+    root = root_artifact(scenario)
+    scenario.artifact_changes.train_from(root)
+    named = loop_state(scenario).start
+    assert named is not None
+    assert SnapshotStart.from_text(named) == SnapshotStart(scenario.repository.start_artifact.revision)
+    restarted.close()
+
+    # The new start has a train_from record but no training commit yet.
+    dispatcher = deployment.open(training)
+    scenario = loaded(dispatcher)
+    assert scenario.repository.require_current_artifact() == served
+    assert loop_state(scenario).start == named and training.imported == []
+    second = queue_request(scenario, "t2")
+    submit_job(scenario)
+    [_, resumed] = submitted_jobs(training, 2)
+    assert resumed.request_id == second and resumed.start == str(training.imported[-1])
+    training.finish(resumed)
+    decided = next_commit(scenario)
+    assert decided.metrics["training_job"]["event"] == "checkpoint"
+    assert scenario.trainer.pending_request is None and scenario.trainer.has_pending_commit
+    for change in (scenario.artifact_changes.activate, scenario.artifact_changes.train_from):
+        with pytest.raises(CommitPendingError, match="waits for its commit"):
+            change(root)
+        assert scenario.repository.require_current_artifact() == served
+    scenario.training_commits.commit(decided)
+    assert scenario.repository.require_current_artifact() != served
+    settle_job(scenario)
+    scenario.artifact_changes.activate(root)
+    recovered = dispatcher.lifecycle.registry.reload("math")
+    assert recovered.repository.require_current_artifact().revision == recovered.repository.start_artifact.revision
+    assert [event for event in job_events(recovered) if event] == COMPLETED * 2
+
+
+@pytest.mark.integration
+def test_idle_polls_and_repeated_store_faults_preserve_the_consumed_prefix_across_reload(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The jobs queue took the job, and the connection broke before its answer. The trainer submits the request again,
-    finds its job in the queue, and commits the result of that one job."""
+    training = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
+    scenario = loaded(dispatcher)
+    queue_request(scenario, "t1", request_id="r1")
+    submit_job(scenario)
+    [job] = submitted_jobs(training, 1)
+    queue_request(scenario, "t2", request_id="r2")
+
+    def refuse_history(session: ScenarioStore) -> tuple[CommitRecord, ...]:
+        raise AssertionError("an idle poll read the commit history")
+
+    def idle(current, consumed_ids):
+        with monkeypatch.context() as patch:
+            patch.setattr(type(current.store), "history", refuse_history)
+            for _ in range(3):
+                assert current.next_commit() is None
+                assert current.trainer.consumed_record_ids == consumed_ids
+
+    first = consumed("r1", "t1")
+    idle(scenario, first)
+    scenario = dispatcher.lifecycle.registry.reload("math")
+    idle(scenario, first)
+    training.finish(job)
+    settle_job(scenario)
+    trainer = scenario.trainer
+    commits = scenario.commit_number
+    for target, method, reserved in (
+        (type(scenario.training_requests), "queued", None),
+        (SampleStore, "read", "r2"),
+        (trainer.job_data_required().job_directories, "write_batches", "r2"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(target, method, unavailable)
+            for _ in range(2):
+                with pytest.raises(OSError, match="does not answer"):
+                    scenario.next_commit()
+                assert trainer.reserved_request_id == reserved
+                assert scenario.commit_number == commits and trainer.consumed_record_ids == first
+                assert training.submitted == [job]
+    finish_next(scenario, training, "r2", "t2")
+    assert [job.request_id for job in training.submitted] == ["r1", "r2"]
+    assert job_events(scenario) == COMPLETED * 2
+    idle(dispatcher.lifecycle.registry.reload("math"), first | consumed("r2", "t2"))
+
+
+def unavailable(*args: object, **kwargs: object) -> None:
+    raise OSError("the store does not answer")
+
+
+@pytest.mark.integration
+def test_waiting_and_unreachable_checks_release_reservations_and_only_the_new_start_runs(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    training = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
+    scenario = loaded(dispatcher)
+    queue_request(scenario, "t1", request_id="r1")
+    trainer = scenario.trainer
+    queue = dispatcher.coordination.work_queue
+    for _ in range(3):
+        assert scenario.next_commit() is None
+    assert trainer.job_check_waits and trainer.needs_polling() and not trainer.has_pending_commit
+    [check] = queue.items(CHECKS_QUEUE)
+    assert check.state == "queued"
+    root = root_artifact(scenario)
+    scenario.artifact_changes.activate(root)
+    scenario.artifact_changes.train_from(root)
+    assert scenario.store.history()[-1].operation == "train_from"
+    assert all(row.training_job_id is None for row in scenario.store.history())
+    assert scenario.next_commit() is None
+    first, second = queue.items(CHECKS_QUEUE)
+    assert first.id == check.id and second.id != check.id and second.state == "queued"
+    commits = scenario.commit_number
+
+    def unreachable(job):
+        raise ConnectionError("the artifact store did not answer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(training, "check_job", unreachable)
+        with (
+            deployment.checking(dispatcher, training),
+            pytest.raises(RuntimeError, match=r"so nothing was decided about it: .*the artifact store did not answer"),
+        ):
+            checked_commit(scenario)
+    assert scenario.commit_number == commits and training.submitted == [] and queue.items(JOBS_QUEUE) == ()
+    with deployment.checking(dispatcher, training):
+        submit_job(scenario)
+    assert not trainer.job_check_waits
+    assert scenario.store.history()[-1].consumed_ids == consumed("r1", "t1")
+    [queued] = queue.items(JOBS_QUEUE)
+    assert SnapshotStart.from_text(queued.payload["start"]) == SnapshotStart(
+        scenario.repository.start_artifact.revision
+    )
+    dispatcher.close()
+    recovered = loaded(deployment.open(training))
+    [accepted] = submitted_jobs(training, 1)
+    assert accepted.job_id == queued.id and trained_sessions(accepted) == ["t1"]
+    settle_job(recovered)
+    assert job_events(recovered)[-3:] == COMPLETED
+
+
+def age_out_jobs(dispatcher: Dispatcher, monkeypatch: pytest.MonkeyPatch) -> EndedWorkSweeper:
+    sweeper = dispatcher.lifecycle.sweeper
+    assert sweeper is not None
+    monkeypatch.setattr(sweeper.queue, "current_time", lambda: time.time() + sweeper.retention_seconds + 60)
+    return sweeper
+
+
+@pytest.mark.integration
+def test_deletion_reclaims_running_and_queued_work_but_preserves_the_neighboring_scenario(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    training = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
+    scenario = loaded(dispatcher)
+    queue_request(scenario, "running")
+    submit_job(scenario)
+    [job] = submitted_jobs(training, 1)
+    pending = [queue_request(scenario, name) for name in ("t1", "t2")]
+    other = scenario_for(dispatcher, "physics")
+    assert other.training_requests is not None
+    kept = other.training_requests.file(TrainingRequest("train", "", "", id="t3", samples=("s1",)))
+    queue = dispatcher.coordination.work_queue
+    dispatcher.lifecycle.delete_scenario("math")
+
+    def ended():
+        items = [queue.read(TRAINING_REQUESTS_QUEUE, request_id) for request_id in pending]
+        return all(item is not None and item.cancelled and item.error == SCENARIO_DELETED_ERROR for item in items)
+
+    assert became_true(ended)
+    assert became_true(lambda: training.statuses[job.job_id].error == "cancelled")
+    assert became_true(lambda: queued_job(queue, job.job_id).final)
+    assert not dispatcher.scenarios.has("math")
+    assert queue.read(TRAINING_REQUESTS_QUEUE, kept.id) == kept
+    sweeper = age_out_jobs(dispatcher, monkeypatch)
+    for _ in range(2):
+        sweeper.sweep()
+        assert queue.items(JOBS_QUEUE) == ()
+        assert queue.read(TRAINING_REQUESTS_QUEUE, kept.id) == kept
+        assert training.submitted == [job]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("winner", ["sweeper", "control", "training"])
+def test_deletion_between_submit_and_commit_never_publishes_a_checkpoint(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, winner: str
+) -> None:
+    # Let one actor observe the orphan first. In the last race control is suspended after appending the job.
+    monkeypatch.setattr(EndedWorkSweeper, "start", lambda self: None)
+    training = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
+    scenario = loaded(dispatcher)
+    queue_request(scenario)
+    queue = dispatcher.coordination.work_queue
+    worker = TrainingJobWorker(
+        training,
+        queue,
+        dispatcher.job_directory_store,
+        deployment.backends,
+        checks=DeploymentChecks(ScenarioComponents()),
+        worker_id="training",
+    )
+    with deployment.checking(dispatcher, training):
+        if winner == "sweeper":
+            assert checked_commit(scenario) is not None
+            [job] = queue.items(JOBS_QUEUE)
+            assert job.state == "queued" and scenario.trainer.state["jobs"] == []
+            dispatcher.lifecycle.delete_scenario("math")
+            sweeper = dispatcher.lifecycle.sweeper
+            assert sweeper is not None and sweeper.deletions is not None
+            sweeper.deletions.answer_seconds = 0.0
+            sweeper.sweep()
+        else:
+            workers = manual_cycles(dispatcher, monkeypatch)
+            wait_for_job_check(scenario)
+            component = scenario.trainer.job_loop_required().component
+            submit = component.submit
+            appended, release = threading.Event(), threading.Event()
+
+            def delete_and_submit(job):
+                dispatcher.lifecycle.delete_scenario("math")
+                assert queue.items(JOBS_QUEUE) == ()
+                submit(job)
+                appended.set()
+                if winner == "training":
+                    assert release.wait(20)
+
+            monkeypatch.setattr(component, "submit", delete_and_submit)
+            with ThreadPoolExecutor(1) as pool:
+                cycle = pool.submit(workers.process_step, "math")
+                try:
+                    assert appended.wait(10)
+                    [job] = queue.items(JOBS_QUEUE)
+                    if winner == "training":
+                        assert job.state == "queued" and worker.run_once()
+                        cancelled = queued_job(queue, job.id)
+                        assert (cancelled.state, cancelled.error, cancelled.progress) == (
+                            "failed",
+                            SCENARIO_DELETED_ERROR,
+                            (),
+                        )
+                finally:
+                    release.set()
+                cycle.result(10)
+    cancelled = queued_job(queue, job.id)
+    assert cancelled.state == "failed" and cancelled.error in {SCENARIO_DELETED_ERROR, "cancelled"}
+    assert cancelled.progress == () and training.submitted == []
+    assert not worker.run_once() and not dispatcher.scenarios.has("math")
+    with pytest.raises(ArtifactNotFoundError):
+        deployment.backends("math").contents.materialize(job_records_content(job.id))
+
+
+@pytest.mark.integration
+def test_writes_allow_status_and_new_requests_and_deletion_cancels_only_unfinished_work(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    training = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
+    scenario = loaded(dispatcher)
+    queue_request(scenario, "t1", request_id="r1")
+    writing, release = threading.Event(), threading.Event()
+    write_batches = JobDirectories.write_batches
+
+    def held(self: JobDirectories, *args: Any, **options: Any) -> JobDataRef:
+        writing.set()
+        assert release.wait(10)
+        return write_batches(self, *args, **options)
+
+    def look():
+        assert scenario.trainer.reserved_request_id == "r1" and scenario.trainer.job_data_ready()
+        assert scenario.trainer.operational_metrics()["training/reserved_job_data"] == 1
+        assert dispatcher.training_status.build()["scenarios"]["math"]["job_data_ready"]
+        scenario.trainer.check_request(scenario.training_requests.queued()[0])
+        queue_request(scenario, "t2", request_id="r2")
+
+    with ThreadPoolExecutor(2) as pool, monkeypatch.context() as patch:
+        patch.setattr(JobDirectories, "write_batches", held)
+        first_cycle = pool.submit(scenario.next_commit)
+        try:
+            assert writing.wait(10)
+            pool.submit(look).result(5)
+        finally:
+            release.set()
+        assert first_cycle.result(10) is None
+    first = finish_next(scenario, training, "r1", "t1")
+    wait_for_job_check(scenario)
+    workers = manual_cycles(dispatcher, monkeypatch)
+    registry = dispatcher.lifecycle.registry
+    archive, write = registry.archive_registration, RequestJobData.write
+    marked, writing, release = threading.Event(), threading.Event(), threading.Event()
+
+    def archive_and_tell(name):
+        archived = archive(name)
+        marked.set()
+        return archived
+
+    def hold_checked_request(self, request):
+        writing.set()
+        assert release.wait(20)
+        return write(self, request)
+
+    monkeypatch.setattr(registry, "archive_registration", archive_and_tell)
+    monkeypatch.setattr(RequestJobData, "write", hold_checked_request)
+    with ThreadPoolExecutor(2) as pool:
+        cycle = pool.submit(workers.process_step, "math")
+        try:
+            assert writing.wait(10)
+            deleting = pool.submit(dispatcher.lifecycle.delete_scenario, "math")
+            assert marked.wait(10)
+        finally:
+            release.set()
+        cycle.result(10)
+        deleting.result(10)
+    queue = dispatcher.coordination.work_queue
+    assert became_true(lambda: all(item.final for item in queue.items(JOBS_QUEUE)))
+    assert queued_job(queue, first.job_id).state == "finished"
+    assert all(item.state == "failed" for item in queue.items(JOBS_QUEUE) if item.id != first.job_id)
+    assert registry.get_optional("math") is None and not workers.process_step("math")
+
+
+@pytest.mark.integration
+def test_deleted_and_stopped_workers_ignore_stale_failures_wakes_and_reopens(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    training = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training, hold_local_cycles=False)
+    old = loaded(dispatcher)
+    workers = dispatcher.lifecycle.local_workers
+    stop_workers(dispatcher, "math")
+    dispatcher.lifecycle.delete_scenario("math")
+    monkeypatch.setattr(old, "fail_pending_request", lambda error, component: True)
+    workers.fail_request(old, RuntimeError("rollout failed"), None)
+    workers.wake(old)
+    with workers.lock:
+        assert workers.workers == {}
+    dispatcher.close()
+
+    dispatcher = deployment.open(training)
+    fresh = scenario_for(dispatcher, "physics")
+    queue_request(fresh, "pending")
+    dispatcher.stop_local_cycles()
+    workers = dispatcher.lifecycle.local_workers
+    for _ in range(2):
+        dispatcher.open_local_cycles()
+        assert workers.process_step("physics") is False
+        assert training.submitted == [] and fresh.commit_number == 0
+        assert dispatcher.coordination.work_queue.items(JOBS_QUEUE) == ()
+    dispatcher.close()
+    workers.start("late")
+    assert all(key[0] != "late" for key in workers.workers)
+
+
+@pytest.mark.integration
+def test_reloads_close_every_replaced_instance_once_even_if_the_cycle_fails(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = deployment.open(StubTrainingComponent(tmp_path / "checkpoints"), hold_local_cycles=False)
+    registry = dispatcher.lifecycle.registry
+    workers = dispatcher.lifecycle.local_workers
+    current = loaded(dispatcher)
+    closed: list[Scenario] = []
+    expected: list[Scenario] = []
+
+    def observe(instance):
+        original = instance.close
+
+        def close():
+            closed.append(instance)
+            original()
+
+        monkeypatch.setattr(instance, "close", close)
+
+    for count, fails in ((1, False), (1, True), (3, True), (2, False)):
+        prior = list(expected)
+        with pytest.raises(RuntimeError, match="cycle failed") if fails else nullcontext(), workers.cycle("math"):
+            for _ in range(count):
+                observe(current)
+                expected.append(current)
+                current = registry.reload("math")
+                assert closed == prior
+            if fails:
+                raise RuntimeError("cycle failed")
+        assert became_true(lambda: closed == expected)
+        assert registry.get_optional("math") is current
+        with workers.lock:
+            assert workers.scenarios["math"].replaced == []
+
+
+def expire_submission(workers: LocalTrainingWorkers, request: str) -> None:
+    [(key, (failed, first_failure))] = workers.failed_submissions.items()
+    assert failed == request
+    workers.failed_submissions[key] = (request, first_failure - SUBMISSION_RETRY_SECONDS)
+
+
+@pytest.mark.integration
+def test_reaching_a_check_resets_the_retry_window_after_transient_store_errors(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    training = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
+    scenario = loaded(dispatcher)
+    samples = queue_named(scenario, tmp_path, ("task",), "r1")
+    workers = manual_cycles(dispatcher, monkeypatch)
+
+    def missing(self: TaskFileStore, partition: str, digest: str) -> Path:
+        raise TaskStoreError("the store does not answer")
+
+    # Both failure types can mean the store is offline even when the task files exist.
+    for error in (unavailable, missing):
+        with monkeypatch.context() as patch:
+            patch.setattr(type(samples.data.task_files), "path", error)
+            for _ in range(3):
+                with pytest.raises(SubmissionRepeatedError, match="does not answer"):
+                    workers.process_step("math")
+                current = scenario_for(dispatcher)
+                assert current.training_requests is not None
+                assert current.training_requests.failures() == {} and current.store.history() == ()
+
+    def fail_once():
+        with monkeypatch.context() as patch:
+            patch.setattr(SampleStore, "listed", unavailable)
+            with pytest.raises(SubmissionRepeatedError, match="'r1' stays queued"):
+                workers.process_step("math")
+
+    fail_once()
+    expire_submission(workers, "r1")
+    assert workers.process_step("math") is False
+    assert scenario_for(dispatcher).trainer.job_check_waits
+    assert not workers.failed_submissions
+    fail_once()
+    with deployment.checking(dispatcher, training):
+        run_until_submitted(dispatcher, workers)
+    assert not workers.failed_submissions
+    dispatcher.close()
+    recovered = loaded(deployment.open(training))
+    [job] = submitted_jobs(training, 1)
+    assert (job.request_id, job.data.sample_count) == ("r1", 1)
+    training.finish(job)
+    settle_job(recovered)
+    assert job_events(recovered) == COMPLETED and recovered.store.history()[0].consumed_ids == consumed("r1", "task")
+
+
+@pytest.mark.integration
+def test_expired_write_and_refused_snapshot_fail_once_without_blocking_the_next_request(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    training = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
+    scenario = loaded(dispatcher)
+    queue_request(scenario, "t1", request_id="expired")
+    queue_request(scenario, "t2", request_id="refused", train_from=root_artifact(scenario))
+    queue_request(scenario, "t3", request_id="next")
+    workers = manual_cycles(dispatcher, monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(JobDirectories, "write_batches", unavailable)
+        with pytest.raises(SubmissionRepeatedError, match="'expired' stays queued"):
+            workers.process_step("math")
+        expire_submission(workers, "expired")
+        with pytest.raises(OSError, match="does not answer"):
+            workers.process_step("math")
+    assert workers.process_step("math") is True
+    scenario = scenario_for(dispatcher)
+    [skipped] = scenario.store.history()
+    assert_skipped(skipped, "expired", "the store does not answer")
+
+    def refuse(artifact: Artifact) -> str:
+        raise ValueError("this artifact has no adapter")
+
+    monkeypatch.setattr(scenario.trainer.job_loop_required().component, "snapshot_start", refuse)
+    with pytest.raises(TrainingStartRefusedError):
+        workers.process_step("math")
+    assert workers.process_step("math") is True
+    scenario = scenario_for(dispatcher)
+    assert_skipped(scenario.store.history()[-1], "refused", "this artifact has no adapter")
+    assert dispatcher.coordination.work_queue.items(JOBS_QUEUE) == ()
+    finish_next(scenario, training, "next", "t3")
+    assert len(training.submitted) == 1 and len(scenario.store.history()) == 5
+
+
+@pytest.mark.integration
+def test_lost_acknowledgments_and_failed_commit_writes_recover_exactly_one_job_per_request(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    training = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
+    scenario = loaded(dispatcher)
+    queue_request(scenario, "t1", request_id="r1")
+    with monkeypatch.context() as patch:
+        patch.setattr(scenario.store, "append_commit", unavailable)
+        with pytest.raises(OSError, match="the store does not answer"):
+            submit_job(scenario)
+    rebuilt = dispatcher.lifecycle.registry.reload("math")
+    assert rebuilt is not scenario and rebuilt.commit_number == 0
+    submit_job(rebuilt)
+    settle_job(rebuilt)
+    assert job_events(rebuilt) == COMPLETED
+    assert [job.request_id for job in training.submitted] == ["r1"]
+
+    # The next request loses both the queue reply and the record of its successful resubmission.
+    workers = manual_cycles(dispatcher, monkeypatch)
+    queue_request(rebuilt, "t2", request_id="r2")
+    wait_for_job_check(rebuilt)
+    lost = lose_submission_answers(dispatcher, monkeypatch)
+    with pytest.raises(SubmissionRepeatedError):
+        workers.process_step("math")
+    expire_submission(workers, "r2")
+
+    def offline(*args, **kwargs):
+        raise RemoteQueueUnavailableError("the Data Service did not answer")
+
+    current = scenario_for(dispatcher)
+    with monkeypatch.context() as patch:
+        patch.setattr(current.store, "append_commit", offline)
+        with pytest.raises(RemoteQueueUnavailableError):
+            workers.process_step("math")
+    assert not workers.failed_submissions
+    with monkeypatch.context() as patch:
+        patch.setattr(dispatcher.coordination.work_queue, "read", offline)
+        with pytest.raises(SubmissionRepeatedError):
+            workers.process_step("math")
+    assert workers.process_step("math") is True
+    current = scenario_for(dispatcher)
+    assert current.store.history()[-1].training_job_id == lost[0]
+    settle_job(current)
+    recovered = dispatcher.lifecycle.registry.reload("math")
+    assert job_events(recovered) == COMPLETED * 2
+    rows = recovered.store.history()[::3]
+    assert [row.consumed_ids for row in rows] == [consumed("r1", "t1"), consumed("r2", "t2")]
+    assert [job.job_id for job in training.submitted] == [row.training_job_id for row in rows]
+    assert [job.request_id for job in training.submitted] == ["r1", "r2"]
+    assert len(dispatcher.coordination.work_queue.items(JOBS_QUEUE)) == 2
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("ended", [False, True])
+def test_changing_the_start_discards_a_lost_job_even_if_its_checkpoint_is_ready(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, ended: bool
+) -> None:
+    training = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
+    scenario = loaded(dispatcher)
+    queue_request(scenario, "t0", request_id="first")
+    finish_next(scenario, training, "first", "t0")
+    first_start = loop_state(scenario).start
+    assert first_start is not None
+    served = scenario.repository.require_current_artifact()
+
+    queue_request(scenario, "t1", request_id="lost")
+    lost = lose_submission_answers(dispatcher, monkeypatch)
+    with pytest.raises(RemoteQueueUnavailableError):
+        checked_commit(scenario)
+    job = submitted_jobs(training, 2)[1]
+    queue = dispatcher.coordination.work_queue
+    if ended:
+        training.finish(job)
+        assert became_true(lambda: queued_job(queue, lost[0]).state == "finished")
+    scenario = dispatcher.lifecycle.registry.reload("math")
+    root = root_artifact(scenario)
+    scenario.artifact_changes.train_from(root)
+    new_start = loop_state(scenario).start
+    assert new_start != first_start
+    submit_job(scenario)
+    assert loop_state(scenario).jobs == (RunningJob(lost[0], first_start, cancelled=True),)
+    settle_job(scenario)
+    assert job_events(scenario)[-2:] == ["submitted", "failed"]
+    assert loop_state(scenario).start == new_start and scenario.repository.require_current_artifact() == served
+    assert scenario.artifact_status()["weights"]["training_start"] == root
+    assert len(queue.items(JOBS_QUEUE)) == len(training.submitted) == 2
+
+    recovered = dispatcher.lifecycle.registry.reload("math")
+    queue_request(recovered, "t2", request_id="next")
+    next_job = finish_next(recovered, training, "next", "t2")
+    assert next_job.start == str(training.imported[-1]) and next_job.job_id != lost[0]
+    assert job_events(recovered)[-5:] == ["submitted", "failed", *COMPLETED]
+
+
+def queue_named(scenario, directory, names, request_id):
+    """A single imported task, or two trajectory sets with unequal repeats."""
+    samples = scenario.trainer.samples.store
+    if len(names) == 1:
+        name = names[0]
+        task = write_harbor_task(task_for(name, "record", 9000 if name == "task" else 9001), directory / "tasks")
+        samples.data.create(samples.owner, [NewItem(name, task, {"kind": "task", "scenarios": {"math": "train"}})])
+        scenario.training_requests.file(TrainingRequest("train", "", "", id=request_id, samples=names))
+    else:
+        for name in names:
+            add_trajectories(samples, "math", name, trajectory_sets=[f"set-{name}"])
+        sets = [{"name": f"set-{name}", "repeat": 2 if name == names[0] else 1} for name in names]
+        ingest.file_request(scenario, request_id, request_body("", sets=sets), samples)
+    return samples
+
+
+def delete_samples(samples):
+    for name in ("d1", "d2"):
+        samples.data.delete(samples.owner, name)
+
+
+def split_group(samples):
+    samples.data.update(samples.owner, ["t1", "t2"], {"group_id": "g"})
+
+
+def make_eval_task(samples):
+    samples.data.update(samples.owner, ["task"], {"scenarios": {samples.scenario: "eval"}})
+
+
+def lose_task_files(samples):
+    item = samples.task_item("missing")
+    assert item is not None
+    shutil.rmtree(samples.data.task_path(item).parent)
+
+
+UNUSABLE = {
+    "deleted": (("d1", "d2"), delete_samples, "uses no sample of the request any more: 'd1', 'd2'"),
+    "group": (("t1", "t2"), split_group, "'t1' trains 2 times and 't2' 1 times"),
+    "evaluation": (("task",), make_eval_task, "cannot train the samples ['task']"),
+    "files": (("missing",), lose_task_files, "holds no files of the tasks 'missing'"),
+}
+
+
+def assert_skipped(record: CommitRecord, request: str, message: str) -> None:
+    assert record.consumed_ids == {request} and record.training_job_id is None
+    assert record.metrics is not None
+    assert record.metrics["skipped"] == "request failed" and message in record.metrics["error"]
+
+
+@pytest.mark.property
+@settings(deadline=None, max_examples=4)
+@given(
+    st.permutations(tuple(UNUSABLE)),
+    st.lists(st.sampled_from(["none", "before", "checked", "failed"]), min_size=4, max_size=4),
+)
+@example(list(UNUSABLE), ["none"] * 4)
+@example(list(UNUSABLE), ["before"] * 4)
+@example(list(UNUSABLE), ["checked"] * 4)
+@example(list(UNUSABLE), ["failed"] * 4)
+def test_only_bad_requests_are_skipped_in_order_across_mixed_restart_points(
+    order: Sequence[str], restarts: list[str]
+) -> None:
+    with (
+        TemporaryDirectory() as directory,
+        closing(Deployment(Path(directory))) as deployment,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        training = HeldJobs(Path(directory) / "checkpoints")
+
+        def start():
+            dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
+            loaded(dispatcher)
+            return dispatcher, manual_cycles(dispatcher, patch)
+
+        dispatcher, workers = start()
+        scenario = scenario_for(dispatcher)
+        for request in order:
+            queue_named(scenario, Path(directory), UNUSABLE[request][0], request)
+        queue_request(scenario, "next", request_id="next")
+        for index, (request, restart) in enumerate(zip(order, restarts, strict=True)):
+            scenario = scenario_for(dispatcher)
+            if restart == "checked":
+                assert scenario.next_commit() is None and scenario.trainer.job_check_waits
+            _, change, message = UNUSABLE[request]
+            assert scenario.trainer.samples is not None
+            change(scenario.trainer.samples.store)
+            if restart in ("before", "checked"):
+                dispatcher.close()
+                dispatcher, workers = start()
+            with pytest.raises(RequestDataError) as failed:
+                workers.process_step("math")
+            assert message in str(failed.value)
+            if restart == "failed":
+                dispatcher.close()
+                dispatcher, workers = start()
+            assert workers.process_step("math") is True
+            rows = scenario_for(dispatcher).store.history()
+            assert len(rows) == index + 1
+            assert_skipped(rows[-1], request, message)
+            assert dispatcher.coordination.work_queue.items(JOBS_QUEUE) == ()
+        dispatcher.close()
+        recovered = loaded(deployment.open(training))
+        finish_next(recovered, training, "next", "next")
+        rows = recovered.store.history()
+        assert len(rows) == len(order) + 3 and job_events(recovered)[-3:] == COMPLETED
+        for record, request in zip(rows[:-3], order, strict=True):
+            assert_skipped(record, request, UNUSABLE[request][2])
+        assert [job.request_id for job in training.submitted] == ["next"]
+
+
+@pytest.mark.integration
+def test_repeated_changes_during_read_never_train_an_inconsistent_group_or_task(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    training = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
+    loaded(dispatcher)
+    workers = manual_cycles(dispatcher, monkeypatch)
+    read = TrainerSamples.read
+
+    def exercise(request, restore):
+        names, change, _ = UNUSABLE[request]
+        current = scenario_for(dispatcher)
+        samples = queue_named(current, tmp_path, names, request)
+        count = len(training.submitted)
+
+        def modified_read(self: TrainerSamples, sample_ids: Sequence[str]) -> tuple[StoredSample, ...]:
+            change(samples)
+            try:
+                return read(self, sample_ids)
+            finally:
+                samples.data.update(samples.owner, list(names), restore)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(TrainerSamples, "read", modified_read)
+            for _ in range(2):
+                with pytest.raises(SubmissionRepeatedError, match="changed while their job data was written"):
+                    workers.process_step("math")
+                assert len(training.submitted) == count
+                assert len(dispatcher.coordination.work_queue.items(JOBS_QUEUE)) == count
+        current = scenario_for(dispatcher)
+        submit_job(current)
+        job = submitted_jobs(training, count + 1)[-1]
+        assert job.request_id == request and job.data.sample_count == (3 if request == "group" else 1)
+        if request == "group":
+            assert sorted(trained_sessions(job)) == ["t1", "t1", "t2"]
+        assert current.store.history()[-1].consumed_ids == consumed(request, *names)
+        training.finish(job)
+        settle_job(current)
+
+    exercise("evaluation", {"scenarios": {"math": "train"}})
+    exercise("group", {"group_id": None})
+    assert job_events(dispatcher.lifecycle.registry.reload("math")) == COMPLETED * 2
+
+
+@pytest.mark.property
+@settings(max_examples=3, deadline=None)
+@given(st.integers(2, 5), st.booleans())
+@example(2, False)
+def test_missing_sample_identity_cancels_a_partial_submission_before_the_next_request(
+    size: int, from_end: bool
+) -> None:
+    with (
+        TemporaryDirectory() as directory,
+        closing(Deployment(Path(directory))) as deployment,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        training = HeldJobs(Path(directory) / "checkpoints")
+        dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
+        scenario = loaded(dispatcher)
+        workers = manual_cycles(dispatcher, patch)
+        names = tuple(f"t{i + 1}" for i in range(size))
+        request = queue_request(scenario, *names)
+        queue_request(scenario, "clean", request_id="next")
+        lost = lose_submission_answers(dispatcher, patch)
+        write = RequestJobData.write
+
+        def write_subset(self: RequestJobData, asked: TrainingRequest) -> WrittenRequest:
+            subset = names[1:] if from_end else names[:-1]
+            return write(self, replace(asked, samples=subset, sources=()))
+
+        with deployment.checking(dispatcher, training), patch.context() as temporarily:
+            temporarily.setattr(RequestJobData, "write", write_subset)
+            wait_for_job_check(scenario)
+            with pytest.raises(SubmissionRepeatedError):
+                workers.process_step("math")
+        with pytest.raises(ValueError, match="which samples of the request"):
+            workers.process_step("math")
+        assert workers.process_step("math") is True
+        [skipped] = scenario_for(dispatcher).store.history()
+        assert_skipped(skipped, request, "which samples of the request")
+        [job] = dispatcher.coordination.work_queue.items(JOBS_QUEUE)
+        assert (job.id, job.state) == (lost[0], "failed")
+        assert job.error is not None and "which samples of the request" in job.error
+        dispatcher.close()
+        recovered = loaded(deployment.open(training))
+        finish_next(recovered, training, "next", "clean")
+        assert len(training.submitted) == 1 and training.submitted[0].job_id != lost[0]
+
+
+@pytest.mark.integration
+def test_retention_preserves_checkpoint_content_through_reload_until_the_end_is_durable(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    training = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
+    scenario = loaded(dispatcher)
+    queue_request(scenario, "t1")
+    submit_job(scenario)
+    [job] = submitted_jobs(training, 1)
+    training.finish(job)
+    queue = dispatcher.coordination.work_queue
+    assert became_true(lambda: queued_job(queue, job.job_id).final)
+    scenario.refresh_requests()
+    assert queue.items(TRAINING_REQUESTS_QUEUE)[0].final
+    sweeper = age_out_jobs(dispatcher, monkeypatch)
+
+    def fail(scenario):
+        raise OSError("the record store did not answer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ScenarioFactory, "running_jobs", staticmethod(fail))
+        sweeper.sweep()
+    assert queued_job(queue, job.job_id).final and "the record store did not answer" in caplog.text
+    for event in ("checkpoint", "finished"):
+        sweeper.sweep()
+        assert queued_job(queue, job.job_id).final
+        scenario = dispatcher.lifecycle.registry.reload("math")
+        decision = next_commit(scenario)
+        assert decision.metrics["training_job"]["event"] == event
+        sweeper.sweep()
+        assert queued_job(queue, job.job_id).final
+        scenario.training_commits.commit(decision)
+    assert job_events(scenario) == COMPLETED and scenario.store.history()[1].checkpoint
+    trained = dispatcher.artifacts.list_artifacts("math")[0]
+    assert trained["operation"] == "training" and "record_progress" not in trained
+    published = scenario.repository.require_current_artifact()
+    sweeper.sweep()
+    assert queue.items(JOBS_QUEUE) == ()
+    assert dispatcher.lifecycle.registry.reload("math").repository.require_current_artifact() == published
+
+
+@pytest.mark.integration
+def test_background_submission_recovers_both_a_lost_reply_and_an_unwritable_failure(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr("reef.control.workers.training.FIRST_RETRY_SECONDS", 0.05)
     training = StubTrainingComponent(tmp_path / "checkpoints")
     dispatcher = deployment.open(training, hold_local_cycles=False)
     loaded(dispatcher)
+    queue = dispatcher.coordination.work_queue
     lost = lose_submission_answers(dispatcher, monkeypatch)
-    request = file_request(dispatcher, "math", "t1")
+    first = file_request(dispatcher, "math", "t1")
+    assert became_true(lambda: job_events(scenario_for(dispatcher)) == COMPLETED)
+    first_row = scenario_for(dispatcher).store.history()[0]
+    assert first_row.consumed_ids == consumed(first, "t1")
+    assert [job.job_id for job in training.submitted] == lost == [first_row.training_job_id]
 
-    def history() -> list[CommitRecord]:
-        return list(dispatcher.lifecycle.registry.get_or_create("math").store.history())
+    read, write = queue.read, queue.write_metadata
+    refused_metadata = threading.Event()
 
-    assert became_true(lambda: len(history()) == 3 or any("skipped" in (row.metrics or {}) for row in history()))
-    assert [(row.metrics or {}).get("training_job", {}).get("event") for row in history()] == [
-        "submitted",
-        "checkpoint",
-        "finished",
-    ], [row.metrics for row in history()]
-    assert history()[0].consumed_ids == {request, consumed_sample_id("t1")}
-    assert [job.job_id for job in training.submitted] == lost == [history()[0].training_job_id]
+    def read_or_fail(name, item_id):
+        if name == JOBS_QUEUE:
+            raise RemoteQueueUnavailableError("the Data Service did not answer the queue request")
+        return read(name, item_id)
+
+    def write_or_fail(name, *args, **fields):
+        if name == TRAINING_REQUESTS_QUEUE:
+            refused_metadata.set()
+            raise RemoteQueueUnavailableError("the Data Service did not answer the queue request")
+        return write(name, *args, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "read", read_or_fail)
+        patch.setattr(queue, "write_metadata", write_or_fail)
+        second = file_request(dispatcher, "math", "t2")
+        errors = dispatcher.lifecycle.errors
+        assert became_true(
+            lambda: any(
+                "SubmissionRepeatedError: training request" in error for error in errors.snapshot()[0].values()
+            )
+        )
+        listed = scenario_requests(queue, "math")[-1]
+        assert (listed["id"], listed["state"], listed["error"]) == (second, "queued", None)
+        patch.setattr("reef.control.workers.training.SUBMISSION_RETRY_SECONDS", 0.0)
+        failures = errors.failure_count("math")
+        assert became_true(lambda: errors.failure_count("math") > failures + 1)
+        assert refused_metadata.is_set()
+        assert job_events(scenario_for(dispatcher)) == COMPLETED
+    assert became_true(lambda: job_events(scenario_for(dispatcher)) == COMPLETED * 2)
+    assert [job.request_id for job in training.submitted] == [first, second]
+    assert scenario_for(dispatcher).store.history()[3].consumed_ids == consumed(second, "t2")
+
+
+@pytest.mark.integration
+def test_exhausting_submission_retries_cancels_only_the_accepted_job_before_a_worker_restart(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("reef.control.workers.training.FIRST_RETRY_SECONDS", 0.05)
+    monkeypatch.setattr("reef.control.workers.training.SUBMISSION_RETRY_SECONDS", 0.0)
+    training = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training, hold_local_cycles=False, components=WITHOUT_TRAINING)
+    loaded(dispatcher)
+    lost = lose_submission_answers(dispatcher, monkeypatch)
+    queue = dispatcher.coordination.work_queue
+    with deployment.checking(dispatcher, training):
+        request = file_request(dispatcher, "math", "t1")
+        next_request = file_request(dispatcher, "math", "t2")
+        assert became_true(lambda: len(queue.items(JOBS_QUEUE)) == 2)
+    skipped = scenario_for(dispatcher).store.history()[0]
+    assert_skipped(skipped, request, "RemoteQueueUnavailableError")
+    first, second = queue.items(JOBS_QUEUE)
+    assert (first.id, first.state) == (lost[0], "failed") and second.state == "queued"
+    dispatcher.close()
+    restarted = deployment.open(training, hold_local_cycles=False)
+    restarted.lifecycle.preload_scenarios(("math",))
+    scenario = scenario_for(restarted)
+    assert became_true(lambda: job_events(scenario)[-3:] == COMPLETED)
+    [job] = training.submitted
+    assert (job.job_id, job.request_id, trained_sessions(job)) == (second.id, next_request, ["t2"])
+    assert len(scenario.store.history()) == 4
+    assert scenario.store.history()[1].consumed_ids == consumed(next_request, "t2")
 
 
 @pytest.mark.property
@@ -632,6 +1219,7 @@ def test_recovery_commits_the_accepted_job_and_its_original_samples_once(removed
         with pytest.raises(RemoteQueueUnavailableError):
             checked_commit(scenario)
 
+        assert scenario.trainer.samples is not None
         samples = scenario.trainer.samples.store
         for name, remove in zip(names, removed, strict=True):
             if remove:
@@ -665,606 +1253,6 @@ def test_recovery_commits_the_accepted_job_and_its_original_samples_once(removed
         assert [(job.job_id, job.request_id) for job in training.submitted] == [(lost[0], request)]
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("first_job", ["queued", "ended"])
-def test_a_job_whose_answer_was_lost_is_cancelled_when_the_start_changed(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, first_job: str
-) -> None:
-    """The training start changes before the submission is repeated. The request keeps the job that the queue took, and
-    control cancels it as any job that continued the start before: it publishes nothing, and the new start stays."""
-    training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    queue_request(scenario, "t0")
-    submit_job(scenario)
-    training.finish(submitted_jobs(training, 1)[0])
-    settle_job(scenario)
-    first_start = loop_state(scenario).start
-
-    queue_request(scenario, "t1")
-    lost = lose_submission_answers(dispatcher, monkeypatch)
-    with pytest.raises(RemoteQueueUnavailableError):
-        checked_commit(scenario)
-    job = submitted_jobs(training, 2)[1]
-    queue = dispatcher.coordination.work_queue
-    if first_job == "ended":
-        training.finish(job)
-        assert became_true(lambda: queue.read(JOBS_QUEUE, lost[0]).state == "finished")
-    scenario = dispatcher.lifecycle.registry.reload("math")
-    root = root_artifact(scenario)
-    scenario.artifact_changes.train_from(root)
-    new_start = loop_state(scenario).start
-    assert new_start != first_start
-
-    submit_job(scenario)
-    assert loop_state(scenario).jobs == (RunningJob(lost[0], first_start, cancelled=True),)
-    settle_job(scenario)
-    assert job_events(scenario)[-2:] == ["submitted", "failed"]
-    assert loop_state(scenario).start == new_start
-    assert scenario.artifact_status()["weights"]["training_start"] == root
-    assert len(queue.items(JOBS_QUEUE)) == len(training.submitted) == 2
-
-
-@pytest.mark.unit
-def test_a_request_fails_when_the_samples_of_its_accepted_job_are_unknown(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The job that the queue took trains one of the two named samples, and the repeated submission names both. Nothing
-    says which sample the job left out, so the job is cancelled and the request fails."""
-    training = StubTrainingComponent(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
-    scenario = loaded(dispatcher)
-    workers = dispatcher.lifecycle.local_workers
-    # The test runs each cycle itself; a wake starts no competing worker.
-    monkeypatch.setattr(workers, "start", lambda scenario, component=None: None)
-    dispatcher.open_local_cycles()
-    request = queue_request(scenario, "t1", "t2")
-    lost = lose_submission_answers(dispatcher, monkeypatch)
-    write = RequestJobData.write
-
-    def write_one(self: RequestJobData, asked: TrainingRequest) -> WrittenRequest:
-        return write(self, replace(asked, samples=("t1",), sources=()))
-
-    checks = deployment.check_worker(dispatcher, training)
-    checks.start()
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(RequestJobData, "write", write_one)
-            wait_for_job_check(scenario)
-            with pytest.raises(SubmissionRepeatedError):
-                workers.process_step("math")
-    finally:
-        checks.stop()
-    with pytest.raises(ValueError, match="which samples of the request"):
-        workers.process_step("math")
-    assert workers.process_step("math") is True
-    [skipped] = dispatcher.lifecycle.registry.get_or_create("math").store.history()
-    assert skipped.consumed_ids == {request} and skipped.metrics["skipped"] == "request failed"
-    [job] = dispatcher.coordination.work_queue.items(JOBS_QUEUE)
-    assert (job.id, job.state) == (lost[0], "failed") and "which samples of the request" in job.error
-
-
-def delete_samples(samples: SampleStore, tmp_path: Path) -> None:
-    for name in ("t1", "t2"):
-        samples.data.delete(samples.owner, name)
-
-
-def split_group(samples: SampleStore, tmp_path: Path) -> None:
-    """``t1`` trains twice and ``t2`` once: the two become one comparison group."""
-    samples.data.update(samples.owner, ["t1", "t2"], {"group_id": "g"})
-
-
-def make_eval_task(samples: SampleStore, tmp_path: Path) -> None:
-    samples.data.update(samples.owner, ["task"], {"scenarios": {samples.scenario: "eval"}})
-
-
-def lose_task_files(samples: SampleStore, tmp_path: Path) -> None:
-    item = samples.task_item("task")
-    assert item is not None
-    shutil.rmtree(samples.data.task_path(item).parent)
-
-
-#: What makes the queued request give no job data: the samples that it names, the change, and the words of its error.
-UNUSABLE = {
-    "no-sample-left": (("t1", "t2"), delete_samples, "uses no sample of the request any more: 't1', 't2'"),
-    "repeats-of-a-group": (("t1", "t2"), split_group, "'t1' trains 2 times and 't2' 1 times"),
-    "eval-task": (("task",), make_eval_task, "cannot train the samples ['task']"),
-    "task-files": (("task",), lose_task_files, "holds no files of the tasks 'task'"),
-}
-
-
-def queue_named(scenario: Scenario, tmp_path: Path, names: tuple[str, ...], request_id: str) -> SampleStore:
-    """Queue the request ``request_id`` for ``names``: the imported task ``task``, or trajectories of which the first
-    trains twice."""
-    samples = scenario.trainer.samples.store
-    metadata = {"kind": "task", "scenarios": {"math": "train"}}
-    if names == ("task",):
-        task = write_harbor_task(task_for("task", "record", 9000), tmp_path / "tasks")
-        samples.data.create(samples.owner, [NewItem("task", task, metadata)])
-        scenario.training_requests.file(TrainingRequest("train", "", "", id=request_id, samples=names))
-        return samples
-    for name in names:
-        add_trajectories(samples, "math", name, trajectory_sets=[f"set-{name}"])
-    sets = [{"name": f"set-{name}", "repeat": 2 if name == names[0] else 1} for name in names]
-    ingest.file_request(scenario, request_id, request_body("", sets=sets), samples)
-    return samples
-
-
-def manual_cycles(dispatcher: Dispatcher, monkeypatch: pytest.MonkeyPatch) -> LocalTrainingWorkers:
-    """The workers of ``dispatcher``, whose cycles the test runs itself: a wake starts no competing worker."""
-    workers = dispatcher.lifecycle.local_workers
-    monkeypatch.setattr(workers, "start", lambda scenario, component=None: None)
-    dispatcher.open_local_cycles()
-    return workers
-
-
-def run_until_submitted(dispatcher: Dispatcher, workers: LocalTrainingWorkers) -> None:
-    """Run cycles until a commit records a submitted job."""
-
-    def submitted() -> bool:
-        workers.process_step("math")
-        return "submitted" in job_events(dispatcher.lifecycle.registry.get_or_create("math"))
-
-    assert became_true(submitted)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("restart", ["none", "before-the-look", "after-the-look", "after-the-failure"])
-@pytest.mark.parametrize("case", sorted(UNUSABLE))
-def test_a_request_that_gives_no_job_data_fails_once_and_the_next_one_runs(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, case: str, restart: str
-) -> None:
-    names, change, message = UNUSABLE[case]
-    training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
-    scenario = loaded(dispatcher)
-    samples = queue_named(scenario, tmp_path, names, "unusable")
-    queue_request(scenario, "next", request_id="next")
-    if restart == "after-the-look":
-        # The job of the request waits for its check, so its data was written once.
-        assert scenario.next_commit() is None and scenario.trainer.job_check_waits
-    change(samples, tmp_path)
-    if restart in ("before-the-look", "after-the-look"):
-        dispatcher.close()
-        dispatcher = deployment.open(training)
-        loaded(dispatcher)
-    workers = manual_cycles(dispatcher, monkeypatch)
-    with pytest.raises(RequestDataError) as failed:
-        workers.process_step("math")
-    assert message in str(failed.value)
-    if restart == "after-the-failure":
-        dispatcher.close()
-        dispatcher = deployment.open(training)
-        loaded(dispatcher)
-        workers = manual_cycles(dispatcher, monkeypatch)
-    # The next cycle consumes the request alone, with the reason.
-    assert workers.process_step("math") is True
-    [skipped] = dispatcher.lifecycle.registry.get_or_create("math").store.history()
-    assert skipped.consumed_ids == {"unusable"} and skipped.training_job_id is None
-    assert skipped.metrics["skipped"] == "request failed" and message in skipped.metrics["error"]
-    if restart == "none":
-        dispatcher.close()
-        dispatcher = deployment.open(training)
-        loaded(dispatcher)
-        workers = manual_cycles(dispatcher, monkeypatch)
-    run_until_submitted(dispatcher, workers)
-    [job] = submitted_jobs(training, 1)
-    assert (job.request_id, trained_sessions(job)) == ("next", ["next"])
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("case", ["eval-task", "repeats-of-a-group"])
-def test_a_sample_that_changes_for_the_time_of_its_read_trains_no_job(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    """The sample changes after its check and changes back after its read, so its state before and after is equal."""
-    names, change, _ = UNUSABLE[case]
-    training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    samples = queue_named(scenario, tmp_path, names, "r1")
-    workers = manual_cycles(dispatcher, monkeypatch)
-    before = {
-        "eval-task": {"scenarios": {samples.scenario: "train"}},
-        "repeats-of-a-group": {"group_id": None},
-    }[case]
-    read = TrainerSamples.read
-
-    def read_meanwhile(self: TrainerSamples, sample_ids: Sequence[str]) -> tuple[StoredSample, ...]:
-        change(samples, tmp_path)
-        try:
-            return read(self, sample_ids)
-        finally:
-            samples.data.update(samples.owner, list(names), before)
-
-    with monkeypatch.context() as patched:
-        patched.setattr(TrainerSamples, "read", read_meanwhile)
-        with pytest.raises(SubmissionRepeatedError, match="changed while their job data was written"):
-            workers.process_step("math")
-    assert submitted_jobs(training, 0) == []
-    run_until_submitted(dispatcher, workers)
-    [job] = submitted_jobs(training, 1)
-    assert job.request_id == "r1"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("error", [OSError, TaskStoreError])
-def test_an_error_of_a_store_that_ends_does_not_end_a_request(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
-) -> None:
-    """The task file store does not answer. Its error can have the type of one for missing files, so the store says
-    whether it holds the files."""
-    training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    samples = queue_named(scenario, tmp_path, ("task",), "r1")
-    workers = manual_cycles(dispatcher, monkeypatch)
-    store_type = type(samples.data.task_files)
-
-    def refuse(self: TaskFileStore, partition: str, digest: str) -> Path:
-        raise error("the store does not answer")
-
-    with monkeypatch.context() as patched:
-        patched.setattr(store_type, "path", refuse)
-        for _ in range(3):
-            with pytest.raises(SubmissionRepeatedError, match="does not answer"):
-                workers.process_step("math")
-    scenario = dispatcher.lifecycle.registry.get_or_create("math")
-    assert scenario.training_requests.failures() == {} and scenario.store.history() == ()
-    run_until_submitted(dispatcher, workers)
-    [job] = submitted_jobs(training, 1)
-    assert (job.request_id, job.data.sample_count) == ("r1", 1)
-
-
-@pytest.mark.unit
-def test_an_error_of_a_store_that_lasts_fails_the_request_and_the_next_one_runs(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    queue_request(scenario, "t1", request_id="r1")
-    queue_request(scenario, "t2", request_id="r2")
-    workers = manual_cycles(dispatcher, monkeypatch)
-
-    def refuse(*args: object, **options: object) -> None:
-        raise OSError("the store does not answer")
-
-    with monkeypatch.context() as patched:
-        patched.setattr(JobDirectories, "write_batches", refuse)
-        with pytest.raises(SubmissionRepeatedError, match="'r1' stays queued"):
-            workers.process_step("math")
-        [(key, (_, first_failure))] = workers.failed_submissions.items()
-        workers.failed_submissions[key] = ("r1", first_failure - SUBMISSION_RETRY_SECONDS)
-        with pytest.raises(OSError, match="does not answer"):
-            workers.process_step("math")
-    assert workers.process_step("math") is True
-    [skipped] = dispatcher.lifecycle.registry.get_or_create("math").store.history()
-    assert skipped.consumed_ids == {"r1"} and "the store does not answer" in skipped.metrics["error"]
-    run_until_submitted(dispatcher, workers)
-    [job] = submitted_jobs(training, 1)
-    assert job.request_id == "r2"
-
-
-@pytest.mark.unit
-def test_a_submission_that_reaches_its_check_starts_the_retry_time_again(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Two short errors with a good attempt between them are not one error that lasts."""
-    training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
-    queue_request(loaded(dispatcher), "t1", request_id="r1")
-    workers = manual_cycles(dispatcher, monkeypatch)
-
-    def refuse(*args: object, **options: object) -> None:
-        raise OSError("the store does not answer")
-
-    def fail_once() -> None:
-        with monkeypatch.context() as patched:
-            patched.setattr(SampleStore, "listed", refuse)
-            with pytest.raises(SubmissionRepeatedError, match="'r1' stays queued"):
-                workers.process_step("math")
-
-    fail_once()
-    [(key, (_, first_failure))] = workers.failed_submissions.items()
-    workers.failed_submissions[key] = ("r1", first_failure - SUBMISSION_RETRY_SECONDS)
-    assert workers.process_step("math") is False
-    assert dispatcher.lifecycle.registry.get_or_create("math").trainer.job_check_waits
-    fail_once()
-
-
-@pytest.mark.unit
-def test_a_slow_write_blocks_no_status_and_no_request(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A request can name gigabytes. While control writes them, a client reads the status, and files, checks and
-    cancels requests."""
-    training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    queue_request(scenario, "t1", request_id="r1")
-    writing, go_on = threading.Event(), threading.Event()
-    write_batches = JobDirectories.write_batches
-
-    def held(self: JobDirectories, *args: Any, **options: Any) -> JobDataRef:
-        writing.set()
-        assert go_on.wait(10)
-        return write_batches(self, *args, **options)
-
-    monkeypatch.setattr(JobDirectories, "write_batches", held)
-    with ThreadPoolExecutor(2) as threads:
-        cycle = threads.submit(scenario.next_commit)
-        try:
-            assert writing.wait(10)
-
-            def look() -> None:
-                assert scenario.trainer.reserved_request_id == "r1" and scenario.trainer.job_data_ready()
-                assert scenario.trainer.operational_metrics()["training/reserved_job_data"] == 1
-                assert dispatcher.training_status.build()["scenarios"]["math"]["job_data_ready"]
-                scenario.trainer.check_request(scenario.training_requests.queued()[0])
-
-            threads.submit(look).result(5)
-        finally:
-            go_on.set()
-        assert cycle.result(10) is None
-    submit_job(scenario)
-    [job] = submitted_jobs(training, 1)
-    assert job.request_id == "r1"
-
-
-@pytest.mark.unit
-def test_a_scenario_that_is_deleted_during_the_write_leaves_no_job(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The delete waits for the submission of a lone trainer, and then cancels its job."""
-    training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    queue_request(scenario, "t1", request_id="r1")
-    wait_for_job_check(scenario)
-    workers = manual_cycles(dispatcher, monkeypatch)
-    write, deletes, marked = RequestJobData.write, [], threading.Event()
-    registry = dispatcher.lifecycle.registry
-    archive = registry.archive_registration
-
-    def archive_and_tell(name: str) -> object:
-        archived = archive(name)
-        marked.set()
-        return archived
-
-    with ThreadPoolExecutor(1) as threads:
-
-        def delete_meanwhile(self: RequestJobData, request: TrainingRequest) -> WrittenRequest:
-            deletes.append(threads.submit(dispatcher.lifecycle.delete_scenario, "math"))
-            assert marked.wait(10)
-            return write(self, request)
-
-        monkeypatch.setattr(registry, "archive_registration", archive_and_tell)
-        monkeypatch.setattr(RequestJobData, "write", delete_meanwhile)
-        workers.process_step("math")
-        [deleted] = deletes
-        deleted.result(10)
-    queue = dispatcher.coordination.work_queue
-    assert became_true(lambda: all(item.final for item in queue.items(JOBS_QUEUE)))
-    assert dispatcher.lifecycle.registry.get_optional("math") is None
-
-
-@pytest.mark.unit
-def test_a_request_whose_start_the_component_refuses_fails_at_once(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dispatcher = deployment.open(StubTrainingComponent(tmp_path / "checkpoints"))
-    scenario = loaded(dispatcher)
-    workers = dispatcher.lifecycle.local_workers
-    monkeypatch.setattr(workers, "start", lambda scenario, component=None: None)
-    dispatcher.open_local_cycles()
-    request = queue_request(scenario, "t1", train_from=root_artifact(scenario))
-
-    def refuse(artifact: Artifact) -> str:
-        raise ValueError("this artifact has no adapter")
-
-    monkeypatch.setattr(scenario.trainer.job_loop_required().component, "snapshot_start", refuse)
-    with pytest.raises(TrainingStartRefusedError):
-        workers.process_step("math")
-    assert workers.process_step("math") is True
-    [skipped] = dispatcher.lifecycle.registry.get_or_create("math").store.history()
-    assert skipped.consumed_ids == {request} and "this artifact has no adapter" in skipped.metrics["error"]
-
-
-@pytest.mark.unit
-def test_the_sweep_keeps_an_ended_job_until_the_trainer_commits_its_end(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Control was down for longer than the retention time while its recorded job ended. The sweep runs before the
-    trainer polls: the job's checkpoint must still be there for the commit that publishes it."""
-    training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    queue_request(scenario, "t1")
-    submit_job(scenario)
-    [job] = submitted_jobs(training, 1)
-    training.finish(job)
-    queue = dispatcher.coordination.work_queue
-    assert became_true(lambda: queue.read(JOBS_QUEUE, job.job_id).final)
-    sweeper = dispatcher.lifecycle.sweeper
-    monkeypatch.setattr(sweeper.queue, "current_time", lambda: time.time() + sweeper.retention_seconds + 60)
-    # The request is consumed: only the trainer's stored state names the job.
-    scenario.refresh_requests()
-    assert queue.items(TRAINING_REQUESTS_QUEUE)[0].final
-
-    def fail(scenario: str) -> dict[str, frozenset[str]]:
-        raise OSError("the record store did not answer")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(ScenarioFactory, "running_jobs", staticmethod(fail), raising=False)
-        sweeper.sweep()
-    assert queue.read(JOBS_QUEUE, job.job_id) is not None and "the record store did not answer" in caplog.text
-    sweeper.sweep()
-    settle_job(scenario)
-    assert job_events(scenario) == ["submitted", "checkpoint", "finished"]
-    checkpoint = scenario.store.history()[1]
-    (trained, *_) = dispatcher.artifacts.list_artifacts("math")
-    assert trained["operation"] == "training" and checkpoint.checkpoint
-    # A request names its data, so its step has no position in the records to answer.
-    assert "record_progress" not in trained
-    # The end is committed, so the next sweep deletes the item.
-    sweeper.sweep()
-    assert queue.items(JOBS_QUEUE) == ()
-
-
-@pytest.mark.unit
-def test_the_sweep_keeps_no_job_of_a_deleted_scenario(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Nothing consumes the request of a deleted scenario, and its stored state names the job for good."""
-    training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    queue_request(scenario, "t1")
-    submit_job(scenario)
-    [job] = submitted_jobs(training, 1)
-    queue_request(scenario, "t2")
-    dispatcher.lifecycle.delete_scenario("math")
-    queue = dispatcher.coordination.work_queue
-    assert became_true(lambda: (item := queue.read(JOBS_QUEUE, job.job_id)) is not None and item.final)
-    sweeper = dispatcher.lifecycle.sweeper
-    monkeypatch.setattr(sweeper.queue, "current_time", lambda: time.time() + sweeper.retention_seconds + 60)
-    sweeper.sweep()
-    assert queue.items(JOBS_QUEUE) == ()
-
-
-@pytest.mark.unit
-def test_deleting_a_scenario_ends_its_queued_requests_and_no_other(tmp_path: Path, deployment: Deployment) -> None:
-    """No service takes the requests of a deleted scenario, so without the delete they stay queued for good."""
-    dispatcher = deployment.open(StubTrainingComponent(tmp_path / "checkpoints"))
-    scenario = loaded(dispatcher)
-    requests = [queue_request(scenario, name) for name in ("t1", "t2")]
-    other = dispatcher.lifecycle.registry.get_or_create("physics")
-    kept = other.training_requests.file(TrainingRequest("train", "", "", id="t3", samples=("s1",)))
-    dispatcher.lifecycle.delete_scenario("math")
-    queue = dispatcher.coordination.work_queue
-
-    def ended() -> bool:
-        items = [queue.read(TRAINING_REQUESTS_QUEUE, request_id) for request_id in requests]
-        return all(item is not None and item.cancelled and item.error == SCENARIO_DELETED_ERROR for item in items)
-
-    # The cleanup runs in control's sweep, after the delete returned.
-    assert became_true(ended)
-    assert queue.read(TRAINING_REQUESTS_QUEUE, kept.id) == kept
-
-
-@pytest.mark.unit
-def test_a_successful_submission_starts_the_time_of_failed_submissions_again(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A submission fails, the next one succeeds and its commit fails. A failure after that is a first one again, also
-    when the time since the first failure is over."""
-    training = StubTrainingComponent(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    workers = dispatcher.lifecycle.local_workers
-    # The test runs each cycle itself; a wake starts no competing worker.
-    monkeypatch.setattr(workers, "start", lambda scenario, component=None: None)
-    dispatcher.open_local_cycles()
-    request = queue_request(scenario, "t1")
-    wait_for_job_check(scenario)
-    lost = lose_submission_answers(dispatcher, monkeypatch)
-    with pytest.raises(SubmissionRepeatedError):
-        workers.process_step("math")
-    [(key, (failed, first_failure))] = workers.failed_submissions.items()
-    assert failed == request
-    workers.failed_submissions[key] = (request, first_failure - SUBMISSION_RETRY_SECONDS)
-
-    def fail(*args: object, **fields: object) -> None:
-        raise RemoteQueueUnavailableError("the Data Service did not answer")
-
-    scenario = dispatcher.lifecycle.registry.get_or_create("math")
-    with monkeypatch.context() as patch:
-        patch.setattr(scenario.store, "append_commit", fail)
-        with pytest.raises(RemoteQueueUnavailableError):
-            workers.process_step("math")
-    with monkeypatch.context() as patch:
-        patch.setattr(dispatcher.coordination.work_queue, "read", fail)
-        with pytest.raises(SubmissionRepeatedError):
-            workers.process_step("math")
-    assert workers.process_step("math") is True
-    [submitted] = dispatcher.lifecycle.registry.get_or_create("math").store.history()
-    assert (submitted.training_job_id, submitted.metrics["training_job"]["event"]) == (lost[0], "submitted")
-
-
-@pytest.mark.unit
-def test_a_request_whose_submissions_keep_failing_fails_and_leaves_no_job(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The time for repeated submissions is over. The request fails, the job that the queue took is cancelled before
-    the commit that consumes the request, and the next request trains."""
-    monkeypatch.setattr("reef.control.workers.training.FIRST_RETRY_SECONDS", 0.05)
-    monkeypatch.setattr("reef.control.workers.training.SUBMISSION_RETRY_SECONDS", 0.0)
-    training = StubTrainingComponent(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training, hold_local_cycles=False, components=WITHOUT_TRAINING)
-    loaded(dispatcher)
-    lost = lose_submission_answers(dispatcher, monkeypatch)
-    queue = dispatcher.coordination.work_queue
-    checks = deployment.check_worker(dispatcher, training)
-    checks.start()
-    try:
-        request = file_request(dispatcher, "math", "t1")
-        file_request(dispatcher, "math", "t2")
-        assert became_true(lambda: len(queue.items(JOBS_QUEUE)) == 2)
-    finally:
-        checks.stop()
-    skipped = dispatcher.lifecycle.registry.get_or_create("math").store.history()[0]
-    assert skipped.consumed_ids == {request} and skipped.metrics is not None
-    assert skipped.metrics["skipped"] == "request failed"
-    assert "RemoteQueueUnavailableError" in skipped.metrics["error"]
-    first, second = queue.items(JOBS_QUEUE)
-    assert (first.id, first.state) == (lost[0], "failed") and second.state == "queued"
-
-
-@pytest.mark.unit
-def test_a_request_stays_queued_while_its_submission_is_repeated(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The training status says that the request is submitted again. The queue that cannot store the request's failure
-    does not lose the request either."""
-    monkeypatch.setattr("reef.control.workers.training.FIRST_RETRY_SECONDS", 0.05)
-    dispatcher = deployment.open(StubTrainingComponent(tmp_path / "checkpoints"), hold_local_cycles=False)
-    loaded(dispatcher)
-    queue = dispatcher.coordination.work_queue
-    read, write_metadata, away = queue.read, queue.write_metadata, threading.Event()
-
-    def read_or_fail(name: str, item_id: str) -> WorkItem | None:
-        if name == JOBS_QUEUE and away.is_set():
-            raise RemoteQueueUnavailableError("the Data Service did not answer the queue request")
-        return read(name, item_id)
-
-    def write_or_fail(name: str, *args: object, **fields: object) -> object:
-        if name == TRAINING_REQUESTS_QUEUE and away.is_set():
-            raise RemoteQueueUnavailableError("the Data Service did not answer the queue request")
-        return write_metadata(name, *args, **fields)
-
-    monkeypatch.setattr(queue, "read", read_or_fail)
-    monkeypatch.setattr(queue, "write_metadata", write_or_fail)
-    away.set()
-    file_request(dispatcher, "math", "t1")
-    errors = dispatcher.lifecycle.errors
-    assert became_true(
-        lambda: any("SubmissionRepeatedError: training request" in error for error in errors.snapshot()[0].values())
-    )
-    [listed] = scenario_requests(queue, "math")
-    assert (listed["state"], listed["error"]) == ("queued", None)
-
-    monkeypatch.setattr("reef.control.workers.training.SUBMISSION_RETRY_SECONDS", 0.0)
-    failures = errors.failure_count("math")
-    assert became_true(lambda: errors.failure_count("math") > failures + 1)
-    away.clear()
-    assert became_true(
-        lambda: (
-            job_events(dispatcher.lifecycle.registry.get_or_create("math")) == ["submitted", "checkpoint", "finished"]
-        )
-    )
-
-
 @pytest.mark.integration
 def test_preloaded_training_waits_for_the_app_to_listen(tmp_path: Path, deployment: Deployment) -> None:
     training = StubTrainingComponent(tmp_path / "checkpoints")
@@ -1289,66 +1277,3 @@ def test_preloaded_training_waits_for_the_app_to_listen(tmp_path: Path, deployme
                 await runner.cleanup()
 
     asyncio.run(serve())
-
-
-@pytest.mark.unit
-def test_an_opened_cycle_after_the_workers_stopped_trains_nothing(tmp_path: Path, deployment: Deployment) -> None:
-    training = StubTrainingComponent(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    queue_request(scenario)
-    dispatcher.stop_local_cycles()
-    dispatcher.open_local_cycles()
-    assert dispatcher.lifecycle.local_workers.process_step("math") is False
-    assert training.submitted == [] and scenario.commit_number == 0
-    dispatcher.close()
-    dispatcher.lifecycle.local_workers.start("late")
-    assert all(key[0] != "late" for key in dispatcher.lifecycle.local_workers.workers)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("cycle_fails", [False, True])
-def test_an_instance_parked_while_its_cycle_lock_is_held_closes_when_the_holder_lets_go(
-    tmp_path: Path, deployment: Deployment, cycle_fails: bool
-) -> None:
-    """A reload lands while a cycle of the scenario holds its cycle lock: the instance it replaced closes when the
-    cycle ends, also when the cycle fails, not at shutdown."""
-    dispatcher = deployment.open(StubTrainingComponent(tmp_path / "checkpoints"), hold_local_cycles=False)
-    scenario = loaded(dispatcher)
-    closed: list[bool] = []
-    close: Callable[[], None] = scenario.close
-
-    def observed_close() -> None:
-        closed.append(True)
-        close()
-
-    scenario.close = observed_close  # type: ignore[method-assign]
-    with (
-        pytest.raises(RuntimeError, match="cycle failed") if cycle_fails else nullcontext(),
-        dispatcher.lifecycle.local_workers.cycle("math"),
-    ):
-        dispatcher.lifecycle.registry.reload("math")
-        assert closed == []
-        if cycle_fails:
-            raise RuntimeError("cycle failed")
-    # Another worker can hold the cycle lock as this cycle ends; it closes the old instance when its own cycle ends.
-    assert became_true(lambda: closed == [True])
-    with dispatcher.lifecycle.local_workers.lock:
-        assert dispatcher.lifecycle.local_workers.scenarios["math"].replaced == []
-
-
-@pytest.mark.unit
-def test_a_failed_request_of_a_scenario_that_is_gone_starts_no_worker(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Workers started for a deleted name would record errors that nothing clears."""
-    dispatcher = deployment.open(StubTrainingComponent(tmp_path / "checkpoints"), hold_local_cycles=False)
-    old = loaded(dispatcher)
-    stop_workers(dispatcher, "math")
-    dispatcher.lifecycle.delete_scenario("math")
-    monkeypatch.setattr(old, "fail_pending_request", lambda error, component: True)
-    dispatcher.lifecycle.local_workers.fail_request(old, RuntimeError("rollout failed"), None)
-    # A caller that read the instance before the delete wakes its workers after it, without the lock.
-    dispatcher.lifecycle.local_workers.wake(old)
-    with dispatcher.lifecycle.local_workers.lock:
-        assert dispatcher.lifecycle.local_workers.workers == {}

@@ -2,14 +2,14 @@
 
 import pytest
 
-from reef.control.ingest import replay_selection, resolve_selection
+from reef.control.ingest import replay_selection, resolve_selection, task_sources
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.request_job_data import RequestBatches, RequestDataError
 from reef.core.training_request import TrainingRequest, request_parameter
 from reef.protocol.base import MessageError
 from reef.protocol.samples import TrajectorySample
-from reef.protocol.training import JobData, request_sets, trajectory_groups
-from reef.storage.data.items import NewItem
+from reef.protocol.training import JobData, TrainingSource, request_sets, trajectory_groups
+from reef.storage.data.items import ItemUse, NewItem, StoredItem
 from reef.storage.data.job_data import repeated_sample
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.scenario.samples import memory_samples
@@ -258,3 +258,21 @@ def test_one_set_cannot_appear_with_two_repeats_and_a_benchmark_cannot_repeat():
         request_sets([{"name": "a", "repeat": 2}, {"name": "a", "repeat": 3}])
     with pytest.raises(MessageError):
         request_sets([{"benchmark": "a", "repeat": 2}])
+
+
+def test_legacy_benchmark_membership_stays_scoped_to_the_original_scenario():
+    # Replacing this metadata by a hold on the entire benchmark would add tasks from other revisions.
+    metadata = {
+        "kind": "task",
+        "benchmark_id": "shared",
+        "benchmark_uses": {"old": {"revisions": {"one": 1}}},
+        "benchmarks": {"new": {"revisions": {"two": 2}}},
+    }
+    task = StoredItem(1, "owner", "task", metadata, "a" * 64)
+    direct = ItemUse(1, task, "train")
+    shared = TrainingSource("benchmark", "shared")
+    assert list(task_sources(direct, "one")) == [TrainingSource("benchmark", "old"), shared]
+    assert list(task_sources(direct, "two")) == [TrainingSource("benchmark", "new"), shared]
+    assert list(task_sources(direct, "three")) == [shared]
+    held = ItemUse(2, task, "train", held_set="current")
+    assert list(task_sources(held, "one")) == [TrainingSource("benchmark", "current")]

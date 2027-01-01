@@ -22,7 +22,6 @@ from reef.core.http.payload import read_object
 from reef.core.http.wire import ReportPayload
 from reef.protocol.base import finite_float, is_finite_number
 
-
 pytestmark = pytest.mark.property
 
 

@@ -12,7 +12,6 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 from reef_client.provider_protocol import fold_stream, stream_events
-from tests.support.tokenizers import TemplateTokenizer
 
 from reef.core.errors import UpstreamStatusError
 from reef.core.reasoning import ClosingTagWarning
@@ -30,6 +29,7 @@ from reef.train.tinker_backend.client import TinkerSDKClient
 from reef.train.tinker_backend.objectives.base import MatrixInput, TinkerCustomLoss, TokenRow
 from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, ImportanceSamplingLoss
 from reef.train.tinker_backend.settings import TinkerSettings
+from tests.support.tokenizers import TemplateTokenizer
 
 
 class Future:

@@ -29,11 +29,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.harness_jobs import TEST_METHOD, changed_rules, harness_deployment, harness_jobs, harness_live
-from tests.support.harness_service import create_harness_scenario, train_request
-from tests.support.polling import became_true, wait_until
-from tests.support.request_training import file_request
-from tests.support.runtime_stubs import VERSION_FILE, StubFacts, StubInferenceRuntime, StubTrainingComponent
 
 from reef.artifact.artifact import Artifact, ArtifactValidator
 from reef.artifact.backend import ArtifactBackend
@@ -60,6 +55,11 @@ from reef.train.component import TrainingComponent
 from reef.train.harness_backend.settings import HarnessJobSettings
 from reef.train.service.job_queue import scenario_jobs
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker, discard_ended_content
+from tests.support.harness_jobs import TEST_METHOD, changed_rules, harness_deployment, harness_jobs, harness_live
+from tests.support.harness_service import create_harness_scenario, train_request
+from tests.support.polling import became_true, wait_until
+from tests.support.request_training import file_request
+from tests.support.runtime_stubs import VERSION_FILE, StubFacts, StubInferenceRuntime, StubTrainingComponent
 
 #: The bytes that every weight file of these tests holds, which no other file holds.
 SENTINEL = b"reef-weight-bytes-that-control-must-not-hold:" + bytes(range(256)) * 64

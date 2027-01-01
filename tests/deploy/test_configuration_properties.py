@@ -44,7 +44,7 @@ def test_unknown_public_deployment_fields_are_rejected_with_their_spelling(secti
 def test_overrides_fold_only_declared_field_names(index, new, file_key, separator):
     """A flag written with the other spelling replaces one model setting, preserving similarly named siblings."""
     target = f"judge{separator}{index}"
-    sibling = f"judge{'_' if separator=='-' else '-'}{index}"
+    sibling = f"judge{'_' if separator == '-' else '-'}{index}"
     item = {"model": "m", "url": "http://u", file_key: 1}
     raw = {
         "inference": {"upstream-url": "http://localhost:8000", "models": {target: dict(item), sibling: dict(item)}},

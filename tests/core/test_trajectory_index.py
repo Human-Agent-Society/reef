@@ -10,7 +10,6 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.conversations import conversation, turn
 
 from reef.core.trajectory import index as trajectory_index
 from reef.core.trajectory.atif import make_trajectory
@@ -36,6 +35,7 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import record_item
 from reef.storage.sql.data.store import SQLiteDataStore
+from tests.support.conversations import conversation, turn
 
 SYSTEM = {"role": "system", "content": "be brief"}
 USER = {"role": "user", "content": "海 🐟"}

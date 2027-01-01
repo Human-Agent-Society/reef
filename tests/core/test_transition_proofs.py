@@ -30,7 +30,6 @@ from z3 import (
 from reef.core.work.queue import MAX_LOG_LINES
 from reef.execution.work_logs import MAX_FLUSH_RETRIES
 
-
 pytestmark = pytest.mark.property
 
 

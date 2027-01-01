@@ -11,12 +11,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from tests.support.config_helpers import load_deployment
-from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
 
 from reef.cli import main as cli_main
 from reef.config.parsing import service_config_from_mapping
 from reef.deploy import orchestrator
+from tests.support.config_helpers import load_deployment
+from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MINIMAL = REPO_ROOT / "recipes" / "minimal"

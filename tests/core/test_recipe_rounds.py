@@ -329,7 +329,7 @@ def test_recipe_loader_and_cli_agree_on_invalid_deadlines_and_recover_after_repa
     reason = "day is out of range for month" if bad_day else "hour must be in 0..23"
     manifest = "\n" * padding + MANIFEST.replace("2026-12-31T00:00:00Z", deadline)
     line, text = next((i, t) for i, t in enumerate(manifest.splitlines(), 1) if deadline in t)
-    where = f"recipe.yml is not valid YAML at line {line}, column {text.index(deadline)+1}:"
+    where = f"recipe.yml is not valid YAML at line {line}, column {text.index(deadline) + 1}:"
     with TemporaryDirectory() as root:
         directory = recipe_directory(Path(root), manifest)
         with pytest.raises(RecipeManifestError, match=re.escape(reason)) as caught:
@@ -604,7 +604,7 @@ def test_each_nested_duplicate_names_both_lines_and_the_unique_value_survives_ta
         line = manifest.splitlines().index(f"  {key}: 1") + 1
         with pytest.raises(RecipeManifestError) as err:
             read_recipe_manifest(directory)
-        assert f"config.{key} (lines {line} and {line+gap+1})" in str(err.value)
+        assert f"config.{key} (lines {line} and {line + gap + 1})" in str(err.value)
         (directory / "recipe.yml").write_text(manifest.replace(f"  {key}: 1", ""))
         loaded = read_recipe_manifest(directory)
         assert loaded.config == {key: 2}
