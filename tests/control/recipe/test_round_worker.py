@@ -8,13 +8,13 @@ import json
 import threading
 import tomllib
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import Any
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.control.recipe.rounds import worker as round_worker
@@ -105,146 +105,155 @@ def work_of(digest: str, carry: str | None = None) -> RoundWork:
     return RoundWork("a" * 32, 1, 2, digest, {"lr": 1e-5}, "M0", "M0", (summary,), carry, 2_000_000_000)
 
 
-@pytest.mark.unit
-def test_a_round_runs_with_its_context_tokens_secrets_and_carried_files(tmp_path: Path, monkeypatch) -> None:
+def queued(rounds, work, item_id="attempt"):
+    """Exercise the queue contract in both directions, including final result validation."""
+    queue = rounds.queue
+    queue.append(NewWork(RECIPE_ROUNDS_QUEUE, item_id, "s", rounds.trials.kinds[0], work.to_json()))
+    assert rounds.run_once()
+    item = queue.read(RECIPE_ROUNDS_QUEUE, item_id)
+    assert item.final and not rounds.run_once()
+    return RoundTrialResult.from_json(item.result)
+
+
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.integers(1, 2_000_000_000), st.integers(1, 1200), st.none() | st.integers(1, 600), st.binary(max_size=80))
+@example(1, 600, 300, b"")
+@example(1_700_000_060, 600, 300, b"from round 0\n")
+@example(1, 600, None, b"x")
+@example(2_000_000_000, 600, 300, b"from round 0\n")
+def test_queued_round_binds_its_context_and_tokens_to_actual_trial_start(expiry, src, tests, data):
+    manifest = MANIFEST.replace(b"600", str(src).encode())
+    if tests is None:
+        manifest = manifest.replace(b"tests: {entry: tests/test.sh, timeout_sec: 300}\n", b"")
+    else:
+        manifest = manifest.replace(b"300}", str(tests).encode() + b"}")
+    now = 1_700_000_000
+    notes = PurePosixPath("/work/notes")
+    check = RoundCheckResult("M1", "better", reward=0.9, metrics={"score": 0.9}) if tests else None
+
+    def trial(task, manifest, tokens, jobs_path, *, harbor, timeout_seconds, environment, secrets):
+        solution = task.directory / "solution"
+        carried = solution / "carry/work/notes"
+        assert carried.read_bytes() == data
+        context = json.loads((solution / "round.json").read_text())
+        assert context["history"] == [
+            {
+                "round": 0,
+                "outcome": "kept",
+                "candidates": [],
+                "served_artifact": None,
+                "feedback": {"hint": "try lower lr"},
+            }
+        ]
+        assert context["config"] == {"lr": 1e-5} and context["attempt"] == 2
+        if tests:
+            prior = json.loads((task.directory / "tests/round.json").read_text())["history"][0]
+            assert prior["metrics"] == {"score": 0.5} and prior["reason"] == "not better"
+        assert secrets == {"HF_TOKEN": "secret"} and environment == "docker"
+        duration = src + (tests or 0)
+        assert timeout_seconds == duration + round_worker.TRIAL_OVERHEAD_SECONDS
+        for phase in ("src", "tests"):
+            claim = RoundCredential("s", "a" * 32, 1, 2, phase, now + duration + TOKEN_GRACE_SECONDS)
+            assert getattr(tokens, phase) == round_token_for(TOKEN, claim)
+        carried.write_bytes(data + b"from round 1\n")
+        return RoundTrial(jobs_path, None, check, {notes: carried})
+
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        sources, digest = source(root, manifest)
+        patch.setattr(round_worker, "time", SimpleNamespace(time=lambda: now))
+        patch.setattr(round_machine, "run_round_trial", trial)
+        original = root / "notes"
+        original.write_bytes(data)
+        work = replace(work_of(digest, pack_carry({notes: original})), expires_at=expiry)
+        result = queued(worker(root, sources), work)
+        assert result.error is None and result.check == check
+        left = unpack_carry(result.carry, [notes], root / "next")
+        assert left[notes].read_bytes() == data + b"from round 1\n" and original.read_bytes() == data
+
+
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.sampled_from(["live", "withdrawn", "absent"]), st.none() | st.integers(0, 4), st.booleans())
+@example("live", None, False)
+@example("live", 1, False)
+@example("withdrawn", 0, False)
+@example("absent", 0, False)
+@example("absent", 0, True)
+def test_worker_routes_models_only_to_source_across_direct_and_relayed_trials(state, slashes, relay):
+    served_url = None if slashes is None else "https://models.test" + "/" * slashes
+    serves = {"live": serve_payload("M0"), "withdrawn": WITHDRAWAL, "absent": None}[state]
+    base = "https://reef.test" if slashes is None else "https://models.test"
+    gateway = f"{base}/reef/scenarios/s/evaluation" if state == "live" else None
+    expected = RoundNetwork("https://reef.test/reef/scenarios/s/rounds/v1", f"{base}/reef/scenarios/s/models", gateway)
+    network = (
+        RoundNetwork(
+            "http://relay.test/rounds", "http://relay.test/models", "http://relay.test/active" if gateway else None
+        )
+        if relay
+        else expected
+    )
+
+    class Trials(HostTrials):
+        image = "built-before" if relay else None
+
+        def script_network(self, reef):
+            return network if relay else super().script_network(reef)
+
+        def run(self, round_task, manifest, tokens, jobs_path, *, reef, secrets, timeout_seconds):
+            assert reef == expected
+            doc = tomllib.loads((round_task.directory / "task.toml").read_text())
+            if relay:
+                assert doc["environment"]["docker_image"] == "built-before"
+            solution, verifier = doc["solution"]["env"], doc["verifier"]["env"]
+            assert solution["REEF_RECIPE_API_URL"] == verifier["REEF_RECIPE_API_URL"] == network.recipe_api_url
+            assert solution.get("REEF_MODEL_GATEWAY_URL") == network.model_gateway_url
+            assert solution["REEF_MODELS_URL"] == network.models_url
+            assert not {"REEF_MODEL_GATEWAY_URL", "REEF_MODELS_URL"} & verifier.keys()
+            return RoundTrial(jobs_path, None, RoundCheckResult(None, "none"), {})
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources, digest = source(root)
+        trials = Trials("harbor", environment="docker", environ={"HF_TOKEN": "secret"})
+        rounds = worker(root, sources, served_url=served_url, serves=serves, trials=trials)
+        assert queued(rounds, work_of(digest)).error is None
+
+
+@pytest.mark.integration
+def test_queue_preserves_each_refusal_until_the_deployment_can_run_a_round(tmp_path, monkeypatch):
     sources, digest = source(tmp_path)
-    notes = tmp_path / "notes"
-    notes.write_text("from round 0\n")
-    seen = {}
+    rounds = worker(tmp_path, None, url=None, trials=HostTrials("harbor", environment="docker", environ={}))
+    work = work_of(digest)
+    assert "reef.recipe-sources" in queued(rounds, work, "sources").error
+    rounds.sources = sources
+    assert "reef.recipe-api-url" in queued(rounds, work, "url").error
+    rounds.recipe_api_url = "https://reef.test"
+    assert "HF_TOKEN" in queued(rounds, work, "secret").error
+    rounds.trials = HostTrials("harbor", environment="docker", environ={"HF_TOKEN": "secret"})
 
-    def fake_trial(task, manifest, tokens, jobs_path, *, harbor, timeout_seconds, environment, secrets):
-        seen["src_context"] = json.loads((task.directory / "solution" / "round.json").read_text())
-        seen["tests_context"] = json.loads((task.directory / "tests" / "round.json").read_text())
-        seen["carried"] = (task.directory / "solution" / "carry" / "work" / "notes").read_text()
-        seen["task"] = tomllib.loads((task.directory / "task.toml").read_text())
-        seen.update(tokens=tokens, secrets=secrets, environment=environment, timeout=timeout_seconds)
-        left = tmp_path / "left"
-        left.write_text("from round 1\n")
-        check = RoundCheckResult("M1", "better", reward=0.9, metrics={"score": 0.9})
-        return RoundTrial(jobs_path, None, check, {PurePosixPath("/work/notes"): left})
-
-    now = 1_700_000_000.0
-    monkeypatch.setattr(round_worker, "time", SimpleNamespace(time=lambda: now))
-    monkeypatch.setattr(round_machine, "run_round_trial", fake_trial)
-    work = work_of(digest, pack_carry({PurePosixPath("/work/notes"): notes}))
-    result = worker(tmp_path, sources).run_round("s", work)
-
-    assert result.error is None and result.check is not None and result.check.activate == "M1"
-    left = unpack_carry(result.carry, (PurePosixPath("/work/notes"),), tmp_path / "next")
-    assert left[PurePosixPath("/work/notes")].read_text() == "from round 1\n"
-    assert seen["carried"] == "from round 0\n"
-    # Each script reaches the round routes of its own scenario.
-    for phase in ("solution", "verifier"):
-        assert seen["task"][phase]["env"]["REEF_RECIPE_API_URL"] == "https://reef.test/reef/scenarios/s/rounds/v1"
-    # src sees the feedback of earlier rounds; only the tests see their metrics and reasons.
-    assert seen["src_context"]["history"] == [
-        {
-            "round": 0,
-            "outcome": "kept",
-            "candidates": [],
-            "served_artifact": None,
-            "feedback": {"hint": "try lower lr"},
-        }
-    ]
-    assert seen["tests_context"]["history"][0]["metrics"] == {"score": 0.5}
-    assert seen["src_context"]["config"] == {"lr": 1e-5} and seen["src_context"]["attempt"] == 2
-    expires_at = int(now + 600 + 300 + TOKEN_GRACE_SECONDS)
-    expected = {
-        phase: round_token_for(TOKEN, RoundCredential("s", "a" * 32, 1, 2, phase, expires_at))
-        for phase in ("src", "tests")
-    }
-    assert (seen["tokens"].src, seen["tokens"].tests) == (expected["src"], expected["tests"])
-    assert seen["secrets"] == {"HF_TOKEN": "secret"} and seen["environment"] == "docker"
-    assert seen["timeout"] == 600 + 300 + round_worker.TRIAL_OVERHEAD_SECONDS
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("serves", "served_url", "expected"),
-    [
-        (serve_payload("M0"), None, "https://reef.test/reef/scenarios/s/evaluation"),
-        (serve_payload("M0"), "https://models.test/", "https://models.test/reef/scenarios/s/evaluation"),
-        (WITHDRAWAL, "https://models.test", None),
-        (None, "https://models.test", None),
-    ],
-    ids=["control address", "own address", "serves nothing", "never served"],
-)
-def test_src_gets_the_address_of_the_model_that_its_scenario_serves(
-    tmp_path: Path, monkeypatch, serves: ServePayload | None, served_url: str | None, expected: str | None
-) -> None:
-    sources, digest = source(tmp_path)
-    seen = {}
-
-    def fake_trial(task, manifest, tokens, jobs_path, **_):
-        seen.update(tomllib.loads((task.directory / "task.toml").read_text()))
-        return RoundTrial(jobs_path, None, RoundCheckResult(None, "none"), {})
-
-    monkeypatch.setattr(round_machine, "run_round_trial", fake_trial)
-    result = worker(tmp_path, sources, serves=serves, served_url=served_url).run_round("s", work_of(digest))
-
-    assert result.error is None
-    assert seen["solution"]["env"].get("REEF_MODEL_GATEWAY_URL") == expected
-    assert "REEF_MODEL_GATEWAY_URL" not in seen["verifier"]["env"]
-    # The models of the deployment need no model of the scenario.
-    base = "https://reef.test" if served_url is None else "https://models.test"
-    assert seen["solution"]["env"]["REEF_MODELS_URL"] == f"{base}/reef/scenarios/s/models"
-    assert "REEF_MODELS_URL" not in seen["verifier"]["env"]
-
-
-@pytest.mark.unit
-def test_a_round_that_cannot_run_answers_why(tmp_path: Path, monkeypatch) -> None:
-    sources, digest = source(tmp_path)
-    assert "reef.recipe-sources" in worker(tmp_path, None).run_round("s", work_of(digest)).error
-    assert "reef.recipe-api-url" in worker(tmp_path, sources, url=None).run_round("s", work_of(digest)).error
-    no_secret = HostTrials("harbor", environment="docker", environ={})
-    assert "HF_TOKEN" in worker(tmp_path, sources, trials=no_secret).run_round("s", work_of(digest)).error
-
-    def failed_src(task, manifest, tokens, jobs_path, **_):
-        return RoundTrial(jobs_path, "exit 3: Traceback", None, {})
-
-    monkeypatch.setattr(round_machine, "run_round_trial", failed_src)
-    assert worker(tmp_path, sources).run_round("s", work_of(digest)).error == "src failed: exit 3: Traceback"
-
-    def no_harbor(task, manifest, tokens, jobs_path, **_):
+    def no_harbor(*args, **kwargs):
         raise RoundTrialError("Harbor did not start: no such file")
 
     monkeypatch.setattr(round_machine, "run_round_trial", no_harbor)
-    assert "Harbor did not start" in worker(tmp_path, sources).run_round("s", work_of(digest)).error
+    assert "Harbor did not start" in queued(rounds, work, "no-harbor").error
+    error = "exit 3: Traceback"
+
+    def trial(task, manifest, tokens, jobs_path, **_):
+        return RoundTrial(jobs_path, error, None, {})
+
+    monkeypatch.setattr(round_machine, "run_round_trial", trial)
+    assert queued(rounds, work, "script") == RoundTrialResult("src failed: exit 3: Traceback")
+    error = None
+    assert queued(rounds, work, "retry") == RoundTrialResult(None)
 
 
-@pytest.mark.unit
-def test_the_trials_get_the_addresses_of_reef_and_give_the_scripts_their_own(tmp_path: Path) -> None:
-    """Rounds in a sandbox of their own: the worker writes the task with the network and the image that they name."""
-    sources, digest = source(tmp_path)
-    seen: dict[str, Any] = {}
-
-    class RelayedTrials(HostTrials):
-        image = "built-before"
-
-        def script_network(self, reef: RoundNetwork) -> RoundNetwork:
-            return RoundNetwork("http://relay.test/rounds", "http://relay.test/models")
-
-        def run(self, round_task, manifest, tokens, jobs_path, *, reef, secrets, timeout_seconds):
-            seen.update(tomllib.loads((round_task.directory / "task.toml").read_text()), reef=reef)
-            return RoundTrial(jobs_path, None, RoundCheckResult(None, "none"), {})
-
-    trials = RelayedTrials("harbor", environment="docker", environ={"HF_TOKEN": "secret"})
-    result = worker(tmp_path, sources, served_url="https://models.test", trials=trials).run_round("s", work_of(digest))
-    assert result.error is None
-    assert seen["environment"]["docker_image"] == "built-before"
-    assert seen["solution"]["env"]["REEF_RECIPE_API_URL"] == "http://relay.test/rounds"
-    assert seen["reef"] == RoundNetwork(
-        "https://reef.test/reef/scenarios/s/rounds/v1", "https://models.test/reef/scenarios/s/models"
-    )
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("ending", ["decided", "src failed", "harbor failed"])
-def test_a_round_answers_what_its_scripts_printed_without_tokens_and_secrets(
-    tmp_path: Path, monkeypatch, ending
-) -> None:
-    sources, digest = source(tmp_path)
-
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(st.text("0123456789abcdef", min_size=8, max_size=24))
+@example("0123456789")
+def test_a_retry_keeps_both_streams_redacted_and_clears_previous_errors(suffix):
     def printing_trial(task, manifest, tokens, jobs_path, *, secrets, **_):
         trial = jobs_path / "job" / "trial"
         for name, text in (
@@ -253,65 +262,31 @@ def test_a_round_answers_what_its_scripts_printed_without_tokens_and_secrets(
         ):
             (trial / name).parent.mkdir(parents=True)
             (trial / name).write_text(text)
-        if ending == "harbor failed":
+        if attempt == 1:
             raise RoundTrialError(f"harbor run exited 1: {tokens.tests}")
-        error = f"src exited 1: {tokens.src} {secrets['HF_TOKEN']}" if ending == "src failed" else None
+        error = f"src exited 1: {tokens.src} {secrets['HF_TOKEN']}" if attempt == 2 else None
         return RoundTrial(trial, error, None if error else RoundCheckResult(None, "none"), {})
 
-    monkeypatch.setattr(round_machine, "run_round_trial", printing_trial)
-    trials = HostTrials("harbor", environment="docker", environ={"HF_TOKEN": "hf_0123456789"})
-    result = worker(tmp_path, sources, trials=trials).run_round("s", work_of(digest))
-
-    assert result.output == RoundOutput(
-        ScriptOutput(f"src {TOKEN_MARK} [secret HF_TOKEN]\n"), ScriptOutput(f"tests {TOKEN_MARK}\n")
-    )
-    assert (
-        result.error
-        == {
-            "decided": None,
-            "src failed": f"src failed: src exited 1: {TOKEN_MARK} [secret HF_TOKEN]",
-            "harbor failed": f"harbor run exited 1: {TOKEN_MARK}",
-        }[ending]
-    )
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("queued_expires_at", "has_tests"),
-    [(1, True), (1_700_000_060, True), (1, False)],
-    ids=["already-expired-with-tests", "near-expiry-with-tests", "already-expired-src-only"],
-)
-def test_a_round_that_waited_past_its_queued_expiry_runs_with_fresh_tokens(
-    tmp_path: Path, monkeypatch, queued_expires_at: int, has_tests: bool
-) -> None:
-    manifest = MANIFEST if has_tests else MANIFEST.replace(b"tests: {entry: tests/test.sh, timeout_sec: 300}\n", b"")
-    sources, digest = source(tmp_path, manifest)
-    now = 1_700_000_000.0
-    monkeypatch.setattr(round_worker, "time", SimpleNamespace(time=lambda: now))
-    seen: dict[str, Any] = {}
-
-    def fake_trial(task, manifest, tokens, jobs_path, **_):
-        seen["tokens"] = tokens
-        return RoundTrial(jobs_path, None, RoundCheckResult(None, "none") if has_tests else None, {})
-
-    monkeypatch.setattr(round_machine, "run_round_trial", fake_trial)
-    waited = RoundWork("a" * 32, 1, 2, digest, {}, None, None, (), None, queued_expires_at)
-    result = worker(tmp_path, sources).run_round("s", waited)
-
-    assert result.error is None
-    expected_expiry = int(now + 600 + (300 if has_tests else 0) + TOKEN_GRACE_SECONDS)
-    expected = {
-        phase: round_token_for(
-            TOKEN, RoundCredential("s", waited.run_id, waited.round, waited.attempt, phase, expected_expiry)
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        sources, digest = source(root)
+        patch.setattr(round_machine, "run_round_trial", printing_trial)
+        trials = HostTrials("harbor", environment="docker", environ={"HF_TOKEN": "hf_" + suffix})
+        rounds = worker(root, sources, trials=trials)
+        output = RoundOutput(
+            ScriptOutput(f"src {TOKEN_MARK} [secret HF_TOKEN]\n"), ScriptOutput(f"tests {TOKEN_MARK}\n")
         )
-        for phase in ("src", "tests")
-    }
-    assert (seen["tokens"].src, seen["tokens"].tests) == (expected["src"], expected["tests"])
+        for attempt, error in enumerate(
+            (f"harbor run exited 1: {TOKEN_MARK}", f"src failed: src exited 1: {TOKEN_MARK} [secret HF_TOKEN]", None),
+            1,
+        ):
+            result = queued(rounds, replace(work_of(digest), attempt=attempt), str(attempt))
+            assert result == RoundTrialResult(error, None if error else RoundCheckResult(None, "none"), output=output)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("ending", ["harbor failed", "too long", "copy failed", "stopped"])
-def test_a_failed_harbor_run_in_a_sandbox_of_its_own_answers_what_its_scripts_printed(
+def test_a_secret_refusal_leaves_the_sandbox_available_for_an_isolated_trial(
     tmp_path: Path, monkeypatch, ending: str
 ) -> None:
     sources, digest = source(tmp_path, MANIFEST.replace(b", secrets: [HF_TOKEN]", b""))
@@ -320,46 +295,66 @@ def test_a_failed_harbor_run_in_a_sandbox_of_its_own_answers_what_its_scripts_pr
     monkeypatch.setattr(round_worker, "time", SimpleNamespace(time=lambda: now))
     expires_at = int(now + 600 + 300 + TOKEN_GRACE_SECONDS)
     token = round_token_for(TOKEN, RoundCredential("s", work.run_id, work.round, work.attempt, "src", expires_at))
+    assert token is not None
     machine = Machine(left={str(SRC_OUTPUT_FILE): f"step 1 {token}\n", str(TESTS_OUTPUT_FILE): "test 1\n"})
     machine.answers["harbor run"] = (
         ProgramTimeoutError("slow") if ending == "too long" else ProcessOutcome(1, "", f"Traceback {token}")
     )
     if ending == "copy failed":
         machine.answers["read"] = ProgramLaunchError("the sandbox is gone")
+    trials = MachineTrials(MachineExecutor(machine=machine), tmp_path / "work")
+    rounds = worker(tmp_path, sources, trials=trials)
+    _, forbidden = source(tmp_path)
+    assert (
+        queued(rounds, work_of(forbidden), "refused").error
+        == "a round in a sandbox of its own gets no secrets, and the recipe names ['HF_TOKEN']"
+    )
+    assert machine.steps == []
     scope = ProcessScope()
     if ending == "stopped":
         machine.pending = "harbor run"
-        threading.Thread(target=lambda: machine.waiting.wait(10) and scope.request_stop(), daemon=True).start()
+
+        def stop_running_trial():
+            if machine.waiting.wait(10):
+                scope.request_stop()
+
+        threading.Thread(target=stop_running_trial, daemon=True).start()
     binding = CURRENT_PROCESS_SCOPE.set(scope)
     try:
-        trials = MachineTrials(MachineExecutor(machine=machine), tmp_path / "work")
-        result = worker(tmp_path, sources, trials=trials).run_round("s", work)
+        result = rounds.run_round("s", work) if ending == "stopped" else queued(rounds, work)
     finally:
         CURRENT_PROCESS_SCOPE.reset(binding)
         machine.released.set()
 
-    assert machine.steps[-1] == "close" and result.error is not None and token not in result.error
+    assert (
+        machine.steps[-1] == "close"
+        and machine.steps.count("close") == 1
+        and result.error is not None
+        and token not in result.error
+    )
     if ending in ("harbor failed", "too long"):
         assert result.output == RoundOutput(ScriptOutput(f"step 1 {TOKEN_MARK}\n"), ScriptOutput("test 1\n"))
     else:
         # No output came back, and the reason of the failure stays.
         assert result.output is None
     assert ("was stopped" if ending == "stopped" else "Harbor run failed") in result.error
+    if ending == "stopped":
+        # Lose the claim when the retry reaches Harbor. The watcher closes the machine
+        # without publishing a failure for the next owner of the queue item.
+        retry = Machine(pending="harbor run")
+        rounds.trials = MachineTrials(MachineExecutor(machine=retry), tmp_path / "work")
+        monkeypatch.setattr(round_worker, "STOP_CHECK_SECONDS", 0.01)
+        item = round_item(rounds, work)
+        with pytest.raises(WorkLeaseLostError, match="lost its lease"):
+            rounds.run_item(item, retry.waiting)
+        assert retry.closed and retry.steps.count("close") == 1
+        stored = rounds.queue.read(RECIPE_ROUNDS_QUEUE, item.id)
+        assert stored is not None and not stored.final and stored.result is None
 
 
-@pytest.mark.unit
-def test_a_recipe_with_secrets_does_not_run_in_a_sandbox_of_its_own(tmp_path: Path) -> None:
-    sources, digest = source(tmp_path)
-    machine = Machine()
-    trials = MachineTrials(MachineExecutor(machine=machine), tmp_path / "work")
-    error = worker(tmp_path, sources, trials=trials).run_round("s", work_of(digest)).error
-    assert error == "a round in a sandbox of its own gets no secrets, and the recipe names ['HF_TOKEN']"
-    assert machine.steps == []
-
-
-def round_item(rounds: RoundTrialWorker) -> WorkItem:
+def round_item(rounds: RoundTrialWorker, work: RoundWork | None = None) -> WorkItem:
     """A round item that ``rounds`` took from its queue."""
-    payload = work_of("0" * 64).to_json()
+    payload = (work or work_of("0" * 64)).to_json()
     rounds.queue.append(NewWork(RECIPE_ROUNDS_QUEUE, "item", "s", RECIPE_ROUND_KIND, payload))
     item = rounds.queue.take(RECIPE_ROUNDS_QUEUE, "w", [RECIPE_ROUND_KIND])
     assert item is not None
@@ -383,6 +378,7 @@ def test_a_round_finishes_on_a_data_service_of_an_earlier_release(
                 rounds = worker(tmp_path, None)
                 rounds.queue = queue
                 item = await asyncio.to_thread(queue.take, RECIPE_ROUNDS_QUEUE, "w", [RECIPE_ROUND_KIND])
+                assert item is not None
                 if earlier_release:
                     # An earlier release reads the keys that it knows, and refuses a result that has another.
                     known = ("error", "check", "carry")
@@ -393,72 +389,79 @@ def test_a_round_finishes_on_a_data_service_of_an_earlier_release(
             monkeypatch.undo()
             stored = local.read(RECIPE_ROUNDS_QUEUE, "item")
             expected = RoundTrialResult("src failed") if earlier_release else PRINTED
-            assert stored.final and RoundTrialResult.from_json(stored.result) == expected
+            assert stored is not None and stored.final and stored.result is not None
+            assert RoundTrialResult.from_json(stored.result) == expected
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("error", [WorkLeaseLostError("lost"), ValueError("a local error")])
-def test_another_error_of_the_finish_is_not_a_refusal_of_the_output(tmp_path: Path, monkeypatch, error) -> None:
-    rounds = worker(tmp_path, None)
-    item, results = round_item(rounds), []
-
-    def finish(queue_name, item_id, worker_id, result, **_):
-        results.append(result)
-        raise error
-
-    monkeypatch.setattr(rounds.queue, "finish", finish)
-    with pytest.raises(type(error), match=str(error)):
-        rounds.finish_item(item, PRINTED.to_json())
-    assert results == [PRINTED.to_json()]
-
-
-@pytest.mark.unit
-@given(target=st.sampled_from(["/work/notes/value", "missing", "value", "/other/path"]))
-@example(target="/work/notes/value")
-def test_carry_restores_links_without_following_them_on_the_host(target):
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.text(max_size=60), st.booleans())
+@example("Traceback\n", True)
+@example("Traceback\n", False)
+def test_finish_preserves_output_across_a_failed_write_and_a_retry(text, lost):
+    error = WorkLeaseLostError("lost") if lost else ValueError("a local error")
     with TemporaryDirectory() as root:
-        source = Path(root) / "notes"
-        source.mkdir()
-        (source / "value").write_text("previous")
-        (source / "latest").symlink_to(target)
-        path = PurePosixPath("/work/notes")
-        data = pack_carry({path: source})
-        unpacked = unpack_carry(data, [path], Path(root) / "unpacked")
-        destination = Path(root) / "solution"
-        copy_path(unpacked[path], destination)
-        link = destination / "latest"
-        assert (destination / "value").read_text() == "previous"
-        if target == "/other/path":
-            assert not link.is_symlink()
-        else:
-            assert link.is_symlink()
-            assert str(link.readlink()) == ("missing" if target == "missing" else "value")
+        rounds = worker(Path(root), None)
+        item, results = round_item(rounds), []
+        payload = RoundTrialResult("src failed", output=RoundOutput(ScriptOutput(text))).to_json()
+
+        def fail(queue_name, item_id, worker_id, result, **_):
+            results.append(result)
+            raise error
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(rounds.queue, "finish", fail)
+            with pytest.raises(type(error), match=str(error)):
+                rounds.finish_item(item, payload)
+        assert results == [payload] and not rounds.queue.read(RECIPE_ROUNDS_QUEUE, item.id).final
+        rounds.finish_item(item, payload)
+        assert rounds.queue.read(RECIPE_ROUNDS_QUEUE, item.id).result == payload
 
 
-@pytest.mark.unit
-@given(absolute=st.booleans(), name=st.sampled_from(["alias", "z-alias"]), content=st.text(max_size=12))
-def test_carry_interprets_parent_after_the_archived_symlink(absolute, name, content):
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(st.booleans(), st.sampled_from(["alias", "z-alias"]), st.binary(max_size=80))
+@example(True, "z-alias", b"previous")
+@example(False, "alias", b"")
+def test_two_carry_generations_preserve_aliases_and_drop_outside_links(absolute, name, content):
     with TemporaryDirectory() as root:
         source = Path(root) / "notes"
         (source / "real/sub").mkdir(parents=True)
-        (source / "real/value").write_text(content)
-        (source / "value").write_text("other:" + content)
-        (source / name).symlink_to("real/sub")
+        (source / "real/value").write_bytes(content)
+        (source / "value").write_bytes(b"other:" + content)
         path = PurePosixPath("/work/notes")
-        (source / "latest").symlink_to((path if absolute else PurePosixPath()) / name / ".." / "value")
-        unpacked = unpack_carry(pack_carry({path: source}), [path], Path(root) / "unpacked")
-        destination = Path(root) / "solution"
-        copy_path(unpacked[path], destination)
-        assert (destination / "latest").is_symlink()
-        assert (destination / "latest").read_bytes() == content.encode()
+        prefix = path if absolute else PurePosixPath()
+        (source / name).symlink_to("real/sub")
+        (source / "latest").symlink_to(prefix / name / ".." / "value")
+        (source / "direct").symlink_to(prefix / "value")
+        (source / "dangling").symlink_to("missing")
+        (source / "outside").symlink_to("/other/path")
+        for generation in range(2):
+            unpacked = unpack_carry(pack_carry({path: source}), [path], Path(root) / f"round-{generation}")
+            source = Path(root) / f"solution-{generation}"
+            copy_path(unpacked[path], source)
+            assert (source / "latest").is_symlink() and (source / "latest").read_bytes() == content
+            assert (source / "direct").readlink() == Path("value") and (
+                source / "value"
+            ).read_bytes() == b"other:" + content
+            assert (source / "dangling").readlink() == Path("missing")
+            assert not (source / "outside").is_symlink()
 
 
-@pytest.mark.unit
-def test_omitted_carry_link_reports_its_member_and_reason(tmp_path, caplog):
+@pytest.mark.integration
+def test_only_the_outside_carry_root_is_omitted_and_reported(tmp_path, caplog):
     link = tmp_path / "latest"
     link.symlink_to("/other/path")
+    notes = tmp_path / "notes"
+    notes.write_text("kept")
     path = PurePosixPath("/work/latest")
-    assert not unpack_carry(pack_carry({path: link}), [path], tmp_path / "unpacked")
+    other = PurePosixPath("/work/notes")
+    first = unpack_carry(pack_carry({path: link, other: notes}), [path, other], tmp_path / "unpacked")
+    assert set(first) == {other} and first[other].read_text() == "kept"
     assert "work/latest: target outside carry paths" in caplog.text
+    link.unlink()
+    link.symlink_to(other)
+    second = unpack_carry(pack_carry({path: link, other: notes}), [path, other], tmp_path / "retry")
+    assert second[path].readlink() == Path("notes") and second[path].read_text() == "kept"

@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.control.api.app import assemble_evaluations
@@ -127,57 +127,59 @@ def evaluation_scenario(idle_dispatcher, monkeypatch):
     return bind
 
 
-@pytest.mark.unit
-def test_a_commit_that_publishes_a_checkpoint_reports_a_new_artifact(tmp_path: Path) -> None:
-    new_artifacts = NewArtifacts()
-    storage = SQLiteScenarioStorage(tmp_path / "records", observers=(new_artifacts,))
-    try:
-        session = storage.open("s")
-        step = {"algorithm_state": {}, "high_water_sequence": 0, "high_water_offset": 0, "scenario": "s"}
-        published = CommitRecord(
-            commit_number=1,
-            snapshot=SnapshotRef("a1", None),
-            checkpoint=True,
-            selection=ArtifactSelection({"model": "a1"}),
-            **step,
-        )
-        kept = CommitRecord(commit_number=2, snapshot=SnapshotRef("a1", None), checkpoint=False, **step)
-        session.append_commit(expected_commit_number=0, commit=published)
-        session.append_commit(expected_commit_number=1, commit=kept)
-        assert new_artifacts.queue.get_nowait() == NewArtifact("s", "a1", None, "a1", 1)
-        assert new_artifacts.queue.empty(), "a step that publishes nothing reports no artifact"
-        # An activation, even one that publishes a composed snapshot, and a new training start make no artifact.
-        operation = {"high_water_sequence": 0, "high_water_offset": 0, "scenario": "s", "algorithm_state": None}
-        activation = CommitRecord(
-            commit_number=3,
-            snapshot=SnapshotRef("a2", "a1"),
-            checkpoint=False,
-            operation="activate",
-            component="harness",
-            components={"harness": "c1", "weights": "c0"},
-            **operation,
-        )
-        start = CommitRecord(
-            commit_number=4, snapshot=SnapshotRef("a1", None), checkpoint=False, operation="train_from", **operation
-        )
-        session.append_commit(expected_commit_number=2, commit=activation)
-        session.append_commit(expected_commit_number=3, commit=start)
-        assert new_artifacts.queue.empty(), "an activation or a new training start reports no artifact"
-        candidate = replace(
-            published,
-            commit_number=5,
-            snapshot=SnapshotRef("a3", "a1"),
-            selection=ArtifactSelection({"model": "a3"}),
-            isolated=True,
-            train_from="a1",
-        )
-        session.append_commit(expected_commit_number=4, commit=candidate)
-        assert session.history()[-1].isolated and not candidate.sets_training_start
-        assert new_artifacts.queue.empty(), "a recipe evaluates its candidate explicitly"
-        session.close()
-    finally:
-        storage.close()
-    assert new_artifacts.queue.get_nowait() is None, "the observer closes with the storage"
+@pytest.mark.property
+@settings(max_examples=6, deadline=None)
+@given(st.lists(st.sampled_from(["publish", "keep", "activate", "train_from", "candidate"]), min_size=1, max_size=10))
+@example(["publish", "keep", "activate", "train_from", "candidate"])
+@example(["publish", "candidate", "publish", "activate", "publish"])
+def test_observer_reports_only_new_shared_checkpoints_in_sql_commit_order(actions):
+    observer = NewArtifacts()
+    with (
+        TemporaryDirectory() as root,
+        contextlib.closing(SQLiteScenarioStorage(Path(root), observers=(observer,))) as storage,
+        contextlib.closing(storage.open("s")) as session,
+    ):
+        head = SnapshotRef("a0", None)
+        expected = []
+        for number, action in enumerate(actions, 1):
+            common = {"commit_number": number, "high_water_sequence": 0, "high_water_offset": 0, "scenario": "s"}
+            revision = f"a{number}"
+            if action == "activate":
+                commit = CommitRecord(
+                    snapshot=SnapshotRef(revision, head.revision),
+                    algorithm_state=None,
+                    checkpoint=False,
+                    operation=action,
+                    component="harness",
+                    components={"harness": "c1", "weights": "c0"},
+                    **common,
+                )
+            elif action == "train_from":
+                commit = CommitRecord(
+                    snapshot=head, algorithm_state=None, checkpoint=False, operation=action, **common
+                )
+            elif action == "keep":
+                commit = CommitRecord(snapshot=head, algorithm_state={}, checkpoint=False, **common)
+            else:
+                candidate = action == "candidate"
+                snapshot = SnapshotRef(revision, head.revision if number > 1 else None)
+                commit = CommitRecord(
+                    snapshot=snapshot,
+                    algorithm_state={},
+                    checkpoint=True,
+                    selection=ArtifactSelection({"model": revision}),
+                    isolated=candidate,
+                    train_from=head.revision if candidate else None,
+                    **common,
+                )
+                if not candidate:
+                    head = snapshot
+                    expected.append(NewArtifact("s", revision, None, revision, number))
+            session.append_commit(expected_commit_number=number - 1, commit=commit)
+            if action == "candidate":
+                assert session.history()[-1].isolated and not commit.sets_training_start
+        assert [observer.queue.get_nowait() for _ in expected] == expected and observer.queue.empty()
+    assert observer.queue.get_nowait() is None and observer.queue.empty()
 
 
 @pytest.mark.parametrize(
@@ -464,37 +466,46 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     assert evaluations.automatic.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3")) is next_eval
 
 
-@pytest.mark.unit
-def test_supersede_does_not_restore_released_automatic_evaluation(
-    evaluation_scenario, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    released_active = stored_evaluation("released-active", 1.0, state="running")
-    released_failing = stored_evaluation("released-failing", 2.0, state="queued")
-    untracked_failing = stored_evaluation("untracked-failing", 3.0, state="queued")
-    newest = stored_evaluation("new", 10.0, state="queued")
-    store = evaluation_store(released_active, released_failing, untracked_failing, newest)
-    evaluations, _ = evaluation_scenario(LockedScenario(store))
-    key = ("s", "model")
-    evaluations.automatic.automatic_evaluations[key] = {"released-active", "released-failing", "new"}
+@pytest.mark.property
+def test_superseding_cannot_restore_released_ownership_or_drop_a_concurrent_addition(evaluation_scenario, monkeypatch):
+    @settings(deadline=None, max_examples=10)
+    @given(st.permutations(["released-active", "released-failing", "untracked-failing", "new"]), st.booleans())
+    @example(["released-active", "released-failing", "untracked-failing", "new"], False)
+    def check(order, add):
+        store = evaluation_store(
+            *(
+                stored_evaluation(
+                    name, 10.0 if name == "new" else 1.0, state="running" if name == "released-active" else "queued"
+                )
+                for name in order
+            )
+        )
+        evaluations, _ = evaluation_scenario(LockedScenario(store))
+        key = ("s", "model")
+        auto = evaluations.automatic
+        auto.automatic_evaluations[key] = {"released-active", "released-failing", "new"}
+        cancelled = []
 
-    def release_during_cleanup(scenario: str, component: str) -> tuple[set[str], set[str]]:
-        evaluations.automatic.release_automatic_ownership(scenario, component, "released-active")
-        return set(), set()
+        def cleanup(scenario, component):
+            auto.release_automatic_ownership(scenario, component, "released-active")
+            if add:
+                auto.automatic_evaluations[key].add("concurrent")
+            return set(), set()
 
-    def cancel_with_release_and_failure(scenario: str, store: StubEvaluationStore, eval_id: str) -> None:
-        if eval_id == "released-failing":
-            evaluations.automatic.release_automatic_ownership(scenario, "model", eval_id)
-            raise RuntimeError("cancel failed after release")
-        if eval_id == "untracked-failing":
-            raise RuntimeError("cancel failed for untracked queued run")
-        raise AssertionError(f"unexpected cancel for {eval_id}")
+        def cancel(scenario, store, eval_id):
+            cancelled.append(eval_id)
+            if eval_id == "released-failing":
+                auto.release_automatic_ownership(scenario, "model", eval_id)
+            raise RuntimeError("cancel failed")
 
-    monkeypatch.setattr(evaluations.automatic, "retry_pending_cancel_cleanup", release_during_cleanup)
-    monkeypatch.setattr(evaluations.results, "cancel_active", cancel_with_release_and_failure)
+        monkeypatch.setattr(auto, "retry_pending_cancel_cleanup", cleanup)
+        monkeypatch.setattr(evaluations.results, "cancel_active", cancel)
+        auto.supersede_older_automatic("s", store.read("new"))
+        assert sorted(cancelled) == ["released-failing", "untracked-failing"]
+        assert auto.automatic_evaluations[key] == ({"new", "untracked-failing"} | ({"concurrent"} if add else set()))
+        assert not auto.pending_cancel_cleanup.get(key) and not auto.unresolved_cancels.get(key)
 
-    evaluations.automatic.supersede_older_automatic("s", newest)
-
-    assert evaluations.automatic.automatic_evaluations[key] == {"new", "untracked-failing"}
+    check()
 
 
 @pytest.mark.integration

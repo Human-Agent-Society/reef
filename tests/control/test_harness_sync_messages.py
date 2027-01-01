@@ -5,6 +5,8 @@ from __future__ import annotations
 from itertools import permutations
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from reef.artifact.artifact import ArtifactConflictError, ArtifactError, ArtifactNotFoundError
 from reef.control.operations.harness_imports import import_answer
@@ -98,18 +100,25 @@ def test_a_sync_result_is_an_answer_or_a_refusal_as_the_worker_stored_it() -> No
         HarnessSyncResult.from_json({})
 
 
-@pytest.mark.unit
-def test_import_answer_gives_the_answer_or_raises_the_error_of_the_refusal() -> None:
-    assert import_answer(final({"answer": ANSWER})).to_json() == ANSWER
+@pytest.mark.property
+@given(st.lists(st.text(min_size=1, max_size=30), max_size=5), st.text(max_size=50), st.booleans())
+@example(["rules.md"], "no", False)
+@example(["rules.md"], "bad files", True)
+def test_import_outcome_preserves_paths_and_the_exact_reason_for_each_refusal(paths, message, merged):
+    answer = {**ANSWER, "files": paths, "merged": merged}
+    assert import_answer(final({"answer": answer})).to_json() == answer
     for kind, error in (
         ("conflict", ArtifactConflictError),
         ("scenario_not_found", ScenarioNotFoundError),
         ("not_found", ArtifactNotFoundError),
+        ("invalid", ValueError),
     ):
-        with pytest.raises(error, match="no"):
-            import_answer(final({"refused": {"kind": kind, "message": "no"}}))
-    with pytest.raises(ValueError, match="bad files"):
-        import_answer(final({"refused": {"kind": "invalid", "message": "bad files"}}))
+        refused = HarnessSyncResult(ImportRefusal(kind, message)).to_json()
+        with pytest.raises(error) as caught:
+            import_answer(final(refused))
+        assert type(caught.value) is error and str(caught.value) == message
+        with pytest.raises(error):
+            import_answer(final({**refused, "answer": answer}))
     with pytest.raises(ArtifactError, match="control could not commit the import"):
         import_answer(final(None))
     with pytest.raises(ArtifactError, match="control's import result holds no answer"):
