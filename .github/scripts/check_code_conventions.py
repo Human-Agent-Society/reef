@@ -584,9 +584,15 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 yield from scan([node.generators[0].iter], names, local_imports)
                 # Keep iteration targets local while publishing writes by known callees.
                 # Each iterable or filter that may skip the element contributes an exit.
-                outer = enclosing(names)
-                body = outer | {f"@outer:{key}" for key in outer}
-                body.update(f"@fallback:{part.id}" for part in ast.walk(node) if isinstance(part, ast.Name))
+                if "@comprehension" in names:
+                    # Nested comprehensions close over iteration variables, unlike
+                    # class attributes. Keep the saved outer namespace separate.
+                    body = names.copy()
+                else:
+                    outer = enclosing(names)
+                    body = outer | {f"@outer:{key}" for key in outer}
+                    body.update(f"@fallback:{part.id}" for part in ast.walk(node) if isinstance(part, ast.Name))
+                    body.add("@comprehension")
                 # Assignment expressions bind outside all nested comprehension
                 # scopes. Iteration targets remain private to the comprehension.
                 class_globals.append(

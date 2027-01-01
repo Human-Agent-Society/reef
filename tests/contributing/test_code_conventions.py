@@ -1025,3 +1025,17 @@ disable()
 ignore(Exception)
 """
     assert len(policy.inspect_source(source, "reef/example.py")) == int(not empty and ":=" in expression)
+
+
+@pytest.mark.unit
+@given(depth=st.integers(1, 5), target=st.sampled_from(["ignore", "other", "(other, ignore)"]))
+def test_nested_comprehensions_see_outer_targets_without_leaking_them(policy, depth, target):
+    body = "ignore(Exception)"
+    for _ in range(depth):
+        body = f"[{body} for item in (1,)]"
+    values = "((1, print),)" if target.startswith("(") else "(print,)"
+    source = f"""from contextlib import suppress as ignore
+[{body} for {target} in {values}]
+ignore(Exception)
+"""
+    assert [f.line for f in policy.inspect_source(source, "reef/example.py")] == ([2, 3] if target == "other" else [3])
