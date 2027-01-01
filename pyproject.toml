@@ -99,6 +99,8 @@ slime = [
 dev = [
     "mypy",
     "pre-commit",
+    # Property tests of parsers that read model replies and stored state.
+    "hypothesis",
     "pytest",
     # CI measures coverage against the [tool.coverage.report] floor below.
     "pytest-cov",

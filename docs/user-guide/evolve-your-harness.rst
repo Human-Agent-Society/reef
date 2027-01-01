@@ -287,4 +287,6 @@ Before you use it
 `GEPA's page <../../recipes/gepa/README.md>`__ has its configuration and its results. Other harness recipes learn in
 another way: `Meta-Harness <../../recipes/meta_harness/README.md>`__ also changes code, and
 `ACE <../../recipes/ace/README.md>`__ and `ReasoningBank <../../recipes/reasoning_bank/README.md>`__ learn from live
-sessions. Next, `Evolve a model <evolve-your-model.rst>`__ trains weights with SDFT.
+sessions. `SkillLibrary <../../recipes/skill_library/README.md>`__ learns from scored sessions and replays matching
+training tasks to check new skills and retire harmful ones.
+Next, `Evolve a model <evolve-your-model.rst>`__ trains weights with SDFT.

@@ -82,6 +82,10 @@ The last column says what the recipe needs beside Docker, or another sandbox pro
        skills.
      - None: its script learns
      - A harness
+   * - `SkillLibrary <../../recipes/skill_library/README.md>`__
+     - Learns procedural skills from scored reports. A skill from a failed run must improve a replay of the same task.
+     - None, its script learns
+     - A harness and, for replay, a training benchmark of Harbor tasks
    * - `CORAL TTT <../../recipes/beta/coral/README.md>`__ (beta)
      - Trains on groups of graded attempts of CORAL agents. The attempts that share a parent commit form one group.
      - ``tttd``

@@ -1,0 +1,30 @@
+reef:
+  host: 127.0.0.1
+  port: 8900
+  # The container of each round calls Reef with a token of its round, so Reef needs a service token.
+  tokens: ["${REEF_TOKEN:?}"]
+  run-dir: .reef/skill-library/run
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: .reef/skill-library/recipe-sources
+  # The Docker container of each round reaches Reef here.
+  recipe-api-url: http://host.docker.internal:8900
+
+harness:
+  adapter: pi
+  state_dir: .reef/skill-library/harness
+
+evaluation:
+  max-sandboxes: 4
+
+inference:
+  upstream-url: http://127.0.0.1:8000
+  upstream-api-key: ${REEF_UPSTREAM_API_KEY}
+
+storage:
+  agent-record-dir: .reef/skill-library/agent-record
+  artifact-repository: .reef/skill-library/artifacts.git
+  artifact-work-dir: .reef/skill-library/artifact-work
+  artifact-cache-dir: .reef/skill-library/artifact-cache

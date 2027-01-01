@@ -316,6 +316,11 @@ connect pi:
    reef-client harness connect demo --reef "$REEF_URL"
    # Done. Open a new terminal and run pi.
 
+If your client reports a score for each run, you can use `SkillLibrary <../../recipes/skill_library/README.md>`__.
+Use ``recipes/skill_library/examples/serve.yaml`` and ``recipes/skill_library/recipe`` in the commands above.
+Connecting pi alone supplies no scores. The recipe reads ``POST /reef/report`` and needs a matching training task
+to verify a skill from a failed run.
+
 On a machine without Reef, install the client first: ``pip install reef-client``.
 
 ``connect`` does three things:

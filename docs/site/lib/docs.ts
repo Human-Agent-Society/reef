@@ -86,6 +86,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "../recipes/meta_harness/README.md",
       "../recipes/ace/README.md",
       "../recipes/reasoning_bank/README.md",
+      "../recipes/skill_library/README.md",
       // The examples of the built-in algorithms: weight training, then harness evolution
       "../recipes/sao/README.md",
       "../recipes/sdft/README.md",

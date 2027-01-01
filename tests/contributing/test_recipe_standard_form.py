@@ -123,4 +123,4 @@ def test_a_recipe_names_each_model_that_it_calls() -> None:
             assert not MODEL_ADDRESS_KEYS & set(config) and not manifest.src.secrets, directory
             for key in names:
                 assert config[key] in ("active", ""), f"{directory}: active is the model that the scenario serves"
-    assert callers == 5
+    assert callers == 6

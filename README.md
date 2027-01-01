@@ -289,6 +289,7 @@ Each one is a recipe directory. The algorithms `sao`, `sdft`, `sdpo` and `opd` b
 | [GEPA](recipes/gepa/README.md) | Offline tasks with a known answer | For a harness. In each iteration, a model rewrites one text of an earlier harness from its runs on a few tasks. The new harness serves when its mean score on your tasks is higher. | None: its script runs the search |
 | [ACE](recipes/ace/README.md) | Online learning from usage | For a harness. Each round writes lessons from reported sessions into a playbook in the harness rules. | None: its script learns |
 | [ReasoningBank](recipes/reasoning_bank/README.md) | Online learning from usage | For a harness. Each round writes memory items from finished runs, served as harness skills. | None: its script learns |
+| [SkillLibrary](recipes/skill_library/README.md) | Online learning from usage | For a harness. Each round learns procedural skills from scored runs. A skill from a failed run must improve the score on a replay of the same task. | None: its script learns |
 
 **Algorithms**
 

@@ -86,6 +86,7 @@ have the name of their algorithm: find them under [Algorithms](#algorithms).
 | [GEPA](gepa/README.md) | Offline tasks with a known answer | In each iteration, a model rewrites one text of an earlier harness from its runs on a few tasks. The new harness serves when its mean score on a benchmark is higher. | None: its script runs the search | [AIME](gepa/examples/aime/README.md) |
 | [ACE](ace/README.md) | Online learning from usage | Each round learns from reported sessions, with or without a score, and writes short lessons into a playbook in the harness rules. | None: its script learns | [pi](ace/examples/) |
 | [ReasoningBank](reasoning_bank/README.md) | Online learning from usage | Each round labels the agent's finished runs by a score or a judge model, and writes memory items from them, served as skills. | None: its script learns | [pi](reasoning_bank/examples/) |
+| [SkillLibrary](skill_library/README.md) | Online learning from usage | A scored report can teach one procedural skill. A skill from a failure must improve a replay of that task. Replays also identify harmful skills. | None, its script learns | [pi](skill_library/examples/) |
 | [CORAL TTT](beta/coral/README.md) (beta) | Open-ended discovery | [CORAL](https://github.com/Human-Agent-Society/CORAL) agents make graded attempts in git worktrees. The sibling attempts of one parent commit form one group. | `tttd` | [Your CORAL run](beta/coral/README.md#run-the-example) |
 | [Reefine](beta/reefine/README.md) (beta) | Requests in plain language | Each request starts one job. A person activates the new tree, unless the config lets some changes serve by themselves. | `reefine` | [Example](beta/reefine/examples/README.md) |
 | [AutoEnvScaling](beta/autoenvscaling/README.md) (beta) | Generated tasks | Seed tasks that pass the oracle and nop checks train. A coding agent can write variants of the tasks that are too easy or too hard. | `slime_dataset` on Slime, `group_mean_baseline` on Tinker | [TMax seeds](beta/autoenvscaling/examples/tmax_seeds/) |
@@ -121,7 +122,8 @@ algorithm: its script makes the new harness.
   repeated attempts and trains on them at test time.
 - **Offline tasks with a known answer**: independent tasks from a fixed set, each with a reference answer.
 - **Online learning from usage**: sessions with a user, where the interaction itself is the signal. ACE and
-  ReasoningBank learn without ground truth and run no evaluation rollout.
+  ReasoningBank learn without ground truth and run no evaluation rollout. SkillLibrary reads scored reports and can
+  replay matching training tasks.
 - **Generated tasks**: Harbor tasks that a model writes or varies. The recipe runs them and trains on their verifier
   scores.
 - **Requests in plain language**: a person asks for a change to the harness, and each request starts one job.

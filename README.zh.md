@@ -267,6 +267,7 @@ scenario、上传任务，并启动 recipe。
 | [GEPA](recipes/gepa/README.md) | 有已知答案的离线任务 | 用于 harness。每次迭代中，一个模型根据较早的一个 harness 在少量任务上的运行，改写它的一段文本。如果新的 harness 在你的任务上的平均分更高，它就上线。 | 无：由其脚本执行搜索 |
 | [ACE](recipes/ace/README.md) | 从使用中在线学习 | 用于 harness。每一轮把已报告会话中的经验写入 harness 规则中的经验手册（playbook）。 | 无：由其脚本执行学习 |
 | [ReasoningBank](recipes/reasoning_bank/README.md) | 从使用中在线学习 | 用于 harness。每一轮从已结束的运行中写出记忆条目，以 harness 技能的形式提供。 | 无：由其脚本执行学习 |
+| [SkillLibrary](recipes/skill_library/README.md) | 从使用中在线学习 | 用于 harness。每一轮从已评分的运行中学习操作技能。从失败的运行中学到的技能必须在重放同一任务时提高得分。 | 无：由其脚本执行学习 |
 
 **算法**
 
