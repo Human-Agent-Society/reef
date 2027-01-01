@@ -1480,3 +1480,28 @@ ignore = print
 """
     findings = policy.inspect_source(source, "reef/example.py")
     assert any(f.rule == "broad-except" for f in findings) == preceding
+
+
+@pytest.mark.unit
+@given(
+    iterable=st.sampled_from(["()", "[]", "{}", "''", "b''", "(1,)"]),
+    expression=st.sampled_from(
+        ["[enable() for i in ITEMS]", "{enable() for j in (1,) for i in ITEMS}", "{i:enable() for i in ITEMS}"]
+    ),
+)
+def test_call_summary_matches_execution_of_eager_comprehensions(policy, iterable, expression):
+    source = f"""ignore = print
+def enable():
+    global ignore
+    from contextlib import suppress as ignore
+def configure():
+    values = {expression.replace('ITEMS', iterable)}
+def run():
+    ignore(Exception)
+configure()
+run()
+ignore = print
+"""
+    assert [f.line for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"] == (
+        [8] if iterable == "(1,)" else []
+    )

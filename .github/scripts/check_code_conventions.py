@@ -361,6 +361,15 @@ class LexicalBindings:
         return (self.bound | parameters) - self.declared
 
 
+def empty_iterable(value: ast.expr) -> bool:
+    """Recognize empty literals without evaluating any user-defined expression."""
+    if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+        return not value.elts
+    if isinstance(value, ast.Dict):
+        return not value.keys
+    return isinstance(value, ast.Constant) and isinstance(value.value, (str, bytes)) and not value.value
+
+
 def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
     """Collect bindings and global declarations without entering nested namespaces."""
     bound: set[str] = set()
@@ -398,9 +407,12 @@ def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
             for index, gen in enumerate(part.generators):
                 if index:
                     pending.append((gen.iter, hidden))
+                if empty_iterable(gen.iter):
+                    break
                 pending.extend((condition, hidden) for condition in gen.ifs)
-            values = [part.key, part.value] if isinstance(part, ast.DictComp) else [part.elt]
-            pending.extend((value, hidden) for value in values)
+            else:
+                values = [part.key, part.value] if isinstance(part, ast.DictComp) else [part.elt]
+                pending.extend((value, hidden) for value in values)
         elif isinstance(part, (ast.Import, ast.ImportFrom)):
             for name, binding in suppression_imports(part):
                 bound.add(name)
@@ -622,7 +634,7 @@ def broad_suppressions(
         if index:
             yield from scan([iterable], body, None)
         items = iterable.elts if isinstance(iterable, (ast.Tuple, ast.List, ast.Set)) else None
-        if items == []:
+        if empty_iterable(iterable):
             return
         unknown_length = items is None or any(isinstance(item, ast.Starred) for item in items)
         singleton = items is not None and not unknown_length and len(items) == 1
