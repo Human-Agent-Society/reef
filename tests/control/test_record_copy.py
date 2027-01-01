@@ -7,12 +7,13 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from tests.support.trajectory_uploads import dispatcher_for, upload_live
+import pytest
 
 from reef.control.dispatcher import Dispatcher
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.queries import ItemFilter
+from tests.support.trajectory_uploads import dispatcher_for, upload_live
 
 
 def report(record_id: str) -> AgentRecord:
@@ -141,19 +142,16 @@ def test_add_evaluation_call_stores_fallback_for_unencodable_body(tmp_path: Path
         dispatcher.close()
 
 
-def test_add_evaluation_call_sanitizes_surrogate_finish_reason_in_fallback_metadata(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reason", ["stop\ud83d", "st\0op"], ids=["surrogate", "nul"])
+def test_add_evaluation_call_sanitizes_invalid_finish_reason_in_fallback_metadata(tmp_path: Path, reason: str) -> None:
     dispatcher = dispatcher_for(tmp_path, live=upload_live())
     try:
         dispatcher.lifecycle.registry.get_or_create("s")
-        summary = replace(evaluation_call(0).summary, finish_reason="stop\ud83d")
+        summary = replace(evaluation_call(0).summary, finish_reason=reason)
         bad = EvaluationCall(
             summary,
             {"messages": [{"role": "user", "content": "hi"}]},
-            {
-                "choices": [
-                    {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop\ud83d"}
-                ]
-            },
+            {"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": reason}]},
         )
         dispatcher.lifecycle.candidates.add_evaluation_call("s", "e1", "a1", bad)
         data = dispatcher.data.store
@@ -162,30 +160,8 @@ def test_add_evaluation_call_sanitizes_surrogate_finish_reason_in_fallback_metad
         assert stored.content is not None
         raw_record = stored.content["payload"]["raw_record"]
         assert raw_record["encoding"] == "ascii_json"
-        assert r"stop\ud83d" in raw_record["response_json"]
-        assert stored.content["payload"]["response"] == {}
-    finally:
-        dispatcher.close()
-
-
-def test_add_evaluation_call_sanitizes_nul_finish_reason_in_fallback_metadata(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, live=upload_live())
-    try:
-        dispatcher.lifecycle.registry.get_or_create("s")
-        summary = replace(evaluation_call(0).summary, finish_reason="st\0op")
-        bad = EvaluationCall(
-            summary,
-            {"messages": [{"role": "user", "content": "hi"}]},
-            {"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "st\0op"}]},
-        )
-        dispatcher.lifecycle.candidates.add_evaluation_call("s", "e1", "a1", bad)
-        data = dispatcher.data.store
-        [stored] = data.query("s", ItemFilter(kind="record"))
-        assert stored.metadata["origin"]["call"]["finish_reason"] is None
-        assert stored.content is not None
-        raw_record = stored.content["payload"]["raw_record"]
-        assert raw_record["encoding"] == "ascii_json"
-        assert json.loads(raw_record["response_json"])["choices"][0]["finish_reason"] == "st\0op"
+        assert raw_record["response_json"].isascii()
+        assert json.loads(raw_record["response_json"])["choices"][0]["finish_reason"] == reason
         assert stored.content["payload"]["response"] == {}
     finally:
         dispatcher.close()

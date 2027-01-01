@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-
-from tests.support.coordination import memory_coordination
-
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
 
 
 def inference_payload(text):

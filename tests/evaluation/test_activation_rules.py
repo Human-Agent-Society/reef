@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import cast
 
 import pytest
-from tests.support.activation_rule_plugin import AcceptsOnlyRule, ComponentRule, ScoredRule
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
@@ -24,6 +25,7 @@ from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
 from reef.evaluation.harness.policy import EvaluationPolicy
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.protocol.evaluation.selection import VersionScores
+from tests.support.activation_rule_plugin import AcceptsOnlyRule, ComponentRule, ScoredRule
 
 PLUGIN = "tests.support.activation_rule_plugin"
 
@@ -33,29 +35,47 @@ def evaluation(*values: float) -> PolicyEvaluation:
     return PolicyEvaluation(PolicyHarness("terminus-2"), PolicyModel("m"), scores)
 
 
-@pytest.mark.unit
-def test_the_built_in_rules_activate_always_never_or_after_an_evaluation_that_passes() -> None:
+@pytest.mark.property
+@given(st.lists(st.sampled_from([0.0, 0.5, 1.0, None]), min_size=1, max_size=15))
+@example([1.0, 0.0])
+@example([1.0])
+@example([0.0])
+@example([None])
+def test_configured_activation_plugins_and_harness_agree_after_score_round_trip(values):
     weights = MadeArtifact("weights")
-    assert build_activation_rule(None).activates(weights), "always is the default"
+    assert build_activation_rule(None).activates(weights)
     assert AlwaysActivate().activates(weights) and not NeverActivate().activates(weights)
     gated = EvaluatedActivation(0.5)
     assert not gated.activates(weights)
-    assert gated.activates_evaluated("a1", evaluation(1.0, 0.0)) and not gated.activates_evaluated(
-        "a1", evaluation(0.0)
-    )
-    failed = PolicyEvaluation(
-        PolicyHarness("terminus-2"), PolicyModel("m"), RolloutScores((("t", (RolloutScore.failed(),)),))
-    )
-    assert not gated.activates_evaluated("a1", failed), "an evaluation with no mean score activates nothing"
-    assert not AlwaysActivate().activates_evaluated("a1", evaluation(1.0))
+    with pytest.raises(PluginConfigError, match=r"AcceptsOnlyRule activates no version after its evaluation"):
+        check_rule_can_activate(AcceptsOnlyRule())
+    for rule in (AlwaysActivate(), NeverActivate(), gated, ScoredRule()):
+        check_rule_can_activate(rule)
+    policy = EvaluationPolicy(cast(HarnessCandidateEvaluator, None), AcceptsOnlyRule())
+    scored = [value for value in values if value is not None]
+    passes = bool(scored) and sum(scored) * 2 >= len(scored)
+    runs = RolloutScores.by_task(["t"], tuple(map(RolloutScore, values)))
+    restored = RolloutScores.from_json(runs.to_json())
+    result = PolicyEvaluation(PolicyHarness("terminus-2"), PolicyModel("m"), restored)
+    assert not AlwaysActivate().activates_evaluated("a1", result)
+    assert gated.activates_evaluated("a1", result) == passes
+    assert ScoredRule().activates_evaluated("a1", result) == passes
+    assert policy.accepts(VersionScores(candidate=restored)) == passes
 
 
-@pytest.mark.unit
-def test_decided_outcome_agrees_with_the_final_mean_when_the_sum_overflows() -> None:
-    rule = EvaluatedActivation(1e308)
-    for score, decision in ((1e308, "pass"), (-1e308, "fail")):
-        observed = [score, score]
-        assert rule.decided_outcome(2, observed, score_bounds=(-1e308, 1e308)) == decision
+@pytest.mark.property
+@given(st.floats(1e308, 1.7e308), st.integers(2, 16))
+@example(1e308, 2)
+def test_overflowing_score_totals_agree_with_final_activation_for_each_prefix(magnitude, count):
+    rule = EvaluatedActivation(magnitude)
+    for score, decision in ((magnitude, "pass"), (-magnitude, "fail")):
+        observed = [score] * count
+        for end in range(count):
+            assert rule.decided_outcome(count, observed[:end], score_bounds=(-magnitude, magnitude)) in (
+                None,
+                decision,
+            )
+        assert rule.decided_outcome(count, observed, score_bounds=(-magnitude, magnitude)) == decision
         assert rule.activates_evaluated("a1", evaluation(*observed)) == (decision == "pass")
 
 
@@ -122,19 +142,6 @@ def test_an_evaluated_rule_without_a_scored_share_keeps_its_one_argument_form() 
             assert (rule.min_mean_score, rule.min_scored_share) == (mean, share or 0.0)
             for value in (0.0, 0.5, 0.8, 1.0):
                 assert rule.activates_evaluated("a1", evaluation(value)) == (value >= mean)
-
-
-@pytest.mark.unit
-def test_a_rule_that_reads_scores_decides_in_activates_evaluated() -> None:
-    # Control never asks the accepts of an activation rule, so such a rule evaluates each version and serves none.
-    with pytest.raises(PluginConfigError, match=r"AcceptsOnlyRule activates no version after its evaluation"):
-        check_rule_can_activate(AcceptsOnlyRule())
-    for rule in (AlwaysActivate(), NeverActivate(), EvaluatedActivation(0.5), ScoredRule()):
-        check_rule_can_activate(rule)
-    assert ScoredRule().activates_evaluated("a1", evaluation(1.0, 0.0))
-    # A harness job asks the accepts of its policy class, so the same class is valid there.
-    policy = EvaluationPolicy(cast(HarnessCandidateEvaluator, None), AcceptsOnlyRule())
-    assert policy.accepts(VersionScores(candidate=evaluation(1.0).scores))
 
 
 @pytest.mark.integration

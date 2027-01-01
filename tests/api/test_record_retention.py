@@ -8,7 +8,6 @@ from threading import Event, Lock
 import pytest
 from aiohttp import web
 from sqlalchemy.exc import OperationalError
-from tests.support.coordination import memory_coordination
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
@@ -26,6 +25,7 @@ from reef.storage.scenario.record_items import record_item
 from reef.storage.scenario.records import RecordRetention
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
 
 
 def trace(record_id: str, scenario: str = "math") -> AgentRecord:

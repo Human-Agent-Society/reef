@@ -223,11 +223,9 @@ def test_automatic_evaluation_skips_a_component_that_an_earlier_commit_made(eval
         {"artifact_id": "artifact:carried", "snapshot": SnapshotRef("storage:1", None)},
     )
 
-    evaluations, _ = evaluation_scenario(LockedScenario(artifact_rows=catalog), {"settings": "stored"})
+    settings = ArtifactEvaluationSettings(harness={"name": "terminus-2"})
+    evaluations, _ = evaluation_scenario(LockedScenario(artifact_rows=catalog), settings.to_json())
     accepted: list[str] = []
-    monkeypatch.setattr(
-        ArtifactEvaluationSettings, "from_json", staticmethod(lambda stored: SimpleNamespace(component=None))
-    )
     monkeypatch.setattr(
         evaluations.admission, "accept", lambda scenario, artifact_id, settings, state: accepted.append(artifact_id)
     )

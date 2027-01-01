@@ -1,10 +1,6 @@
 from __future__ import annotations
 
 import pytest
-from tests.support.component_trainers import advance_job
-from tests.support.request_training import queue_trainer_request, request_trainer, trained_sessions
-from tests.support.runtime_stubs import StubTrainingComponent
-from tests.support.samples import open_sample_store
 
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.evaluation.selection import UpdateCandidate
@@ -13,6 +9,10 @@ from reef.core.training_request import TrainingRequest
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.samples import consumed_sample_id
 from reef.train.harness_backend.job_values import PreparedHarnessJob
+from tests.support.component_trainers import advance_job
+from tests.support.request_training import queue_trainer_request, request_trainer, trained_sessions
+from tests.support.runtime_stubs import StubTrainingComponent
+from tests.support.samples import open_sample_store
 
 
 class ExampleComponent(StubTrainingComponent):

@@ -19,10 +19,6 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.polling import written_pid
-from tests.support.request_training import file_request
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.backend import RepositoryBackendContext
@@ -41,6 +37,10 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.service.job_queue import JobQueueComponent
+from tests.support.coordination import memory_coordination
+from tests.support.polling import written_pid
+from tests.support.request_training import file_request
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 
 def test_configured_handler_rejects_a_function() -> None:
@@ -389,7 +389,7 @@ def test_each_of_two_completed_jobs_updates_status_and_serves_a_different_checkp
                 ]
                 assert finished["served_artifact_id"] == active != idle["served_artifact_id"]
                 if per_scenario_adapters:
-                    assert finished["adapter_runtime_load_id"] == f"adapter:math:w{count+1}"
+                    assert finished["adapter_runtime_load_id"] == f"adapter:math:w{count + 1}"
                 else:
                     assert "adapter_runtime_load_id" not in finished
 
@@ -422,8 +422,7 @@ def test_stack_passes_interpolated_service_values_to_the_launched_process(tmp_pa
     config_path = tmp_path / "serve.yaml"
     config_path.write_text("reef:\n  port: 8900\n")
     child = (
-        "import json, os, sys; "
-        "print(json.dumps([os.environ['REEF_CONFIG'], os.environ['RAY_ADDRESS'], sys.argv[1]]))"
+        "import json, os, sys; print(json.dumps([os.environ['REEF_CONFIG'], os.environ['RAY_ADDRESS'], sys.argv[1]]))"
     )
     process = {
         "name": "ray-head",
@@ -739,9 +738,8 @@ def test_every_pair_of_shutdown_signals_interrupts_the_remaining_grace_period(tm
 def test_changing_the_teacher_path_leaves_the_adapter_and_learner_configuration_alone(
     monkeypatch, config_path
 ) -> None:
-    from tests.support.config_helpers import load_deployment
-
     from reef.execution.executor.arguments import native_arguments
+    from tests.support.config_helpers import load_deployment
 
     monkeypatch.setenv("OPD_MODEL_PATH", "/models/qwen3-8b-sft")
     monkeypatch.setenv("OPD_TEACHER_PATH", "/models/qwen3-32b")

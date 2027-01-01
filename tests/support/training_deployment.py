@@ -4,14 +4,13 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from tests.support.runtime_stubs import FULL_WEIGHTS, StubInferenceRuntime, StubTrainingComponent
-
 from reef.artifact.backend import DefaultStart
 from reef.core.config import config_option
 from reef.inference.registry import RuntimeFactory
 from reef.train.component import TrainingBackendFacts, TrainingComponentFactory
 from reef.train.deployment import InProcessTrainingDeployment
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS as SLIME_ALGORITHMS
+from tests.support.runtime_stubs import FULL_WEIGHTS, StubInferenceRuntime, StubTrainingComponent
 
 
 @dataclass(frozen=True)

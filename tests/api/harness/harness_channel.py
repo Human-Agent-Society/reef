@@ -9,13 +9,13 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import HarnessJobs, changed_rules, harness_jobs
-from tests.support.harness_service import EchoInference, create_harness_scenario, harness_dispatcher, train_request
 
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree.tree import HarnessTree, TreePatch
+from tests.support.harness_jobs import HarnessJobs, changed_rules, harness_jobs
+from tests.support.harness_service import EchoInference, create_harness_scenario, harness_dispatcher, train_request
 
 #: Each patch strictly raises the marker count, so every evaluated step wins and publishes.
 PATCHES = (TreePatch(changed_rules("marker rules\n")), TreePatch(changed_rules("marker marker rules\n")))

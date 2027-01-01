@@ -36,7 +36,6 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from reef.core.errors import ServiceUnavailableError
-
 from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.protocol.base import JsonValue, failure_text

@@ -24,9 +24,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
-from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_live
 
 from reef.artifact.artifact import (
     ArtifactConflictError,
@@ -73,6 +70,9 @@ from reef.storage.data.tasks import TaskFilesNotFoundError
 from reef.storage.scenario.evaluations import EvaluationStartConflictError, EvaluationStateConflictError
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
+from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_live
 
 
 @pytest.mark.integration

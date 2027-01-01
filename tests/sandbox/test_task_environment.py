@@ -18,10 +18,6 @@ import httpx
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.e2b_api import API_KEY as E2B_API_KEY
-from tests.support.e2b_api import CreateRun, FakeE2BApi
-from tests.support.e2b_api import serving as serving_e2b
-from tests.support.e2b_trials import E2B_TASK_TOML, VERIFIER_IMAGE, harbor_e2b_environments, prepared_image
 
 from reef.core.work.images import PreparedImage
 from reef.execution.sandbox.process import (
@@ -37,6 +33,10 @@ from reef.execution.sandbox.task_environment import (
     checked_task_environment,
     environment_config,
 )
+from tests.support.e2b_api import API_KEY as E2B_API_KEY
+from tests.support.e2b_api import CreateRun, FakeE2BApi
+from tests.support.e2b_api import serving as serving_e2b
+from tests.support.e2b_trials import E2B_TASK_TOML, VERIFIER_IMAGE, harbor_e2b_environments, prepared_image
 
 
 @pytest.mark.integration

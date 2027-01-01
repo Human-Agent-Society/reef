@@ -22,8 +22,6 @@ import yaml
 from aiohttp import ClientSession, web
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.inference_qualification import InferenceQualification, OutputOracle, qualify_inference
-from tests.support.polling import wait_until
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
@@ -41,7 +39,7 @@ from reef.inference.registry import RuntimeRegistry
 from reef.inference.remote import engine_group as engine_group_module
 from reef.inference.remote import server_weights
 from reef.inference.remote import service as service_module
-from reef.inference.remote.config import RemoteComponent, RemoteInferenceSettings
+from reef.inference.remote.config import RemoteComponent, RemoteInferenceSettings, warn_older_remote_key
 from reef.inference.remote.engine_group import EngineGroup
 from reef.inference.remote.pins import RequestPins, StreamCompletionVerifier, generation_stopped, is_vllm_usage_chunk
 from reef.inference.remote.runtime import ComponentEngines
@@ -57,6 +55,8 @@ from reef.inference.residency import AdapterCapacityExhaustedError, adapter_name
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime
 from reef.inference.types import InferenceArtifact, RuntimeContractError, full_weight_name
 from reef.protocol.base import ReefError
+from tests.support.inference_qualification import InferenceQualification, OutputOracle, qualify_inference
+from tests.support.polling import wait_until
 
 CONTROL_TOKEN = "control-secret"
 ADAPTER = ArtifactFormat("adapter", 16, ("all",))
@@ -1485,6 +1485,40 @@ def test_settings_refuse_invalid_sections(section, match):
         RemoteInferenceSettings.from_mapping(section)
 
 
+def test_old_remote_keys_warn_once_only_after_validation_and_never_log_urls(caplog):
+    warn_older_remote_key.cache_clear()
+    try:
+        first = "https://one.example"
+        second = "https://two.example"
+        with pytest.raises(ValueError, match="repeats"):
+            RemoteInferenceSettings.from_mapping({"url": first, "slot_urls": [first]})
+        current = RemoteInferenceSettings.from_mapping({"components": [{"url": first}, {"url": second}]})
+        assert not caplog.messages
+        for name in ("slot-urls", "slot_urls"):
+            older = RemoteInferenceSettings.from_mapping({"url": first, name: [second]})
+            assert RemoteInferenceSettings.from_mapping(older.to_dict()) == current
+        assert [message.split()[0] for message in caplog.messages] == [
+            "inference.remote.url",
+            "inference.remote.slot-urls",
+        ]
+        assert all("inference.remote.components" in message for message in caplog.messages)
+        assert first not in caplog.text and second not in caplog.text
+    finally:
+        warn_older_remote_key.cache_clear()
+
+
+@pytest.mark.property
+@given(st.integers(min_value=0, max_value=12), st.sampled_from(["slot-urls", "slot_urls"]))
+def test_remote_component_upgrade_preserves_slot_order_and_omits_old_keys(slots, key):
+    urls = [f"https://host-{i}.example" for i in range(slots + 1)]
+    older = RemoteInferenceSettings.from_mapping({"url": urls[0], key: urls[1:]})
+    current = older.to_dict()
+    assert "url" not in current and "slot_urls" not in current and "slot-urls" not in current
+    assert [entry["url"] for entry in current["components"]] == urls
+    assert RemoteInferenceSettings.from_mapping(current) == older
+
+
+@pytest.mark.unit
 def test_settings_read_dashed_keys_and_the_older_url_form():
     settings = RemoteInferenceSettings.from_mapping(
         {
