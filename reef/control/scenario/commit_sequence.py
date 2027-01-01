@@ -102,6 +102,10 @@ class CommitSequence:
 
     def append(self, record: CommitRecord) -> CommitRecord:
         """Append or reconcile a retry at the next number. The store checks the expected version."""
+        # Only crossing the durable store boundary can leave an ambiguous outcome.
+        # A refusal before this point must leave the loaded scenario usable.
+        if self.store.durable and record.operation != "training":
+            self.operation_unsettled = True
         return self.store.append_commit(expected_commit_number=self.commit_number, commit=record)
 
     @property

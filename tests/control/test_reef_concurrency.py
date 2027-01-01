@@ -385,3 +385,39 @@ def test_an_artifact_push_allows_readers_to_observe_only_the_previous_commit(tmp
                 release.set()
             work.result(timeout=5)
         assert scenario.artifact_selection() != previous
+
+
+@pytest.mark.integration
+@settings(deadline=None)
+@given(stage=st.sampled_from(["before_write", "before_commit", "after_commit"]))
+@example(stage="before_write")
+def test_a_refusal_before_the_commit_boundary_keeps_the_live_scenario(stage):
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        with closing(publication_dispatcher(root)) as dispatcher:
+            registry = dispatcher.lifecycle.registry
+            with registry.lock_for("demo"):
+                scenario = registry.get_or_create("demo")
+                seed = scenario.serving_artifact_id()
+                scenario.training_commits.commit(weight_commit(root))
+                previous = scenario.serving_artifact_id()
+                assert previous != seed
+                append = scenario.store.append_commit
+
+                def interrupted(*args, **kwargs):
+                    if stage == "after_commit":
+                        append(*args, **kwargs)
+                    raise ConnectionError("interrupted")
+
+                owner, method = (
+                    (scenario.commits, "append") if stage == "before_write" else (scenario.store, "append_commit")
+                )
+                with patch.object(owner, method, side_effect=interrupted), pytest.raises(ConnectionError):
+                    dispatcher.serving.activate("demo", seed)
+                current = registry.get_or_create("demo")
+                if stage == "before_write":
+                    assert current is scenario
+                assert current.serving_artifact_id() == (seed if stage == "after_commit" else previous)
+                assert (
+                    current.commit_number == current.store.history()[-1].commit_number == 1 + (stage == "after_commit")
+                )
