@@ -210,8 +210,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The source job also runs contracts against pinned, retired implementations.
-          fetch-depth: 0
+          # Only the source suite reads historical commits for retired contracts.
+          fetch-depth: ${{ matrix.suite == 'source' && '0' || '1' }}
           persist-credentials: false
       - name: Set up Node.js for the retired harness tests
         if: matrix.suite == 'source'
