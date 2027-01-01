@@ -172,15 +172,15 @@ def test_recovery_keeps_the_pin_until_the_job_records_and_offers_the_save(
 
     storage = checkpoint_storage(tmp_path)
     storage.jobs_root = directory.parent
-    assert not storage.validate_capacity()["blocked"]
-    record = storage.completed_record("job-0", 0)
-    assert record["publication"]["step"] == 2 and "publication_result" not in record
     if transfer_only:
         storage.config = RetentionSettings(max_storage_bytes=8, min_free_space_bytes=0)
-        assert storage.validate_capacity()["blocked"]
         save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
         assert not stack.component.saved(directory)
+        if interruption != "after catalog":
+            assert not save.checkpoint_record(0).exists()
         save.retry_publication("job-0", 0, 2, publish_checkpoint=publish)
+        assert not storage.intent_path.exists() and not storage.receipt_path.exists()
+        assert storage.validate_capacity()["blocked"]
         [(owner, checkpoint)] = offered
         assert (owner, checkpoint.step, checkpoint.metrics["train/loss"]) == ("job-0", 2, 0.5)
         assert SlimeStart.read(Path(checkpoint.path)) == SlimeStart(0, "sft", {"steps": 1}, None)
@@ -189,6 +189,9 @@ def test_recovery_keeps_the_pin_until_the_job_records_and_offers_the_save(
         assert not stack.component.saved(directory)
         assert storage.completed_record("job-0", 0)["publication_result"] == "acknowledged"
         return
+    assert not storage.validate_capacity()["blocked"]
+    record = storage.completed_record("job-0", 0)
+    assert record["publication"]["step"] == 2 and "publication_result" not in record
     resumed = Stack(tmp_path, start_rollout_id=1, storage=storage)
     try:
         resumed.component.publish_checkpoint = publish
@@ -216,8 +219,7 @@ def test_a_terminal_result_cannot_abandon_a_complete_export_before_the_receipt(t
         FakeTrainGroup(storage.hf_template, megatron_root=storage.megatron_root).save_model(0)
     write_json(save.job_directory("job-0") / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"})
     assert not storage.terminal_intent_clears_tracker()
-    storage.validate_capacity()
-    assert storage.completed_record("job-0", 0)["publication"]["step"] == 3
+    assert not save.checkpoint_record(0).exists()
     received = []
     save.retry_publication(
         "job-0", 0, 3, publish_checkpoint=lambda owner, checkpoint: received.append((owner, checkpoint.step))
@@ -270,3 +272,36 @@ def test_cancel_during_the_second_save_leaves_the_export_retryable_without_chang
     assert offered[-1] == offered[-2]
     assert stack.component.status("job-0") == status
     assert read_json(save.checkpoint_record(1))["publication_result"] == "acknowledged"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("with_receipt", [False, True])
+def test_direct_abandonment_only_reconciles_the_matching_save(tmp_path, monkeypatch, with_receipt):
+    storage = checkpoint_storage(tmp_path)
+    save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
+
+    def stop(*args, **kwargs):
+        raise InterruptedError("before catalog")
+
+    with storage.admit(rollout_id=0):
+        storage.begin_save(
+            "job-0",
+            0,
+            reward=None,
+            schedule_state=None,
+            publication={"step": 3, "metrics": {}, "objective": None, "algorithm_state": {}},
+        )
+        FakeTrainGroup(storage.hf_template, megatron_root=storage.megatron_root).save_model(0)
+        if with_receipt:
+            monkeypatch.setattr(storage, "complete", stop)
+            with pytest.raises(InterruptedError, match="before catalog"):
+                storage.record_saved("job-0", 0, reward=None, schedule_state=None)
+    before = (read_json(storage.intent_path), read_json(storage.receipt_path))
+    for args in (("another", 0, 3), ("job-0", 1, 3), ("job-0", 0, 4)):
+        with pytest.raises(CheckpointStorageError, match="no matching publication"):
+            save.abandon_publication(*args)
+        assert (read_json(storage.intent_path), read_json(storage.receipt_path)) == before
+        assert not save.checkpoint_record(0).exists()
+    save.abandon_publication("job-0", 0, 3)
+    assert storage.completed_record("job-0", 0)["publication_result"] == "abandoned"
+    assert not storage.intent_path.exists() and not storage.receipt_path.exists()

@@ -782,6 +782,29 @@ class CheckpointStorage:
             },
         )
 
+    def recover_publication(self, job_id: str, rollout_id: int, step: int) -> None:
+        """Under the storage lock, catalog only this completed export without reserving space for another save."""
+        if self.receipt_path.is_symlink():
+            raise CheckpointStorageError("unsafe checkpoint save receipt")
+        receipt = read_json(self.receipt_path)
+        intent = self.read_pending_intent()
+        for journal in (receipt, intent):
+            if journal is not None and (
+                journal.get("job_id") != job_id
+                or journal.get("rollout_id") != rollout_id
+                or publication_step(journal) != step
+            ):
+                raise CheckpointStorageError(f"no matching publication for job {job_id} step {step}")
+        if receipt is not None:
+            if not self.is_hf_export_complete(rollout_id):
+                raise CheckpointStorageError(f"incomplete checkpoint export for rollout {rollout_id}")
+            self.finish_saved(receipt)
+        elif intent is not None:
+            # This path checks the actor tracker and export marker before finishing the interrupted save.
+            self.finish_pending_save(
+                job_id, rollout_id, reward=intent["reward"], schedule_state=intent["schedule_state"]
+            )
+
     def finish_publication(
         self, job_id: str, rollout_id: int, step: int, *, publish: Callable[[], None] | None
     ) -> None:
@@ -797,6 +820,9 @@ class CheckpointStorage:
         with ExitStack() as locks:
             with self.hold_lock():
                 record = self.completed_record(job_id, rollout_id)
+                if record is None and type(step) is int:
+                    self.recover_publication(job_id, rollout_id, step)
+                    record = self.completed_record(job_id, rollout_id)
                 if record is None or type(step) is not int or record.get("publication", {}).get("step") != step:
                     raise CheckpointStorageError(f"no matching publication for job {job_id} step {step}")
                 if record.get("publication_result") == decision:
