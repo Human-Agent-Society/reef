@@ -38,6 +38,7 @@ async def main() -> None:
     lab = Lab(STATE_DIR / "lab")
     row = await lab.run(str(HERE / "harbor" / TASK), AGENT)
     if error := row.tags.get("error"):
+        lab.store.delete_prefix(row.key)
         raise RuntimeError(f"Harbor trial failed: {error}")
     if not row.rewards:
         raise RuntimeError(f"Harbor trial returned no rewards: {row.uri}")

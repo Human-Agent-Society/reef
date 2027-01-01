@@ -40,7 +40,7 @@ export REEF_TOKEN="$(cat "$TTTD_STATE_DIR/token")"
 
 # Download the model on first run.
 if [ ! -f work/model/config.json ]; then
-    huggingface-cli download Qwen/Qwen3-8B --local-dir work/model
+    hf download Qwen/Qwen3-8B --local-dir work/model
 fi
 
 # Start the Reef training stack. The Harbor controller waits for the final

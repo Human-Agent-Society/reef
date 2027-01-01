@@ -226,12 +226,16 @@ def test_tttd_entrypoint_rejects_an_unknown_task(monkeypatch) -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("example", ["basic", "sao", "tttd"])
 def test_entrypoint_fails_when_harbor_reports_an_error(monkeypatch, example) -> None:
+    deleted: list[str] = []
+
     class Lab:
         def __init__(self, _path):
-            pass
+            self.store = SimpleNamespace(delete_prefix=deleted.append)
 
         async def run(self, _task, _agent, tags=None):
-            return SimpleNamespace(rewards={}, tags={"error": "environment failed"}, uri="file:///failed-trial")
+            return SimpleNamespace(
+                key="trial:1", rewards={}, tags={"error": "environment failed"}, uri="file:///failed-trial"
+            )
 
     reef_eval = ModuleType("reef_eval")
     reef_eval.Lab = Lab
@@ -243,6 +247,9 @@ def test_entrypoint_fails_when_harbor_reports_an_error(monkeypatch, example) -> 
 
     with pytest.raises(RuntimeError, match="Harbor trial failed: environment failed"):
         runpy.run_path(str(EXAMPLE_DIRS[example] / "run.py"), run_name="__main__")
+
+    if example == "tttd":
+        assert deleted == ["trial:1"]
 
 
 class _Environment:
