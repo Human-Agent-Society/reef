@@ -237,12 +237,22 @@ class GlobalBinding:
 
 
 @dataclass
+class CallTarget:
+    name: str | None
+
+
+@dataclass
+class Invoke:
+    definite: bool
+
+
+@dataclass
 class GlobalWrites:
     """Replay bindings and helper calls in the order they execute."""
 
     possible: set[str]
     overwritten: set[str]
-    steps: list[GlobalBinding | tuple[str | None, bool]]
+    steps: list[GlobalBinding | CallTarget | Invoke]
 
 
 def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrites:
@@ -251,7 +261,7 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrite
     local = scope.local_names(function.args)
     possible: set[str] = set()
     overwritten: set[str] = set()
-    steps: list[GlobalBinding | tuple[str | None, bool]] = []
+    steps: list[GlobalBinding | CallTarget | Invoke] = []
     replaced: set[str] = set()
 
     def write(name: str, binding: str | None) -> None:
@@ -268,10 +278,22 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrite
             value = (
                 statement.value if isinstance(statement, (ast.Expr, ast.Assign, ast.AnnAssign, ast.Return)) else None
             )
-            direct = value.elts if isinstance(value, (ast.List, ast.Tuple, ast.Set)) else [value]
-            for call, callee in info.calls:
-                resolved = None if callee in hidden or callee in replaced else callee
-                steps.append((resolved, not conditional and resolved is not None and call in direct))
+            direct: set[ast.Call] = set()
+            eager = [value] if value is not None else []
+            while eager:
+                expr = eager.pop()
+                if isinstance(expr, ast.Call):
+                    direct.add(expr)
+                    eager.extend(expr.args)
+                    eager.extend(keyword.value for keyword in expr.keywords)
+                elif isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+                    eager.extend(expr.elts)
+            for event in info.calls:
+                if isinstance(event, CallTarget):
+                    name = event.name
+                    steps.append(CallTarget(None if name in hidden or name in replaced else name))
+                else:
+                    steps.append(Invoke(not conditional and event in direct))
             # Class locals shadow the module only after their binding executes.
             if not conditional and isinstance(
                 statement, (ast.Assign, ast.Import, ast.ImportFrom, ast.FunctionDef, ast.ClassDef)
@@ -332,7 +354,7 @@ class LexicalBindings:
     declared: set[str]
     classes: list[ast.ClassDef]
     imports: set[tuple[str, str]]
-    calls: list[tuple[ast.Call, str | None]]
+    calls: list[ast.Call | CallTarget]
 
     def local_names(self, args: ast.arguments) -> set[str]:
         parameters = {arg.arg for arg in ast.iter_child_nodes(args) if isinstance(arg, ast.arg)}
@@ -345,11 +367,13 @@ def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
     declared: set[str] = set()
     classes: list[ast.ClassDef] = []
     imports: set[tuple[str, str]] = set()
-    calls: list[tuple[ast.Call, str | None]] = []
-    pending: list[tuple[ast.AST, frozenset[str]]] = [(node, frozenset()) for node in body]
+    calls: list[ast.Call | CallTarget] = []
+    pending: list[tuple[ast.AST | CallTarget, frozenset[str]]] = [(node, frozenset()) for node in body]
     while pending:
         part, hidden = pending.pop()
-        if isinstance(part, ast.Global):
+        if isinstance(part, CallTarget):
+            calls.append(part)
+        elif isinstance(part, ast.Global):
             declared.update(part.names)
         elif isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             pending.append((part.args, hidden))
@@ -387,7 +411,9 @@ def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
         else:
             if isinstance(part, ast.Call):
                 callee = part.func.id if isinstance(part.func, ast.Name) and part.func.id not in hidden else None
-                calls.append((part, callee))
+                # Reversing the traversal puts lookup before arguments and invocation after them.
+                calls.append(part)
+                pending.append((CallTarget(callee), hidden))
             if isinstance(part, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and part.name:
                 bound.add(part.name)
             if isinstance(part, ast.MatchMapping) and part.rest:
@@ -442,6 +468,7 @@ def broad_suppressions(
         # A frame holds the next call to visit. Stop recursive cycles without using Python recursion.
         stack = [(key, definite, 0) for key in targets]
         active: dict[str, frozenset[str]] = {}
+        captured: list[tuple[set[str], bool]] = []
         completed: dict[tuple[str, bool, frozenset[str]], set[str]] = {}
         while stack:
             key, certain, index = stack.pop()
@@ -464,13 +491,16 @@ def broad_suppressions(
                     if step.alias:
                         record_alias(outer, step.alias, 0)
                     continue
-                callee, unconditional = step
-                known = set(functions.get(callee, ())) & outer if callee else set()
-                resolved = len(known) == 1 and f"{callee}@other" not in outer
+                if isinstance(step, CallTarget):
+                    callee = step.name
+                    known = set(functions.get(callee, ())) & outer if callee else set()
+                    captured.append((known, len(known) == 1 and f"{callee}@other" not in outer))
+                    continue
+                known, resolved = captured.pop()
                 if not resolved:
                     outer.update(f"{name}@other" for name in functions)
                 stack.extend(
-                    (child, certain and unconditional and resolved, 0)
+                    (child, certain and step.definite and resolved, 0)
                     for child in known & effects.keys()
                     if child not in active
                 )

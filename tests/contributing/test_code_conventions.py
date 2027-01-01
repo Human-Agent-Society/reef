@@ -1455,3 +1455,28 @@ ignore = print
 """
     findings = policy.inspect_source(source, "reef/example.py")
     assert any(f.rule == "broad-except" for f in findings) == (reverse or conditional)
+
+
+@pytest.mark.unit
+@given(keyword=st.booleans(), nested=st.booleans(), preceding=st.booleans())
+def test_helper_targets_are_captured_before_their_arguments(policy, keyword, nested, preceding):
+    argument = "wrapper(replace())" if nested else "replace()"
+    action = "replace(); disable()" if preceding else f"disable({'arg=' if keyword else ''}{argument})"
+    source = f"""from contextlib import suppress as ignore
+def disable(arg=None):
+    global ignore
+    ignore = print
+def replace():
+    global disable
+    disable = print
+def wrapper(value): return value
+def configure():
+    {action}
+def run():
+    ignore(Exception)
+configure()
+run()
+ignore = print
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert any(f.rule == "broad-except" for f in findings) == preceding
