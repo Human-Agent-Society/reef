@@ -1865,3 +1865,50 @@ def test_each_stream_prefix_is_safe_for_every_possible_finish_reason(chunks, sto
         else:
             assert text.startswith(visible)
             assert len(text) - len(visible) < max(map(len, stops))
+
+
+@pytest.mark.unit
+@settings(deadline=None, max_examples=14)
+@given(st.text(alphabet="abc", min_size=1, max_size=6), st.sampled_from(["X", "XY", "XYZ"]), st.booleans())
+def test_stop_must_end_after_the_protected_tokens(gap, stop, include):
+    tokenizer = TemplateTokenizer(QWEN3_PROMPTS)
+    visible = stop + gap
+    ids = tokenizer.encode(visible + stop)
+
+    async def run(base_url, received):
+        handler = VLLMInferenceHandler(base_url, model_path="model", tokenizer=tokenizer, force_reasoning=False)
+        for message in await buffered_and_streamed_messages(
+            handler, stop=[stop], include_stop_str_in_output=include, vllm_sampling_params={"min_tokens": len(ids) - 1}
+        ):
+            assert message["content"] == visible + (stop if include else "")
+
+    asyncio.run(serve(generate_response(token_ids=ids, stop_reason=stop), run))
+
+
+@pytest.mark.unit
+@settings(deadline=None, max_examples=10)
+@given(st.text(alphabet="abc", min_size=1, max_size=7), st.booleans())
+def test_streamed_thinking_omits_the_same_terminal_token_as_the_complete_message(thought, eos):
+    tokenizer = TemplateTokenizer(QWEN3_PROMPTS)
+    tokenizer.eos_token_id = 1
+    terminal = 1 if eos else 2
+
+    class Parser:
+        def has_tool_call(self, text):
+            return False
+
+    async def run(base_url, received):
+        handler = VLLMInferenceHandler(
+            base_url,
+            model_path="model",
+            tokenizer=tokenizer,
+            force_reasoning=True,
+            tool_call_parser="mistral",
+            client=FixedParserClient(Parser()),
+        )
+        tools = [{"type": "function", "function": {"name": "read", "parameters": {}}}]
+        return await buffered_and_streamed_messages(handler, tools=tools, logprobs=True)
+
+    body = generate_response(token_ids=[*tokenizer.encode(thought), terminal], stop_reason=None if eos else terminal)
+    for message in asyncio.run(serve(body, run)):
+        assert message["reasoning_content"] == thought
