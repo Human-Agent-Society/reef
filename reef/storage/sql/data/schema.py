@@ -926,6 +926,26 @@ class DataPreconditions(SchemaStep):
                 )
 
 
+class OrderedRequestLookup(SchemaStep):
+    """Version 13 to 14. Find either endpoint of a request or reply in index order, regardless of retry count.
+
+    An older installation may already have the current node table if it was missing when an upgrade began.
+    Existing records and their parent links are untouched.
+    """
+
+    def apply(self, connection: Connection, schema: str | None) -> None:
+        nodes = trajectory_node_table(
+            MetaData(schema=schema), "data_record_node", Column("owner", Text, primary_key=True), segments=True
+        )
+        for index in nodes.indexes:
+            if index.name in ("data_record_node_by_request_sequence", "data_record_node_by_reply_sequence"):
+                index.create(connection, checkfirst=True)
+        # The new request index also serves every lookup of the old prefix index.
+        Index("data_record_node_by_prefix", nodes.c.owner, nodes.c.scenario, nodes.c.list_sha256).drop(
+            connection, checkfirst=True
+        )
+
+
 #: The steps of the data tables, in the order of their versions: step ``n`` upgrades version ``n``.
 DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     UsesWithHeldSets(),
@@ -940,6 +960,7 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     CollectionHolds(),
     StoredSetRevisions(),
     DataPreconditions(),
+    OrderedRequestLookup(),
 )
 
 

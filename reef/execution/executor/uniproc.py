@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from contextlib import suppress
 from contextvars import copy_context
+from functools import partial
 from threading import Lock
 from time import monotonic
 from typing import Any
@@ -20,6 +20,7 @@ from reef.execution.executor.base import (
     remaining_time,
     resolve_class,
 )
+from reef.execution.lifecycle import release_after_failure
 
 
 class ConcurrentExecutorFuture(ExecutorFuture):
@@ -72,10 +73,8 @@ class UniProcExecutor(SubmittingExecutor):
                 resolve_class(spec.worker_cls)(*spec.args, **dict(spec.kwargs)) for spec in self.config.workers
             )
             self._workers = tuple(workers)
-        except BaseException:
-            for worker in workers:
-                with suppress(Exception):
-                    shutdown_worker(worker)
+        except BaseException as failure:
+            release_after_failure(failure, *(partial(shutdown_worker, worker) for worker in workers))
             raise
 
     @classmethod

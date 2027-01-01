@@ -525,15 +525,17 @@ def retire_engines(engines: Sequence[Any], *, timeout: float = 30) -> None:
     """Ask each engine actor to shut down, then kill it; failures never block retirement."""
     import ray
 
+    # Remote calls can race a dead actor or a stopped runtime.
+    actor_errors = (ray.exceptions.RayError, OSError, RuntimeError, ValueError)
     pending = []
     for engine in engines:
-        with suppress(Exception):
+        with suppress(*actor_errors):
             pending.append(engine.shutdown.remote())
     if pending:
-        with suppress(Exception):
+        with suppress(*actor_errors):
             ray.get(pending, timeout=timeout)
     for engine in engines:
-        with suppress(Exception):
+        with suppress(*actor_errors):
             ray.kill(engine, no_restart=True)
 
 

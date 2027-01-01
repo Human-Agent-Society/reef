@@ -11,6 +11,8 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from reef_client.provider_protocol import SSEFrameDecoder, fold_stream, stream_events
 from tests.support.tokenizers import FakeTokenizer, TemplateTokenizer
 
@@ -116,7 +118,7 @@ def stream_events_for(body):
     return events
 
 
-async def serve(handler_body, run):
+async def serve(handler_body, run, *, events_for=stream_events_for):
     """Run ``run(base_url, requests)`` against a fake engine answering JSON or incremental SSE."""
     received = []
 
@@ -129,7 +131,7 @@ async def serve(handler_body, run):
             return web.json_response(body)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
-        for event in stream_events_for(body):
+        for event in events_for(body):
             await response.write(f"data: {json.dumps(event)}\n\n".encode())
         await response.write(b"data: [DONE]\n\n")
         return response
@@ -1688,3 +1690,254 @@ def test_vllm_stream_capture_preserves_stop_reason_across_trailing_usage_event(s
                 "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
             }
         )
+
+
+@pytest.mark.unit
+@settings(deadline=None, max_examples=20)
+@given(st.text(alphabet="abc ", max_size=12), st.sampled_from(["END", "🥳", "</answer>"]), st.booleans())
+def test_only_the_visible_prefix_of_a_stopped_reply_streams(prefix, stop, include):
+    tokenizer = TemplateTokenizer(QWEN3_PROMPTS)
+    ids = tokenizer.encode(prefix + stop + "suffix in the same chunk")
+    expected = prefix + (stop if include else "")
+
+    async def run(base_url, received):
+        handler = VLLMInferenceHandler(base_url, model_path="model", tokenizer=tokenizer)
+        payload = {
+            "model": "m",
+            "messages": [{"role": "user", "content": "go"}],
+            "stop": [stop, "suffix"],
+            "include_stop_str_in_output": include,
+            "logprobs": True,
+            "return_token_ids": True,
+        }
+        path = "/v1/chat/completions"
+        buffered = await handler.inference(live_artifact(), path, payload)
+        stream = await handler.inference_stream(live_artifact(), path, {**payload, "stream": True})
+        answer = fold_stream(stream_events([frame async for frame in stream.chunks]))
+        for response in (buffered, stream.record_response):
+            choice = response["choices"][0]
+            assert choice["message"]["content"] == expected
+            assert choice["meta_info"]["stop_reason"] == stop
+            assert choice["token_ids"] == ids
+            assert len(choice["logprobs"]["content"]) == len(ids)
+        assert answer["choices"][0]["message"]["content"] == expected
+        assert len(answer["choices"][0]["logprobs"]["content"]) == len(ids)
+
+    asyncio.run(serve(generate_response(token_ids=ids), run))
+
+
+@pytest.mark.unit
+@settings(deadline=None)
+@given(st.integers(2, 100))
+def test_special_tool_markers_reach_the_parser_without_the_terminal_eos(marker):
+    class Tokens(FakeTokenizer):
+        eos_token_id = 1
+
+        def decode(self, token_ids, *, skip_special_tokens=False):
+            text = {marker: "[TOOL_CALLS]", 101: "{}", 1: "</s>"}
+            return "".join(text.get(i, "") for i in token_ids if not skip_special_tokens or i == 101)
+
+    class Parser:
+        def has_tool_call(self, text):
+            return text == "[TOOL_CALLS]{}"
+
+        def parse_non_stream(self, text):
+            return "", [ParsedToolCall(name="read", parameters="{}")]
+
+    async def run(base_url, received):
+        handler = VLLMInferenceHandler(
+            base_url,
+            model_path="model",
+            tokenizer=Tokens(),
+            force_reasoning=False,
+            tool_call_parser="mistral",
+            client=FixedParserClient(Parser()),
+        )
+        tools = [{"type": "function", "function": {"name": "read", "parameters": {}}}]
+        for message in await buffered_and_streamed_messages(handler, tools=tools):
+            assert not message.get("content")
+            assert [call["function"]["name"] for call in message["tool_calls"]] == ["read"]
+
+    asyncio.run(serve(generate_response(token_ids=[marker, 101, 1]), run))
+
+
+@pytest.mark.unit
+@given(st.integers(1, 100), st.sampled_from(["max_tokens", "max_completion_tokens"]))
+def test_vllm_null_fields_leave_the_supplied_limit_and_defaults_in_place(limit, key):
+    handler = VLLMInferenceHandler(
+        "http://unused", model_path="model", tokenizer=FakeTokenizer(), sampling_defaults={"temperature": 0.8}
+    )
+    body = {"messages": [{"role": "user", "content": "go"}], key: limit}
+    nulls = dict.fromkeys(["max_tokens", "max_completion_tokens", "temperature", "n"])
+    assert handler._chat_call("/v1/chat/completions", {**nulls, **body}).sampling_params == {
+        "temperature": 0.8,
+        "max_tokens": limit,
+    }
+
+
+@given(
+    st.lists(st.text("abc", min_size=1, max_size=8), min_size=1, max_size=10),
+    st.lists(st.text("abc", min_size=1, max_size=4), min_size=1, max_size=5),
+)
+def test_each_stream_prefix_is_safe_for_every_possible_finish_reason(chunks, stops):
+    buffer = vllm_chat.StopBuffer(tuple(stops))
+    text = visible = ""
+    for chunk in chunks:
+        text += chunk
+        visible += buffer.feed(chunk)
+        # Reference scans by character end, resolving simultaneous matches in request order.
+        hits = [
+            (end - len(stop), stop) for end in range(1, len(text) + 1) for stop in stops if text[:end].endswith(stop)
+        ]
+        if hits:
+            start, stop = hits[0]
+            assert visible == text[:start]
+            assert vllm_chat.first_stop(text, tuple(stops)) == (start + len(stop), stop)
+        else:
+            assert text.startswith(visible)
+            assert len(text) - len(visible) < max(map(len, stops))
+
+
+@pytest.mark.unit
+@settings(deadline=None, max_examples=14)
+@given(st.text(alphabet="abc", min_size=1, max_size=6), st.sampled_from(["X", "XY", "XYZ"]), st.booleans())
+def test_stop_must_end_after_the_protected_tokens(gap, stop, include):
+    tokenizer = TemplateTokenizer(QWEN3_PROMPTS)
+    visible = stop + gap
+    ids = tokenizer.encode(visible + stop)
+
+    async def run(base_url, received):
+        handler = VLLMInferenceHandler(base_url, model_path="model", tokenizer=tokenizer, force_reasoning=False)
+        for message in await buffered_and_streamed_messages(
+            handler, stop=[stop], include_stop_str_in_output=include, vllm_sampling_params={"min_tokens": len(ids) - 1}
+        ):
+            assert message["content"] == visible + (stop if include else "")
+
+    asyncio.run(serve(generate_response(token_ids=ids, stop_reason=stop), run))
+
+
+@pytest.mark.unit
+@settings(deadline=None, max_examples=10)
+@given(st.text(alphabet="abc", min_size=1, max_size=7), st.booleans())
+def test_streamed_thinking_omits_the_same_terminal_token_as_the_complete_message(thought, eos):
+    tokenizer = TemplateTokenizer(QWEN3_PROMPTS)
+    tokenizer.eos_token_id = 1
+    terminal = 1 if eos else 2
+
+    class Parser:
+        def has_tool_call(self, text):
+            return False
+
+    async def run(base_url, received):
+        handler = VLLMInferenceHandler(
+            base_url,
+            model_path="model",
+            tokenizer=tokenizer,
+            force_reasoning=True,
+            tool_call_parser="mistral",
+            client=FixedParserClient(Parser()),
+        )
+        tools = [{"type": "function", "function": {"name": "read", "parameters": {}}}]
+        return await buffered_and_streamed_messages(handler, tools=tools, logprobs=True)
+
+    body = generate_response(token_ids=[*tokenizer.encode(thought), terminal], stop_reason=None if eos else terminal)
+    for message in asyncio.run(serve(body, run)):
+        assert message["reasoning_content"] == thought
+
+
+@pytest.mark.unit
+@settings(deadline=None, max_examples=12)
+@given(st.text(alphabet="abc", min_size=1, max_size=6), st.sampled_from([".", "!", "。"]), st.booleans())
+def test_parser_visible_terminal_stop_tokens_follow_the_requested_inclusion(text, stop, include):
+    tokenizer = TemplateTokenizer(QWEN3_PROMPTS)
+
+    class Parser:
+        def has_tool_call(self, text):
+            return False
+
+    async def run(base_url, received):
+        handler = VLLMInferenceHandler(
+            base_url,
+            model_path="model",
+            tokenizer=tokenizer,
+            force_reasoning=False,
+            tool_call_parser="mistral",
+            client=FixedParserClient(Parser()),
+        )
+        tools = [{"type": "function", "function": {"name": "read", "parameters": {}}}]
+        return await buffered_and_streamed_messages(
+            handler, tools=tools, stop_token_ids=[ord(stop)], include_stop_str_in_output=include
+        )
+
+    body = generate_response(token_ids=tokenizer.encode(text + stop), stop_reason=ord(stop))
+    for message in asyncio.run(serve(body, run)):
+        assert message["content"] == text + (stop if include else "")
+
+
+@pytest.mark.unit
+@settings(deadline=None, max_examples=14)
+@given(st.text(alphabet="abc", max_size=6), st.sampled_from(["é", "☂", "🐟"]), st.booleans())
+@example("", "é", False)
+def test_stop_boundary_survives_a_batched_incomplete_utf8_character(prefix, character, include):
+    class ByteTokenizer(FakeTokenizer):
+        def decode(self, token_ids, *, skip_special_tokens=False):
+            return bytes(token_ids).decode(errors="replace")
+
+    stop = "aX" + character
+    ids = list((prefix + stop).encode())
+    minimum = len(ids) - 1
+
+    def grouped(body):
+        # One event ends exactly at min_tokens, with all but the last byte of a multibyte character.
+        events = stream_events_for(body)
+        first = events[0]["choices"][0]
+        first["token_ids"] = ids[:minimum]
+        first["logprobs"]["content"] = [event["choices"][0]["logprobs"]["content"][0] for event in events[:-1]]
+        return [events[0], events[-1]]
+
+    async def run(base_url, received):
+        handler = VLLMInferenceHandler(base_url, model_path="model", tokenizer=ByteTokenizer(), force_reasoning=False)
+        return await buffered_and_streamed_messages(
+            handler, stop=["X", stop], include_stop_str_in_output=include, vllm_sampling_params={"min_tokens": minimum}
+        )
+
+    response = generate_response(token_ids=ids, stop_reason=stop)
+    for message in asyncio.run(serve(response, run, events_for=grouped)):
+        assert (message.get("content") or "") == prefix + (stop if include else "")
+
+
+@pytest.mark.unit
+@settings(deadline=None, max_examples=8)
+@given(st.booleans(), st.booleans(), st.booleans())
+@example(True, False, False)
+def test_stop_inclusion_never_exposes_eos_to_the_tool_parser(include, explicit, reported):
+    tokenizer = TemplateTokenizer(QWEN3_PROMPTS)
+    eos = tokenizer.eos_token_id = tokenizer.encode("<|im_end|>")[0]
+    text = "<tool_call>{}</tool_call>"
+
+    class Parser:
+        def has_tool_call(self, value):
+            return value == text
+
+        def parse_non_stream(self, value):
+            return "", [ParsedToolCall(name="read", parameters="{}")]
+
+    async def run(base_url, received):
+        handler = VLLMInferenceHandler(
+            base_url,
+            model_path="model",
+            tokenizer=tokenizer,
+            force_reasoning=False,
+            tool_call_parser="mistral",
+            client=FixedParserClient(Parser()),
+        )
+        tools = [{"type": "function", "function": {"name": "read", "parameters": {}}}]
+        options = {"stop_token_ids": [eos]} if explicit else {}
+        return await buffered_and_streamed_messages(
+            handler, tools=tools, include_stop_str_in_output=include, **options
+        )
+
+    response = generate_response(token_ids=[*tokenizer.encode(text), eos], stop_reason=eos if reported else None)
+    for message in asyncio.run(serve(response, run)):
+        assert not message.get("content")
+        assert [call["function"]["name"] for call in message["tool_calls"]] == ["read"]

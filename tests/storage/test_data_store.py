@@ -67,7 +67,7 @@ from reef.storage.data.items import (
 )
 from reef.storage.data.job_data import JOB_DATA_PREFIX
 from reef.storage.data.local_tasks import LocalTaskFileStore, files_digest
-from reef.storage.data.metadata import ListChange
+from reef.storage.data.metadata import ListChange, created_metadata, patched_metadata
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import (
     MAX_SET_ATTRIBUTES_BYTES,
@@ -2884,6 +2884,22 @@ def test_a_trajectory_that_a_verifier_wrote_is_no_scenarios_data(store):
             store.create("acme", [NewItem("coding/other", ATIF, metadata)])
 
 
+@given(st.one_of(st.lists(st.integers()), st.dictionaries(st.sampled_from(["a", "b"]), st.booleans())), st.booleans())
+@example([], False)
+def test_evaluation_reply_policy_compares_the_json_value_of_copied_metadata(legacy, policy):
+    field = "evaluation_requires_unique_reply"
+    item = evaluation_call(1, 1, 0)[1]
+    # Before the policy bit existed, metadata could use the name for any JSON value.
+    metadata = created_metadata("acme", {**item.metadata, field: legacy})
+    assert patched_metadata(metadata, {}) == metadata
+    assert patched_metadata(metadata, {"note": "ok"})[field] == legacy
+    current = {**metadata, field: policy}
+    assert patched_metadata(current, {field: policy})[field] is policy
+    for other in (not policy, int(policy), None):
+        with pytest.raises(ValueError, match="reply policy"):
+            patched_metadata(current, {field: other})
+
+
 def test_the_metadata_of_an_evaluation_call_is_checked(store):
     item = earlier_form(evaluation_call(1, 1, 0)[1])
     origin = item.metadata["origin"]
@@ -3533,7 +3549,7 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
             nodes = {index["name"] for index in tables.get_indexes("data_record_node", schema=schema)}
             assert "data_record_node_scenario_bytes" in nodes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(13,)]
+            assert versions.fetchall() == [(14,)]
         # A new use after the upgrade has its item's sequence too.
         store.create("acme", calls(3))
         assert read(store)[1] == ["coding/call-1", "coding/call-2", "coding/call-3"]
@@ -3893,10 +3909,75 @@ def test_a_hold_is_made_only_while_its_expected_set_instance_is_current(store, t
     assert store.holds.hold("acme", "coding", "benchmark", "plain", "eval").item_count == 1
 
 
+def test_ordered_request_lookup_upgrades_existing_nodes_and_preserves_parent_links(open_durable_store):
+    with closing(open_durable_store()) as store:
+        store.create("acme", calls(1, 2))
+        schema = store.nodes_table.schema
+        prefix = "" if schema is None else f"{schema}."
+        with store.transaction() as connection:
+            connection.exec_driver_sql(f"DROP INDEX {prefix}data_record_node_by_request_sequence")
+            connection.exec_driver_sql(f"DROP INDEX {prefix}data_record_node_by_reply_sequence")
+            connection.exec_driver_sql(
+                f"CREATE INDEX data_record_node_by_prefix ON {prefix}data_record_node (owner,scenario,list_sha256)"
+            )
+            connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 13")
+
+    for _ in range(2):
+        with closing(open_durable_store()) as store:
+            with store.transaction(read_only=True) as connection:
+                indexes = {
+                    index["name"]: index["column_names"]
+                    for index in sqlalchemy.inspect(connection).get_indexes("data_record_node", schema=schema)
+                }
+                assert "data_record_node_by_prefix" not in indexes
+                shared = ["owner", "scenario", "list_sha256"]
+                assert indexes["data_record_node_by_request_sequence"] == [*shared, "node_sequence"]
+                assert indexes["data_record_node_by_reply_sequence"] == [*shared, "reply_sha256", "node_sequence"]
+            assert store.record_links("acme", ["coding/call-2"])["coding/call-2"].parent == "coding/call-1"
+            assert store.read("acme", "coding/call-2").content == calls(2)[0].content
+
+
+def test_the_first_request_and_one_resent_reply_take_bounded_sqlite_work_as_retries_grow():
+    """Count SQLite VM steps, avoiding wall clock noise and covering a non-newest reply lookup."""
+    with closing(LocalTaskFileStore(None)) as files, closing(SQLiteDataStore(None, files)) as store:
+        with store.transaction(read_only=True) as connection:
+            sqlite = connection.connection.driver_connection
+
+        def retry(index):
+            record = conversation(f"try-{index}", 1, scenario="coding")
+            record.payload["response"]["choices"][0]["message"]["content"] = f"answer {index}"
+            return record_item(record)
+
+        def probes():
+            first = retry(0)
+            later = conversation("next", 3, scenario="coding")
+            later.payload["messages"][2]["content"] = "answer 1"
+            steps = 0
+
+            def count():
+                nonlocal steps
+                steps += 1
+                return 0
+
+            sqlite.set_progress_handler(count, 10)
+            try:
+                for item in (first, record_item(later)):
+                    store.item_writes.prepare_create("acme", [item], None)
+            finally:
+                sqlite.set_progress_handler(None, 0)
+            return steps
+
+        store.create("acme", [retry(1), retry(2)])
+        sparse = probes()
+        store.create("acme", [retry(index) for index in range(3, 1003)])
+        crowded = probes()
+        assert sparse > 0 and crowded <= 2 * sparse + 10
+
+
 def test_creates_written_together_find_the_parents_that_each_needs(store):
     """A create read its candidates before two calls of one request were stored; a later create read them after,
-    for a call that needs only the newest. Written in one transaction, the first create still finds the older call,
-    whose reply its call resends."""
+    for a call that continues the newest. In the same transaction the first create still finds the older call
+    whose reply it resends, and an equal request reuses the first copy."""
 
     def responses_call(record_id: str, messages: list[dict[str, object]], reply: str) -> NewItem:
         output = [{"type": "message", "role": "assistant", "content": reply}]
@@ -3915,14 +3996,18 @@ def test_creates_written_together_find_the_parents_that_each_needs(store):
     early = writes.prepare_create("acme", [responses_call("resends", resent, "last")], None)
     store.create("acme", [responses_call("older", task, "older reply")])
     store.create("acme", [responses_call("newest", task, "newest reply")])
-    late = writes.prepare_create("acme", [responses_call("repeats", task, "again")], None)
+    follows = [*task, {"type": "message", "role": "assistant", "content": "newest reply"}, *task]
+    late = writes.prepare_create(
+        "acme", [responses_call("repeats", task, "again"), responses_call("follows", follows, "last")], None
+    )
     group = ("acme", frozenset({"coding"}))
     writes.waiting[group] = [early, late]
     writes.commit_group(group)
     assert not writes.waiting
-    links = store.record_links("acme", ["coding/resends", "coding/repeats"])
+    links = store.record_links("acme", ["coding/resends", "coding/repeats", "coding/follows"])
     assert links["coding/resends"].parent == "coding/older"
-    assert links["coding/repeats"].parent == "coding/newest"
+    assert links["coding/repeats"].parent == "coding/older"
+    assert links["coding/follows"].parent == "coding/newest"
 
 
 def test_creates_written_together_do_not_read_the_other_calls_on_fresh_sqlite(tmp_path):
@@ -4142,7 +4227,7 @@ def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(
             assert [item.item_id for item in store.query(owner, ItemFilter(trajectory_set=name))] == ids
             with store.transaction(read_only=True) as connection:
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(13,)]
+                assert versions.fetchall() == [(14,)]
 
     check()
 
@@ -4158,7 +4243,7 @@ def test_a_store_makes_the_table_of_the_segment_reclaims_in_a_database_that_lack
     with closing(open_durable_store()) as store, store.transaction(read_only=True) as connection:
         assert sqlalchemy.inspect(connection).has_table("data_segment_reclaim", schema=schema)
         versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-        assert versions.fetchall() == [(13,)]
+        assert versions.fetchall() == [(14,)]
 
 
 def test_a_store_upgrades_data_set_to_revision_1_from_version_11(open_durable_store):
@@ -4188,7 +4273,7 @@ def test_a_store_upgrades_data_set_to_revision_1_from_version_11(open_durable_st
                 assert {"legacy-a": legacy_a.instance_id, "legacy-b": legacy_b.instance_id} == first_ids
             with store.transaction(read_only=True) as connection:
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(13,)]
+                assert versions.fetchall() == [(14,)]
     with closing(open_durable_store()) as store:
         updated = store.stored_sets.update(
             "acme",
@@ -4600,7 +4685,7 @@ def test_a_store_upgrades_data_preconditions_from_version_12(open_durable_store,
             assert store.deleted_items.read("acme", ["gone"])[0].item.metadata_revision == 1
             with store.transaction(read_only=True) as connection:
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(13,)]
+                assert versions.fetchall() == [(14,)]
     with closing(open_durable_store()) as store:
         assert store.holds.release(
             "acme", "coding", "benchmark", "math", "train", expected_generation=first_generations["train"]
@@ -4676,9 +4761,9 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
                 assert ("data_item_by_item_id" in indexes) == (connection.dialect.name == "postgresql")
                 assert "data_item_task_by_sequence" not in indexes
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(13,)]
+                assert versions.fetchall() == [(14,)]
     with closing(open_durable_store()) as store, store.transaction() as connection:
-        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 14")
+        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 15")
     with pytest.raises(ReefError, match="a later Reef wrote them"):
         open_durable_store()
 
@@ -4710,7 +4795,7 @@ def test_a_store_drops_the_tables_of_the_task_digest_move(open_durable_store):
             indexes = {index["name"] for index in tables.get_indexes("data_item", schema=schema)}
             assert "data_item_task_by_sequence" not in indexes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(13,)]
+            assert versions.fetchall() == [(14,)]
 
 
 def test_a_store_upgrades_the_older_names_of_version_9_to_the_current_ones(open_durable_store):
@@ -4751,7 +4836,7 @@ def test_a_store_upgrades_the_older_names_of_version_9_to_the_current_ones(open_
             assert store.delete("acme", "gone")
             with store.transaction(read_only=True) as connection:
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(13,)]
+                assert versions.fetchall() == [(14,)]
             sets = {found.name: found for found in store.stored_sets.read("acme", "trajectory_set")}
             assert sets.keys() == {"samples:math", "samples:code", "samples:eval"}
             assert sets["samples:eval"].source_key == "samples:eval"

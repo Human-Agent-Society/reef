@@ -398,10 +398,11 @@ def best_parent(
     key: CallKey, candidates: Iterable[ParentCandidate], declared: str | None = None
 ) -> ParentCandidate | None:
     """The parent of the call of ``key`` among ``candidates``: the candidate whose ``record_id`` is ``declared``, the
-    call that the client named (``declared_parent``); else the longest prefix; among one length, a call whose reply
-    the request resends; then the newest. ``None`` when there is no candidate. A declared call that is no candidate
-    is not the parent. A scoped request without a session or a valid declaration instead requires a unique
-    longest request followed by its recorded reply."""
+    call that the client named (``declared_parent``); else the longest prefix. Equal requests reuse their oldest
+    node. Among proper prefixes of one length, prefer a reply the request resends and then the newest.
+    ``None`` when there is no candidate. A declared call that is no candidate is not the parent. A scoped request
+    without a session or a valid declaration instead requires a unique longest request followed by its recorded
+    reply."""
     found = list(candidates)
     if not found:
         return None
@@ -424,6 +425,12 @@ def best_parent(
     # Only the longest prefix can win, so only its candidates need the hash of the span that follows it, once per
     # reply length.
     longest = max(candidate.entry_count for candidate in found)
+    if longest == key.entry_count:
+        # A retry adds no messages. Reuse the first copy instead of making the path grow with every retry.
+        return min(
+            (candidate for candidate in found if candidate.entry_count == longest),
+            key=lambda candidate: candidate.sequence,
+        )
     resent: dict[int, str | None] = {}
 
     def continues(candidate: ParentCandidate) -> bool:
@@ -474,7 +481,7 @@ class RecordLink:
 
     Purpose: ``DataStore.record_links`` returns it, and ``TrajectoryIndex.add`` takes it for a call whose store linked
     it. A reader of record items forms each trajectory from the links:
-    an end is a call that no stored call names as ``parent``, and its calls are
+    an end is a call that no later call continued or retried (``TrajectoryIndex.is_end``), and its calls are
     ``reef.core.trajectory.index.trajectory_calls`` of the path of ``(item ID, entry_count)`` from the root to it.
     """
 
@@ -493,7 +500,9 @@ class IndexedCall:
     """One call of a ``TrajectoryIndex``: its arrival order, parent, entry count, list hash and reply, whether a later
     call continued it (a child with more entries), whether a later call retried it (a child with as many), and the
     first child that did either (``next_call``). ``child_count``, zero or more, is the number of calls that the index
-    holds with this call as their parent."""
+    holds with this call as their parent. A retry names its first equal ancestor in ``retry_root``. That ancestor
+    tracks the most recent copy in ``last_retry``, even if a declaration or a legacy link names an intermediate copy.
+    """
 
     sequence: int
     parent: str | None
@@ -505,6 +514,8 @@ class IndexedCall:
     retried: bool = False
     next_call: str | None = None
     child_count: int = 0
+    last_retry: str | None = None
+    retry_root: str | None = None
 
     def __post_init__(self) -> None:
         if self.child_count < 0:
@@ -555,45 +566,66 @@ class TrajectoryIndex:
             return
         if link is not None:
             parent = link.parent if link.parent in self.calls else None
-            self.link_child(parent, record_id, link.entry_count)
-            self.calls[record_id] = IndexedCall(self.next_sequence, parent, link.entry_count, "", 0, None)
+            root = self.link_child(parent, record_id, link.entry_count)
+            self.calls[record_id] = IndexedCall(
+                self.next_sequence, parent, link.entry_count, "", 0, None, retry_root=root
+            )
             self.next_sequence += 1
             return
         key = call_key(record.payload, values)
         if key is None:
             self.keyless.add(record_id)
             return
-        candidates = [
-            (
-                candidate_id,
-                ParentCandidate(call.sequence, call.entry_count, call.reply_count, call.reply_sha256, candidate_id),
+        copies = self.by_list.get(key.list_sha256) if key.entry_count else None
+        if copies and not named_parent and not key.require_unique_reply:
+            # The first copy wins regardless of the number of matching shorter prefixes.
+            parent = copies[0]
+        else:
+            chosen = best_parent(
+                key,
+                (
+                    ParentCandidate(call.sequence, call.entry_count, call.reply_count, call.reply_sha256, candidate_id)
+                    for prefix in key.prefix_sha256
+                    for candidate_id in self.by_list.get(prefix, ())
+                    for call in (self.calls[candidate_id],)
+                ),
+                named_parent,
             )
-            for prefix in key.prefix_sha256
-            for candidate_id in self.by_list.get(prefix, ())
-            for call in (self.calls[candidate_id],)
-        ]
-        chosen = best_parent(key, (candidate for _, candidate in candidates), named_parent)
-        parent = next((candidate_id for candidate_id, candidate in candidates if candidate is chosen), None)
-        self.link_child(parent, record_id, key.entry_count)
+            parent = chosen.record_id if chosen is not None else None
+        root = self.link_child(parent, record_id, key.entry_count)
         self.calls[record_id] = IndexedCall(
-            self.next_sequence, parent, key.entry_count, key.list_sha256, key.reply_count, key.reply_sha256
+            self.next_sequence,
+            parent,
+            key.entry_count,
+            key.list_sha256,
+            key.reply_count,
+            key.reply_sha256,
+            retry_root=root,
         )
         self.next_sequence += 1
         self.by_list.setdefault(key.list_sha256, []).append(record_id)
 
-    def link_child(self, parent: str | None, record_id: str, entry_count: int) -> None:
-        """Mark ``parent`` continued by the call ``record_id`` of ``entry_count`` entries, or retried when the call has
-        no more entries than it, and keep the first such child as its ``next_call``. No parent changes nothing."""
+    def link_child(self, parent: str | None, record_id: str, entry_count: int) -> str | None:
+        """Count the actual child link and mark the previous attempt replaced. Return the retry root, if any."""
         if parent is None:
-            return
+            return None
         call = self.calls[parent]
         call.child_count += 1
+        root = None
         if call.entry_count < entry_count:
             call.continued = True
         else:
+            # A declared parent or a legacy link can point at any earlier copy. Keep the
+            # chronological predecessor at the common root without walking that parent chain.
+            root = call.retry_root or parent
+            first = self.calls[root]
+            previous = first.last_retry
+            first.last_retry = record_id
+            call = self.calls[previous] if previous is not None else first
             call.retried = True
         if call.next_call is None:
             call.next_call = record_id
+        return root
 
     def path(self, record_id: str) -> tuple[str, ...]:
         """The IDs of the calls from the root to ``record_id``, retried calls included; ``(record_id,)`` for a record
@@ -656,7 +688,11 @@ class TrajectoryIndex:
         for record_id in ends:
             call = self.calls.pop(record_id)
             if call.parent is not None:
-                self.calls[call.parent].child_count -= 1
+                parent = self.calls[call.parent]
+                parent.child_count -= 1
+                # An ID can be reused after purge, including for an unrelated request.
+                if call.retry_root is not None and self.calls[call.retry_root].last_retry == record_id:
+                    self.calls[call.retry_root].last_retry = None
             # A call added with its link has no list hash (``add``).
             if call.list_sha256:
                 same_list = self.by_list[call.list_sha256]

@@ -332,12 +332,12 @@ def test_both_rollout_settings_agree_at_the_failure_fraction_boundaries() -> Non
     values = [math.nextafter(edge, direction) for edge in (0.0, 1.0) for direction in (-math.inf, math.inf)]
     values.extend(index / 32 for index in range(-1, 34))
     for fraction in [None, *values, 0, 1, math.nan, math.inf, 10**400, True, False, "0.5"]:
-        for settings, extra in ((HarborSettings, {}), (RolloutSettings, {"rollouts_per_task": 2})):
+        for settings_cls, extra in ((HarborSettings, {}), (RolloutSettings, {"rollouts_per_task": 2})):
             if fraction is None or (isinstance(fraction, float) and 0 < fraction < 1):
-                assert settings(**extra, max_failed_fraction=fraction).max_failed_fraction == fraction
+                assert settings_cls(**extra, max_failed_fraction=fraction).max_failed_fraction == fraction
             else:
                 with pytest.raises(ValueError, match="max_failed_fraction must be a number between 0 and 1"):
-                    settings(**extra, max_failed_fraction=fraction)
+                    settings_cls(**extra, max_failed_fraction=fraction)
 
 
 @pytest.mark.property

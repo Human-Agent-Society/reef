@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Sequence
-from contextlib import suppress
+from collections.abc import Callable, Sequence
 from dataclasses import replace
+from functools import partial
 from time import monotonic
 from typing import Any
 
@@ -21,6 +21,7 @@ from reef.execution.executor.base import (
 )
 from reef.execution.executor.failure import ExecutorFailedError, ExecutorFailure, ExecutorFailureListener, FailureState
 from reef.execution.executor.ray_runtime import RayRuntimeLease, acquire_ray_runtime
+from reef.execution.lifecycle import release_after_failure
 
 #: How often a waiting future re-checks the executor for a terminal failure.
 FAILURE_POLL_S = 0.1
@@ -160,12 +161,11 @@ class RayExecutor(SubmittingExecutor):
                     cancellation=cancellation,
                 ).result()
             self._start_monitor()
-        except BaseException:
-            for worker in workers:
-                with suppress(Exception):
-                    ray.kill(worker, no_restart=True)
+        except BaseException as failure:
+            actions: list[Callable[[], object]] = [partial(ray.kill, worker, no_restart=True) for worker in workers]
             if self._runtime_lease is not None:
-                self._runtime_lease.close()
+                actions.append(self._runtime_lease.close)
+            release_after_failure(failure, *actions)
             raise
 
     @classmethod

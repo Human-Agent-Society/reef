@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.control.evaluation_trajectories import (
@@ -299,7 +299,8 @@ def test_a_call_after_a_failed_call_follows_the_retry_that_came_between_them() -
         (retried, [[2, 3]], True),
         (late, [[1, 2]], True),
         (named_short, [[0, 1, 3]], True),
-        (named_failed, [[0, 3]], True),
+        # Both successful retries have the failed call's exact request. Their links alone prove this.
+        (named_failed, [[0, 3]], False),
         (apart, [[0, 3], [2]], False),
     ):
         stored = store_calls(calls)
@@ -526,3 +527,68 @@ def test_streaming_releases_finished_conversations_and_preserves_shared_branches
         assert doc["extra"]["reef"]["evaluation"]["conversation"] == ordinal
         assert doc["extra"]["reef"]["reward"] == 0.5
     assert counted.most <= 4
+
+
+@pytest.mark.unit
+@settings(deadline=None)
+@given(st.booleans(), st.integers(min_value=2, max_value=5))
+@example(False, 2)
+def test_retries_declaring_a_failed_parent_obey_the_scoped_reply_policy(has_session, copies):
+    question = [{"role": "user", "content": "question"}]
+    first_id = evaluation_call_id("e1", 2, 0, 1, 0, "agent")
+    metadata = {"tags": {"trajectory-scope": "worker"}}
+    if has_session:
+        metadata["session_key_sha256"] = "s"
+    calls = []
+    for index in range(copies + 1):
+        call = chat_call(1, index, question, str(index), status=200 if index else 502)
+        tags = {**metadata, "parent": first_id} if index else metadata
+        calls.append(replace(call, request={**call.request, "metadata": tags}))
+
+    expected = {1: [[copies]] if has_session else [[i] for i in range(1, copies + 1)]}
+    stored = store_calls(calls)
+    try:
+        assert conversation_positions("s", "e1", calls) == expected
+        assert conversation_positions("s", "e1", stored) == expected
+        assert (stored.data.reads == 0) == has_session
+        old = replace(
+            stored,
+            items=tuple(
+                replace(
+                    item, metadata={k: v for k, v in item.metadata.items() if k != "evaluation_requires_unique_reply"}
+                )
+                for item in stored.items
+            ),
+        )
+        assert conversation_positions("s", "e1", old) == expected
+        assert stored.data.reads > 0
+    finally:
+        stored.data.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("old,new", [([], [1]), (False, 0), (True, 1), ({"x": False}, {"x": 0})])
+def test_evaluation_policy_survives_metadata_copies(old, new):
+    from reef.storage.data.metadata import patched_metadata
+
+    key = "evaluation_requires_unique_reply"
+    item = {"kind": "record", "origin": {"scenario": "s"}, "scenarios": {}, "evaluation_id": "e", key: old}
+    for patch in ({}, {key: old}, {"score": 1}):
+        assert patched_metadata(item, patch)[key] == old
+    with pytest.raises(ValueError, match="reply policy"):
+        patched_metadata(item, {key: new})
+
+
+@pytest.mark.unit
+@given(st.booleans(), st.lists(st.booleans(), min_size=1, max_size=6))
+def test_evaluation_policy_distinguishes_nested_boolean_and_integer_leaves(flag, containers):
+    from reef.storage.data.metadata import patched_metadata
+
+    old, new = flag, int(flag)
+    for mapping in containers:
+        old, new = ({"value": old}, {"value": new}) if mapping else ([old], [new])
+    key = "evaluation_requires_unique_reply"
+    item = {"kind": "record", "origin": {"scenario": "s"}, "scenarios": {}, "evaluation_id": "e", key: old}
+    assert patched_metadata(item, {key: old})[key] == old
+    with pytest.raises(ValueError, match="reply policy"):
+        patched_metadata(item, {key: new})

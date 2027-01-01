@@ -8,18 +8,45 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 
-@pytest.fixture
-def policy(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / ".github/scripts"))
-    return importlib.import_module("check_code_conventions")
+@pytest.fixture(scope="module")
+def policy() -> ModuleType:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(Path(__file__).resolve().parents[2] / ".github/scripts"))
+        return importlib.import_module("check_code_conventions")
 
 
 @pytest.mark.property
 @pytest.mark.parametrize(
     ("source", "rule"),
     [
+        ("with suppress(Exception): pass", "broad-except"),
+        (
+            "from contextlib import suppress as ignore\ndef run(*, value=ignore(Exception), **ignore): pass",
+            "broad-except",
+        ),
+        (
+            'class Holder:\n    "A holder."\n    from contextlib import suppress as ignore\n    def run(self, value=ignore(Exception)): pass',
+            "broad-except",
+        ),
+        ("from contextlib import suppress as ignore\nignore: object\nwith ignore(Exception): pass", "broad-except"),
+        ("from contextlib import suppress as ignore\nignore = ignore(Exception)", "broad-except"),
+        ("from contextlib import suppress as ignore\nfor ignore in [ignore(Exception)]: pass", "broad-except"),
+        ("from contextlib import suppress as ignore\nif (ignore := ignore(Exception)): pass", "broad-except"),
+        ("from contextlib import suppress as ignore\ndef ignore(x=ignore(Exception)): pass", "broad-except"),
+        ("from contextlib import suppress as ignore\nignore(Exception).value: object", "broad-except"),
+        ("from contextlib import suppress as ignore\nholder[ignore(Exception)]: object", "broad-except"),
+        ("with contextlib.suppress(OSError, BaseException): pass", "broad-except"),
+        ("with contextlib.suppress(*(OSError, Exception)): pass", "broad-except"),
+        ("from contextlib import suppress as f\ndef run(f=f(Exception)): pass", "broad-except"),
+        ("with suppress(*[OSError, *(BaseException,)]): pass", "broad-except"),
+        ("def run():\n    from contextlib import suppress as ignore\n    ignore(*[Exception])", "broad-except"),
+        ("import contextlib as ctx\ndef run():\n    ctx.suppress(*(BaseException,))", "broad-except"),
+        ("from contextlib import suppress as ignore\nwith ignore(Exception): pass", "broad-except"),
+        ("import contextlib as ctx\nwith ctx.suppress(Exception): pass", "broad-except"),
         ("_limit = 1", "underscore-name"),
         ("def _load(): ...", "underscore-name"),
         ("class _Store:\n    '''A store.'''", "underscore-name"),
@@ -71,6 +98,19 @@ def test_a_break_of_a_convention_is_found(policy: ModuleType, source: str, rule:
         "try:\n    run()\nexcept Exception as error:\n    if error.args:\n        raise\n    else:\n        raise RunError",
         "def investigate(): ...\ndelegate = aggregate = navigates = 1",
         "message = '# noqa'",
+        "with suppress(OSError, ValueError): pass",
+        "with suppress(*[OSError, ValueError]): pass",
+        "from contextlib import suppress as ignore\ndef run():\n    ignore: object\n    ignore(Exception)",
+        "from contextlib import suppress as ignore\ndef later(): ignore(Exception)\nignore = None",
+        "from contextlib import suppress as ignore\n[ignore(Exception) for ignore in callbacks]",
+        (
+            "def cleanup():\n    from contextlib import suppress as ignore\n    with ignore(OSError): pass\n"
+            "def report(ignore):\n    ignore(Exception)"
+        ),
+        "from contextlib import suppress as ignore\ndef report(ignore):\n    ignore(Exception)",
+        "import contextlib as ctx\ndef report(ctx):\n    ctx.suppress(Exception)",
+        "from contextlib import suppress as ignore\ndef report():\n    ignore = callback\n    ignore(Exception)",
+        "def cleanup():\n    import contextlib as ctx\ndef report():\n    ctx.suppress(Exception)",
         "gate_proj = 1",
     ],
 )
@@ -124,3 +164,77 @@ def test_a_missing_baseline_fails(policy: ModuleType, monkeypatch: pytest.Monkey
     monkeypatch.setattr(policy, "BASELINE", policy.ROOT / "no-baseline.txt")
     monkeypatch.setattr("sys.argv", ["check_code_conventions.py"])
     assert policy.main() == 1
+
+
+@pytest.mark.unit
+@given(
+    alias=st.sampled_from(["ignore", "skip", "handle"]),
+    error=st.sampled_from(["Exception", "BaseException", "OSError"]),
+    expression=st.sampled_from(
+        [
+            "def run(*, value={call}, **{alias}): pass",
+            "def {alias}(value={call}): pass",
+            "{alias}: object\n{call}",
+            "{alias} = {call}",
+            "if ({alias} := {call}): pass",
+            "for {alias} in [{call}]: pass",
+        ]
+    ),
+)
+def test_suppression_uses_the_alias_before_a_signature_or_target_binds_it(policy, alias, error, expression):
+    call = f"{alias}({error})"
+    source = f"from contextlib import suppress as {alias}\n" + expression.format(call=call, alias=alias)
+    findings = policy.inspect_source(source, "reef/example.py")
+    expected = [] if error == "OSError" else [call]
+    assert [finding.subject for finding in findings if finding.rule == "broad-except"] == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "body",
+    [
+        "items = [ignore(Exception) for item in (1,)]\nignore = None",
+        "for ignore in callbacks: pass\nignore(Exception)",
+        "class Holder:\n    value = ignore(Exception)\nignore = None",
+        "def run():\n    from contextlib import suppress as ignore\n    ignore: object\n    ignore(Exception)",
+        "if enabled:\n    ignore = print\nelse:\n    ignore(Exception)",
+        "ignore(Exception) if enabled else (ignore := print)",
+        "(ignore := print) if enabled else ignore(Exception)",
+    ],
+)
+def test_eager_suppressions_see_the_binding_at_the_call(policy, body):
+    source = "from contextlib import suppress as ignore\n" + body
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [finding.subject for finding in findings if finding.rule == "broad-except"] == ["ignore(Exception)"]
+
+
+@pytest.mark.unit
+@given(left=st.booleans(), right=st.booleans(), broad=st.sampled_from(["Exception", "BaseException"]))
+def test_branch_aliases_are_independent_until_the_branches_join(policy, left, right, broad):
+    call = f"ignore({broad})"
+    source = (
+        "def run(enabled):\n"
+        "    from contextlib import suppress as ignore\n"
+        "    if enabled:\n"
+        f"        {'ignore = print' if left else call}\n"
+        "    else:\n"
+        f"        {'ignore = print' if right else call}\n"
+        f"    {call}\n"
+    )
+    findings = policy.inspect_source(source, "reef/example.py")
+    expected = [line for line, rebound in [(4, left), (6, right), (7, left and right)] if not rebound]
+    assert [finding.line for finding in findings if finding.rule == "broad-except"] == expected
+
+
+@pytest.mark.unit
+@given(
+    alias=st.sampled_from(["ignore", "quiet", "handle"]),
+    target=st.sampled_from(["{call}.value", "items[{call}]"]),
+    error=st.sampled_from(["Exception", "BaseException", "KeyError"]),
+)
+def test_bare_annotation_evaluates_the_attribute_or_subscript_target(policy, alias, target, error):
+    call = f"{alias}({error})"
+    source = f"from contextlib import suppress as {alias}\n{target.format(call=call)}: object"
+    findings = policy.inspect_source(source, "reef/example.py")
+    expected = [] if error == "KeyError" else [call]
+    assert [finding.subject for finding in findings if finding.rule == "broad-except"] == expected
