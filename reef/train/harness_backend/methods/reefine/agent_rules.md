@@ -25,7 +25,7 @@ a repeatable prompt and an extension only when the request needs behavior a prom
 
 The parent directory is the step's workspace:
 
-- `../output/requires.json`: what the change needs from the user's machine (see below). A JSON array.
+- `../output/requires.json`: what the change needs from the user's machine (see below). A JSON array of at most eight items.
 - `../output/design.md`: your design, a few sentences (see below). Write it before the files.
 - `../output/progress.md`: short working notes restored into context after compaction. Use `harness_progress` to
   record confirmed API behavior and source locations, implementation status, and the next unresolved question.

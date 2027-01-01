@@ -33,7 +33,7 @@ from reef.core.requirements import required_by
 from reef.core.training_request import TrainingRequest
 from reef.core.work.harness import HarnessImportAnswer
 from reef.core.work.training_requests import request_of
-from reef.harness.sync import import_files, layer_install, merge_trees
+from reef.harness.sync import import_files, layer_install, merge_rendered
 from reef.harness.tree.checks import clip_record_value
 from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.validate import validate_tree
@@ -128,7 +128,7 @@ def harness_import(
     roots to its text. ``base_artifact_id`` identifies the installed artifact; when it is None, the call raises
     ``ValueError`` after it found the scenario and its harness component. The files become the tree that
     ``reef.harness.sync.import_files`` reads against the base, and
-    ``merge_trees`` puts the client's changes on the tree of the active
+    ``merge_rendered`` puts the client's changes on the tree of the active
     artifact, not on the training start: a kept
     tree that the activation rule held stays inactive, so a sync never
     serves it. A file that the active tree
@@ -162,7 +162,7 @@ def harness_import(
             base_manifest = harness_manifest_for_artifact(scenario, base_artifact, source=True)
             base_tree = HarnessTree(base_manifest["files"])
         imported = import_files(files, base_tree, descriptor)
-        merge = merge_trees(base_tree, active, imported.tree, descriptor.layout)
+        merge = merge_rendered(base_tree, active, imported.tree, descriptor)
         if merge.tree is None:
             located = [(path, descriptor.layout.locate(path)) for path in merge.conflicts]
             # The person knows each file at its render path, such as plugin/rules.md for rules.md.

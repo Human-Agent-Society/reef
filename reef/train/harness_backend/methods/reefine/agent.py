@@ -80,6 +80,8 @@ AGENT_TOOLS_PATH = "extensions/reef-agent-tools.ts"
 #: How much of a trial the agent reads back: enough to see what happened, never a whole transcript.
 MAX_TRIAL_TEXT = 4000
 MAX_TRIAL_CALLS = 30
+#: Leave room below the Linux limit on a single command argument, measured in bytes.
+MAX_AGENT_PROMPT_BYTES = 64 * 1024
 MAX_STDERR_CHARS = 2000
 
 #: In the job's ``output/``: what the agent writes beside the tree, and what the run keeps of it.
@@ -635,6 +637,12 @@ def answer_with_agent(
             machine=client_text(request),
             failures=failures_section(workspace.traces()),
         )
+        if len(agent_prompt.encode("utf-8")) > MAX_AGENT_PROMPT_BYTES or "\0" in agent_prompt:
+            # Keep the exact fenced request and traces available through the same path as the API reference.
+            reference.with_name("request.md").write_text(agent_prompt, encoding="utf-8")
+            agent_prompt = (
+                "Read the full request in ../scratch/reference/request.md and carry it out under your rules."
+            )
         env = {"REEF_AGENT_URL": gateway.base_url, **trial_env(gateway.base_url)}
         limit = agent.execution.timeout_s
         run.session = agent.execution.executor.open_session(forward_ports=(gateway.port,), timeout_s=limit)

@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from hypothesis import given
+from hypothesis import strategies as st
 from tests.support.trajectories import recorded_trajectory
 from tests.train.harness_backend.methods.reefine.support import (
     DESIGN,
@@ -38,6 +40,7 @@ from reef.core.training_request import TrainingRequest
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBindings
 from reef.protocol.training.job_data import JobData
+from reef.protocol.training.requirements import MAX_REQUIRES, parse_requires
 from reef.train.harness_backend.methods.reefine import answer as reefine_answer
 from reef.train.harness_backend.methods.reefine import answer_formatting as reefine_formatting
 from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
@@ -322,3 +325,12 @@ def test_an_automatic_step_without_traces_or_a_usable_skill_changes_nothing(tmp_
         reefine_answer.learn_from_failures(TREE, traces, Model(failure=OSError("connection refused")), PI_LAYOUT)
         is None
     )
+
+
+@given(st.lists(st.booleans(), min_size=9, max_size=40))
+def test_screened_requires_obey_the_output_contract(valid: list[bool]) -> None:
+    items = [{"name": f"tool{i}", "kind": "binary"} if ok else {} for i, ok in enumerate(valid)]
+    kept, refused = reefine_formatting.screened_requires(items)
+    assert parse_requires(kept) == [item for item in items if item][:MAX_REQUIRES]
+    assert len(refused) + len(kept) == len(items)
+    assert all(row["reason"] for row in refused)

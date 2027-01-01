@@ -275,6 +275,8 @@ def run_process(
         )
     except FileNotFoundError as exc:
         raise ProgramLaunchError(f"harness binary {popen_argv[0]!r} not found") from exc
+    except OSError as exc:
+        raise ProgramLaunchError(f"could not run harness binary {popen_argv[0]!r}: {exc}") from exc
     except ProcessScopeClosedError as exc:
         raise ProgramLaunchError("the execution environment was stopped") from exc
     finally:

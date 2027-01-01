@@ -24,9 +24,10 @@ def skill_frontmatter(path: str, text: str) -> dict[str, str]:
 def with_skill_frontmatter(path: str, text: str) -> str:
     """``text`` with the :func:`skill_frontmatter` header written as YAML between two ``---`` lines in front of it.
 
-    Text that already starts with a ``---`` line is returned unchanged.
+    After removing a UTF-8 byte order mark, keep any existing header and its line endings.
     """
-    if text.startswith("---\n"):
+    text = text.removeprefix("\ufeff")
+    if text.startswith(("---\n", "---\r\n")):
         return text
     header = yaml.dump(skill_frontmatter(path, text), sort_keys=False, default_flow_style=False, allow_unicode=True)
     return "---\n" + header + "---\n" + text

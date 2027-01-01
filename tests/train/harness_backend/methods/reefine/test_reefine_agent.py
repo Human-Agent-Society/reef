@@ -949,3 +949,20 @@ def test_node_helper_skips_when_node_cannot_load_typescript(
         monkeypatch.setattr(shutil, "which", lambda name: str(fake_node) if name == "node" else None)
         with pytest.raises(pytest.skip.Exception, match=r"Node\.js 22\.18\.0"):
             run_agent_tools_script(tmp_path, "http://127.0.0.1:9", "console.log('{}')")
+
+
+def test_a_long_trace_reaches_the_agent_without_using_a_long_argument(tmp_path, upstream, monkeypatch) -> None:
+    workspace, services = agent_step(tmp_path, served_of(upstream))
+    trace = "回" * 50000
+    monkeypatch.setattr(reefine_agent, "failures_section", lambda traces: trace)
+    binary = fake_pi(tmp_path, "idle")
+    binary.write_text(
+        binary.read_text().replace(
+            'if mode == "sleep":',
+            'assert "../scratch/reference/request.md" in sys.argv[-1]\n'
+            '    assert "回" * 50000 in pathlib.Path("../scratch/reference/request.md").read_text()\n'
+            '    if mode == "sleep":',
+        )
+    )
+    answer = answer_with_agent(workspace, services, TREE, ASK, agent_of(binary))
+    assert answer.notes["agent"]["exit_code"] == 0
