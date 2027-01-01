@@ -297,13 +297,18 @@ def test_the_precondition_covers_every_collection_member_before_sampling(tasks):
     assert inputs_digest(tasks, EvaluationCollection("c", "benchmark", (right, left))) != expected
     assert inputs_digest(tasks, EvaluationCollection("c", "benchmark", (left, ("b", names)))) != expected
     admission = SimpleNamespace(held_collection=lambda *args: group)
-    settings = SimpleNamespace(benchmark=None, collection="c", sampled_task_names=lambda eligible, _: eligible[:1])
-    selected, _ = EvaluationAdmission.evaluated_tasks(admission, "s", (), settings, tasks, expected)
+    settings = SimpleNamespace(
+        benchmark=None,
+        collection="c",
+        expected_inputs_digest=expected,
+        sampled_task_names=lambda eligible, _: eligible[:1],
+    )
+    selected, _ = EvaluationAdmission.evaluated_tasks(admission, "s", (), settings, tasks)
     assert selected == names[:1]
     for name in tasks:
         changed = {**tasks, name: tasks[name] + "00"}
         with pytest.raises(RequestStatusError) as raised:
-            EvaluationAdmission.evaluated_tasks(admission, "s", (), settings, changed, expected)
+            EvaluationAdmission.evaluated_tasks(admission, "s", (), settings, changed)
         assert (raised.value.status, raised.value.code, raised.value.retryable) == (
             409,
             "evaluation_inputs_changed",
@@ -374,11 +379,24 @@ def test_a_disappearing_task_conflicts_only_when_the_caller_supplied_a_digest(na
     expected = inputs_digest({name: "abc"}, None)
     args = (SimpleNamespace(), "s", requested, settings, {})
     with pytest.raises(RequestStatusError) as raised:
-        EvaluationAdmission.evaluated_tasks(*args, expected)
+        settings.expected_inputs_digest = expected
+        EvaluationAdmission.evaluated_tasks(*args)
     assert (raised.value.status, raised.value.code, raised.value.retryable) == (
         409,
         "evaluation_inputs_changed",
         False,
     )
+    settings.expected_inputs_digest = None
     with pytest.raises(ValueError, match="holds no task"):
         EvaluationAdmission.evaluated_tasks(*args)
+
+
+@pytest.mark.unit
+@given(st.lists(st.sampled_from(["eval", "train"]), max_size=5), st.booleans())
+def test_an_absent_sample_store_is_an_empty_eval_split(splits, available):
+    rows = [SimpleNamespace(sample_id="task", digest=str(i), split=split) for i, split in enumerate(splits)]
+    samples = SimpleNamespace(listed_imported_tasks=lambda: rows) if available else None
+    storage = SimpleNamespace(sample_store=lambda name, store: samples)
+    admission = SimpleNamespace(access=SimpleNamespace(registry=SimpleNamespace(storage=storage)))
+    result = EvaluationAdmission.eval_split(admission, SimpleNamespace(name="s", store=None))
+    assert result == ({"task": str(splits.index("eval"))} if available and "eval" in splits else {})

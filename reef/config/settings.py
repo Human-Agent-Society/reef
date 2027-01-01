@@ -499,6 +499,11 @@ class ServiceSettings:
         public_path=("evaluation", "pin_task_files"),
         help=("Use the task files selected at evaluation acceptance for all attempts of that evaluation."),
     )
+    evaluation_require_pinned_inputs: bool = config_option(
+        False,
+        public_path=("evaluation", "require_pinned_inputs"),
+        help="Pin every new evaluation, require input digests on automatic policies and refuse work without saved task versions.",
+    )
     agent_record_dir: str = config_option(
         ".reef/agent-record",
         public_path=("storage", "agent_record_dir"),
@@ -899,6 +904,7 @@ class ServiceSettings:
             evaluation_task_template_builder=self.evaluation_task_template_builder,
             evaluation_require_prepared_templates=self.evaluation_require_prepared_templates,
             evaluation_pin_task_files=self.evaluation_pin_task_files,
+            evaluation_require_pinned_inputs=self.evaluation_require_pinned_inputs,
         )
 
     @property
@@ -996,6 +1002,7 @@ class ServiceSettings:
             evaluation_task_template_builder=evl.evaluation_task_template_builder,
             evaluation_require_prepared_templates=evl.evaluation_require_prepared_templates,
             evaluation_pin_task_files=evl.evaluation_pin_task_files,
+            evaluation_require_pinned_inputs=evl.evaluation_require_pinned_inputs,
             agent_record_dir=stg.agent_record_dir,
             record_backend=stg.record_backend,
             data_store=stg.data_store,

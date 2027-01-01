@@ -200,6 +200,7 @@ class EvaluationAdmission:
         serving_status: ServingStatus,
         requires_prepared_templates: bool,
         pin_task_files: bool,
+        require_pinned_inputs: bool = False,
     ) -> None:
         self.candidates = candidates
         self.access = results.access
@@ -212,7 +213,33 @@ class EvaluationAdmission:
         self.served_models = served_models
         self.serving_status = serving_status
         self.requires_prepared_templates = requires_prepared_templates
-        self.pin_task_files = pin_task_files
+        self.pin_task_files = pin_task_files or require_pinned_inputs
+        self.require_pinned_inputs = require_pinned_inputs
+
+    def pins(self, settings: ArtifactEvaluationSettings) -> bool:
+        """Keep the task owner fixed through admission whenever the request stores file digests."""
+        return self.pin_task_files or settings.benchmark is not None or settings.expected_inputs_digest is not None
+
+    def check_policy_inputs(self, settings: ArtifactEvaluationSettings) -> None:
+        """Check new settings and previously saved policies, including outstanding journal entries."""
+        if self.require_pinned_inputs and settings.expected_inputs_digest is None:
+            raise RequestStatusError(
+                "Save the automatic evaluation policy again with expected_inputs_digest.",
+                code="evaluation_inputs_required",
+                status=409,
+                retryable=False,
+            )
+
+    def eval_split(self, current: Scenario) -> dict[str, str]:
+        """Read the eligible files once under the scenario lock. The first use of a task determines its position."""
+        samples = self.access.registry.storage.sample_store(current.name, current.store)
+        if samples is None:
+            return {}
+        held: dict[str, str] = {}
+        for listed in samples.listed_imported_tasks():
+            if listed.split == "eval":
+                held.setdefault(listed.sample_id, listed.digest)
+        return held
 
     def checked(
         self,
@@ -506,7 +533,6 @@ class EvaluationAdmission:
         start: tuple[str, str] | None = None,
         override: Mapping[str, JsonValue] | None = None,
         labels: Mapping[str, str] | None = None,
-        expected_inputs_digest: str | None = None,
     ) -> StoredEvaluation:
         """Check and store the evaluation of ``artifact_id`` with ``settings``, started by ``recipe_call`` or not
         (None), and add its rollouts to the queue. When ``artifact_id`` is None, the evaluation runs the harness of
@@ -518,11 +544,13 @@ class EvaluationAdmission:
         rollouts. On e2b, the template worker gets the owner that the scenario's record stores. ``labels`` go to the
         store as they are (``EvaluationStore.create``).
         """
+        if state == "queued":
+            self.check_policy_inputs(settings)
         # The tasks that the evaluation can run: those of the named benchmark, else those of the eval split.
         try:
             held = {} if settings.benchmark is None else self.benchmark_digests(scenario, settings.benchmark)
         except MissingEvaluationTasksError as exc:
-            if expected_inputs_digest is not None:
+            if settings.expected_inputs_digest is not None:
                 raise inputs_changed(scenario) from exc
             raise
         pending_materialization: (
@@ -553,17 +581,9 @@ class EvaluationAdmission:
                 served_artifact_id = checked.served.artifact_id
             request = checked.request
             owner = self.candidates.task_owner(scenario) if request.sandbox == "e2b" else None
-            samples = (
-                None
-                if settings.benchmark is not None
-                else self.access.registry.storage.sample_store(scenario, current.store)
-            )
-            # The listing reads no task files: the eval split can hold many more tasks than the evaluation runs.
-            # A scenario can use a task more than once (RFC #1420): an evaluation runs it once.
-            for listed in () if samples is None else samples.listed_imported_tasks():
-                if listed.split == "eval":
-                    held.setdefault(listed.sample_id, listed.digest)
-        names, collection = self.evaluated_tasks(scenario, request.task_names, settings, held, expected_inputs_digest)
+            if settings.benchmark is None:
+                held = self.eval_split(current)
+        names, collection = self.evaluated_tasks(scenario, request.task_names, settings, held)
         if pending_materialization is not None:
             checked = self.materialize_checked(checked, *pending_materialization)
             request = checked.request
@@ -599,11 +619,7 @@ class EvaluationAdmission:
             request,
             task_names=names,
             collection=collection,
-            task_digests=(
-                tuple(held[name] for name in names)
-                if self.pin_task_files or settings.benchmark is not None or expected_inputs_digest is not None
-                else None
-            ),
+            task_digests=(tuple(held[name] for name in names) if self.pins(settings) else None),
         )
 
         def build_rollout(index: int, name: str, repeat: int) -> EvaluationRollout:
@@ -679,7 +695,6 @@ class EvaluationAdmission:
         requested: tuple[str, ...],
         settings: ArtifactEvaluationSettings,
         held: Mapping[str, str],
-        expected_inputs_digest: str | None = None,
     ) -> tuple[tuple[str, ...], EvaluationCollection | None]:
         """The names of the tasks that an evaluation of ``scenario`` runs, in run order, and its collection.
 
@@ -691,6 +706,7 @@ class EvaluationAdmission:
         Raise ``ValueError`` when ``held`` lacks a requested task, when the collection fails, or when no task is
         left to evaluate on.
         """
+        expected_inputs_digest = settings.expected_inputs_digest
         source = (
             "the eval split of the imported tasks"
             if settings.benchmark is None
