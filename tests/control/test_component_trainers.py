@@ -6,9 +6,10 @@ import asyncio
 import threading
 import time
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from itertools import permutations, product
 from pathlib import Path
-from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -235,8 +236,8 @@ def job_events(scenario: Scenario) -> list[str | None]:
     return [job_event(record) for record in scenario.store.history() if component_of(record) == WEIGHTS]
 
 
-@pytest.mark.unit
-def test_a_weights_job_trainer_and_the_harness_trainer_share_one_snapshot_chain(
+@pytest.mark.integration
+def test_interleaved_jobs_consume_one_sample_per_trainer_and_resume_from_their_own_checkpoint(
     tmp_path: Path, dispatchers: Dispatchers
 ) -> None:
     """The weights trainer commits its job's submission, its checkpoint and its end; the harness commits between them
@@ -290,101 +291,135 @@ def test_a_weights_job_trainer_and_the_harness_trainer_share_one_snapshot_chain(
     submit_request(reloaded, WEIGHTS)
     assert wait_for_jobs(dispatcher, training, 2)[-1].start == state.start
     train(reloaded, HARNESS)
+    settle_weights_job(reloaded)
+    final = reload_agent(dispatcher)
+    assert component_files(final, final.repository.require_current_artifact()) == {
+        WEIGHTS: "weights job 2",
+        HARNESS: "harness step 2",
+    }
+    assert len(final.store.history()) == 12
+    for component in (WEIGHTS, HARNESS):
+        assert JobLoopState.from_dict(final.trainer_for(component).state).finished_jobs == 2
+        assert commit_submission(final, component) is None
 
 
-@pytest.mark.unit
-def test_a_weights_job_waits_for_the_harness_cycle_of_its_scenario(
+@pytest.mark.integration
+def test_weights_wait_for_the_harness_cycle_then_both_workers_drain_their_next_job(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dispatchers: Dispatchers, held_cycle: HeldCycle
 ) -> None:
     """A scenario runs one step at a time: the weights worker submits nothing while the harness cycle submits its job. Once
     the cycle ends, the worker submits the job and commits its checkpoint and its end."""
     training = WeightsJobComponent(tmp_path / "checkpoints")
-    dispatcher, _ = dispatchers.open(training=training)
-    with monkeypatch.context() as background:
-        # A late wake, such as for the end of the serving start, must not start a worker that submits the harness job
-        # before the test holds that cycle.
-        background.setattr(dispatcher.lifecycle.local_workers, "start", lambda scenario, component=None: None)
-        scenario = loaded(dispatcher)
-        for component in (WEIGHTS, HARNESS):
-            queue_request(scenario, component=component)
-        # The training service checked the harness job, so the cycle that the test holds is the one that submits it.
-        wait_for_job_check(scenario, HARNESS)
-        held_cycle.blocks = True
-        harness = threading.Thread(target=lambda: drain(dispatcher, HARNESS))
-        harness.start()
-        assert held_cycle.submitting.wait(30)
-    dispatcher.lifecycle.local_workers.start("agent", WEIGHTS)
-    time.sleep(0.2)
-    assert training.submitted == []
-    assert scenario.trainer_for(WEIGHTS).pending_request is None
-    assert scenario.commit_number == 0
-    held_cycle.release.set()
-    harness.join(10)
-    assert not harness.is_alive()
-    assert became_true(lambda: scenario.commit_number == 6)
-    events = [(component_of(record), job_event(record)) for record in scenario.store.history()]
-    # The harness job was submitted first; the weights job's commits may come between the harness job's own.
-    assert events[0] == (HARNESS, "submitted")
-    for component in (HARNESS, WEIGHTS):
-        assert [event for name, event in events if name == component] == ["submitted", "checkpoint", "finished"]
-    assert len(training.submitted) == 1
-
-
-@pytest.mark.unit
-def test_a_reload_leaves_the_harness_cycle_in_flight_its_instance(
-    monkeypatch: Any, dispatchers: Dispatchers, held_cycle: HeldCycle
-) -> None:
-    """A reload rebuilds the scenario at once; the instance a harness cycle works on stays open until the cycle
-    ends, and the cycle then looks again on the rebuilt instance instead of failing."""
-    dispatcher, _ = dispatchers.open()
-    # The test runs each cycle itself; background notifications must not start sibling workers.
-    monkeypatch.setattr(dispatcher.lifecycle.local_workers, "start", lambda scenario, component=None: None)
+    dispatcher, _ = dispatchers.open(training=training, hold_local_cycles=True)
     scenario = loaded(dispatcher)
-    queue_request(scenario, component=HARNESS)
-    # The training service checked the job, so the cycle that the test holds is the one that submits it.
+    for component in (WEIGHTS, HARNESS, WEIGHTS, HARNESS):
+        queue_request(scenario, component=component)
     wait_for_job_check(scenario, HARNESS)
     held_cycle.blocks = True
-    closed_under_the_cycle: list[bool] = []
+    workers = dispatcher.lifecycle.local_workers
+    waiting = threading.Event()
+    wait, cycle_lock = workers.wait, workers.cycle_lock
+
+    def harness_first(name, component, ready):
+        if component == WEIGHTS:
+            assert held_cycle.submitting.wait(20)
+        return wait(name, component, ready)
+
+    def observed(name):
+        lock = cycle_lock(name)
+        if held_cycle.submitting.is_set():
+            waiting.set()
+        return lock
+
+    monkeypatch.setattr(workers, "wait", harness_first)
+    monkeypatch.setattr(workers, "cycle_lock", observed)
+    dispatcher.open_local_cycles()
+    try:
+        assert waiting.wait(20)
+        assert training.submitted == []
+        assert scenario.trainer_for(WEIGHTS).pending_request is None
+        assert scenario.commit_number == 0
+    finally:
+        held_cycle.release.set()
+    assert became_true(lambda: scenario.commit_number == 12, timeout_seconds=30)
+    events = [(component_of(record), job_event(record)) for record in scenario.store.history()]
+    assert events[0] == (HARNESS, "submitted")
+    for component in (HARNESS, WEIGHTS):
+        assert [event for name, event in events if name == component] == ["submitted", "checkpoint", "finished"] * 2
+    assert component_files(scenario, scenario.repository.require_current_artifact()) == {
+        WEIGHTS: "weights job 2",
+        HARNESS: "harness step 2",
+    }
+    first, second = training.submitted
+    assert second.start == training.statuses[first.job_id].checkpoints[-1].path
+    assert dispatcher.training_status.build()["error"] is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("failure", [False, True], ids=["explicit-reload", "failed-cycle"])
+def test_a_waiting_sibling_switches_to_the_rebuilt_instance_after_reload(
+    tmp_path, monkeypatch, dispatchers, held_cycle, failure
+):
+    """The harness holds the cycle lock, and weights have read the same instance when reload intervenes."""
+    weights = ComponentJobs(WEIGHTS, tmp_path / "candidates")
+    dispatcher, _ = dispatchers.open(training=weights)
+    workers = dispatcher.lifecycle.local_workers
+    registry = dispatcher.lifecycle.registry
+    monkeypatch.setattr(workers, "start", lambda scenario, component=None: None)
+    scenario = loaded(dispatcher)
+    requests = {name: queue_request(scenario, component=name) for name in (HARNESS, WEIGHTS)}
+    wait_for_job_check(scenario, HARNESS)
+    held_cycle.blocks = True
+    held_cycle.fails = failure
+    closing = []
     close = scenario.close
 
-    def observed_close() -> None:
-        closed_under_the_cycle.append(not held_cycle.release.is_set())
+    def observed_close():
+        closing.append(held_cycle.release.is_set())
         close()
 
     monkeypatch.setattr(scenario, "close", observed_close)
-    outcome: list[bool] = []
-    errors: list[BaseException] = []
+    reached = threading.Event()
+    cycle_lock = workers.cycle_lock
 
-    def cycle() -> None:
+    def observed(name):
+        lock = cycle_lock(name)
+        reached.set()
+        return lock
+
+    with ThreadPoolExecutor(3) as pool:
+        harness = pool.submit(workers.process_step, "agent", HARNESS)
         try:
-            outcome.append(dispatcher.lifecycle.local_workers.process_step("agent", HARNESS))
-        except Exception as exc:
-            errors.append(exc)
-
-    worker = threading.Thread(target=cycle)
-    worker.start()
-    assert held_cycle.submitting.wait(10)
-    reloading = threading.Thread(target=lambda: dispatcher.lifecycle.registry.reload("agent"))
-    reloading.start()
-    reloading.join(5)
-    # The reload does not wait for the cycle.
-    assert not reloading.is_alive()
-    rebuilt = dispatcher.lifecycle.registry.get_optional("agent")
+            assert held_cycle.submitting.wait(10)
+            monkeypatch.setattr(workers, "cycle_lock", observed)
+            sibling = pool.submit(workers.process_step, "agent", WEIGHTS)
+            assert reached.wait(10) and not sibling.done()
+            if not failure:
+                assert pool.submit(registry.reload, "agent").result(timeout=10) is not scenario
+                assert not closing
+        finally:
+            held_cycle.release.set()
+        if failure:
+            with pytest.raises(ValueError, match="queue away"):
+                harness.result(timeout=10)
+        else:
+            assert harness.result(timeout=10) is True
+        assert sibling.result(timeout=10) is True and weights.prepared == 0
+    rebuilt = registry.get_optional("agent")
     assert rebuilt is not None and rebuilt is not scenario
-    held_cycle.release.set()
-    worker.join(10)
-    assert not worker.is_alive()
-    assert errors == [] and outcome == [True]
-    # The original cycle closes its instance only after releasing it.
-    assert became_true(lambda: closed_under_the_cycle == [False])
+    assert became_true(lambda: closing == [True])
     assert dispatcher.training_status.build()["error"] is None
-    # The request that the cycle held trains on the rebuilt instance.
-    drain(dispatcher, HARNESS)
-    assert training_components(rebuilt) == [HARNESS]
+    drain(dispatcher, WEIGHTS)
+    assert training_components(rebuilt) == [WEIGHTS]
+    assert requests[WEIGHTS] in submission(rebuilt, WEIGHTS).consumed_ids
+    if not failure:
+        drain(dispatcher, HARNESS)
+        assert training_components(rebuilt) == [HARNESS, WEIGHTS]
+        assert requests[HARNESS] in submission(rebuilt, HARNESS).consumed_ids
 
 
-@pytest.mark.unit
-def test_a_harness_backlog_is_kept_for_the_next_start_when_the_service_stops(
+@pytest.mark.integration
+def test_restarting_after_shutdown_mid_submission_consumes_each_queued_request_once(
     tmp_path: Path, dispatchers: Dispatchers, held_cycle: HeldCycle
 ) -> None:
     """The cycle that a stopping service still runs ends, and commits nothing: no further cycle starts."""
@@ -393,8 +428,7 @@ def test_a_harness_backlog_is_kept_for_the_next_start_when_the_service_stops(
     factory = _repository(tmp_path)
     dispatcher, stopped = dispatchers.open(backend_factory=factory)
     scenario = loaded(dispatcher)
-    queue_request(scenario, component=HARNESS)
-    queue_request(scenario, component=HARNESS)
+    requests = [queue_request(scenario, component=HARNESS) for _ in range(2)]
     dispatcher.lifecycle.local_workers.start("agent", HARNESS)
     assert held_cycle.submitting.wait(10)
     dispatcher.stop_local_cycles()
@@ -414,10 +448,14 @@ def test_a_harness_backlog_is_kept_for_the_next_start_when_the_service_stops(
     assert became_true(lambda: training_components(scenario).count(HARNESS) == 2)
     # The restart records a job that the stopped service ran already, and does not run it again.
     assert stopped[HARNESS].prepared + backends[HARNESS].prepared == 2
+    submissions = [record for record in scenario.store.history() if job_event(record) == "submitted"]
+    assert len({r.training_job_id for r in submissions}) == len(requests)
+    assert [set(r.consumed_ids) & set(requests) for r in submissions] == [{request} for request in requests]
+    assert reload_agent(restarted).commit_number == 6
 
 
-@pytest.mark.unit
-def test_a_failing_local_cycle_shows_its_error_and_fails_its_request(
+@pytest.mark.integration
+def test_a_failed_request_is_consumed_once_and_a_new_request_clears_the_error(
     dispatchers: Dispatchers, held_cycle: HeldCycle
 ) -> None:
     """A cycle that fails shows its error in the status and fails the request, which the next cycle ends without a
@@ -431,66 +469,16 @@ def test_a_failing_local_cycle_shows_its_error_and_fails_its_request(
     assert became_true(lambda: _scenario(dispatcher).commit_number == 1)
     [ended] = _scenario(dispatcher).store.history()
     assert (ended.component, ended.consumed_ids) == (HARNESS, {request})
+    assert ended.metrics is not None
     assert (ended.metrics["skipped"], ended.metrics["error"]) == ("request failed", "ValueError: queue away")
     assert held_cycle.attempts == 1 and backends[HARNESS].prepared == 0
-
-
-@pytest.mark.unit
-def test_a_sibling_waiting_at_the_cycle_lock_looks_again_after_a_reload_under_it(
-    tmp_path: Path, monkeypatch: Any, dispatchers: Dispatchers, held_cycle: HeldCycle
-) -> None:
-    """The failing cycle rebuilds the scenario at once, under the lock; the sibling that read the old instance looks again
-    on the new one instead of sleeping with its request unread."""
-    weights = ComponentJobs(WEIGHTS, tmp_path / "candidates")
-    dispatcher, _ = dispatchers.open(training=weights)
-    # Patch before loaded() so background notifications cannot start a worker early, and so the
-    # reload after failure does not wake another worker; the test runs each cycle itself.
-    monkeypatch.setattr(dispatcher.lifecycle.local_workers, "start", lambda scenario, component=None: None)
-    scenario = loaded(dispatcher)
-    for component in (WEIGHTS, HARNESS):
-        queue_request(scenario, component=component)
-    wait_for_job_check(scenario, HARNESS)
-    # The harness cycle waits for the test to let it go, then fails.
-    away = held_cycle
-    away.blocks = away.fails = True
-    failures: list[BaseException] = []
-
-    def fail() -> None:
-        try:
-            dispatcher.lifecycle.local_workers.process_step("agent", HARNESS)
-        except ValueError as exc:
-            failures.append(exc)
-
-    failing = threading.Thread(target=fail)
-    failing.start()
-    assert away.submitting.wait(10)
-    # The sibling reads the instance, then reaches the cycle lock the failing cycle holds.
-    reached = threading.Event()
-    cycle_lock = dispatcher.lifecycle.local_workers.cycle_lock
-    outcome: list[bool] = []
-    sibling = threading.Thread(
-        target=lambda: outcome.append(dispatcher.lifecycle.local_workers.process_step("agent", WEIGHTS))
-    )
-
-    def observed(name: str):
-        lock = cycle_lock(name)
-        if threading.current_thread() is sibling:
-            reached.set()
-        return lock
-
-    monkeypatch.setattr(dispatcher.lifecycle.local_workers, "cycle_lock", observed)
-    sibling.start()
-    assert reached.wait(10)
-    away.release.set()
-    failing.join(10)
-    sibling.join(10)
-    assert [str(error) for error in failures] == ["queue away"]
-    rebuilt = dispatcher.lifecycle.registry.get_optional("agent")
-    assert rebuilt is not None and rebuilt is not scenario
-    assert outcome == [True] and weights.prepared == 0
-    # Looking again on the rebuilt instance commits the job of the request that was there all along.
-    drain(dispatcher, WEIGHTS)
-    assert training_components(rebuilt) == [WEIGHTS]
+    held_cycle.fails = False
+    next_id = queue_request(_scenario(dispatcher), component=HARNESS)
+    dispatcher.lifecycle.local_workers.start("agent", HARNESS)
+    assert became_true(lambda: _scenario(dispatcher).commit_number == 4)
+    assert next_id in submission(_scenario(dispatcher), HARNESS).consumed_ids
+    assert backends[HARNESS].prepared == 1 and held_cycle.attempts == 2
+    assert became_true(lambda: not dispatcher.training_status.build()["error"])
 
 
 def declared_live(*, harness: bool) -> LiveObjects:
@@ -503,8 +491,8 @@ def declared_live(*, harness: bool) -> LiveObjects:
     )
 
 
-@pytest.mark.unit
-def test_a_records_only_deployment_can_reopen_a_flat_scenario_without_weights(
+@pytest.mark.integration
+def test_flat_registration_refuses_a_composed_reader_but_reopens_for_records(
     tmp_path: Path, dispatchers: Dispatchers
 ) -> None:
     factory = _repository(tmp_path)
@@ -514,29 +502,47 @@ def test_a_records_only_deployment_can_reopen_a_flat_scenario_without_weights(
     first, _ = dispatchers.open(live=live, backend_factory=factory)
     assert _scenario(first).snapshot_queries.root_source.empty_weights
     first.close()
+    # An older flat registration has no manifest. Neither it nor today's single-component layout
+    # can supply the extra component, and failed loads must leave both registrations intact.
+    root = tmp_path / "legacy"
+    root.mkdir()
+    factory("legacy").register(
+        Artifact.local(root),
+        metadata={SCENARIO_METADATA_KEY: scenario_metadata_for(name="legacy", source=RootSource("default"))},
+    )
+    composite, _ = dispatchers.open(backend_factory=factory)
+    with pytest.raises(ReefError, match="registered without a component manifest"):
+        composite.lifecycle.registry.get_or_create("legacy")
+    with pytest.raises(ReefError, match=r"deployment also serves \['harness'\]"):
+        composite.lifecycle.registry.get_or_create("agent")
+    composite.close()
     second, _ = dispatchers.open(live=LiveObjects(), backend_factory=factory)
     reopened = _scenario(second)
     assert reopened.components.names == ()
     assert not reopened.missing_weights()
+    assert _scenario(second, name="legacy").components.names == ()
 
 
-@pytest.mark.unit
-def test_a_deployment_serving_fewer_components_than_registered_is_refused(
+@pytest.mark.integration
+def test_a_mismatched_deployment_cannot_change_a_registration_or_drop_its_harness(
     tmp_path: Path, dispatchers: Dispatchers
 ) -> None:
     """A step carries forward only the components the deployment serves; one it does not serve would leave every
     snapshot."""
     factory = _repository(tmp_path)
     first, _ = dispatchers.open(live=declared_live(harness=True), backend_factory=factory)
-    assert first.lifecycle.registry.get_or_create("agent") is not None
+    initial = _scenario(first).artifact_status()
     first.close()
     second, _ = dispatchers.open(live=declared_live(harness=False), backend_factory=factory)
     with pytest.raises(ReefError, match=r"registered with components \['weights', 'harness'\]"):
         second.lifecycle.registry.get_or_create("agent")
+    second.close()
+    recovered, _ = dispatchers.open(live=declared_live(harness=True), backend_factory=factory)
+    assert _scenario(recovered).artifact_status() == initial
 
 
-@pytest.mark.unit
-def test_a_weights_job_commits_while_the_harness_cycle_fails(
+@pytest.mark.integration
+def test_harness_backoff_persists_while_multiple_weights_jobs_commit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dispatchers: Dispatchers, held_cycle: HeldCycle
 ) -> None:
     """The harness cycle fails and the failure shows; the weights job still lands. The next harness
@@ -557,6 +563,11 @@ def test_a_weights_job_commits_while_the_harness_cycle_fails(
         lambda: "finished" in [job_event(row) for row in _scenario(dispatcher).store.history()],
         timeout_seconds=15,
     )
+    file_request(dispatcher, "agent", component=WEIGHTS)
+    second = submitted_jobs(training, 2)[1]
+    assert second.start == str(tmp_path / "checkpoints/1")
+    training.finish(second)
+    assert became_true(lambda: training_components(_scenario(dispatcher)) == [WEIGHTS, WEIGHTS], timeout_seconds=15)
     # Without the wait, the next harness cycle ends the failed request while the weights job commits.
     history = _scenario(dispatcher).store.history()
     assert away.attempts == 1 and HARNESS not in [record.component for record in history]
@@ -577,9 +588,9 @@ def fail_first_record_of(monkeypatch: pytest.MonkeyPatch, scenario: Scenario, co
     monkeypatch.setattr(scenario.store, "append_commit", append)
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(("failing", "sibling"), [(HARNESS, WEIGHTS), (WEIGHTS, HARNESS)])
-def test_a_commit_that_fails_leaves_its_request_to_the_trainer_after_a_commit_of_the_other(
+def test_each_request_is_consumed_once_across_a_failed_write_a_sibling_commit_and_reload(
     monkeypatch: pytest.MonkeyPatch, dispatchers: Dispatchers, failing: str, sibling: str
 ) -> None:
     """A trainer acknowledges its request before its record is durable. When that commit fails, the scenario reloads
@@ -602,10 +613,18 @@ def test_a_commit_that_fails_leaves_its_request_to_the_trainer_after_a_commit_of
     assert submission(current, failing).consumed_ids == {request, consumed_sample_id("t1")}
     assert submission(current, sibling).consumed_ids == {other, consumed_sample_id(f"trajectory-{other}")}
     assert training_components(current) == [failing, sibling] and backends[failing].prepared == 1
+    original = current.store.history()
+    recovered = reload_agent(dispatcher)
+    for name in (sibling, failing):
+        drain(dispatcher, name)
+        assert backends[name].prepared == 1
+    assert recovered.store.history() == original
 
 
-@pytest.mark.unit
-def test_an_activation_of_the_creation_after_a_rejected_first_step(dispatchers: Dispatchers) -> None:
+@pytest.mark.integration
+def test_after_a_rejection_each_component_can_revert_without_inventing_a_harness_revision(
+    dispatchers: Dispatchers,
+) -> None:
     """A rejected step records the creation without a checkpoint; the creation still has its own bytes."""
     dispatcher, backends = dispatchers.open(hold_local_cycles=True)
     scenario = loaded(dispatcher)
@@ -613,6 +632,7 @@ def test_an_activation_of_the_creation_after_a_rejected_first_step(dispatchers: 
     backends[HARNESS].reject_next = True
     for _ in range(2):
         train(scenario, HARNESS)
+    harness_snapshot = scenario.repository.require_current_artifact().revision
     assert scenario.repository.require_current_artifact().revision != creation
     assert (
         next(
@@ -622,34 +642,27 @@ def test_an_activation_of_the_creation_after_a_rejected_first_step(dispatchers: 
         )["restorable"]
         is True
     )
-    scenario.artifact_changes.activate(
-        component_id(scenario, scenario.repository.start_artifact.revision, HARNESS), HARNESS
-    )
-    assert component_files(scenario, scenario.repository.require_current_artifact())[HARNESS] == "harness seed"
+    train(scenario, WEIGHTS)
+    first_weights = scenario.repository.require_current_artifact().revision
+    train(scenario, WEIGHTS)
+    # The rejected row belongs to the original seed. Changing weights never adds another harness row.
+    history = [creation, creation, harness_snapshot]
+    scenario.artifact_changes.activate(component_id(scenario, first_weights, WEIGHTS), WEIGHTS)
+    assert component_files(scenario, scenario.repository.require_current_artifact())[WEIGHTS] == "weights step 1"
+    assert harness_manifest(dispatcher, "agent")["artifact_id"] == component_id(scenario, harness_snapshot, HARNESS)
+    assert listed_revisions(scenario) == history
+    scenario.artifact_changes.activate(component_id(scenario, creation, HARNESS), HARNESS)
+    assert component_files(scenario, scenario.repository.require_current_artifact()) == {
+        HARNESS: "harness seed",
+        WEIGHTS: "weights step 1",
+    }
+    assert harness_manifest(dispatcher, "agent")["artifact_id"] == component_id(scenario, creation, HARNESS)
+    assert harness_manifest(dispatcher, "agent")["files"] == {"harness.txt": "harness seed"}
+    assert listed_revisions(scenario) == history
 
 
-@pytest.mark.unit
-def test_a_job_submitted_on_an_instance_reloaded_under_it_is_the_same_job_on_the_new_instance(
-    tmp_path: Path, dispatchers: Dispatchers
-) -> None:
-    """The old instance's submission is never committed. The rebuilt trainer takes the same request, whose job has
-    the same ID, so the component runs it once and the new instance commits it."""
-    training = WeightsJobComponent(tmp_path / "checkpoints")
-    dispatcher, _ = dispatchers.open(training=training, hold_local_cycles=True)
-    old = loaded(dispatcher)
-    request = queue_request(old, component=WEIGHTS)
-    assert checked_commit(old, WEIGHTS) is not None
-    [job] = submitted_jobs(training, 1)
-    new = reload_agent(dispatcher)
-    assert new is not old
-    assert new.store.history() == ()
-    assert commit_submission(new, WEIGHTS) == request
-    assert training.submitted == [job]
-    assert new.store.history()[-1].training_job_id == job.job_id
-
-
-@pytest.mark.unit
-def test_an_empty_weights_start_keeps_the_harness_seed(
+@pytest.mark.integration
+def test_empty_weights_cannot_be_served_until_an_import_preserves_the_edited_harness(
     tmp_path: Path, dispatchers: Dispatchers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     weights = ComponentJobs(WEIGHTS, tmp_path / "candidates", seeded=False)
@@ -690,10 +703,18 @@ def test_an_empty_weights_start_keeps_the_harness_seed(
     with pytest.raises(ValueError, match="no weights to restore"):
         scenario.artifact_changes.restore(empty_commit)
     assert scenario.artifact_changes.restore(scenario.commit_number) == {HARNESS: updated, WEIGHTS: model}
+    recovered = reload_agent(dispatcher)
+    assert recovered.active_artifact_ids() == {HARNESS: updated, WEIGHTS: model}
+    assert component_files(recovered, recovered.repository.require_current_artifact()) == {
+        HARNESS: "edited",
+        WEIGHTS: "edited",
+    }
 
 
-@pytest.mark.unit
-def test_a_registration_starts_an_unseeded_component_empty(tmp_path: Path, dispatchers: Dispatchers) -> None:
+@pytest.mark.integration
+def test_unseeded_weights_recover_the_creation_manifest_on_the_first_committed_step(
+    tmp_path, dispatchers, monkeypatch
+):
     """A default start that seeds only the harness starts the weights component empty; it fills at its first step."""
     unseeded = ComponentJobs(WEIGHTS, tmp_path / "candidates", seeded=False)
     dispatcher, _ = dispatchers.open(hold_local_cycles=True, backends={WEIGHTS: unseeded})
@@ -701,39 +722,51 @@ def test_a_registration_starts_an_unseeded_component_empty(tmp_path: Path, dispa
     base = scenario.repository.materialize(scenario.repository.require_current_artifact())
     assert base.components is not None and base.components.names == (WEIGHTS, HARNESS)
     assert TextFileTree().read_files(base.component(WEIGHTS)) is None
+    # The serving of the weights read the creation's manifest; the test reads it as a process that has not.
+    scenario.snapshot_queries.creation_components_read = False
+    original = Repository.snapshot
+    calls = {"failed": 0}
+
+    reader = threading.current_thread()
+
+    def fail_once(self: Repository, ref: SnapshotRef) -> Artifact:
+        # The serving worker reads snapshots too; only the test's own read of the manifest fails.
+        if calls["failed"] == 0 and threading.current_thread() is reader:
+            calls["failed"] += 1
+            raise ArtifactNotFoundError("the remote is away")
+        return original(self, ref)
+
+    monkeypatch.setattr(Repository, "snapshot", fail_once)
+    assert scenario.snapshot_queries.creation_components(0) is None
+    # Not asked again at the same step (a page polls every few seconds; a remote read is a fetch)...
+    assert scenario.snapshot_queries.creation_components(0) is None
+    assert calls["failed"] == 1
     train(scenario, WEIGHTS)
+    # ...but asked again after the next commit.
+    components = scenario.snapshot_queries.creation_components(1)
+    assert components is not None and set(components) == {WEIGHTS, HARNESS}
+    assert calls["failed"] == 1
+    assert scenario.snapshot_queries.creation_components(0) is not None
     assert component_files(scenario, scenario.repository.require_current_artifact()) == {
         WEIGHTS: "weights step 1",
         HARNESS: "harness seed",
     }
 
 
-@pytest.mark.unit
-def test_recovery_refuses_a_registration_without_a_component_manifest(
-    tmp_path: Path, dispatchers: Dispatchers
+@pytest.mark.integration
+def test_the_tracker_and_the_harness_catalog_agree_across_rejection_activation_and_reload(
+    dispatchers: Dispatchers,
 ) -> None:
-    """A scenario registered by a deployment serving one component is not read as a composed one."""
-    backend_factory = _repository(tmp_path)
-    backend = backend_factory("agent")
-    (tmp_path / "flat-root").mkdir()
-    # Registration as a deployment serving one component writes it: no component manifest.
-    backend.register(
-        Artifact.local(tmp_path / "flat-root"),
-        metadata={SCENARIO_METADATA_KEY: scenario_metadata_for(name="agent", source=RootSource("default"))},
-    )
-    dispatcher, _ = dispatchers.open(backend_factory=backend_factory)
-    with pytest.raises(ReefError, match="registered without a component manifest"):
-        dispatcher.lifecycle.registry.get_or_create("agent")
-
-
-@pytest.mark.unit
-def test_each_components_step_reaches_the_tracker_under_its_name(dispatchers: Dispatchers) -> None:
-    """The event the dispatcher records for a step names the trainer that made it."""
+    """A rejected step, an unlisted weights step and an activation never break the chain or list a new row."""
     tracker = _RecordingTracker()
-    dispatcher, _ = dispatchers.open(experiment_tracker=tracker, hold_local_cycles=True)
+    dispatcher, backends = dispatchers.open(experiment_tracker=tracker, hold_local_cycles=True)
     scenario = loaded(dispatcher)
-    train(scenario, HARNESS)
+    creation = scenario.repository.require_current_artifact().revision
+    requires = {"training_request": {"id": "r1", "requires": [{"name": "TOKEN", "kind": "env"}]}}
+    train(scenario, HARNESS, checkpoint_metrics=requires)
+    h1 = scenario.repository.require_current_artifact().revision
     train(scenario, WEIGHTS)
+    w1 = scenario.repository.require_current_artifact().revision
     dispatcher.lifecycle.registry.experiment_reports.flush()
     # Each job's submission, checkpoint and end is one event, named by its trainer's component and training component.
     # The weights trainer owns the commits without a component name.
@@ -743,19 +776,6 @@ def test_each_components_step_reaches_the_tracker_under_its_name(dispatchers: Di
     assert [row.get("component") for row in scenario.snapshot_queries.snapshot_rows(scenario.commit_number)] == [
         None
     ] * 3 + [HARNESS] * 3 + [None]
-
-
-@pytest.mark.unit
-def test_the_harness_catalog_is_one_lineage_of_trees(dispatchers: Dispatchers) -> None:
-    """A rejected step, an unlisted weights step and an activation never break the chain or list a new row."""
-    dispatcher, backends = dispatchers.open(hold_local_cycles=True)
-    scenario = loaded(dispatcher)
-    creation = scenario.repository.require_current_artifact().revision
-    requires = {"training_request": {"id": "r1", "requires": [{"name": "TOKEN", "kind": "env"}]}}
-    train(scenario, HARNESS, checkpoint_metrics=requires)
-    h1 = scenario.repository.require_current_artifact().revision
-    train(scenario, WEIGHTS)
-    w1 = scenario.repository.require_current_artifact().revision
     # The weights step carried the tree forward: clients see no new head, and the catalog lists no new row.
     assert w1 != h1
     manifest = harness_manifest(dispatcher, "agent")
@@ -822,17 +842,31 @@ def test_the_harness_catalog_is_one_lineage_of_trees(dispatchers: Dispatchers) -
     assert listed_revisions(scenario) == [creation, h1, h1, h2, h3]
     assert harness_manifest(dispatcher, "agent", form="source")["artifact_id"] == component_id(scenario, h3, HARNESS)
     assert required_by(catalog, component_id(scenario, h3, HARNESS)) == [{"name": "TOKEN", "kind": "env"}]
+    rebuilt = reload_agent(dispatcher)
+    assert listed_revisions(rebuilt) == [creation, h1, h1, h2, h3]
+    assert harness_manifest(dispatcher, "agent", form="source")["artifact_id"] == component_id(rebuilt, h3, HARNESS)
+    assert component_files(rebuilt, rebuilt.repository.require_current_artifact())[WEIGHTS] == "weights step 3"
 
 
-@pytest.mark.unit
-def test_a_training_step_carries_the_active_artifact_and_keeps_an_activated_component(
+@pytest.mark.integration
+def test_reverting_held_weights_keeps_the_harness_lineage_and_the_next_step_carries_the_seed(
     dispatchers: Dispatchers,
 ) -> None:
     """After an older weights artifact is activated, a harness step carries the active weights, not the chain tip's."""
     dispatcher, _ = dispatchers.open(hold_local_cycles=True)
     scenario = loaded(dispatcher)
+    scenario.set_activation_rule(NeverActivate())
+    creation = scenario.repository.require_current_artifact().revision
     train(scenario, WEIGHTS)
+    # The rule never activates, so the job made an artifact that does not serve.
+    checkpoint = next(record for record in reversed(scenario.store.history()) if record.made_artifact)
+    assert checkpoint.activated is False
+    held = checkpoint.snapshot.revision
+    scenario.artifact_changes.activate(component_id(scenario, held, WEIGHTS), WEIGHTS)
     assert component_files(scenario, scenario.repository.require_current_artifact())[WEIGHTS] == "weights step 1"
+    assert harness_manifest(dispatcher, "agent")["artifact_id"] == component_id(scenario, creation, HARNESS)
+    assert listed_revisions(scenario) == [creation]
+    scenario.set_activation_rule(AlwaysActivate())
     scenario.artifact_changes.activate(
         component_id(scenario, scenario.repository.start_artifact.revision, WEIGHTS), WEIGHTS
     )
@@ -849,8 +883,8 @@ def test_a_training_step_carries_the_active_artifact_and_keeps_an_activated_comp
     }
 
 
-@pytest.mark.unit
-def test_the_harness_catalog_marks_one_active_row_and_a_client_activates_a_row(
+@pytest.mark.integration
+def test_client_switches_between_every_harness_revision_without_changing_weights(
     dispatchers: Dispatchers,
 ) -> None:
     """Each catalog row names its harness artifact; exactly one row is active, and posting a row's artifact_id and
@@ -879,98 +913,24 @@ def test_the_harness_catalog_marks_one_active_row_and_a_client_activates_a_row(
             other = await client.post("/reef/scenarios/agent/update", json={**body, "component": WEIGHTS})
             assert other.status == 404
             assert (await (await client.get("/reef/scenarios/agent/settings")).json())["served"] == before
-            answer = await client.post("/reef/scenarios/agent/update", json=body)
-            assert answer.status == 200, await answer.text()
-            assert (await answer.json())["served"] == {first["artifact_id"]: 100}
-            rows = (await (await client.get("/reef/harness/artifacts", headers=headers)).json())["artifacts"]
-            assert [row["artifact_id"] for row in rows if row["active"]] == [first["artifact_id"]]
-            after = (await (await client.get("/reef/scenarios/agent/settings")).json())["served"]
-            assert after == {**before, HARNESS: {first["artifact_id"]: 100}}
+            for index in (1, 0, 2, 2):
+                expected = {rows[index]["artifact_id"]: 100}
+                answer = await client.post("/reef/scenarios/agent/update", json={**body, "served": expected})
+                assert answer.status == 200, await answer.text()
+                assert (await answer.json())["served"] == expected
+                updated = (await (await client.get("/reef/harness/artifacts", headers=headers)).json())["artifacts"]
+                assert [r["artifact_id"] for r in updated] == [r["artifact_id"] for r in rows]
+                assert [r["artifact_id"] for r in updated if r["active"]] == list(expected)
+                after = (await (await client.get("/reef/scenarios/agent/settings")).json())["served"]
+                assert after == {**before, HARNESS: expected}
         finally:
             await client.close()
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_a_creation_manifest_read_that_failed_is_asked_again(monkeypatch: Any, dispatchers: Dispatchers) -> None:
-    """One failed read of the creation artifact must not hide the creation's manifest for the process lifetime."""
-    dispatcher, _ = dispatchers.open()
-    scenario = _scenario(dispatcher)
-    wait_for_serving(dispatcher, "agent")
-    # The serving of the weights read the creation's manifest; the test reads it as a process that has not.
-    scenario.snapshot_queries.creation_components_read = False
-    original = Repository.snapshot
-    calls = {"failed": 0}
-
-    reader = threading.current_thread()
-
-    def fail_once(self: Repository, ref: SnapshotRef) -> Artifact:
-        # The serving worker reads snapshots too; only the test's own read of the manifest fails.
-        if calls["failed"] == 0 and threading.current_thread() is reader:
-            calls["failed"] += 1
-            raise ArtifactNotFoundError("the remote is away")
-        return original(self, ref)
-
-    monkeypatch.setattr(Repository, "snapshot", fail_once)
-    assert scenario.snapshot_queries.creation_components(0) is None
-    # Not asked again at the same step (a page polls every few seconds; a remote read is a fetch)...
-    assert scenario.snapshot_queries.creation_components(0) is None
-    assert calls["failed"] == 1
-    # ...but asked again after the next commit.
-    components = scenario.snapshot_queries.creation_components(1)
-    assert components is not None and set(components) == {WEIGHTS, HARNESS}
-    assert calls["failed"] == 1
-    assert scenario.snapshot_queries.creation_components(0) is not None
-
-
-@pytest.mark.unit
-def test_an_activation_of_weights_held_at_step_one_is_no_harness_artifact(dispatchers: Dispatchers) -> None:
-    """The creation artifact has no record; its manifest still says the activated tree did not change."""
-    dispatcher, _ = dispatchers.open(hold_local_cycles=True)
-    scenario = loaded(dispatcher)
-    scenario.set_activation_rule(NeverActivate())
-    creation = scenario.repository.require_current_artifact().revision
-    train(scenario, WEIGHTS)
-    # The rule never activates, so the job made an artifact that does not serve.
-    checkpoint = next(record for record in reversed(scenario.store.history()) if record.made_artifact)
-    assert checkpoint.activated is False
-    held = checkpoint.snapshot.revision
-    scenario.artifact_changes.activate(component_id(scenario, held, WEIGHTS), WEIGHTS)
-    assert component_files(scenario, scenario.repository.require_current_artifact())[WEIGHTS] == "weights step 1"
-    assert harness_manifest(dispatcher, "agent")["artifact_id"] == component_id(scenario, creation, HARNESS)
-    assert listed_revisions(scenario) == [creation]
-
-
-@pytest.mark.unit
-def test_an_activation_under_the_same_tree_is_no_new_harness_head(dispatchers: Dispatchers) -> None:
-    """An activation that changes only the weights names the same harness artifact; none adds a row."""
-    dispatcher, _ = dispatchers.open(hold_local_cycles=True)
-    scenario = loaded(dispatcher)
-    base = scenario.repository.require_current_artifact().revision
-    train(scenario, HARNESS)
-    harness_snapshot = scenario.repository.require_current_artifact().revision
-    train(scenario, WEIGHTS)
-    first_weights = scenario.repository.require_current_artifact().revision
-    train(scenario, WEIGHTS)
-
-    # Back to the first weights under the same tree: nothing to pull.
-    scenario.artifact_changes.activate(component_id(scenario, first_weights, WEIGHTS), WEIGHTS)
-    assert component_files(scenario, scenario.repository.require_current_artifact())[WEIGHTS] == "weights step 1"
-    assert harness_manifest(dispatcher, "agent")["artifact_id"] == component_id(scenario, harness_snapshot, HARNESS)
-    assert listed_revisions(scenario) == [base, harness_snapshot]
-
-    # Back to the root's harness: the seed tree is served again, named by the root snapshot.
-    scenario.artifact_changes.activate(
-        component_id(scenario, scenario.repository.start_artifact.revision, HARNESS), HARNESS
-    )
-    assert harness_manifest(dispatcher, "agent")["artifact_id"] == component_id(scenario, base, HARNESS)
-    assert harness_manifest(dispatcher, "agent")["files"] == {"harness.txt": "harness seed"}
-    assert listed_revisions(scenario) == [base, harness_snapshot]
-
-
-@pytest.mark.unit
-def test_adopted_checkpoint_is_attributed_to_the_trainer_that_made_it(
+@pytest.mark.integration
+def test_adopted_harness_checkpoint_rebuilds_only_its_trainer_and_accepts_the_next_weights_job(
     tmp_path: Path, dispatchers: Dispatchers
 ) -> None:
     """A checkpoint read back from the artifact head names its component, so a lost commit history resets no trainer."""
@@ -990,7 +950,9 @@ def test_adopted_checkpoint_is_attributed_to_the_trainer_that_made_it(
 
     # The record store is gone; the checkpoint is adopted from the head and belongs to the harness trainer.
     recovered, _ = dispatchers.open(records_dir=tmp_path / "records-2", backend_factory=backend_factory)
-    scenario = recovered.lifecycle.registry.get_or_create("agent")
+    registered = recovered.lifecycle.registry.get_or_create("agent")
+    assert registered is not None
+    scenario = registered
     # The checkpoint restores the running job; its worker must commit the end before inspecting final state.
     assert became_true(lambda: scenario.commit_number == 3)
     harness = JobLoopState.from_dict(scenario.trainer_for(HARNESS).state)
@@ -1000,23 +962,34 @@ def test_adopted_checkpoint_is_attributed_to_the_trainer_that_made_it(
     last = training[-1]
     assert last is not None and last.commit_number == 3 and last.component == HARNESS
     assert all(record.component != WEIGHTS for record in training)
+    file_request(recovered, "agent", component=WEIGHTS)
+    assert became_true(lambda: training_components(scenario)[:2] == [WEIGHTS, HARNESS], timeout_seconds=20)
+    assert JobLoopState.from_dict(scenario.trainer_for(HARNESS).state) == harness
+    assert component_files(scenario, scenario.repository.require_current_artifact()) == {
+        HARNESS: "harness step 1",
+        WEIGHTS: "weights step 1",
+    }
 
 
-@pytest.mark.unit
-def test_a_lone_trainer_names_no_component_on_record(tmp_path: Path, dispatchers: Dispatchers) -> None:
+@pytest.mark.integration
+def test_flat_checkpoint_metadata_stays_unnamed_when_the_trainer_continues_after_reload(
+    tmp_path: Path, dispatchers: Dispatchers
+) -> None:
     """A scenario of one trainer writes what it wrote before components: its commit record and the checkpoint's
     scenario metadata name no component."""
     live = harness_live_objects(ComponentJobs(HARNESS, tmp_path / "candidates"))
     dispatcher, _ = dispatchers.open(live=live, hold_local_cycles=True)
     scenario = _scenario(dispatcher)
-    train(scenario, HARNESS)
-    record = scenario.store.history()[-1]
-    assert (record.component, record.components) == (None, None)
-    checkpoint = scenario.repository.materialize(scenario.repository.require_current_artifact()).metadata[
-        SCENARIO_METADATA_KEY
-    ]
-    assert isinstance(checkpoint, Mapping)
-    assert "component" not in checkpoint
+    for n in (1, 2):
+        train(scenario, HARNESS)
+        history = scenario.store.history()
+        assert len(history) == n * 3 and all((r.component, r.components) == (None, None) for r in history)
+        checkpoint = scenario.repository.materialize(scenario.repository.require_current_artifact()).metadata[
+            SCENARIO_METADATA_KEY
+        ]
+        assert isinstance(checkpoint, Mapping) and "component" not in checkpoint
+        scenario = reload_agent(dispatcher)
+        assert scenario.store.history() == history
 
 
 @pytest.mark.property
@@ -1054,62 +1027,37 @@ def test_commit_record_carries_its_component() -> None:
         replace(start, operation="activate")
 
 
-@pytest.mark.unit
-def test_component_trainers_must_match_the_components() -> None:
-    def trainer() -> Trainer:
+@pytest.mark.property
+def test_trainer_bindings_accept_exactly_the_distinct_served_names_and_records():
+    def trainer():
         return Trainer.build("agent", memory_records("agent"))
 
-    flat = ScenarioComponents(components={HARNESS: ComponentSpec(files=TextFileTree())})
-    composed = ScenarioComponents(components={WEIGHTS: ComponentSpec(), HARNESS: ComponentSpec(files=TextFileTree())})
-    harness_only = (ComponentTrainer(HARNESS, trainer()),)
-    assert validate_component_trainers(harness_only, flat) == harness_only
-    assert validate_component_trainers(harness_only, composed) == harness_only
-    named = (ComponentTrainer(WEIGHTS, trainer()), ComponentTrainer(HARNESS, trainer()))
-    assert validate_component_trainers(named, composed) == named
-    records_only = (ComponentTrainer(RECORDS_COMPONENT, trainer()),)
-    assert validate_component_trainers(records_only, ScenarioComponents()) == records_only
-    with pytest.raises(ReefError, match="serving no component"):
-        validate_component_trainers(harness_only, ScenarioComponents())
     with pytest.raises(ValueError, match="non-empty"):
         ComponentTrainer("", trainer())
-    with pytest.raises(ReefError, match="does not serve"):
-        validate_component_trainers((ComponentTrainer("config", trainer()),), composed)
-    with pytest.raises(ReefError, match="distinct"):
-        validate_component_trainers(
-            (ComponentTrainer(HARNESS, trainer()), ComponentTrainer(HARNESS, trainer())), composed
-        )
+    trainers = {name: ComponentTrainer(name, trainer()) for name in (WEIGHTS, HARNESS, "config", RECORDS_COMPONENT)}
+    specs = {WEIGHTS: ComponentSpec(), HARNESS: ComponentSpec(files=TextFileTree())}
+    for declared in ((), (WEIGHTS,), (HARNESS,), (WEIGHTS, HARNESS)):
+        components = ScenarioComponents(components={name: specs[name] for name in declared})
+        allowed = (*declared, RECORDS_COMPONENT)
+        for size in range(4):
+            valid = set(permutations(allowed, size)) if size else set()
+            for names in product(trainers, repeat=size):
+                bound = tuple(trainers[name] for name in names)
+                if names in valid:
+                    assert validate_component_trainers(bound, components) == bound
+                    continue
+                with pytest.raises(ReefError) as refusal:
+                    validate_component_trainers(bound, components)
+                if names == (HARNESS, HARNESS):
+                    assert "distinct" in str(refusal.value)
+                elif names == (HARNESS,) and not declared:
+                    assert "serving no component" in str(refusal.value)
+                elif names == ("config",) and declared:
+                    assert "does not serve" in str(refusal.value)
 
 
-@pytest.mark.unit
-def test_dispatcher_runs_the_weights_jobs_and_the_harness_on_their_own_workers(
-    tmp_path: Path, dispatchers: Dispatchers
-) -> None:
-    """Each trainer has its worker: the weights worker submits a job per request and commits its checkpoint and end,
-    and each job starts from the checkpoint of the job before it."""
-    training = WeightsJobComponent(tmp_path / "checkpoints")
-    dispatcher, _ = dispatchers.open(training=training, hold_local_cycles=True)
-    scenario = loaded(dispatcher)
-    for component in (WEIGHTS, HARNESS, WEIGHTS, HARNESS):
-        queue_request(scenario, component=component)
-    dispatcher.open_local_cycles()
-
-    def both_trained_twice() -> bool:
-        ended = training_components(_scenario(dispatcher))
-        return ended.count(WEIGHTS) == ended.count(HARNESS) == 2
-
-    assert became_true(both_trained_twice, timeout_seconds=20), "both component workers did not train twice"
-    current = _scenario(dispatcher)
-    assert component_files(current, current.repository.require_current_artifact()) == {
-        WEIGHTS: "weights job 2",
-        HARNESS: "harness step 2",
-    }
-    first, second = training.submitted
-    assert second.start == training.statuses[first.job_id].checkpoints[-1].path
-    assert dispatcher.training_status.build()["error"] is None
-
-
-@pytest.mark.unit
-def test_a_restart_polls_the_running_weights_job_and_commits_its_checkpoint(
+@pytest.mark.integration
+def test_reload_then_restart_recovers_one_job_identity_and_the_next_requests_start(
     tmp_path: Path, dispatchers: Dispatchers
 ) -> None:
     """The running job is in the weights trainer's committed state, also after the harness moved the commit number.
@@ -1119,8 +1067,14 @@ def test_a_restart_polls_the_running_weights_job_and_commits_its_checkpoint(
     factory = _repository(tmp_path)
     dispatcher, _ = dispatchers.open(training=training, hold_local_cycles=True, backend_factory=factory)
     scenario = loaded(dispatcher)
-    submit_request(scenario, WEIGHTS)
+    request = queue_request(scenario, component=WEIGHTS)
+    assert checked_commit(scenario, WEIGHTS) is not None
     [job] = submitted_jobs(training, 1)
+    old = scenario
+    scenario = reload_agent(dispatcher)
+    assert scenario is not old and scenario.store.history() == ()
+    assert commit_submission(scenario, WEIGHTS) == request
+    assert training.submitted == [job] and scenario.store.history()[-1].training_job_id == job.job_id
     assert scenario.next_commit(WEIGHTS) is None
     train(scenario, HARNESS)
     queue_request(scenario, "t2", component=WEIGHTS)
@@ -1139,8 +1093,8 @@ def test_a_restart_polls_the_running_weights_job_and_commits_its_checkpoint(
     assert second.start == str(tmp_path / "checkpoints" / "1")
 
 
-@pytest.mark.unit
-def test_a_weights_start_cancels_the_running_job_and_moves_the_next_jobs_start(
+@pytest.mark.integration
+def test_replacing_the_weights_start_cancels_only_the_running_job_then_publishes_its_successor(
     tmp_path: Path, dispatchers: Dispatchers
 ) -> None:
     """A new start imports the snapshot into the training component and cancels the running job. The next job
@@ -1171,9 +1125,24 @@ def test_a_weights_start_cancels_the_running_job_and_moves_the_next_jobs_start(
     # The cancelled job stays until the trainer commits its end as failed; it continues no start.
     assert [(job.job_id, job.cancelled) for job in state.jobs] == [(running.job_id, True)]
     assert state.continuing_job is None
+    assert state.start is not None
     assert SnapshotStart.from_text(state.start) == SnapshotStart(scenario.repository.start_artifact.revision)
     settle_weights_job(scenario)
-    ended = scenario.store.history()[-1].metrics["training_job"]
+    metrics = scenario.store.history()[-1].metrics
+    assert metrics is not None
+    ended = metrics["training_job"]
     assert (ended["job_id"], ended["event"]) == (running.job_id, "failed") and "start changed" in ended["error"]
     submit_request(scenario, WEIGHTS)
     assert submitted_jobs(training, 3)[-1].start == str(training.imported[-1])
+
+    assert len(set(training.imported)) == 1
+    imported = list(training.imported)
+    training.finish(training.submitted[-1])
+    settle_weights_job(scenario)
+    rebuilt = reload_agent(dispatcher)
+    assert job_events(rebuilt)[-3:] == ["submitted", "checkpoint", "finished"]
+    assert component_files(rebuilt, rebuilt.repository.require_current_artifact()) == {
+        WEIGHTS: "weights job 3",
+        HARNESS: "harness seed",
+    }
+    assert training.imported == imported
