@@ -2,18 +2,30 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from abc import abstractmethod
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from reef.artifact.base_root import MODEL_INPUT
+from reef.core.errors import InternalError
+from reef.core.training_jobs import SavedCheckpoint
 from reef.protocol.samples import TaskSample
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json
 from reef.train.component import ScenarioRoot
 from reef.train.local_jobs import LocalJobComponent, saved_checkpoints
-from reef.train.slime_backend.checkpoints import START_STATE, SlimeStart, published_start
+from reef.train.slime_backend.checkpoints import (
+    PUBLISHED_START,
+    START_STATE,
+    SlimeStart,
+    ensure_root_id,
+    resolve_published_start,
+    write_published_start,
+)
 from reef.train.slime_backend.dataset import save_root
 from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.objectives import resolve_objective
@@ -98,6 +110,7 @@ class SlimeJobs(LocalJobComponent):
         self.lora = lora
         root = self.root_of(args)
         self.root = root
+        self.root_id = ensure_root_id(root)
         self.starts_root = root / STARTS_DIRECTORY
         # The start of the startup weights, which the workers make from the model when they start.
         self.base_start_dir = self.starts_root / BASE_START
@@ -153,6 +166,46 @@ class SlimeJobs(LocalJobComponent):
             )
         return self.base_start
 
+    @contextmanager
+    def upload_checkpoint_dir(self, checkpoint: SavedCheckpoint) -> Iterator[Path]:
+        """Yield the directory to validate and upload for ``checkpoint``.
+
+        For legacy snapshots whose ``PUBLISHED_START`` lacks ``root_id`` and ``relative_start`` while the relocated
+        ``checkpoint.path`` lies under ``self.root``, stage an upload-local directory that symlinks all other entries
+        and writes a ``PUBLISHED_START`` carrying ``self.root_id`` and ``relative_start``, leaving the shared artifact
+        untouched on disk.
+        """
+        if checkpoint.artifact_path is None:
+            raise InternalError(f"the {self.facts.name} training component reported a checkpoint with no directory")
+        artifact_dir = Path(checkpoint.artifact_path)
+        start_dir = Path(checkpoint.path)
+        note: dict[str, Any] | None = None
+        if (artifact_dir / PUBLISHED_START).exists():
+            try:
+                note = read_json(artifact_dir / PUBLISHED_START)
+            except ValueError:
+                note = None
+        has_root_ref = (
+            note is not None
+            and isinstance(note.get("root_id"), str)
+            and bool(note["root_id"])
+            and isinstance(note.get("relative_start"), str)
+            and bool(note["relative_start"])
+        )
+        if note is None or not start_dir.is_relative_to(self.root) or has_root_ref:
+            yield artifact_dir
+            return
+        relative_start = start_dir.relative_to(self.root).as_posix()
+        with tempfile.TemporaryDirectory(prefix="reef-slime-upload-") as temporary:
+            staged = Path(temporary) / "artifact"
+            staged.mkdir()
+            for entry in artifact_dir.iterdir():
+                if entry.name == PUBLISHED_START:
+                    continue
+                os.symlink(entry.absolute(), staged / entry.name)
+            write_published_start(staged, start_dir, root_id=self.root_id, relative_start=relative_start)
+            yield staged
+
     def import_start(self, artifact_dir: Path) -> str:
         """The start that the snapshot in ``artifact_dir`` came from (``published_start``); ``ValueError``, the
         facts' refusal, for a snapshot that notes none.
@@ -162,7 +215,7 @@ class SlimeJobs(LocalJobComponent):
         checkpoint.
         """
         self.facts.check_import_start(artifact_dir)
-        return published_start(artifact_dir)
+        return resolve_published_start(artifact_dir, root=self.root, root_id=self.root_id)
 
     def job_parameters(self, parameters: Mapping[str, Any], *, is_submitted: bool = False) -> SlimeJobParameters:
         """``parameters`` as a value. ``ValueError``: a parameter is unknown or malformed, the objective does not

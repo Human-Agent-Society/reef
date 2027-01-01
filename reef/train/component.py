@@ -24,7 +24,8 @@ from __future__ import annotations
 import json
 import os
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -533,6 +534,17 @@ class TrainingComponent(ABC):
         """The parts of the scenario component that ``checkpoint`` changed from ``start``, which the
         training service records with the checkpoint for the job listing. The default is none."""
         return frozenset()
+
+    @contextmanager
+    def upload_checkpoint_dir(self, checkpoint: SavedCheckpoint) -> Iterator[Path]:
+        """Yield the directory to validate and upload for ``checkpoint``.
+
+        Raises ``InternalError`` when ``checkpoint.artifact_path`` is ``None``. Subclasses may override this to stage
+        upload-local metadata without mutating the shared checkpoint directory on disk.
+        """
+        if checkpoint.artifact_path is None:
+            raise InternalError(f"the {self.facts.name} training component reported a checkpoint with no directory")
+        yield Path(checkpoint.artifact_path)
 
     @abstractmethod
     def import_start(self, artifact_dir: Path) -> str:
