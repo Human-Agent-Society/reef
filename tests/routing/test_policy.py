@@ -1692,3 +1692,30 @@ def test_validation_checks_the_candidate_without_replacing_recovery_state(keywor
             assert current.controller.validate_candidate() == expected
             assert current.state() == journal
             assert RoutingSnapshot.load(current.controller.startup_source()).version == current.startup_version
+
+
+@settings(deadline=None, max_examples=4)
+@given(keyword=st.from_regex("[a-z]{1,7}", fullmatch=True))
+def test_prepare_recovers_even_when_the_configured_candidate_is_broken(keyword):
+    with TemporaryDirectory() as root, pytest.MonkeyPatch.context() as patch:
+        patch.setattr("sys.platform", "linux")
+        directory = Path(root)
+        with started_case(directory, write_source(directory / "source.json", keyword=keyword)) as current:
+            state = current.state()
+            state["pending"] = {"to_etag": '"new"'}
+            (current.controller.registry.directory / "policy-state.json").write_text(json.dumps(state))
+            current.source.write_text("not: [a manifest")
+            with pytest.raises(ValueError):
+                current.controller.validate_candidate()
+        owner = RoutingDeploymentController(
+            current.controller.policy,
+            current.controller.service,
+            FakeRuntime([]),
+            registry_root=directory / "registry",
+        )
+        try:
+            owner.prepare()
+            assert owner.snapshot_version == current.startup_version
+        finally:
+            owner.registry.release()
+            owner.release_control_directory()
