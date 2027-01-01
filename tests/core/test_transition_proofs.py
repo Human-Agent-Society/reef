@@ -334,3 +334,155 @@ def test_shared_node_is_charged_once_independent_of_eviction_order_or_paging():
         Implies(first + second < refs, forward == 0),
         Implies(first + second == refs, forward == size),
     )
+
+
+@pytest.mark.unit
+def test_unacknowledged_operation_never_reuses_a_durable_commit_number():
+    """One owner. A lost reply can hide one committed nontraining operation.
+
+    A failed history read or reload must preserve uncertainty across any number
+    of attempts. A successful reload reconstructs the durable prefix.
+    """
+    memory, durable = Ints("memory durable")
+    pending, available, persisted, reply = Bools("pending available persisted reply")
+    ready = Or(Not(pending), available)
+    current = If(And(ready, pending), durable, memory)
+    accepted = And(ready, persisted)
+    end = If(accepted, durable + 1, durable)
+    visible = If(And(accepted, reply), current + 1, current)
+    uncertain = Or(Not(ready), And(ready, Not(And(persisted, reply))))
+    prove(
+        [memory >= 0, durable >= memory, durable <= memory + 1, Implies(durable > memory, pending)],
+        Implies(ready, current + 1 == durable + 1),
+        Implies(Not(ready), And(visible == memory, end == durable, uncertain)),
+        And(visible <= end, end <= visible + 1, Implies(visible < end, uncertain)),
+    )
+
+
+@pytest.mark.unit
+def test_upload_without_a_head_change_requires_only_the_final_publication_fence():
+    """Reader owns a continuous interval. The upload modifies no visible state.
+
+    A writer holds the publication lock from record append through sequence advance.
+    A reader may inspect the three fields in any order inside its interval.
+    """
+    upload, append, move, advance = Reals("upload append move advance")
+    start, end, log_read, head_read, number_read = Reals("start end log_read head_read number_read")
+    times = [upload < append, append <= move, move <= advance]
+    reads = [And(start <= read, read <= end) for read in (log_read, head_read, number_read)]
+    exclusion = Or(end < append, start > advance)
+    prove(
+        [*times, *reads, exclusion],
+        (log_read >= append) == (head_read >= move),
+        (head_read >= move) == (number_read >= advance),
+    )
+    # A read can finish during staging. Without the fence a mixed read exists.
+    witness = Solver()
+    witness.add(*times, *reads)
+    assert witness.check(start > upload, end < append, exclusion) == sat
+    assert witness.check(log_read >= append, number_read < advance) == sat
+
+
+@pytest.mark.unit
+def test_process_log_drain_partitions_this_start_and_decreases_the_snapshot_backlog():
+    """ProcessWorker.read_log and _Stack._drain_log under one reader lock on an append-only file.
+
+    The initial offset is zero. A successful nonempty read advances by the number of bytes copied.
+    The file may grow between RPCs, but the first observed end remains fixed for this drain.
+    """
+    start, offset, end, size, count, byte = Ints("start offset end size count byte")
+    position = start + offset
+    available = size - position
+    request = If(available > 65536, 65536, available)
+    after = offset + count
+    prior = And(start <= byte, byte < position)
+    copied = And(position <= byte, byte < position + count)
+    prefix = And(start <= byte, byte < start + after)
+    remaining = If(after < end, end - after, 0)
+    prove(
+        [start >= 0, offset >= 0, offset < end, start + end <= size, count > 0, count <= request],
+        If(prior, 1, 0) + If(copied, 1, 0) == If(prefix, 1, 0),
+        Implies(byte < start, Not(copied)),
+        start + after <= size,
+        And(remaining >= 0, remaining < end - offset),
+        Implies(And(size == start + end, remaining == 0), start + after == size),
+    )
+
+
+@pytest.mark.unit
+def test_trial_sweep_never_overlaps_a_serving_peer_in_the_same_work_directory():
+    """One service_trial_sandboxes lease file, initially empty. Model successful flock operations only.
+
+    Release of an exclusive lock and acquisition of a shared lock are separate actions so another process
+    can intervene. A replica enters service only after acquiring its own shared lock and stops before
+    releasing it. A startup sweep runs entirely inside an exclusive interval.
+    """
+    shared, serving = Ints("shared serving")
+    exclusive = Bool("exclusive")
+    begin, finish, acquire, enter, leave, release = Bools("begin finish acquire enter leave release")
+    next_exclusive = Or(begin, And(exclusive, Not(finish)))
+    next_shared = shared + If(acquire, 1, 0) - If(release, 1, 0)
+    next_serving = serving + If(enter, 1, 0) - If(leave, 1, 0)
+
+    def valid(readers, workers, sweeping):
+        return And(workers >= 0, workers <= readers, Implies(sweeping, readers == 0))
+
+    prove(
+        [
+            valid(shared, serving, exclusive),
+            sum(If(op, 1, 0) for op in (begin, finish, acquire, enter, leave, release)) == 1,
+            Implies(begin, And(Not(exclusive), shared == 0)),
+            Implies(finish, exclusive),
+            Implies(acquire, Not(exclusive)),
+            Implies(Or(enter, release), shared > serving),
+            Implies(leave, serving > 0),
+        ],
+        valid(next_shared, next_serving, next_exclusive),
+        Implies(Or(exclusive, next_exclusive), And(serving == 0, next_serving == 0)),
+        Implies(serving > 0, Not(begin)),
+    )
+
+
+@pytest.mark.unit
+def test_retry_of_a_stopped_prefix_does_not_admit_its_missing_suffix():
+    """A retained cancelled item or the retry marker suffices until explicit resume."""
+    total, queued, cancelled, limit = Ints("total queued cancelled limit")
+    resume = Bool("resume")
+    missing = total - queued
+    remaining_cancelled = If(resume, 0, cancelled)
+    mark = If(And(Not(resume), cancelled == 0), missing, 0)
+    held = Or(remaining_cancelled > 0, mark > 0)
+    offered = If(held, 0, If(missing < limit, missing, limit))
+    domain = [queued > 0, total > queued, cancelled >= 0, cancelled <= queued, limit > 0]
+    prove(
+        domain,
+        Implies(Not(resume), offered == 0),
+        Implies(resume, And(offered > 0, offered <= limit, queued + offered <= total)),
+    )
+    # Previously a cancel between rollouts left no item to hold the suffix.
+    witness = Solver()
+    witness.add(*domain, Not(resume), cancelled == 0)
+    assert witness.check(remaining_cancelled == 0, missing > 0) == sat
+
+
+@pytest.mark.unit
+def test_a_completed_submission_cannot_execute_twice_under_the_run_lock():
+    """One directory and identity, serial claims, durable result before releasing the lock.
+
+    A crash between execution and durable result publication is outside this claim.
+    """
+    count, original, mtime, stamp, rewritten = Ints("count original mtime stamp rewritten")
+    published, adopted, claimed, eligible, dated = Bools("published adopted claimed eligible dated")
+    execute = And(claimed, eligible, Not(published))
+    runs = count + If(execute, 1, 0)
+    result = Or(published, execute)
+    prior = If(dated, stamp, mtime)
+    after_stamp = If(adopted, prior, stamp)
+    after_mtime = If(adopted, rewritten, mtime)
+    after_time = If(Or(adopted, dated), after_stamp, after_mtime)
+    prove(
+        [count >= 0, count <= 1, published == (count == 1), original == prior],
+        And(runs >= 0, runs <= 1, result == (runs == 1)),
+        Implies(published, runs == count),
+        after_time == original,
+    )

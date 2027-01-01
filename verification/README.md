@@ -81,6 +81,10 @@ the right column compare Reef behavior with concrete expectations.
 | Rollout packing | Positive limits and non-negative input counts preserve capacity. Only a newly opened singleton can be oversized. | train/test_step_scheduling.py |
 | Remainder policy | Given a whole-step prefix and a Euclidean remainder, dropping the tail preserves at least one full step and precisely the prefix before shuffling. | train/test_training_invariants.py |
 | Scenario append | An accepted append advances one slot. Replays and conflicts leave the prior prefix intact. Payload identity follows the store's equivalence relation. | control/test_commit_properties.py |
+| Lost reply | One writer and at most one unresolved operation preserve the durable prefix across repeated outages. A new operation can only take the next free number. | control/test_reef_concurrency.py |
+| Snapshot publication | For immutable uploads with no head advance, excluding readers from append through sequence advance prevents mixed reads. Removing that exclusion admits a counterexample. | control/test_reef_concurrency.py |
+| Stopped suffix | With retained templates, a cancelled item or a retry marker holds every unstarted position until resume. | control/test_evaluation_properties.py |
+| Job takeover | With a stable identity, a run lock and a durable result before release, each successful run consumes its claim once and adoption preserves submission order. A crash before writing the result is excluded. | train/test_local_job_properties.py |
 | Retry admission | Every ready or blocked item is accounted for. A cap decrease cannot increase existing excess. | control/test_evaluation_properties.py |
 | Worker return | Returning a claim leaves the failed-attempt count unchanged. Capacity deferrals are a subset of returns. | storage/test_work_queue_properties.py |
 | Log rebasing | A fitting prefix and at most one terminal marker stay within the limit after removing a previous marker. | execution/test_attempt_properties.py |
@@ -91,6 +95,8 @@ the right column compare Reef behavior with concrete expectations.
 | Endpoint retirement | A due stop stays due after clock rollback. One queue timestamp bounds a deferred retry by both backoff and the remaining deadline. | control/test_serving_worker_properties.py |
 | Record eviction | With unique positive sequences and rows locked through deletion, replaying a scanned eviction cannot remove a replacement or charge twice. | storage/test_lifecycle_properties.py |
 | Shared trajectories | With disjoint releases and no intervening writes, paging and release order preserve total bytes charged when the last reference leaves. | storage/test_data_store.py |
+| Process log | For append-only output and serialized drains, each nonempty read extends the prefix since launch exactly once and strictly reduces the initial backlog. | deploy/test_process_executors.py |
+| Trial cleanup | For services sharing a lease file, exclusive startup cleanup never overlaps a serving replica, even with a gap between releasing the exclusive lock and acquiring a shared lock. | deploy/test_service_properties.py |
 | Tool announcements | For path-independent matches, the earliest path for each prefix stays optimal under skip and take transitions. | inference/test_chat_stream.py |
 
 [Validator checks](../tests/core/test_state_invariants.py) enumerate 320 work-state tuples and
