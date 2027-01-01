@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Self
 
 from reef.core.plugins import NoSettings
-from reef.protocol.samples import FILES_DIGEST_PATTERN, TaskFiles
+from reef.protocol.samples import FILES_DIGEST_PATTERN
 from reef.storage.data.item_kinds import TASK_PARTITION_PREFIX
 from reef.storage.data.tasks import (
     DIGEST_CHUNK_BYTES,
@@ -492,7 +492,9 @@ class LocalTaskFileStore(TaskFileStore):
         remove_task_tree(trash)
         return True
 
-    def reclaim_unused(self, referenced: Callable[[set[TaskFiles]], set[TaskFiles]], *, now: float, ttl: float) -> int:
+    def reclaim_unused(
+        self, referenced: Callable[[set[tuple[str, str]]], set[tuple[str, str]]], *, now: float, ttl: float
+    ) -> int:
         if not self.directory.is_dir():
             return 0
         deleted = 0
@@ -507,17 +509,17 @@ class LocalTaskFileStore(TaskFileStore):
                 except OSError:
                     logger.warning("could not remove retired task directory %s", retired, exc_info=True)
             candidates = {
-                TaskFiles(partition, digest)
+                (partition, digest)
                 for partition, digest in self.digests()
                 if partition.startswith(TASK_PARTITION_PREFIX)
             }
             if not candidates:
                 return 0
             used = referenced(candidates)
-            for files in candidates:
-                marker = self.partition_directory(files.partition) / ".unused" / files.digest
+            for partition, digest in candidates:
+                marker = self.partition_directory(partition) / ".unused" / digest
                 try:
-                    if files in used:
+                    if (partition, digest) in used:
                         marker.unlink(missing_ok=True)
                         continue
                     # Age starts at the first observation without a reference, never at file creation.
@@ -526,11 +528,11 @@ class LocalTaskFileStore(TaskFileStore):
                         marker.touch()
                         os.utime(marker, (now, now))
                     if marker.stat().st_mtime <= now - ttl:
-                        deleted += self.delete(files.partition, files.digest)
+                        deleted += self.delete(partition, digest)
                 except FileNotFoundError:
                     continue
                 except OSError:
-                    logger.warning("could not reclaim task files %s", files, exc_info=True)
+                    logger.warning("could not reclaim task files %s", (partition, digest), exc_info=True)
         return deleted
 
     def close(self) -> None:

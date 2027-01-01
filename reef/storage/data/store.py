@@ -559,7 +559,7 @@ class DataStore(ABC):
             self.deleted_items.purge_before(now - DELETED_ITEM_TTL_SECONDS)
         self.task_files.reclaim_unused(self.referenced_task_files, now=now, ttl=TASK_FILES_TTL_SECONDS)
 
-    def referenced_task_files(self, candidates: set[TaskFiles]) -> set[TaskFiles]:
+    def referenced_task_files(self, candidates: set[tuple[str, str]]) -> set[tuple[str, str]]:
         """Which files are still used. A data plugin without a reference scan retains every candidate."""
         return candidates
 
