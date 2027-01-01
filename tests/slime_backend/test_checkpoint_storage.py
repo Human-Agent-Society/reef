@@ -899,7 +899,7 @@ def test_publication_rejects_a_count_added_to_a_checkpoint_saved_without_progres
     with TemporaryDirectory() as directory:
         root = Path(directory)
         storage = _storage(root, critic=True)
-        publication = {"step": 2, "metrics": {}, "objective": "sft", "algorithm_state": {}}
+        publication = {"step": 2, "metrics": {}, "objective": "sft", "algorithm_state": {"steps": 1}}
         with storage.admit(rollout_id=0):
             storage.begin_save("job", 0, reward=None, schedule_state=None, publication=publication)
             hf, actor, value = storage.required_assets(0)
@@ -910,26 +910,30 @@ def test_publication_rejects_a_count_added_to_a_checkpoint_saved_without_progres
                 (path.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("0")
             storage.record_saved("job", 0, reward=None, schedule_state=None)
 
-        restarted = _storage(root, critic=True)
-        record = restarted.completed_record("job", 0)
+        # A retry knows only the export template and actor root. The catalog must identify the critic.
+        save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
+        record = storage.completed_record("job", 0)
         assert record["scheduler_samples"] == {} and record["schedule_state"] is None
         count_path = (value if critic else actor) / checkpoint_storage.SCHEDULER_SAMPLES
         offered = []
 
-        def add_count(saved):
-            offered.append(saved)
+        def publish(owner, checkpoint):
+            offered.append((owner, checkpoint.step))
+
+        def add_count(owner, checkpoint):
+            publish(owner, checkpoint)
             count_path.write_text(str(count))
 
         with pytest.raises(ValueError, match="scheduler"):
-            restarted.finish_publication("job", 0, 2, publish=add_count)
+            save.retry_publication("job", 0, 2, publish_checkpoint=add_count)
         with pytest.raises(ValueError, match="scheduler"):
-            restarted.finish_publication("job", 0, 2, publish=offered.append)
-        assert offered == [record]
-        assert restarted.completed_record("job", 0) == record
+            save.retry_publication("job", 0, 2, publish_checkpoint=publish)
+        assert offered == [("job", 2)]
+        assert storage.completed_record("job", 0) == record
         count_path.unlink()
-        restarted.finish_publication("job", 0, 2, publish=offered.append)
-        assert offered == [record, record]
-        assert restarted.completed_record("job", 0)["publication_result"] == "acknowledged"
+        save.retry_publication("job", 0, 2, publish_checkpoint=publish)
+        assert offered == [("job", 2), ("job", 2)]
+        assert storage.completed_record("job", 0)["publication_result"] == "acknowledged"
 
 
 @pytest.mark.property
@@ -2108,6 +2112,14 @@ def test_only_a_receipt_that_matches_the_save_can_release_the_publication(catalo
                 storage.record_saved("job", 0, reward=0.5, schedule_state=None)
 
         receipt = storage.receipt_path.read_bytes()
+        if cataloged:
+            record = storage.completed_record("job", 0)
+            # Losing a saved role in the catalog must not release the original receipt.
+            durable_io.write_json(storage._record_path(0), {**record, "assets": record["assets"][:-1]})
+            with pytest.raises(CheckpointStorageError, match="receipt"):
+                storage.validate_capacity()
+            assert storage.receipt_path.read_bytes() == receipt
+            durable_io.write_json(storage._record_path(0), record)
         changed = durable_io.read_json(storage.receipt_path)
         if change == "optimizer":
             changed["has_optimizer_state"] = False

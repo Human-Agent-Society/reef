@@ -1271,12 +1271,24 @@ def test_no_save_interval_allows_opsd_to_delegate_checkpointing_to_slimes_loop(i
     rows=st.integers(1, 7),
     updates=st.integers(0, 1),
     progress=st.sampled_from(
-        ["before_save", "after_save", "after_start", "recorded", "foreign_owner", "wrong_rollout", "unsafe_start"]
+        [
+            "before_save",
+            "after_save",
+            "after_start",
+            "legacy_start",
+            "conflicting_schedule",
+            "recorded",
+            "foreign_owner",
+            "wrong_rollout",
+            "unsafe_start",
+        ]
     ),
 )
 @example(rows=2, updates=1, progress="before_save")
 @example(rows=2, updates=1, progress="after_save")
 @example(rows=2, updates=1, progress="after_start")
+@example(rows=2, updates=1, progress="legacy_start")
+@example(rows=2, updates=1, progress="conflicting_schedule")
 @example(rows=2, updates=1, progress="recorded")
 @example(rows=2, updates=1, progress="foreign_owner")
 @example(rows=2, updates=1, progress="wrong_rollout")
@@ -1307,10 +1319,22 @@ def test_restart_recovers_only_owned_rollouts_and_distinguishes_planned_from_con
         saved_start = tmp_path / "reef-starts" / "rollout_0"
         storage = checkpoint_storage(tmp_path)
         if progress not in ("before_save", "after_save"):
-            storage.complete("another-job" if progress == "foreign_owner" else "job-0", 0, reward=1.0)
+            schedule = LearningRateScheduleState(WARMUP, updates)
+            storage.complete(
+                "another-job" if progress == "foreign_owner" else "job-0",
+                0,
+                reward=1.0,
+                schedule_state=None if progress == "conflicting_schedule" else schedule.to_dict(),
+            )
+            if progress == "legacy_start":
+                # Older catalogs left progress entirely to the saved start.
+                record = read_json(storage._record_path(0))
+                record.pop("scheduler_samples")
+                record.pop("schedule_state")
+                write_json(storage._record_path(0), record)
             target = tmp_path / "unrelated" if progress == "unsafe_start" else saved_start
             rollout_id = 1 if progress == "wrong_rollout" else 0
-            SlimeStart(rollout_id, "sft", {"steps": 1}, LearningRateScheduleState(WARMUP, updates)).write(target)
+            SlimeStart(rollout_id, "sft", {"steps": 1}, schedule).write(target)
             if progress == "unsafe_start":
                 saved_start.parent.mkdir()
                 saved_start.symlink_to(target, target_is_directory=True)
@@ -1338,7 +1362,12 @@ def test_restart_recovers_only_owned_rollouts_and_distinguishes_planned_from_con
         )
         status = finished(stack.component, "job-0")
 
-        errors = {"foreign_owner": "wrong owner", "wrong_rollout": "wrong rollout", "unsafe_start": "unsafe"}
+        errors = {
+            "foreign_owner": "wrong owner",
+            "wrong_rollout": "wrong rollout",
+            "unsafe_start": "unsafe",
+            "conflicting_schedule": "recipe schedule",
+        }
         if progress in errors:
             assert status.state == "failed" and errors[progress] in status.error
             assert status.checkpoints == ()
@@ -1354,7 +1383,7 @@ def test_restart_recovers_only_owned_rollouts_and_distinguishes_planned_from_con
             assert stack.group.train_calls == [(0, ["packed"])]
             assert stack.worker_switch(0)["learning_rate_schedule_state"]["completed_steps"] == 0
             assert checkpoint.path == str(tmp_path / "reef-starts" / "rollout_0")
-        elif progress in ("after_save", "after_start"):
+        elif progress in ("after_save", "after_start", "legacy_start"):
             assert stack.group.train_calls == []
             assert (status.metrics["rollout_id"], status.metrics["resumed"]) == (0, 1)
             assert checkpoint.path == str(tmp_path / "reef-starts" / "rollout_0")
