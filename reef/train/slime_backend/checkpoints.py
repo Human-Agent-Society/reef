@@ -20,6 +20,8 @@ from reef.core.weight_layout import ADAPTER_DIR
 from reef.storage.durable_files import fsync_dir, read_json, write_json
 from reef.train.learning_rate import LearningRateScheduleState
 
+#: The starts under the shared save root.
+STARTS_DIRECTORY = "reef-starts"
 #: A start directory's description of the weights a later job continues from.
 START_STATE = "start.json"
 #: A published snapshot's note of the start that it came from, a JSON object ``{"start": <absolute path>}`` and, when
@@ -242,6 +244,17 @@ def resolve_published_start(artifact_dir: Path, *, root: Path, root_id: str) -> 
                 if candidate.is_relative_to(root):
                     return str(candidate)
     return start
+
+
+def published_export_directory(export: Path, start: Path) -> Path:
+    """Check the start on this mount and return the export path on the mount that wrote the link."""
+    root = start.parent.parent
+    root_id = read_root_id(root)
+    original = Path(published_start(export))
+    resolved = str(original) if root_id is None else resolve_published_start(export, root=root, root_id=root_id)
+    if resolved != str(start) or original.parts[-2:] != start.parts[-2:] or ".." in original.parts:
+        raise ValueError("no matching saved checkpoint for the published start")
+    return original.parent.parent / export.relative_to(root)
 
 
 @dataclass(frozen=True)

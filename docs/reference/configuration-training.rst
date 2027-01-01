@@ -269,7 +269,9 @@ terminal failure or with no space to start workers, use the same ``SaveRoot.of_o
   can finish the save on another mount even before the start link exists. Keep the root ID file when
   moving the save. An older marker without a root ID needs the original path or a matching start link.
 - Only if the export is no longer needed, call ``root.abandon_publication(job_id, rollout_id, step)``. This
-  records abandonment before allowing eviction. Neither operation can interrupt a publisher already running.
+  records abandonment before allowing eviction. If the save receipt remains but the export marker is
+  missing, Reef still checks the owner, step and saved state before accepting abandonment. Neither operation
+  can interrupt a publisher already running.
 
 Without a publisher, new saves use the existing retention policy. Upgrade every runner sharing a root before
 enabling the hook. Resolve all pending transfers before rolling back.

@@ -612,7 +612,7 @@ def test_recovery_on_another_mount_uses_the_same_root_and_rollout(tmp_path, monk
 
 @pytest.mark.unit
 @pytest.mark.parametrize("cataloged", [False, True])
-@pytest.mark.parametrize("recovery", ["worker", "transfer", "foreign", "wrong_path"])
+@pytest.mark.parametrize("recovery", ["worker", "transfer", "foreign", "wrong_path", "legacy_link", "abandon"])
 def test_a_relocated_receipt_keeps_the_export_bound_to_its_save_root(tmp_path, monkeypatch, cataloged, recovery):
     original = tmp_path / "first"
     relocated = tmp_path / "second"
@@ -637,10 +637,36 @@ def test_a_relocated_receipt_keeps_the_export_bound_to_its_save_root(tmp_path, m
     finally:
         stack.component.close()
 
+    if recovery == "legacy_link":
+        export = stack.storage.pair_paths(0)[0]
+        marker = export / HF_COMPLETE_MARKER
+        payload = read_json(marker)
+        payload.pop("root_id")
+        write_json(marker, payload)
+        start = original / "reef-starts" / "rollout_0"
+        write_published_start(
+            export,
+            start,
+            root_id=read_json(original / ROOT_ID_FILE)["root_id"],
+            relative_start=start.relative_to(original).as_posix(),
+        )
     original.rename(relocated)
     storage = checkpoint_storage(relocated)
     save = SaveRoot.of_options(storage.hf_template, str(storage.megatron_root))
     assert storage.receipt_path.exists()
+    if recovery == "abandon":
+        (storage.pair_paths(0)[0] / HF_COMPLETE_MARKER).unlink()
+        with pytest.raises(CheckpointStorageError, match="incomplete"):
+            save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
+        for owner, step in (("other", 2), (job.job_id, 3)):
+            with pytest.raises(CheckpointStorageError, match=r"no matching publication|wrong owner"):
+                save.abandon_publication(owner, 0, step)
+        assert storage.receipt_path.exists() and storage.intent_path.exists() and not offered
+        save.abandon_publication(job.job_id, 0, 2)
+        assert not storage.validate_capacity()["blocked"]
+        assert storage.completed_record(job.job_id, 0)["publication_result"] == "abandoned"
+        assert not storage.receipt_path.exists() and not storage.intent_path.exists()
+        return
     if recovery in {"foreign", "wrong_path"}:
         if recovery == "foreign":
             write_json(relocated / ROOT_ID_FILE, {"root_id": "foreign"})

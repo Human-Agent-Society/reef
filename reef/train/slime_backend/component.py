@@ -82,7 +82,7 @@ from reef.train.slime_backend.arguments import (
     startup_architecture_arguments,
     written_flags,
 )
-from reef.train.slime_backend.checkpoints import START_STATE, SlimeStart
+from reef.train.slime_backend.checkpoints import START_STATE, STARTS_DIRECTORY, SlimeStart
 from reef.train.slime_backend.disposal import DISPOSAL_DEADLINE_S
 from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.jobs import (
@@ -118,7 +118,6 @@ from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
 from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
-from reef.train.slime_backend.single_job import STARTS_DIRECTORY
 from reef.train.task_rollouts import TooManyRolloutsFailedError
 
 logger = logging.getLogger(__name__)

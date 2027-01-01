@@ -23,7 +23,12 @@ from typing import Any
 from reef.core.errors import InternalError
 from reef.storage.durable_files import fsync_dir, mkdir_durable, read_json, write_json, write_text
 from reef.train.local_jobs import RESULT_FILE
-from reef.train.slime_backend.checkpoints import read_root_id
+from reef.train.slime_backend.checkpoints import (
+    PUBLISHED_START,
+    STARTS_DIRECTORY,
+    published_export_directory,
+    read_root_id,
+)
 
 POLICIES = {"latest", "best_reward"}
 Inventory = tuple[list[dict[str, Any]], list[str]]
@@ -262,6 +267,12 @@ def hf_export_complete(output_dir: Path, rollout_id: int, *, written_at: Path | 
     directory = output_dir.resolve()
     if "root_id" not in payload:
         # A legacy marker needs the writer's exact path, possibly from a validated start link.
+        if written_at is None and payload["directory"] != str(directory):
+            link = directory / PUBLISHED_START
+            if link.is_symlink() or not link.is_file():
+                return False
+            start = directory.parent.parent / STARTS_DIRECTORY / f"rollout_{rollout_id}"
+            written_at = published_export_directory(directory, start)
         return payload["directory"] == str(directory if written_at is None else written_at)
     root = directory.parent.parent
     root_id = read_root_id(root)
@@ -746,7 +757,7 @@ class CheckpointStorage:
         write_json(self.receipt_path, receipt)
         self.finish_saved(receipt)
 
-    def finish_saved(self, receipt: Mapping[str, Any]) -> None:
+    def finish_saved(self, receipt: Mapping[str, Any], *, abandoning: bool = False) -> None:
         """Finish catalog publication before capacity checks classify the saved pair as unowned.
 
         The receipt describes the finished save. This driver's optimizer and critic settings apply to later saves.
@@ -770,7 +781,7 @@ class CheckpointStorage:
                     expected = expected[:-1]
             if not same_save(intent, receipt) or assets != expected:
                 raise CheckpointStorageError("checkpoint save intent disagrees with the save receipt")
-        if publication is not None and not self.is_hf_export_complete(rollout_id):
+        if publication is not None and not abandoning and not self.is_hf_export_complete(rollout_id):
             raise CheckpointStorageError(f"incomplete checkpoint export for rollout {rollout_id}")
         if not same_checkpoint_state(receipt["assets"], self.saved_assets(rollout_id, assets)):
             raise CheckpointStorageError("checkpoint assets disagree with the save receipt")
@@ -851,7 +862,9 @@ class CheckpointStorage:
             },
         )
 
-    def recover_publication(self, job_id: str, rollout_id: int, step: int, *, cataloged: bool) -> None:
+    def recover_publication(
+        self, job_id: str, rollout_id: int, step: int, *, cataloged: bool, abandoning: bool
+    ) -> None:
         """Reconcile only this save, including a crash after writing its record but before clearing its journals."""
         receipt = self.read_save_receipt()
         intent = self.read_pending_intent()
@@ -862,7 +875,7 @@ class CheckpointStorage:
             if journal["job_id"] != job_id or journal["rollout_id"] != rollout_id or publication_step(journal) != step:
                 raise CheckpointStorageError(f"no matching publication for job {job_id} step {step}")
         if receipt is not None:
-            self.finish_saved(receipt)
+            self.finish_saved(receipt, abandoning=abandoning)
         elif intent is not None:
             if cataloged:
                 self.reconcile_intent(intent)
@@ -901,7 +914,9 @@ class CheckpointStorage:
             with self.hold_lock():
                 record = self.completed_record(job_id, rollout_id)
                 if type(step) is int and (record is None or publication_step(record) == step):
-                    self.recover_publication(job_id, rollout_id, step, cataloged=record is not None)
+                    self.recover_publication(
+                        job_id, rollout_id, step, cataloged=record is not None, abandoning=publish is None
+                    )
                     record = self.completed_record(job_id, rollout_id)
                 if record is None or type(step) is not int or record.get("publication", {}).get("step") != step:
                     raise CheckpointStorageError(f"no matching publication for job {job_id} step {step}")

@@ -30,10 +30,10 @@ from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES, OptionValue, 
 from reef.train.slime_backend.checkpoints import (
     PUBLISHED_START,
     START_STATE,
+    STARTS_DIRECTORY,
     SlimeStart,
-    published_start,
+    published_export_directory,
     read_root_id,
-    resolve_published_start,
     write_published_start,
 )
 from reef.train.slime_backend.dataset import save_root
@@ -54,8 +54,7 @@ from reef.train.slime_backend.settings import SlimeSettings
 logger = logging.getLogger(__name__)
 CheckpointPublisher = Callable[[str, SavedCheckpoint], None]
 
-#: The directory of the starts under a save root, and the name of the start that holds the startup weights.
-STARTS_DIRECTORY = "reef-starts"
+#: The name of the start that holds the startup weights.
 BASE_START = "base"
 #: The directory of the jobs under a save root.
 JOBS_DIRECTORY = "reef-jobs"
@@ -183,18 +182,7 @@ def check_publication_start(start: Path, export: Path, expected: SlimeStart, *, 
     link = export / PUBLISHED_START
     if any(path.is_symlink() for path in (start.parent, start, state, export, link)):
         raise ValueError("unsafe checkpoint start")
-    written_at = None
-    if not allow_missing or link.exists():
-        # The absolute start and export marker name the writer's mount. Import resolves the same
-        # root and rollout on this worker, which may use another mount.
-        root = start.parent.parent
-        root_id = read_root_id(root)
-        original = Path(published_start(export))
-        resolved = str(original) if root_id is None else resolve_published_start(export, root=root, root_id=root_id)
-        if resolved != str(start) or original.parts[-2:] != start.parts[-2:]:
-            raise ValueError("no matching saved checkpoint for the published start")
-        if original != start:
-            written_at = original.parent.parent / export.relative_to(root)
+    written_at = published_export_directory(export, start) if not allow_missing or link.exists() else None
     if expected.rollout_id is None or not hf_export_complete(export, expected.rollout_id, written_at=written_at):
         raise CheckpointStorageError(f"incomplete checkpoint export for rollout {expected.rollout_id}")
     if (not allow_missing or state.exists()) and not same_checkpoint_state(
