@@ -24,7 +24,7 @@ from typing import Any, cast
 
 from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.protocol.samples import SAMPLE_KINDS, SampleKind, TaskSample, TrajectorySample
-from reef.storage.data.items import ItemUse, StoredItem
+from reef.storage.data.items import ItemUse, SetMembers, StoredItem
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import SplitName
 
@@ -263,6 +263,15 @@ class SampleStore:
                 for item in self.data.read_many(self.owner, list(splits), content=False)
                 if item.kind in SAMPLE_KINDS
             )
+        return self.listed_uses(uses)
+
+    def listed_members(self, sample_ids: Sequence[str], members: SetMembers) -> tuple[ListedSample, ...]:
+        """What ``listed`` gives for ``sample_ids`` in the snapshot ``members``, which ``DataStore.set_members`` read
+        for this scenario. It reads no item again. An ID that is no member there is not listed."""
+        return self.listed_uses(members.uses(sample_ids))
+
+    def listed_uses(self, uses: list[ItemUse]) -> tuple[ListedSample, ...]:
+        """The listing of ``uses``, one use for each item, in the order of the items, with their train counts."""
         uses.sort(key=lambda use: use.sequence)
         listed: list[ListedSample] = []
         for chunk in batched(uses, MAX_QUERY_LIMIT):
@@ -351,6 +360,9 @@ class TrainerSamples:
 
     def listed(self, sample_ids: Sequence[str]) -> tuple[ListedSample, ...]:
         return self.store.listed(sample_ids)
+
+    def listed_members(self, sample_ids: Sequence[str], members: SetMembers) -> tuple[ListedSample, ...]:
+        return self.store.listed_members(sample_ids, members)
 
     @property
     def data(self) -> DataStore:
