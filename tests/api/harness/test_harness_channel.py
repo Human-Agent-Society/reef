@@ -324,6 +324,13 @@ def test_a_descriptor_layer_refuses_a_malformed_group_or_unknown_field(tmp_path,
     with pytest.raises(DescriptorError, match=re.escape(message)):
         load_descriptor(target)
 
+    corrected = descriptor_with(
+        tmp_path, "pi", lambda data: data["run"].__setitem__("layer", {"args": [["--mode", "local"]]})
+    )
+    assert corrected == target
+    repaired = load_descriptor(target)
+    assert repaired.layer is not None and repaired.layer.args == (("--mode", "local"),)
+
 
 @pytest.mark.property
 def test_all_descriptor_commands_reject_the_token_in_any_argument(tmp_path) -> None:

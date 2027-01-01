@@ -3,7 +3,7 @@
 import asyncio
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from enum import Enum
 from types import SimpleNamespace
@@ -1410,30 +1410,27 @@ def test_sampler_serializes_concurrent_base_client_initialization(client, sample
 @pytest.mark.integration
 @pytest.mark.parametrize("operation", ["base", "checkpoint", "kl"])
 def test_late_failure_of_a_poisoned_sampler_keeps_the_concurrent_replacement(client, sampler, operation):
-    # Two calls fail on the same sampler. One failure arrives only after the other has already replaced it.
+    # One retry completes. Hold the other failure until even that replacement has been retired.
     both_entered = threading.Barrier(2, timeout=5)
-    replacement_ready = threading.Event()
+    release_late = threading.Event()
 
     class PoisonedSampler(Sampler):
         def fail(self, *args, **kwargs):
             if both_entered.wait() == 1:
-                assert replacement_ready.wait(timeout=5)
+                assert release_late.wait(timeout=10)
             raise BadRequestError(POISONED)
 
         sample = compute_logprobs = fail
 
-    class ReadySampler(Sampler):
-        def sample(self, **kwargs):
-            replacement_ready.set()
-            return super().sample(**kwargs)
-
+    class Replacement(Sampler):
         def compute_logprobs(self, prompt):
-            replacement_ready.set()
+            if self.refusal:
+                raise self.refusal
             return super().compute_logprobs(prompt)
 
     path = "tinker://run/sampler" if operation == "checkpoint" else None
     poisoned = PoisonedSampler(client._sdk.events)
-    replacement = ReadySampler(client._sdk.events)
+    replacement = Replacement(client._sdk.events)
     client._service.sampler = replacement
     owner = client if operation == "kl" else sampler
     if path:
@@ -1450,11 +1447,21 @@ def test_late_failure_of_a_poisoned_sampler_keeps_the_concurrent_replacement(cli
     expected = [[-0.5, -0.7]] if operation == "kl" else (20, 21)
     with ThreadPoolExecutor(max_workers=2) as pool:
         pending = [pool.submit(invoke) for _ in range(2)]
+        latest = Sampler(client._sdk.events)
+        try:
+            assert next(as_completed(pending, timeout=5)).result() == expected
+            assert (sampler.clients[path] if path else owner.base_client) is replacement
+            replacement.refusal = BadRequestError(POISONED)
+            client._service.sampler = latest
+            assert invoke() == expected
+            assert (sampler.clients[path] if path else owner.base_client) is latest
+        finally:
+            release_late.set()
         assert [future.result(timeout=10) for future in pending] == [expected, expected]
-    assert (sampler.clients[path] if path else owner.base_client) is replacement
+    assert (sampler.clients[path] if path else owner.base_client) is latest
     assert invoke() == expected
     creations = [event for event in client._sdk.events if event[0] in {"base_sampler", "sampler"}]
-    assert creations == [("sampler", path) if path else ("base_sampler", client._model)]
+    assert creations == [("sampler", path) if path else ("base_sampler", client._model)] * 2
 
 
 @pytest.mark.unit

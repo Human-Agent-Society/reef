@@ -295,6 +295,11 @@ def test_the_loss_distils_the_chosen_candidate_on_the_shared_ids(
     )
     assert metrics["distill_subset_mode_id"].item() == ("student", "overlap", "teacher").index(subset_mode)
 
+    # A change of column order preserves token identities and candidate scores.
+    permuted = {key: [row.flip(-1) for row in rows] if "topk" in key else rows for key, rows in batch.items()}
+    reordered = assert_expected_loss(worker, settings, args, permuted, seed=7)
+    torch.testing.assert_close(reordered, metrics, rtol=1e-5, atol=1e-6)
+
 
 @pytest.mark.unit
 @pytest.mark.parametrize(

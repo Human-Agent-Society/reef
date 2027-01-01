@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -66,16 +67,23 @@ def test_tracing_settings_defaults_to_disabled_and_rejects_unknown_settings() ->
 
 @pytest.mark.integration
 def test_tracing_settings_take_both_spellings_and_keep_the_header_names() -> None:
-    tracing = {
-        "enabled": True,
-        "endpoint": " http://collector:4318/v1/traces ",
-        "service-name": "reef-prod",
-        "headers": {"x-team": "ml", "x_team": "a"},
-    }
-    settings = service_config_from_mapping({"reef": {}, "observability": {"tracing": tracing}})
-    config = TracingSettings.from_mapping(settings.tracing_config)
-    assert config.enabled and config.endpoint == "http://collector:4318/v1/traces"
-    assert (config.service_name, config.headers) == ("reef-prod", {"x-team": "ml", "x_team": "a"})
+    for spelling in ("service-name", "service_name"):
+        headers = {"x-team": "ml", "x_team": "a"}
+        tracing = {
+            "enabled": True,
+            "endpoint": " http://collector:4318/v1/traces ",
+            spelling: "reef-prod",
+            "headers": headers,
+        }
+        settings = service_config_from_mapping({"reef": {}, "observability": {"tracing": tracing}})
+        config = TracingSettings.from_mapping(settings.tracing_config)
+        headers.clear()
+        assert config.enabled and config.endpoint == "http://collector:4318/v1/traces"
+        assert (config.service_name, config.headers) == ("reef-prod", {"x-team": "ml", "x_team": "a"})
+        outgoing = config.request_headers()
+        assert outgoing == {"x-team": "ml", "x_team": "a"}
+        outgoing["x-team"] = "changed"
+        assert config.request_headers() == {"x-team": "ml", "x_team": "a"}
     with pytest.raises(ValueError, match=r"observability\.tracing names service-name twice, in both spellings"):
         TracingSettings.from_mapping({"service-name": "a", "service_name": "b"})
 
@@ -101,12 +109,17 @@ def test_tracing_credential_comes_from_config_or_environment_and_stays_out_of_re
 
 
 @pytest.mark.integration
-def test_disabled_tracing_builds_no_observer_and_needs_no_sdk() -> None:
+def test_disabled_tracing_builds_no_observer_and_needs_no_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "reef.observability.open_telemetry", None)
     assert build_record_observer(None) is None
     for config in ({}, {"observability": {"tracing": {"enabled": False, "endpoint": "http://c:4318"}}}):
         settings = service_config_from_mapping({"reef": {}, **config})
         assert settings.tracing_config == config.get("observability", {}).get("tracing", {})
         assert build_record_observer(settings.tracing_config) is None
+    # Under the same missing dependency, enabling tracing must fail explicitly.
+    with pytest.raises(ValueError, match="requires the OpenTelemetry SDK"):
+        build_record_observer({"enabled": True})
+    assert build_record_observer({"enabled": False}) is None
 
 
 # -- OpenTelemetry exporter ----------------------------------------------------

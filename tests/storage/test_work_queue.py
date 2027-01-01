@@ -241,15 +241,26 @@ def test_bulk_reads_preserve_order_and_duplicates_and_skip_missing_items(open_co
     second = queue.append(NewWork("jobs", "b", "s", "rollout", {"task_index": 4}))
     queue.append(NewWork("other", "missing", "s", "rollout", {}))
 
-    for payload in (True, False):
-        stored = {item.id: item if payload else dataclasses.replace(item, payload={}) for item in (first, second)}
-        assert queue.items("jobs", payload=payload) == tuple(stored.values())
-        assert queue.items("jobs", id_prefix="b", payload=payload) == (stored["b"],)
-        for ids in ([], ["missing"], ["b", "missing", "a", "b"], ["a", "a", "b"]):
-            expected = tuple(stored[key] for key in ids if key in stored)
-            assert queue.read_items("jobs", ids, payload=payload) == expected
-            assert WorkQueue.read_items(queue, "jobs", ids, payload=payload) == expected
-    assert queue.read_items("jobs", ["b", "a"]) == (second, first)
+    def check(items: tuple[WorkItem, WorkItem]) -> None:
+        for payload in (True, False):
+            stored = {item.id: item if payload else dataclasses.replace(item, payload={}) for item in items}
+            assert queue.items("jobs", payload=payload) == tuple(stored.values())
+            assert queue.items("jobs", id_prefix="b", payload=payload) == (stored["b"],)
+            for ids in ([], ["missing"], ["b", "missing", "a", "b"], ["a", "a", "b"]):
+                expected = tuple(stored[key] for key in ids if key in stored)
+                assert queue.read_items("jobs", ids, payload=payload) == expected
+                assert WorkQueue.read_items(queue, "jobs", ids, payload=payload) == expected
+        assert queue.read_items("jobs", ["b", "a"]) == items[::-1]
+
+    check((first, second))
+    claimed = queue.take("jobs", "worker", ["rollout"])
+    assert claimed is not None and claimed.id == "a"
+    cancelled = queue.cancel("jobs", "b", "superseded")
+    assert cancelled is not None and (cancelled.state, cancelled.error) == ("failed", "superseded")
+    check((claimed, cancelled))
+    finished = queue.finish("jobs", "a", "worker", {"score": 0.75}, claim=claimed)
+    assert (finished.state, finished.result) == ("finished", {"score": 0.75})
+    check((finished, cancelled))
 
 
 def test_the_items_of_an_id_prefix_are_the_items_whose_id_starts_with_it(open_coordination):

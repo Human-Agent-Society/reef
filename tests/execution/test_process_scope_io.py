@@ -126,24 +126,35 @@ def test_exited_child_returns_promptly_when_detached_grandchild_holds_pipes(tmp_
 @pytest.mark.integration
 @pytest.mark.parametrize("redirect", [False, True], ids=["inherit-pipes", "devnull"])
 def test_exited_child_cleans_up_same_group_background_process(tmp_path: Path, redirect: bool) -> None:
-    pid_file = tmp_path / "bg.pid"
+    pids = [tmp_path / "first.pid", tmp_path / "second.pid"]
     source = f"""
 import pathlib, subprocess, sys
 stream = subprocess.DEVNULL if {redirect} else None
-proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=stream, stdout=stream, stderr=stream)
-pathlib.Path({str(pid_file)!r}).write_text(str(proc.pid))
+for path in {[str(path) for path in pids]!r}:
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], stdin=stream, stdout=stream, stderr=stream
+    )
+    pathlib.Path(path).write_text(str(proc.pid))
 print("done", flush=True)
+print("last error", file=sys.stderr, flush=True)
 """
+    scope = ProcessScope()
     started = time.monotonic()
     try:
-        result = ProcessScope().run(request(tmp_path, source, timeout_seconds=10.0))
+        result = scope.run(request(tmp_path, source))
         elapsed = time.monotonic() - started
-        bg_pid = int(pid_file.read_text().strip())
-        wait_until(lambda: pid_gone(bg_pid))
+        background = {int(path.read_text()) for path in pids}
+        assert len(background) == 2
+        wait_until(lambda: all(pid_gone(pid) for pid in background))
     finally:
-        kill_pid(pid_file)
+        for path in pids:
+            kill_pid(path)
     assert elapsed < 2.0
-    assert (result.reason, result.exit_code, result.stdout) == ("exited", 0, "done\n")
+    assert (result.reason, result.exit_code, result.stdout, result.stderr) == ("exited", 0, "done\n", "last error\n")
+    assert scope.pids() == ()
+    retry = scope.run(request(tmp_path, "print('next'); raise SystemExit(3)"))
+    assert (retry.exit_code, retry.stdout, retry.stderr) == (3, "next\n", "")
+    assert scope.pids() == ()
 
 
 @pytest.mark.unit

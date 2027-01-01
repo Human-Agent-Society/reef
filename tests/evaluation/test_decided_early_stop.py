@@ -43,7 +43,8 @@ from reef.core.work.evaluation import (
 from reef.core.work.queue import NewWork
 from reef.data.assignments import checked_metadata
 from reef.evaluation.activation import EvaluatedActivation
-from reef.protocol.evaluation.scores import RolloutScore
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.protocol.evaluation.selection import VersionScores
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.evaluations import EvaluationStart, EvaluationStateConflictError
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
@@ -55,14 +56,16 @@ from tests.support.coordination import memory_coordination
 @pytest.mark.parametrize("share", [0.0, 0.5, 1.0])
 @pytest.mark.parametrize(("bounds", "threshold"), [((0.0, 1.0), 0.6), ((-2.0, 2.0), -0.6)])
 def test_early_decisions_agree_with_every_possible_completion(bounds, threshold, share):
-    # Failed runs and the two endpoints cover the extreme outcomes for each possible number of scores.
-    # Neither threshold ties a mean in this grid, so even the rounding guard can decide a unanimous outcome.
+    # Failed runs and both endpoints bound all continuations. Include an interior point to exercise
+    # partially scored prefixes. Neither threshold ties a mean on this grid.
     rule = EvaluatedActivation(threshold, min_scored_share=share)
     total = 4
     outcomes = {}
-    for runs in product((None, *bounds), repeat=total):
+    for runs in product((None, *bounds, sum(bounds) / 2), repeat=total):
         scores = [value for value in runs if value is not None]
         passed = bool(scores) and len(scores) / total >= share and sum(scores) / len(scores) >= threshold
+        final = RolloutScores.by_task(["task"], [RolloutScore(value) for value in runs])
+        assert rule.accepts(VersionScores(final)) == passed, runs
         for end in range(total + 1):
             outcomes.setdefault(runs[:end], set()).add("pass" if passed else "fail")
 

@@ -120,19 +120,26 @@ def test_the_checksum_covers_the_files_and_their_paths_only(parents, weights) ->
 
 @pytest.mark.integration
 def test_a_file_uri_import_survives_source_edits_and_keeps_ordinary_permissions(tmp_path: Path) -> None:
+    modes = {"config.json": 0o4600, "sub/weights.bin": 0o2640, "run.sh": 0o6755}
     originals = {"config.json": b"{}", "sub/weights.bin": b"w", "run.sh": b"#!/bin/sh\n"}
-    source = write_tree(tmp_path / "my source", originals)
-    (source / "run.sh").chmod(0o755 | stat.S_ISUID | stat.S_ISGID)
+    source = write_tree(tmp_path / "my source #1", originals)
+    for name, mode in modes.items():
+        (source / name).chmod(mode)
     assert "%20" in source.as_uri()
-    files = ArtifactSources.from_setting(()).open(source.as_uri())
+    sources = ArtifactSources.from_setting(())
+    files = sources.open(source.as_uri())
     assert (files.version, files.reference, files.paths()) == ("", None, tuple(sorted(originals)))
     checksum = files.checksum()
     target = copied(files, tmp_path / "target")
-    for name, content in originals.items():
+    for name in originals:
         (source / name).write_bytes(b"changed")
-        assert (target / name).read_bytes() == content
-    assert directory_checksum(target) == checksum
-    assert stat.S_IMODE((target / "run.sh").stat().st_mode) == 0o755
+    # A second import must keep the ordinary bits even after the original files have changed.
+    second = copied(sources.open(target.as_uri()), tmp_path / "second")
+    for directory in (target, second):
+        assert directory_checksum(directory) == checksum
+        assert {key: (directory / key).read_bytes() for key in tree(directory)} == originals
+        for key, mode in modes.items():
+            assert stat.S_IMODE((directory / key).stat().st_mode) == mode & 0o777
 
 
 @pytest.mark.integration

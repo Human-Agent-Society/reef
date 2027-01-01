@@ -73,16 +73,30 @@ def test_autofill_preserves_every_explicit_flag_and_is_idempotent() -> None:
 
 @pytest.mark.property
 def test_autofill_supplies_dense_ffn_size_exactly_when_a_layer_is_dense() -> None:
-    hf = _dense_hf_config(
-        num_hidden_layers=4, moe_intermediate_size=1408, shared_expert_intermediate_size=2048, n_routed_experts=64
-    )
-    for layout in (None, *product((0, 1), repeat=4)):
-        arguments = [] if layout is None else [f"--moe-layer-freq={list(layout)}"]
-        flags = _flags(hf_architecture_arguments(arguments, hf))
-        assert flags["--moe-ffn-hidden-size"] == "1408"
-        assert flags["--moe-shared-expert-intermediate-size"] == "2048"
-        assert flags["--num-experts"] == "64"
-        assert flags.get("--ffn-hidden-size") == ("11008" if layout is None or 0 in layout else None), layout
+    for layers in range(1, 7):
+        hf = _dense_hf_config(
+            num_hidden_layers=layers,
+            moe_intermediate_size=1408,
+            shared_expert_intermediate_size=2048,
+            n_routed_experts=64,
+        )
+        for layout in (None, *product((0, 1), repeat=layers)):
+            spellings = (
+                ([],)
+                if layout is None
+                else ([f"--moe-layer-freq={list(layout)}"], ["--moe-layer-freq", str(list(layout))])
+            )
+            for arguments in spellings:
+                result = hf_architecture_arguments(arguments, hf)
+                flags = _flags(result)
+                assert flags["--moe-ffn-hidden-size"] == "1408"
+                assert flags["--moe-shared-expert-intermediate-size"] == "2048"
+                assert flags["--num-experts"] == "64"
+                assert flags.get("--ffn-hidden-size") == ("11008" if layout is None or 0 in layout else None), layout
+                # An explicit dense width supersedes inference without changing any expert flags.
+                explicit = hf_architecture_arguments([*arguments, "--ffn-hidden-size=8192"], hf)
+                assert _flags(explicit) == {**flags, "--ffn-hidden-size": "8192"}
+                assert explicit.count("--ffn-hidden-size=8192") == 1
 
 
 LAYOUT = ("--swiglu", "--normalization", "--position-embedding-type", "--disable-bias-linear")

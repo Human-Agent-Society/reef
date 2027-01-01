@@ -68,12 +68,23 @@ def test_component_ids_and_layout_survive_manifest_storage_and_a_new_revision() 
             restored = snapshot_components(metadata)
             assert restored == manifest
             carried = restored.carried_from("snapshot")
+            expected = {name: ids[name] for name in names}
             assert carried.names == names
-            assert carried.artifact_ids("new-snapshot") == {name: ids[name] for name in names}
+            assert carried.artifact_ids("new-snapshot") == expected
             assert carried.entries == entries
             assert carried.single == (size == 1)
+            # Publish one replacement at a time, reusing the decoded metadata as a staging buffer.
             for name in names:
                 assert carried.relative_path(name) == (Path(".") if size == 1 else Path(name))
+                new_id = f"{name}-2"
+                metadata[COMPONENTS_METADATA_KEY][name]["artifact_id"] = new_id
+                metadata[COMPONENTS_METADATA_KEY][name]["metadata"]["note"] = "updated"
+                revision = snapshot_components(metadata)
+                assert revision is not None and revision.names == names
+                assert revision.artifact_ids("next") == {**expected, name: new_id}
+                assert revision.entries == {**entries, name: ComponentEntry(new_id, {"note": "updated"})}
+                assert restored.entries == carried.entries == entries
+                metadata[COMPONENTS_METADATA_KEY][name] = carried.to_dict()[name]
 
 
 @pytest.mark.integration
