@@ -128,7 +128,7 @@ class EvaluationActivations:
         with self.due_settles_lock:
             due = tuple(scenario for scenario, deadline in self.reconcile_at.items() if deadline <= now)
             for scenario in due:
-                del self.reconcile_at[scenario]
+                self.reconcile_at.pop(scenario)
         if due:
             self.reconcile_pending_activations(scenarios=due, stopped=stopped)
 
