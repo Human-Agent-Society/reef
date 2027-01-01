@@ -48,9 +48,10 @@ def test_lora_checkpoint_is_readable_by_peft_without_base_weights(tmp_path) -> N
     safetensors = pytest.importorskip("safetensors.torch")
     output = tmp_path / "checkpoint-0"
     tensors = [
-        ("model.layers.0.self_attn.q_proj.lora_A.weight", torch.ones(2, 4)),
-        ("model.layers.0.self_attn.q_proj.lora_B.weight", torch.ones(4, 2)),
+        ("model.layers.0.self_attn.q_proj.lora_A.weight", torch.arange(1.0, 9.0).reshape(2, 4)),
+        ("model.layers.0.self_attn.q_proj.lora_B.weight", torch.arange(9.0, 17.0).reshape(4, 2)),
     ]
+    expected = {f"base_model.model.{name}": tensor.clone() for name, tensor in tensors}
 
     save_lora_adapter_to_path(_args(megatron_lora_alpha=32), output, tensors, rollout_id=0)
 
@@ -59,13 +60,13 @@ def test_lora_checkpoint_is_readable_by_peft_without_base_weights(tmp_path) -> N
     assert config["inference_mode"] is True
     assert config["r"] == 32
     saved = safetensors.load_file(output / "adapter_model.safetensors")
-    assert set(saved) == {f"base_model.model.{name}" for name, _ in tensors}
+    torch.testing.assert_close(saved, expected, rtol=0, atol=0)
     assert not any(name.endswith("embed_tokens.weight") for name in saved)
     loaded_config = peft.PeftConfig.from_pretrained(output)
     assert loaded_config.r == 32
     from peft.utils.save_and_load import load_peft_weights
 
-    assert set(load_peft_weights(output, device="cpu")) == set(saved)
+    torch.testing.assert_close(load_peft_weights(output, device="cpu"), expected, rtol=0, atol=0)
 
 
 def test_lora_checkpoint_records_auditable_metadata(tmp_path) -> None:

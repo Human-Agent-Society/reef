@@ -265,9 +265,9 @@ jobs:
         run: echo "$UV_INSTALL_DIR/bin" >> "$GITHUB_PATH"
       # Install the published core and sandbox constraints directly from the package metadata.
       - run: >-
-          uv pip install --system --python python -r pyproject.toml --extra e2b --extra postgres
+          uv pip install --system --python python -r pyproject.toml --extra e2b --extra postgres --extra opentelemetry
           "hypothesis>=6.100" "z3-solver>=4.13" pytest pytest-cov "coverage==$COVERAGE_VERSION" pytest-xdist==3.9.0
-          numpy ray openai setproctitle "psutil>=5.9" "opentelemetry-sdk>=1.25" "opentelemetry-exporter-otlp-proto-http>=1.25"
+          numpy ray openai setproctitle "psutil>=5.9"
       # Install the pinned training runtime without its GPU dependencies: the
       # tests need it importable, not its GPU stack, and the
       # full requirements pull CUDA torch and the nvidia wheels, which
@@ -277,20 +277,51 @@ jobs:
       # install the submodule pin so coordinated protocol changes are tested
       # before the matching client release reaches PyPI.
       - run: uv pip install --system --python python ./third_party/reef-client
-      # Subprocess tests change directory and clear PYTHONPATH. Install Reef
-      # so their selected recipes can import it outside the source checkout.
-      # Dependencies are prepared above; keep the CPU-only stack unchanged.
-      - run: uv pip install --system --python python --no-deps --editable .
-      # Exercise the CPU-only Megatron LoRA helpers without making Torch a
-      # dependency of the Reef wheel. Production Torch remains owned by the
-      # Slime image.
+      # Install CPU Torch before resolving PEFT and the Tinker cookbook. Slime's
+      # other dependencies belong to the GPU image.
       - run: uv pip install --system --python python torch --index-url https://download.pytorch.org/whl/cpu
-      # A missing E2B SDK must fail here: pytest would skip the E2B tests.
-      - name: Require the E2B SDK
-        run: python -c "import connectrpc.errors, dockerfile_parse, e2b"
-      # Missing training packages must fail here: pytest would skip the modules that need them.
-      - name: Require the training packages
-        run: python -c "import ray, slime, torch"
+      # Subprocess tests change directory and clear PYTHONPATH, so install Reef.
+      # Use the project's SDK pins. Only the source suite needs the extra CPU contracts.
+      - name: Install Reef and the test dependencies
+        run: |
+          if [ "$SUITE" = source ]; then
+            uv pip install --system --python python peft pillow safetensors transformers \
+              --editable ".[e2b,modal,opentelemetry,postgres,tinker,wandb]"
+          else
+            uv pip install --system --python python --editable ".[e2b,opentelemetry,postgres]"
+          fi
+        env:
+          SUITE: ${{ matrix.suite }}
+      # Missing imports would make pytest skip the contracts that need them.
+      - name: Require the E2B SDK and training packages
+        run: python -c "import connectrpc.errors, dockerfile_parse, e2b, ray, slime, torch"
+      - name: Require the CPU training and provider packages
+        if: matrix.suite == 'source'
+        run: |
+          python - <<'PY'
+          import modal, peft, PIL, reef_eval, safetensors.torch, slime.data.data_source
+          import tinker, tinker_cookbook, torch, transformers, wandb.sdk.lib.console_capture
+          if torch.version.cuda is not None:
+              raise RuntimeError("the source suite requires CPU Torch")
+          PY
+      # The Qwen3.5 patch needs Transformers 5.12 or 5.13. Keep its older Hub
+      # and Tokenizers dependencies separate from the source suite.
+      - name: Check the Qwen3.5 vision tower on CPU
+        env:
+          OMP_NUM_THREADS: '1'
+        if: matrix.suite == 'source'
+        run: |
+          uv venv --python python "$RUNNER_TEMP/vision"
+          source "$RUNNER_TEMP/vision/bin/activate"
+          uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install pytest pytest-xdist==3.8.0 transformers==5.12.1
+          python -c "import torch, transformers"
+          file=tests/slime_backend/test_qwen3_5_vision_numerics.py
+          python -m pytest -n 0 \
+            "$file::test_bilinear_weights_follow_hf_order" \
+            "$file::test_rotary_uses_fp32_inv_freq_in_bf16_model" \
+            "$file::test_tower_matches_hf_in_fp32" \
+            "$file::test_tower_calls_the_hf_forward_once_per_image_with_sglang_weights"
       # Pytest rewrites the assertions of each test file and keeps the result beside the file. In a fresh checkout,
       # every worker repeats that for every file before its first test. Pytest 9.2 stores a hash of the source in the
       # result and ignores a result that does not match, so an old cache costs time but cannot hide a changed test.
@@ -386,9 +417,7 @@ jobs:
           WANDB_MODE: offline
           TOKENIZERS_PARALLELISM: "false"
         run: |
-          # Reuse the CPU Torch installation. Keep these extras out of the base and wheel checks.
-          uv pip install --system --python python -r pyproject.toml --extra e2b --extra modal --extra wandb \
-            --extra tinker "transformers==5.12.1" "peft==0.20.0"
+          # Uses the CPU Torch and optional SDK extras installed above for the source suite.
           modules=(
             tests/observability/test_wandb_tracking.py
             tests/sandbox/test_task_environment.py
