@@ -244,12 +244,28 @@ def test_only_converting_services_load_the_converter_and_shutdown_waits_for_the_
                 assert (await client.get("/healthz")).status == 200
             assert not workers
             app = build_inference_app(coordination, storage, ConvertedEngines(ChatBackend()), tokens=None)
+            closing_converter = asyncio.Event()
+            converter = app.cleanup_ctx[-1]
+
+            async def observed(application):
+                worker = converter(application)
+                await anext(worker)
+                yield
+                closing_converter.set()
+                assert await anext(worker, None) is None
+                assert finished.is_set()
+
+            app.cleanup_ctx[-1] = observed
             async with TestClient(TestServer(app)) as client:
+                assert await asyncio.to_thread(loaded.wait, 30)
+                assert (await client.get("/healthz")).status == 200 and not finished.is_set()
+                shutdown = asyncio.create_task(client.close())
                 try:
-                    assert await asyncio.to_thread(loaded.wait, 30)
-                    assert (await client.get("/healthz")).status == 200 and not finished.is_set()
+                    await asyncio.wait_for(closing_converter.wait(), 10)
+                    assert not shutdown.done() and not finished.is_set()
                 finally:
                     release.set()
+                    await asyncio.wait_for(shutdown, 30)
             (worker,) = workers
             assert worker is not threading.current_thread() and finished.is_set()
 
