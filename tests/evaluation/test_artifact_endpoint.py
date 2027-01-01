@@ -441,7 +441,7 @@ def test_a_processed_or_non_disconnect_failure_never_replays_and_the_caller_reta
         aiohttp.ServerTimeoutError("server timed out"),
         TimeoutError("the provider took too long"),
     )
-    runtime, handler = scripted(*(outcome for error in errors for outcome in (error, REPLY)))
+    runtime, handler = scripted(*(outcome for error in errors for outcome in (error, error, REPLY)))
     with ArtifactEndpoint(runtime, ARTIFACT, session_key="trial") as endpoint:
 
         async def recover():
@@ -449,12 +449,19 @@ def test_a_processed_or_non_disconnect_failure_never_replays_and_the_caller_reta
                 status, body, wait = await asyncio.to_thread(answered, endpoint.url, CHAT)
                 assert (status, wait) == (502, None) and str(error) in body["error"]["message"]
                 assert "code" not in body["error"] and "retry_after_seconds" not in body["error"]
+                token = REQUEST_SESSION_KEY.set("outer")
+                try:
+                    failed, detail = await endpoint.answer(PATH, dict(CHAT))
+                    assert failed == 502 and str(error) in detail["error"]["message"]
+                    assert REQUEST_SESSION_KEY.get() == "outer"
+                finally:
+                    REQUEST_SESSION_KEY.reset(token)
                 assert await endpoint.answer(PATH, dict(CHAT)) == (200, REPLY)
                 assert REQUEST_SESSION_KEY.get() is None
                 assert runtime.inference_admission_status == IDLE
 
         asyncio.run(recover())
-    assert handler.sessions == ["trial"] * (2 * len(errors))
+    assert handler.sessions == ["trial"] * (3 * len(errors))
 
 
 @pytest.mark.property
@@ -639,13 +646,17 @@ def test_ending_a_rollout_at_each_wait_boundary_releases_admission_before_the_ne
 def test_late_admission_cannot_restart_a_retry_after_either_deadline(short_waits, monkeypatch) -> None:
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_MIN_RETRY_WINDOW_SECONDS", 0.0)
 
+    from types import SimpleNamespace
+
     async def expire(failure, timeout):
+        offset = 0.0
+        monkeypatch.setattr(artifact_endpoint, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset))
         runtime = GatedRuntime(2, timeout=timeout)
         runtime.handler = handler = ScriptedHandler(failure, REPLY)
         endpoint = ArtifactEndpoint(runtime, ARTIFACT)
         task = asyncio.create_task(endpoint.answer(PATH, dict(CHAT)))
         await asyncio.wait_for(runtime.waiting.wait(), timeout=5)
-        await asyncio.sleep(0.22)
+        offset = 45.0
         runtime.admitted.set()
         status, body = await asyncio.wait_for(task, timeout=5)
         assert isinstance(body, Mapping)
@@ -655,7 +666,7 @@ def test_late_admission_cannot_restart_a_retry_after_either_deadline(short_waits
         assert await endpoint.answer(PATH, dict(CHAT)) == (200, REPLY)
         assert runtime.admissions == 3 and runtime.inference_admission_status == IDLE
 
-    for start_by, timeout in ((0.15, 300.0), (60, 0.15)):
+    for start_by, timeout in ((30, 300.0), (60, 30)):
         monkeypatch.setattr(artifact_endpoint, "RATE_LIMIT_SECONDS", start_by)
         monkeypatch.setattr(artifact_endpoint, "TRANSIENT_RETRY_SECONDS", start_by)
         for failure in (rate_limited(), refused(503)):
