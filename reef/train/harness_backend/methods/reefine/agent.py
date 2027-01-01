@@ -638,15 +638,18 @@ def answer_with_agent(
             machine=client_text(request),
             failures=failures_section(workspace.traces()),
         )
-        if len(agent_prompt.encode("utf-8")) > MAX_AGENT_PROMPT_BYTES or "\0" in agent_prompt:
-            # Keep the exact fenced request and traces available through the same path as the API reference.
-            reference.with_name("request.md").write_text(agent_prompt, encoding="utf-8")
+        prompt_bytes = agent_prompt.encode("utf-8")
+        if len(prompt_bytes) > MAX_AGENT_PROMPT_BYTES or "\0" in agent_prompt:
+            reference.with_name("request.md").write_bytes(prompt_bytes)
+            # Pi keeps only the last 2,000 lines or 50 KiB of a bash result. A JSON string keeps all
+            # line endings visible on one line, using at most 6 bytes per character (49,154 with quotes).
             agent_prompt = (
                 "Read the full request in ../scratch/reference/request.md and carry it out under your rules. "
-                "For long lines use bash to read successive chunks with this command, starting at N=0 and "
-                "increasing N by 1 until the output is empty: "
-                "python3 -c 'import pathlib,sys; i=int(sys.argv[1])*8192; "
-                'print(pathlib.Path("../scratch/reference/request.md").read_bytes().decode("utf-8")[i:i+8192],end="")'
+                "Use bash to read successive chunks as JSON strings. Start at N=0 and increase N by 1 "
+                'until the result is the empty string "": '
+                "python3 -c 'import json,pathlib,sys; size=8192; i=int(sys.argv[1])*size; "
+                'text=pathlib.Path("../scratch/reference/request.md").read_bytes().decode("utf-8"); '
+                'sys.stdout.buffer.write(json.dumps(text[i:i+size],ensure_ascii=False).encode("utf-8"))'
                 "' N"
             )
         env = {"REEF_AGENT_URL": gateway.base_url, **trial_env(gateway.base_url)}
