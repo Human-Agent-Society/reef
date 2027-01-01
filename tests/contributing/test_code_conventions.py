@@ -912,3 +912,25 @@ ignore(Exception)
     assert sorted(f.line for f in policy.inspect_source(source, "reef/example.py")) == (
         [14] if shadow == "ignore = print" else [13, 14]
     )
+
+
+@pytest.mark.unit
+@given(exit_kind=st.sampled_from(["return", "return 0", "if flag: return", "pass"]), final=st.booleans())
+def test_returning_handlers_only_contribute_bindings_to_cleanup(policy, exit_kind, final):
+    source = f"""def perform(error, flag):
+    ignore = print
+    try:
+        raise error
+    except ValueError:
+        from contextlib import suppress as ignore
+        {exit_kind}
+    except TypeError:
+        ignore = print
+    finally:
+        {"ignore(Exception)" if final else "pass"}
+    ignore(Exception)
+"""
+    expected = [11] if final else []
+    if exit_kind in ["if flag: return", "pass"]:
+        expected.append(12)
+    assert [f.line for f in policy.inspect_source(source, "reef/example.py")] == expected

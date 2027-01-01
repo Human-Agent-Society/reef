@@ -287,6 +287,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     )
     exception_scopes: list[tuple[int, set[str]]] = []
     loop_exits: list[dict[str, set[str]]] = []
+    returns: list[set[str]] = []
 
     def enclosing(names: set[str]) -> set[str]:
         if not class_parents:
@@ -364,7 +365,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
             if isinstance(statement, (ast.Raise, ast.Assert, ast.Expr, ast.Import, ast.ImportFrom)):
                 escaping.update(names)
             yield from scan([statement], names, imports)
-            if isinstance(statement, ast.Raise):
+            if isinstance(statement, (ast.Raise, ast.Return)):
                 break
         exception_scopes.pop()
         if always_raises(statements):
@@ -381,6 +382,13 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 and not isinstance(node, (ast.Constant, ast.Name))
             ):
                 exception_scopes[-1][1].update(names)
+            if isinstance(node, ast.Return):
+                if node.value is not None:
+                    yield from scan([node.value], names, local_imports)
+                if returns:
+                    returns[-1].update(names)
+                names.clear()
+                break
             if isinstance(node, (ast.If, ast.IfExp)):
                 yield from scan([node.test], names, local_imports)
                 yes, no = (node.body, node.orelse) if isinstance(node, ast.If) else ([node.body], [node.orelse])
@@ -396,6 +404,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 # An exception can leave the try suite after any prefix. Only success enters else.
                 # A break or continue in this try must pass through its finally
                 # before it reaches the surrounding loop or another cleanup.
+                if node.finalbody:
+                    returns.append(set())
                 if node.finalbody and loop_exits:
                     loop_exits.append({})
                 interrupted: set[str] = set()
@@ -449,7 +459,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 if node.finalbody:
                     # Exceptions enter finally after dispatch but do not continue beyond it.
                     pending = loop_exits.pop() if loop_exits else {}
-                    entering = names.union(escaping, *pending.values())
+                    returning = returns.pop()
+                    entering = names.union(escaping, returning, *pending.values())
                     exceptional_only = entering - names
                     temporary = exceptional_only.copy()
                     names.update(temporary)
@@ -463,6 +474,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     if not always_raises(node.finalbody) and not isinstance(
                         node.finalbody[-1], (ast.Break, ast.Continue, ast.Return)
                     ):
+                        if returns and returning:
+                            returns[-1].update(returning & names, introduced)
                         for kind, bindings in pending.items():
                             loop_exits[-1].setdefault(kind, set()).update(bindings & names, introduced)
                     names.difference_update(temporary)
