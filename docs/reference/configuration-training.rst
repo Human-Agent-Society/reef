@@ -412,6 +412,11 @@ Engines and estimator
   use rollout engines.
 - Task jobs need an estimator without a critic, such as ``grpo``. They refuse
   ``advantage-estimator: ppo`` and ``use-critic``.
+- With Harbor and ``advantage-estimator: reinforce_plus_plus``, ``gamma`` discounts once per sampled token
+  with an active loss mask. The last active token receives the verifier reward. Masked observations and
+  prompts consume no discount steps. A fully masked trial contributes zero. The default ``gamma: 1`` keeps
+  its existing behavior. Upgrading the training image changes non-unit discounts on jobs with masked
+  context between actions. Prompt datasets and custom advantage functions keep their own rules.
 - An estimator that compares the samples of a prompt needs ``n-samples-per-prompt`` of at least 2 in a task job:
   ``grpo``, ``gspo``, ``cispo`` and ``reinforce_plus_plus_baseline``. With ``disable-rewards-normalization``, one
   sample is enough.

@@ -7,13 +7,15 @@ from argparse import Namespace
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
 
 pytestmark = pytest.mark.unit
 
 
-def test_reinforce_plus_plus_ignores_a_fully_masked_response(patched_slime, monkeypatch):
+def slime_dispatch(patched_slime, monkeypatch):
     from slime.utils.distributed_utils import distributed_masked_whiten
 
     # Supply single-rank Megatron state and keep Slime's return and whitening math.
@@ -49,6 +51,28 @@ def test_reinforce_plus_plus_ignores_a_fully_masked_response(patched_slime, monk
     }
     exec(compile(ast.Module(body=[dispatch], type_ignores=[]), str(loss_path), "exec"), namespace)
 
+    return namespace["compute_advantages_and_returns"], utility, mpu
+
+
+def test_only_harbor_jobs_enable_action_discount(monkeypatch):
+    from reef.train.slime_backend import arguments
+    from reef.train.slime_backend.objectives.native import SlimeNativeAlgorithm
+    from reef.train.slime_backend.parameters import SlimeJobParameters
+    from reef.train.slime_backend.settings import SlimeSettings
+
+    monkeypatch.setattr(arguments, "prepare_slime_arguments", lambda flags, *, execution: (Namespace(), None))
+    monkeypatch.setattr(arguments, "loss_family_arguments", lambda args, family, flags: (args, None))
+    deployment = SlimeSettings((), {}, "auto", "test")
+    for inputs in ({"harbor": {}}, {"dataset": {"path": "/prompts.jsonl"}}):
+        parameters = SlimeJobParameters.from_parameters(
+            {"objective": "slime_dataset", "options": {"gamma": 0.99}, **inputs}
+        )
+        args, _, _ = arguments.job_slime_arguments(deployment, SlimeNativeAlgorithm(), parameters)
+        assert args.reef_harbor_task == ("harbor" in inputs)
+
+
+def test_reinforce_plus_plus_ignores_a_fully_masked_response(patched_slime, monkeypatch):
+    dispatch, _, _ = slime_dispatch(patched_slime, monkeypatch)
     args = Namespace(
         advantage_estimator="reinforce_plus_plus",
         custom_advantage_function_path=None,
@@ -65,7 +89,115 @@ def test_reinforce_plus_plus_ignores_a_fully_masked_response(patched_slime, monk
         "log_probs": [torch.zeros(1) for _ in range(3)],
         "loss_masks": [torch.tensor([1]), torch.tensor([1]), torch.tensor([0])],
     }
-    namespace["compute_advantages_and_returns"](args, batch)
+    dispatch(args, batch)
     torch.testing.assert_close(torch.stack(batch["returns"]), torch.tensor([[1.0], [0.0], [0.0]]))
     torch.testing.assert_close(torch.stack(batch["advantages"]), torch.tensor([[0.70710678], [-0.70710678], [0.0]]))
     assert [mask.tolist() for mask in batch["loss_masks"]] == [[1], [1], [0]]
+
+
+def policy_step(dispatch, utility, gap, gamma, *, harbor):
+    """Two scored two-action trials and a removed trial. Only the first observation length varies."""
+    args = Namespace(
+        advantage_estimator="reinforce_plus_plus",
+        custom_advantage_function_path=None,
+        gamma=gamma,
+        reef_harbor_task=harbor,
+        kl_coef=0.0,
+        normalize_advantages=True,
+        use_opd=False,
+        use_rollout_logprobs=False,
+    )
+    masks = [torch.tensor([1, *([0] * gap), 1, 0]), torch.tensor([1, 1]), torch.tensor([0, 0])]
+    batch = {
+        "rewards": [1.0, 0.95, 9.0],
+        "response_lengths": [len(mask) for mask in masks],
+        "total_lengths": [2 + len(mask) for mask in masks],
+        "log_probs": [torch.zeros(len(mask)) for mask in masks],
+        "loss_masks": masks,
+    }
+    dispatch(args, batch)
+    active = torch.cat(masks).bool()
+    advantages = torch.cat(batch["advantages"])
+    assert not advantages[~active].any()
+    logits = torch.zeros(len(active), requires_grad=True)
+    policy = torch.nn.functional.logsigmoid(logits)
+    loss, _ = utility.compute_policy_loss(policy.detach() - policy, advantages, 0.2, 0.2)
+    loss[active].sum().backward()
+    assert not logits.grad[~active].any()
+    return torch.cat(batch["returns"])[active], advantages[active], logits.grad[active]
+
+
+@pytest.mark.parametrize("gamma", [0.0, 0.99, 1.0])
+def test_harbor_observation_length_cannot_change_active_returns_or_policy_gradients(
+    patched_slime, monkeypatch, without_torch_compile, gamma
+):
+    dispatch, utility, _ = slime_dispatch(patched_slime, monkeypatch)
+    short = policy_step(dispatch, utility, 0, gamma, harbor=True)
+    long = policy_step(dispatch, utility, 128, gamma, harbor=True)
+    torch.testing.assert_close(short[0], torch.tensor([gamma, 1.0, gamma * 0.95, 0.95]))
+    assert short[2].abs().sum() > 0
+    for actual, expected in zip(long, short, strict=True):
+        torch.testing.assert_close(actual, expected)
+    ordinary = policy_step(dispatch, utility, 128, gamma, harbor=False)
+    assert ordinary[0][0].item() == pytest.approx(gamma**129, abs=1e-6)
+    if gamma == 1.0:
+        for actual, expected in zip(ordinary, short, strict=True):
+            torch.testing.assert_close(actual, expected)
+
+
+@settings(max_examples=12, deadline=None)
+@given(
+    mask=st.lists(st.integers(0, 1), min_size=1, max_size=40),
+    gamma=st.sampled_from([0.0, 0.5, 0.99]),
+)
+@example(mask=[0, 0], gamma=0.99)
+@example(mask=[0, 1, 0, 0, 1, 1, 0], gamma=0.5)
+def test_action_discount_includes_only_active_kl_and_one_terminal_reward(patched_slime, mask, gamma):
+    with pytest.MonkeyPatch.context() as patch:
+        _, utility, _ = slime_dispatch(patched_slime, patch)
+        kl = torch.arange(1, len(mask) + 1, dtype=torch.float32) / 10
+        (returns,) = utility.get_reinforce_plus_plus_returns(
+            torch.tensor([2.0]),
+            [kl],
+            [torch.tensor(mask)],
+            [len(mask)],
+            [len(mask) + 1],
+            0.1,
+            gamma,
+            discount_actions=True,
+        )
+        expected = torch.zeros_like(kl)
+        remaining = None
+        for index in reversed(range(len(mask))):
+            if mask[index]:
+                remaining = (2.0 if remaining is None else gamma * remaining) - 0.1 * kl[index]
+                expected[index] = remaining
+        torch.testing.assert_close(returns, expected)
+
+
+def test_harbor_discount_restores_response_positions_before_context_slicing(patched_slime, monkeypatch):
+    _, utility, mpu = slime_dispatch(patched_slime, monkeypatch)
+    path = patched_slime / "slime/backends/megatron_utils/cp_utils.py"
+    spec = importlib.util.spec_from_file_location("slime.backends.megatron_utils.cp_utils", path)
+    cp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cp)
+    monkeypatch.setitem(sys.modules, spec.name, cp)
+    mask = torch.tensor([0, 1, 0, 1, 1, 0, 1, 0])
+    kl = torch.arange(8, dtype=torch.float32)
+    (full,) = utility.get_reinforce_plus_plus_returns(
+        torch.tensor([2.0]), [kl], [mask], [8], [11], 0.1, 0.99, discount_actions=True
+    )
+    mpu.get_context_parallel_world_size = lambda: 2
+
+    def gather(chunk, total, response):
+        torch.testing.assert_close(chunk, cp.slice_log_prob_with_cp(kl, total, response))
+        return kl
+
+    monkeypatch.setattr(cp, "all_gather_with_cp", gather)
+    for rank in (0, 1):
+        mpu.get_context_parallel_rank = lambda rank=rank: rank
+        local = cp.slice_log_prob_with_cp(kl, 11, 8)
+        (sliced,) = utility.get_reinforce_plus_plus_returns(
+            torch.tensor([2.0]), [local], [mask], [8], [11], 0.1, 0.99, discount_actions=True
+        )
+        torch.testing.assert_close(sliced, cp.slice_log_prob_with_cp(full, 11, 8))
