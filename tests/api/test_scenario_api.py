@@ -790,3 +790,22 @@ def test_public_request_decoders_preserve_receipts_and_item_names():
     assert "artifact_id" not in scenarios.scenario_response("s", "o", {"a": "1", "b": "2"})
     with pytest.raises(ValueError, match="reserved"):
         request_identifier({"agent_record_id": "recipe:round:1:r"}, training=True)
+
+
+@pytest.mark.unit
+def test_a_marked_scenario_leaves_memory_even_if_withdrawal_fails(tmp_path, swept_by_the_test, monkeypatch):
+    factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
+    value = durable_dispatcher(tmp_path, factory)
+    try:
+        assert value.lifecycle.registry.get_or_create("delivery") is not None
+
+        def fail(name):
+            raise OSError("withdrawal failed")
+
+        monkeypatch.setattr(value.lifecycle.publisher, "withdraw", fail)
+        with pytest.raises(OSError, match="withdrawal failed"):
+            value.lifecycle.delete_scenario("delivery")
+        assert value.lifecycle.registry.get_loaded("delivery") is None
+        assert not value.scenarios.has("delivery")
+    finally:
+        value.close()

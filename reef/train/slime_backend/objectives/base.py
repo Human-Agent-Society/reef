@@ -274,6 +274,8 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
     #: Whether the family trains on rows whose rollout log-probabilities come from Slime's own engines, as dataset
     #: jobs do; every other family trains rows without them, so it refuses ``--use-rollout-logprobs``.
     accepts_rollout_logprobs: bool = False
+    #: Whether one actor or teacher pass is valid for only the first optimizer step of a rollout.
+    single_step_rollout: bool = False
     advantages: Literal["required", "forbidden", "optional"] = "optional"
     forbidden_advantages_message: str | None = None
     allows_slime_advantage_computation: bool = False
@@ -545,6 +547,14 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
         return build_policy_rollout_data(payload, samples, self.loss_family)
 
     # --- stage 4: prepare rollout ---
+
+    def validate_rollout_steps(self, count: int) -> None:
+        """Check the actual optimizer steps in one worker call, after scheduling and checkpoint slicing."""
+        if self.single_step_rollout and count != 1:
+            raise ValueError(
+                f"{self.loss_family} requires one optimizer step per rollout, got {count}. "
+                "Set save_interval=1 so each step recomputes its policy or teacher scores."
+            )
 
     def validate_payload(self, rollout_data: Mapping[str, Any]) -> None:
         """Check the payload's loss field matches this family. Default: check."""

@@ -65,6 +65,9 @@ class CommitSequence:
         self.repository = repository
         self.store = store
         self.lock = RLock()
+        # A durable artifact operation whose reply was lost needs recovery before
+        # the next publication. Training has its own recorded-retry path.
+        self.operation_unsettled = False
         # A lone trainer's preparation holds the operation lock across proposer
         # calls and evaluation rollouts, neither of which changes committed
         # snapshots. With several trainers a preparation runs outside it; the
@@ -99,6 +102,10 @@ class CommitSequence:
 
     def append(self, record: CommitRecord) -> CommitRecord:
         """Append or reconcile a retry at the next number. The store checks the expected version."""
+        # Only crossing the durable store boundary can leave an ambiguous outcome.
+        # A refusal before this point must leave the loaded scenario usable.
+        if self.store.durable and record.operation != "training":
+            self.operation_unsettled = True
         return self.store.append_commit(expected_commit_number=self.commit_number, commit=record)
 
     @property
@@ -129,6 +136,7 @@ class CommitSequence:
         if not self.store.durable:
             sync = ArtifactHeadSync("synchronized")
         self.status_snapshot = (record.commit_number, training, sync)
+        self.operation_unsettled = False
 
     def record_head_sync(self, sync: ArtifactHeadSync) -> None:
         """Update the backend result without changing the committed number or training outcome."""

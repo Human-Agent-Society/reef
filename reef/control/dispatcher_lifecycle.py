@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from threading import Event, Lock
 from typing import Any
 
@@ -34,6 +35,15 @@ logger = logging.getLogger(__name__)
 
 #: The seconds between two tries to preload the scenarios that found no free load slot.
 PRELOAD_RETRY_SECONDS = 30.0
+
+
+@contextmanager
+def maintenance_step(scenario: str, failure: str) -> Iterator[None]:
+    """Isolate failures of independently retried work from other scenarios and completed commits."""
+    try:
+        yield
+    except Exception:
+        logger.exception("scenario %r: %s", scenario, failure)
 
 
 class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
@@ -172,33 +182,36 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         """
         if "/" in scenario or scenario in ("", ".", ".."):
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-        with self.registry.lock_for(scenario):
+        with ExitStack() as after_unlock, self.registry.lock_for(scenario):
             if not self.registry.directory.has(scenario):
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
             self.registry.require_archivable()
             request_cleanup(self.work.queue, scenario)
             archived = self.registry.archive_registration(scenario)
-            # A sweep of another control instance can have ended the first item, finding no mark yet: the mark
-            # always gets a cleanup item that is not final.
-            request_cleanup(self.work.queue, scenario)
-            if self.publisher is not None:
-                try:
-                    # The inference service answers the scenario 404 at once; the sweep withdraws it again.
-                    self.publisher.withdraw(scenario)
-                except ControlLeaseConflictError:
-                    logger.warning(
-                        "scenario %r: this instance lost the control lease; the sweep withdraws it", scenario
-                    )
-            dropped = self.registry.remove(scenario)
-            self.candidates.forget(scenario)
-            self.local_workers.remove(scenario)
-            self.errors.forget(scenario)
-            if dropped is not None:
-                dropped.close()
-            self.local_workers.close_replaced_instances(scenario)
-        self.registry.forget_lock(scenario)
-        if self.sweeper is not None:
-            self.sweeper.wake()
+            # Once archived, local cleanup must also run if the queue or publisher fails.
+            if self.sweeper is not None:
+                after_unlock.callback(self.sweeper.wake)
+            after_unlock.callback(self.registry.forget_lock, scenario)
+            try:
+                # A sweep of another control instance can have ended the first item, finding no mark yet: the mark
+                # always gets a cleanup item that is not final.
+                request_cleanup(self.work.queue, scenario)
+                if self.publisher is not None:
+                    try:
+                        # The inference service answers the scenario 404 at once; the sweep withdraws it again.
+                        self.publisher.withdraw(scenario)
+                    except ControlLeaseConflictError:
+                        logger.warning(
+                            "scenario %r: this instance lost the control lease; the sweep withdraws it", scenario
+                        )
+            finally:
+                dropped = self.registry.remove(scenario)
+                self.candidates.forget(scenario)
+                self.local_workers.remove(scenario)
+                self.errors.forget(scenario)
+                if dropped is not None:
+                    dropped.close()
+                self.local_workers.close_replaced_instances(scenario)
         return {"scenario": scenario, "archived": list(archived)}
 
     def scenario_loaded(self, instance: Scenario) -> None:
@@ -219,28 +232,18 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         again, and the next commit asks again.
         """
         self.publish_routes(instance, publish_served=publish_served)
-        try:
+        with maintenance_step(instance.name, "could not request the committed artifacts"):
             self.work.request_artifact_copy(instance.name)
-        except Exception:
-            logger.exception("scenario %r: could not request the committed artifacts", instance.name)
 
     def publish_routes(self, instance: Scenario, *, publish_served: bool = True) -> None:
         """Publish routes when ``publish_served`` is true, and refresh the training requests of ``instance``."""
-        if publish_served:
-            try:
-                if self.publisher is not None:
-                    self.publisher.publish(instance)
-            except Exception:
-                logger.exception(
-                    "scenario %r: the commit is durable, but its served models were not written", instance.name
-                )
-        try:
+        if publish_served and self.publisher is not None:
+            with maintenance_step(instance.name, "the commit is durable, but its served models were not written"):
+                self.publisher.publish(instance)
+        with maintenance_step(
+            instance.name, "the commit is durable, but the requests of the commit were not finished"
+        ):
             instance.refresh_requests()
-        except Exception:
-            logger.exception(
-                "scenario %r: the commit is durable, but the requests of the commit were not finished",
-                instance.name,
-            )
 
     def close_replaced(self, instance: Scenario) -> None:
         """Close a reloaded scenario's old instance once no local cycle runs on it."""
@@ -309,7 +312,8 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         """Until the dispatcher closes, unload each scenario that has no use for ``idle_seconds`` and is idle."""
         while not self.local_workers.closed.wait(min(idle_seconds, check_seconds)):
             for name in self.registry.unused_since(time.monotonic() - idle_seconds):
-                self.unload_if_idle(name)
+                with maintenance_step(name, "could not unload idle scenario"):
+                    self.unload_if_idle(name)
 
     def prioritize_preload(self, scenario: str) -> None:
         """Move ``scenario`` ahead of remaining queued preload entries when it has not finished loading yet."""

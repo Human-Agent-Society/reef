@@ -13,6 +13,7 @@ from reef.core.work.data import MAX_QUERY_LIMIT, ItemKind, check_owner
 from reef.storage.data.items import ItemGroup, StoredItem
 from reef.storage.data.queries import ItemFilter, check_groups, check_page
 from reef.storage.sql.data.database import SQLDataDatabase, stored_items
+from reef.storage.sql.setup import sqlite_filter
 from reef.storage.sql.tables import batches
 
 
@@ -110,17 +111,19 @@ class ItemReads:
         if before is not None:
             statement = statement.where(sequence < before)
         page = statement.order_by(order).limit(limit)
+        if not content:
+            with self.database.transaction(single_read=True) as connection:
+                rows = connection.execute(page).mappings().all()
+            return stored_items(rows)
         return stored_items(
-            *self.database.read_rows(
-                owner, lambda connection: connection.execute(page).mappings().all(), content=content
-            )
+            *self.database.read_rows(owner, lambda connection: connection.execute(page).mappings().all(), content=True)
         )
 
     def count(self, owner: str, item_filter: ItemFilter, *, after: int = 0) -> int:
         check_page(owner, after, MAX_QUERY_LIMIT)
         source, _, conditions = self.filtered(owner, item_filter, after)
         statement = select(func.count()).select_from(source).where(*conditions)
-        with self.database.transaction(read_only=True) as connection:
+        with self.database.transaction(single_read=True) as connection:
             return int(connection.execute(statement).scalar_one())
 
     def last_sequence(self, owner: str, item_filter: ItemFilter) -> int:
@@ -129,7 +132,7 @@ class ItemReads:
         # The largest sequence as the first row in descending order: the database reads an index backwards from the
         # newest row and stops at the first row that the conditions keep. A max() over a join reads every row.
         statement = select(sequence).select_from(source).where(*conditions).order_by(sequence.desc()).limit(1)
-        with self.database.transaction(read_only=True) as connection:
+        with self.database.transaction(single_read=True) as connection:
             return int(connection.execute(statement).scalar() or 0)
 
     def filtered(
@@ -154,7 +157,16 @@ class ItemReads:
         items, uses = self.database.items_table, self.database.uses_table
         conditions = [items.c.owner == owner]
         if item_filter.kind is not None:
-            conditions.append(items.c.kind == item_filter.kind)
+            # With an evaluation ID, its (owner, evaluation, sequence) index wins over the equally long
+            # (owner, kind, sequence) index even before SQLite has statistics for this owner's first upload.
+            by_evaluation = (
+                item_filter.group is not None
+                and item_filter.group[0] == "evaluation_id"
+                and item_filter.group[1] is not None
+            )
+            filter_kind = self.database.sqlite and (by_evaluation or item_filter.id_prefix is not None)
+            kind = sqlite_filter(items.c.kind) if filter_kind else items.c.kind
+            conditions.append(kind == item_filter.kind)
         if item_filter.request_type is not None:
             conditions.append(items.c.request_type == item_filter.request_type)
         if item_filter.scenario is None:
@@ -189,6 +201,9 @@ class ItemReads:
         for set_kind, name in (("benchmark", item_filter.benchmark), ("trajectory_set", item_filter.trajectory_set)):
             if name is not None:
                 member = self.database.item_sets_table.alias(f"{set_kind}_member")
+                if self.database.sqlite and item_filter.scenario is None:
+                    # Walk the named set's primary key in page order, then look up the items by sequence.
+                    sequence = member.c.sequence
                 source = source.join(
                     member,
                     and_(
@@ -236,7 +251,9 @@ class ItemReads:
                 stored.update(
                     int(sequence)
                     for sequence in connection.scalars(
-                        select(items.c.sequence).where(items.c.owner == owner, items.c.sequence.in_(ancestors))
+                        select(items.c.sequence).where(
+                            self.database.owner_by_sequence(owner), items.c.sequence.in_(ancestors)
+                        )
                     )
                 )
         links: dict[str, RecordLink] = {}

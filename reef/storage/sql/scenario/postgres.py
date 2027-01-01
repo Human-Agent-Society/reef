@@ -65,6 +65,7 @@ from reef.storage.sql.scenario.schema import (
 from reef.storage.sql.scenario.state_documents import SQLStateStorage, state_document_table
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import (
+    POSTGRES_POOL_SIZE,
     advisory_lock_key,
     advisory_lock_namespace_of,
     postgres_url,
@@ -83,7 +84,13 @@ def record_engine(database_url: str) -> Engine:
     """A connection pool of the record database at ``database_url``; the caller disposes it. ``ReefError`` without the
     PostgreSQL driver."""
     try:
-        return create_engine(postgres_url(database_url), pool_pre_ping=True, hide_parameters=True)
+        return create_engine(
+            postgres_url(database_url),
+            pool_pre_ping=True,
+            hide_parameters=True,
+            pool_size=POSTGRES_POOL_SIZE,
+            max_overflow=0,
+        )
     except ModuleNotFoundError:
         raise ReefError("PostgreSQL records require the reef-infra[postgres] extra") from None
 
@@ -273,11 +280,11 @@ class PostgresRecordDatabase:
             return winner
 
     @contextmanager
-    def transaction(self, *, read_only: bool = False) -> Iterator[Connection]:
+    def transaction(self, *, read_only: bool = False, single_read: bool = False) -> Iterator[Connection]:
         """Borrow a connection; readers get a consistent multi-query snapshot."""
         if self.closed:
             raise RuntimeError("PostgreSQL record database is closed")
-        isolation = "REPEATABLE READ" if read_only else "READ COMMITTED"
+        isolation = "AUTOCOMMIT" if single_read else "REPEATABLE READ" if read_only else "READ COMMITTED"
         with (
             self._engine.connect().execution_options(isolation_level=isolation) as connection,
             connection.begin(),
@@ -562,7 +569,7 @@ class PostgresScenarioStorage(ItemScenarioStorage, EvaluationTaskPins):
 
     def holds_scenario(self, scenario: str) -> bool:
         self.wait_for_archive(scenario)
-        with self._database.transaction(read_only=True) as connection:
+        with self._database.transaction(single_read=True) as connection:
             return self._database.active_storage_id(connection, scenario) is not None
 
     def stored_records(self, scenario: str) -> ItemRecordStore | None:
@@ -586,7 +593,7 @@ class PostgresScenarioStorage(ItemScenarioStorage, EvaluationTaskPins):
                 snapshot = PostgresScenarioSnapshot(self._database, connection, storage_id)
                 yield SQLStateStorage(snapshot, self._database.state_document_table, {"storage_id": storage_id})
         if storage_id is not None:
-            with self._database.transaction(read_only=True) as connection:
+            with self._database.transaction(single_read=True) as connection:
                 self._database.check_store(connection, storage_id, write=False)
             return
         with super().state_reads(scenario) as reads:

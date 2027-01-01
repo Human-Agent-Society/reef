@@ -9,9 +9,11 @@ memory. Both use ``call_key`` and ``best_parent``, so they link the same calls.
 Let ``P`` be a payload with a message list (``call_shape``), and ``canonical(v)`` the JSON of ``v`` with sorted
 keys and compact separators. The request values of ``P`` are its ``system`` or ``instructions`` value, when it has
 one, and then each message of its message list, each in its ATIF form (``atif_form``, RFC #1300), so that a
-provider's spelling of one message, such as ``cache_control``, cannot split a conversation. ``trajectory_sha256(P)`` is the SHA-256 of ``"trajectory:" +
-canonical(shape)``, where the shape holds the provider, the field names, ``P["tools"]`` and any caller scope
-and session digest. A scoped call without a session requires a unique continuation unless it declares its parent.
+provider's spelling of one message, such as ``cache_control``, cannot split a conversation. ``trajectory_sha256(P)``
+hashes the provider, the field names, ``P["tools"]`` and any caller scope and session digest. The prefix hashes
+add the JSON order of tool definitions and calls to their canonical inputs: a stored child inherits its parent's
+request verbatim, and templates render those objects in order. A scoped call without a session requires a unique
+continuation unless it declares its parent.
 ``prefix_sha256(P)[i]`` chains the first ``i + 1``
 request values onto it, so two calls of one trajectory have a common prefix of ``i + 1`` request values if and only
 if their ``i``-th prefix hashes are equal.
@@ -20,6 +22,7 @@ if their ``i``-th prefix hashes are equal.
 from __future__ import annotations
 
 import hashlib
+import json
 import pickle
 import sys
 import threading
@@ -75,9 +78,16 @@ def value_bytes(value: Any) -> bytes:
 MAX_KEPT_IDENTITIES = 256
 
 
+def tool_order(value: object) -> str:
+    """An extra, unambiguous prefix-hash input for objects printed by templates. A literal NUL cannot occur
+    in JSON, so a tool-bearing prefix cannot match one stored before the store kept insertion order."""
+    return "\0" + json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def identity_sha256(identity: Mapping[str, Any]) -> str:
     """The hash that starts the prefix hashes of a call with the shape and tools ``identity``."""
-    return sha256_text("trajectory:" + canonical_json(identity))
+    order = tool_order(identity["tools"]) if identity.get("tools") else ""
+    return sha256_text("trajectory:" + canonical_json(identity) + order)
 
 
 @dataclass(frozen=True)
@@ -86,8 +96,8 @@ class RequestValue:
 
     Values: ``form`` is the ATIF form of the request value (``atif_form``), a JSON value. ``provider_json`` is the
     UTF-8 ``canonical_json`` of the provider value itself, or None when the maker did not keep it; it takes no part
-    in a comparison. ``sha256`` is the SHA-256 of ``canonical_json(form)``. The constructor computes it, so it always
-    fits the form.
+    in a comparison. ``sha256`` hashes the canonical form plus the order of any tool calls. The constructor
+    computes it, so it always fits the form.
 
     Purpose: ``call_key`` makes one for each request value of a payload, or takes it from a ``RequestValues``.
     ``CallKey`` chains the hashes into its prefix hashes, and ``best_parent`` compares the forms with a reply.
@@ -98,7 +108,12 @@ class RequestValue:
     sha256: str = field(init=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "sha256", sha256_text(canonical_json(self.form)))
+        encoded = canonical_json(self.form)
+        if isinstance(self.form, list):
+            for element in self.form:
+                if isinstance(element, Mapping) and element.get("tool_calls"):
+                    encoded += tool_order(element["tool_calls"])
+        object.__setattr__(self, "sha256", sha256_text(encoded))
 
 
 @dataclass

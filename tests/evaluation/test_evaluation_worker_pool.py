@@ -758,3 +758,64 @@ def test_backend_reuses_scorers_but_isolates_real_run_files(tmp_path, executor_b
     assert pool.closed
     with pytest.raises(RuntimeError, match="closed"):
         backend.evaluator.run_rollouts(run_requests(backend.evaluator, ({}, "current")))
+
+
+@pytest.mark.parametrize("cancel_at", ["after_write", "during_score"])
+def test_cancelled_run_and_score_leaves_no_record_dir_even_with_session_jsonl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_at: str
+) -> None:
+    from reef.evaluation.harness import runner as runner_module
+    from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+    from reef.execution.sandbox.process import LocalExecutor
+    from reef.harness.adapters import get_adapter
+    from reef.harness.runs.run import TaskResult
+
+    class CancellingScorer(Scorer):
+        def __init__(self, should_cancel: bool) -> None:
+            self.should_cancel = should_cancel
+
+        def score(self, task: str, result: TaskResult) -> float:
+            if self.should_cancel:
+                scope = CURRENT_PROCESS_SCOPE.get()
+                assert scope is not None
+                scope.request_stop()
+            return 1.0
+
+    worker = runner_module.TaskEvaluationWorker(
+        descriptor=get_adapter("pi"),
+        scorer=CancellingScorer(cancel_at == "during_score"),
+        binary=None,
+        timeout=30.0,
+        executor=LocalExecutor(),
+        forbid_residue=False,
+    )
+    record_dir = tmp_path / "run-0001"
+    events = ({"type": "agent_end"},)
+
+    def fake_run_task(*args, keep_dir: Path | None = None, **kwargs):
+        if keep_dir is not None:
+            keep_dir.mkdir(parents=True, exist_ok=True)
+            (keep_dir / "session.jsonl").write_text('{"type": "agent_end"}\n', encoding="utf-8")
+        if cancel_at == "after_write":
+            scope = CURRENT_PROCESS_SCOPE.get()
+            assert scope is not None
+            scope.request_stop()
+        return TaskResult(exit_code=0, stdout="", stderr="", trajectory=events, residue=())
+
+    monkeypatch.setattr(runner_module, "run_task", fake_run_task)
+    cancelled_scope = ProcessScope()
+    token = CURRENT_PROCESS_SCOPE.set(cancelled_scope)
+    try:
+        with pytest.raises(RuntimeError, match="evaluation worker was cancelled"):
+            worker.run_and_score({}, "task", record_dir, None)
+    finally:
+        CURRENT_PROCESS_SCOPE.reset(token)
+    assert not record_dir.exists()
+
+    # A subsequent non-cancelled run can reuse the exact same record directory cleanly.
+    worker.scorer = Scorer()
+    cancel_at = "never"
+    scored = worker.run_and_score({}, "task", record_dir, None)
+    assert scored.score.value == 1.0
+    assert (record_dir / "session.jsonl").is_file()
+    assert (record_dir / runner_module.RECORD_RUN_FILE).is_file()

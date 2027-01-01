@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from reef.execution.processes import CURRENT_PROCESS_SCOPE
 from reef.execution.sandbox.environment import execute
 from reef.execution.sandbox.process import (
     LocalExecutor,
@@ -241,7 +242,8 @@ def run_task(
     the root of an adapter with ``is_root_bind_mounted`` under
     ``~/.reef/runs`` rather than the temp directory. The run root is removed before this returns, success
     or failure; ``keep_dir`` receives a copy of the trajectory directory
-    first, so a step record can hold what the root held, and a copy that
+    first, so a step record can hold what the root held, unless the active
+    ``ProcessScope`` is closed (cancelled), and a copy that
     fails raises ``TrajectoryKeepError`` rather than a ``TaskRunError``.
     """
     executor = executor or LocalExecutor()
@@ -308,7 +310,8 @@ def run_task(
         )
     finally:
         try:
-            if keep_dir is not None:
+            scope = CURRENT_PROCESS_SCOPE.get()
+            if keep_dir is not None and (scope is None or not scope.closed):
                 keep_trajectory(root / descriptor.trajectory_path, keep_dir)
         finally:
             remove_run_root(root)

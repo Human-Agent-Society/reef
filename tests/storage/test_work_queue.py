@@ -798,6 +798,23 @@ def test_a_retryable_failure_requeues_until_the_attempts_run_out(open_coordinati
 
 
 @pytest.mark.unit
+def test_sqlite_repeated_requests_use_the_partial_index_of_active_serial_keys():
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database, max_attempts={"data": 3})
+        plans = []
+
+        @sqlalchemy.event.listens_for(database.engine, "before_cursor_execute")
+        def explain(connection, cursor, statement, parameters, context, executemany):
+            if statement.startswith("SELECT") and "work_item.serial_key =" in statement:
+                plan = cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
+                plans.append(" ".join(row[-1] for row in plan))
+
+        item = queue.request("data", "s", "record_copy", "record_copy:s", {}, now=0)
+        assert queue.request("data", "s", "record_copy", "record_copy:s", {}, now=1).id == item.id
+        assert plans and all("work_item_active_by_serial" in plan for plan in plans)
+
+
+@pytest.mark.unit
 def test_a_request_reuses_the_queued_item_of_its_key_and_ended_items_go_after_the_retention(open_coordination):
     queue = open_coordination().queue
     first = queue.request("data", "s", "record_copy", "record_copy:s", {}, now=0)

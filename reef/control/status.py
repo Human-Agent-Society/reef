@@ -58,14 +58,14 @@ class TrainingStatus:
         }
 
     def scenario_status(self, scenario_name: str) -> dict[str, Any] | None:
-        current = self.registry.get_optional(scenario_name)
+        current = self.registry.get_settled(scenario_name)
         if current is None:
             return None
         try:
             return self.instance_status(current)
         except RuntimeError:
             # A reload can replace the instance and close it while this read runs: read the new instance then.
-            replacement = self.registry.get_optional(scenario_name)
+            replacement = self.registry.get_settled(scenario_name)
             if replacement is None or replacement is current:
                 raise
             return self.instance_status(replacement)

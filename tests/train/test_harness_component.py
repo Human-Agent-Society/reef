@@ -790,6 +790,80 @@ for _ in range(300):
 
 
 @pytest.mark.unit
+def test_cancelling_a_harness_job_after_writing_session_jsonl_leaves_record_dir_free_for_next_job(
+    tmp_path: Path,
+) -> None:
+    agent_dir = tmp_path / "eval-agent-session"
+    agent_dir.mkdir()
+    binary = agent_dir / "pi"
+    fast = agent_dir / "fast"
+    wrote_session = agent_dir / "wrote-session"
+    binary.write_text(
+        """#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+folder = pathlib.Path(__file__).parent
+session_dir = pathlib.Path(os.environ["PI_CODING_AGENT_SESSION_DIR"])
+session_dir.mkdir(parents=True, exist_ok=True)
+if (folder / "fast").exists():
+    prompt = sys.argv[-1]
+    package = pathlib.Path(sys.argv[sys.argv.index("-e") + 1])
+    rules_path = package / "rules.md"
+    event = {"type": "agent_end", "prompt": prompt, "rules": rules_path.read_text() if rules_path.exists() else ""}
+    (session_dir / "session.jsonl").write_text(json.dumps(event) + "\\n")
+    raise SystemExit(0)
+(session_dir / "session.jsonl").write_text(json.dumps({"type": "agent_end", "partial": True}) + "\\n")
+pid_tmp = folder / "wrote-session.tmp"
+pid_tmp.write_text(str(os.getpid()))
+os.replace(pid_tmp, folder / "wrote-session")
+record = folder / f"run-{time.time():.6f}-{os.getpid()}"
+for _ in range(300):
+    record.write_text(str(time.time()))
+    time.sleep(0.05)
+""",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    _, live = harness_jobs(
+        tmp_path,
+        lambda workspace, services: MARKER,
+        worker_executor=ExecutorSettings("uni", workers=1),
+        binary=str(binary),
+    )
+    component = live.harness_component
+    assert isinstance(component, HarnessTrainingComponent)
+    component.start_jobs()
+    try:
+        start = seed_start(component, tmp_path)
+        component.submit(job(component, "one", start=start))
+
+        def read_session_pid() -> int | None:
+            try:
+                text = wrote_session.read_text(encoding="utf-8").strip()
+            except OSError:
+                return None
+            return int(text) if text.isdigit() else None
+
+        first_pid = wait_for_value(
+            read_session_pid,
+            timeout_seconds=10.0,
+            interval_seconds=0.02,
+            message="evaluated agent process of job one never wrote session.jsonl",
+        )
+        component.cancel("one")
+        fast.write_text("go\n", encoding="utf-8")
+        component.submit(job(component, "two", start=start, previous="one"))
+        first = ended(component, "one", seconds=5.0)
+        second = ended(component, "two", seconds=10.0)
+        assert first.state == "failed" and first.error == "cancelled"
+        assert not process_alive(first_pid)
+        assert second.state == "finished", second.error
+        assert len(second.checkpoints) == 1
+    finally:
+        kill_pids([pid for _, pid in recorded_runs(agent_dir)])
+        component.close()
+
+
+@pytest.mark.unit
 def test_cancel_retires_backend_while_holding_jobs_lock(tmp_path: Path) -> None:
     component = component_of(tmp_path, lambda workspace, services: MARKER)
     events: list[tuple[str, bool]] = []
