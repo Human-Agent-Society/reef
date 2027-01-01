@@ -202,8 +202,14 @@ def yields_in_body(node: ast.AST) -> bool:
     """A nested function's yield belongs to its own generator."""
     if isinstance(node, (ast.Yield, ast.YieldFrom)):
         return True
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-        return False
+    # Defining a nested callable evaluates its signature and decorators here.
+    # Only its body belongs to the new scope. Class bases are evaluated here too.
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return yields_in_body(node.args) or any(map(yields_in_body, node.decorator_list))
+    if isinstance(node, ast.Lambda):
+        return yields_in_body(node.args)
+    if isinstance(node, ast.ClassDef):
+        return any(map(yields_in_body, [*node.decorator_list, *node.bases, *node.keywords]))
     return any(yields_in_body(child) for child in ast.iter_child_nodes(node))
 
 
@@ -261,8 +267,10 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 for statement in node.body:
                     yield from scan([statement], names, local_imports)
                     interrupted.update(names)
-                yield from scan(node.orelse, names, local_imports)
-                exceptional = interrupted.copy()
+                if always_raises(node.body):
+                    names.clear()
+                else:
+                    yield from scan(node.orelse, names, local_imports)
                 # The type expression runs even on a miss. Only except* can continue
                 # matching after a handler body ran, on the remainder of the group.
                 handler_imports: set[str] = set()
@@ -285,7 +293,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     local_imports.update(handler_imports)
                 if node.finalbody:
                     # An unhandled exception also runs finally, but cannot continue past it.
-                    temporary = exceptional - names
+                    # An unhandled exception has already evaluated the handler types.
+                    temporary = interrupted - names
                     names.update(temporary)
                     cleanup_scopes.append((len(class_parents), temporary))
                     yield from scan(node.finalbody, names, local_imports)

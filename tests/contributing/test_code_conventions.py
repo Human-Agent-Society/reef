@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 from collections import Counter
 from pathlib import Path
 from types import ModuleType
@@ -444,3 +445,55 @@ try:
 """
     findings = policy.inspect_source(source, "reef/example.py")
     assert [f.line for f in findings if f.rule == "broad-except"] == ([] if in_type else [7])
+
+
+@pytest.mark.unit
+@given(
+    star=st.booleans(),
+    statement=st.sampled_from(["raise OSError", "if flag: raise OSError"]),
+    rebind=st.booleans(),
+)
+def test_exceptional_cleanup_observes_the_handler_type_after_a_miss(policy, star, statement, rebind):
+    handler = "except*" if star else "except"
+    kind = "(ignore := KeyError)" if rebind else "KeyError"
+    source = f"""from contextlib import suppress as ignore
+try:
+    {statement}
+{handler} {kind}: pass
+finally:
+    ignore(Exception)
+"""
+    assert [f.line for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"] == (
+        [] if rebind and statement == "raise OSError" else [6]
+    )
+
+
+@pytest.mark.unit
+@given(
+    definition=st.sampled_from(
+        [
+            "def inner(value=(yield 1)): pass",
+            "async def inner(*, value=(yield 1)): pass",
+            "nested = lambda value=(yield 1): value",
+            "class Inner((yield 1)): pass",
+            "@(yield 1)\n    def inner(): pass",
+            "def inner(): yield 1",
+            "nested = lambda: (yield 1)",
+        ]
+    )
+)
+def test_nested_definition_inputs_belong_to_the_enclosing_generator(policy, definition):
+    source = f"""from contextlib import suppress as ignore
+def run():
+    ignore(Exception)
+    {definition}
+result = run()
+ignore = print
+"""
+    outer = next(
+        code for code in compile(source, "<test>", "exec").co_consts if getattr(code, "co_name", None) == "run"
+    )
+    deferred = bool(outer.co_flags & inspect.CO_GENERATOR)
+    assert [f.line for f in policy.inspect_source(source, "reef/example.py") if f.rule == "broad-except"] == (
+        [] if deferred else [3]
+    )
