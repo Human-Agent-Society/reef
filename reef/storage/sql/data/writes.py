@@ -347,8 +347,12 @@ class ItemWrites:
         transaction: AbstractContextManager[Connection],
         *,
         lock_existing: bool = False,
+        held_segments: frozenset[str] = frozenset(),
     ) -> list[tuple[StoredItem, ...]]:
-        """With ``lock_existing``, keep a reused item's version stable until its publication receipt commits."""
+        """With ``lock_existing``, keep reused versions stable until their publication receipt commits.
+
+        ``held_segments`` names files already checked and locked on this transaction's connection.
+        """
         prepared = [entry for pending in batch for entry in pending.prepared]
         values: dict[str, dict[str, Any]] = {}
         calls: dict[str, NewNode] = {}
@@ -377,7 +381,13 @@ class ItemWrites:
                 if current[origin] != generation:
                     raise ScenarioArchivedError(f"generation {generation!r} of {origin!r} is no longer current")
             self.database.check_segments(
-                connection, owner, (row["segment_id"] for row in values.values() if row["segment_id"])
+                connection,
+                owner,
+                (
+                    row["segment_id"]
+                    for row in values.values()
+                    if row["segment_id"] and row["segment_id"] not in held_segments
+                ),
             )
             sequences = self.database.write_new_items(connection, list(values.values()))
             # PostgreSQL READ COMMITTED can lose a conflicting row to a delete between INSERT and SELECT.

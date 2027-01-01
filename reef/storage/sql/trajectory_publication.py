@@ -150,7 +150,11 @@ class TrajectoryPublisher:
             "group_number": group_number,
         }
         with self.store.transaction() as connection:
-            # The work item is the first lock. We make no queue change and never take WORK_SEQUENCE.
+            # Staged files have fresh IDs. Pin them against reclaim on this connection before the
+            # work row so a slow backing store cannot block lease renewal or cancellation.
+            held_segments = frozenset(row["segment_id"] for row in pending.values.values() if row["segment_id"])
+            self.store.check_segments(connection, owner, held_segments)
+            # The work row precedes shared data writes. Never take WORK_SEQUENCE here.
             current = self.queue.row(connection, claim.queue, claim.id, lock=True)
             if current is None or current.created_sequence != claim.created_sequence:
                 raise WorkLeaseLostError("the claimed work item no longer exists")
@@ -167,7 +171,9 @@ class TrajectoryPublisher:
                 return saved_receipt(previous)
 
             self.queue.check_holder(current, claim.queue, claim.id, worker, server_time(connection), claim=claim)
-            (stored,) = writes.write_creates(owner, [pending], nullcontext(connection), lock_existing=True)
+            (stored,) = writes.write_creates(
+                owner, [pending], nullcontext(connection), lock_existing=True, held_segments=held_segments
+            )
             versions = tuple((item.item_id, item.sequence, item.digest) for item in stored)
             connection.execute(
                 insert(self.table).values(

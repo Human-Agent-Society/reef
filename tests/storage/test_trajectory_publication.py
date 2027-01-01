@@ -26,9 +26,11 @@ from reef.plugins.data_store import (
     TrajectoryReceipt,
 )
 from reef.plugins.work_queue import WorkLeaseLostError
+from reef.storage.data.segments import LocalSegmentStore
 from reef.storage.sql import trajectory_publication
 from reef.storage.sql.coordination.database import PostgresCoordinationDatabase, SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from reef.storage.sql.data import writes
 
 
 @pytest.fixture
@@ -39,7 +41,13 @@ def publishers(postgres_config, tmp_path):
         files = stack.enter_context(closing(LocalTaskFileStore(tmp_path)))
 
         def open_publisher():
-            store = stack.enter_context(closing(PostgresDataStore(url, files, schema=f"{schema}_data")))
+            store = stack.enter_context(
+                closing(
+                    PostgresDataStore(
+                        url, files, schema=f"{schema}_data", segments=LocalSegmentStore(tmp_path / "segments")
+                    )
+                )
+            )
             database = stack.enter_context(closing(PostgresCoordinationDatabase(url, schema=schema)))
             return TrajectoryPublisher(store, SQLWorkQueue(database, lease_seconds=60, default_attempts=3))
 
@@ -244,3 +252,44 @@ def test_retention_forgets_the_old_incarnation_only(publishers):
     with pytest.raises(WorkLeaseLostError):
         first.publish("acme", claim, 0, [trajectory("0")])
     assert other.publish("acme", current, 0, [trajectory("new")]).items[0][0] == "new"
+
+
+@pytest.mark.parametrize("takeover", [False, True])
+def test_reclaim_is_excluded_but_the_claim_can_change_during_segment_io(publishers, monkeypatch, takeover):
+    first, other = publishers
+    claim = take(first.queue)
+    monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", 0)
+    original = first.store.segments.check_readable
+    checked = []
+
+    def check_readable(owner, segments):
+        original(owner, segments)
+        checked.extend(segments)
+        with other.store.transaction() as connection:
+            work = other.queue.table.c
+            row = select(work.item_id).where(work.queue == claim.queue).with_for_update(skip_locked=True)
+            assert connection.scalar(row) == claim.id
+        if takeover:
+            assert other.queue.maintenance.requeue_expired(now=claim.lease_expires_at + 1)
+
+    monkeypatch.setattr(first.store.segments, "check_readable", check_readable)
+    write = first.store.item_writes.write_creates
+
+    def check_pin(*args, **kwargs):
+        result = write(*args, **kwargs)
+        with other.store.transaction() as connection:
+            segment = other.store.segment_table.c.segment_id
+            row = select(segment).where(segment.in_(checked)).with_for_update(skip_locked=True)
+            assert connection.scalar(row) is None
+        return result
+
+    monkeypatch.setattr(first.store.item_writes, "write_creates", check_pin)
+    if takeover:
+        with pytest.raises(WorkLeaseLostError):
+            first.publish("acme", claim, 0, [trajectory("a")])
+        assert other.receipts("acme", claim) == visible(other) == ()
+    else:
+        receipt = first.publish("acme", claim, 0, [trajectory("a")])
+        assert receipt.items == visible(other)
+        assert other.store.read("acme", "a").content == atif("a")
+    assert len(checked) == 1
