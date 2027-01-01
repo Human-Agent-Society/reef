@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 from dataclasses import asdict, dataclass
 
 from reef.control.evaluation_progress import CANCELLED_ERROR, archived_attempt_metadata, template_work
@@ -31,6 +32,34 @@ logger = logging.getLogger(__name__)
 PENDING_RERUNS = "pending-evaluation-reruns"
 COMPLETED_RERUNS = "completed-evaluation-reruns"
 RELEASED_AUTOMATIC = "released-automatic-evaluations"
+
+
+class AutomaticOwnership:
+    """In-memory ownership of automatic evaluations, shared with rerun settlement.
+
+    Values: ``automatic_lock`` guards the three maps that follow. Each map's keys are ``(scenario, component)``, and
+    its values are sets of evaluation IDs. ``automatic_evaluations`` holds the automatic evaluations that may still
+    run. ``pending_cancel_cleanup`` holds the cancelled ones whose queue items may still need a cancel.
+    ``unresolved_cancels`` holds the ones whose cancel failed and whose state Reef could not read afterwards. A key
+    can map to an empty set.
+    """
+
+    def __init__(self) -> None:
+        self.automatic_lock = threading.Lock()
+        self.automatic_evaluations: dict[tuple[str, str], set[str]] = {}
+        self.pending_cancel_cleanup: dict[tuple[str, str], set[str]] = {}
+        self.unresolved_cancels: dict[tuple[str, str], set[str]] = {}
+
+    def release_automatic_ownership(self, scenario: str, component: str, evaluation_id: str) -> None:
+        """Drop ``evaluation_id`` from automatic tracking once an operator explicitly resumes or retries it."""
+        key = (scenario, component)
+        with self.automatic_lock:
+            for mapping in (self.automatic_evaluations, self.pending_cancel_cleanup, self.unresolved_cancels):
+                entries = mapping.get(key)
+                if entries is not None:
+                    entries.discard(evaluation_id)
+                    if not entries:
+                        mapping.pop(key, None)
 
 
 def operation_key(evaluation_id: str, operation_id: object) -> str:

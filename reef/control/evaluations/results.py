@@ -34,7 +34,7 @@ from reef.control.evaluation_progress import (
 )
 from reef.control.evaluation_reads import EvaluationReads
 from reef.control.evaluations.activations import EvaluationActivations, StorageEvaluationSource
-from reef.control.evaluations.reruns import PENDING_RERUNS, RerunPlan
+from reef.control.evaluations.reruns import PENDING_RERUNS, AutomaticOwnership, RerunPlan
 from reef.control.evaluations.scheduling import queue_waiting_rollouts
 from reef.control.evaluations.settlement import EvaluationFailure, PendingRollouts, plan_prefix, plan_settlement
 from reef.control.scenario.access import ScenarioAccess
@@ -108,6 +108,7 @@ class EvaluationResults:
         self.due_settles: dict[tuple[str, str], float] = {}
         self.due_settles_lock = threading.Lock()
         self.activations = EvaluationActivations(self.access, serving, self.due_settles_lock)
+        self.automatic: AutomaticOwnership | None = None
 
     def open(self) -> None:
         """Start the thread that ends evaluations; a second call does nothing."""
@@ -232,6 +233,11 @@ class EvaluationResults:
             updated = self.cancel_stored(current.name, current.store.evaluations, stored)
         else:
             updated = plan.apply(current.store, self.reads.queue, stored)
+            # A retry can finish here through settlement or a repeated request after a lost reply.
+            if self.automatic is not None and updated.request.component is not None:
+                self.automatic.release_automatic_ownership(
+                    current.name, updated.request.component, stored.evaluation_id
+                )
         plan.complete(current.store, stored.evaluation_id)
         return updated
 

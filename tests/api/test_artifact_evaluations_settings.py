@@ -230,6 +230,64 @@ def test_an_interrupted_automatic_start_keeps_supersession_until_an_operator_tak
 
 @pytest.mark.integration
 @settings(deadline=None, max_examples=4)
+@given(replay=st.booleans(), resume=st.booleans())
+def test_an_automatic_evaluation_recovered_for_an_operator_survives_supersession(replay, resume):
+    with (
+        TemporaryDirectory() as folder,
+        dispatcher_for(Path(folder), live=served_weights_live(ArtifactRuntime()), keeps_history=False) as dispatcher,
+    ):
+        evaluations = assemble_evaluations(dispatcher)
+
+        async def setup():
+            # Close the result reader before interrupting the rerun so we control which path recovers it.
+            app = create_app(dispatcher, tokens=TOKEN, evaluations=evaluations, close_dispatcher=False)
+            async with TestClient(TestServer(app)) as client:
+                return await created(client, Path(folder), "add")
+
+        artifact_id = asyncio.run(setup())
+        evaluations.configure(
+            "s", {"artifact_evaluation": {"harness": {"name": "terminus-2"}, "supersede_older": True}}
+        )
+        with dispatcher.lifecycle.access.locked("s") as current:
+            store = current.store.evaluations
+            revision = next(
+                row["snapshot"].revision
+                for row in current.artifact_catalog.artifact_rows()
+                if row["artifact_id"] == artifact_id
+            )
+        new = NewArtifact("s", artifact_id, "weights", revision)
+        evaluation_id = evaluations.automatic.evaluate_new(new).evaluation_id
+        queue = evaluations.queue
+        item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+        if resume:
+            evaluations.cancel("s", evaluation_id)
+        else:
+            queue.fail(EVALUATIONS_QUEUE, item.id, "w", "failed", retryable=False)
+            evaluations.results.settle("s", evaluation_id)
+
+        retry = queue.retry
+
+        def interrupt(*args, **kwargs):
+            retry(*args, **kwargs)
+            raise OSError("lost retry reply")
+
+        operation = "resume" if resume else "retry"
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(queue, "retry", interrupt)
+            with pytest.raises(OSError, match="lost retry reply"):
+                evaluations.run_again("s", evaluation_id, operation, {"operation_id": "once"})
+        if replay:
+            evaluations.run_again("s", evaluation_id, operation, {"operation_id": "once"})
+        else:
+            evaluations.results.settle("s", evaluation_id)
+        assert store.read(evaluation_id).state == "running"
+        assert evaluations.automatic.evaluate_new(new).evaluation_id != evaluation_id
+        assert store.read(evaluation_id).state == "running"
+        assert queue.read(EVALUATIONS_QUEUE, item.id).state == "queued"
+
+
+@pytest.mark.integration
+@settings(deadline=None, max_examples=4)
 @given(terminal=st.booleans(), restarted=st.booleans())
 def test_unacknowledged_automatic_work_survives_the_retention_window(terminal, restarted):
     with (

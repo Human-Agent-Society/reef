@@ -98,6 +98,7 @@ class ArtifactEvaluations:
         self.queue = admission.queue
         self.reader: threading.Thread | None = None
         self.automatic = AutomaticEvaluations(admission)
+        self.results.automatic = self.automatic
 
     def open(self) -> None:
         """Start ``results`` and the reader of ``new_artifacts``."""
@@ -416,8 +417,6 @@ class ArtifactEvaluations:
                 runnable={item.id: item.attempt_count for item in admission.runnable},
             )
             reopened = self.results.start_rerun(current, stored, plan)
-            if reopened.request.component is not None:
-                self.automatic.release_automatic_ownership(scenario, reopened.request.component, evaluation_id)
         action = "resumes" if resumes else "retries"
         logger.info("evaluation %s of %s %s %d rollouts", evaluation_id, scenario, action, len(again))
         # The settle starts the rollouts that never started, and ends an evaluation that has only waiting rollouts.
