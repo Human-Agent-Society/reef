@@ -119,8 +119,8 @@ def refusal_of(files: Mapping[str, str]) -> str:
     return ""
 
 
-@pytest.mark.unit
-def test_the_dockerfile_reads_as_in_the_recipe_directory_of_spade(spade: ModuleType) -> None:
+@pytest.mark.property
+def test_both_readers_agree_on_fixed_random_and_exact_wildcard_boundaries(spade: ModuleType) -> None:
     for name, dockerfile in DOCKERFILES.items():
         assert reading(admission, dockerfile) == reading(spade, dockerfile), name
     seen: set[str] = set()
@@ -131,13 +131,31 @@ def test_the_dockerfile_reads_as_in_the_recipe_directory_of_spade(spade: ModuleT
     # Each part of the reader found something in some of them.
     assert seen == {"lines", "errors", "sources", "missing", "escape"}
 
+    for name in ("MAX_WILDCARD_SOURCES", "MAX_WILDCARD_CHARS", "COPY_FLAGS", "ESCAPE_DIRECTIVE", "HEREDOC_PATTERN"):
+        assert getattr(admission, name) == getattr(spade, name), name
+    assert admission.DOCKER_INSTRUCTIONS == spade.DOCKER_INSTRUCTIONS
+    assert admission.SETUP_INSTRUCTIONS == spade.SETUP_INSTRUCTIONS
+    limit = admission.MAX_WILDCARD_SOURCES
+    for count in (limit - 1, limit, limit + 1):
+        dockerfile = TMUX + "COPY " + "a* " * count + "/etc/"
+        result = reading(admission, dockerfile)
+        assert result == reading(spade, dockerfile)
+        assert isinstance(result["missing"], str) is (count > limit)
 
-@pytest.mark.unit
-def test_a_random_dockerfile_is_a_task_or_a_refusal() -> None:
-    refusals = [
-        refusal_of({"Dockerfile": dockerfile, "a.conf": "x"}) for dockerfile in random_dockerfiles(5000, seed=2)
-    ]
-    assert 0 < refusals.count("") < len(refusals)
+
+@pytest.mark.property
+def test_random_dockerfile_admission_is_independent_of_workspace_file_order() -> None:
+    accepted = 0
+    for dockerfile in random_dockerfiles(5000, seed=2):
+        files = {"Dockerfile": dockerfile, "a.conf": "x"}
+        refusal = refusal_of(files)
+        assert refusal_of(dict(reversed(files.items()))) == refusal
+        if not refusal:
+            accepted += 1
+            admitted = admission.task_files({**DOCUMENT, "environment": files})
+            assert admitted["environment/a.conf"] == "x"
+            assert admitted["environment/Dockerfile"].strip() == dockerfile.replace("\r\n", "\n").strip()
+    assert 0 < accepted < 5000
 
 
 @pytest.mark.property
@@ -182,7 +200,7 @@ def test_a_dockerfile_is_a_task_or_is_refused_with_the_reason(name: str, refusal
         assert refusal in found and bool(refusal) == bool(found)
 
 
-@pytest.mark.unit
+@pytest.mark.property
 @pytest.mark.parametrize(
     "files",
     [
@@ -193,19 +211,16 @@ def test_a_dockerfile_is_a_task_or_is_refused_with_the_reason(name: str, refusal
     ],
     ids=("flags", "continued lines", "wildcards and files", "heredocs"),
 )
-def test_the_reading_of_a_long_dockerfile_takes_little_time(files: dict[str, str]) -> None:
+def test_large_dockerfiles_stay_within_the_cpu_budget_and_leave_the_next_task_parseable(files: dict[str, str]) -> None:
     began = time.process_time()
-    refusal_of(files)
+    found = refusal_of(files)
     # Each takes less than a second of CPU. A reading in the square of the length takes hours.
     assert time.process_time() - began < 20
 
-
-@pytest.mark.unit
-def test_the_readers_have_the_same_limits(spade: ModuleType) -> None:
-    for name in ("MAX_WILDCARD_SOURCES", "MAX_WILDCARD_CHARS", "COPY_FLAGS", "ESCAPE_DIRECTIVE", "HEREDOC_PATTERN"):
-        assert getattr(admission, name) == getattr(spade, name), name
-    assert admission.DOCKER_INSTRUCTIONS == spade.DOCKER_INSTRUCTIONS
-    assert admission.SETUP_INSTRUCTIONS == spade.SETUP_INSTRUCTIONS
+    simple = {"Dockerfile": TMUX + "COPY a.conf /etc/", "a.conf": "x"}
+    assert refusal_of(simple) == ""
+    assert refusal_of(files) == found
+    assert refusal_of(simple) == ""
 
 
 # Fixes: 66f3e2329
