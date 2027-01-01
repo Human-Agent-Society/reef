@@ -85,6 +85,8 @@ the right column compare Reef behavior with concrete expectations.
 | Snapshot publication | For immutable uploads with no head advance, excluding readers from append through sequence advance prevents mixed reads. Removing that exclusion admits a counterexample. | control/test_reef_concurrency.py |
 | Stopped suffix | With retained templates, a cancelled item or a retry marker holds every unstarted position until resume. | control/test_evaluation_properties.py |
 | Job takeover | With a stable identity, a run lock and a durable result before release, each successful run consumes its claim once and adoption preserves submission order. A crash before writing the result is excluded. | train/test_local_job_properties.py |
+| Automatic evaluation | For an eligible publication with a stable revision, a transactional journal and retained unique start key preserve an outstanding trigger or exactly one admission across retries. | control/test_new_artifacts.py |
+| Checkout lifetime | Shared and exclusive locks exclude retirement through the last read on the same validated inode. Stale descriptors admit a counterexample without revalidation. | artifact/test_reef_git_lfs.py |
 | Retry admission | Every ready or blocked item is accounted for. A cap decrease cannot increase existing excess. | control/test_evaluation_properties.py |
 | Worker return | Returning a claim leaves the failed-attempt count unchanged. Capacity deferrals are a subset of returns. | storage/test_work_queue_properties.py |
 | Log rebasing | A fitting prefix and at most one terminal marker stay within the limit after removing a previous marker. | execution/test_attempt_properties.py |

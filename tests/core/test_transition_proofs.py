@@ -584,3 +584,65 @@ def test_reusing_the_first_copy_bounds_automatic_paths_by_twice_the_number_of_le
     witness = Solver()
     witness.add(*valid)
     assert witness.check(copied, retry, levels == 1, depth + 1 > 2 * next_levels) == sat
+
+
+@pytest.mark.unit
+def test_keyed_evaluation_admission_survives_every_interruption_before_acknowledgement():
+    """One eligible publication with a retained start key, stable revision and no deletion.
+
+    SQL atomically creates the pending document. Admission may get ahead of
+    acknowledgement. A crash preserves only committed writes. Apply this step
+    repeatedly for lost replies, duplicate wakeups or unavailable reads.
+    """
+    starts = Int("starts")
+    published, pending, commit, available, accepted, reply, ack = Bools(
+        "published pending commit available accepted reply ack"
+    )
+
+    def valid(recorded, waiting, count):
+        return And(count >= 0, count <= 1, recorded == Or(waiting, count == 1))
+
+    recorded = Or(published, commit)
+    waiting = Or(pending, And(commit, Not(published)))
+    admitted = And(waiting, available, accepted)
+    count = If(And(admitted, starts == 0), starts + 1, starts)
+    remaining = And(waiting, Not(And(admitted, reply, ack)))
+    prove([], valid(False, False, 0))
+    prove(
+        [valid(published, pending, starts)],
+        valid(recorded, remaining, count),
+        Implies(And(recorded, Not(remaining)), count == 1),
+        Implies(And(recorded, available, accepted, reply, ack), And(count == 1, Not(remaining))),
+    )
+    # Volatile notification loses a start. Unkeyed replay duplicates an accepted start.
+    witness = Solver()
+    assert witness.check(commit, Not(published), Not(valid(recorded, False, 0))) == sat
+    assert witness.check(valid(published, pending, starts), admitted, starts + 1 > 1) == sat
+
+
+@pytest.mark.unit
+def test_checkout_retirement_cannot_remove_the_tree_under_a_reader():
+    """Successful acquisitions are ordered on the same marker until its unlink.
+
+    A waiter can have opened the old inode before it was unlinked. A subsequent
+    checkout can be pinned on a new inode while that waiter owns the old lock.
+    Both paths validate their locked inode against the current marker.
+    """
+    opened, linked = Ints("opened linked")
+    lock, check, rename, unlock = Reals("lock check rename unlock")
+    acquired, verified, read, release = Reals("acquired verified read release")
+    intervals = [
+        lock <= check,
+        check <= rename,
+        rename <= unlock,
+        acquired <= verified,
+        verified <= read,
+        read <= release,
+        Implies(opened == linked, Or(unlock < acquired, release < lock)),
+    ]
+    # The reader checked the tree before retirement and relies on the name through read.
+    prove([*intervals, opened == linked, verified < rename], read < rename)
+    # Without the recheck a stale exclusive lock can rename a newly pinned checkout.
+    witness = Solver()
+    witness.add(*intervals, opened != linked)
+    assert witness.check(verified < rename, rename < read) == sat
