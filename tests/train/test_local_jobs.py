@@ -200,6 +200,7 @@ def test_submitted_job_is_durable_runs_and_finishes_with_checkpoints(tmp_path, m
 @pytest.mark.unit
 def test_a_result_write_error_keeps_the_job_at_the_front_of_the_queue(tmp_path, make_component, monkeypatch):
     """While the disk stays full, the write is tried again after the retry delay and the other jobs wait behind it."""
+    monkeypatch.setattr(local_jobs, "RETRY_SECONDS", 0.05)
     component = make_component(tmp_path, gated=True)
     blocked = threading.Event()
     blocked.set()
@@ -234,6 +235,7 @@ def test_a_result_write_error_keeps_the_job_at_the_front_of_the_queue(tmp_path, 
 
 @pytest.mark.unit
 def test_a_failed_result_write_keeps_the_error_of_a_failed_run(tmp_path, make_component, monkeypatch):
+    monkeypatch.setattr(local_jobs, "RETRY_SECONDS", 0.05)
     component = make_component(tmp_path)
     result_write_fails_once(monkeypatch, component, "a")
     component.start_jobs()
@@ -444,6 +446,7 @@ def test_cancelled_running_job_stops_and_keeps_the_cancelled_result(tmp_path, ma
 @pytest.mark.unit
 def test_a_failed_result_write_leaves_the_job_running_for_a_restart(tmp_path, make_component, monkeypatch):
     """The retry leaves the job without a result while the write fails, so another service or a restart can take it."""
+    monkeypatch.setattr(local_jobs, "RETRY_SECONDS", 0.05)
     component = make_component(tmp_path, checkpoint_count=1)
 
     def refuse_result(path, value):
