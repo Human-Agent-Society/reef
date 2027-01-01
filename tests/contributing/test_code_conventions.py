@@ -670,3 +670,36 @@ def test_break_runs_each_enclosing_cleanup_before_leaving_the_loop(policy, enter
         body = "try:\n" + textwrap.indent(body, "    ") + "\nfinally:\n    " + cleanup
     source = (alias if enter else reset) + "\nwhile True:\n" + textwrap.indent(body, "    ") + "\nignore(Exception)"
     assert len(policy.inspect_source(source, "reef/example.py")) == int(leave)
+
+
+@pytest.mark.unit
+@given(
+    branch=st.sampled_from(["pass", "if flag: configure = lambda value: None", "configure = lambda value: None"]),
+    value=st.sampled_from(["print", "ignore", "value", "None"]),
+)
+def test_only_a_definite_non_suppressor_write_kills_the_original_alias(policy, branch, value):
+    source = f"""from contextlib import suppress as ignore
+def configure(value):
+    global ignore
+    ignore = {value}
+{branch}
+configure(ignore)
+ignore(Exception)
+"""
+    cleared = branch == "pass" and value in ("print", "None")
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(not cleared)
+
+
+@pytest.mark.unit
+@given(st.sampled_from(["raise", "raise RuntimeError", "pass"]), st.booleans())
+def test_reraising_one_subgroup_does_not_undo_bindings_for_other_subgroups(policy, ending, import_alias):
+    source = f"""ignore = print
+try:
+    raise ExceptionGroup("both", [ValueError(), TypeError()])
+except* ValueError:
+    {"from contextlib import suppress as ignore" if import_alias else "pass"}
+    {ending}
+except* TypeError:
+    ignore(Exception)
+"""
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(import_alias)

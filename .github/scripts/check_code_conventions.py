@@ -237,7 +237,12 @@ def global_writes(function: ast.FunctionDef) -> dict[str, str | None]:
                 continue
             for target in statement.targets if isinstance(statement, ast.Assign) else [statement.target]:
                 if isinstance(target, ast.Name) and target.id in declared:
-                    writes[target.id] = None
+                    value = statement.value
+                    if isinstance(value, ast.Constant) or (isinstance(value, ast.Name) and value.id == "print"):
+                        writes[target.id] = None
+                    else:
+                        # A parameter, self-assignment or call can preserve the old alias.
+                        writes.pop(target.id, None)
         elif isinstance(statement, (ast.Import, ast.ImportFrom)):
             writes.update((name, binding) for name, binding in suppression_imports(statement) if name in declared)
         else:
@@ -264,6 +269,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     def bind(names: set[str], name: str) -> None:
         names.difference_update((name, f"{name}.suppress"))
         names.difference_update(functions.get(name, {}))
+        # Keep a possible untracked callee across joins, independently of known definitions.
+        names.add(f"{name}@other")
 
     def alternatives(
         paths: Iterable[Iterable[ast.AST]], names: set[str], local_imports: set[str] | None
@@ -345,7 +352,11 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     if handler.name:
                         bind(caught, handler.name)
                     imports = None if local_imports is None else local_imports.copy()
-                    yield from scan_exit_suite(handler.body, caught, imports, reraised)
+                    raised_here: set[str] = set()
+                    yield from scan_exit_suite(handler.body, caught, imports, raised_here)
+                    if handler.name:
+                        bind(raised_here, handler.name)
+                    reraised.update(raised_here)
                     if handler.name:
                         bind(caught, handler.name)
                     names.update(caught)
@@ -358,7 +369,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     ):
                         interrupted.clear()
                     elif isinstance(node, ast.TryStar):
-                        interrupted.update(caught)
+                        interrupted.update(caught, raised_here)
                 if local_imports is not None:
                     local_imports.update(handler_imports)
                 escaping = interrupted | reraised
@@ -430,6 +441,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 ):
                     key = f"{node.name}@{node.lineno}:{node.col_offset}"
                     functions.setdefault(node.name, {})[key] = delayed[node]
+                    names.discard(f"{node.name}@other")
                     names.add(key)
                     if isinstance(scope, ast.Module):
                         effects[key] = global_writes(node)
@@ -513,10 +525,11 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     if isinstance(node.func, ast.Name):
                         # Resolve the callee first. Argument assignments occur before body entry.
                         targets = {key: live for key, live in functions.get(node.func.id, {}).items() if key in names}
+                        definite = len(targets) == 1 and f"{node.func.id}@other" not in names
                         yield from scan([*node.args, *node.keywords], names, local_imports)
                         for live in targets.values():
                             live.update(enclosing(names))
-                        if len(targets) == 1 and not class_parents:
+                        if definite and not class_parents:
                             for name, binding in effects.get(next(iter(targets)), {}).items():
                                 bind(names, name)
                                 if binding:
