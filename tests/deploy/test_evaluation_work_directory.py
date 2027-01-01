@@ -7,9 +7,6 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
 
-from tests.support.coordination import memory_coordination
-from tests.support.round_machines import MACHINE_PROVIDER, MachineExecutor
-
 from reef.assembly import build_round_worker
 from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
@@ -21,6 +18,8 @@ from reef.execution.sandbox.process import ProgramLaunchError
 from reef.execution.sandbox.remote import RemoteSession, deployment_owner
 from reef.execution.sandbox.round_machine import HostTrials, MachineTrials
 from reef.execution.workers import ServiceSet, ServiceWorkers
+from tests.support.coordination import memory_coordination
+from tests.support.round_machines import MACHINE_PROVIDER, MachineExecutor
 
 
 class BrokenExecutor(MachineExecutor):

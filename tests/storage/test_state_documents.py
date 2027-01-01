@@ -60,8 +60,9 @@ def check_state_document_reads(store: StateStore) -> None:
         assert list(StateStoreReads.state_documents(store, prefix=prefix, nested=False).items()) == direct
         for count in (1, 2, len(documents) + 1):
             assert list(store.latest_state_documents(prefix=prefix, count=count).items()) == found[-count:]
-            assert list(StateStoreReads.latest_state_documents(store, prefix=prefix, count=count).items()) == (
-                found[-count:]
+            assert (
+                list(StateStoreReads.latest_state_documents(store, prefix=prefix, count=count).items())
+                == (found[-count:])
             )
 
 

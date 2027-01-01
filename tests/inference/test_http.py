@@ -20,7 +20,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.call_policy_plugin import CallLimit, RecordingPolicy
 
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
 from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS, REQUEST_SENDS_ONCE, ProviderConnections
@@ -33,6 +32,7 @@ from reef.inference.http import (
     retry_after_seconds,
 )
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact
+from tests.support.call_policy_plugin import CallLimit, RecordingPolicy
 
 ARTIFACT = InferenceArtifact("test-content")
 CHAT_PATH = "/v1/chat/completions"
@@ -1001,7 +1001,7 @@ class CurrentTokenHeaders(UpstreamRequestHeaders):
 @example(calls=[("session-0", False), ("session-1", False)])
 @example(calls=[("session-0", True), ("session-1", True)])
 def test_each_admission_refreshes_headers_and_only_exits_after_its_session_closes(
-    calls: list[tuple[str, bool]]
+    calls: list[tuple[str, bool]],
 ) -> None:
     headers = CurrentTokenHeaders()
     closed_at_exit: list[bool] = []

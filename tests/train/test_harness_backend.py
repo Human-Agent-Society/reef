@@ -14,21 +14,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.harness_jobs import (
-    MODEL,
-    PI_SEED,
-    UNCHANGED,
-    TreeArtifacts,
-    build_harness_backend,
-    changed_rules,
-    harness_backend,
-    harness_jobs,
-    head_of,
-    marker_score,
-    rebuilt_live,
-)
-from tests.support.harness_service import backend_step
-from tests.support.trajectories import recorded_trajectory
 
 import reef.evaluation.harness.runner as harness_runner
 from reef.core.tasks.harbor import HarborTask, write_harbor_task
@@ -45,6 +30,21 @@ from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import JobOutput, Workspace
 from reef.train.types.results import NoArtifactPublication, SavedArtifactPublication, TrainingCommit
+from tests.support.harness_jobs import (
+    MODEL,
+    PI_SEED,
+    UNCHANGED,
+    TreeArtifacts,
+    build_harness_backend,
+    changed_rules,
+    harness_backend,
+    harness_jobs,
+    head_of,
+    marker_score,
+    rebuilt_live,
+)
+from tests.support.harness_service import backend_step
+from tests.support.trajectories import recorded_trajectory
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
 PLAIN = TreePatch(changed_rules("plain rules\n"))

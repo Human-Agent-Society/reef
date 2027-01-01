@@ -15,9 +15,6 @@ from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from reef_client.provider_protocol import fold_stream, stream_events
-from tests.support import tokenizers
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import UpstreamStatusError, inference_aborted
@@ -38,6 +35,9 @@ from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.engines.sglang.chat import NativeStreamCapture, SGLangGenerateClient, SGLangInferenceHandler
 from reef.inference.types import InferenceArtifact, full_weight_name
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support import tokenizers
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
 
 
 class RecordingClient(SGLangGenerateClient):
@@ -940,7 +940,7 @@ def test_usage_opt_in_changes_only_the_trailer_and_preserves_every_sample_over_a
         folded = fold_stream(stream_events([body]))["choices"][0]
         assert folded["message"] == recorded["choices"][0]["message"]
         assert [entry["token"] for entry in folded["logprobs"]["content"]] == [
-            f"<{20+i}>" for i in range(len(text_parts))
+            f"<{20 + i}>" for i in range(len(text_parts))
         ]
         return folded["message"], recorded["choices"][0]["token_ids"]
 

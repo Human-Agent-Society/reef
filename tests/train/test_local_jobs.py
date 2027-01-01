@@ -15,10 +15,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.job_data import job_data_ref
-from tests.support.polling import wait_until
-from tests.support.training_deployment import LocalFacts
-from tests.support.trajectories import policy_trajectory
 
 from reef.core.training_jobs import SavedCheckpoint
 from reef.protocol.training.job_data import JobData
@@ -37,6 +33,10 @@ from reef.train.local_jobs import (
     LocalJobComponent,
     saved_checkpoints,
 )
+from tests.support.job_data import job_data_ref
+from tests.support.polling import wait_until
+from tests.support.training_deployment import LocalFacts
+from tests.support.trajectories import policy_trajectory
 
 WAIT_SECONDS = 60.0
 

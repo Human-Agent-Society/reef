@@ -25,20 +25,6 @@ from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given
 from hypothesis import settings as property_settings
 from hypothesis import strategies as st
-from tests.routing.routing_fakes import (
-    OPEN_DEADLINE,
-    ROUTER_HASH,
-    SELECTION_TOKEN,
-    SERVICE_TOKEN,
-    FakeRuntime,
-    FakeSemanticRouter,
-    provider_models,
-    routing_adapter,
-    routing_dispatcher,
-    routing_headers,
-    routing_manifest,
-    running_router,
-)
 from yarl import URL
 
 from reef.config.settings import ServiceSettings
@@ -76,6 +62,20 @@ from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import RoutingSnapshot
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import AppendResult, RecordConflictError
+from tests.routing.routing_fakes import (
+    OPEN_DEADLINE,
+    ROUTER_HASH,
+    SELECTION_TOKEN,
+    SERVICE_TOKEN,
+    FakeRuntime,
+    FakeSemanticRouter,
+    provider_models,
+    routing_adapter,
+    routing_dispatcher,
+    routing_headers,
+    routing_manifest,
+    running_router,
+)
 
 SERVICE_HEADERS = {"Authorization": "Bearer service"}
 CONTROL_HEADERS = {"Authorization": "Bearer control"}
@@ -262,7 +262,6 @@ def test_all_admitted_partial_uploads_drain_on_close_or_are_refused_at_stop(acti
 
         client.app.router.add_post("/v1/chat/completions", inference)
         async with client:
-
             pending = [
                 asyncio.create_task(client.post("/v1/chat/completions", headers=SERVICE_HEADERS, data=upload(split)))
                 for split in splits

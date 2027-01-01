@@ -29,20 +29,6 @@ from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.support.chat_templates import CharTemplate
-from tests.support.grouped_pg import PG_FAMILY, PgAlgorithm
-from tests.support.job_data import job_data_ref
-from tests.support.objectives import SLIME_ALGORITHMS
-from tests.support.slime_component import (
-    FakeTrainGroup,
-    RecordingBatchProcessor,
-    checkpoint_storage,
-    finished,
-    install_slime_parser_stubs,
-)
-from tests.support.slime_stack import Stack, batch_for, parameters, worker_args
-from tests.support.trajectories import policy_trajectory
-
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
@@ -96,6 +82,19 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
 from reef.train.slime_backend.rollout_group import SERVING_FILE, serving_config_digest, serving_session_args
 from reef.train.slime_backend.runner import SlimeJobRunner, start_slime_runner
 from reef.train.slime_backend.settings import SlimeSettings, settings_from_json, settings_to_json
+from tests.support.chat_templates import CharTemplate
+from tests.support.grouped_pg import PG_FAMILY, PgAlgorithm
+from tests.support.job_data import job_data_ref
+from tests.support.objectives import SLIME_ALGORITHMS
+from tests.support.slime_component import (
+    FakeTrainGroup,
+    RecordingBatchProcessor,
+    checkpoint_storage,
+    finished,
+    install_slime_parser_stubs,
+)
+from tests.support.slime_stack import Stack, batch_for, parameters, worker_args
+from tests.support.trajectories import policy_trajectory
 
 #: A policy algorithm over the suite's ``pg`` family, named by dotted reference like a cookbook method's.
 REWARD_OBJECTIVE = "tests.slime_backend.test_slime_component:RewardObjective"

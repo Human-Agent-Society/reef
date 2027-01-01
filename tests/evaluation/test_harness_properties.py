@@ -8,7 +8,6 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.harness_jobs import PI_SEED, harness_backend
 
 from reef.core.model_metadata import ModelMetadata
 from reef.evaluation.harness import runner as runner_module
@@ -21,6 +20,7 @@ from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskResult
 from reef.harness.runs.trajectory import final_assistant_text, reader_for
 from reef.protocol.evaluation.scores import RolloutScore
+from tests.support.harness_jobs import PI_SEED, harness_backend
 
 pytestmark = pytest.mark.unit
 

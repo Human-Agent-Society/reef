@@ -36,7 +36,6 @@ from reef.harness.adapters.matchers import KeyDefault, parse_matcher, select
 from reef.harness.adapters.parts import TreeLayoutError, layout_from_evolve
 from reef.harness.deps import dependency_names
 
-
 #: The changes to a relayed model stream that ``run.stream_rewrites`` can name (``reef.inference.api.streaming``).
 STREAM_REWRITES = frozenset({"openrouter_web_search"})
 

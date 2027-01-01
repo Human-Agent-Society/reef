@@ -7,6 +7,12 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+
+from reef.control.api.app import create_app
+from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.scenario import Scenario
+from reef.harness.tree.tree import TreePatch
+from reef.train.harness_backend.records import MAX_RECORD_BYTES, read_job_records
 from tests.support.harness_jobs import HarnessJobs, changed_rules, harness_jobs
 from tests.support.harness_service import (
     catalog,
@@ -15,12 +21,6 @@ from tests.support.harness_service import (
     train_request,
     wait_for_rows,
 )
-
-from reef.control.api.app import create_app
-from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.scenario import Scenario
-from reef.harness.tree.tree import TreePatch
-from reef.train.harness_backend.records import MAX_RECORD_BYTES, read_job_records
 
 SCENARIO = "agents"
 

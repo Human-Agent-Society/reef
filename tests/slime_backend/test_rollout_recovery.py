@@ -4,11 +4,11 @@ import types
 from itertools import product
 
 import pytest
-from tests.support.stub_engine import bare_worker
 
 from reef.execution.executor.delegating import DelegatingExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
 from reef.inference.engines.sglang.config import SGLangSettings
+from tests.support.stub_engine import bare_worker
 
 torch = pytest.importorskip("torch")
 ray = pytest.importorskip("ray", reason="requires the optional Ray runtime")
@@ -157,9 +157,8 @@ def test_reef_external_fields_are_tensorized_without_patching_slime() -> None:
         "prm_teacher_topk_log_probs_cand": [[[[-0.1, -0.2], [-0.3, -0.4]]]],
     }
 
-    from tests.support.objectives import SLIME_ALGORITHMS
-
     from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+    from tests.support.objectives import SLIME_ALGORITHMS
 
     # Each family declares its own columns; the manager applies whatever the
     # active family declared. Both sets here, so one call covers the table.

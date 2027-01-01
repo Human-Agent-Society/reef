@@ -14,7 +14,6 @@ from uuid import uuid4
 from .puct import PUCT_Q_BLEND, normalize_puct_q_mode, rank_archive_nodes
 from .state import LibraryEntry, LibraryNode
 
-
 ARCHIVE_CANDIDATE_KEY = "archive_candidate"
 
 

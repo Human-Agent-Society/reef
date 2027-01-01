@@ -12,11 +12,11 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tests.support.config_helpers import load_deployment
 
 from recipes.beta.coral.examples.adapter.middleware import ReefGatewayMiddleware
 from recipes.beta.coral.examples.adapter.watcher import AttemptWatcher
 from reef.config.parsing import service_config_from_mapping
+from tests.support.config_helpers import load_deployment
 
 CORAL = Path(__file__).resolve().parents[3] / "recipes" / "beta" / "coral"
 EXAMPLES = CORAL / "examples"

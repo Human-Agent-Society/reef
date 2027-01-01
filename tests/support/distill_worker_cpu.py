@@ -19,11 +19,11 @@ from typing import Any
 
 import pytest
 import torch
-from tests.support.distill_cpu import FakeActor, student_and_teacher_rows
 
 from reef.train.slime_backend.objectives.distill import teacher
 from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithm, DistillAlgorithmSettings
 from reef.train.slime_backend.vocab_parallel import native_topk_ids
+from tests.support.distill_cpu import FakeActor, student_and_teacher_rows
 
 RESPONSE_LENGTHS = [3, 2]
 SAMPLED_TOKENS = torch.tensor([0, 3, 6, 2, 5])

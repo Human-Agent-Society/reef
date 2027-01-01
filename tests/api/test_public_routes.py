@@ -9,8 +9,6 @@ from collections.abc import Iterable
 import pytest
 from aiohttp import web
 from reef_client.provider_protocol import MODEL_CALL_ROUTES
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
@@ -37,6 +35,8 @@ from reef.inference.api.service import INFERENCE_PATHS
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.null import NullInferenceHandler
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
 
 #: Each public route by its method and its template as the aiohttp router writes it: each parameter is ``{name}``.
 BY_TEMPLATE = {(route.method, PARAMETER.sub(r"{\1}", route.path)): name for name, route in ROUTES.items()}
@@ -225,6 +225,7 @@ def test_a_route_target_names_a_scenario_and_an_owner_or_none() -> None:
 @pytest.mark.integration
 def test_add_public_route_registers_head_only_when_enabled() -> None:
     import asyncio
+
     from aiohttp.test_utils import TestClient, TestServer
 
     app = web.Application()

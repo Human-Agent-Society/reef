@@ -13,8 +13,6 @@ from typing import Any
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, two_trainer_live
-from tests.support.coordination import memory_coordination
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control import dispatcher as dispatcher_module
@@ -32,6 +30,8 @@ from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE, ScenarioCleanupR
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, two_trainer_live
+from tests.support.coordination import memory_coordination
 
 
 def make_dispatcher(tmp_path: Path, *, work_retention_seconds: float = 3600.0) -> Dispatcher:
@@ -584,7 +584,9 @@ def test_preload_scenarios_prioritizes_requested_scenario_and_stops_when_closed(
     preload exits promptly once ``local_workers.closed`` is set."""
     import asyncio
     from threading import Event
+
     from aiohttp import web
+
     from reef.control.api.app import PreloadPriorityListener
     from reef.core.errors import MissingResourceError
     from reef.inference.api.row_selection import RowSelection
@@ -673,6 +675,7 @@ def test_preload_scenarios_prioritizes_requested_scenario_and_stops_when_closed(
 def test_preload_scenarios_preserves_priority_during_capacity_retry_wait(during_load, during_wait):
     """Competing requests for already-deferred and in-flight loads retain first-demand order across retries."""
     from tempfile import TemporaryDirectory
+
     from reef.control.dispatcher_lifecycle import PRELOAD_RETRY_SECONDS
     from reef.core.errors import ScenarioCapacityFullError
 

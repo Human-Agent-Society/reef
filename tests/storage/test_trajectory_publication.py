@@ -6,7 +6,6 @@ from dataclasses import replace
 import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from tests.support.trajectory_uploads import atif, trajectory_lines
 
 from reef.artifact.sources import ArtifactSources
 from reef.control.data_access import DataAccess
@@ -31,6 +30,7 @@ from reef.storage.sql import trajectory_publication
 from reef.storage.sql.coordination.database import PostgresCoordinationDatabase, SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data import writes
+from tests.support.trajectory_uploads import atif, trajectory_lines
 
 
 @pytest.fixture

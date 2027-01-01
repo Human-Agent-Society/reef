@@ -8,8 +8,6 @@ import sys
 from pathlib import Path
 
 import pytest
-from tests.support.harness_jobs import PI_SEED
-from tests.support.scenario_roots import refusal
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import ConfigError
@@ -21,6 +19,8 @@ from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
+from tests.support.harness_jobs import PI_SEED
+from tests.support.scenario_roots import refusal
 
 ITEM = RootSource("item", item="upload-1", uri="file:///upload/", version="")
 
