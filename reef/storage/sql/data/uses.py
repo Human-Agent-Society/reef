@@ -126,12 +126,15 @@ class SQLItemUses(ItemUses):
 
     def splits(self, owner: str, scenario: str, item_ids: Sequence[str]) -> dict[str, frozenset[str]]:
         check_owner(owner)
-        uses = self.database.uses_table
+        items, uses = self.database.items_table, self.database.uses_table
         found: dict[str, set[str]] = {}
         with self.database.transaction(read_only=True) as connection:
             for batch in batched(dict.fromkeys(item_ids), MAX_QUERY_LIMIT):
+                # The sequences of the items find the uses in ``data_item_use_by_item``. The index of the uses on
+                # ``item_id`` has the collation of the database, which is slow for a long list (``item_id_in``).
+                sequences = select(items.c.sequence).where(items.c.owner == owner, self.database.has_id_in(batch))
                 statement = select(uses.c.item_id, uses.c.split).where(
-                    uses.c.owner == owner, uses.c.scenario == scenario, uses.c.item_id.in_(batch)
+                    uses.c.owner == owner, uses.c.scenario == scenario, uses.c.item_sequence.in_(sequences)
                 )
                 for row in connection.execute(statement):
                     found.setdefault(row.item_id, set()).add(row.split)

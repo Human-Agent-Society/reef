@@ -2,8 +2,8 @@
 
 ``data_tables`` defines the tables of the store and their indexes. The column expressions here match these indexes.
 The index definitions and the queries of the store use the same ``item_evaluation_id``, ``item_is_inference`` and
-``node_of_scenario_call``, so that a query uses its index. ``item_id_prefix`` gives a condition that an index of the
-item IDs serves, and ``use_id_prefix`` a condition that no index of the uses serves. ``DATA_SCHEMA_STEPS`` upgrades
+``node_of_scenario_call``, so that a query uses its index. ``item_id_prefix`` and ``item_id_in`` give conditions that an
+index of the item IDs serves, and ``use_id_prefix`` a condition that no index of the uses serves. ``DATA_SCHEMA_STEPS`` upgrades
 the tables of an earlier version (``reef.storage.sql.schema_upgrades``).
 """
 
@@ -13,6 +13,7 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import (
@@ -91,6 +92,16 @@ def item_id_prefix(items: Table, prefix: str, *, sqlite: bool) -> ColumnElement[
     case-sensitive. Without an index, a query of one prefix reads every row of the table.
     """
     return prefix_range(items.c.item_id if sqlite else items.c.item_id.collate("C"), prefix)
+
+
+def item_id_in(items: Table, item_ids: Sequence[str], *, sqlite: bool) -> ColumnElement[bool]:
+    """The condition that the ``item_id`` of an item row is one of ``item_ids``, in the form of the index that
+    ``item_id_prefix`` uses.
+
+    The IDs of one evaluation or one run share a long prefix. In the collation of the database, PostgreSQL compares
+    such IDs several times slower than in code point order, and a read of many IDs spends its time there.
+    """
+    return (items.c.item_id if sqlite else items.c.item_id.collate("C")).in_(item_ids)
 
 
 def use_id_prefix(uses: Table, prefix: str, *, sqlite: bool) -> ColumnElement[bool]:
