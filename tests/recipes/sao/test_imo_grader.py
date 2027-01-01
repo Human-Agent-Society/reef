@@ -143,3 +143,15 @@ def test_small_gold_uses_relative_tolerance(path):
     assert not module.answers_equal("0", "2e-6")
     assert module.answers_equal("-0", "1e-7")
     assert not module.answers_equal("-0", "2e-6")
+
+
+@pytest.mark.parametrize("path", GRADERS, ids=lambda path: str(path.relative_to(ROOT)))
+@pytest.mark.parametrize(
+    "expression",
+    ["1e309", "-1e309", "1e308*2", "1e309-1e309", r"\sqrt{1e309}", r"\frac{1e309}{1e309}"],
+)
+def test_non_finite_expressions_give_no_value(path, expression):
+    module = load_grader(path)
+    assert module._latex_to_float(expression) is None
+    assert not module.answers_equal("0", expression)
+    assert not module.answers_equal("1e308", expression)

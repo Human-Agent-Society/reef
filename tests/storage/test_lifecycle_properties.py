@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from sqlalchemy import MetaData
+from sqlalchemy import MetaData, func, select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.schema import CreateIndex
@@ -19,6 +19,7 @@ from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.records_types import RecordLoss
 from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.data.deleted_items import ItemLifecycle
 from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.segments import LocalSegmentStore, SegmentNotFoundError, SegmentPartition
@@ -298,3 +299,137 @@ def test_pruning_charges_only_the_scanned_records_and_preserves_reused_ids(repla
             min(sequences, default=0),
             max(sequences, default=0),
         )
+
+
+def make_inference_record(item_id: str, content: str) -> NewItem:
+    return record_item(
+        AgentRecord.create(
+            scenario="math",
+            request_type=RequestType.INFERENCE,
+            payload={
+                "model": "m",
+                "messages": [{"role": "user", "content": content}],
+                "tools": [],
+                "temperature": 0.5,
+                "response": {"choices": [{"message": {"role": "assistant", "content": item_id}}]},
+            },
+            agent_record_id=item_id,
+            created_at=123.0,
+        )
+    )
+
+
+def make_parent_and_children(count: int, filler: str) -> tuple[NewItem, list[NewItem]]:
+    parent = make_inference_record("parent", filler)
+    prefix = [*parent.content["payload"]["messages"], parent.content["payload"]["response"]["choices"][0]["message"]]
+    children = [
+        record_item(
+            AgentRecord.create(
+                scenario="math",
+                request_type=RequestType.INFERENCE,
+                payload={
+                    "model": "m",
+                    "messages": [*prefix, {"role": "user", "content": f"child-{index}"}],
+                    "tools": [],
+                    "temperature": 0.5,
+                    "response": {"choices": [{"message": {"role": "assistant", "content": f"reply-{index}"}}]},
+                },
+                agent_record_id=f"child-{index}",
+                created_at=123.0,
+            )
+        )
+        for index in range(count)
+    ]
+    return parent, children
+
+
+@pytest.mark.unit
+@settings(max_examples=12, deadline=None)
+@given(
+    action=st.sampled_from(["purge_cascaded", "restore_sole", "restore_shared"]),
+    extra_live=st.integers(1, 3),
+    external_sqlite=st.booleans(),
+)
+@example(action="purge_cascaded", extra_live=1, external_sqlite=False)
+@example(action="purge_cascaded", extra_live=1, external_sqlite=True)
+@example(action="restore_sole", extra_live=1, external_sqlite=False)
+@example(action="restore_shared", extra_live=1, external_sqlite=False)
+def test_pruning_with_lifecycle_stays_within_budget_after_cascaded_purge_or_restore(
+    action, extra_live, external_sqlite
+):
+    from reef.storage.sql.data import retention as retention_module
+
+    class Policy(ItemLifecycle):
+        def __init__(self, target_store):
+            self.target_store = target_store
+
+        def archive(self, owner, item_ids):
+            return self.target_store.deactivate_many(owner, item_ids)
+
+        def purge_at(self, item):
+            return None
+
+    with (
+        TemporaryDirectory() as root,
+        pytest.MonkeyPatch.context() as patcher,
+        closing(LocalTaskFileStore(Path(root) / "tasks")) as files,
+    ):
+        patcher.setattr(retention_module, "PRUNE_PAGE_SIZE", 1)
+        data_dir = Path(root) / "data" if external_sqlite else None
+        with closing(SQLiteDataStore(data_dir, files)) as store:
+            peer_ctx = closing(SQLiteDataStore(data_dir, files)) if external_sqlite else closing(store)
+            with peer_ctx as actor:
+                store.deleted_items.lifecycle = Policy(store)
+                extras = [make_inference_record(f"extra-{i}", "e" * 500) for i in range(extra_live)]
+                survivor = make_inference_record("survivor", "s" * 100)
+                if action == "purge_cascaded":
+                    parent, (child_inactive, child_live) = make_parent_and_children(2, "p" * 4000)
+                    store.create("acme", [parent, child_inactive, *extras, child_live, survivor])
+                    store.deleted_items.lifecycle.archive("acme", [child_inactive.item_id])
+
+                    def mutate():
+                        actor.deleted_items.purge("acme", child_inactive.item_id)
+
+                elif action == "restore_sole":
+                    restored = make_inference_record("restored", "r" * 4000)
+                    store.create("acme", [restored, *extras, survivor])
+                    store.deleted_items.lifecycle.archive("acme", [restored.item_id])
+
+                    def mutate():
+                        actor.deleted_items.restore("acme", [restored.item_id])
+
+                else:
+                    parent, (child_inactive,) = make_parent_and_children(1, "p" * 4000)
+                    store.create("acme", [parent, child_inactive, *extras, survivor])
+                    store.deleted_items.lifecycle.archive("acme", [parent.item_id, child_inactive.item_id])
+
+                    def mutate():
+                        actor.deleted_items.restore("acme", [child_inactive.item_id])
+
+                with store.transaction(read_only=True) as connection:
+                    items, nodes = store.items_table, store.nodes_table
+                    survivor_bytes = int(
+                        connection.execute(
+                            select(func.length(items.c.content_json) + nodes.c.body_bytes)
+                            .join(nodes, nodes.c.node_sequence == items.c.sequence)
+                            .where(items.c.item_id == survivor.item_id)
+                        ).scalar_one()
+                    )
+
+                original_evict = store.record_retention.evict_records
+                mutated = False
+
+                def evict_then_mutate(owner, rows):
+                    nonlocal mutated
+                    result = original_evict(owner, rows)
+                    if not mutated:
+                        mutated = True
+                        mutate()
+                    return result
+
+                patcher.setattr(store.record_retention, "evict_records", evict_then_mutate)
+                store.record_retention.prune(survivor_bytes)
+                assert mutated is True
+                inactive_bytes, _, _ = store.record_retention.deleted_node_bytes()
+                assert store.record_retention.held_bytes() - inactive_bytes <= survivor_bytes
+                assert store.record_retention.prune(survivor_bytes) == 0
