@@ -19,7 +19,7 @@ from reef.core.errors import (
 )
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER, RequestHeaders
 from reef.core.serving import ServedArtifact
-from reef.inference.api.call_records import CallRecords
+from reef.inference.api.call_records import CallRecords, write_record
 from reef.inference.api.served_models import TrafficChoice
 from reef.inference.api.streaming import UNSET_AGGREGATED_TEXT, SSERelay, receipt_sse_events
 from reef.inference.dialects import ModelCall
@@ -150,7 +150,7 @@ class StreamRelay:
                     if record:
                         recorded = True
                         raw_body = b"" if upstream.record_response is not None else bytes(body)
-                        record_id = await asyncio.to_thread(
+                        record_id = await write_record(
                             self.records.record_stream,
                             parsed,
                             call.recorded,
@@ -210,7 +210,7 @@ class StreamRelay:
                 if record and not recorded and not (client_cut and client_records_cut and not engine_failed):
                     raw_body = b"" if upstream.record_response is not None else bytes(body)
                     try:
-                        await asyncio.to_thread(
+                        await write_record(
                             self.records.record_stream,
                             parsed,
                             call.recorded,

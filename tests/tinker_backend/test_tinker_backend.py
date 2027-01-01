@@ -12,10 +12,10 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from hypothesis import example, given
-from hypothesis import strategies as st
 import yaml
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given
+from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 from tests.support.job_data import content_job_id, job_data_ref

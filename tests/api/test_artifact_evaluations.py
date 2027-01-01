@@ -58,6 +58,7 @@ from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.data.local_tasks import files_digest
+from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.evaluations import EvaluationStateConflictError, EvaluationStore, KeyedEvaluationStore
 from reef.storage.scenario.record_items import evaluation_call_item
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
@@ -216,8 +217,10 @@ def test_a_store_without_keyed_starts_keeps_unkeyed_evaluations(
 ) -> None:
     evaluation_store = SQLiteScenarioDatabase.evaluation_store
 
-    def open_legacy_store(database: SQLiteScenarioDatabase) -> EvaluationStore:
-        store = evaluation_store(database)
+    def open_legacy_store(
+        database: SQLiteScenarioDatabase, task_files: TaskFileStore | None = None
+    ) -> EvaluationStore:
+        store = evaluation_store(database, task_files)
 
         class LegacyStore(EvaluationStore):
             create = staticmethod(store.create)
