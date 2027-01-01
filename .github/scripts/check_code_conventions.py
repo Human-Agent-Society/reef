@@ -205,7 +205,11 @@ def yields_in_body(node: ast.AST) -> bool:
     # Defining a nested callable evaluates its signature and decorators here.
     # Only its body belongs to the new scope. Class bases are evaluated here too.
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        return yields_in_body(node.args) or any(map(yields_in_body, node.decorator_list))
+        return (
+            yields_in_body(node.args)
+            or any(map(yields_in_body, node.decorator_list))
+            or (node.returns is not None and yields_in_body(node.returns))
+        )
     if isinstance(node, ast.Lambda):
         return yields_in_body(node.args)
     if isinstance(node, ast.ClassDef):
@@ -225,7 +229,7 @@ def suppression_imports(node: ast.Import | ast.ImportFrom) -> Iterator[tuple[str
             yield name, None
 
 
-def global_writes(function: ast.FunctionDef) -> dict[str, str | None]:
+def global_writes(function: ast.FunctionDef, builtin_print: bool) -> dict[str, str | None]:
     """Return definite writes to module names along a plain function's straight-line prefix."""
     declared = {name for statement in function.body if isinstance(statement, ast.Global) for name in statement.names}
     writes: dict[str, str | None] = {}
@@ -239,9 +243,15 @@ def global_writes(function: ast.FunctionDef) -> dict[str, str | None]:
             if statement.value is None:
                 continue
             for target in statement.targets if isinstance(statement, ast.Assign) else [statement.target]:
-                if isinstance(target, ast.Name) and target.id in declared:
+                if not isinstance(target, ast.Name):
+                    for part in ast.walk(target):
+                        if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store):
+                            writes.pop(part.id, None)
+                elif target.id in declared:
                     value = statement.value
-                    if isinstance(value, ast.Constant) or (isinstance(value, ast.Name) and value.id == "print"):
+                    if isinstance(value, ast.Constant) or (
+                        builtin_print and isinstance(value, ast.Name) and value.id == "print"
+                    ):
                         writes[target.id] = None
                     else:
                         # A parameter, self-assignment or call can preserve the old alias.
@@ -265,7 +275,16 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     effects: dict[str, dict[str, str | None]] = {}
     # A nested class or comprehension body sees the enclosing function or module.
     class_parents: list[set[str]] = []
-    cleanup_scopes: list[tuple[int, set[str]]] = []
+    cleanup_scopes: list[tuple[int, set[str], set[str]]] = []
+    headers: dict[ast.stmt, set[str]] = {}
+    # A shadowed print can itself be an alias. Treat uncertain assignments conservatively.
+    builtin_print = isinstance(scope, ast.Module) and not any(
+        (isinstance(part, ast.Name) and part.id == "print" and isinstance(part.ctx, ast.Store))
+        or (isinstance(part, ast.arg) and part.arg == "print")
+        or (isinstance(part, ast.alias) and (part.asname or part.name) in {"print", "*"})
+        or getattr(part, "name", None) == "print"
+        for part in ast.walk(scope)
+    )
     exception_scopes: list[tuple[int, set[str]]] = []
     loop_exits: list[dict[str, set[str]]] = []
 
@@ -394,11 +413,12 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     exceptional_only = entering - names
                     temporary = exceptional_only.copy()
                     names.update(temporary)
-                    cleanup_scopes.append((len(class_parents), temporary))
+                    restored: set[str] = set()
+                    cleanup_scopes.append((len(class_parents), temporary, restored))
                     yield from scan(node.finalbody, names, local_imports)
                     cleanup_scopes.pop()
                     # Cleanup may introduce a new alias as well as remove an old one.
-                    introduced = (names - entering) | ((exceptional_only - temporary) & names)
+                    introduced = (names - entering) | (restored & names)
                     escaping = (escaping & names) | introduced
                     if not always_raises(node.finalbody) and not isinstance(
                         node.finalbody[-1], (ast.Break, ast.Continue, ast.Return)
@@ -458,7 +478,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     names.discard(f"{node.name}@other")
                     names.add(key)
                     if isinstance(scope, ast.Module):
-                        effects[key] = global_writes(node)
+                        effects[key] = global_writes(node, builtin_print)
             elif isinstance(node, ast.ClassDef):
                 yield from scan([*node.decorator_list, *node.bases, *node.keywords], names, local_imports)
                 # Methods close over the enclosing function or module, outside this class namespace.
@@ -493,6 +513,10 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 # Join all back edges with the initial entry. Every extra pass
                 # adds at least one name from a finite set of syntactic bindings.
                 loop_exits.append({})
+                # Reuse all previously reached header states on outer-loop revisits.
+                # Still scan once to propagate exits into the current enclosing scopes.
+                header = headers.setdefault(node, set())
+                names.update(header)
                 seen: set[ast.Call] = set()
                 while True:
                     entry = names.copy()
@@ -512,6 +536,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     if entry <= names:
                         break
                     names.update(entry)
+                header.update(names)
                 jumps = loop_exits.pop()
                 names.clear()
                 if not (isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and node.test.value):
@@ -541,9 +566,10 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                         continue
                     names.add(binding)
                     # An explicit import in cleanup survives on normal continuation too.
-                    for depth, temporary in cleanup_scopes:
+                    for depth, temporary, restored in cleanup_scopes:
                         if depth == len(class_parents):
                             temporary.discard(binding)
+                            restored.add(binding)
             else:
                 if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
                     bind(names, node.id)

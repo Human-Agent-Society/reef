@@ -781,3 +781,57 @@ except (TypeError, AttributeError, KeyError, ZeroDivisionError):
     ignore(Exception)
 """
     assert len(policy.inspect_source(source, "reef/example.py")) == 1
+
+
+@pytest.mark.unit
+@given(target=st.sampled_from(["ignore, _", "[ignore, _]", "ignore, *_"]), argument=st.booleans())
+def test_a_shadowed_builtin_or_destructuring_can_restore_the_alias(policy, target, argument):
+    action = "ignore = print" if argument else f"{target} = suppress, None"
+    source = f"""from contextlib import suppress as ignore, suppress
+def configure({"print" if argument else ""}):
+    global ignore
+    ignore = print
+    {action}
+configure({"ignore" if argument else ""})
+ignore(Exception)
+"""
+    assert [f.line for f in policy.inspect_source(source, "reef/example.py")] == [7]
+
+
+@pytest.mark.unit
+@given(st.booleans())
+def test_a_yield_in_a_nested_return_annotation_defers_the_outer_call(policy, generator):
+    source = f"""from contextlib import suppress as ignore
+def run():
+    ignore(Exception)
+    def inner() -> {"(yield 1)" if generator else "int"}: pass
+result = run()
+ignore = print
+"""
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(not generator)
+
+
+@pytest.mark.unit
+@given(depth=st.integers(1, 16))
+def test_cleanup_import_reaches_a_break_even_if_already_live_on_another_edge(policy, depth):
+    from textwrap import indent
+
+    body = "pass"
+    for _ in range(depth):
+        body = "ignore = print\nwhile flag:\n" + indent(body + "\nfrom contextlib import suppress as ignore", "    ")
+    source = (
+        body
+        + """
+while True:
+    try:
+        if flag:
+            from contextlib import suppress as ignore
+        else:
+            ignore = print
+            break
+    finally:
+        from contextlib import suppress as ignore
+ignore(Exception)
+"""
+    )
+    assert len(policy.inspect_source(source, "reef/example.py")) == 1
