@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
+import json
 import tarfile
 import threading
 import time
@@ -314,9 +316,9 @@ def test_archived_task_access_requires_managed_retention_and_the_original_eval_s
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("pin_task_files", [False, True])
+@pytest.mark.parametrize(("pin_task_files", "precondition"), [(False, False), (True, False), (False, True)])
 def test_a_retry_after_a_task_replace_uses_the_configured_task_version(
-    dispatcher_stack, tmp_path: Path, pin_task_files: bool
+    dispatcher_stack, tmp_path: Path, pin_task_files: bool, precondition: bool
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
@@ -331,7 +333,19 @@ def test_a_retry_after_a_task_replace_uses_the_configured_task_version(
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
-            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
+            start = "/reef/scenarios/s/evaluations"
+            if precondition:
+                item = dispatcher.data.store.read("s", "add")
+                manifest = json.dumps([[["add", item.digest]], None], separators=(",", ":"))
+                expected = hashlib.sha256(manifest.encode()).hexdigest()
+                body.update(start_id="once", expected_inputs_digest=expected)
+                for invalid in (None, 42, "A" * 64, "", "deadbeef"):
+                    bad = await client.post(start, headers=AUTH, json={**body, "expected_inputs_digest": invalid})
+                    assert bad.status == 400
+                stale = await client.post(start, headers=AUTH, json={**body, "expected_inputs_digest": "0" * 64})
+                assert stale.status == 409, await stale.text()
+                assert not queue.items(EVALUATIONS_QUEUE, scenario="s")
+            accepted = await (await client.post(start, headers=AUTH, json=body)).json()
             route = f"/reef/scenarios/s/evaluations/{accepted['evaluation_id']}"
             item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
             first, first_digest = endpoints.task_version(rollout_of(item))
@@ -345,16 +359,23 @@ def test_a_retry_after_a_task_replace_uses_the_configured_task_version(
             gzip = {**AUTH, "Content-Type": "application/gzip"}
             put = await client.put("/reef/namespaces/s/data/tasks/add", headers=gzip, data=buffer.getvalue())
             assert put.status == 200, await put.text()
+            if precondition:
+                replay = await client.post(start, headers=AUTH, json=body)
+                assert replay.status == 202 and (await replay.json())["evaluation_id"] == accepted["evaluation_id"]
+                body.pop("start_id")
+                stale = await client.post(start, headers=AUTH, json=body)
+                assert stale.status == 409
+                body.pop("expected_inputs_digest")
             assert (await client.post(f"{route}/retry", headers=AUTH)).status == 202
 
             item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
             second, second_digest = endpoints.task_version(rollout_of(item))
             assert item.attempt_count == 2 and first.is_dir()
-            assert (second == first) is pin_task_files
-            assert (second_digest == first_digest) is pin_task_files
+            assert (second == first) is (pin_task_files or precondition)
+            assert (second_digest == first_digest) is (pin_task_files or precondition)
             # The detail read gives the pinned digests; the list leaves them out.
             saved = (await (await client.get(route, headers=AUTH)).json())["request"]
-            if pin_task_files:
+            if pin_task_files or precondition:
                 assert saved["task_digests"] == [first_digest]
             else:
                 assert "task_digests" not in saved
