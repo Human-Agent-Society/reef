@@ -19,14 +19,6 @@ from typing import Any
 
 from aiohttp import web
 from reef_client.recipe import ScriptState
-from tests.recipes.continual_envs.support import SCENARIO, MemoryGenerationService
-from tests.support.artifact_evaluations import ArtifactRuntime
-from tests.support.held_jobs import HeldComponent, task_name
-from tests.support.runtime_stubs import live_objects
-from tests.support.script_process import run_script
-from tests.support.script_stops import ScriptStops, Stop
-from tests.support.served_app import Served
-from tests.support.trajectory_uploads import dispatcher_for
 
 from recipes.beta.continual_envs.recipe.src.progress import ProgressStore
 from recipes.beta.continual_envs.recipe.src.service import RefusedError, Run
@@ -48,6 +40,14 @@ from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.protocol.records import AgentRecord
 from reef.storage.data.local_tasks import task_directory_digest
 from reef.storage.data.queries import ItemFilter
+from tests.recipes.continual_envs.support import SCENARIO, MemoryGenerationService
+from tests.support.artifact_evaluations import ArtifactRuntime
+from tests.support.held_jobs import HeldComponent, task_name
+from tests.support.runtime_stubs import live_objects
+from tests.support.script_process import run_script
+from tests.support.script_stops import ScriptStops, Stop
+from tests.support.served_app import Served
+from tests.support.trajectory_uploads import dispatcher_for
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "beta" / "continual_envs" / "recipe"

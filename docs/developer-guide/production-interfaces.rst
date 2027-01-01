@@ -2068,6 +2068,34 @@ The deployment file names it in the mapping form, beside records on PostgreSQL
 - Reef has no guide page for a storage class of your own. The base class and its docstrings are the contract.
 - Google Cloud has no built-in integration. AWS has the S3 reader and writer only.
 
+Publish trajectories under a work claim
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``TrajectoryPublisher`` from ``reef.plugins.data_store`` when a worker may create trajectories only while it
+holds a queue item (RFC #1525). The producer must name the data owner in the work payload's ``owner`` field.
+
+1. Check ``TrajectoryPublisher.supported(store, queue)``. Both stores must open the same PostgreSQL URL locally.
+   Their schemas can differ. The constructor raises ``ValueError`` for SQLite, remote queues and different URLs.
+   If the claim is required, stop on an unsupported deployment.
+2. Give ``TrajectoryPublisher(store, queue).publish(owner, claim, group_number, items)`` the ``WorkItem`` returned by
+   ``take`` and 1 to ``MAX_ITEMS_PER_CREATE`` trajectories. Use a stable nonnegative group number across retries.
+   As with ``DataStore.create``, the caller checks scenario permissions and can pass ``expected_instance_ids``.
+3. After a lost reply or cancellation, call ``receipts(owner, work)`` on the publisher with a fresh read of the
+   work item. Each receipt gives the original worker, attempt and ordered triples of item ID, insertion sequence
+   and digest. Page by passing the last group number as ``after``. Work retention deletes the receipts with the
+   work item. A new item with the same ID starts with no receipts.
+
+The worker prepares content and any segments before taking locks. One transaction locks the work row, checks
+the stored owner, creation sequence, worker, attempt and lease, then takes the ordinary data write locks. It
+rechecks expiry before commit. A lost claim raises ``WorkLeaseLostError`` and rolls back the new rows and
+receipt. An expiry sweep skips a locked row and can retry after publication. Finish, progress and file writes
+remain separate from this transaction.
+
+For an already committed group, repeating the same ordered IDs, content, metadata and set preconditions returns
+the original receipt even after cancellation. Changing that input raises ``ItemConflictError``. Reading a receipt
+never recreates an item or rolls back a later edit. The operation uses normal create semantics for existing IDs.
+It leaves unrelated memberships intact.
+
 More plug points
 ----------------
 

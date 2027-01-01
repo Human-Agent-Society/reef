@@ -5,9 +5,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.coordination import memory_coordination
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
-from tests.support.serving import wait_for_serving
 
 from reef.artifact.backend import DefaultStart
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -22,6 +19,9 @@ from reef.harness.adapters import get_adapter
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingComponent
 from reef.train.harness_backend.facts import HarnessFacts
+from tests.support.coordination import memory_coordination
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
+from tests.support.serving import wait_for_serving
 
 
 def test_scenario_metadata_round_trips() -> None:

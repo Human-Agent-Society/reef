@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from tests.support.trajectories import recorded_trajectory
 
 from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.samples.generator import TaskRollout
@@ -22,6 +21,7 @@ from reef.train.learning_rate import (
 )
 from reef.train.parameters import check_finite_number
 from reef.train.task_rollouts import HarborSettings, RolloutSettings, training_rollout
+from tests.support.trajectories import recorded_trajectory
 
 pytestmark = pytest.mark.unit
 

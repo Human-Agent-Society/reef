@@ -11,10 +11,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.support.hugging_face_hub import COMMIT, MemoryHub
-from tests.support.job_data import content_job_id, job_data_ref
-from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient, settings
-from tests.support.tinker_client import SameSampler
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
@@ -47,6 +43,10 @@ from reef.train.tinker_backend.client import TinkerSDKClient
 from reef.train.tinker_backend.launch import service_settings
 from reef.train.tinker_backend.objectives.base import TokenRow
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
+from tests.support.hugging_face_hub import COMMIT, MemoryHub
+from tests.support.job_data import content_job_id, job_data_ref
+from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient, settings
+from tests.support.tinker_client import SameSampler
 
 FILES = {"config.json": b"{}", "model.safetensors": b"base-weights"}
 
@@ -475,9 +475,9 @@ def test_the_export_commits_exactly_the_checkpoints_weights_and_the_bases_tokeni
 
         def upload_folder(self, *, repo_id, folder_path, commit_message, delete_patterns):
             uploads.append((repo_id, sorted(path.name for path in Path(folder_path).iterdir()), delete_patterns))
-            assert (
-                Path(folder_path) / "config.json"
-            ).read_text() == "{}", "the checkpoint's config replaces the base's"
+            assert (Path(folder_path) / "config.json").read_text() == "{}", (
+                "the checkpoint's config replaces the base's"
+            )
             assert (Path(folder_path) / "generation_config.json").read_text() == '{"eos_token_id": [1, 8]}'
             return SimpleNamespace(oid="c" * 40)
 

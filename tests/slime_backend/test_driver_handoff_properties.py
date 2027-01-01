@@ -13,10 +13,6 @@ from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="Slime runner requires the optional Ray runtime")
 
-from tests.support.slime_component import checkpoint_storage, finished
-from tests.support.slime_driver import new_service, stub_slime_parser
-from tests.support.slime_stack import Stack, batch_for, worker_args
-
 from reef.core.weight_layout import ADAPTER_DIR
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
@@ -26,6 +22,9 @@ from reef.train.slime_backend import component
 from reef.train.slime_backend.checkpoints import PUBLISHED_START, SlimeStart, published_start
 from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
 from reef.train.slime_backend.reef_adapters.startup import load_start_checkpoint
+from tests.support.slime_component import checkpoint_storage, finished
+from tests.support.slime_driver import new_service, stub_slime_parser
+from tests.support.slime_stack import Stack, batch_for, worker_args
 
 pytestmark = pytest.mark.unit
 

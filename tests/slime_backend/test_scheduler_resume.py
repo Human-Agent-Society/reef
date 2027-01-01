@@ -92,37 +92,72 @@ def test_confirmed_progress_restores_every_partial_batch_and_signed_scheduler_ad
         uninterrupted.step(1)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("value", [b"", b"-1", b"3.5", b"1\n2", b" 4", b"\xff"])
-def test_malformed_counts_do_not_select_the_legacy_estimate(tmp_path, value):
-    iteration = tmp_path / "iter_0000003"
-    iteration.mkdir()
-    (iteration / "reef_scheduler_samples.txt").write_bytes(value)
-    scheduler = _CosineScheduler(2e-6, 2e-7, 128)
-    with pytest.raises(ValueError, match="invalid scheduler"):
-        restore_scheduler_progress(resume_args(load=str(tmp_path)), 4, scheduler)
-    assert scheduler.num_steps == 0
+@pytest.mark.property
+@settings(max_examples=24, deadline=None)
+@given(
+    st.builds(
+        lambda n, pattern: pattern % n,
+        st.integers(1, 10**8),
+        st.sampled_from([b"-%d", b"%d.5", b"%d\n2", b" %d", b"%d\xff", b"%d\x00"]),
+    ),
+    st.integers(1, 512),
+)
+@example(b"", 49)
+@example(b"-1", 49)
+@example(b"3.5", 49)
+@example(b"1\n2", 49)
+@example(b" 4", 49)
+@example(b"\xff", 49)
+def test_corrupt_scheduler_counts_leave_progress_recoverable_without_a_legacy_estimate(data, confirmed):
+    with TemporaryDirectory() as directory:
+        iteration = Path(directory) / "iter_0000003"
+        iteration.mkdir()
+        count = iteration / "reef_scheduler_samples.txt"
+        scheduler = _CosineScheduler(2e-6, 2e-7, 128)
+        args = resume_args(load=directory)
+        initial = scheduler.lr
+        count.write_bytes(data)
+        with pytest.raises(ValueError, match="invalid scheduler"):
+            restore_scheduler_progress(args, 4, scheduler)
+        assert (scheduler.num_steps, scheduler.lr) == (0, initial)
+        count.write_text(f"{confirmed}\n")
+        assert restore_scheduler_progress(args, 4, scheduler) == confirmed
+        assert restore_scheduler_progress(args, 4, scheduler) == 0
+        uninterrupted = _CosineScheduler(2e-6, 2e-7, 128)
+        uninterrupted.step(confirmed)
+        assert (scheduler.num_steps, scheduler.lr) == (confirmed, uninterrupted.lr)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("source", ["legacy", "critic_init", "finetune", "stateless", "native"])
-def test_optimizer_resume_leaves_other_schedules_untouched(tmp_path, source):
-    iteration = tmp_path / "iter_0000003"
-    iteration.mkdir()
-    if source != "legacy":
-        (iteration / "reef_scheduler_samples.txt").write_text("49\n")
-    args = resume_args(
-        load=str(tmp_path),
-        save=str(tmp_path / "new" if source == "critic_init" else tmp_path),
-        no_load_optim=False,
-        override_opt_param_scheduler=source != "native",
-        finetune=source == "finetune",
-        use_stateless_adam=source == "stateless",
-    )
-    scheduler = _CosineScheduler(4e-6, 2e-7, 64)
-    scheduler.step(16)
-    assert restore_scheduler_progress(args, 4, scheduler) == 0
-    assert scheduler.num_steps == 16
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(st.integers(0, 128), st.integers(0, 128))
+@example(16, 49)
+def test_only_an_override_of_the_same_optimizer_can_apply_a_confirmed_count(consumed, confirmed):
+    with TemporaryDirectory() as directory:
+        iteration = Path(directory) / "iter_0000003"
+        iteration.mkdir()
+        for source in ("legacy", "critic_init", "finetune", "stateless", "native", "override"):
+            if source != "legacy":
+                (iteration / "reef_scheduler_samples.txt").write_text(f"{confirmed}\n")
+            args = resume_args(
+                load=directory,
+                save=str(Path(directory) / "new") if source == "critic_init" else directory,
+                no_load_optim=False,
+                override_opt_param_scheduler=source != "native",
+                finetune=source == "finetune",
+                use_stateless_adam=source == "stateless",
+            )
+            scheduler = _CosineScheduler(4e-6, 2e-7, 64)
+            scheduler.step(consumed)
+            expected = confirmed if source == "override" else consumed
+            assert restore_scheduler_progress(args, 4, scheduler) == expected - consumed, source
+            assert restore_scheduler_progress(args, 4, scheduler) == 0, source
+            reference = _CosineScheduler(4e-6, 2e-7, 64)
+            reference.step(expected)
+            for progress in (0, 1, 16):
+                reference.step(progress)
+                scheduler.step(progress)
+                assert (scheduler.num_steps, scheduler.lr) == (reference.num_steps, reference.lr), source
 
 
 MEGATRON_PARAM_GROUP_IDENTIFIER_KEYS = (

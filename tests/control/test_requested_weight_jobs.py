@@ -18,18 +18,6 @@ import pytest
 from aiohttp import web
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.component_trainers import checked_commit, stop_workers, wait_for_job_check
-from tests.support.harbor_tasks import task_for
-from tests.support.polling import became_true
-from tests.support.request_training import (
-    add_trajectories,
-    file_request,
-    queue_request,
-    request_body,
-    trained_sessions,
-)
-from tests.support.runtime_stubs import VERSION_FILE, StubInferenceRuntime, StubTrainingComponent
-from tests.support.serving import wait_for_serving
 
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError
 from reef.artifact.backend import ArtifactBackend
@@ -72,6 +60,18 @@ from reef.train.component import SnapshotStart
 from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, job_records_content, scenario_requests
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.types.results import TrainingCommit
+from tests.support.component_trainers import checked_commit, stop_workers, wait_for_job_check
+from tests.support.harbor_tasks import task_for
+from tests.support.polling import became_true
+from tests.support.request_training import (
+    add_trajectories,
+    file_request,
+    queue_request,
+    request_body,
+    trained_sessions,
+)
+from tests.support.runtime_stubs import VERSION_FILE, StubInferenceRuntime, StubTrainingComponent
+from tests.support.serving import wait_for_serving
 
 #: The services of a dispatcher whose jobs wait in the queue: the test runs the training service itself.
 WITHOUT_TRAINING = frozenset(SERVICE_NAMES) - {"training"}
@@ -1127,7 +1127,7 @@ def test_missing_sample_identity_cancels_a_partial_submission_before_the_next_re
         dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
         scenario = loaded(dispatcher)
         workers = manual_cycles(dispatcher, patch)
-        names = tuple(f"t{i+1}" for i in range(size))
+        names = tuple(f"t{i + 1}" for i in range(size))
         request = queue_request(scenario, *names)
         queue_request(scenario, "clean", request_id="next")
         lost = lose_submission_answers(dispatcher, patch)

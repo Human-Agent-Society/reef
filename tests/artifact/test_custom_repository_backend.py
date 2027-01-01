@@ -2,15 +2,14 @@
 
 from collections.abc import Mapping
 
-from tests.support.artifact_backend_plugin import FixedArtifactBackend
-from tests.support.coordination import memory_coordination
-
 from reef.artifact.artifact import Artifact
 from reef.artifact.backend import RepositoryBackend, StoredFiles
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.core.snapshot import SnapshotRef
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.artifact_backend_plugin import FixedArtifactBackend
+from tests.support.coordination import memory_coordination
 
 
 class IncompleteBackend(RepositoryBackend):

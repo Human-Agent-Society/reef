@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from tests.support.harbor_tasks import task_for
 
 from reef.control.data_access import DataAccess
 from reef.control.evaluation_reads import EvaluationReads
@@ -33,6 +32,7 @@ from reef.storage.scenario.record_items import evaluation_call_item
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
+from tests.support.harbor_tasks import task_for
 
 
 def trajectory_doc(session_id: str, marker: str) -> dict[str, object]:

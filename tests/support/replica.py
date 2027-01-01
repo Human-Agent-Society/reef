@@ -6,7 +6,6 @@ from pathlib import Path
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
 
 from reef.core.http.errors import translate_errors
 from reef.core.serving import ServedArtifact
@@ -19,6 +18,7 @@ from reef.inference.api.startup_status import StartupStatus
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
 
 SCENARIO = "reef-sampling"
 

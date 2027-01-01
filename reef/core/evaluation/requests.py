@@ -14,7 +14,6 @@ from typing import Any
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.protocol.samples import FILES_DIGEST_PATTERN
 
-
 #: The name that an evaluation's ``sandbox`` had before the deployment's ``sandbox`` section. A queued rollout can
 #: still hold it, and reads it as ``sandbox``. A client's request that names it is refused
 #: (``refuse_legacy_sandbox_key``). A scenario database step renamed it in stored requests and settings.

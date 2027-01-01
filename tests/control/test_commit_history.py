@@ -19,20 +19,6 @@ from pathlib import Path
 from threading import Event, Thread
 
 import pytest
-from tests.support.component_trainers import checked_commit
-from tests.support.coordination import memory_coordination
-from tests.support.harness_jobs import HarnessJobs, harness_jobs
-from tests.support.harness_service import (
-    create_harness_scenario,
-    harness_dispatcher,
-    harness_repository,
-    train_request,
-)
-from tests.support.polling import wait_until
-from tests.support.records import report
-from tests.support.request_training import file_request, queue_request, trained_sessions
-from tests.support.runtime_stubs import StubTrainingComponent, live_objects
-from tests.support.serving import wait_for_serving
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
@@ -53,6 +39,20 @@ from reef.storage.scenario.samples import consumed_sample_id
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 from reef.train.component import SnapshotStart
 from reef.train.types.results import TrainingCommit
+from tests.support.component_trainers import checked_commit
+from tests.support.coordination import memory_coordination
+from tests.support.harness_jobs import HarnessJobs, harness_jobs
+from tests.support.harness_service import (
+    create_harness_scenario,
+    harness_dispatcher,
+    harness_repository,
+    train_request,
+)
+from tests.support.polling import wait_until
+from tests.support.records import report
+from tests.support.request_training import file_request, queue_request, trained_sessions
+from tests.support.runtime_stubs import StubTrainingComponent, live_objects
+from tests.support.serving import wait_for_serving
 
 
 def sample_record(

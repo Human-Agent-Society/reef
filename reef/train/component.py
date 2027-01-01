@@ -46,7 +46,6 @@ from reef.protocol.samples import SampleKind
 from reef.protocol.training.modalities import TEXT_ONLY, check_modalities
 from reef.storage.data.training_job import TrainingJob
 
-
 #: The first characters of a start that names a snapshot (``SnapshotStart.to_text``). No component's own start
 #: begins with them.
 SNAPSHOT_START_PREFIX = "snapshot:"

@@ -18,11 +18,6 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.artifact_evaluations import AUTH, TOKEN, ArtifactRuntime, created, finished, taken
-from tests.support.harbor_tasks import task_for
-from tests.support.polling import WAIT_SECONDS
-from tests.support.runtime_stubs import served_weights_live
-from tests.support.trajectory_uploads import dispatcher_for, install_policy
 
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluation_progress import CANCELLED_ERROR, ROLLOUTS_LOST_ERROR
@@ -56,6 +51,11 @@ from reef.storage.data.local_tasks import files_digest
 from reef.storage.scenario.automatic import PENDING_EVALUATIONS
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import EvaluationStateConflictError
+from tests.support.artifact_evaluations import AUTH, TOKEN, ArtifactRuntime, created, finished, taken
+from tests.support.harbor_tasks import task_for
+from tests.support.polling import WAIT_SECONDS
+from tests.support.runtime_stubs import served_weights_live
+from tests.support.trajectory_uploads import dispatcher_for, install_policy
 
 
 # Fixes: ac65a7687, bbc001ffe

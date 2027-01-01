@@ -21,17 +21,17 @@ import pytest
 import yaml
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+
+from reef.config.parsing import service_config_from_mapping
+from reef.core.http.auth import ClientCredential, client_token_for
+from reef.core.recipe_rounds.manifest import read_recipe_manifest
+from reef.core.values import deep_merge
 from tests.support.config_helpers import load_deployment
 from tests.support.example_entrypoints import install_harbor_protocol
 from tests.support.records import inference
 from tests.support.round_scripts import REPLY, TOKEN, ServedReef
 from tests.support.running_rounds import RunningRounds
 from tests.support.stale_samples import trained_calls
-
-from reef.config.parsing import service_config_from_mapping
-from reef.core.http.auth import ClientCredential, client_token_for
-from reef.core.recipe_rounds.manifest import read_recipe_manifest
-from reef.core.values import deep_merge
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO_ROOT / "recipes" / "sdft" / "examples" / "skill_stream"

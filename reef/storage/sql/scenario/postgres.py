@@ -74,7 +74,6 @@ from reef.storage.sql.setup import (
 )
 from reef.storage.sql.tables import ScopedTable
 
-
 logger = logging.getLogger(__name__)
 
 #: The longest wait for each lock of the drop of the retired tables. Requests of the scenarios wait behind it.
@@ -240,7 +239,8 @@ class PostgresRecordDatabase:
         connection.execute(select(func.pg_advisory_xact_lock(lock_id)))
         key = hashlib.sha256(name.encode("utf-8")).hexdigest()
         active = connection.execute(
-            select(self._stores.c.name, self._stores.c.storage_id).where(self._stores.c.active_key == key)
+            select(self._stores.c.name, self._stores.c.storage_id)
+            .where(self._stores.c.active_key == key)
             # FOR KEY SHARE conflicts with archive changing the unique key, but permits record writes.
             .with_for_update(read=True, key_share=True)
         ).one_or_none()
