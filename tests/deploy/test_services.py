@@ -1379,3 +1379,46 @@ def test_failed_assembly_releases_the_lease_before_each_retry(count, after_start
                     assert coordination.control_lease.release(f"successor-{i}")
                 finally:
                     coordination.close()
+
+
+@pytest.mark.unit
+def test_inference_app_wires_serving_priority_listener_before_starting_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Standalone ``InferenceApp.build`` attaches ``ServingPriorityListener`` to the replica before starting the
+    worker."""
+    runtime = StubInferenceRuntime()
+    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    monkeypatch.setattr(
+        service_apps, "deployment_objects", lambda cfg, env, *, runs_training: LiveObjects(runtime=runtime)
+    )
+    monkeypatch.setattr(service_apps, "build_artifact_backend", lambda _: repository)
+    captured: list[tuple[object, bool]] = []
+    original_replica = service_apps.deployment_replica
+
+    def recording_replica(*args, **kwargs):
+        on_starting = kwargs.get("on_starting")
+        started = (
+            isinstance(on_starting, service_apps.ServingPriorityListener) and on_starting.worker.thread is not None
+        )
+        captured.append((on_starting, started))
+        return original_replica(*args, **kwargs)
+
+    monkeypatch.setattr(service_apps, "deployment_replica", recording_replica)
+    prioritized: list[str] = []
+    monkeypatch.setattr(
+        service_apps.ServingWorker,
+        "prioritize_scenario",
+        lambda self, scenario: prioritized.append(scenario),
+    )
+    app = build_service_app("inference", settings(tmp_path), environ={})
+    try:
+        assert len(captured) == 1
+        listener, started_before_replica = captured[0]
+        assert not started_before_replica
+        assert isinstance(listener, service_apps.ServingPriorityListener)
+        assert listener.worker.thread is not None
+        listener.scenario_starting("late")
+        assert prioritized == ["late"]
+    finally:
+        asyncio.run(app.cleanup())

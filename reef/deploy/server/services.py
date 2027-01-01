@@ -63,6 +63,7 @@ from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.harness.adapters import adapter_stream_rewrites
 from reef.inference.api.app import add_inference_routes, deployment_replica
 from reef.inference.api.routed import ReplicaRecords, add_replica_routing
+from reef.inference.api.row_selection import StartingScenarioListener
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.startup_status import KnownScenarios, RegisteredScenarios
 from reef.inference.contracts import InferenceHandler
@@ -128,6 +129,16 @@ class LazyRegisteredScenarios(KnownScenarios):
         return backend.has_registration(scenario, fresh=True)
 
 
+class ServingPriorityListener(StartingScenarioListener):
+    """Forward starting model requests to the standalone inference process's serving worker."""
+
+    def __init__(self, worker: ServingWorker) -> None:
+        self.worker = worker
+
+    def scenario_starting(self, scenario: str) -> None:
+        self.worker.prioritize_scenario(scenario)
+
+
 class InferenceApp(ServiceApp):
     """The inference service owns runtime startup and serves requests from published routes.
 
@@ -174,6 +185,17 @@ class InferenceApp(ServiceApp):
             configure_browser_access(
                 app, settings.console_origins, allowed_hosts=settings.allowed_hosts, bind_host=settings.host
             )
+            worker = (
+                ServingWorker(
+                    live,
+                    backends,
+                    coordination,
+                    worker_id=instance_id("inference-startup"),
+                    local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
+                )
+                if runtime is not None and runtime.serves_requests and backends is not None
+                else None
+            )
             add_inference_routes(
                 app,
                 deployment_replica(
@@ -188,6 +210,7 @@ class InferenceApp(ServiceApp):
                     named_models=NamedModels.from_config(
                         settings.inference_models, environ, is_routed=settings.routing_manifest is not None
                     ),
+                    on_starting=None if worker is None else ServingPriorityListener(worker),
                 ),
             )
             if settings.routing_manifest is not None:
@@ -202,14 +225,7 @@ class InferenceApp(ServiceApp):
                     stream_rewrites=adapter_stream_rewrites(harness_adapter(live)),
                     environ=environ,
                 )
-            if runtime is not None and runtime.serves_requests and backends is not None:
-                worker = ServingWorker(
-                    live,
-                    backends,
-                    coordination,
-                    worker_id=instance_id("inference-startup"),
-                    local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
-                )
+            if worker is not None:
                 worker.start()
                 resources.callback(worker.stop)
         except BaseException:

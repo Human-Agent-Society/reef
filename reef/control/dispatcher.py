@@ -21,6 +21,7 @@ from reef.control.scenario.live_objects import LiveObjects, close_runtimes
 from reef.control.scenario.registry import ScenarioDirectory
 from reef.control.serving import ScenarioServing
 from reef.control.status import TrainingStatus
+from reef.control.workers.serving import ServingWorker
 from reef.core.closing import CloseErrors
 from reef.execution.workers import ServiceSet, ServiceWorkers
 from reef.observability.base import ExperimentTracker
@@ -79,6 +80,7 @@ class Dispatcher:
     hold_local_cycles: bool
     work_retention_seconds: float
     scenario_idle_unload_seconds: float | None
+    serving_worker: ServingWorker | None = None
     idle_unload_check_seconds: ClassVar[float] = 30.0
 
     def __post_init__(self) -> None:
