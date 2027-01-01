@@ -20,6 +20,7 @@ import urllib.parse
 from collections.abc import Iterable, Mapping
 from pathlib import Path, PurePosixPath
 
+from reef.control.recipe.rounds.loop import TOKEN_GRACE_SECONDS
 from reef.control.recipe.sources import RecipeSourceError, RecipeSources, unpack_source
 from reef.core.http.auth import RoundCredential, RoundPhase, round_token_for
 from reef.core.http.public import EVALUATION, NAMED_MODELS, ROUND
@@ -111,9 +112,9 @@ class RoundTrialWorker(QueueWorker):
     own, and names the kinds of the items that the worker takes. ``work_directory`` holds a directory for each round
     while it runs.
 
-    Each item ends with a ``RoundTrialResult``. A round that cannot run (no sources, no API URL, tokens that expire
-    before the trial could end, a missing or refused secret, a refused recipe or a failed Harbor run) ends with its
-    ``error``, and control decides whether to try again; a lost lease or a stop of the worker stops the trial first.
+    Each item ends with a ``RoundTrialResult``. A round that cannot run (no sources, no API URL, a missing or refused
+    secret, a refused recipe or a failed Harbor run) ends with its ``error``, and control decides whether to try again;
+    a lost lease or a stop of the worker stops the trial first.
 
     Purpose: the evaluation service's assembly starts one when the deployment keeps recipe sources.
     """
@@ -182,18 +183,20 @@ class RoundTrialWorker(QueueWorker):
             root = Path(temporary)
             hidden = HiddenValues()
             try:
-                tokens = RoundTokens(self.token(scenario, work, "src"), self.token(scenario, work, "tests"))
-                hidden = HiddenValues.of_round((tokens.src, tokens.tests), {})
                 recipe = root / "recipe"
                 recipe.mkdir()
                 unpack_source(self.sources.get(work.source), recipe)
                 manifest = read_recipe_manifest(recipe)
-                remaining = work.expires_at - time.time()
-                if remaining < self.timeout_seconds(manifest):
-                    # Control queues a fresh attempt, whose tokens last for the whole trial.
-                    return RoundTrialResult(
-                        f"the round's tokens expire in {max(remaining, 0):.0f} s, before its trial could end"
-                    )
+                # Measure token lifetime from trial start so waiting in the queue never burns attempts.
+                # ``current_round`` rejects tokens of closed, superseded or past-deadline rounds; ``work.expires_at``
+                # stays on ``RoundWork`` for earlier workers.
+                tests = 0.0 if manifest.tests is None else manifest.tests.timeout_seconds
+                expires_at = int(time.time() + manifest.src.timeout_seconds + tests + TOKEN_GRACE_SECONDS)
+                tokens = RoundTokens(
+                    self.token(scenario, work, "src", expires_at),
+                    self.token(scenario, work, "tests", expires_at),
+                )
+                hidden = HiddenValues.of_round((tokens.src, tokens.tests), {})
                 carried = unpack_carry(work.carry, manifest.carry, root / "carried")
                 served_url = self.served_url or self.recipe_api_url
                 reef = RoundNetwork(
@@ -249,9 +252,10 @@ class RoundTrialWorker(QueueWorker):
         item = self.serving.current_request(scenario)
         return item is not None and SERVE_KIND_CONTRACT.payload_of(item).request is not None
 
-    def token(self, scenario: str, work: RoundWork, phase: RoundPhase) -> str:
-        """The round token of ``phase`` for ``work``; ``ValueError`` in a deployment without service tokens."""
-        credential = RoundCredential(scenario, work.run_id, work.round, work.attempt, phase, work.expires_at)
+    def token(self, scenario: str, work: RoundWork, phase: RoundPhase, expires_at: int) -> str:
+        """The round token of ``phase`` for ``work``, expiring at ``expires_at``; ``ValueError`` in a deployment
+        without service tokens."""
+        credential = RoundCredential(scenario, work.run_id, work.round, work.attempt, phase, expires_at)
         token = round_token_for(self.tokens, credential)
         if token is None:
             raise ValueError("round tokens need the deployment's service tokens")
