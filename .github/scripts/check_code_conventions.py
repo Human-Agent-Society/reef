@@ -229,9 +229,18 @@ def suppression_imports(node: ast.Import | ast.ImportFrom) -> Iterator[tuple[str
             yield name, None
 
 
-def global_writes(function: ast.FunctionDef, builtin_print: bool) -> tuple[set[str], set[str]]:
+@dataclass
+class GlobalWrites:
+    """Only definite overwrites kill aliases. Any possible write can replace a callee."""
+
+    possible: set[str]
+    overwritten: set[str]
+    aliases: set[str]
+
+
+def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrites:
     """Track definite overwrites separately from possible suppression imports."""
-    declared = {name for statement in function.body if isinstance(statement, ast.Global) for name in statement.names}
+    bound, declared = lexical_bindings(function.body)
     overwritten: set[str] = set()
     aliases: set[str] = set()
 
@@ -275,7 +284,7 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> tuple[set[s
             # A write before a control split is not necessarily the last write.
             overwritten.clear()
             break
-    return overwritten, aliases
+    return GlobalWrites(bound & declared, overwritten, aliases)
 
 
 def lexical_bindings(body: list[ast.stmt]) -> tuple[set[str], set[str]]:
@@ -295,7 +304,7 @@ def lexical_bindings(body: list[ast.stmt]) -> tuple[set[str], set[str]]:
             bound.add(part.id)
         elif not isinstance(part, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             pending.extend(ast.iter_child_nodes(part))
-    return bound - declared, declared
+    return bound, declared
 
 
 def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call]:
@@ -312,7 +321,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     # Definition keys travel with aliases through branch copies and joins.
     # A key cannot be a Python identifier and belongs to one lexical scope.
     functions: dict[str, dict[str, set[str]]] = {}
-    effects: dict[str, tuple[set[str], set[str]]] = {}
+    effects: dict[str, GlobalWrites] = {}
     # A nested class or comprehension body sees the enclosing function or module.
     class_globals: list[set[str]] = []
     cleanup_scopes: list[tuple[int, set[str], set[str]]] = []
@@ -770,14 +779,16 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                             exception_scopes[-1][1].update(names)
                         for live in targets.values():
                             live.update(enclosing(names))
-                        if definite and (summary := effects.get(next(iter(targets)))):
-                            overwritten, aliases = summary
+                        summaries = [effects[key] for key in targets if key in effects]
+                        if summaries:
                             outer = enclosing(names).copy()
-                            for name in overwritten:
-                                bind(outer, name, module=True)
-                            for binding in aliases:
-                                outer.add(f"{binding.partition('.')[0]}@other")
-                                record_alias(outer, binding, 0)
+                            for summary in summaries:
+                                if definite:
+                                    for name in summary.overwritten:
+                                        bind(outer, name, module=True)
+                                outer.update(f"{name}@other" for name in summary.possible)
+                                for binding in summary.aliases:
+                                    record_alias(outer, binding, 0)
                             publish_outer(names, outer)
                     else:
                         yield from scan(ast.iter_child_nodes(node), names, local_imports)
@@ -791,7 +802,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     function_locals: set[str] = set()
     names = {name for name in inherited if "@" not in name}
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        function_locals, _ = lexical_bindings(scope.body)
+        bound, declared = lexical_bindings(scope.body)
+        function_locals = bound - declared
         function_locals.update(arg.arg for arg in ast.iter_child_nodes(scope.args) if isinstance(arg, ast.arg))
         names.update({f"@module:{key}" for key in names if key.partition(".")[0] in function_locals})
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):

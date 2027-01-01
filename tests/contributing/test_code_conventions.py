@@ -1122,3 +1122,25 @@ run()
     findings = policy.inspect_source(source, "reef/example.py")
     expected = [line for line, active in [(6, initial), (8, update), (9, local)] if active]
     assert [f.line for f in findings if f.rule == "broad-except"] == expected
+
+
+@pytest.mark.unit
+@given(
+    assignment=st.sampled_from(["disable = value", "disable: object = value", "if value: disable = value"]),
+    declare=st.booleans(),
+    conditional=st.booleans(),
+)
+def test_possible_global_replacement_invalidates_a_callee(policy, assignment, declare, conditional):
+    source = f"""from contextlib import suppress as ignore
+def disable():
+    global ignore
+    ignore = print
+def configure(value):
+    {"global disable" if declare else "pass"}
+    {assignment}
+{"if flag: " if conditional else ""}configure(lambda: None)
+disable()
+ignore(Exception)
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert [f.line for f in findings if f.rule == "broad-except"] == ([10] if declare else [])
