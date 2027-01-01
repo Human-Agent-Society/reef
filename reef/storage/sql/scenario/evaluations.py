@@ -38,7 +38,7 @@ from reef.core.errors import ServiceUnavailableError
 
 from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
-from reef.protocol.base import JsonValue
+from reef.protocol.base import JsonValue, failure_text
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
     EvaluationStart,
@@ -459,8 +459,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
     def fail(
         self, evaluation_id: str, *, error: str, finished_at: float, stop_reason: str | None = None
     ) -> StoredEvaluation:
-        if not isinstance(error, str) or not error:
-            raise ValueError("an evaluation fails with a non-empty error")
+        error = failure_text(error)
         return self.move(
             evaluation_id,
             ("queued", "running"),

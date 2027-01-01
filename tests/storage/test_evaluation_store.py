@@ -524,3 +524,23 @@ def test_a_request_without_an_artifact_runs_a_harness_that_calls_no_model():
     ):
         with pytest.raises(ValueError, match=message):
             ArtifactEvaluationRequest(*artifact, **fields)
+
+
+@pytest.mark.parametrize(
+    ("raw_error", "expected"),
+    [
+        ("", "no message"),
+        ("   \n\t", "no message"),
+        ("Stderr: None. ", "Stderr: None."),
+        ("bad\x00record", "bad\\x00record"),
+        ("caf\udce9", "caf\\udce9"),
+    ],
+)
+def test_evaluation_fail_sanitizes_error_text(open_durable_storage, raw_error, expected):
+    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        evaluations.create(evaluation_id="e1", owner="service-a", request=REQUEST, created_at=10.0)
+        failed = evaluations.fail("e1", error=raw_error, finished_at=20.0)
+        assert failed.state == "failed" and failed.error == expected
+        stored = evaluations.read("e1")
+        assert stored is not None and stored.error == expected

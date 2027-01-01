@@ -946,8 +946,16 @@ def test_rollout_attempt_message_validates_invariants_and_round_trips() -> None:
             RolloutAttempt.from_json(bad)
 
     assert compact_attempt_error("  \n ") is None
+    assert compact_attempt_error("") is None
+    assert compact_attempt_error(None) is None
+    assert compact_attempt_error("  caf\udce9 \n") == "caf\\udce9"
+    assert compact_attempt_error("a\0b") == "a\\x00b"
+    assert compact_attempt_error("  \x00\udce9  ") == "\\x00\\udce9"
     long_error = compact_attempt_error("x" * (MAX_ATTEMPT_ERROR_LENGTH + 50))
     assert long_error is not None and len(long_error) == MAX_ATTEMPT_ERROR_LENGTH and long_error.endswith("...")
+    long_escaped = compact_attempt_error("x" * (MAX_ATTEMPT_ERROR_LENGTH - 5) + "\udce9\x00" + "y" * 20)
+    assert long_escaped is not None and len(long_escaped) == MAX_ATTEMPT_ERROR_LENGTH and long_escaped.endswith("...")
+    assert long_escaped.encode("utf-8") and "\x00" not in long_escaped
 
     parsed = parse_rollout_attempts({"1": deferred_attempt.to_json(), "2": finished_attempt.to_json()}, max_attempt=2)
     assert parsed == {1: deferred_attempt, 2: finished_attempt}
@@ -1026,3 +1034,100 @@ def test_rollout_worker_records_attempt_outcomes_in_metadata(tmp_path: Path) -> 
     ]
     assert recorded[4].error == "the sandbox service moved the sandboxes of the attempt"
     assert all(rec.started_at is not None and rec.ended_at is not None for rec in recorded.values())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("raw_error", "expected"),
+    [
+        ("  caf\udce9 \n", "caf\\udce9"),
+        ("a\x00b", "a\\x00b"),
+    ],
+)
+def test_rollout_worker_sanitizes_surrogate_errors_in_item_and_attempts_metadata(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, raw_error: str, expected: str
+) -> None:
+    from collections.abc import Mapping
+    from contextlib import closing
+
+    from reef.core.work.evaluation import (
+        ATTEMPTS_METADATA,
+        CAPACITY_WAIT_ERROR,
+        RETRY_WAIT_METADATA,
+        rollout_attempts,
+        sandbox_requeue_metadata,
+    )
+
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database, max_attempts={EVALUATIONS_QUEUE: 3})
+        value = rollout()
+        queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
+        worker = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w1")
+
+        # 1. defer keeps CAPACITY_WAIT_ERROR on item.error and persists sanitized detail in ATTEMPTS_METADATA.
+        held1 = queue.take(EVALUATIONS_QUEUE, "w1", [EVALUATION_ROLLOUT_KIND])
+        assert held1 is not None and held1.attempt_count == 1
+        worker.defer(held1, raw_error)
+        parked = queue.read(EVALUATIONS_QUEUE, value.item_id())
+        assert parked is not None and parked.error == CAPACITY_WAIT_ERROR
+
+        # 2. give_back_handed_back sanitizes logged reason, item.error and ATTEMPTS_METADATA.
+        queue.retry(EVALUATIONS_QUEUE, value.item_id(), keep_deferrals=True, metadata={RETRY_WAIT_METADATA: False})
+        held2 = queue.take(EVALUATIONS_QUEUE, "w1", [EVALUATION_ROLLOUT_KIND])
+        assert held2 is not None and held2.attempt_count == 2
+        with caplog.at_level("INFO", logger="reef.execution.workers"):
+            worker.give_back_handed_back(held2, raw_error, sandbox_requeue_metadata(held2))
+        handed = queue.read(EVALUATIONS_QUEUE, value.item_id())
+        assert handed is not None and handed.error == expected
+        assert expected in caplog.text and raw_error not in caplog.text
+
+        # 3. fail sanitizes both item.error and ATTEMPTS_METADATA.
+        held3 = queue.take(EVALUATIONS_QUEUE, "w1", [EVALUATION_ROLLOUT_KIND])
+        assert held3 is not None and held3.attempt_count == 3
+        worker.fail(held3, raw_error, retryable=False)
+        failed = queue.read(EVALUATIONS_QUEUE, value.item_id())
+        assert failed is not None and failed.state == "failed" and failed.error == expected
+
+        raw_attempts = failed.metadata[ATTEMPTS_METADATA]
+        assert isinstance(raw_attempts, Mapping)
+        for attempt_key in ("1", "2", "3"):
+            entry = raw_attempts[attempt_key]
+            assert isinstance(entry, Mapping)
+            assert entry["error"] == expected
+        recorded = rollout_attempts(failed)
+        assert [(num, rec.outcome, rec.error) for num, rec in recorded.items()] == [
+            (1, "deferred", expected),
+            (2, "handed_back", expected),
+            (3, "failed", expected),
+        ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("raw_reason", ["   \n ", ""])
+def test_rollout_worker_hand_back_replaces_blank_reason_consistently(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, raw_reason: str
+) -> None:
+    from collections.abc import Mapping
+    from contextlib import closing
+
+    from reef.core.work.evaluation import ATTEMPTS_METADATA, rollout_attempts, sandbox_requeue_metadata
+
+    expected = "the worker handed the attempt back"
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database, max_attempts={EVALUATIONS_QUEUE: 3})
+        value = rollout()
+        queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
+        worker = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w1")
+        held = queue.take(EVALUATIONS_QUEUE, "w1", [EVALUATION_ROLLOUT_KIND])
+        assert held is not None and held.attempt_count == 1
+        with caplog.at_level("INFO", logger="reef.execution.workers"):
+            worker.give_back_handed_back(held, raw_reason, sandbox_requeue_metadata(held))
+        handed = queue.read(EVALUATIONS_QUEUE, value.item_id())
+        assert handed is not None and handed.error == expected
+        raw_attempts = handed.metadata[ATTEMPTS_METADATA]
+        assert isinstance(raw_attempts, Mapping)
+        entry = raw_attempts["1"]
+        assert isinstance(entry, Mapping)
+        assert entry["error"] == expected
+        assert rollout_attempts(handed)[1].error == expected
+        assert expected in caplog.text
