@@ -5,7 +5,6 @@ import math
 import random
 import threading
 import time
-import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass
@@ -52,7 +51,9 @@ from reef.execution.workers import (
 from reef.protocol.base import ReefError
 from reef.storage.coordination.control_lease import ControlLease
 from reef.storage.coordination.served_models import ControlLeaseConflictError
-from reef.storage.coordination.work_leases import LEASE_RETRY_MAX_SECONDS, LeaseExtender
+from reef.storage.coordination.work_leases import LeaseExtender
+
+
 from reef.storage.coordination.work_queue import (
     PrefixChanges,
     WorkBacklog,
@@ -263,49 +264,80 @@ def test_the_items_of_an_id_prefix_are_the_items_whose_id_starts_with_it(open_co
         queue.items("jobs", id_prefix="")
 
 
-@pytest.mark.unit
-def test_items_filter_by_states_and_validate_states(open_coordination):
+@pytest.mark.property
+def test_queue_views_agree_with_creation_and_change_order_across_page_boundaries(open_coordination):
     queue = open_coordination().queue
-    first = queue.append(job("rollout:e1:0", serial_key=None), now=0)
-    second = queue.append(job("rollout:e1:1", serial_key=None), now=0)
-    third = queue.append(job("rollout:e1:2", serial_key=None), now=0)
-    queue.append(job("other:e1:3", serial_key=None), now=0)
-    taken = queue.take("jobs", "w1", ["training_job:tinker"], now=1)
-    assert taken is not None
-    queue.finish("jobs", taken.id, "w1", {"ok": True}, now=2)
-    assigned = queue.take("jobs", "w1", ["training_job:tinker"], now=3)
-    assert assigned is not None
+    states = ("queued", "assigned", "running", "finished", "failed")
+    cases = count()
 
-    assert [item.id for item in queue.items("jobs", id_prefix="rollout:e1:", states=("assigned", "assigned"))] == [
-        assigned.id
-    ]
-    assert {item.id for item in queue.items("jobs", id_prefix="rollout:e1:", states=("queued", "finished"))} == {
-        item.id for item in (first, second, third) if item.id != assigned.id
-    }
-    assert [item.id for item in queue.items("jobs", id_prefix="rollout:e1:", states=("running",))] == []
+    @settings(max_examples=8, deadline=None)
+    @given(st.lists(st.sampled_from(states), min_size=1, max_size=7), st.integers(1, 4))
+    @example(["finished", "assigned", "queued"], 2)
+    @example(["failed", "queued"], 1)
+    def check(history, size):
+        name = f"jobs-{next(cases)}"
+        # Leave the unclaimed items at the tail so each earlier take has a known target.
+        expected = sorted(history, key=lambda state: state == "queued")
+        ids = [f"rollout:{i}" for i in range(len(expected))]
+        for index, (key, state) in enumerate(zip(ids, expected, strict=True)):
+            queue.append(NewWork(name, key, "s", "rollout", {"value": index}), now=0)
+            if state == "failed":
+                cancelled = queue.cancel(name, key, "stopped")
+                assert cancelled.started_at is None and cancelled.ended_at is not None
+            elif state != "queued":
+                assert queue.take(name, "worker", ["rollout"], now=1).id == key
+                if state == "running":
+                    queue.start(name, key, "worker", now=2)
+                elif state == "finished":
+                    queue.finish(name, key, "worker", {"ok": True}, now=2)
+        other = queue.append(NewWork(name, "rollout:other", "other", "rollout", {}))
+        queue.append(NewWork(name, "rollout:train", "s", "train", {}))
+        queue.append(NewWork(name, "other", "s", "rollout", {}))
+
+        filters = {"scenario": "s", "kind": "rollout", "id_prefix": "rollout:"}
+        rows = queue.items(name, **filters)
+        assert [(row.id, row.state) for row in rows] == list(zip(ids, expected, strict=True))
+        assert [row.payload for row in rows] == [{"value": i} for i in range(len(ids))]
+        for selected in (("assigned", "assigned"), ("queued", "finished"), ("running",)):
+            assert queue.items(name, **filters, states=selected) == tuple(r for r in rows if r.state in selected)
+        # Metadata on a row already seen must only move its change cursor.
+        after = 0
+        for start in range(0, len(rows), size):
+            page = queue.items(name, **filters, payload=False, limit=size, after_sequence=after)
+            assert page == tuple(dataclasses.replace(r, payload={}) for r in rows[start : start + size])
+            after = page[-1].created_sequence
+            if start == 0:
+                queue.write_metadata(name, ids[0], "observed", True)
+        assert queue.items(name, **filters, after_sequence=after) == ()
+        changes = queue.read_changes(name, 0)
+        assert [r.id for r in changes] == [*ids[1:], other.id, "rollout:train", "other", ids[0]]
+        assert queue.read_changes(name, rows[-1].changed_sequence) == changes[-4:]
+        assert queue.read_changes(name, changes[-1].changed_sequence) == ()
+
+        scoped = {"scenario": "s", "kind": "rollout"}
+        assert queue.counts(name, **scoped) == {s: expected.count(s) + (s == "queued") for s in states}
+        assert [r.id for r in queue.page(name, **scoped, state="failed")] == [
+            key for key, state in reversed(list(zip(ids, expected, strict=True))) if state == "failed"
+        ]
+        newest = ["other", *reversed(ids)]
+        before = None
+        for start in range(0, len(newest), size):
+            page = queue.page(name, **scoped, before_sequence=before, limit=size)
+            assert [r.id for r in page] == newest[start : start + size]
+            before = page[-1].created_sequence
+        assert queue.page(name, **scoped, before_sequence=before) == ()
+
+    check()
     for bad in ((), "queued", b"queued", ("queued", "unknown"), [["queued"]]):
         with pytest.raises(ValueError):
             queue.items("jobs", states=bad)
-
-
-def test_item_pages_resume_by_creation_sequence_with_filters_and_without_payload(open_coordination):
-    queue = open_coordination().queue
-    first = queue.append(NewWork("jobs", "rollout:1", "s", "rollout", {"value": 1}))
-    queue.append(NewWork("jobs", "rollout:other", "other", "rollout", {}))
-    second = queue.append(NewWork("jobs", "rollout:2", "s", "rollout", {"value": 2}))
-    third = queue.append(NewWork("jobs", "rollout:3", "s", "rollout", {"value": 3}))
-    filters = {"scenario": "s", "kind": "rollout", "id_prefix": "rollout:"}
-    assert queue.items("jobs", **filters) == (first, second, third)
-    page = queue.items("jobs", **filters, payload=False, limit=2)
-    assert page == (dataclasses.replace(first, payload={}), dataclasses.replace(second, payload={}))
-    queue.write_metadata("jobs", first.id, "observed", True)
-    following = queue.items("jobs", **filters, after_sequence=page[-1].created_sequence, limit=2)
-    assert following == (third,)
-    assert queue.items("jobs", **filters, after_sequence=third.created_sequence, limit=2) == ()
     with pytest.raises(ValueError, match="after_sequence"):
         queue.items("jobs", after_sequence=-1)
     with pytest.raises(ValueError, match="limit"):
         queue.items("jobs", limit=0)
+    for kwargs in ({"state": "missing"}, {"limit": 0}, {"before_sequence": 0}):
+        with pytest.raises(ValueError):
+            queue.page("jobs", scenario="s", **kwargs)
 
 
 def job(
@@ -314,208 +346,270 @@ def job(
     return NewWork("jobs", item_id, scenario, kind, {"input": item_id}, serial_key=serial_key)
 
 
-@pytest.mark.unit
-def test_an_attempt_that_its_worker_gave_back_does_not_count(open_coordination):
+@pytest.mark.property
+def test_restarts_delay_work_without_spending_retries_or_run_time(open_coordination):
     queue = open_coordination(max_attempts={"jobs": 2}).queue
-    queue.append(job("a"), now=0)
-    # A service that restarts three times gives the item back three times.
-    for restart in range(3):
-        queue.take("jobs", f"w{restart}", ["training_job:tinker"], now=restart)
-        given_back = queue.give_back("jobs", "a", f"w{restart}", now=restart)
-        assert (given_back.state, given_back.error, given_back.ended_at) == ("queued", "the worker stopped", None)
-        assert (given_back.attempt_count, given_back.stopped_attempt_count) == (restart + 1, restart + 1)
-    with pytest.raises(WorkLeaseLostError):
-        queue.give_back("jobs", "a", "w2", now=3)
-    # The item still has its two attempts.
-    queue.take("jobs", "w", ["training_job:tinker"], now=4)
-    assert queue.fail("jobs", "a", "w", "transient", retryable=True, now=5).state == "queued"
-    queue.take("jobs", "w", ["training_job:tinker"], now=6)
-    assert [item.state for item in queue.maintenance.requeue_expired(now=100)] == ["failed"]
+    cases = count()
+
+    @settings(max_examples=8, deadline=None)
+    @given(st.lists(st.integers(0, 60), max_size=5), st.booleans())
+    @example([0, 0, 0], True)
+    @example([59], False)
+    @example([], False)
+    def check(delays, expire):
+        key = f"job-{next(cases)}"
+        added = queue.append(job(key), now=1)
+        assert (added.created_at, added.started_at, added.ended_at) == (1, None, None)
+        take = partial(queue.take, "jobs", kinds=[added.kind])
+        now = 2
+        for number, delay in enumerate(delays, 1):
+            worker = f"worker-{number}"
+            held = take(worker, now=now)
+            assert (held.id, held.attempt_count, held.started_at) == (key, number, now)
+            if delay:
+                reason = "waiting for capacity"
+                returned = queue.give_back("jobs", key, worker, now=now, available_at=now + delay, error=reason)
+                assert returned.available_at == now + delay
+                assert take(worker, now=now + delay - 1) is None
+            else:
+                reason = "the worker stopped"
+                returned = queue.give_back("jobs", key, worker, now=now)
+            assert (returned.state, returned.error, returned.started_at, returned.ended_at) == (
+                "queued",
+                reason,
+                None,
+                None,
+            )
+            assert (returned.attempt_count, returned.stopped_attempt_count) == (number, number)
+            with pytest.raises(WorkLeaseLostError):
+                queue.give_back("jobs", key, worker, now=now)
+            now += max(1, delay)
+
+        first = take("first", now=now)
+        assert (first.attempt_count, first.started_at) == (len(delays) + 1, now)
+        with pytest.raises(ValueError):
+            queue.give_back("jobs", key, "first", now=now, available_at=math.inf)
+        assert queue.read("jobs", key) == first
+        failed = queue.fail("jobs", key, "first", "transient", retryable=True, now=now + 1)
+        assert (failed.state, failed.started_at, failed.ended_at) == ("queued", now, None)
+        last = take("last", now=now + 2)
+        assert (last.attempt_count, last.started_at, last.attempt_started_at) == (len(delays) + 2, now, now + 2)
+        if expire:
+            end = last.lease_expires_at + 1
+            (done,) = queue.maintenance.requeue_expired(now=end)
+            assert done.state == "failed"
+        else:
+            end = now + 3
+            done = queue.finish("jobs", key, "last", {}, now=end)
+            assert done.state == "finished"
+        assert (done.id, done.started_at, done.ended_at) == (key, now, end)
+
+    check()
 
 
-@pytest.mark.unit
-def test_an_item_given_back_with_a_time_and_a_reason_waits_until_that_time(open_coordination):
+@pytest.mark.property
+def test_deferred_claims_are_fenced_across_expiry_and_producer_retry(open_coordination, monkeypatch):
     queue = open_coordination().queue
-    queue.append(job("a"), now=0)
-    queue.take("jobs", "w", ["training_job:tinker"], now=1)
-    waiting = queue.give_back("jobs", "a", "w", now=1, available_at=60, error="waiting for capacity")
-    assert (waiting.state, waiting.error, waiting.available_at) == ("queued", "waiting for capacity", 60)
-    assert queue.take("jobs", "w", ["training_job:tinker"], now=59) is None
-    assert queue.take("jobs", "w", ["training_job:tinker"], now=60).attempt_count == 2
-    with pytest.raises(ValueError):
-        queue.give_back("jobs", "a", "w", now=61, available_at=math.inf)
-
-
-@pytest.mark.unit
-def test_a_deferred_give_back_counts_apart_and_only_for_the_attempt_that_holds_the_item(
-    open_coordination, monkeypatch
-):
-    queue = open_coordination().queue
-    queue.append(job("a"), now=0)
-    first = queue.take("jobs", "w", ["training_job:tinker"], now=1)
-    deferred = queue.give_back(
-        "jobs",
-        "a",
-        "w",
-        now=1,
-        available_at=31,
-        error="waiting for capacity",
-        deferred=True,
-        attempt=first.attempt_count,
-    )
-    assert (deferred.stopped_attempt_count, deferred.deferred_attempt_count) == (1, 1)
-    assert deferred.started_at is None and deferred.attempt_started_at == 1.0
-    assert deferred.metadata == {DEFERRED_ATTEMPTS: 1, ATTEMPT_STARTED_AT: {"attempt": 1, "at": 1.0}}
-    # A worker that stops gives the item back too; that is no refusal of capacity. An item without the key, such as
-    # one that an earlier Reef gave back, has the count 0.
-    queue.take("jobs", "w", ["training_job:tinker"], now=31)
-    stopped = queue.give_back("jobs", "a", "w", now=32)
-    assert (stopped.stopped_attempt_count, stopped.deferred_attempt_count) == (2, 1)
     assert WorkItem("jobs", "b", "s", "k", {}, attempt_count=3, stopped_attempt_count=3).deferred_attempt_count == 0
-    # An attempt whose lease expired cannot give back the item that a newer attempt of the same worker holds.
-    expired = queue.take("jobs", "w", ["training_job:tinker"], now=33)
-    queue.maintenance.requeue_expired(now=100)
-    newer = queue.take("jobs", "w", ["training_job:tinker"], now=101)
-    with pytest.raises(WorkLeaseLostError):
-        queue.give_back("jobs", "a", "w", now=102, deferred=True, attempt=expired.attempt_count)
-    # A late refusal at the retry cutoff must also leave the new lease with its worker.
-    monkeypatch.setattr(queue.database, "current_time", lambda: 102.0)
-    worker = FailingWorker(queue, ItemDeferredError("waiting for capacity"))
-    worker.defer(expired, "waiting for capacity")
-    held = queue.read("jobs", "a")
-    assert (held.state, held.attempt_count) == ("assigned", newer.attempt_count)
-    assert (held.stopped_attempt_count, held.deferred_attempt_count) == (2, 1)
-    # A final give-back ends the item in the same change: it waits for its producer, until ``available_at``.
-    parked = queue.give_back(
-        "jobs", "a", "w", now=102, available_at=200, error="parked", deferred=True, final=True, metadata={"x": True}
-    )
-    assert (parked.state, parked.ended_at, parked.available_at) == ("failed", 102, 200)
-    assert (parked.stopped_attempt_count, parked.deferred_attempt_count, parked.metadata["x"]) == (3, 2, True)
-    # Its producer can give the failed item another error and metadata in one change.
-    relabelled = queue.relabel_failed("jobs", "a", "stopped", {"x": False})
-    assert (relabelled.state, relabelled.error, relabelled.metadata["x"]) == ("failed", "stopped", False)
-    assert relabelled.ended_at == 102 and queue.relabel_failed("jobs", "missing", "stopped", {}) is None
-    with pytest.raises(ValueError, match=RUN_SCOPE):
-        queue.relabel_failed("jobs", "a", "stopped", {RUN_SCOPE: None})
-    queue.write_metadata("jobs", "a", "x", True)
-    # A retry resets the count, unless its producer keeps the deferrals of an item that waited for capacity. It sets
-    # the metadata that its producer gives in the same change.
-    retried = queue.retry("jobs", "a", now=103, keep_deferrals=True, metadata={"x": False})
-    assert (retried.state, retried.deferred_attempt_count, retried.metadata["x"]) == ("queued", 2, False)
-    # An item that is not failed keeps its error and metadata.
-    assert queue.relabel_failed("jobs", "a", "stopped", {"x": True}) == queue.read("jobs", "a")
-    assert queue.read("jobs", "a").metadata["x"] is False
-    queue.take("jobs", "w", ["training_job:tinker"], now=104)
-    queue.fail("jobs", "a", "w", "failed", retryable=False)
-    assert queue.retry("jobs", "a", now=105).deferred_attempt_count == 0
+    cases = count()
+
+    @settings(max_examples=6, deadline=None)
+    @given(st.lists(st.booleans(), min_size=1, max_size=5), st.integers(1, 100))
+    @example([True, False], 30)
+    def check(refusals, wait):
+        key = f"job-{next(cases)}"
+        job_row = queue.append(job(key), now=0)
+        take = partial(queue.take, "jobs", "w", [job_row.kind])
+        give_back = partial(queue.give_back, "jobs", key, "w")
+        now = 1
+        deferred = 0
+        for i, refused in enumerate(refusals, 1):
+            attempt = take(now=now)
+            if refused:
+                item = give_back(
+                    now=now,
+                    available_at=now + wait,
+                    error="waiting for capacity",
+                    deferred=True,
+                    attempt=attempt.attempt_count,
+                )
+                deferred += 1
+            else:
+                item = give_back(now=now)
+            assert (item.stopped_attempt_count, item.deferred_attempt_count) == (i, deferred)
+            assert item.started_at is None and item.attempt_started_at == now
+            if deferred:
+                assert item.metadata == {DEFERRED_ATTEMPTS: deferred, ATTEMPT_STARTED_AT: {"attempt": i, "at": now}}
+            now += wait
+
+        expired = take(now=now)
+        queue.maintenance.requeue_expired(now=now + 11)
+        monkeypatch.setattr(queue.database, "current_time", lambda: now + 12)
+        newer = take()
+        with pytest.raises(WorkLeaseLostError):
+            give_back(deferred=True, attempt=expired.attempt_count)
+        FailingWorker(queue, ItemDeferredError("waiting for capacity")).defer(expired, "waiting for capacity")
+        assert queue.read("jobs", key) == newer
+        assert (newer.stopped_attempt_count, newer.deferred_attempt_count) == (len(refusals), deferred)
+        parked = give_back(available_at=now + 100, error="parked", deferred=True, final=True, metadata={"x": True})
+        assert (parked.state, parked.ended_at, parked.available_at) == ("failed", now + 12, now + 100)
+        assert (parked.stopped_attempt_count, parked.deferred_attempt_count, parked.metadata["x"]) == (
+            len(refusals) + 1,
+            deferred + 1,
+            True,
+        )
+        relabelled = queue.relabel_failed("jobs", key, "stopped", {"x": False})
+        assert (relabelled.state, relabelled.error, relabelled.metadata["x"]) == ("failed", "stopped", False)
+        assert relabelled.ended_at == now + 12 and queue.relabel_failed("jobs", "missing", "stopped", {}) is None
+        with pytest.raises(ValueError, match=RUN_SCOPE):
+            queue.relabel_failed("jobs", key, "stopped", {RUN_SCOPE: None})
+        queue.write_metadata("jobs", key, "x", True)
+
+        retried = queue.retry("jobs", key, keep_deferrals=True, metadata={"x": False})
+        assert (retried.state, retried.deferred_attempt_count, retried.metadata["x"]) == (
+            "queued",
+            deferred + 1,
+            False,
+        )
+        assert queue.relabel_failed("jobs", key, "stopped", {"x": True}) == retried == queue.read("jobs", key)
+        take()
+        queue.fail("jobs", key, "w", "failed", retryable=False)
+        assert queue.retry("jobs", key).deferred_attempt_count == 0
+        claim = take()
+        assert DEFERRED_ATTEMPTS not in claim.metadata
+        queue.finish("jobs", key, "w", {}, claim=claim)
+
+    check()
 
 
-@pytest.mark.unit
-def test_assignment_records_the_current_attempts_run_scope(open_coordination):
+@pytest.mark.property
+def test_only_the_current_claim_can_set_attempt_scope_and_run_clocks(open_coordination):
     queue = open_coordination().queue
-    queue.append(job("a"), now=0)
-    scoped = queue.take("jobs", "w", ["training_job:tinker"], now=1, run_scope="directory")
-    assert scoped.run_scope == "directory"
-    with pytest.raises(ValueError, match="reserved"):
-        queue.write_metadata("jobs", "a", RUN_SCOPE, "other")
-    # A failure cannot replace the scope that the training worker checks for lost runs.
-    with pytest.raises(ValueError, match="reserved"):
-        queue.fail("jobs", "a", "w", "failed", retryable=True, claim=scoped, metadata={RUN_SCOPE: "other"})
-    with pytest.raises(ValueError, match="reserved"):
-        ItemAttemptFailedError(RuntimeError("failed"), {RUN_SCOPE: "other"})
-    assert queue.read("jobs", "a").run_scope == "directory"
-    queue.give_back("jobs", "a", "w", now=2)
-    unscoped = queue.take("jobs", "w", ["training_job:tinker"], now=3)
-    assert unscoped.run_scope is None
-    # A worker from a release without run scopes leaves the previous metadata in place on take.
-    assert dataclasses.replace(unscoped, metadata=scoped.metadata).run_scope is None
+    cases = count()
+
+    @settings(max_examples=6, deadline=None)
+    @given(st.lists(st.booleans(), min_size=2, max_size=5), st.integers(3, 1000))
+    @example([True, False], 40)
+    def check(deferrals, delay):
+        key = f"job-{next(cases)}"
+        item = queue.append(job(key), now=0)
+        take = partial(queue.take, "jobs", "w", [item.kind])
+        give_back = partial(queue.give_back, "jobs", key, "w")
+        fail = partial(queue.fail, "jobs", key, "w", "failed")
+
+        previous = item
+        now = 10
+        for i, deferred in enumerate([*deferrals, True]):
+            scope = None if i % 2 else f"directory-{i}"
+            held = take(now=now, run_scope=scope)
+            assert held.run_scope == scope
+            assert (held.started_at, held.attempt_started_at) == (now, now)
+            if scope is None:
+                # A legacy worker might leave the preceding claim's metadata in place.
+                assert dataclasses.replace(held, metadata=previous.metadata).run_scope is None
+            else:
+                with pytest.raises(ValueError, match="reserved"):
+                    fail(now=now, retryable=True, claim=held, metadata={RUN_SCOPE: "other"})
+                assert queue.read("jobs", key) == held
+            previous = held
+            final = i == len(deferrals)
+            returned = give_back(now=now + 2, available_at=now + delay, deferred=deferred, final=final)
+            assert (returned.started_at, returned.attempt_started_at) == (None, now)
+            assert (returned.state, returned.ended_at) == (("failed", now + 2) if final else ("queued", None))
+            now += delay
+
+        queue.retry("jobs", key, now=now, keep_deferrals=True)
+        anchor = now + delay
+        assert take(now=anchor).started_at == anchor
+        failed = fail(now=anchor + 1, retryable=True)
+        assert (failed.state, failed.started_at, failed.attempt_started_at) == ("queued", anchor, anchor)
+        later = take(now=anchor + delay)
+        assert (later.started_at, later.attempt_started_at) == (anchor, anchor + delay)
+        deferred_again = give_back(now=anchor + delay + 1, deferred=True)
+        assert (deferred_again.started_at, deferred_again.attempt_started_at) == (anchor, anchor + delay)
+        now = anchor + 2 * delay
+        last = take(now=now)
+        assert (last.started_at, last.attempt_started_at) == (anchor, now)
+        done = queue.finish("jobs", key, "w", {"ok": True}, now=now + 1)
+        assert (done.started_at, done.attempt_started_at, done.ended_at) == (anchor, now, now + 1)
+        protected = {RUN_SCOPE: "other", ATTEMPT_STARTED_AT: {"attempt": last.attempt_count, "at": 1}}
+        for field, value in protected.items():
+            with pytest.raises(ValueError, match="reserved"):
+                queue.write_metadata("jobs", key, field, value)
+            with pytest.raises(ValueError, match="reserved"):
+                queue.retry("jobs", key, now=now + 2, metadata={field: value})
+            with pytest.raises(ValueError, match="reserved"):
+                ItemAttemptFailedError(RuntimeError("failed"), {field: value})
+            assert queue.read("jobs", key) == done
+        queue.retry("jobs", key, now=now + 2)
+        current = take(now=now + 3)
+        for field in protected:
+            with pytest.raises(ValueError, match="reserved"):
+                fail(retryable=True, claim=current, metadata={field: None})
+            with pytest.raises(ValueError, match="reserved"):
+                give_back(claim=current, metadata={field: None})
+            assert queue.read("jobs", key) == current
+        ended = fail(retryable=False, claim=current, now=now + 4)
+        for field in protected:
+            with pytest.raises(ValueError, match="reserved"):
+                queue.relabel_failed("jobs", key, "stopped", {field: None})
+            assert queue.read("jobs", key) == ended
+
+        legacy = dataclasses.replace(last, metadata={})
+        assert legacy.attempt_started_at is None and item.attempt_started_at is None
+        assert dataclasses.replace(legacy, attempt_count=1, stopped_attempt_count=0).attempt_started_at == anchor
+
+    check()
 
 
-@pytest.mark.unit
-def test_give_back_clears_started_at_until_an_attempt_runs_and_attempt_started_at_tracks_each_take(open_coordination):
+@pytest.mark.property
+def test_workers_take_the_oldest_eligible_job_and_serialize_shared_keys(open_coordination):
     queue = open_coordination().queue
-    queue.append(job("a"), now=0)
-    # Pure deferral and worker-stop waits clear started_at so wait time does not count as run time.
-    first = queue.take("jobs", "w", ["training_job:tinker"], now=10)
-    assert (first.started_at, first.attempt_started_at) == (10.0, 10.0)
-    deferred = queue.give_back("jobs", "a", "w", now=12, available_at=50, error="waiting for capacity", deferred=True)
-    assert (deferred.state, deferred.started_at, deferred.attempt_started_at) == ("queued", None, 10.0)
-    second = queue.take("jobs", "w", ["training_job:tinker"], now=50)
-    assert (second.started_at, second.attempt_started_at) == (50.0, 50.0)
-    stopped = queue.give_back("jobs", "a", "w", now=55, available_at=100)
-    assert (stopped.state, stopped.started_at, stopped.attempt_started_at) == ("queued", None, 50.0)
-    # A final deferred give-back when every attempt was deferred also leaves started_at as None.
-    third = queue.take("jobs", "w", ["training_job:tinker"], now=100)
-    assert (third.started_at, third.attempt_started_at) == (100.0, 100.0)
-    parked = queue.give_back("jobs", "a", "w", now=102, error="waiting for capacity", deferred=True, final=True)
-    assert (parked.state, parked.started_at, parked.attempt_started_at, parked.ended_at) == (
-        "failed",
-        None,
-        100.0,
-        102.0,
-    )
-    queue.retry("jobs", "a", now=200, keep_deferrals=True)
-    # The first attempt that actually runs (and fails) anchors started_at across subsequent deferrals and retries.
-    fourth = queue.take("jobs", "w", ["training_job:tinker"], now=5000)
-    assert (fourth.started_at, fourth.attempt_started_at) == (5000.0, 5000.0)
-    failed = queue.fail("jobs", "a", "w", "transient", retryable=True, now=5005)
-    assert (failed.state, failed.started_at, failed.attempt_started_at) == ("queued", 5000.0, 5000.0)
-    fifth = queue.take("jobs", "w", ["training_job:tinker"], now=6000)
-    assert (fifth.started_at, fifth.attempt_started_at) == (5000.0, 6000.0)
-    # A deferral after a real attempt keeps the earlier started_at.
-    later_deferred = queue.give_back("jobs", "a", "w", now=6005, error="waiting for capacity", deferred=True)
-    assert (later_deferred.started_at, later_deferred.attempt_started_at) == (5000.0, 6000.0)
-    sixth = queue.take("jobs", "w", ["training_job:tinker"], now=7000)
-    assert (sixth.started_at, sixth.attempt_started_at) == (5000.0, 7000.0)
-    done = queue.finish("jobs", "a", "w", {"ok": True}, now=7008)
-    assert (done.started_at, done.attempt_started_at, done.ended_at) == (5000.0, 7000.0, 7008.0)
+    kinds = ["training_job:tinker", "training_job:slime"]
+    cases = count()
 
-    # Callers cannot overwrite ATTEMPT_STARTED_AT through metadata mutations.
-    with pytest.raises(ValueError, match="reserved"):
-        queue.write_metadata("jobs", "a", ATTEMPT_STARTED_AT, {"attempt": 6, "at": 1.0})
-    with pytest.raises(ValueError, match="reserved"):
-        queue.retry("jobs", "a", now=7070, metadata={ATTEMPT_STARTED_AT: {"attempt": 6, "at": 1.0}})
-    with pytest.raises(ValueError, match="reserved"):
-        ItemAttemptFailedError(RuntimeError("failed"), {ATTEMPT_STARTED_AT: {"attempt": 6, "at": 1.0}})
-    queue.retry("jobs", "a", now=7070)
-    seventh = queue.take("jobs", "w", ["training_job:tinker"], now=7080)
-    with pytest.raises(ValueError, match="reserved"):
-        queue.fail("jobs", "a", "w", "failed", retryable=True, claim=seventh, metadata={ATTEMPT_STARTED_AT: None})
-    with pytest.raises(ValueError, match="reserved"):
-        queue.give_back("jobs", "a", "w", claim=seventh, metadata={ATTEMPT_STARTED_AT: None})
-    queue.fail("jobs", "a", "w", "failed", retryable=False, claim=seventh, now=7085)
-    with pytest.raises(ValueError, match="reserved"):
-        queue.relabel_failed("jobs", "a", "stopped", {ATTEMPT_STARTED_AT: None})
+    @settings(max_examples=8, deadline=None)
+    @given(st.lists(st.sampled_from(["s", "t", None]), min_size=1, max_size=7), st.booleans())
+    @example(["s", "s", "t"], False)
+    @example(["s", None], True)
+    def check(keys, mixed):
+        name = f"jobs-{next(cases)}"
+        pending = {}
+        for i, key in enumerate(keys):
+            kind = kinds[i % 2] if mixed else kinds[0]
+            queue.append(NewWork(name, str(i), key or "s", kind, {}, serial_key=key), now=0)
+            pending[str(i)] = key
+        assert queue.take(name, "worker", ["training_job:other"], now=1) is None
+        while pending:
+            active = {}
+            for item_id, key in list(pending.items()):
+                if key is not None and key in active.values():
+                    continue
+                worker = f"w-{item_id}"
+                held = queue.take(name, worker, kinds, now=1)
+                assert (held.id, held.state, held.worker_id) == (item_id, "assigned", worker)
+                assert (held.lease_expires_at, held.attempt_count) == (11, 1)
+                queue.start(name, item_id, worker, now=2)
+                active[item_id] = pending.pop(item_id)
+            assert queue.take(name, "extra", kinds, now=2) is None
+            for item_id in reversed(active):
+                worker = f"w-{item_id}"
+                step = {"step": 1, "job": item_id}
+                record = partial(queue.append_progress, name, item_id, worker, now=2)
+                current = record(step, number=0)
+                assert record(step, number=0) == current
+                with pytest.raises(ValueError, match="skips"):
+                    record({"step": 3}, number=2)
+                with pytest.raises(WorkLeaseLostError):
+                    queue.finish(name, item_id, "wrong", {}, now=3)
+                assert queue.read(name, item_id) == current
+                done = queue.finish(name, item_id, worker, {"ok": True}, now=3)
+                assert done.final and done.state == "finished" and done.result == {"ok": True}
+                assert done.worker_id is None and done.progress == (step,)
+        assert queue.counts(name, scenario="s")["finished"] == len(keys) - keys.count("t")
+        assert queue.take(name, "extra", kinds, now=4) is None
 
-    # Older rows without ATTEMPT_STARTED_AT fall back to started_at on attempt 1 only.
-    legacy_first = WorkItem("jobs", "legacy-1", "s", "k", {}, attempt_count=1, started_at=42.0)
-    assert legacy_first.attempt_started_at == 42.0
-    legacy_second = WorkItem("jobs", "legacy-2", "s", "k", {}, attempt_count=2, started_at=42.0)
-    assert legacy_second.attempt_started_at is None
-    assert WorkItem("jobs", "unstarted", "s", "k", {}).attempt_started_at is None
-
-
-@pytest.mark.unit
-def test_a_worker_takes_the_oldest_item_it_accepts_and_finishes_it_under_its_lease(open_coordination):
-    queue = open_coordination().queue
-    queue.append(job("a"), now=0)
-    queue.append(job("b", kind="training_job:slime", serial_key=None), now=0)
-
-    assert queue.take("jobs", "w1", ["training_job:other"], now=1) is None
-    taken = queue.take("jobs", "w1", ["training_job:tinker", "training_job:slime"], now=1)
-    assert taken is not None and taken.id == "a" and taken.state == "assigned"
-    assert taken.worker_id == "w1" and taken.lease_expires_at == 11 and taken.attempt_count == 1
-
-    queue.start("jobs", "a", "w1", now=2)
-    queue.append_progress("jobs", "a", "w1", {"step": 1}, number=0, now=2)
-    queue.append_progress("jobs", "a", "w1", {"step": 1}, number=0, now=2)  # a continuing worker reports again safely
-    with pytest.raises(ValueError, match="skips"):
-        queue.append_progress("jobs", "a", "w1", {"step": 3}, number=2, now=2)
-    with pytest.raises(WorkLeaseLostError):
-        queue.finish("jobs", "a", "w2", {"ok": True}, now=3)
-    done = queue.finish("jobs", "a", "w1", {"ok": True}, now=3)
-    assert done.state == "finished" and done.final and done.result == {"ok": True}
-    assert done.worker_id is None and done.progress == ({"step": 1},)
+    check()
 
 
 @pytest.mark.integration
@@ -537,187 +631,107 @@ def test_idempotent_replays_preserve_the_current_claim_and_terminal_result(open_
     assert queue.take("jobs", "w", [work.kind]) is None
 
 
-@pytest.mark.unit
-def test_items_with_one_serial_key_run_one_at_a_time_in_order(open_coordination):
-    queue = open_coordination().queue
-    queue.append(job("first"), now=0)
-    queue.append(job("second"), now=0)
-    queue.append(job("other", scenario="t", serial_key="t"), now=0)
-
-    taken = [queue.take("jobs", "w", ["training_job:tinker"], now=1) for _ in range(3)]
-    assert [item.id if item else None for item in taken] == ["first", "other", None]
-    queue.finish("jobs", "first", "w", {}, now=2)
-    assert queue.take("jobs", "w", ["training_job:tinker"], now=2).id == "second"
-
-
-@pytest.mark.unit
-def test_an_expired_lease_returns_the_item_and_a_late_worker_loses_it(open_coordination):
+@pytest.mark.property
+def test_renewal_moves_only_expiry_then_reassignment_fences_the_expired_attempt(open_coordination, monkeypatch):
     queue = open_coordination(max_attempts={"jobs": 2}).queue
-    queue.append(job("a"), now=0)
-    queue.take("jobs", "w1", ["training_job:tinker"], now=0)
-    assert queue.extend_lease("jobs", "a", "w1", now=5).lease_expires_at == 15
-
-    assert [item.state for item in queue.maintenance.requeue_expired(now=16)] == ["queued"]
-    with pytest.raises(WorkLeaseLostError):
-        queue.extend_lease("jobs", "a", "w1", now=16)
-    again = queue.take("jobs", "w2", ["training_job:tinker"], now=17)
-    assert again.worker_id == "w2" and again.attempt_count == 2
-    # The last attempt expires too: no attempts are left, so the item fails.
-    assert [item.state for item in queue.maintenance.requeue_expired(now=100)] == ["failed"]
-
-
-class FlakyLeaseWorkQueue(SQLWorkQueue):
-    """A work queue whose ``extend_lease`` raises scripted errors before delegating to ``SQLWorkQueue``.
-
-    Values: ``outcomes`` is a list of optional exceptions popped from the front on each ``extend_lease`` call;
-    ``None`` or an exhausted list delegates to ``SQLWorkQueue.extend_lease``. ``call_count`` counts every
-    ``extend_lease`` call and ``success_count`` counts completed delegations, both guarded by ``lock``.
-
-    Purpose: unit tests of ``LeaseExtender`` inject transient errors and lease-loss errors cleanly.
-    """
-
-    def __init__(
-        self,
-        database: SQLiteCoordinationDatabase,
-        *,
-        lease_seconds: float,
-        outcomes: list[Exception | None],
-    ) -> None:
-        super().__init__(database, lease_seconds=lease_seconds)
-        self.outcomes: list[Exception | None] = list(outcomes)
-        self.call_count = 0
-        self.success_count = 0
-        self.lock = threading.Lock()
-
-    def extend_lease(
-        self, queue: str, item_id: str, worker_id: str, *, claim: WorkItem | None = None, now: float | None = None
-    ) -> WorkItem:
-        with self.lock:
-            self.call_count += 1
-            outcome = self.outcomes.pop(0) if self.outcomes else None
-        if outcome is not None:
-            raise outcome
-        extended = super().extend_lease(queue, item_id, worker_id, claim=claim, now=now)
-        with self.lock:
-            self.success_count += 1
-        return extended
-
-
-class RecordingStopEvent(threading.Event):
-    """A ``threading.Event`` that records each ``wait`` timeout and sets itself after ``max_waits`` calls.
-
-    Values: ``max_waits`` is a positive integer; ``waits`` records each ``timeout`` passed to ``wait``. Calling
-    ``wait`` appends ``timeout`` to ``waits``, calls ``set()`` once ``len(waits) > max_waits`` if the event is not yet
-    set, and returns ``is_set()``.
-
-    Purpose: deterministic unit tests inspect the exact wait intervals of ``LeaseExtender.run`` without sleeping.
-    """
-
-    def __init__(self, max_waits: int) -> None:
-        if isinstance(max_waits, bool) or max_waits < 1:
-            raise ValueError("max_waits must be at least 1")
-        super().__init__()
-        self.max_waits = max_waits
-        self.waits: list[float | None] = []
-
-    def wait(self, timeout: float | None = None) -> bool:
-        self.waits.append(timeout)
-        if not self.is_set() and len(self.waits) > self.max_waits:
-            self.set()
-        return self.is_set()
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("lease_seconds", "expected_waits"),
-    [
-        (60.0, [20.0, LEASE_RETRY_MAX_SECONDS, LEASE_RETRY_MAX_SECONDS, 20.0]),
-        (6.0, [2.0, 0.6, 0.6, 2.0]),
-    ],
-)
-def test_lease_extender_retries_with_bounded_short_wait_and_resets_after_recovery(
-    lease_seconds: float, expected_waits: list[float]
-):
-    with closing(SQLiteCoordinationDatabase(None)) as database:
-        queue = FlakyLeaseWorkQueue(
-            database,
-            lease_seconds=lease_seconds,
-            outcomes=[RuntimeError("pool timeout"), RuntimeError("db restart"), None],
-        )
-        queue.append(job("a"))
-        taken = queue.take("jobs", "w1", ["training_job:tinker"])
-        extender = LeaseExtender(queue, taken, "w1")
-        recorder = RecordingStopEvent(max_waits=3)
-        extender.done = recorder
-        extender.run()
-
-        assert recorder.waits == expected_waits
-        assert recorder.is_set()
-        assert queue.call_count == 3
-        assert not extender.lease_lost.is_set()
-        assert queue.read("jobs", "a").lease_expires_at >= taken.lease_expires_at
-
-
-@pytest.mark.unit
-def test_lease_extender_recovers_before_lease_expiry_on_transient_error():
-    with closing(SQLiteCoordinationDatabase(None)) as database:
-        queue = FlakyLeaseWorkQueue(database, lease_seconds=1.5, outcomes=[RuntimeError("transient"), None])
-        queue.append(job("a"))
-        taken = queue.take("jobs", "w1", ["training_job:tinker"])
-        with LeaseExtender(queue, taken, "w1") as extender:
-            wait_until(lambda: queue.success_count >= 1)
-            refreshed = queue.read("jobs", "a")
-            assert not extender.lease_lost.is_set()
-            assert queue.call_count >= 2
-            assert refreshed.lease_expires_at > taken.lease_expires_at
-            assert queue.maintenance.requeue_expired() == ()
-
-
-@pytest.mark.unit
-def test_lease_extender_exits_immediately_on_lease_lost_without_retrying():
-    with closing(SQLiteCoordinationDatabase(None)) as database:
-        queue = FlakyLeaseWorkQueue(database, lease_seconds=0.06, outcomes=[WorkLeaseLostError("lost")])
-        queue.append(job("a"))
-        taken = queue.take("jobs", "w1", ["training_job:tinker"])
-        with LeaseExtender(queue, taken, "w1") as extender:
-            assert extender.lease_lost.wait(60)
-            extender.thread.join(timeout=60)
-            assert not extender.thread.is_alive()
-            assert queue.call_count == 1
-
-
-@pytest.mark.unit
-def test_lease_extender_stop_wakes_promptly_during_wait():
-    with closing(SQLiteCoordinationDatabase(None)) as database:
-        queue = FlakyLeaseWorkQueue(database, lease_seconds=60.0, outcomes=[])
-        queue.append(job("a"))
-        taken = queue.take("jobs", "w1", ["training_job:tinker"])
-        extender = LeaseExtender(queue, taken, "w1")
-        extender.thread.start()
-        started = time.monotonic()
-        extender.stop()
-        elapsed = time.monotonic() - started
-        assert elapsed < 2.0
-        assert not extender.thread.is_alive()
-        assert not extender.lease_lost.is_set()
-
-
-@pytest.mark.unit
-def test_extending_a_lease_refreshes_expiry_without_taking_the_sequence_counter(open_coordination, monkeypatch):
-    queue = open_coordination().queue
-    queue.append(job("a"), now=0)
-    taken = queue.take("jobs", "w1", ["training_job:tinker"], now=0)
+    cases = count()
 
     def refuse_counter(connection, sequence):
-        raise AssertionError(f"extend_lease must not acquire sequence counter {sequence}")
+        raise AssertionError(f"renewal locked counter {sequence}")
 
-    monkeypatch.setattr(queue.database, "counter", refuse_counter)
-    extended = queue.extend_lease("jobs", "a", "w1", now=5)
+    @settings(max_examples=8, deadline=None)
+    @given(st.lists(st.integers(-2, 9), min_size=1, max_size=5), st.sampled_from(["worker", "replacement"]))
+    @example([5], "worker")
+    @example([5, -1, 8], "replacement")
+    def check(intervals, worker):
+        key = f"job-{next(cases)}"
+        item = queue.append(job(key), now=0)
+        first = queue.take("jobs", "worker", [item.kind], now=0)
+        now, expiry = 0, 10
+        with monkeypatch.context() as patch:
+            patch.setattr(queue.database, "counter", refuse_counter)
+            for interval in intervals:
+                now += interval
+                expiry = max(expiry, now + 10)
+                extended = queue.extend_lease("jobs", key, "worker", now=now)
+                assert extended == dataclasses.replace(first, lease_expires_at=expiry) == queue.read("jobs", key)
+                assert queue.read_changes("jobs", first.changed_sequence) == ()
 
-    assert extended.lease_expires_at == 15
-    assert extended.changed_sequence == taken.changed_sequence
-    assert queue.read("jobs", "a") == extended
-    assert queue.read_changes("jobs", taken.changed_sequence) == ()
+        assert not queue.maintenance.requeue_expired(now=expiry)
+        (returned,) = queue.maintenance.requeue_expired(now=expiry + 1)
+        assert (returned.id, returned.state, returned.ended_at) == (key, "queued", None)
+        with pytest.raises(WorkLeaseLostError):
+            queue.extend_lease("jobs", key, "worker", now=expiry + 1)
+        monkeypatch.setattr(queue.database, "current_time", lambda: expiry + 2)
+        new = queue.take("jobs", worker, [item.kind])
+        assert (new.worker_id, new.attempt_count, new.attempt_started_at) == (worker, 2, expiry + 2)
+        with pytest.raises(WorkLeaseLostError):
+            queue.write_metadata("jobs", key, "content", "old", lease=("worker", first.attempt_count))
+        with pytest.raises(WorkLeaseLostError):
+            queue.append_progress("jobs", key, "worker", {"content": "old"}, number=0, attempt=first.attempt_count)
+        assert queue.read("jobs", key) == new
+        saved = queue.write_metadata("jobs", key, "content", "new", lease=(worker, new.attempt_count))
+        assert saved.metadata["content"] == "new"
+        saved = queue.append_progress("jobs", key, worker, {"content": "new"}, number=0, attempt=new.attempt_count)
+        assert saved.progress == ({"content": "new"},)
+        (ended,) = queue.maintenance.requeue_expired(now=expiry + 13)
+        assert (ended.id, ended.state, ended.ended_at) == (key, "failed", expiry + 13)
+        assert ended.progress == saved.progress and ended.metadata["content"] == "new"
+
+    check()
+
+
+@pytest.mark.integration
+def test_background_renewal_recovers_then_exits_on_cancellation_and_retry_can_stop(monkeypatch):
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database, lease_seconds=1.5)
+        queue.append(job("a"))
+        taken = queue.take("jobs", "w1", ["training_job:tinker"])
+        renew = queue.extend_lease
+        recovered = threading.Event()
+        attempts = []
+
+        def interrupted(*args, **kwargs):
+            attempts.append(kwargs["claim"])
+            if len(attempts) == 1:
+                raise RuntimeError("transient")
+            extended = renew(*args, **kwargs)
+            recovered.set()
+            return extended
+
+        monkeypatch.setattr(queue, "extend_lease", interrupted)
+        with LeaseExtender(queue, taken, "w1") as extender:
+            assert recovered.wait(10)
+            assert not extender.lease_lost.is_set()
+            assert queue.read("jobs", "a").lease_expires_at > taken.lease_expires_at
+            assert queue.maintenance.requeue_expired() == ()
+            cancelled = queue.cancel("jobs", "a", "cancelled")
+            assert extender.lease_lost.wait(10)
+            extender.thread.join(timeout=2)
+            assert not extender.thread.is_alive()
+            assert queue.read("jobs", "a") == cancelled
+            assert attempts == [taken] * len(attempts) and len(attempts) >= 3
+
+        # A clean shutdown must wake a blocked wait even on long leases and leave the new claim live.
+        replacement = SQLWorkQueue(database, lease_seconds=60)
+        replacement.retry("jobs", "a")
+        retried = replacement.take("jobs", "w1", ["training_job:tinker"])
+        extender = LeaseExtender(replacement, retried, "w1")
+        sleeping = threading.Event()
+        wait = extender.done.wait
+
+        def signal_wait(timeout):
+            sleeping.set()
+            return wait(timeout)
+
+        monkeypatch.setattr(extender.done, "wait", signal_wait)
+        with extender:
+            assert sleeping.wait(5)
+            started = time.monotonic()
+        assert time.monotonic() - started < 2
+        assert not extender.thread.is_alive() and not extender.lease_lost.is_set()
+        assert replacement.read("jobs", "a") == retried
+        assert replacement.finish("jobs", "a", "w1", {}, claim=retried).state == "finished"
 
 
 def test_the_expired_items_of_all_queues_return_in_one_update(open_coordination):
@@ -756,30 +770,6 @@ def test_the_expired_items_of_all_queues_return_in_one_update(open_coordination)
     assert queue.read("jobs", "live") == live
 
 
-@pytest.mark.unit
-def test_a_new_attempt_with_the_same_worker_id_fences_checkpoint_writes(open_coordination):
-    queue = open_coordination().queue
-    queue.append(job("a"))
-    first = queue.take("jobs", "worker", ["training_job:tinker"])
-    queue.maintenance.requeue_expired(now=time.time() + 60)
-    replacement = queue.take("jobs", "worker", ["training_job:tinker"])
-
-    with pytest.raises(WorkLeaseLostError):
-        queue.write_metadata("jobs", "a", "content", "first", lease=("worker", first.attempt_count))
-    with pytest.raises(WorkLeaseLostError):
-        queue.append_progress("jobs", "a", "worker", {"content": "first"}, number=0, attempt=first.attempt_count)
-    assert "content" not in queue.read("jobs", "a").metadata
-    assert queue.read("jobs", "a").attempt_started_at == replacement.attempt_started_at
-    assert queue.read("jobs", "a").progress == ()
-
-    saved = queue.write_metadata("jobs", "a", "content", "new", lease=("worker", replacement.attempt_count))
-    assert saved.metadata["content"] == "new"
-    saved = queue.append_progress(
-        "jobs", "a", "worker", {"content": "new"}, number=0, attempt=replacement.attempt_count
-    )
-    assert saved.progress == ({"content": "new"},)
-
-
 @pytest.mark.integration
 def test_retryable_failures_requeue_exactly_until_each_attempt_limit(open_coordination):
     for limit in (1, 2, 4):
@@ -796,25 +786,48 @@ def test_retryable_failures_requeue_exactly_until_each_attempt_limit(open_coordi
         assert queue.take("jobs", "late", [work.kind], now=1000) is None
 
 
-@pytest.mark.unit
-def test_a_request_reuses_the_queued_item_of_its_key_and_ended_items_go_after_the_retention(open_coordination):
+@pytest.mark.property
+def test_request_generations_coalesce_until_claim_and_retention_uses_the_finish_time(open_coordination):
     queue = open_coordination().queue
-    first = queue.request("data", "s", "record_copy", "record_copy:s", {}, now=0)
-    assert first.serial_key == "record_copy:s" and first.id.startswith("record_copy:s:")
-    # A queued item covers every request while it waits.
-    assert queue.request("data", "s", "record_copy", "record_copy:s", {}, now=1).id == first.id
-    queue.take("data", "w1", ["record_copy"], now=2)
-    second = queue.request("data", "s", "record_copy", "record_copy:s", {}, now=3)
-    assert second.id != first.id and second.state == "queued"
-    queue.finish("data", first.id, "w1", {}, now=4)
+    cases = count()
 
-    assert queue.maintenance.delete_final(finished_before=4) == 0
-    assert queue.maintenance.delete_final(finished_before=5) == 1
-    assert queue.read("data", first.id) is None and queue.read("data", second.id) is not None
-    # The next request after a deletion gets a new ID: no ID is used twice.
-    queue.take("data", "w1", ["record_copy"], now=6)
-    third = queue.request("data", "s", "record_copy", "record_copy:s", {}, now=7)
-    assert third.id not in (first.id, second.id)
+    @settings(max_examples=7, deadline=None)
+    @given(st.lists(st.integers(1, 4), min_size=2, max_size=5), st.integers(-1000, 1000))
+    @example([2, 1], 1)
+    def check(bursts, run):
+        name = f"data-{next(cases)}"
+        key = "record_copy:s"
+        request = partial(queue.request, name, "s", "record_copy", key, {})
+        current = request(now=0)
+        assert current.serial_key == key and current.id.startswith(key + ":")
+        seen = {current.id}
+        for i, size in enumerate(bursts):
+            now = 10 * i
+            for n in range(size):
+                assert request(now=now + n).id == current.id
+            held = queue.take(name, "worker", ["record_copy"], now=now + 4)
+            assert held.id == current.id
+            following = request(now=now + 5)
+            assert following.id not in seen and following.state == "queued"
+            assert queue.take(name, "other", ["record_copy"], now=now + 5) is None
+            seen.add(following.id)
+            done = queue.finish(name, held.id, "worker", {"ok": True}, now=now + 6)
+            note = partial(queue.write_metadata, name, held.id, "experiment", {"run_id": run})
+            noted = note()
+            assert noted.metadata == {"experiment": {"run_id": run}, ATTEMPT_STARTED_AT: {"attempt": 1, "at": now + 4}}
+            assert noted.changed_sequence > done.changed_sequence
+            assert note() == noted
+            tagged = queue.write_metadata(name, held.id, "other", i)
+            assert tagged.metadata == {**noted.metadata, "other": i}
+            assert (tagged.state, tagged.result, tagged.ended_at) == ("finished", {"ok": True}, now + 6)
+            assert queue.maintenance.delete_final(finished_before=now + 6) == 0
+            assert queue.read(name, held.id) == tagged
+            assert queue.maintenance.delete_final(finished_before=now + 7) == 1
+            assert queue.read(name, held.id) is None and note() is None
+            assert queue.items(name) == (following,)
+            current = following
+
+    check()
 
 
 @pytest.mark.integration
@@ -866,8 +879,8 @@ class FailingWorker(QueueWorker):
 class CapacityWorker(QueueWorker):
     """A worker whose items with an ID in ``refused`` find no capacity, and whose other items finish."""
 
-    def __init__(self, queue: WorkQueue, refused: frozenset[str]) -> None:
-        super().__init__(queue, "jobs", ["training_job:tinker"], worker_id="w")
+    def __init__(self, queue: WorkQueue, refused: frozenset[str], *, worker_id="w", poll_seconds=0.2) -> None:
+        super().__init__(queue, "jobs", ["training_job:tinker"], worker_id=worker_id, poll_seconds=poll_seconds)
         self.refused = refused
 
     def run_item(self, item, lease_lost):
@@ -950,16 +963,38 @@ def test_a_worker_warns_once_with_the_persisted_failure_after_its_last_attempt(c
         check()
 
 
-@pytest.mark.unit
-def test_a_worker_logs_an_expired_item_that_has_no_attempts_left(caplog):
-    with closing(SQLiteCoordinationDatabase(None)) as database:
-        queue = SQLWorkQueue(database, lease_seconds=10, max_attempts={"jobs": 1})
-        queue.append(job("a"), now=0)
-        queue.take("jobs", "stopped-worker", ["training_job:tinker"], now=0)
-        with caplog.at_level(logging.WARNING, logger="reef.execution.workers"):
-            assert not FailingWorker(queue, ItemFailedError("unused")).run_once()
-        assert queue.read("jobs", "a").state == "failed"
-        assert warnings_of(caplog) == ["work item jobs/a of scenario s failed: the worker's lease expired"]
+@pytest.mark.property
+def test_expiry_sweep_warns_once_for_exhausted_jobs_and_reclaims_only_eligible_work(caplog):
+    @settings(max_examples=6, deadline=None)
+    @given(st.lists(st.sampled_from(["exhausted", "retry", "live"]), min_size=1, max_size=7))
+    @example(["exhausted"])
+    @example(["retry", "live", "exhausted", "exhausted"])
+    def check(states):
+        caplog.clear()
+        with closing(SQLiteCoordinationDatabase(None)) as database:
+            queue = SQLWorkQueue(database, lease_seconds=10, max_attempts={"jobs": 2})
+            for i, state in enumerate(states):
+                item = queue.append(job(str(i), serial_key=None), now=0)
+                if state == "exhausted":
+                    queue.take("jobs", "first", [item.kind], now=0)
+                    queue.fail("jobs", item.id, "first", "retry", retryable=True, now=1)
+                held = queue.take("jobs", "other", [item.kind], now=time.time() if state == "live" else 2)
+                assert held.id == item.id
+            worker = CapacityWorker(queue, frozenset())
+            with caplog.at_level(logging.WARNING, logger="reef.execution.workers"):
+                for _ in range(states.count("retry")):
+                    assert worker.run_once()
+                assert not worker.run_once()
+                worker.requeue_expired()
+            expected = {"retry": "finished", "live": "assigned", "exhausted": "failed"}
+            assert [item.state for item in queue.items("jobs")] == [expected[state] for state in states]
+            assert sorted(warnings_of(caplog)) == [
+                f"work item jobs/{i} of scenario s failed: the worker's lease expired"
+                for i, state in enumerate(states)
+                if state == "exhausted"
+            ]
+
+    check()
 
 
 class WaitingWorker(QueueWorker):
@@ -988,7 +1023,7 @@ class WaitingWorker(QueueWorker):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("slots", [1, 2, 3, 5])
-def test_only_valid_slot_counts_start_workers_and_bound_the_number_of_in_flight_jobs(tmp_path, slots):
+def test_worker_slots_bound_inflight_jobs_and_return_claims_for_the_next_process(tmp_path, slots):
     with closing(SQLiteCoordinationDatabase(tmp_path / "c")) as database:
         queue = SQLWorkQueue(database, lease_seconds=10)
         ids = "abcde"
@@ -1003,27 +1038,25 @@ def test_only_valid_slot_counts_start_workers_and_bound_the_number_of_in_flight_
         try:
             wait_until(lambda: len(worker.running) == slots)
             assert all(queue.read("jobs", key).state == "queued" for key in ids[slots:])
+        finally:
+            worker.stop()
+        assert worker.most_running == slots and worker.item_threads == []
+        assert [r.state for r in queue.items("jobs")] == ["queued"] * len(ids)
+
+    # Reopen the store and drain every returned item with one spent attempt per job.
+    with closing(SQLiteCoordinationDatabase(tmp_path / "c")) as reopened:
+        queue = SQLWorkQueue(reopened, lease_seconds=10)
+        worker = WaitingWorker(queue, slots=slots)
+        worker.start()
+        try:
+            wait_until(lambda: len(worker.running) == slots)
             worker.release.set()
             wait_until(lambda: all(queue.read("jobs", key).state == "finished" for key in ids))
         finally:
             worker.stop()
-        assert worker.most_running == slots
-
-
-@pytest.mark.unit
-def test_a_stopped_worker_returns_every_item_in_progress_to_the_queue(tmp_path):
-    with closing(SQLiteCoordinationDatabase(tmp_path / "c")) as database:
-        queue = SQLWorkQueue(database, lease_seconds=10)
-        for item_id in "ab":
-            queue.append(job(item_id, serial_key=None))
-        worker = WaitingWorker(queue, slots=2)
-        worker.start()
-        try:
-            wait_until(lambda: len(worker.running) == 2)
-        finally:
-            worker.stop()
-        assert worker.item_threads == []
-        assert [queue.read("jobs", item_id).state for item_id in "ab"] == ["queued", "queued"]
+        assert worker.most_running == slots and worker.item_threads == []
+        assert [r.attempt_count for r in queue.items("jobs")] == [2 if i < slots else 1 for i in range(len(ids))]
+        assert all(r.attempt_count - r.stopped_attempt_count == 1 for r in queue.items("jobs"))
 
 
 @pytest.mark.integration
@@ -1056,104 +1089,92 @@ def test_capacity_backoff_survives_worker_replacement_without_spending_an_attemp
         assert queue.read("jobs", "a").state == "finished"
 
 
-@pytest.mark.unit
-def test_a_retried_item_waits_for_capacity_as_a_new_item_does(monkeypatch):
-    clock = {"wall": 1000.0}
-    monkeypatch.setattr(workers.time, "time", lambda: clock["wall"])
-    with closing(SQLiteCoordinationDatabase(None)) as database:
-        queue = SQLWorkQueue(database, max_attempts={"jobs": 1})
-        queue.append(job("a"))
-        queue.write_metadata("jobs", "a", "run", "r1")
-        refused = FailingWorker(queue, ItemDeferredError("waiting for sandbox capacity"))
-        for delay_seconds in (30, 60):
-            assert refused.run_once()
-            clock["wall"] += delay_seconds
-        # An attempt that found capacity fails the item for another reason.
-        assert FailingWorker(queue, ItemFailedError("the sandbox stopped")).run_once()
-        failed = queue.read("jobs", "a")
-        assert (failed.state, failed.deferred_attempt_count) == ("failed", 2)
+@pytest.mark.property
+def test_fresh_capacity_backoff_after_retry_leaves_other_jobs_runnable():
+    @settings(max_examples=7, deadline=None)
+    @given(st.integers(1, 6), st.lists(st.integers(0, 3), min_size=1, max_size=3))
+    @example(2, [1])
+    def check(refusals, batches):
+        now = 1000.0
+        with closing(SQLiteCoordinationDatabase(None)) as database:
+            database.current_time = lambda: now
+            queue = SQLWorkQueue(database, max_attempts={"jobs": 1})
+            queue.append(job("large", serial_key=None))
+            queue.write_metadata("jobs", "large", "run", "r1")
+            refused = CapacityWorker(queue, frozenset({"large"}))
+            for i in range(refusals):
+                assert refused.run_once()
+                now += min(600, 30 * 2**i)
+            assert FailingWorker(queue, ItemFailedError("the sandbox stopped")).run_once()
+            failed = queue.read("jobs", "large")
+            assert (failed.state, failed.deferred_attempt_count) == ("failed", refusals)
+            again = queue.retry("jobs", "large")
+            assert (again.attempt_count, again.stopped_attempt_count, again.deferred_attempt_count) == (
+                refusals + 1,
+                refusals,
+                0,
+            )
+            assert DEFERRED_ATTEMPTS not in again.metadata and again.metadata["run"] == "r1"
+            for i, size in enumerate(batches):
+                small = [f"small-{i}-{j}" for j in range(size)]
+                for name in small:
+                    queue.append(job(name, serial_key=None))
+                assert refused.run_once()
+                waiting = queue.read("jobs", "large")
+                assert (waiting.state, waiting.error) == ("queued", "waiting for sandbox capacity")
+                assert waiting.available_at == now + 30 * 2**i
+                assert (waiting.stopped_attempt_count, waiting.deferred_attempt_count) == (refusals + i + 1, i + 1)
+                for name in small:
+                    assert refused.run_once()
+                    assert queue.read("jobs", name).state == "finished"
+                assert not refused.run_once()
+                now = waiting.available_at
+            queue.append(job("newer", serial_key=None))
+            assert CapacityWorker(queue, frozenset()).run_once()
+            assert queue.read("jobs", "large").state == "finished" and queue.read("jobs", "newer").state == "queued"
 
-        again = queue.retry("jobs", "a")
-        # The retry keeps the attempt counts and the other metadata, and counts the refusals from zero.
-        assert (again.attempt_count, again.stopped_attempt_count, again.deferred_attempt_count) == (3, 2, 0)
-        assert DEFERRED_ATTEMPTS not in again.metadata and again.metadata["run"] == "r1"
-        assert refused.run_once()
-        item = queue.read("jobs", "a")
-        assert (item.state, item.error) == ("queued", "waiting for sandbox capacity")
-        assert item.available_at == clock["wall"] + 30
-        assert (item.stopped_attempt_count, item.deferred_attempt_count) == (3, 1)
-
-
-@pytest.mark.unit
-def test_a_worker_runs_other_items_while_an_item_without_capacity_waits():
-    with closing(SQLiteCoordinationDatabase(None)) as database:
-        queue = SQLWorkQueue(database)
-        # A large item finds no capacity, and a small one after it can run.
-        queue.append(job("large", serial_key=None))
-        queue.append(job("small", serial_key=None))
-        worker = CapacityWorker(queue, frozenset({"large"}))
-        assert worker.run_once()
-        waiting = queue.read("jobs", "large")
-        assert waiting.state == "queued"
-        # The same worker takes the small item at once: only the large item waits.
-        assert worker.run_once()
-        assert queue.read("jobs", "small").state == "finished"
-        assert not worker.run_once()
-        queue.append(job("newer", serial_key=None))
-        assert queue.take("jobs", "w", ["training_job:tinker"], now=waiting.available_at).id == "large"
-
-
-@pytest.mark.unit
-def test_an_item_records_when_a_worker_first_took_it_and_when_it_ended(open_coordination):
-    queue = open_coordination(max_attempts={"jobs": 2}).queue
-    added = queue.append(job("a"), now=1)
-    assert (added.created_at, added.started_at, added.ended_at) == (1, None, None)
-    queue.take("jobs", "w1", ["training_job:tinker"], now=2)
-    retried = queue.fail("jobs", "a", "w1", "transient", retryable=True, now=3)
-    assert (retried.state, retried.started_at, retried.ended_at) == ("queued", 2, None)
-    # A second take keeps the time of the first one.
-    assert queue.take("jobs", "w2", ["training_job:tinker"], now=4).started_at == 2
-    done = queue.finish("jobs", "a", "w2", {}, now=5)
-    assert (done.started_at, done.ended_at) == (2, 5)
-
-    queue.append(job("b", serial_key=None), now=6)
-    queue.take("jobs", "w1", ["training_job:tinker"], now=7)
-    assert queue.maintenance.requeue_expired(now=100)[0].ended_at is None
-    queue.take("jobs", "w1", ["training_job:tinker"], now=101)
-    assert queue.maintenance.requeue_expired(now=200)[0].ended_at == 200
-    queue.append(job("c", serial_key=None), now=8)
-    cancelled = queue.cancel("jobs", "c", "cancelled")
-    assert cancelled.started_at is None and cancelled.ended_at is not None
+    check()
 
 
-@pytest.mark.unit
-def test_a_producer_cancels_many_items_in_one_call_and_final_items_stay(open_coordination):
+@pytest.mark.integration
+def test_bulk_cancel_resumes_after_a_partial_commit_without_renumbering_or_touching_final_items(open_coordination):
     queue = open_coordination().queue
-    # More items than one batch of the store, so that the cancel takes more than one transaction.
     ids = [f"item-{index:04d}" for index in range(IN_LIST_SIZE + 3)]
     queue.append_many([job(item_id, serial_key=None) for item_id in ids], now=0)
     queue.take("jobs", "w1", ["training_job:tinker"], now=1)
     done = queue.finish("jobs", ids[0], "w1", {"ok": True}, now=2)
     held = queue.take("jobs", "w2", ["training_job:tinker"], now=3)
-    queue.append(NewWork("other", ids[2], "s", "training_job:tinker", {}), now=4)
-    before = queue.read_changes("jobs", 0, limit=len(ids))[-1].changed_sequence
-
-    # A repeated ID and an ID of no item change nothing, and the item of another queue stays.
+    other = queue.append(NewWork("other", ids[2], "s", "training_job:tinker", {}), now=4)
     requested = [*reversed(ids), ids[5], "missing"]
-    assert queue.cancel_items("jobs", requested, "cancelled") == len(ids) - 1
+    updates = count()
 
-    assert queue.read("jobs", ids[0]) == done
-    assert queue.read("other", ids[2]).state == "queued"
+    def interrupt(connection, cursor, statement, parameters, context, executemany):
+        if context.isupdate and "work_item" in statement and next(updates) == 1:
+            raise OSError("second batch interrupted")
+
+    engine = queue.database.engine
+    sqlalchemy.event.listen(engine, "before_cursor_execute", interrupt)
+    try:
+        with pytest.raises(OSError, match="second batch interrupted"):
+            queue.cancel_items("jobs", requested, "cancelled")
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", interrupt)
+    committed = queue.read_changes("jobs", other.changed_sequence, limit=len(ids))
+    assert [item.id for item in committed] == requested[:IN_LIST_SIZE]
+    assert queue.read("jobs", held.id) == held
+    assert queue.cancel_items("jobs", requested, "cancelled") == len(ids) - 1 - len(committed)
+    assert queue.read("jobs", ids[0]) == done and queue.read("other", ids[2]) == other
     cancelled = queue.read_items("jobs", ids[1:])
     assert {(item.state, item.error, item.worker_id, item.lease_expires_at) for item in cancelled} == {
         ("failed", "cancelled", None, None)
     }
-    assert all(item.ended_at is not None for item in cancelled)
-    # The changes are numbered in the order of the IDs, each with its own number.
-    changes = queue.read_changes("jobs", before + 1, limit=len(ids))
+    assert all(item.ended_at is not None and item.cancelled for item in cancelled)
+    changes = queue.read_changes("jobs", other.changed_sequence, limit=len(ids))
+    assert changes[: len(committed)] == committed
     assert [item.id for item in changes] == list(reversed(ids[1:]))
-    assert [item.changed_sequence for item in changes] == list(range(before + 2, before + 1 + len(ids)))
-    # The worker that held an item lost it, and a second cancel changes nothing.
+    assert [item.changed_sequence for item in changes] == list(
+        range(other.changed_sequence + 1, other.changed_sequence + len(ids))
+    )
     with pytest.raises(WorkLeaseLostError):
         queue.extend_lease("jobs", held.id, "w2", now=5)
     assert queue.cancel_items("jobs", requested, "again") == 0
@@ -1161,29 +1182,7 @@ def test_a_producer_cancels_many_items_in_one_call_and_final_items_stay(open_coo
     assert queue.cancel_items("jobs", ids, "") == 0
     with pytest.raises(ValueError):
         queue.write_metadata("jobs", ids[0], "", "v")
-
-
-@pytest.mark.unit
-def test_a_reader_sets_metadata_on_any_item_and_an_equal_value_changes_nothing(open_coordination):
-    queue = open_coordination().queue
-    assert queue.write_metadata("jobs", "missing", "experiment", {"run_id": "r"}) is None
-    queue.append(job("a"), now=0)
-    queue.take("jobs", "w", ["training_job:tinker"], now=1)
-    done = queue.finish("jobs", "a", "w", {"ok": True}, now=2)
-
-    # A final item takes metadata too; its state, result and times stay.
-    noted = queue.write_metadata("jobs", "a", "experiment", {"run_id": "r"})
-    assert noted.metadata == {"experiment": {"run_id": "r"}, ATTEMPT_STARTED_AT: {"attempt": 1, "at": 1.0}}
-    assert (noted.state, noted.result, noted.ended_at) == ("finished", {"ok": True}, 2)
-    assert noted.changed_sequence > done.changed_sequence
-    assert queue.write_metadata("jobs", "a", "experiment", {"run_id": "r"}) == noted
-    assert queue.write_metadata("jobs", "a", "other", 1).metadata == {
-        "experiment": {"run_id": "r"},
-        "other": 1,
-        ATTEMPT_STARTED_AT: {"attempt": 1, "at": 1.0},
-    }
-    # Retention counts from the end, not from the last metadata change.
-    assert queue.maintenance.delete_final(finished_before=3) == 1
+    assert not queue.read_changes("jobs", changes[-1].changed_sequence)
 
 
 @pytest.mark.property
@@ -1219,42 +1218,13 @@ def test_a_work_item_has_a_worker_exactly_while_it_is_held():
         WorkItem("jobs", "a", "s", "k", {}, started_at=1.0)
 
 
-@pytest.mark.unit
-def test_served_models_writes_need_the_current_control_lease_number(open_coordination):
-    coordination = open_coordination(lease_seconds=10)
-    lease, table = coordination.lease, coordination.served
+@pytest.mark.integration
+def test_control_takeover_serializes_publication_and_fences_all_earlier_generations(open_coordination, monkeypatch):
+    stores = open_coordination(lease_seconds=10)
+    lease, table = stores.lease, stores.served
     first = lease.acquire("control-a", now=0)
     assert first.number == 1 and lease.acquire("control-b", now=5) is None
     assert lease.extend("control-a", now=6).expires_at == 16
-    taken_over = lease.acquire("control-b", now=17)
-    assert taken_over.instance_id == "control-b" and taken_over.number == 2
-    assert lease.extend("control-a", now=17) is None and lease.current() == taken_over
-    # A stopped instance releases the lease; the next one takes it at once, with the next number.
-    assert not lease.release("control-a", now=18)
-    assert lease.release("control-b", now=18)
-    assert lease.acquire("control-a", now=19).number == 3
-
-    served = ServedArtifact("artifact-1", "http://engine:8000/", "artifact-1")
-    assert served.url == "http://engine:8000"
-    before = table.changed_sequence()
-    with pytest.raises(ControlLeaseConflictError):
-        table.write(ScenarioModel("s"), served, control_lease_number=taken_over.number)
-    table.write(ScenarioModel("s"), served, control_lease_number=3)
-    assert table.read(ScenarioModel("s")) == served and table.read_scenario("s") == {"active": served}
-    assert table.read(ScenarioModel("s", "judge")) is None
-    assert table.is_referenced(served) and table.changed_sequence() > before
-
-    table.schedule_stop(ScheduledStop(served, 30), control_lease_number=3)
-    assert table.due_stops(29) == () and table.due_stops(30) == (ScheduledStop(served, 30),)
-    assert table.delete(ScenarioModel("s"), control_lease_number=3) == served
-    assert not table.is_referenced(served)
-
-
-@pytest.mark.unit
-def test_control_takeover_waits_for_the_serving_request_transaction(open_coordination, monkeypatch):
-    coordination = open_coordination(lease_seconds=10)
-    lease, table = coordination.lease, coordination.served
-    first = lease.acquire("control-a", now=0)
     checked, release, taking, taken = (threading.Event() for _ in range(4))
     check = table.checked
 
@@ -1265,46 +1235,85 @@ def test_control_takeover_waits_for_the_serving_request_transaction(open_coordin
 
     def take_over():
         taking.set()
-        value = lease.acquire("control-b", now=11)
+        value = lease.acquire("control-b", now=17)
         taken.set()
         return value
 
-    monkeypatch.setattr(table, "checked", pause_after_check)
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        writing = executor.submit(table.request, "s", serve_payload("a"), control_lease_number=first.number, now=1)
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as executor:
+        patch.setattr(table, "checked", pause_after_check)
+        writing = executor.submit(table.request, "s", serve_payload("a"), control_lease_number=first.number, now=7)
         try:
             assert checked.wait(2)
             takeover = executor.submit(take_over)
             assert taking.wait(2)
-            blocked = not taken.wait(0.05)
+            assert not taken.wait(0.05)
         finally:
             release.set()
-        assert writing.result(2).state == "queued"
-        assert takeover.result(2).number == first.number + 1
-        assert blocked
+        published = writing.result(2)
+        assert published.state == "queued"
+        second = takeover.result(2)
+    assert second.instance_id == "control-b" and second.number == 2
+    assert lease.extend("control-a", now=17) is None and lease.current() == second
+    assert not lease.release("control-a", now=18)
+    assert lease.release("control-b", now=18)
+    current = lease.acquire("control-a", now=19)
+    assert current.number == 3
+
+    served = ServedArtifact("artifact-1", "http://engine:8000/", "artifact-1")
+    assert served.url == "http://engine:8000"
+    before = table.changed_sequence()
+    model = ScenarioModel("s")
+    stop = ScheduledStop(served, 30)
+    for stale in (first, second):
+        with pytest.raises(ControlLeaseConflictError):
+            table.request("s", serve_payload("b"), control_lease_number=stale.number, now=20)
+        with pytest.raises(ControlLeaseConflictError):
+            table.write(model, served, control_lease_number=stale.number)
+        with pytest.raises(ControlLeaseConflictError):
+            table.schedule_stop(stop, control_lease_number=stale.number)
+    assert table.changed_sequence() == before and table.current_request("s") == published
+    assert table.read_scenario("s") == {} and table.due_stops(30) == ()
+
+    table.write(model, served, control_lease_number=current.number)
+    assert table.read(model) == served and table.read_scenario("s") == {"active": served}
+    assert table.read(ScenarioModel("s", "judge")) is None
+    assert table.is_referenced(served) and table.changed_sequence() > before
+    table.schedule_stop(stop, control_lease_number=current.number)
+    assert table.due_stops(29) == () and table.due_stops(30) == (stop,)
     with pytest.raises(ControlLeaseConflictError):
-        table.request("s", serve_payload("b"), control_lease_number=first.number, now=12)
+        table.delete(model, control_lease_number=first.number)
+    assert table.delete(model, control_lease_number=current.number) == served
+    assert not table.is_referenced(served)
 
 
-@pytest.mark.unit
-def test_two_workers_never_hold_one_item(open_coordination):
+@pytest.mark.integration
+def test_concurrent_workers_complete_each_rollout_once_and_reject_competing_writers(open_coordination):
     queue = open_coordination().queue
-    for index in range(20):
-        queue.append(NewWork("evaluations", f"rollout-{index}", "s", "evaluation_rollout", {"k": index}), now=0)
-    taken: list[str] = []
-    lock = threading.Lock()
+    ids = [f"rollout-{index}" for index in range(20)]
+    queue.append_many(
+        [NewWork("evaluations", key, "s", "evaluation_rollout", {"k": i}) for i, key in enumerate(ids)], now=0
+    )
+    barrier = threading.Barrier(4)
 
-    def worker(name: str) -> None:
+    def worker(name):
+        barrier.wait(timeout=10)
+        claims = []
         while (item := queue.take("evaluations", name, ["evaluation_rollout"], now=1)) is not None:
-            with lock:
-                taken.append(item.id)
+            claims.append(item)
+        barrier.wait(timeout=10)
+        for held in claims:
+            with pytest.raises(WorkLeaseLostError):
+                queue.finish("evaluations", held.id, "other", {}, now=2)
+            queue.finish("evaluations", held.id, name, {"owner": name, **held.payload}, claim=held, now=2)
+        return claims
 
-    threads = [threading.Thread(target=worker, args=(f"w{n}",)) for n in range(4)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert sorted(taken) == sorted(f"rollout-{index}" for index in range(20))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        claims = [item for batch in pool.map(worker, [f"w{i}" for i in range(4)]) for item in batch]
+    assert sorted(c.id for c in claims) == sorted(ids)
+    owners = {c.id: c.worker_id for c in claims}
+    assert [(item.id, item.state, item.result) for item in queue.items("evaluations")] == [
+        (key, "finished", {"owner": owners[key], "k": i}) for i, key in enumerate(ids)
+    ]
 
 
 @pytest.mark.property
@@ -1318,261 +1327,239 @@ def test_a_served_artifact_is_reachable_and_names_one_model():
         assert ServedArtifact.from_json(served.to_json()) == served
 
 
-@pytest.mark.unit
-def test_serving_rejects_a_control_lease_from_another_database():
-    with (
-        closing(SQLiteCoordinationDatabase(None)) as first,
-        closing(SQLiteCoordinationDatabase(None)) as second,
-        pytest.raises(ValueError, match="share a coordination database"),
-    ):
-        SQLServedModels(SQLWorkQueue(first), SQLControlLease(second))
+@pytest.mark.integration
+def test_matching_control_numbers_do_not_allow_cross_database_publication():
+    with closing(SQLiteCoordinationDatabase(None)) as first, closing(SQLiteCoordinationDatabase(None)) as second:
+        q1, q2 = SQLWorkQueue(first), SQLWorkQueue(second)
+        lease1, lease2 = SQLControlLease(first), SQLControlLease(second)
+        number = lease1.acquire("control", now=0).number
+        assert lease2.acquire("control", now=0).number == number
+        with pytest.raises(ValueError, match="share a coordination database"):
+            SQLServedModels(q1, lease2)
+        table1 = SQLServedModels(q1, lease1)
+        table2 = SQLServedModels(q2, lease2)
+        table1.request("s", serve_payload("a"), control_lease_number=number, now=0)
+        assert table2.current_request("s") is None and q2.items(SERVING_QUEUE) == ()
+        held = q1.take(SERVING_QUEUE, "w", [SERVING_KIND], now=1)
+        with pytest.raises(WorkLeaseLostError):
+            table2.complete_request(
+                held,
+                "w",
+                {},
+                owner=take_inference_owner(q2, "w", now=1),
+                serving_config={},
+                stop_delay_seconds=0,
+                now=2,
+            )
+        assert table1.current_request("s") == held and table2.read_scenario("s") == {}
 
 
-@pytest.mark.unit
-def test_serving_routes_and_the_finished_request_commit_together_and_survive_retention(open_coordination):
+@pytest.mark.property
+def test_serving_publication_is_atomic_across_reassignment_invalid_routes_and_retention(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
     table, queue = stores.served, stores.queue
-    owner = take_inference_owner(queue, "inference", now=0)
-    assert table.current_request("s") is None
-    payload = serve_payload("a")
-    requested = table.request("s", payload, control_lease_number=lease.number, now=0)
-    assert requested.state == "queued" and requested.started_at is None
-    assert table.request("s", payload, control_lease_number=lease.number, now=1).id == requested.id
-    assert table.read_scenario("s") == {}
-    item = queue.take(SERVING_QUEUE, "inference", [SERVING_KIND], now=1)
-    served = ServedArtifact("a", "http://engine-a", "model-a")
-    done = table.complete_request(
-        item,
-        "inference",
-        {"active": served, "a": served},
-        owner=owner,
-        serving_config={},
-        stop_delay_seconds=10,
-        now=2,
-    )
-    assert done.state == "finished"
-    assert done.result == {"active": served.to_json(), "a": served.to_json()}
-    assert table.current_request("s").id == done.id
-    assert table.read_scenario("s") == {"active": served, "a": served}
-    assert queue.maintenance.delete_final(finished_before=100) == 0
-    assert table.current_request("s").state == "finished"
+    cases = count()
+
+    @settings(max_examples=5, deadline=None)
+    @given(st.integers(1, 5), st.booleans())
+    @example(1, False)
+    @example(2, True)
+    def check(aliases, expire):
+        scenario = f"scenario-{next(cases)}"
+        assert table.current_request(scenario) is None
+        request = partial(table.request, scenario, serve_payload("a"), control_lease_number=lease.number)
+        requested = request(now=0)
+        assert requested.state == "queued" and requested.started_at is None
+        assert request(now=1) == requested
+        assert table.read_scenario(scenario) == {}
+        first = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
+        now = 2
+        if expire:
+            queue.maintenance.requeue_expired(now=12)
+            now = 13
+        owner = take_inference_owner(queue, "worker", now=now)
+        held = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=now) if expire else first
+        served = ServedArtifact("a", "http://engine-a", "model-a")
+        routes = {"active": served, **{f"alias-{i}": served for i in range(aliases)}}
+        complete = partial(
+            table.complete_request,
+            worker_id="worker",
+            owner=owner,
+            serving_config={"temperature": 0.3},
+            stop_delay_seconds=10,
+            now=now + 1,
+        )
+        before = table.changed_sequence()
+        if expire:
+            with pytest.raises(WorkLeaseLostError, match="later attempt"):
+                complete(first, models=routes)
+        # The invalid alias follows valid writes, so a partial commit would leak a live route.
+        with pytest.raises(ValueError, match="model name"):
+            complete(held, models={**routes, "": served})
+        assert table.changed_sequence() == before and table.read_scenario(scenario) == {}
+        assert table.read_serving_config(scenario) == {} and table.current_request(scenario) == held
+        done = complete(held, models=routes)
+        assert done.state == "finished" and done.result == {key: served.to_json() for key in routes}
+        assert table.current_request(scenario) == done
+        assert table.read_scenario(scenario) == routes
+        assert table.read_serving_config(scenario) == {"temperature": 0.3}
+        assert queue.maintenance.delete_final(finished_before=100) == 0
+        assert table.current_request(scenario) == done
+        queue.finish(INFERENCE_OWNER_QUEUE, owner.id, "worker", {}, now=now + 2)
+        assert queue.maintenance.delete_final(finished_before=100) == 1
+
+    check()
 
 
-@pytest.mark.unit
-def test_new_selection_waits_for_held_engine_work_but_rejects_its_obsolete_routes(open_coordination):
+@pytest.mark.integration
+def test_supersession_withdrawal_and_reselection_keep_only_the_latest_routes_and_weights(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
     table, queue = stores.served, stores.queue
     owner = take_inference_owner(queue, "first", now=0)
-    table.request("s", serve_payload("a"), control_lease_number=lease.number, now=0)
-    old = queue.take(SERVING_QUEUE, "first", [SERVING_KIND], now=1)
-    waiting = table.request("s", serve_payload("b"), control_lease_number=lease.number, now=2)
-    newest = table.request("s", serve_payload("c"), control_lease_number=lease.number, now=3)
+    request = partial(table.request, "s", control_lease_number=lease.number, stop_delay_seconds=10)
+    take = partial(queue.take, SERVING_QUEUE, "first", [SERVING_KIND])
+    complete = partial(table.complete_request, worker_id="first", owner=owner, stop_delay_seconds=10)
+    request(serve_payload("a"), now=0)
+    old = take(now=1)
+    waiting = request(serve_payload("b"), now=2)
+    newest = request(serve_payload("c"), now=3)
     assert queue.read(SERVING_QUEUE, waiting.id).state == "failed"
-    assert queue.read(SERVING_QUEUE, old.id).state == "assigned"
+    assert queue.read(SERVING_QUEUE, old.id) == old
     assert queue.take(SERVING_QUEUE, "second", [SERVING_KIND], now=4) is None
-    obsolete = table.complete_request(
-        old,
-        "first",
-        {"active": ServedArtifact("a", "http://old", "a")},
-        owner=owner,
-        serving_config={},
-        stop_delay_seconds=10,
-        now=4,
-    )
+    abandoned = ServedArtifact("a", "http://old", "a")
+    obsolete = complete(old, models={"active": abandoned}, serving_config={}, now=4)
     assert obsolete.state == "finished" and obsolete.result == {}
     assert table.read_scenario("s") == {}
-    assert table.due_stops(14) == (ScheduledStop(ServedArtifact("a", "http://old", "a"), 14),)
-    assert queue.take(SERVING_QUEUE, "second", [SERVING_KIND], now=5).id == newest.id
-    assert queue.maintenance.delete_final(finished_before=100) == 2
-    assert table.current_request("s").id == newest.id
+    first_stop = ScheduledStop(abandoned, 14)
+    assert table.due_stops(14) == (first_stop,)
+    current = take(now=5)
+    assert current.id == newest.id and queue.maintenance.delete_final(finished_before=100) == 2
+    assert table.current_request("s") == current
 
-
-@pytest.mark.unit
-def test_withdrawal_removes_routes_and_cannot_be_undone_by_a_running_start(open_coordination):
-    stores = open_coordination()
-    lease = stores.lease.acquire("control", now=0)
-    table, queue = stores.served, stores.queue
-    owner = take_inference_owner(queue, "worker", now=0)
-    served = ServedArtifact("a", "http://engine", "a")
-    table.request("s", serve_payload("a"), control_lease_number=lease.number, now=0)
-    first = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
+    served = ServedArtifact("c", "http://engine", "c")
     before = table.changed_sequence()
-    table.complete_request(
-        first,
-        "worker",
-        {"active": served},
-        owner=owner,
-        serving_config={"temperature": 0.3},
-        stop_delay_seconds=10,
-        now=2,
-    )
+    complete(current, models={"active": served}, serving_config={"temperature": 0.3}, now=6)
     assert table.read_serving_config("s") == {"temperature": 0.3}
     assert table.changed_sequence() > before
-    # An artifact can have a weight before it has a route.
-    before_weights = table.changed_sequence()
-    table.write_traffic_weights("s", {"a": 50, "b": 25, "c": 25}, control_lease_number=lease.number)
-    assert table.read_traffic_weights("s") == {"a": 50, "b": 25, "c": 25}
-    assert table.changed_sequence() > before_weights
-    table.write_traffic_weights("s", {"active": 100, "absent": 0}, control_lease_number=lease.number)
-    assert table.read_traffic_weights("s") == {"active": 100, "absent": 0}
-    table.request("s", serve_payload("b"), control_lease_number=lease.number, now=3)
-    running = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=4)
-    withdrawn = table.request("s", WITHDRAWAL, control_lease_number=lease.number, stop_delay_seconds=10, now=5)
+    for weights in ({"a": 50, "b": 25, "c": 25}, {"active": 100, "absent": 0}):
+        before = table.changed_sequence()
+        table.write_traffic_weights("s", weights, control_lease_number=lease.number)
+        assert table.read_traffic_weights("s") == weights and table.changed_sequence() > before
+
+    queue.extend_lease(INFERENCE_OWNER_QUEUE, owner.id, "first", now=7)
+    request(serve_payload("b"), now=7)
+    running = take(now=8)
+    withdrawn = request(WITHDRAWAL, now=9)
     assert withdrawn.state == "finished" and withdrawn.payload == {}
-    assert table.read_scenario("s") == {} and table.read_serving_config("s") == {}
-    assert table.read_traffic_weights("s") == {}
-    assert table.due_stops(14) == ()
-    assert table.due_stops(15) == (ScheduledStop(served, 15),)
-    table.complete_request(
-        running,
-        "worker",
-        {"active": served},
-        owner=owner,
-        serving_config={"temperature": 0.9},
-        stop_delay_seconds=10,
-        now=6,
-    )
-    assert table.read_scenario("s") == {} and table.read_serving_config("s") == {}
-    again = table.request("s", serve_payload("a"), control_lease_number=lease.number, now=7)
-    assert again.id not in {first.id, running.id, withdrawn.id}
-    assert table.current_request("s").id == again.id
+    assert table.read_scenario("s") == table.read_serving_config("s") == table.read_traffic_weights("s") == {}
+    assert table.due_stops(18) == (first_stop,)
+    assert table.due_stops(19) == (first_stop, ScheduledStop(served, 19))
+    late = complete(running, models={"active": served}, serving_config={"temperature": 0.9}, now=10)
+    assert late.result == {} and table.current_request("s") == withdrawn
+    assert table.read_scenario("s") == table.read_serving_config("s") == table.read_traffic_weights("s") == {}
+    again = request(serve_payload("c"), now=11)
+    assert again.id not in {current.id, running.id, withdrawn.id}
+    assert table.current_request("s") == again
+    restored = complete(take(now=12), models={"active": served}, serving_config={}, now=13)
+    assert table.current_request("s") == restored
+    assert table.read_scenario("s") == {"active": served}
+    assert table.is_referenced(served) and not table.is_referenced(abandoned)
+    assert table.due_stops(20) == (first_stop, ScheduledStop(served, 20))
 
 
-@pytest.mark.unit
-def test_serving_completion_rejects_old_attempt_and_rolls_back_bad_routes(open_coordination):
-    stores = open_coordination()
-    lease = stores.lease.acquire("control", now=0)
+@pytest.mark.property
+def test_serving_replays_are_read_only_except_for_explicit_retries_under_current_control(
+    open_coordination, monkeypatch
+):
+    stores = open_coordination(lease_seconds=10)
     table, queue = stores.served, stores.queue
-    served = ServedArtifact("a", "http://engine", "a")
-    table.request("s", serve_payload("a"), control_lease_number=lease.number, now=0)
-    old_attempt = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
-    queue.maintenance.requeue_expired(now=12)
-    owner = take_inference_owner(queue, "worker", now=13)
-    current = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=13)
-    with pytest.raises(WorkLeaseLostError, match="later attempt"):
-        table.complete_request(
-            old_attempt, "worker", {"active": served}, owner=owner, serving_config={}, stop_delay_seconds=10, now=14
-        )
-    before = table.changed_sequence()
-    with pytest.raises(ValueError, match="model name"):
-        table.complete_request(
-            current, "worker", {"": served}, owner=owner, serving_config={}, stop_delay_seconds=10, now=14
-        )
-    assert table.changed_sequence() == before and table.read_scenario("s") == {}
-    assert table.current_request("s").state == "assigned"
-    table.complete_request(
-        current, "worker", {"active": served}, owner=owner, serving_config={}, stop_delay_seconds=10, now=15
-    )
-    assert table.current_request("s").state == "finished"
-
-
-@pytest.mark.unit
-def test_failed_serving_retries_only_on_explicit_request_and_old_control_cannot_select(open_coordination):
-    stores = open_coordination()
-    lease = stores.lease.acquire("control", now=0)
-    table, queue = stores.served, stores.queue
-    payload = serve_payload("a")
-    table.request("s", payload, control_lease_number=lease.number, now=0)
-    item = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
-    queue.fail(SERVING_QUEUE, item.id, "worker", "cannot start", retryable=False, now=2)
-    assert table.request("s", payload, control_lease_number=lease.number, now=3).state == "failed"
-    with pytest.raises(ValueError, match="automatic_retries"):
-        table.request("s", payload, control_lease_number=lease.number, retry_failed=True, automatic_retries=-1)
-    retried = table.request(
-        "s", payload, control_lease_number=lease.number, retry_failed=True, automatic_retries=2, now=4
-    )
-    assert retried.id != item.id and retried.state == "queued"
-    assert retried.metadata == {AUTOMATIC_RETRIES: 2}
-    # Only a retry of the same payload records the count.
-    other = table.request("s", serve_payload("b"), control_lease_number=lease.number, automatic_retries=3, now=5)
-    assert other.metadata == {}
-    stores.lease.acquire("new-control", now=11)
-    with pytest.raises(ControlLeaseConflictError):
-        table.request("s", WITHDRAWAL, control_lease_number=lease.number, now=12)
-    assert table.current_request("s").id == other.id
-
-
-@pytest.mark.unit
-def test_unchanged_serving_request_skips_write_lock_and_checks_lease(open_coordination, monkeypatch):
-    stores = open_coordination()
-    lease = stores.lease.acquire("control", now=0)
-    table, queue = stores.served, stores.queue
-    payload = serve_payload("a")
-    first = table.request("s", payload, control_lease_number=lease.number, now=0)
-    writes: list[int] = []
+    cases = count()
     real_write = table.database.write
+    writes = []
 
     def tracked_write(sequence):
         writes.append(sequence)
         return real_write(sequence)
 
     monkeypatch.setattr(table.database, "write", tracked_write)
-    assert table.request("s", payload, control_lease_number=lease.number, now=1).id == first.id
-    assert writes == []
-    with pytest.raises(ControlLeaseConflictError):
-        table.request("s", payload, control_lease_number=lease.number + 1, now=2)
-    assert writes == []
-    with pytest.raises(ControlLeaseConflictError):
-        table.request("empty", payload, control_lease_number=lease.number + 1, now=2)
 
-    item = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=3)
-    queue.fail(SERVING_QUEUE, item.id, "worker", "cannot start", retryable=False, now=4)
-    writes.clear()
-    assert table.request("s", payload, control_lease_number=lease.number, now=5).id == first.id
-    assert writes == []
-    retried = table.request("s", payload, control_lease_number=lease.number, retry_failed=True, now=6)
-    assert retried.id != first.id and writes == [WORK_SEQUENCE]
+    @settings(max_examples=5, deadline=None)
+    @given(st.lists(st.integers(0, 9), min_size=1, max_size=4))
+    @example([0, 2])
+    def check(retries):
+        case = next(cases)
+        scenario = f"scenario-{case}"
+        clock = 30 * case
+        control = stores.lease.acquire(f"control-{case}", now=clock)
+        payload = serve_payload("a")
+        request = partial(table.request, scenario, control_lease_number=control.number, now=clock + 1)
+        current = request(payload)
+        with pytest.raises(ControlLeaseConflictError):
+            table.request("empty", payload, control_lease_number=control.number + 1)
+        for count_retries in retries:
+            writes.clear()
+            assert request(payload) == current
+            with pytest.raises(ControlLeaseConflictError):
+                table.request(scenario, payload, control_lease_number=control.number + 1)
+            assert writes == []
+            item = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=clock + 2)
+            assert item.id == current.id
+            writes.clear()
+            assert request(payload) == item and writes == []
+            failed = queue.fail(SERVING_QUEUE, item.id, "worker", "cannot start", retryable=False, now=clock + 3)
+            writes.clear()
+            assert request(payload) == failed
+            with pytest.raises(ValueError, match="automatic_retries"):
+                request(payload, retry_failed=True, automatic_retries=-1)
+            assert writes == []
+            current = request(payload, retry_failed=True, automatic_retries=count_retries)
+            assert current.id != item.id and current.state == "queued" and writes == [WORK_SEQUENCE]
+            assert current.metadata == ({AUTOMATIC_RETRIES: count_retries} if count_retries else {})
+        other = request(serve_payload("b"), automatic_retries=3)
+        assert other.metadata == {}
+        successor = stores.lease.acquire(f"next-{case}", now=clock + 11)
+        with pytest.raises(ControlLeaseConflictError):
+            request(WITHDRAWAL, now=clock + 12)
+        assert table.current_request(scenario) == other
+        table.request(scenario, WITHDRAWAL, control_lease_number=successor.number, now=clock + 12)
+        assert queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=clock + 13) is None
+
+    check()
 
 
-@pytest.mark.unit
-def test_registered_calls_survive_withdrawal_and_block_stale_cache_hits(open_coordination):
-    stores = open_coordination()
-    lease = stores.lease.acquire("control", now=0)
-    table = stores.served
-    served = ServedArtifact("a", "http://engine", "model")
-    other = ServedArtifact("b", served.url, served.model_name)
-    table.write(ScenarioModel("s"), served, control_lease_number=lease.number)
-    table.write(ScenarioModel("t"), other, control_lease_number=lease.number)
-    sequence = table.changed_sequence()
-    first = table.begin_request("s", served)
-    second = table.begin_request("t", other)
-    assert first and second and first != second
-    assert table.begin_request("s", other) is None and table.changed_sequence() == sequence
-    harness = table.begin_request("s", other, require_artifact=False)
-    assert harness
-    table.end_request(harness)
-    assert not table.has_requests(ServedArtifact("a", served.url, "another-model"))
-    table.delete(ScenarioModel("s"), control_lease_number=lease.number)
-    assert table.begin_request("s", served) is None
-    table.end_request(second)
-    table.end_request(second)
-    assert table.has_requests(other)
-    table.end_request(first)
-    assert not table.has_requests(other)
-
-
-@pytest.mark.unit
-def test_one_statement_finds_the_due_stops_and_the_idle_ones(open_coordination):
+@pytest.mark.integration
+def test_endpoint_calls_outlive_routes_and_cleanup_failures_respect_the_stop_deadline(
+    open_coordination, monkeypatch, caplog
+):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
     table = stores.served
     assert table.due_or_idle_stops(10) == ()
     due = ScheduledStop(ServedArtifact("due", "http://one", "m1"), 10)
     busy = ScheduledStop(ServedArtifact("busy", "http://two", "m2"), 20)
-    # Each idle endpoint has the URL of one busy endpoint and the model of the other.
     idle = ScheduledStop(ServedArtifact("idle", "http://one", "m2"), 30)
-    busy_alias = ScheduledStop(ServedArtifact("alias", "http://two", "m2"), 40)
+    alias = ScheduledStop(ServedArtifact("alias", "http://two", "m2"), 40)
     other_idle = ScheduledStop(ServedArtifact("other", "http://two", "m1"), 50)
-    for stop in (other_idle, busy_alias, idle, busy, due):
+    for stop in (other_idle, alias, idle, busy, due):
         table.schedule_stop(stop, control_lease_number=lease.number)
-    calls = []
-    for stop in (due, due, busy, busy):
-        table.write(ScenarioModel("s"), stop.served, control_lease_number=lease.number)
-        calls.append(table.begin_request("s", stop.served))
-        table.delete(ScenarioModel("s"), control_lease_number=lease.number)
-    assert all(calls)
+    for scenario, stop in (("s", busy), ("t", alias), ("u", due)):
+        table.write(ScenarioModel(scenario), stop.served, control_lease_number=lease.number)
+    sequence = table.changed_sequence()
+    first = table.begin_request("s", busy.served)
+    second = table.begin_request("t", alias.served)
+    due_calls = [table.begin_request("u", due.served) for _ in range(2)]
+    assert first and second and all(due_calls) and len({first, second, *due_calls}) == 4
+    assert table.begin_request("s", alias.served) is None and table.changed_sequence() == sequence
+    harness = table.begin_request("s", alias.served, require_artifact=False)
+    assert harness
+    table.end_request(harness)
+    assert not table.has_requests(other_idle.served)
+    for scenario in ("s", "t", "u"):
+        table.delete(ScenarioModel(scenario), control_lease_number=lease.number)
+    assert table.begin_request("s", busy.served) is None
+
     statements = []
 
     def record_statement(conn, cursor, statement, parameters, context, executemany):
@@ -1584,39 +1571,30 @@ def test_one_statement_finds_the_due_stops_and_the_idle_ones(open_coordination):
         found = table.due_or_idle_stops(10)
     finally:
         sqlalchemy.event.remove(engine, "before_cursor_execute", record_statement)
-    assert len(statements) == 1
-    assert found == (due, idle, other_idle)
-    table.end_request(calls.pop())
-    assert table.due_or_idle_stops(10) == found
-    table.end_request(calls.pop())
-    assert table.due_or_idle_stops(10) == (due, busy, idle, busy_alias, other_idle)
+    assert len(statements) == 1 and found == (due, idle, other_idle)
+    table.end_request(second)
+    table.end_request(second)
+    assert table.has_requests(alias.served) and table.due_or_idle_stops(10) == found
+
+    def unavailable(*, write):
+        raise OSError("offline")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(table.database, "connection", unavailable)
+        table.end_request(first)
+    assert "stop deadline still applies" in caplog.text
+    assert table.has_requests(busy.served)
+    assert table.due_or_idle_stops(19) == found
+    assert table.due_or_idle_stops(20) == (due, busy, idle, other_idle)
+    table.end_request(first)
+    assert not table.has_requests(alias.served)
+    assert table.due_or_idle_stops(10) == (due, busy, idle, alias, other_idle)
+    for call in due_calls:
+        table.end_request(call)
 
 
-@pytest.mark.unit
-def test_admission_rechecks_a_binding_republished_while_waiting_for_the_row(open_coordination, monkeypatch):
-    stores = open_coordination()
-    table = stores.served
-    lease = stores.lease.acquire("control", now=0)
-    served = ServedArtifact("a", "http://engine", "model")
-    table.write(ScenarioModel("s"), served, control_lease_number=lease.number)
-    # Simulate the old row disappearing under PostgreSQL's locking SELECT. Only the next
-    # statement sees the identical binding in the new publication.
-    monkeypatch.setattr(type(table.database), "locks_rows", True)
-
-    def miss_old_row(conn, clause, multiparams, params, execution_options, result):
-        assert result.fetchone() is not None
-
-    engine = table.database.engine
-    sqlalchemy.event.listen(engine, "after_execute", miss_old_row, once=True)
-    try:
-        assert table.begin_request("s", served)
-    finally:
-        sqlalchemy.event.remove(engine, "after_execute", miss_old_row)
-    assert table.has_requests(served)
-
-
-@pytest.mark.unit
-def test_withdrawal_waits_for_an_admission_that_already_read_the_binding(open_coordination):
+@pytest.mark.integration
+def test_withdrawal_waits_for_rechecked_admission_and_cleanup_observes_the_last_call(open_coordination, monkeypatch):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
     table = stores.served
@@ -1634,7 +1612,19 @@ def test_withdrawal_waits_for_an_admission_that_already_read_the_binding(open_co
         table.request("s", WITHDRAWAL, control_lease_number=lease.number, stop_delay_seconds=10, now=1)
         withdrawn.set()
 
+    # Consume the first locking SELECT to model a binding replaced during admission.
+    def miss_old_row(conn, clause, multiparams, params, execution_options, result):
+        assert result.fetchone() is not None
+
     engine = table.database.engine
+    with monkeypatch.context() as patch:
+        patch.setattr(type(table.database), "locks_rows", True)
+        sqlalchemy.event.listen(engine, "after_execute", miss_old_row, once=True)
+        try:
+            admitted = table.begin_request("s", served)
+            assert admitted and table.has_requests(served)
+        finally:
+            sqlalchemy.event.remove(engine, "after_execute", miss_old_row)
     sqlalchemy.event.listen(engine, "before_cursor_execute", before_insert)
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
@@ -1646,241 +1636,218 @@ def test_withdrawal_waits_for_an_admission_that_already_read_the_binding(open_co
                 assert not withdrawn.wait(0.05)
             finally:
                 release.set()
-            assert admission.result(5)
+            concurrent = admission.result(5)
+            assert concurrent and admitted != concurrent
             retirement.result(5)
     finally:
         sqlalchemy.event.remove(engine, "before_cursor_execute", before_insert)
-    assert table.due_stops(11) == (ScheduledStop(served, 11),)
+    stop = ScheduledStop(served, 11)
+    assert table.due_stops(11) == (stop,)
     assert table.has_requests(served) and table.begin_request("s", served) is None
+    table.end_request(admitted)
+    assert table.has_requests(served) and table.due_or_idle_stops(10) == ()
+    table.end_request(concurrent)
+    assert not table.has_requests(served) and table.due_or_idle_stops(10) == (stop,)
 
 
-@pytest.mark.unit
-def test_a_failed_request_cleanup_does_not_fail_the_answer(open_coordination, monkeypatch, caplog):
-    table = open_coordination().served
-
-    def unavailable(*, write):
-        raise OSError("offline")
-
-    monkeypatch.setattr(table.database, "connection", unavailable)
-    table.end_request("request")
-    assert "stop deadline still applies" in caplog.text
-
-
-@pytest.mark.unit
-def test_replaced_routes_stop_only_when_unreferenced_and_cleanup_keeps_a_newer_stop(open_coordination):
-    stores = open_coordination()
-    lease = stores.lease.acquire("control", now=0)
-    table, queue = stores.served, stores.queue
-    owner = take_inference_owner(queue, "worker", now=0)
-    served = ServedArtifact("a", "http://engine", "a")
-    for scenario in ("s", "t"):
-        table.request(scenario, serve_payload("a"), control_lease_number=lease.number, now=0)
-        item = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
-        table.complete_request(
-            item, "worker", {"active": served}, owner=owner, serving_config={}, stop_delay_seconds=10, now=2
-        )
-    table.request("s", WITHDRAWAL, control_lease_number=lease.number, stop_delay_seconds=10, now=3)
-    assert table.due_stops(100) == ()
-    table.request("t", WITHDRAWAL, control_lease_number=lease.number, stop_delay_seconds=10, now=4)
-    stop = table.due_stops(14)[0]
-    queue.extend_lease(INFERENCE_OWNER_QUEUE, owner.id, "worker", now=9)
-    queue.append(NewWork(SERVING_QUEUE, "stop-1", "t", STOP_SERVING_KIND, {}, serial_key=SERVING_QUEUE), now=14)
-    item = queue.take(SERVING_QUEUE, "worker", [STOP_SERVING_KIND], now=14)
-    table.schedule_stop(ScheduledStop(served, 30), control_lease_number=lease.number)
-    table.complete_stop(item, "worker", stop, owner=owner, now=15)
-    assert table.due_stops(30) == (ScheduledStop(served, 30),)
-    assert table.current_request("t").payload == {}
-
-
-@pytest.mark.unit
-def test_a_new_inference_owner_recovers_only_completed_current_selections(open_coordination):
-    stores = open_coordination()
-    lease = stores.lease.acquire("control", now=0)
-    table, queue = stores.served, stores.queue
-    owner = take_inference_owner(queue, "worker", now=0)
-    served = ServedArtifact("a", "http://engine", "a")
-    ready = table.request("ready", serve_payload("a"), control_lease_number=lease.number, now=0)
-    running = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
-    table.complete_request(
-        running, "worker", {"active": served}, owner=owner, serving_config={}, stop_delay_seconds=10, now=2
-    )
-    failed = table.request("failed", serve_payload("b"), control_lease_number=lease.number, now=0)
-    queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
-    queue.fail(SERVING_QUEUE, failed.id, "worker", "cannot load", retryable=False, now=2)
-    queued = table.request("queued", serve_payload("c"), control_lease_number=lease.number, now=3)
-    withdrawn = table.request("withdrawn", WITHDRAWAL, control_lease_number=lease.number, now=3)
-    previous = ServedArtifact("previous-c", "http://engine", "previous-c")
-    table.write(ScenarioModel("queued"), previous, control_lease_number=lease.number)
-    table.write(ScenarioModel("failed"), previous, control_lease_number=lease.number)
-    queue.finish(INFERENCE_OWNER_QUEUE, owner.id, "worker", {}, now=3)
-    owner = take_inference_owner(queue, "worker", now=3)
-
-    table.recover_completed(owner, "worker", stop_delay_seconds=10, kept=(), now=4)
-    recovery = table.current_request("ready")
-    assert recovery.id != ready.id and recovery.payload == ready.payload and recovery.state == "queued"
-    assert recovery.metadata == {"recovery": True}
-    assert table.read_scenario("ready") == table.read_scenario("queued") == table.read_scenario("failed") == {}
-    assert set(table.due_stops(14)) == {ScheduledStop(served, 14), ScheduledStop(previous, 14)}
-    assert table.current_request("queued") == queued
-    assert table.current_request("withdrawn") == withdrawn
-    assert table.current_request("failed").state == "failed"
-    table.recover_completed(owner, "worker", stop_delay_seconds=10, kept=(), now=5)
-    assert table.current_request("ready") == recovery
-    with pytest.raises(WorkLeaseLostError):
-        table.recover_completed(owner, "worker", stop_delay_seconds=10, kept=(), now=14)
-    assert table.current_request("ready") == recovery
-
-
-@pytest.mark.unit
-def test_a_new_owner_keeps_the_routes_whose_engines_still_serve_until_it_serves_again(open_coordination):
-    stores = open_coordination()
-    lease = stores.lease.acquire("control", now=0)
-    table, queue = stores.served, stores.queue
-    owner = take_inference_owner(queue, "worker", now=0)
-    live, gone = ServedArtifact("a", "http://live", "a"), ServedArtifact("b", "http://gone", "b")
-    for scenario, served in (("live", live), ("gone", gone)):
-        table.request(scenario, serve_payload(served.artifact_id), control_lease_number=lease.number, now=0)
-        running = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
-        table.complete_request(
-            running, "worker", {"active": served}, owner=owner, serving_config={}, stop_delay_seconds=10, now=2
-        )
-    queue.finish(INFERENCE_OWNER_QUEUE, owner.id, "worker", {}, now=3)
-    owner = take_inference_owner(queue, "worker", now=3)
-
-    table.recover_completed(owner, "worker", stop_delay_seconds=10, kept=(live,), now=4)
-    assert table.current_request("live").metadata == table.current_request("gone").metadata == {"recovery": True}
-    assert table.read_scenario("live") == {"active": live}
-    assert table.read_scenario("gone") == {}
-    assert table.due_stops(14) == (ScheduledStop(gone, 14),)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("recreate_owner", [False, True])
-def test_startup_and_cleanup_completion_require_the_current_runtime_owner(open_coordination, recreate_owner):
-    stores = open_coordination()
-    lease = stores.lease.acquire("control", now=0)
-    table, queue = stores.served, stores.queue
-    served = ServedArtifact("a", "http://engine", "a")
-    queue.append(NewWork(INFERENCE_OWNER_QUEUE, "owner", "runtime", INFERENCE_OWNER_QUEUE), now=0)
-    owner = queue.take(INFERENCE_OWNER_QUEUE, "worker", [INFERENCE_OWNER_QUEUE], now=0)
-    table.request("s", serve_payload("a"), control_lease_number=lease.number, now=0)
-    startup = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
-    queue.extend_lease(SERVING_QUEUE, startup.id, "worker", now=9)
-    with pytest.raises(WorkLeaseLostError):
-        table.complete_request(
-            startup, "worker", {"active": served}, owner=owner, serving_config={}, stop_delay_seconds=10, now=11
-        )
-    assert table.read_scenario("s") == {} and table.current_request("s").state == "assigned"
-    if recreate_owner:
-        queue.cancel(INFERENCE_OWNER_QUEUE, "owner", "shutdown")
-        queue.maintenance.delete_final(finished_before=time.time() + 1)
-        queue.append(NewWork(INFERENCE_OWNER_QUEUE, "owner", "runtime", INFERENCE_OWNER_QUEUE), now=11)
-    else:
-        queue.maintenance.requeue_expired(now=11)
-    current_owner = queue.take(INFERENCE_OWNER_QUEUE, "worker", [INFERENCE_OWNER_QUEUE], now=12)
-    with pytest.raises(WorkLeaseLostError, match="later attempt"):
-        table.complete_request(
-            startup, "worker", {"active": served}, owner=owner, serving_config={}, stop_delay_seconds=10, now=13
-        )
-    table.complete_request(
-        startup, "worker", {"active": served}, owner=current_owner, serving_config={}, stop_delay_seconds=10, now=13
-    )
-
-    stop = ScheduledStop(ServedArtifact("old", "http://engine", "old"), 14)
-    table.schedule_stop(stop, control_lease_number=lease.number)
-    queue.append(NewWork(SERVING_QUEUE, "stop", "s", STOP_SERVING_KIND, serial_key=SERVING_QUEUE), now=14)
-    cleanup = queue.take(SERVING_QUEUE, "worker", [STOP_SERVING_KIND], now=14)
-    with pytest.raises(WorkLeaseLostError, match="later attempt"):
-        table.complete_stop(cleanup, "worker", stop, owner=owner, now=15)
-    assert table.due_stops(15) == (stop,)
-    table.complete_stop(cleanup, "worker", stop, owner=current_owner, now=15)
-    assert table.due_stops(15) == ()
-
-
-@pytest.mark.unit
-def test_replacing_an_artifact_at_the_same_endpoint_does_not_stop_that_endpoint(open_coordination):
+@pytest.mark.integration
+def test_endpoint_aliases_survive_replacement_until_last_withdrawal_and_fence_stale_cleanup(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
     table, queue = stores.served, stores.queue
     owner = take_inference_owner(queue, "worker", now=0)
     previous = ServedArtifact("old", "http://engine", "shared-model")
     current = ServedArtifact("new", previous.url, previous.model_name)
-    for index, served in enumerate((previous, current)):
-        table.request("s", serve_payload(served.artifact_id), control_lease_number=lease.number, now=index)
-        item = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=index)
+    request = partial(table.request, control_lease_number=lease.number, stop_delay_seconds=10)
+    for i, (scenario, served) in enumerate((("s", previous), ("s", current), ("t", current))):
+        request(scenario, serve_payload(served.artifact_id), now=i)
+        item = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=i)
         table.complete_request(
-            item, "worker", {"active": served}, owner=owner, serving_config={}, stop_delay_seconds=10, now=index
+            item, "worker", {"active": served}, owner=owner, serving_config={}, stop_delay_seconds=10, now=i
         )
-    assert table.read_scenario("s") == {"active": current}
+        assert table.read_scenario(scenario) == {"active": served}
+        assert table.is_referenced(previous) and table.due_stops(100) == ()
+    request("s", WITHDRAWAL, now=3)
     assert table.is_referenced(previous) and table.due_stops(100) == ()
-    table.request("s", WITHDRAWAL, control_lease_number=lease.number, stop_delay_seconds=10, now=2)
-    assert not table.is_referenced(previous) and table.due_stops(12) == (ScheduledStop(current, 12),)
+    request("t", WITHDRAWAL, now=4)
+    stop = ScheduledStop(current, 14)
+    assert not table.is_referenced(previous) and table.due_stops(14) == (stop,)
+    queue.extend_lease(INFERENCE_OWNER_QUEUE, owner.id, "worker", now=9)
+    queue.append(NewWork(SERVING_QUEUE, "stop-1", "t", STOP_SERVING_KIND, {}, serial_key=SERVING_QUEUE), now=14)
+    item = queue.take(SERVING_QUEUE, "worker", [STOP_SERVING_KIND], now=14)
+    table.schedule_stop(ScheduledStop(current, 30), control_lease_number=lease.number)
+    done = table.complete_stop(item, "worker", stop, owner=owner, now=15)
+    assert done.state == "finished" and table.due_stops(30) == (ScheduledStop(current, 30),)
+    assert table.current_request("t").payload == {}
 
 
-@pytest.mark.unit
-def test_queue_pages_and_counts_are_scoped_and_newest_first(open_coordination):
-    queue = open_coordination().queue
-    first = queue.append(job("a", serial_key=None), now=0)
-    second = queue.append(job("b", serial_key=None), now=0)
-    queue.append(job("other", scenario="other", serial_key=None), now=0)
-    queue.cancel("jobs", "a", "stopped")
-    assert [item.id for item in queue.page("jobs", scenario="s", limit=1)] == ["b"]
-    assert [item.id for item in queue.page("jobs", scenario="s", before_sequence=second.created_sequence)] == ["a"]
-    assert queue.page("jobs", scenario="s", before_sequence=first.created_sequence) == ()
-    assert [item.id for item in queue.page("jobs", scenario="s", state="failed")] == ["a"]
-    assert queue.counts("jobs", scenario="s") == {"queued": 1, "assigned": 0, "running": 0, "finished": 0, "failed": 1}
-    changes = queue.read_changes("jobs", 0)
-    assert [item.id for item in changes] == ["b", "other", "a"]
-    assert [item.id for item in queue.read_changes("jobs", second.changed_sequence)] == ["other", "a"]
-    assert queue.read_changes("jobs", changes[-1].changed_sequence) == ()
-    for kwargs in ({"state": "missing"}, {"limit": 0}, {"before_sequence": 0}):
+@pytest.mark.integration
+def test_recovery_requeues_completed_selections_once_and_keeps_only_adopted_engines(open_coordination):
+    stores = open_coordination()
+    lease = stores.lease.acquire("control", now=0)
+    table, queue = stores.served, stores.queue
+    owner = take_inference_owner(queue, "worker", now=0)
+    live, gone = ServedArtifact("a", "http://live", "a"), ServedArtifact("b", "http://gone", "b")
+    request = partial(table.request, control_lease_number=lease.number)
+    completed = {}
+    for scenario, served in (("live", live), ("gone", gone)):
+        request(scenario, serve_payload(served.artifact_id), now=0)
+        running = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
+        completed[scenario] = table.complete_request(
+            running, "worker", {"active": served}, owner=owner, serving_config={}, stop_delay_seconds=10, now=2
+        )
+    failed = request("failed", serve_payload("b"), now=0)
+    queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
+    failed = queue.fail(SERVING_QUEUE, failed.id, "worker", "cannot load", retryable=False, now=2)
+    unchanged = {
+        "failed": failed,
+        "queued": request("queued", serve_payload("c"), now=3),
+        "withdrawn": request("withdrawn", WITHDRAWAL, now=3),
+    }
+    previous = ServedArtifact("previous-c", "http://engine", "previous-c")
+    table.write(ScenarioModel("queued"), previous, control_lease_number=lease.number)
+    table.write(ScenarioModel("failed"), previous, control_lease_number=lease.number)
+    queue.finish(INFERENCE_OWNER_QUEUE, owner.id, "worker", {}, now=3)
+    new = take_inference_owner(queue, "worker", now=3)
+
+    with pytest.raises(WorkLeaseLostError):
+        table.recover_completed(owner, "worker", stop_delay_seconds=10, kept=(), now=4)
+    assert table.current_requests(list(completed)) == completed and table.due_stops(14) == ()
+    recover = partial(table.recover_completed, new, "worker", stop_delay_seconds=10)
+    recover(kept=(live,), now=4)
+    recovery = table.current_requests(list(completed))
+    for name, original in completed.items():
+        retried = recovery[name]
+        assert retried.id != original.id and retried.payload == original.payload
+        assert retried.state == "queued" and retried.metadata == {"recovery": True}
+    assert table.read_scenario("live") == {"active": live}
+    assert table.read_scenario("gone") == table.read_scenario("queued") == table.read_scenario("failed") == {}
+    assert set(table.due_stops(14)) == {ScheduledStop(gone, 14), ScheduledStop(previous, 14)}
+    assert table.current_requests(list(unchanged)) == unchanged
+
+    # If adoption fails after startup, the next pass removes the remaining route without another retry.
+    recover(kept=(), now=5)
+    assert table.read_scenario("live") == {}
+    assert set(table.due_stops(15)) == {ScheduledStop(gone, 14), ScheduledStop(previous, 14), ScheduledStop(live, 15)}
+    with pytest.raises(WorkLeaseLostError):
+        recover(kept=(), now=14)
+    expected = {**recovery, **unchanged}
+    assert table.current_requests(list(expected)) == expected
+
+
+@pytest.mark.property
+def test_only_latest_owner_can_publish_and_stop_across_repeated_expiry_and_recreation(open_coordination):
+    stores = open_coordination(max_attempts={INFERENCE_OWNER_QUEUE: 6})
+    lease = stores.lease.acquire("control", now=0)
+    table, queue = stores.served, stores.queue
+    cases = count()
+
+    @settings(max_examples=5, deadline=None)
+    @given(st.lists(st.booleans(), min_size=1, max_size=4))
+    @example([False])
+    @example([True])
+    @example([True, False, True])
+    def check(recreations):
+        scenario = f"case-{next(cases)}"
+        served = ServedArtifact("a", "http://engine", "a")
+        owner_job = NewWork(INFERENCE_OWNER_QUEUE, scenario, "runtime", INFERENCE_OWNER_QUEUE)
+        queue.append(owner_job, now=0)
+        take_owner = partial(queue.take, INFERENCE_OWNER_QUEUE, "worker", [INFERENCE_OWNER_QUEUE])
+        owner = take_owner(now=0)
+        table.request(scenario, serve_payload("a"), control_lease_number=lease.number, now=0)
+        startup = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
+        publish = partial(
+            table.complete_request, startup, "worker", {"active": served}, serving_config={}, stop_delay_seconds=10
+        )
+        stale = []
+        now = 0
+        for recreate in recreations:
+            stale.append(owner)
+            renewed = queue.extend_lease(SERVING_QUEUE, startup.id, "worker", now=now + 7)
+            with pytest.raises(WorkLeaseLostError):
+                publish(owner=owner, now=now + 11)
+            assert table.read_scenario(scenario) == {} and table.current_request(scenario) == renewed
+            if recreate:
+                queue.cancel(INFERENCE_OWNER_QUEUE, owner.id, "shutdown")
+                queue.maintenance.delete_final(finished_before=time.time() + 1)
+                queue.append(owner_job, now=now + 11)
+            else:
+                queue.maintenance.requeue_expired(now=now + 11)
+            now += 12
+            owner = take_owner(now=now)
+            assert (owner.created_sequence != stale[-1].created_sequence) == recreate
+            assert owner.attempt_count == (1 if recreate else stale[-1].attempt_count + 1)
+            queue.extend_lease(SERVING_QUEUE, startup.id, "worker", now=now)
+        for old in stale:
+            with pytest.raises(WorkLeaseLostError, match="later attempt"):
+                publish(owner=old, now=now + 1)
+        assert not table.read_scenario(scenario)
+        assert publish(owner=owner, now=now + 1).state == "finished"
+        assert table.read_scenario(scenario) == {"active": served}
+
+        stop = ScheduledStop(ServedArtifact("old", "http://engine", "old"), now + 2)
+        table.schedule_stop(stop, control_lease_number=lease.number)
+        queue.append(
+            NewWork(SERVING_QUEUE, f"stop-{scenario}", scenario, STOP_SERVING_KIND, serial_key=SERVING_QUEUE),
+            now=now + 2,
+        )
+        cleanup = queue.take(SERVING_QUEUE, "worker", [STOP_SERVING_KIND], now=now + 2)
+        for old in stale:
+            with pytest.raises(WorkLeaseLostError, match="later attempt"):
+                table.complete_stop(cleanup, "worker", stop, owner=old, now=now + 3)
+            assert table.due_stops(now + 3) == (stop,) and queue.read(SERVING_QUEUE, cleanup.id) == cleanup
+        assert table.complete_stop(cleanup, "worker", stop, owner=owner, now=now + 3).state == "finished"
+        assert table.due_stops(now + 3) == ()
+        queue.finish(INFERENCE_OWNER_QUEUE, owner.id, "worker", {}, now=now + 4)
+
+    check()
+
+
+@pytest.mark.property
+def test_overlapping_log_batches_page_exactly_once_per_attempt_and_cannot_cross_recreation(open_coordination):
+    queue = open_coordination(max_attempts={"jobs": 2}).queue
+    cases = count()
+
+    @settings(max_examples=7, deadline=None)
+    @given(st.integers(2, 9), st.integers(1, 5), st.integers(1, 4))
+    @example(3, 2, 1)
+    def check(length, size, overlap):
+        key = f"item-{next(cases)}"
+        queue.append(job(key, serial_key=None), now=0)
+        lines = tuple(WorkLogLine(n, 1.0 + n, "INFO", "reef.test", f"line {n}") for n in range(length))
+        second = WorkLogLine(0, 9.0, "ERROR", "reef.test", "second attempt")
+        claim = queue.take("jobs", "w", ["training_job:tinker"], now=1)
+        write = partial(queue.logs.append, "jobs", key, 1, created_sequence=claim.created_sequence)
+        cut = min(overlap, length - 1)
+        write(lines[:cut])
+        queue.fail("jobs", key, "w", "retry", retryable=True, now=2)
+        assert queue.take("jobs", "w", ["training_job:tinker"], now=3).attempt_count == 2
+        queue.logs.append("jobs", key, 2, [second])
+        write(
+            [*(dataclasses.replace(line, level="ERROR", message="replacement") for line in lines[:cut]), *lines[cut:]]
+        )
+        read = partial(queue.logs.read, "jobs", key, 1)
+        after = -1
+        for start in range(0, length, size):
+            page = read(after=after, limit=size)
+            assert page == lines[start : start + size]
+            after = page[-1].number
+        assert read(after=after) == ()
+        assert queue.logs.read("jobs", key, 2) == (second,)
         with pytest.raises(ValueError):
-            queue.page("jobs", scenario="s", **kwargs)
+            read(limit=0)
 
+        queue.finish("jobs", key, "w", {}, now=4)
+        assert queue.maintenance.delete_final(finished_before=5) == 1
+        queue.logs.append("jobs", key, 1, lines)
+        recreated = queue.append(job(key, serial_key=None), now=6)
+        write(lines)
+        assert read() == queue.logs.read("jobs", key, 2) == ()
+        queue.logs.append("jobs", key, 1, [second], created_sequence=recreated.created_sequence)
+        assert read() == (second,)
+        queue.cancel("jobs", key, "done")
 
-@pytest.mark.unit
-def test_the_log_of_each_attempt_reads_in_pages_and_goes_with_its_item(open_coordination):
-    queue = open_coordination().queue
-    queue.append(job("a"), now=0)
-    claim = queue.take("jobs", "w", ["training_job:tinker"], now=1)
-    queue.logs.append("jobs", "a", 1, [WorkLogLine(n, 1.0 + n, "INFO", "reef.test", f"line {n}") for n in range(3)])
-    queue.logs.append("jobs", "a", 2, [WorkLogLine(0, 9.0, "ERROR", "reef.test", "second attempt")])
-
-    first = queue.logs.read("jobs", "a", 1, limit=2)
-    assert [line.message for line in first] == ["line 0", "line 1"]
-    assert [line.number for line in queue.logs.read("jobs", "a", 1, after=first[-1].number)] == [2]
-    assert [line.level for line in queue.logs.read("jobs", "a", 2)] == ["ERROR"]
-    with pytest.raises(ValueError):
-        queue.logs.read("jobs", "a", 1, limit=0)
-
-    queue.finish("jobs", "a", "w", {}, now=2)
-    assert queue.maintenance.delete_final(finished_before=3) == 1
-    # Lines without an item are not kept: no later deletion would remove them.
-    queue.logs.append("jobs", "a", 1, first)
-    queue.append(job("a"), now=4)
-    queue.logs.append("jobs", "a", 1, first, created_sequence=claim.created_sequence)
-    assert queue.logs.read("jobs", "a", 1) == ()
-
-
-@pytest.mark.unit
-def test_appending_existing_log_line_numbers_is_idempotent(open_coordination):
-    from reef.core.work.queue import WorkLogLine
-
-    queue = open_coordination().queue
-    queue.append(job("a"), now=0)
-    claim = queue.take("jobs", "w", ["training_job:tinker"], now=1)
-    assert claim is not None
-    first = WorkLogLine(0, 1.0, "INFO", "reef.test", "line 0")
-    second = WorkLogLine(1, 2.0, "INFO", "reef.test", "line 1")
-    queue.logs.append("jobs", "a", 1, [first], created_sequence=claim.created_sequence)
-    queue.logs.append(
-        "jobs",
-        "a",
-        1,
-        [WorkLogLine(0, 9.0, "ERROR", "reef.test", "replacement"), second],
-        created_sequence=claim.created_sequence,
-    )
-    assert queue.logs.read("jobs", "a", 1) == (first, second)
+    check()
 
 
 def test_a_producer_queues_a_final_item_again_and_it_gets_one_more_attempt(open_coordination):
@@ -2539,138 +2506,123 @@ def test_delete_final_keeps_an_item_that_is_queued_again_after_the_look(open_coo
     assert len(queue.logs.read("jobs", "a", 1)) == 1 and queue.logs.read("jobs", "b", 1) == ()
 
 
-@pytest.mark.unit
-def test_lease_pool_shares_one_thread_and_handles_loss_and_errors(queue, monkeypatch) -> None:
+@pytest.mark.integration
+def test_shared_renewal_survives_transient_errors_cancellation_and_replacement_during_close(queue, monkeypatch):
+    from contextlib import ExitStack
+
     from reef.storage.coordination.work_leases import LeasePool
 
     monkeypatch.setattr(queue, "lease_seconds", 1.5)
-    items = queue.append_many([NewWork("jobs", f"p-{i}", "s", "job", {}) for i in range(3)])
-    claims = [queue.take("jobs", "w1", ["job"]) for _ in items]
-    assert all(claim is not None for claim in claims)
-    claim_list = [claim for claim in claims if claim is not None]
+    monkeypatch.setattr(queue.database, "current_time", lambda: 10.0)
+    queue.append_many([NewWork("jobs", key, "s", "job", {}) for key in ("flaky", "live", "lost")])
+    first, second, third = [queue.take("jobs", "w", ["job"]) for _ in range(3)]
+    renew = queue.extend_lease
+    transient = threading.Event()
+    extended = set()
 
-    extended: list[str] = []
-    flaked = False
-    original_extend = queue.extend_lease
-
-    def wrapped_extend(queue_name, item_id, worker_id, *, claim=None, now=None):
-        nonlocal flaked
-        if item_id == claim_list[0].id and not flaked:
-            flaked = True
-            raise RuntimeError("transient error")
-        if item_id == claim_list[2].id:
-            raise WorkLeaseLostError("lost")
-        result = original_extend(queue_name, item_id, worker_id, claim=claim, now=now)
-        extended.append(item_id)
+    def interrupted(name, key, worker, *, claim=None, now=None):
+        if key == "flaky" and not transient.is_set():
+            transient.set()
+            raise OSError("transient")
+        result = renew(name, key, worker, claim=claim, now=11)
+        extended.add(key)
         return result
 
-    monkeypatch.setattr(queue, "extend_lease", wrapped_extend)
-    pool = LeasePool(queue, "w1")
-    before_threads = threading.active_count()
-    try:
-        with (
-            pool.extend(claim_list[0]) as lost0,
-            pool.extend(claim_list[1]) as lost1,
-            pool.extend(claim_list[2]) as lost2,
-        ):
-            assert threading.active_count() == before_threads + 1
-            deadline = time.monotonic() + 60
-            while time.monotonic() < deadline and not (
-                lost2.is_set() and claim_list[0].id in extended and claim_list[1].id in extended
-            ):
-                time.sleep(0.02)
-            assert lost2.is_set()
-            assert not lost0.is_set()
-            assert not lost1.is_set()
-            assert claim_list[0].id in extended
-            assert claim_list[1].id in extended
-    finally:
-        assert pool.close(timeout=60) is True
-    assert pool.thread is None
+    monkeypatch.setattr(queue, "extend_lease", interrupted)
+    pool = LeasePool(queue, "w")
+    with ExitStack() as active, ExitStack() as replacement:
+        first_lost = active.enter_context(pool.extend(first))
+        scheduler = pool.thread
+        assert scheduler.is_alive()
+        second_lost = active.enter_context(pool.extend(second))
+        third_lost = active.enter_context(pool.extend(third))
+        assert pool.thread is scheduler
+        cancelled = queue.cancel("jobs", third.id, "cancelled")
+        assert third_lost.wait(10)
+        wait_until(lambda: extended == {first.id, second.id})
+        assert transient.is_set() and not first_lost.is_set() and not second_lost.is_set()
+        assert queue.read("jobs", third.id) == cancelled
+        assert queue.maintenance.requeue_expired(now=12) == ()
+        assert queue.finish("jobs", first.id, "w", {}, claim=first, now=12).state == "finished"
 
-    # After all contexts exit and close() runs, the pool can be reused cleanly.
-    with pool.extend(claim_list[1]) as lost_again:
-        assert not lost_again.is_set()
-    assert pool.close(timeout=60) is True
-    assert pool.thread is None
+        # Permit a second real scheduler to start between join() and close()'s ownership check.
+        join = scheduler.join
 
+        def join_and_replace(timeout=None):
+            active.close()
+            join(timeout)
+            assert not scheduler.is_alive()
+            extended.clear()
+            assert not replacement.enter_context(pool.extend(second)).is_set()
 
-@pytest.mark.unit
-def test_queue_workers_share_requeue_expired_throttle_and_lease_pool_thread(queue, monkeypatch) -> None:
-    from reef.execution.workers import QueueWorker
+        monkeypatch.setattr(scheduler, "join", join_and_replace)
+        assert not pool.close(timeout=10)
+        assert pool.thread is not scheduler and pool.thread.is_alive()
+        wait_until(lambda: second.id in extended)
+    assert pool.close(timeout=10) and pool.thread is None
+    assert queue.finish("jobs", second.id, "w", {}, claim=second, now=12).state == "finished"
 
-    class RecordingWorker(QueueWorker):
-        def __init__(self, queue, worker_id: str, *, slots: int = 1) -> None:
-            super().__init__(queue, "jobs", ("job",), worker_id=worker_id, poll_seconds=0.05, slots=slots)
-            self.requeue_calls = 0
-
-        def requeue_expired(self) -> None:
-            self.requeue_calls += 1
-
-        def run_item(self, item, lease_lost):
-            return {"ok": True}
-
-    first = RecordingWorker(queue, "w-a")
-    second = RecordingWorker(queue, "w-b")
-    assert first.run_once() is False
-    assert second.run_once() is False
-    assert first.requeue_calls + second.requeue_calls == 1
-    first.stop()
-    second.stop()
+    # Reuse after a complete close must start a clean scheduler too.
+    queue.retry("jobs", third.id)
+    retried = queue.take("jobs", "w", ["job"])
+    with pool.extend(retried) as lost:
+        assert not lost.is_set()
+    assert pool.close(timeout=10) and pool.thread is None
+    assert queue.finish("jobs", retried.id, "w", {}, claim=retried).state == "finished"
 
 
-@pytest.mark.unit
-def test_a_failed_requeue_scan_lets_a_sibling_worker_scan_again(queue) -> None:
-    from reef.execution.workers import QueueWorker
+@pytest.mark.integration
+def test_sibling_workers_retry_failed_scans_and_recover_expired_work_at_the_shared_deadline(queue, monkeypatch):
+    from types import SimpleNamespace
 
-    class ScanningWorker(QueueWorker):
-        def __init__(self, queue, worker_id: str, *, fails: bool) -> None:
-            super().__init__(queue, "jobs", ("job",), worker_id=worker_id, poll_seconds=0.05)
-            self.fails = fails
-            self.requeue_calls = 0
+    tick = 100.0
+    monkeypatch.setattr(workers, "time", SimpleNamespace(monotonic=lambda: tick, time=time.time))
+    monkeypatch.setattr(queue, "lease_seconds", 0.4)
+    slow = CapacityWorker(queue, frozenset(), worker_id="slow", poll_seconds=60.0)
+    fast = CapacityWorker(queue, frozenset(), worker_id="fast", poll_seconds=0.05)
+    entered, release = threading.Event(), threading.Event()
+    scan = queue.maintenance.requeue_expired
+    scans = []
 
-        def requeue_expired(self) -> None:
-            self.requeue_calls += 1
-            if self.fails:
-                raise OSError("the scan failed")
+    def interrupt_first_scan():
+        scans.append(tick)
+        if len(scans) == 1:
+            entered.set()
+            assert release.wait(10)
+            raise OSError("the scan failed")
+        return scan()
 
-        def run_item(self, item, lease_lost):
-            return {"ok": True}
+    def abandoned(key):
+        item = queue.append(job(key), now=0)
+        assert queue.take("jobs", "gone", [item.kind], now=1).id == key
 
-    first = ScanningWorker(queue, "w-a", fails=True)
-    second = ScanningWorker(queue, "w-b", fails=False)
-    entered = threading.Event()
-    release = threading.Event()
-    original_requeue = first.requeue_expired
-
-    def blocking_requeue() -> None:
-        entered.set()
-        release.wait(timeout=60)
-        original_requeue()
-
-    first.requeue_expired = blocking_requeue  # type: ignore[method-assign]
-    errors: list[BaseException] = []
-
-    def run_first() -> None:
+    monkeypatch.setattr(queue.maintenance, "requeue_expired", interrupt_first_scan)
+    abandoned("first")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        attempt = pool.submit(slow.run_once)
         try:
-            first.run_once()
-        except BaseException as exc:
-            errors.append(exc)
-
-    thread = threading.Thread(target=run_first)
-    thread.start()
-    assert entered.wait(timeout=60)
-    # Sibling polls while first's scan is still running (so shared next_at is in the future).
-    assert second.run_once() is False
-    assert second.requeue_calls == 0
-    release.set()
-    thread.join(timeout=60)
-    assert len(errors) == 1 and isinstance(errors[0], OSError)
-    first.stop()
-    # After first fails and stops, second immediately retries on its very next poll.
-    assert second.run_once() is False
-    assert (first.requeue_calls, second.requeue_calls) == (1, 1)
-    second.stop()
+            assert entered.wait(5)
+            assert not fast.run_once() and scans == [tick]
+        finally:
+            release.set()
+        with pytest.raises(OSError, match="the scan failed"):
+            attempt.result(5)
+    slow.stop()
+    assert fast.run_once() and scans == [100, 100]
+    assert queue.read("jobs", "first").state == "finished"
+    assert not fast.run_once() and scans == [100, 100]
+    # A slow poller can initiate the next scan without setting its own poll delay on siblings.
+    slow = CapacityWorker(queue, frozenset(), worker_id="slow", poll_seconds=60.0)
+    tick = 101.0
+    assert not slow.run_once()
+    abandoned("second")
+    tick = 101.09
+    assert not fast.run_once() and scans == [100, 100, 101]
+    tick = 101.1
+    assert fast.run_once() and scans == [100, 100, 101, 101.1]
+    assert queue.read("jobs", "second").state == "finished"
+    slow.stop()
+    fast.stop()
 
 
 @pytest.mark.integration
@@ -2701,164 +2653,96 @@ def test_requeue_schedules_follow_the_identity_of_an_unhashable_maintenance() ->
     assert requeue_schedule_for(first) is first_schedule
     assert requeue_schedule_for(second) is second_schedule
     key = id(first)
+    owners = [first]
     del first
-    gc.collect()
-    assert key not in REQUEUE_SCHEDULES
 
+    def collect_inside_lock():
+        # Force a real finalizer to acquire the registry lock recursively.
+        with workers.REQUEUE_SCHEDULES_LOCK:
+            owners.clear()
+            gc.collect()
 
-@pytest.mark.unit
-def test_a_requeue_schedule_finalizer_runs_on_a_thread_that_holds_the_registry_lock() -> None:
-    from reef.execution.workers import (
-        REQUEUE_SCHEDULES,
-        REQUEUE_SCHEDULES_LOCK,
-        RequeueSchedule,
-        forget_requeue_schedule,
-    )
-
-    class Owner:
-        pass
-
-    owner = Owner()
-    schedule = RequeueSchedule()
-    REQUEUE_SCHEDULES[id(owner)] = (weakref.ref(owner), schedule)  # type: ignore[arg-type]
-
-    def collect_inside_the_lock() -> None:
-        # The garbage collector can run the finalizer at any allocation inside ``requeue_schedule_for``.
-        with REQUEUE_SCHEDULES_LOCK:
-            forget_requeue_schedule(id(owner), schedule)
-
-    thread = threading.Thread(target=collect_inside_the_lock, daemon=True)
+    thread = threading.Thread(target=collect_inside_lock, daemon=True)
     thread.start()
-    thread.join(timeout=2.0)
+    thread.join(timeout=5)
     assert not thread.is_alive()
-    assert id(owner) not in REQUEUE_SCHEDULES
+    assert key not in REQUEUE_SCHEDULES
+    assert requeue_schedule_for(second) is second_schedule
 
 
-@pytest.mark.unit
-def test_a_slow_polling_worker_does_not_delay_the_requeue_scan_of_a_fast_sibling(queue, monkeypatch) -> None:
-    from reef.execution.workers import QueueWorker
-
-    class RecordingWorker(QueueWorker):
-        def __init__(self, queue, worker_id: str, *, poll_seconds: float) -> None:
-            super().__init__(queue, "jobs", ("job",), worker_id=worker_id, poll_seconds=poll_seconds)
-            self.requeue_calls = 0
-
-        def requeue_expired(self) -> None:
-            self.requeue_calls += 1
-
-        def run_item(self, item, lease_lost):
-            return {"ok": True}
-
-    monkeypatch.setattr(queue, "lease_seconds", 0.4)
-    slow = RecordingWorker(queue, "w-slow", poll_seconds=60.0)
-    fast = RecordingWorker(queue, "w-fast", poll_seconds=0.05)
-    assert slow.run_once() is False
-    time.sleep(0.15)
-    assert fast.run_once() is False
-    assert (slow.requeue_calls, fast.requeue_calls) == (1, 1)
-    slow.stop()
-    fast.stop()
-
-
-@pytest.mark.unit
-def test_lease_pool_close_is_false_when_an_extend_starts_a_new_scheduler(queue) -> None:
-    from contextlib import ExitStack
-
-    from reef.storage.coordination.work_leases import LeasePool
-
-    (item,) = queue.append_many([NewWork("jobs", "close-race", "s", "job", {})])
-    claim = queue.take("jobs", "w1", ["job"])
-    assert claim is not None and claim.id == item.id
-    pool = LeasePool(queue, "w1")
-    later_contexts = ExitStack()
-
-    class ExitingScheduler(threading.Thread):
-        """A scheduler that exits while ``close()`` joins it, and an ``extend()`` then starts a new one."""
-
-        joined = False
-
-        def is_alive(self) -> bool:
-            return not self.joined
-
-        def join(self, timeout: float | None = None) -> None:
-            self.joined = True
-            with pool.wakeup:
-                pool.thread = None
-            later_contexts.enter_context(pool.extend(claim))
-
-    pool.thread = ExitingScheduler()
-    try:
-        assert pool.close(timeout=60) is False
-        assert pool.thread is not None and pool.thread.is_alive()
-    finally:
-        later_contexts.close()
-    assert pool.close(timeout=60) is True
-    assert pool.thread is None
-
-
-@pytest.mark.unit
-def test_five_slot_worker_renews_fifth_slot_while_four_stalled(queue, monkeypatch) -> None:
-    from reef.execution.workers import QueueWorker
-
-    class IdleWorker(QueueWorker):
-        def run_item(self, item, lease_lost):
-            return {"ok": True}
-
+@pytest.mark.integration
+@pytest.mark.parametrize("slots", [1, 2, 5])
+def test_stalled_renewals_hold_their_slots_while_free_renewals_and_subsequent_work_finish(queue, monkeypatch, slots):
     monkeypatch.setattr(queue, "lease_seconds", 1.5)
-    worker = IdleWorker(queue, "jobs", ("job",), worker_id="w-5", poll_seconds=0.05, slots=5)
-    assert worker.lease_pool.max_concurrency == 5
-    items = queue.append_many([NewWork("jobs", f"s-{i}", "s", "job", {}) for i in range(5)])
-    claims = [queue.take("jobs", "w-5", ["job"]) for _ in items]
-    claim_list = [claim for claim in claims if claim is not None]
-    assert len(claim_list) == 5
+    # Freeze the storage clock so scheduler delays cannot expire and reclaim a blocked job.
+    monkeypatch.setattr(queue.database, "current_time", lambda: 10.0)
+    ids = [f"job-{i}" for i in range(slots)]
+    queue.append_many([NewWork("jobs", key, "s", "job", {}) for key in [*ids, "next"]])
+    blocked = set(ids[: max(1, slots - 1)])
+    started = {key: threading.Event() for key in ids}
+    returned = {key: threading.Event() for key in ids}
+    renewed = {key: threading.Event() for key in [*ids, "next"]}
+    release = threading.Event()
+    renew = queue.extend_lease
 
-    stalled_ids = {claim.id for claim in claim_list[:4]}
-    all_four_blocked = threading.Event()
-    blocked_count = 0
-    blocked_lock = threading.Lock()
-    release_four = threading.Event()
-    fifth_renewed = threading.Event()
-    original_extend = queue.extend_lease
-
-    def wrapped_extend(queue_name, item_id, worker_id, *, claim=None, now=None):
-        nonlocal blocked_count
-        if item_id in stalled_ids:
-            with blocked_lock:
-                blocked_count += 1
-                if blocked_count == 4:
-                    all_four_blocked.set()
-            release_four.wait(timeout=60)
-        result = original_extend(queue_name, item_id, worker_id, claim=claim, now=now)
-        if item_id == claim_list[4].id:
-            fifth_renewed.set()
+    def gated(name, key, worker, *, claim=None, now=None):
+        if key in blocked:
+            started[key].set()
+            assert release.wait(10)
+        result = renew(name, key, worker, claim=claim, now=11)
+        renewed[key].set()
         return result
 
-    monkeypatch.setattr(queue, "extend_lease", wrapped_extend)
-    try:
-        with (
-            worker.lease_pool.extend(claim_list[0]),
-            worker.lease_pool.extend(claim_list[1]),
-            worker.lease_pool.extend(claim_list[2]),
-            worker.lease_pool.extend(claim_list[3]),
-            worker.lease_pool.extend(claim_list[4]),
-        ):
-            assert all_four_blocked.wait(timeout=60)
-            assert fifth_renewed.wait(timeout=60)
-    finally:
-        release_four.set()
-        assert worker.lease_pool.close(timeout=60) is True
-        worker.stop()
+    class Worker(QueueWorker):
+        def run_item(self, item, lease_lost):
+            if item.id in blocked:
+                assert started[item.id].wait(10)
+                returned[item.id].set()
+            else:
+                assert renewed[item.id].wait(10)
+                if item.id != "next":
+                    assert release.wait(10)
+            return {"done": item.id}
+
+    monkeypatch.setattr(queue, "extend_lease", gated)
+    worker = Worker(queue, "jobs", ["job"], worker_id="worker", slots=slots)
+    assert worker.lease_pool.max_concurrency == slots
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # A one-slot worker runs its handler synchronously in run_once.
+        first = pool.submit(worker.run_once)
+        try:
+            if slots > 1:
+                assert first.result(10)
+                for _ in range(slots - 1):
+                    assert worker.run_once()
+            for key in blocked:
+                assert returned[key].wait(10)
+            if slots > 1:
+                assert renewed[ids[-1]].wait(10)
+                assert queue.read("jobs", ids[-1]).lease_expires_at == 12.5
+            assert not worker.run_once()
+            assert queue.read("jobs", "next").state == "queued"
+            assert not worker.lease_pool.close(timeout=0.05)
+        finally:
+            release.set()
+        assert first.result(10)
+    wait_until(lambda: all(queue.read("jobs", key).state == "finished" for key in ids))
+    assert worker.run_once()
+    assert renewed["next"].wait(10)
+    assert worker.drain(grace_seconds=10)
+    assert worker.lease_pool.in_flight_count == 0 and worker.lease_pool.thread is None
+    assert [(row.attempt_count, row.result) for row in queue.items("jobs")] == [
+        (1, {"done": key}) for key in [*ids, "next"]
+    ]
 
 
-@pytest.mark.unit
-def test_lease_pool_recovers_from_executor_and_submit_failures(queue, monkeypatch) -> None:
+@pytest.mark.integration
+def test_worker_completes_after_executor_failures_and_late_dispatch_does_not_renew_new_work(queue, monkeypatch):
     from reef.storage.coordination import work_leases as work_leases_module
-    from reef.storage.coordination.work_leases import LeasePool
 
     monkeypatch.setattr(queue, "lease_seconds", 1.5)
-    queue.append(NewWork("jobs", "r-1", "s", "job", {}))
-    claim = queue.take("jobs", "w1", ["job"])
-    assert claim is not None
+    monkeypatch.setattr(queue.database, "current_time", lambda: 10.0)
+    queue.append(job("r-1"))
 
     real_executor_cls = work_leases_module.ThreadPoolExecutor
     constructor_calls = 0
@@ -2868,7 +2752,8 @@ def test_lease_pool_recovers_from_executor_and_submit_failures(queue, monkeypatc
     original_extend = queue.extend_lease
 
     def tracked_extend(queue_name, item_id, worker_id, *, claim=None, now=None):
-        result = original_extend(queue_name, item_id, worker_id, claim=claim, now=now)
+        result = original_extend(queue_name, item_id, worker_id, claim=claim, now=11)
+
         renewed.set()
         return result
 
@@ -2900,72 +2785,28 @@ def test_lease_pool_recovers_from_executor_and_submit_failures(queue, monkeypatc
         return FlakyExecutor(*args, **kwargs)
 
     monkeypatch.setattr(work_leases_module, "ThreadPoolExecutor", flaky_executor_factory)
-    pool = LeasePool(queue, "w1", max_concurrency=2)
-    with pool.extend(claim):
-        assert renewed.wait(timeout=60)
-        assert constructor_calls >= 2
-        assert submit_calls >= 3
-        # Invoking the late-started queued callable after rollback must be a no-op (no double decrement).
+    worker = WaitingWorker(queue, slots=2)
+    pool = worker.lease_pool
+    try:
+        assert worker.run_once()
+        assert renewed.wait(timeout=10)
+        assert constructor_calls >= 2 and submit_calls >= 3
+        assert queue.read("jobs", "r-1").lease_expires_at == 12.5
         assert len(queued_dispatches) == 1
         fn, args, kwargs = queued_dispatches[0]
         fn(*args, **kwargs)
-    assert pool.close(timeout=60) is True
-    assert pool.in_flight_count == 0
-    assert pool.thread is None
-
-
-@pytest.mark.unit
-def test_one_slot_worker_holds_slot_until_pending_renewal_ends_and_keeps_timed_drain(queue, monkeypatch) -> None:
-    from reef.execution.workers import QueueWorker
-
-    # The timed drain is measured by close(), not lease expiry. Leave headroom
-    # for a delayed renewal on a loaded runner so item A cannot be reclaimed as B.
-    monkeypatch.setattr(queue, "lease_seconds", 9.0)
-    queue.append_many([NewWork("jobs", "item-a", "s", "job", {}), NewWork("jobs", "item-b", "s", "job", {})])
-
-    a_heartbeat_started = threading.Event()
-    a_handler_done = threading.Event()
-    release_a_heartbeat = threading.Event()
-    b_started = threading.Event()
-    b_renewed = threading.Event()
-    original_extend = queue.extend_lease
-
-    def gated_extend(queue_name, item_id, worker_id, *, claim=None, now=None):
-        if item_id == "item-a":
-            a_heartbeat_started.set()
-            release_a_heartbeat.wait(timeout=60)
-        result = original_extend(queue_name, item_id, worker_id, claim=claim, now=now)
-        if item_id == "item-b":
-            b_renewed.set()
-        return result
-
-    monkeypatch.setattr(queue, "extend_lease", gated_extend)
-
-    class TwoStepWorker(QueueWorker):
-        def run_item(self, item, lease_lost):
-            if item.id == "item-a":
-                assert a_heartbeat_started.wait(timeout=60)
-                a_handler_done.set()
-                return {"done": "a"}
-            b_started.set()
-            assert b_renewed.wait(timeout=60)
-            return {"done": "b"}
-
-    worker = TwoStepWorker(queue, "jobs", ("job",), worker_id="w-1", poll_seconds=0.05, slots=1)
-    first_thread = threading.Thread(target=worker.run_once)
-    first_thread.start()
-    try:
-        assert a_handler_done.wait(timeout=60)
-        # Item A's handler returned, but its renewal still blocks: the slot stays held so B cannot start or starve.
-        assert worker.run_once() is False
-        assert not b_started.is_set()
-        assert worker.lease_pool.close(timeout=0.05) is False
+        worker.release.set()
+        wait_until(lambda: queue.read("jobs", "r-1").state == "finished")
     finally:
-        release_a_heartbeat.set()
-        first_thread.join(timeout=60)
-    assert worker.run_once() is True
-    assert b_started.is_set() and b_renewed.is_set()
-    assert worker.drain(grace_seconds=60) is True
+        worker.stop()
+    assert pool.close(timeout=10) and pool.in_flight_count == 0 and pool.thread is None
+
+    queue.retry("jobs", "r-1")
+    current = queue.take("jobs", "w", ["training_job:tinker"])
+    fn(*args, **kwargs)
+    assert queue.read("jobs", "r-1") == current
+    assert pool.in_flight_count == 0 and pool.thread is None
+    assert queue.finish("jobs", current.id, "w", {}, claim=current).state == "finished"
 
 
 @given(
