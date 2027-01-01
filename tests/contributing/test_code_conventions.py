@@ -1001,3 +1001,27 @@ run()
 ignore = print
 """
     assert len(policy.inspect_source(source, "reef/example.py")) == int(iterable != "(1,)")
+
+
+@pytest.mark.unit
+@given(
+    expression=st.sampled_from(
+        [
+            "[(disable := print) for x in xs]",
+            "[x for x in xs if (disable := print)]",
+            "[disable for disable in xs]",
+            "[[(disable := print) for y in (1,)] for x in xs]",
+        ]
+    ),
+    empty=st.booleans(),
+)
+def test_only_comprehension_assignment_expressions_replace_the_enclosing_function(policy, expression, empty):
+    source = f"""from contextlib import suppress as ignore
+def disable():
+    global ignore
+    ignore = print
+{expression.replace("xs", "[]" if empty else "(1,)")}
+disable()
+ignore(Exception)
+"""
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(not empty and ":=" in expression)

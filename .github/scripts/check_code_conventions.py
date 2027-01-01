@@ -587,7 +587,15 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 outer = enclosing(names)
                 body = outer | {f"@outer:{key}" for key in outer}
                 body.update(f"@fallback:{part.id}" for part in ast.walk(node) if isinstance(part, ast.Name))
-                class_globals.append(set())
+                # Assignment expressions bind outside all nested comprehension
+                # scopes. Iteration targets remain private to the comprehension.
+                class_globals.append(
+                    {
+                        part.target.id
+                        for part in ast.walk(node)
+                        if isinstance(part, ast.NamedExpr) and isinstance(part.target, ast.Name)
+                    }
+                )
                 skipped: set[str] = set()
                 for index, generator in enumerate(node.generators):
                     iterable = generator.iter
