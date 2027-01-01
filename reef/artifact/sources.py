@@ -26,7 +26,13 @@ from typing import Any, Self, cast
 from urllib.parse import unquote
 
 from huggingface_hub import HfApi
-from huggingface_hub.errors import HTTPError, RepositoryNotFoundError, RevisionNotFoundError
+from huggingface_hub.errors import (
+    HTTPError,
+    LocalEntryNotFoundError,
+    RemoteEntryNotFoundError,
+    RepositoryNotFoundError,
+    RevisionNotFoundError,
+)
 
 from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.composite import link_or_copy
@@ -502,6 +508,22 @@ class HuggingFaceRevisionFiles(SourceFiles):
         # bytes that were imported.
         DirectorySource(snapshot.local_path, source_version=self.version, link=True).copy_into(directory)
 
+    def stage_files(self, directory: Path, paths: Sequence[str]) -> dict[str, str]:
+        """Copy just the chosen files of this commit, verifying any known LFS digests."""
+        staged = DirectoryFiles(directory)
+        digests: dict[str, str] = {}
+        for path in paths:
+            relative = PurePosixPath(path)
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ValueError("a Hub file path must stay inside the staging directory")
+            target = directory / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.download(path), target)
+            digests[path] = staged.sha256(path)
+            if path in self.lfs_sha256 and self.lfs_sha256[path] != digests[path]:
+                raise SourceChangedError("Hub file differs from the listed content")
+        return digests
+
     def download(self, path: str) -> Path:
         """The cached copy of the file at ``path``; ``FileNotFoundError`` unless ``path`` is one of ``paths()``."""
         if path not in self.listed:
@@ -510,6 +532,11 @@ class HuggingFaceRevisionFiles(SourceFiles):
             # Without dry_run, the download gives the cached file's path.
             return Path(cast(str, self.api.hf_hub_download(self.revision.repo, path, revision=self.revision.commit)))
         except (HTTPError, OSError) as exc:
+            # The Hub also uses a FileNotFoundError subclass for an offline cache miss.
+            if isinstance(exc, (RemoteEntryNotFoundError, FileNotFoundError)) and not isinstance(
+                exc, LocalEntryNotFoundError
+            ):
+                raise FileNotFoundError(f"{self.revision.uri} no longer holds {path}") from exc
             raise ArtifactSourceError(f"failed to read {path} of {self.revision.uri}: {exc}") from exc
 
 

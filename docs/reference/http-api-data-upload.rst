@@ -499,8 +499,9 @@ batch limits and ordered root file names and bytes, including compressed bytes. 
 seen during listing. A Hub retry requests the original commit, even if a branch has moved. Other sources must
 reproduce the selected files. An import does not wait for control to sync.
 
-Keep the original files available through all retries. The worker removes its private copy after each attempt,
-and the snapshot remains with the queue item through its retention period. A missing or different selection
+Keep the original files available through all retries. The worker removes its private copy when an attempt
+returns or raises an error. After an abrupt process exit, an operator may need to remove abandoned copies.
+The snapshot remains with the queue item through its retention period. A missing or different selection
 fails with ``SourceChangedError`` before further writes. A temporary read error can retry. An older import
 already attempted without a snapshot or selection marker also fails closed, since progress can lag a committed
 batch. Reconcile previously stored items before submitting a new transfer. Drain older workers before upgrading

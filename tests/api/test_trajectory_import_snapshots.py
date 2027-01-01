@@ -5,11 +5,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import httpx
 import pytest
+from huggingface_hub.errors import LocalEntryNotFoundError, RemoteEntryNotFoundError
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from tests.support.hugging_face_hub import COMMIT, MemoryHub
 from tests.support.trajectory_uploads import trajectory_lines
 
+from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.sources import ArtifactSources, SourceChangedError
 from reef.control.data_access import DataAccess
 from reef.control.operations import data_transfer
@@ -100,3 +104,43 @@ def test_an_unmarked_legacy_retry_cannot_select_current_files(tmp_path, reported
         with pytest.raises(SourceChangedError, match="earlier attempt"):
             DataImport(DataAccess(None, queue, None), ArtifactSources.from_setting(())).run(retry)
         assert IMPORT_SNAPSHOT not in queue.read(DATA_QUEUE, retry.id).metadata
+
+
+@pytest.mark.parametrize("failure", ["missing", "remote", "offline", "transport"])
+def test_hub_retry_distinguishes_a_missing_selection_from_unavailable_storage(tmp_path, monkeypatch, failure):
+    hub = MemoryHub(tmp_path, "org/data", {"a.jsonl": trajectory_lines("a"), "other.bin": b"ignored"})
+    monkeypatch.setattr("reef.artifact.sources.HfApi", lambda: hub)
+    with (
+        closing(SQLiteCoordinationDatabase(None)) as db,
+        closing(SQLiteDataStore(None, LocalTaskFileStore())) as store,
+    ):
+        queue = SQLWorkQueue(db)
+        job = DataImport(DataAccess(store, queue, None), ArtifactSources.from_setting(()))
+        payload = {"owner": "acme", "uri": "hf://org/data@main", "metadata": {"kind": "trajectory"}}
+        queue.append(NewWork(DATA_QUEUE, "transfer", "acme", DATA_IMPORT_KIND, payload))
+        claim = queue.take(DATA_QUEUE, "worker", [DATA_IMPORT_KIND])
+        with patch.object(queue, "append_progress", side_effect=InterruptedError), pytest.raises(InterruptedError):
+            job.run(claim)
+        assert hub.downloads == ["a.jsonl"]
+        queue.give_back(DATA_QUEUE, claim.id, "worker")
+        retry = queue.take(DATA_QUEUE, "worker", [DATA_IMPORT_KIND])
+        assert retry.metadata[IMPORT_SNAPSHOT]["commit"] == COMMIT
+
+        def unavailable(repo_id, filename, *, revision):
+            assert (repo_id, filename, revision) == ("org/data", "a.jsonl", COMMIT)
+            if failure == "remote":
+                response = httpx.Response(404, request=httpx.Request("GET", "https://huggingface.co"))
+                raise RemoteEntryNotFoundError("missing", response=response)
+            if failure == "missing":
+                raise FileNotFoundError
+            if failure == "offline":
+                raise LocalEntryNotFoundError("not cached")
+            raise TimeoutError
+
+        monkeypatch.setattr(hub, "hf_hub_download", unavailable)
+        missing = failure in ("remote", "missing")
+        with pytest.raises(SourceChangedError if missing else ArtifactSourceError) as caught:
+            job.run(retry)
+        assert caught.value.retryable == (not missing)
+        assert queue.read(DATA_QUEUE, claim.id).metadata == retry.metadata
+        assert [item.item_id for item in store.query("acme", ItemFilter())] == ["a"]
