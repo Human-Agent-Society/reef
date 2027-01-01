@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
@@ -155,17 +158,9 @@ def interrupt_save(monkeypatch, stack, interruption):
     monkeypatch.setattr(owner, method, stop)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "missing"])
-@pytest.mark.parametrize("change", ["unchanged", "algorithm", "type", "objective", "schedule", "symlink"])
-def test_retry_checks_the_saved_start_with_or_without_a_job_entry(tmp_path, monkeypatch, recorded, change):
+def interrupted_retry(tmp_path, monkeypatch, recorded, publish):
     stack = Stack(tmp_path)
     save = SaveRoot.of_options(stack.args.save_hf, str(stack.storage.megatron_root))
-    offered = []
-
-    def publish(job_id, checkpoint):
-        offered.append((job_id, checkpoint.step, SlimeStart.read(Path(checkpoint.path))))
-
     stack.component.publish_checkpoint = publish
     interruption = "before acknowledgment" if recorded else "after catalog"
     interrupt_save(monkeypatch, stack, interruption)
@@ -177,7 +172,19 @@ def test_retry_checks_the_saved_start_with_or_without_a_job_entry(tmp_path, monk
         assert bool(status.checkpoints) == recorded
     finally:
         stack.component.close()
+    return stack, save, job, status
 
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "missing"])
+@pytest.mark.parametrize("change", ["unchanged", "algorithm", "type", "objective", "schedule", "symlink"])
+def test_retry_checks_the_saved_start_with_or_without_a_job_entry(tmp_path, monkeypatch, recorded, change):
+    offered = []
+
+    def publish(job_id, checkpoint):
+        offered.append((job_id, checkpoint.step, SlimeStart.read(Path(checkpoint.path))))
+
+    stack, save, job, status = interrupted_retry(tmp_path, monkeypatch, recorded, publish)
     record = read_json(save.checkpoint_record(0))
     assert "publication_result" not in record
     start = save.rollout_start(0)
@@ -209,6 +216,37 @@ def test_retry_checks_the_saved_start_with_or_without_a_job_entry(tmp_path, monk
     assert offered == [(job.job_id, 2, original)]
     assert read_json(save.checkpoint_record(0)) == {**record, "publication_result": "acknowledged"}
     assert stack.component.status(job.job_id) == status
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "missing"])
+@settings(deadline=None, max_examples=12)
+@given(changes=st.lists(st.one_of(st.integers(2, 10**6), st.booleans(), st.just(1.0)), min_size=1, max_size=4))
+@example(changes=[99])
+@example(changes=[True, 1.0])
+def test_only_the_original_step_count_can_end_a_sequence_of_retries(recorded, changes):
+    offered = []
+
+    def publish(owner, checkpoint):
+        offered.append(SlimeStart.read(Path(checkpoint.path)))
+
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        stack, save, job, status = interrupted_retry(Path(directory), patch, recorded, publish)
+        record = read_json(save.checkpoint_record(0))
+        start = save.rollout_start(0)
+        original = SlimeStart.read(start)
+        for steps in changes:
+            replace(original, algorithm_state={"steps": steps}).write(start)
+            with pytest.raises(ValueError, match="saved start disagrees"):
+                save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
+            assert not offered
+            assert read_json(save.checkpoint_record(0)) == record
+
+        original.write(start)
+        save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
+        assert offered == [original]
+        assert read_json(save.checkpoint_record(0)) == {**record, "publication_result": "acknowledged"}
+        assert stack.component.status(job.job_id) == status
 
 
 @pytest.mark.unit
