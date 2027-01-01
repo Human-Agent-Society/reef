@@ -326,6 +326,10 @@ def cancel_request_jobs(queue: WorkQueue, scenario: str, request_id: str) -> dic
     return newest
 
 
+class CheckNotRunError(RuntimeError):
+    """The training service ended a check without an answer, so nothing is decided about its subject."""
+
+
 class JobQueueComponent(TrainingComponent):
     """The training component that control uses: it adds jobs to the jobs queue instead of running them.
 
@@ -422,10 +426,10 @@ class JobQueueComponent(TrainingComponent):
 
     def read_answer(self, item: WorkItem, subject: str) -> CheckResult:
         """Read the answer of the final check ``item`` about ``subject``: return it when the component accepted, raise
-        ``ValueError`` with its message when it refused, and ``RuntimeError`` when the check did not run."""
+        ``ValueError`` with its message when it refused, and ``CheckNotRunError`` when the check did not run."""
         result = CHECK_KIND_CONTRACT.result_of(item)
         if result is None:
-            raise RuntimeError(
+            raise CheckNotRunError(
                 f"the {self.facts.name} training service could not check {subject}, so nothing was decided about it: "
                 f"{item.error}"
             )
@@ -469,16 +473,16 @@ class JobQueueComponent(TrainingComponent):
         self.check_answer(JobCheckPayload.of(job), job.scenario)
 
     def check_draft(self, draft: JobDraft) -> frozenset[str]:
+        """The answer of the training service (``TrainingComponent.check_draft``). Without one, such as from a service of
+        an older release, the draft passes with ``facts.modalities``: the check of the whole job then decides."""
         check = DraftCheckPayload(draft.job_id, dict(draft.parameters), draft.sample_kind)
         try:
-            answer = self.check_answer(check, draft.scenario)
-        except WorkRefusedError as exc:
-            # The queue refused the check, not the component the job.
-            logger.warning(
-                "the queue takes no check of a draft; job %s is checked with its data: %s", draft.job_id, exc
-            )
+            modalities = frozenset(self.check_answer(check, draft.scenario).modalities)
+        except (WorkRefusedError, CheckNotRunError) as exc:
+            # The queue refused the check or the check failed. The component did not refuse the job.
+            logger.warning("no check of the draft of job %s; it is checked with its data: %s", draft.job_id, exc)
             return self.facts.modalities
-        return frozenset(answer.modalities)
+        return modalities or self.facts.modalities
 
     def check_remote_artifact(self, names: Mapping[str, JsonValue]) -> None:
         # The check belongs to no scenario's work, so the item carries the backend's name in that place.

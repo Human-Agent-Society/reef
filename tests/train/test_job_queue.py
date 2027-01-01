@@ -43,7 +43,7 @@ from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload, JobRe
 from reef.core.work.queue import NewWork, WorkItem
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, STORED_CONTENT_KEY, ExperimentRun, job_kind
 from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR, TRAINING_REQUESTS_QUEUE, request_work
-from reef.execution.workers import ItemDeferredError
+from reef.execution.workers import ItemDeferredError, ItemFailedError
 from reef.observability.base import ExperimentTracker, TrainingExperimentContext, TrainingExperimentEvent
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
@@ -326,6 +326,36 @@ def test_the_training_service_answers_a_draft_and_an_older_queue_leaves_it_to_th
 
     monkeypatch.setattr(queue, "append", refuse)
     assert view.check_draft(replace(draft, job_id="other")) == TEXT_AND_IMAGES
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "case", ["the check fails", "the service does not know drafts", "the answer names no modality"]
+)
+def test_a_draft_without_an_answer_passes_and_the_check_of_the_job_decides(worked, monkeypatch, case):
+    queue, component, _worker = worked
+    facts = StepFacts()
+    monkeypatch.setattr(facts, "modalities", TEXT_AND_IMAGES, raising=False)
+    view = JobQueueComponent(facts, queue)
+    if case == "the answer names no modality":
+        monkeypatch.setattr(component, "check_draft", lambda draft: frozenset())
+    elif case == "the check fails":
+        monkeypatch.setattr(component, "check_draft", Mock(side_effect=OSError("the catalog does not answer")))
+    else:
+        # A worker of an older release fails an item whose payload it cannot read.
+        monkeypatch.setattr(TrainingCheckWorker, "run_item", Mock(side_effect=ItemFailedError("not a training check")))
+    draft = JobDraft("drafted", "s", {}, "trajectory")
+    with pytest.raises(JobCheckPendingError):
+        view.check_draft(draft)
+
+    def answered() -> bool:
+        return all(item.final for item in queue.items(CHECKS_QUEUE))
+
+    deadline = time.monotonic() + WAIT_SECONDS
+    while not answered():
+        assert time.monotonic() < deadline, "the check of the draft never ended"
+        time.sleep(0.02)
+    assert view.check_draft(draft) == TEXT_AND_IMAGES
 
 
 @pytest.mark.unit
