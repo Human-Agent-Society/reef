@@ -302,7 +302,7 @@ Import from ``reef.plugins.inference_runtime``.
 
 **Other classes and values**
 
-``Artifact``, ``ArtifactRepository``, ``ComponentEntry``, ``ConfiguredFactory``, ``EngineReplica``, ``EngineReplicaLoad``, ``EngineReplicas``, ``FixedEngineClients``, ``InferenceAdmissionController``, ``InferenceAdmissionHandle``, ``InferenceArtifact``, ``InferenceStream``, ``Message``, ``Plugin``, ``PluginReference``, ``PolicyModel``, ``ProviderConnections``, ``RuntimeLoadId``, ``ServedArtifact``, ``SnapshotComponents``, ``SnapshotRef``, ``StartupReport``, ``StartupStep``, ``StartupSteps``, ``UpstreamLimit``, ``WeightFiles``.
+``Artifact``, ``ArtifactRepository``, ``ComponentEntry``, ``ConfiguredFactory``, ``EngineReplica``, ``EngineReplicaLoad``, ``EngineReplicas``, ``FixedEngineClients``, ``InferenceAdmissionController``, ``InferenceAdmissionHandle``, ``InferenceArtifact``, ``InferenceStream``, ``Message``, ``Plugin``, ``PluginReference``, ``PolicyModel``, ``ProviderConnections``, ``RuntimeEndpoint``, ``RuntimeLoadId``, ``ServedArtifact``, ``SnapshotComponents``, ``SnapshotRef``, ``StartupReport``, ``StartupStep``, ``StartupSteps``, ``UpstreamLimit``, ``WeightFiles``.
 
 **Constants**
 

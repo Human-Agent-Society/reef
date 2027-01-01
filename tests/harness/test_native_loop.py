@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -902,3 +904,19 @@ def test_a_loop_error_failure_is_observed_at_stage_loop() -> None:
         "main": ("loop", "LOOP_ERROR: RuntimeError: boom"),
         None: ("graph", "LOOP_ERROR: RuntimeError: boom"),
     }
+
+
+def test_native_loop_does_not_load_the_inference_http_stack() -> None:
+    import reef_client
+
+    # Skip startup hooks but retain the import paths, including an editable reef-client install.
+    client_root = Path(reef_client.__file__).parents[1]
+    code = """
+import sys
+sys.path[:] = sys.argv[1:]
+from reef.harness.runners.native import main
+loaded = {"aiohttp", "asyncio"}.intersection(sys.modules)
+if loaded:
+    sys.exit(f"Unexpected native imports: {sorted(loaded)}")
+"""
+    subprocess.run([sys.executable, "-IS", "-c", code, *sys.path, client_root], check=True, timeout=30)

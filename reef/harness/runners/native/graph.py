@@ -68,7 +68,7 @@ def bounded_search(pattern: str, text: str, timeout_s: float | None = None) -> b
     in the stage's detail."""
     try:
         done = subprocess.run(
-            [sys.executable, "-I", "-c", _SEARCH_CHILD],
+            [sys.executable, "-I", "-S", "-c", _SEARCH_CHILD],
             input=json.dumps([pattern, text], ensure_ascii=True),
             capture_output=True,
             text=True,
@@ -172,13 +172,6 @@ class _EscalationError(InternalError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
-
-
-def _last_assistant_text(messages: list[dict[str, Any]]) -> str:
-    for message in reversed(messages):
-        if message.get("role") == "assistant" and isinstance(message.get("content"), str):
-            return message["content"]
-    return ""
 
 
 def _last_line(text: str) -> str:
@@ -292,6 +285,8 @@ class Run:
         self.step = 0
         self.step_open = False
         self.last: dict[str, Any] = {}
+        # History may span turns or be compacted. Only a text reply in this turn can supply its answer.
+        self.answer = ""
         # What the last request/header said the model sees; the next step writes a new one when it differs.
         self._header: tuple[str, str] | None = None
 
@@ -393,6 +388,8 @@ class Run:
         calls = list(message.get("tool_calls") or [])
         self.messages.append(message)
         self.last = message
+        if isinstance(message.get("content"), str):
+            self.answer = message["content"]
         self.session.write(
             "assistant/message",
             {
@@ -479,7 +476,7 @@ class Run:
         return "done"
 
     def verify(self, graph: Graph, stage: Mapping[str, Any], name: str) -> tuple[str, dict[str, Any]]:
-        text = _last_assistant_text(self.messages)
+        text = self.answer
         line = _last_line(text)
         check = stage["check"]
         hit: bool | str = False
@@ -503,7 +500,7 @@ class Run:
 
     def branch(self, graph: Graph, stage: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
         """The first case that holds names the outcome; none, ``else``."""
-        text = _last_assistant_text(self.messages)
+        text = self.answer
         misses: dict[str, str] = {}
         for case in stage["cases"]:
             when, value = str(case["when"]), case["value"]
@@ -565,7 +562,7 @@ class Run:
     def subagent(self, graph: Graph, stage: Mapping[str, Any], name: str) -> tuple[str, dict[str, Any]]:
         """Hand the last assistant text (or the task) to an agent, then down its ``then`` pipeline; its text comes back."""
         first = str(stage["agent"])
-        text = _last_assistant_text(self.messages) or self.prompt
+        text = self.answer or self.prompt
         outcome = "completed"
         ran: list[str] = []
         queue = [first]
@@ -670,7 +667,7 @@ def _walk(run: Run, graph: Graph) -> tuple[str, str]:
     except _Stop as stop:
         if stop.exit_code != 0:
             raise
-        return stop.outcome, _last_assistant_text(run.messages)
+        return stop.outcome, run.answer
     except _EscalationError as ask:
         run.end_turn_quietly({"kind": "ask", "reason": ask.reason})
         return "ask", ask.reason
