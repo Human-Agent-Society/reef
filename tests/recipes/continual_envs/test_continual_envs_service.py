@@ -42,8 +42,9 @@ def archive(name: str, data: bytes = b"Solve it.\n", *, link: bool = False) -> b
 
 
 @pytest.fixture
-def platform():
+def platform(monkeypatch):
     """Serve queued responses and observe the method, raw path, credentials and JSON sent over HTTP."""
+    monkeypatch.setenv("no_proxy", "*")
     replies = []
     asked = []
 

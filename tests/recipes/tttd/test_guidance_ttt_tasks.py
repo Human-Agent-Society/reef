@@ -467,23 +467,30 @@ def test_judge_queue_wait_does_not_exhaust_candidate_timeout(monkeypatch):
     candidate_budget = 2.0
     from recipes.tttd.examples.guidance_ttt.harness import scorer as scorer_module
 
-    fast_ready = threading.Barrier(4, timeout=30)
-    submit = scorer_module._submit
+    fast_ready = threading.Event()
+    caller = threading.local()
+    queued = set()
+    lock = threading.Lock()
+    poll = scorer_module._get_json
+    monkeypatch.setenv("no_proxy", "*")
 
-    def admitted(url, **kwargs):
-        submission = submit(url, **kwargs)
-        if "fast" in kwargs["code"]:
-            fast_ready.wait()
-        return submission
+    def observe_queue(url, *, timeout_s):
+        result = poll(url, timeout_s=timeout_s)
+        if getattr(caller, "fast", False) and result.get("status") == "queued":
+            with lock:
+                queued.add(url)
+                if len(queued) == 3:
+                    fast_ready.set()
+        return result
 
-    monkeypatch.setattr(scorer_module, "_submit", admitted)
+    monkeypatch.setattr(scorer_module, "_get_json", observe_queue)
 
     class SlowThenFastJudge(Judge):
         def __call__(self, pid: str, language: str, code: str) -> dict:
             if "slow" in code:
                 first_started.set()
                 # Occupy the only worker past each waiting candidate's execution budget.
-                fast_ready.wait()
+                assert fast_ready.wait(timeout=20)
                 time.sleep(candidate_budget + 0.5)
                 return {"valid": False, "score": 0.0, "message": "candidate timed out"}
             time.sleep(0.08)
@@ -494,6 +501,7 @@ def test_judge_queue_wait_does_not_exhaust_candidate_timeout(monkeypatch):
     scorer = JudgeScorer(url, problem_id="trimul", language="python", timeout_s=candidate_budget, poll_interval_s=0.1)
 
     def _submit_fast(index: int):
+        caller.fast = True
         started = time.monotonic()
         result = scorer(f"# fast {index}\nx = 1\n")
         assert time.monotonic() - started > candidate_budget

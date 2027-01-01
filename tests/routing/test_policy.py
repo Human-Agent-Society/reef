@@ -1827,3 +1827,23 @@ def test_a_bad_replacement_retires_the_cached_journal_even_if_its_stamp_returns(
             store.path.write_text(bad)
             with pytest.raises(ValueError):
                 store.load()
+
+
+@pytest.mark.unit
+@given(st.integers(1, 10**12))
+def test_a_change_to_ctime_alone_invalidates_the_cached_journal(timestamp):
+    from types import SimpleNamespace
+
+    from reef.routing.managed import policy
+
+    with TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as patch:
+        store = PolicyStateStore(Path(folder) / "policy.json")
+        valid = json.dumps({"committed": COMMITTED}).encode()
+        store.path.write_bytes(valid)
+        stamp = SimpleNamespace(st_mtime_ns=1, st_ctime_ns=timestamp, st_ino=1, st_size=len(valid))
+        patch.setattr(policy, "os", SimpleNamespace(stat=lambda path: stamp))
+        assert store.load().committed is not None
+        store.path.write_bytes(b"!" * len(valid))
+        stamp.st_ctime_ns += 1
+        with pytest.raises(ValueError):
+            store.load()

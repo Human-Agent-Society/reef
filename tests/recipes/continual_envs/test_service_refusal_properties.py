@@ -26,6 +26,7 @@ def test_start_refusals_and_retryable_failures_use_the_http_status(outage: int, 
     app = web.Application()
     app.router.add_post("/api/v1/generation/runs", respond)
     with closing(Served(app)) as server, pytest.MonkeyPatch.context() as patch:
+        patch.setenv("no_proxy", "*")
         patch.setattr(service, "RETRY_SECONDS", 0)
         client = service.GenerationService(f"http://127.0.0.1:{server.port}", "test")
         payload = {
