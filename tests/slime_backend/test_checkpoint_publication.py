@@ -209,6 +209,20 @@ def interrupted_retry(tmp_path, monkeypatch, recorded, publish):
 @example(changes=["schedule", "symlink", "objective"])
 @example(changes=[True, 1.0])
 def test_only_the_original_step_count_can_end_a_sequence_of_retries(recorded, changes):
+    check_retry_sequence(recorded, changes)
+
+
+# The source workflow verifies all twelve named outcomes in the JUnit report,
+# independently of Hypothesis generation and optional dependency skips.
+@pytest.mark.unit
+@pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "missing"])
+@pytest.mark.parametrize("change", ["unchanged", "algorithm", "type", "objective", "schedule", "symlink"])
+def test_retry_checks_the_saved_start_with_or_without_a_job_entry(recorded, change):
+    value = {"algorithm": 99, "type": True}.get(change, change)
+    check_retry_sequence(recorded, [] if change == "unchanged" else [value])
+
+
+def check_retry_sequence(recorded, changes):
     offered = []
 
     def publish(owner, checkpoint):
