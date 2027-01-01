@@ -437,11 +437,15 @@ def wait_for_removal(root: Path, scenario: str, services: tuple[str, ...]) -> tu
 
     if not became_true(removed, timeout_seconds=WAIT_SECONDS, interval_seconds=POLL_SECONDS):
         error = AssertionError(f"deleted scenario files still present: {remaining}")
+        opened = None
         with suppress(OSError, psutil.Error):
             opened = [Path(file.path) for file in psutil.Process().open_files()]
-            for path in remaining:
-                if path.parent.name == ".checkouts":
-                    error.add_note(f"{path}: {path.stat().st_size} bytes, {opened.count(path)} local handles")
+        for path in remaining:
+            if path.parent.name == ".checkouts":
+                # Cleanup can remove one marker between the final poll and this diagnostic.
+                with suppress(OSError):
+                    handles = "unknown" if opened is None else str(opened.count(path))
+                    error.add_note(f"{path}: {path.stat().st_size} bytes, {handles} local handles")
         raise error
     return commits
 

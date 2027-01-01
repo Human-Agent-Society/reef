@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.work.recipe_rounds import MAX_OUTPUT_BYTES, RoundOutput, ScriptOutput
@@ -18,10 +21,12 @@ from reef.execution.sandbox.round_output import (
     read_round_output,
 )
 
-SRC, TESTS = (
+src, tests = (
     round_token_for("service-token", RoundCredential("s", "a" * 32, 1, 2, phase, 2_000_000_000))
     for phase in ("src", "tests")
 )
+assert src is not None and tests is not None
+SRC, TESTS = src, tests
 HIDDEN = HiddenValues.of_round((SRC, TESTS), {})
 
 
@@ -47,17 +52,24 @@ def test_the_output_of_a_trial_without_a_result_reads_without_its_tokens(tmp_pat
     assert output is not None and output.tests == ScriptOutput("")
 
 
-@pytest.mark.unit
-def test_a_long_output_keeps_its_end_and_says_that_its_start_is_missing(tmp_path: Path) -> None:
-    path = write(tmp_path, SRC_OUTPUT_FILE, b"x" * MAX_OUTPUT_BYTES)
-    assert read_output_end(path, HIDDEN) == ScriptOutput("x" * MAX_OUTPUT_BYTES, False)
-    # The file is larger than any memory; the disk holds its last bytes alone.
-    with path.open("r+b") as file:
-        file.seek(1 << 42)
-        file.write(b"y" * MAX_OUTPUT_BYTES + b"the end\n")
-    output = read_output_end(path, HIDDEN)
-    assert output is not None and output.truncated
-    assert output.text == "y" * (MAX_OUTPUT_BYTES - 8) + "the end\n"
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.text("abé🎯 \n", min_size=1, max_size=64))
+@example("the end\n")
+def test_round_reads_the_exact_suffix_of_a_sparse_output_and_keeps_its_sibling(tail):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = write(root, SRC_OUTPUT_FILE, b"x" * MAX_OUTPUT_BYTES)
+        assert read_output_end(path, HIDDEN) == ScriptOutput("x" * MAX_OUTPUT_BYTES, False)
+        write(root, TESTS_OUTPUT_FILE, b"other")
+        with path.open("r+b") as file:
+            file.seek(1 << 42)
+            file.write(b"y" * MAX_OUTPUT_BYTES + tail.encode())
+        expected = ScriptOutput("y" * (MAX_OUTPUT_BYTES - len(tail.encode())) + tail, True)
+        assert read_output_end(path, HIDDEN) == expected
+        assert read_round_output(root, HIDDEN) == RoundOutput(expected, ScriptOutput("other"))
+        path.write_bytes(b"again")
+        assert read_round_output(root, HIDDEN) == RoundOutput(ScriptOutput("again"), ScriptOutput("other"))
 
 
 @pytest.mark.property
@@ -91,8 +103,8 @@ def test_replacement_bytes_keep_the_longest_utf8_suffix_that_fits(tmp_path: Path
         assert ScriptOutput.from_document(output.src.document()) == output.src
 
 
-@pytest.mark.unit
-def test_only_a_regular_file_is_an_output(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_replacing_non_regular_outputs_recovers_each_stream_independently(tmp_path: Path) -> None:
     secret = tmp_path / "secret"
     secret.write_text("a file of the host")
     trial = tmp_path / "job" / "trial"
@@ -102,6 +114,13 @@ def test_only_a_regular_file_is_an_output(tmp_path: Path) -> None:
     # A pipe without a writer would make a plain open wait.
     os.mkfifo(trial / TESTS_OUTPUT_FILE)
     assert read_round_output(tmp_path, HIDDEN) is None
+    (trial / SRC_OUTPUT_FILE).unlink()
+    write(tmp_path, SRC_OUTPUT_FILE, SRC.encode())
+    assert read_round_output(tmp_path, HIDDEN) == RoundOutput(ScriptOutput(TOKEN_MARK), None)
+    (trial / TESTS_OUTPUT_FILE).unlink()
+    write(tmp_path, TESTS_OUTPUT_FILE, b"ok")
+    assert read_round_output(tmp_path, HIDDEN) == RoundOutput(ScriptOutput(TOKEN_MARK), ScriptOutput("ok"))
+    assert secret.read_text() == "a file of the host"
 
 
 @pytest.mark.property

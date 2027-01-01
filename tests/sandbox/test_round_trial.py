@@ -3,18 +3,16 @@
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.core.recipe_rounds.manifest import RecipeManifest, read_recipe_manifest
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTask, write_round_task
-from reef.execution.sandbox.harbor_cli import failure_output, harbor_environment
 from reef.execution.sandbox.round_trial import RoundTokens, RoundTrial, RoundTrialError, run_round_trial
 from tests.support.round_trials import trial_result
 
@@ -142,21 +140,34 @@ def test_a_round_without_tests_runs_with_verification_off_and_has_no_check(tmp_p
     assert (trial.carried[PurePosixPath("/workspace/notes")] / "next.txt").read_text() == "retry"
 
 
-@pytest.mark.unit
-def test_a_failed_src_is_the_round_error(tmp_path):
-    task, manifest = round_task(tmp_path)
-    timeout = trial_result(error="src ran 60 s")
-    harbor, _ = fake_harbor(tmp_path, result=timeout)
-    trial = run_round(tmp_path, harbor, task, manifest)
-    assert trial.src_error == "AgentTimeoutError: src ran 60 s"
-    assert trial.check is not None and trial.check.activate is None
+# Fixes: f4017b050
+@pytest.mark.property
+@settings(max_examples=15, deadline=None)
+@given(st.integers(1, 125), st.lists(st.text("abc xyzé", min_size=1, max_size=400), max_size=8), st.booleans())
+@example(2, ["training", "KeyError: 'lr'"], True)
+@example(1, [], False)
+@example(125, ["prefix" + "é" * 301], True)
+def test_failed_trial_preserves_timeout_until_the_agent_reports_an_exit_status(code, lines, tests):
+    from reef.execution.sandbox.round_trial import read_round_trial
 
-    files = {"agent/exit-code.txt": "2\n", "agent/oracle.txt": "training\nKeyError: 'lr'\n"}
-    # Harbor's own error of the exit names the code alone; the round names what the script printed last.
-    exited = trial_result(error="Oracle solution exited with code 2", error_type="NonZeroAgentExitCodeError")
-    harbor, _ = fake_harbor(tmp_path / "second", result=exited, files=files)
-    trial = run_round(tmp_path / "second", harbor, task, manifest)
-    assert trial.src_error == "src exited 2: KeyError: 'lr'"
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        task, manifest = round_task(root, tests=tests)
+        timeout = trial_result(error="src ran 60 s")
+        harbor, _ = fake_harbor(root, result=timeout)
+        timed = run_round(root, harbor, task, manifest)
+        assert timed.src_error == "AgentTimeoutError: src ran 60 s"
+        assert (timed.check is None) == (not tests)
+        if tests:
+            assert timed.check.activate is None
+        files = {"agent/exit-code.txt": f"{code}\n", "agent/oracle.txt": "\n".join([*lines, "  ", ""])}
+        exited = trial_result(error=f"Oracle solution exited with code {code}", error_type="NonZeroAgentExitCodeError")
+        second = root / "next"
+        harbor, _ = fake_harbor(second, result=exited, files=files)
+        trial = run_round(second, harbor, task, manifest)
+        last = next((line.strip() for line in reversed(lines) if line.strip()), "no output")
+        assert trial.src_error == f"src exited {code}: {last[-300:]}"
+        assert read_round_trial(second / "jobs", manifest, runs_tests=tests) == trial
 
 
 @pytest.mark.integration
@@ -180,65 +191,32 @@ def test_a_failed_harbor_run_reports_the_end_of_both_streams(tmp_path, stdout, s
     assert str(failure.value) == f"the round's Harbor run exited 3: {expected}"
 
 
-@pytest.mark.unit
-def test_an_error_of_harbors_command_line_reads_as_a_plain_traceback():
-    """Harbor's command line is a Typer application, which draws an error in a box unless its environment refuses."""
-    program = "import typer\ndef run():\n    raise ModuleNotFoundError('no dockerfile_parse')\ntyper.run(run)"
-    run = subprocess.run(
-        [sys.executable, "-c", program], env=harbor_environment(), capture_output=True, text=True, check=False
-    )
-    assert run.returncode == 1
-    text = failure_output(run.stdout, run.stderr)
-    assert text.endswith("ModuleNotFoundError: no dockerfile_parse") and "│" not in text
-
-
-@pytest.mark.unit
-def test_a_round_reads_relative_paths_against_the_working_directory(tmp_path, monkeypatch):
+@pytest.mark.integration
+def test_missing_then_broken_harbor_preserves_diagnostics_and_allows_a_relative_path_retry(tmp_path, monkeypatch):
     task, manifest = round_task(tmp_path)
-    _, record_path = fake_harbor(tmp_path, result=trial_result(rewards={"reward": 1.0}))
     monkeypatch.chdir(tmp_path)
-    relative_task = RoundTask(Path("round"), task.runs_tests)
+    task = RoundTask(Path("round"), task.runs_tests)
 
-    trial = run_round_trial(
-        relative_task,
-        manifest,
-        TOKENS,
-        Path("jobs"),
-        harbor="bin/harbor",
-        timeout_seconds=30,
-        environment="docker",
-        secrets={"E2B_API_KEY": "k"},
+    def run():
+        return run_round(Path("."), "bin/harbor", task, manifest)
+
+    with pytest.raises(RoundTrialError, match="Harbor did not start"):
+        run()
+    harbor, record_path = fake_harbor(tmp_path, result=trial_result(rewards={"reward": 1.0}))
+    executable = Path(harbor)
+    good = executable.read_text()
+    # Exercise Typer under the same environment and error formatter as a real trial.
+    executable.write_text(
+        f"#!{sys.executable}\nimport sys,typer\nsys.argv=sys.argv[:1]\ndef run():\n    raise ModuleNotFoundError('no dockerfile_parse')\ntyper.run(run)\n"
     )
-
+    with pytest.raises(RoundTrialError, match="Harbor run exited 1") as failure:
+        run()
+    assert str(failure.value).endswith("ModuleNotFoundError: no dockerfile_parse") and "│" not in str(failure.value)
+    assert not record_path.exists()
+    executable.write_text(good)
+    trial = run()
     arguments = json.loads(record_path.read_text())["arguments"]
     assert arguments[arguments.index("-p") + 1] == str(tmp_path / "round")
     assert arguments[arguments.index("-o") + 1] == str(tmp_path / "jobs")
     assert trial.trial_directory == tmp_path / "jobs" / "job" / "trial"
-
-
-@pytest.mark.unit
-def test_a_harbor_that_cannot_start_is_a_round_trial_error(tmp_path):
-    task, manifest = round_task(tmp_path)
-    with pytest.raises(RoundTrialError, match="Harbor did not start"):
-        run_round(tmp_path, str(tmp_path / "no-harbor"), task, manifest)
-
-
-# Fixes: f4017b050
-@pytest.mark.unit
-@settings(max_examples=15, deadline=None)
-@given(st.integers(1, 125), st.lists(st.text("abc xyz", min_size=1, max_size=15), max_size=8))
-def test_exit_diagnostic_preserves_the_last_nonblank_script_line(code, lines):
-    from reef.execution.sandbox.round_trial import read_round_trial
-
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        _, manifest = round_task(root, tests=False)
-        trial = root / "jobs/job/trial"
-        (trial / "agent").mkdir(parents=True)
-        (trial / "agent/exit-code.txt").write_text(f"{code}\n")
-        (trial / "agent/oracle.txt").write_text("\n".join([*lines, "  ", ""]))
-        (trial / "result.json").write_text(
-            trial_result(error=f"Oracle solution exited with code {code}", error_type="NonZeroAgentExitCodeError")
-        )
-        last = next((line.strip() for line in reversed(lines) if line.strip()), "no output")
-        assert read_round_trial(root / "jobs", manifest, runs_tests=False).src_error == f"src exited {code}: {last}"
+    assert trial.src_error is None and trial.check.reward == 1.0

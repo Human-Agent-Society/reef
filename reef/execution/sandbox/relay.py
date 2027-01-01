@@ -35,6 +35,7 @@ import uuid
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import suppress
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -319,7 +320,9 @@ class Relay:
                         relay.given.pop(pending.id, None)
                         relay.open.pop(pending.id, None)
                 if first is None:
-                    self.send_error(504, "Reef did not answer through the tunnel")
+                    # The local client can time out first and disconnect before the error body is written.
+                    with suppress(BrokenPipeError, ConnectionResetError):
+                        self.send_error(504, "Reef did not answer through the tunnel")
 
             def do_GET(self) -> None:
                 self.relay_request()

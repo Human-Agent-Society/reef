@@ -453,6 +453,22 @@ def test_tunnel_authenticates_each_operation_before_dispatch(tunnel) -> None:
         assert response.status == 200
 
 
+@pytest.mark.parametrize("disconnect", [BrokenPipeError, ConnectionResetError])
+def test_disconnected_client_during_timeout_releases_the_request_without_a_server_error(disconnect, monkeypatch):
+    relay = Relay("test-secret", answer_seconds=0.01)
+    handler = relay.local_handler()
+    monkeypatch.setattr(handler, "disable_nagle_algorithm", False)  # A socket pair has no TCP options.
+    reply = Mock(side_effect=disconnect)
+    monkeypatch.setattr(handler, "send_error", reply)
+    client, server = socket.socketpair()
+    with client, server:
+        client.sendall(b"POST /model HTTP/1.1\r\nHost: relay\r\nContent-Length: 0\r\n\r\n")
+        client.shutdown(socket.SHUT_WR)
+        handler(server, ("127.0.0.1", 1), None)
+    reply.assert_called_once_with(504, "Reef did not answer through the tunnel")
+    assert not relay.open and not relay.waiting and not relay.given
+
+
 @pytest.mark.integration
 def test_reset_poll_and_expired_upload_leave_the_relay_empty_and_ready_to_reuse(monkeypatch, capfd) -> None:
     monkeypatch.setattr(relay_module, "ANSWER_SECONDS", 0.05)

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from reef.core.work.images import PreparedImage, prepared_images_from_json
+from reef.execution.sandbox.harbor_cli import harbor_command
 from reef.execution.sandbox.prepared_images import TaskImages, select_prepared_image
 from reef.execution.sandbox.task_environment import TASK_IMAGES_VARIABLE, task_images_from_environ
 
@@ -157,8 +158,8 @@ def test_an_environment_selects_the_image_of_its_own_directory_and_source_image(
     assert select_prepared_image(shared, task, task / "environment", source) == shared[1]
 
 
-@pytest.mark.unit
-def test_a_training_process_reads_the_images_of_its_tasks_by_their_absolute_paths(
+@pytest.mark.integration
+def test_harbor_receives_only_the_prepared_image_bound_to_the_absolute_task_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     images_file = tmp_path / "private" / "task-images.json"
@@ -171,6 +172,20 @@ def test_a_training_process_reads_the_images_of_its_tasks_by_their_absolute_path
     # The lookup normalizes both paths lexically, and keeps a link of the job's mount as it is.
     assert images.for_task(job / "add") == prepared_images_from_json([ENTRY])
     assert images.for_task(job / "sort") == ()
+    for task_name in ("add", "sort"):
+        (job / task_name).mkdir(parents=True)
+        (job / task_name / "task.toml").write_text('version = "1.0"\n')
+
+    def command(name):
+        return harbor_command(
+            "harbor", job / name, "oracle", tmp_path / "results", environment="e2b", task_images=images
+        )
+
+    flags = [arg for arg in command("add") if arg.startswith("prepared_images=")]
+    assert len(flags) == 1 and json.loads(flags[0].split("=", 1)[1]) == [ENTRY]
+    assert IMAGE not in " ".join(command("sort"))
+    with pytest.raises(ValueError, match="list no task at"):
+        command("other")
     assert (images.has_images(job / "add"), images.has_images(job / "sort")) == (True, False)
     assert task_images_from_environ("e2b", {TASK_IMAGES_VARIABLE: ""}) is None
     # A task is never found by its name alone: a relative path, or the same name in another directory, has no entry.
