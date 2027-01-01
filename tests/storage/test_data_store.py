@@ -6851,3 +6851,25 @@ def test_prior_record_payloads_keep_their_original_artifact_fallback_and_digest(
     record = copied_record("coding/legacy", content, "coding", "destination")
     assert record.artifact_id == (explicit or "fallback")
     assert canonical_json(content) == before
+
+
+def test_postgres_finds_listed_items_and_their_uses_by_the_code_point_index(postgres_config):
+    """The unique indexes on ``item_id`` have the collation of the database, which compares long IDs slowly."""
+    url, schema = postgres_config
+    with closing(LocalTaskFileStore()) as files, closing(PostgresDataStore(url, files, schema=schema)) as store:
+        ids = [f"processing/run/evaluation/rollout:{number:04}" for number in range(3)]
+        store.create("acme", [trajectory(item_id, scenarios={"coding": "train"}) for item_id in ids])
+        plans = []
+
+        @sqlalchemy.event.listens_for(store.engine, "before_cursor_execute")
+        def explain(connection, cursor, statement, parameters, context, executemany):
+            if statement.startswith("SELECT") and "data_item" in statement:
+                cursor.execute("SET LOCAL enable_seqscan = off")
+                plans.append(" ".join(row[0] for row in cursor.execute("EXPLAIN " + statement, parameters).fetchall()))
+
+        assert [item.item_id for item in store.read_many("acme", ids, content=False)] == ids
+        assert store.uses.splits("acme", "coding", ids) == dict.fromkeys(ids, frozenset({"train"}))
+        read, splits = plans
+        assert "data_item_by_item_id" in read
+        assert "data_item_by_item_id" in splits
+        assert "data_item_use_owner_item_id" not in splits
