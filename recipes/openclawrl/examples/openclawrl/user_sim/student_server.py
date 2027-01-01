@@ -55,13 +55,13 @@ _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
 # Match a direct write request. "Add more detail before saving it to the file" is a rewrite.
-_FILE_REQUEST = re.compile(
+FILE_REQUEST = re.compile(
     r"\b(?:append|add|save|write|put)\s+"
     r"(?:(?:it|this|that|them|everything|(?:(?:the|your|my)\s+)?(?:answers?|solutions?|work|results?))\s+)?"
     r"(?:(?:to|into|in|at|onto)\s+)?(?:the (?:end|bottom) of\s+)?"
     r"(?:(?:the|my|your)\s+)?(?:homework\s+)?(?:file\b|homework/)"
 )
-_DEFERRED = re.compile(r"\b(?:not|never|don'?t|won'?t|shouldn'?t|before|until)\b")
+DEFERRED_FILE_REQUEST = re.compile(r"\b(?:not|never|don'?t|won'?t|shouldn'?t|before|until)\b")
 
 
 def answer_present(reply: str, answer: str) -> bool:
@@ -148,8 +148,8 @@ class StudentSession:
         # outage must use the phase of this conversation when choosing its scripted response.
         # A parenthetical between commas can separate "do not" from "save".
         for clause in re.split(r"[.!?;]|\bbut\b", reaction.casefold().replace("\u2019", "'")):
-            request = _FILE_REQUEST.search(clause)
-            if request and not _DEFERRED.search(clause, 0, request.start()):
+            request = FILE_REQUEST.search(clause)
+            if request and not DEFERRED_FILE_REQUEST.search(clause, 0, request.start()):
                 self.phase = "write"
                 break
         self._current = reaction
