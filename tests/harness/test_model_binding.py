@@ -6,12 +6,15 @@ from __future__ import annotations
 import io
 import json
 from dataclasses import replace
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from typing import Any
 from urllib.request import Request
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.errors import ConfigError
@@ -921,3 +924,16 @@ def test_a_run_that_calls_reef_can_use_a_dialect_that_reef_converts() -> None:
     with pytest.raises(ConfigError, match="declares no model_binding"):
         both = InferenceProxyRuntime(model_path="m", base_url="http://engine", apis=("openai", "responses"))
         HarnessModels(runtime=both, adapter="claude").served("s")
+
+
+@given(st.binary(max_size=100), st.integers(min_value=1, max_value=1000))
+def test_a_truncated_http_body_is_a_model_call_failure(partial: bytes, missing: int) -> None:
+    class Truncated(_Response):
+        def read(self, *args):
+            raise IncompleteRead(partial, missing)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("urllib.request.urlopen", lambda *args, **kwargs: Truncated())
+        with pytest.raises(ModelBindingError) as raised:
+            ModelBinding("http://up", "m").complete({"messages": []})
+        assert isinstance(raised.value.__cause__, IncompleteRead)
