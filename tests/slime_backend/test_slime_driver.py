@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import itertools
 import json
@@ -4884,30 +4885,39 @@ def test_a_refusal_during_a_failed_preparation_is_the_result_of_the_job(stepped,
     assert status.metrics == refusal["metrics"]
 
 
-COLOCATED_CANCEL_DRIVER = r"""
-import importlib.machinery, sys, time
-from pathlib import Path
-from types import ModuleType, SimpleNamespace
-import ray
+def write_slime_stub_dir(directory: Path) -> Path:
+    """Write minimal fallback stub modules for missing optional Slime dependencies into ``directory``."""
+    files = {
+        "wandb": {"wandb.py": ""},
+        "sglang": {
+            "sglang/__init__.py": "",
+            "sglang/srt/__init__.py": "",
+            "sglang/srt/server_args.py": "class ServerArgs:\n    pass\n",
+        },
+        "sglang_router": {
+            "sglang_router/__init__.py": "",
+            "sglang_router/launch_router.py": "class RouterArgs:\n    pass\n",
+        },
+    }
+    directory.mkdir(parents=True, exist_ok=True)
+    for package, modules in files.items():
+        spec = importlib.util.find_spec(package)
+        # Earlier tests call install_slime_parser_stubs(), which leaves ModuleSpec(name, loader=None) in sys.modules
+        # with no submodule_search_locations; child processes do not inherit those in-memory stubs.
+        if spec is not None and (spec.loader is not None or spec.submodule_search_locations is not None):
+            continue
+        for rel_path, content in modules.items():
+            path = directory / rel_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+    return directory
 
-for name, attrs in (
-    ("sglang", {}),
-    ("sglang.srt", {}),
-    ("sglang.srt.server_args", {"ServerArgs": type("ServerArgs", (), {})}),
-    ("sglang_router", {}),
-    ("sglang_router.launch_router", {"RouterArgs": type("RouterArgs", (), {})}),
-    ("wandb", {}),
-):
-    if name in sys.modules:
-        continue
-    try:
-        __import__(name)
-    except ImportError:
-        module = ModuleType(name)
-        module.__spec__ = importlib.machinery.ModuleSpec(name, loader=None)
-        for attr, value in attrs.items():
-            setattr(module, attr, value)
-        sys.modules[name] = module
+
+COLOCATED_CANCEL_DRIVER = r"""
+import os, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+import ray
 
 from slime.ray.placement_group import RolloutStartup
 from slime.ray.rollout import RolloutManager
@@ -4986,7 +4996,12 @@ class Workers:
 
     def start(self, settings, job, directory, *, serving):
         self.is_released = False
-        ray.init(address="@ADDRESS@", namespace=namespace, log_to_driver=False)
+        ray.init(
+            address="@ADDRESS@",
+            namespace=namespace,
+            log_to_driver=False,
+            runtime_env={"env_vars": {"PYTHONPATH": os.environ["PYTHONPATH"]}},
+        )
         slime_runner.serving_session = lambda args: session
         slime_runner.retire_lease = lambda lease, nodes: None
         serving_file = root / SERVING_FILE
@@ -5095,6 +5110,9 @@ driver.main()
 def test_a_cancel_during_generation_leaves_the_deployment_able_to_train(tmp_path, monkeypatch, colocated) -> None:
     ray = pytest.importorskip("ray")
     pytest.importorskip("slime")
+    stub_dir = write_slime_stub_dir(tmp_path / "slime-stubs")
+    existing_pythonpath = [entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry]
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([*existing_pythonpath, str(stub_dir)]))
     stub_slime_parser(tmp_path, monkeypatch)
     namespace = f"slime-cancel-{colocated}"
     address = ray.init(num_cpus=2, include_dashboard=False, object_store_memory=80_000_000).address_info["address"]
