@@ -220,7 +220,10 @@ class ItemDeletes(DeletedItems):
         if counted:
             self.call_totals.add_call_totals(connection, owner, counted, sign=-1)
         if kept:
-            self.database.mark_delete(connection)
+            if permanent:
+                self.database.mark_delete(connection)
+            else:
+                self.database.mark_inactive_change(connection)
         return kept
 
     def deleted_rows(
@@ -285,7 +288,7 @@ class ItemDeletes(DeletedItems):
         if released:
             self.database.trajectory_nodes(owner).release(connection, released)
         if purged:
-            self.database.mark_delete(connection)
+            self.database.mark_inactive_change(connection)
         return purged
 
     def page(
@@ -363,6 +366,7 @@ class ItemDeletes(DeletedItems):
             records = [(sequence, value) for sequence, value in restored.values() if value["kind"] == "record"]
             counted = self.call_totals.counted_metadata(connection, records)
             self.call_totals.add_call_totals(connection, owner, counted)
+            self.database.mark_inactive_change(connection)
         return tuple(deleted_item(locked_rows[item_id]).item for item_id in wanted)
 
     def purge(self, owner: str, item_id: str) -> bool:
