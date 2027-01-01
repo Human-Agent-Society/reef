@@ -174,6 +174,10 @@ class ItemWrites:
             if content is not None and shape is not None:
                 content["payload"] = {}
             if payload is not None and key is not None and shape is not None:
+                if metadata.get("evaluation_id") is not None:
+                    # A failed parent drops out of an evaluation. Remember whether an equal request alone
+                    # proves a retry, without storing the scope or session itself in the summary.
+                    metadata["evaluation_requires_unique_reply"] = key.require_unique_reply
                 calls[item.item_id] = NewNode(
                     0,
                     record_link_scope(metadata),

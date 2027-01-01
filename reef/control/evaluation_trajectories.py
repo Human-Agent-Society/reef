@@ -212,7 +212,7 @@ def stored_call_links(calls: StoredCalls, attempt_positions: Sequence[int]) -> d
     tree_entry_counts: list[int] = []
     found: dict[str, RecordLink] = {}
     # An answered child with the same entry count as its failed parent is a copy of exactly
-    # that request. It can stand in for the failed node as the first answered copy for all retries.
+    # that request. It can stand in for the failed node only if the reply policy allows equal-request retries.
     answered_copy: dict[str, str] = {}
     for item_id in order:
         if item_id not in links:
@@ -229,16 +229,16 @@ def stored_call_links(calls: StoredCalls, attempt_positions: Sequence[int]) -> d
             continue
         failed = None
         parent = link.parent
-        if (
-            parent is not None
-            and parent in links
-            and parent not in answered
-            and links[parent].entry_count == link.entry_count
-        ):
-            if parent in answered_copy:
-                parent = answered_copy[parent]
-            else:
-                answered_copy[parent] = item_id
+        if parent is not None and parent not in answered:
+            # A valid declaration of a failed parent becomes unresolved when replaying answered calls.
+            # Scoped calls without a session then require a unique reply. Old stores lack this policy bit.
+            if items[order[item_id]].metadata.get("evaluation_requires_unique_reply") is not False:
+                return None
+            if parent in links and links[parent].entry_count == link.entry_count:
+                if parent in answered_copy:
+                    parent = answered_copy[parent]
+                else:
+                    answered_copy[parent] = item_id
         while parent is not None and parent not in answered:
             failed = parent
             parent = links[parent].parent if parent in links else None

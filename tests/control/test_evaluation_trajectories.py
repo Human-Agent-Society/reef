@@ -558,3 +558,39 @@ def test_streaming_releases_finished_conversations_and_preserves_shared_branches
         assert doc["extra"]["reef"]["evaluation"]["conversation"] == ordinal
         assert doc["extra"]["reef"]["reward"] == 0.5
     assert counted.most <= 4
+
+
+@pytest.mark.unit
+@given(st.booleans(), st.integers(min_value=2, max_value=5))
+@example(False, 2)
+def test_retries_declaring_a_failed_parent_obey_the_scoped_reply_policy(has_session, copies):
+    question = [{"role": "user", "content": "question"}]
+    first_id = evaluation_call_id("e1", 2, 0, 1, 0, "agent")
+    metadata = {"tags": {"trajectory-scope": "worker"}}
+    if has_session:
+        metadata["session_key_sha256"] = "s"
+    calls = []
+    for index in range(copies + 1):
+        call = chat_call(1, index, question, str(index), status=200 if index else 502)
+        tags = {**metadata, "parent": first_id} if index else metadata
+        calls.append(replace(call, request={**call.request, "metadata": tags}))
+
+    expected = {1: [[copies]] if has_session else [[i] for i in range(1, copies + 1)]}
+    stored = store_calls(calls)
+    try:
+        assert conversation_positions("s", "e1", calls) == expected
+        assert conversation_positions("s", "e1", stored) == expected
+        assert (stored.data.reads == 0) == has_session
+        old = replace(
+            stored,
+            items=tuple(
+                replace(
+                    item, metadata={k: v for k, v in item.metadata.items() if k != "evaluation_requires_unique_reply"}
+                )
+                for item in stored.items
+            ),
+        )
+        assert conversation_positions("s", "e1", old) == expected
+        assert stored.data.reads > 0
+    finally:
+        stored.data.close()
