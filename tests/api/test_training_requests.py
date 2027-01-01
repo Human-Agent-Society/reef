@@ -45,15 +45,6 @@ from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
-def commit_running_job(trainer):
-    """Commit the end of the job whose submission ``trainer`` committed, when one runs: a ``RecordingComponent`` job
-    ends in ``submit``, so its end is the trainer's next result."""
-    while trainer.job_running:
-        ended = advance_job(trainer.jobs)
-        assert ended is not None, "the running job has its end to commit"
-        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(ended))
-
-
 def train_body(receipt, samples=()):
     """An internal queue payload with already resolved members."""
     body = {"text": receipt, "session": "session-1", "artifact_id": "artifact-1"}
