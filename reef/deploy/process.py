@@ -288,7 +288,7 @@ class ProcessWorker:
             listener.close()
         self.listeners.clear()
         for fp in self._log_fps.values():
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(OSError):
                 fp.close()
 
     def describe(self) -> dict[str, Any]:

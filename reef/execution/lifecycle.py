@@ -2,6 +2,10 @@
 
 import math
 from abc import ABC, abstractmethod
+from collections.abc import Callable
+from contextlib import ExitStack
+from traceback import format_exception
+from types import TracebackType
 
 
 class Execution(ABC):
@@ -37,3 +41,31 @@ def validate_wait_timeout(timeout_seconds: float | None) -> None:
         or timeout_seconds < 0
     ):
         raise ValueError("timeout_seconds must be finite and nonnegative, or None")
+
+
+def release_after_failure(failure: BaseException, *actions: Callable[[], object]) -> None:
+    """Run each release action in order, keeping the startup failure primary if cleanup also fails.
+
+    The caller re-raises the startup failure with its original cause and context. Each cleanup traceback
+    becomes a separate note so nested rollbacks cannot overwrite earlier diagnostics.
+    """
+
+    def note_failure(
+        kind: type[BaseException] | None, error: BaseException | None, traceback: TracebackType | None
+    ) -> bool:
+        if not isinstance(error, Exception):
+            return False
+        # The active startup failure is also the implicit context of the cleanup error.
+        detail = "".join(format_exception(error, chain=False)).rstrip()
+        failure.add_note(f"Cleanup failed during rollback.\n{detail}")
+        return True
+
+    def release(action: Callable[[], object]) -> None:
+        # Handle each action in isolation. A later ordinary error must not suppress a pending interruption.
+        with ExitStack() as report:
+            report.push(note_failure)
+            action()
+
+    with ExitStack() as cleanup:
+        for action in reversed(actions):
+            cleanup.callback(release, action)

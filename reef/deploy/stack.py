@@ -17,6 +17,7 @@ import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -28,6 +29,7 @@ from reef.execution.executor.base import Executor, LaunchCancellation
 from reef.execution.executor.config import ExecutorSelection, role_executor_settings, select_executor
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.ray_runtime import RayRuntimeLease, acquire_ray_runtime
+from reef.execution.lifecycle import release_after_failure
 from reef.routing.managed.containers import ContainerCommandError
 from reef.routing.managed.deployment_controller import RoutingDeploymentController
 from reef.routing.managed.deployment_controller_policy import RoutingDeploymentError
@@ -138,11 +140,10 @@ class _Stack:
                 ready = executor.rpc(
                     0, "probe", args=(process["name"], min(5, remaining)), timeout=min(5, remaining) + 2
                 )
-            except Exception:
+            except Exception as failure:
                 # A failed probe can be the first observation of a child's exit.
                 # Preserve its last output without replacing the startup error.
-                with suppress(Exception):
-                    self._drain_log(process["name"])
+                release_after_failure(failure, partial(self._drain_log, process["name"]))
                 raise
             self._drain_log(process["name"])
             if ready:

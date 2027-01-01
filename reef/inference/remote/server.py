@@ -423,6 +423,6 @@ class RemoteInferenceServer:
         except asyncio.CancelledError:
             client_gone = True
             await wait_ended(relay_task)
-            with suppress(BaseException):
-                relay_task.result()
+            if not relay_task.cancelled():
+                relay_task.exception()
             raise

@@ -10,12 +10,12 @@ from __future__ import annotations
 import copy
 import logging
 from collections.abc import Mapping
-from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from reef.execution.executor.base import Executor, ExecutorLaunch
 from reef.execution.executor.failure import ExecutorFailureListener
+from reef.execution.lifecycle import release_after_failure
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.executors.config import slime_executor_class
 from reef.train.slime_backend.reef_adapters.preflight import validate_update_weight_transport
@@ -130,9 +130,8 @@ class SlimeTrainGroup:
                 raise RuntimeError(f"Slime workers disagree on training parallel config: {layouts!r}")
             self.train_parallel_config = layouts[0]
             return start_ids
-        except BaseException:
-            with suppress(Exception):
-                self.release()
+        except BaseException as failure:
+            release_after_failure(failure, self.release)
             raise
 
     def release(self) -> None:
@@ -397,11 +396,8 @@ def create_train_groups(
         if args.start_rollout_id is None:
             args.start_rollout_id = start_rollout_ids[0]
         return actor_group, critic_group
-    except BaseException:
-        for group in (critic_group, actor_group):
-            if group is not None:
-                with suppress(Exception):
-                    group.release()
+    except BaseException as failure:
+        release_after_failure(failure, *(group.release for group in (critic_group, actor_group) if group is not None))
         raise
 
 
