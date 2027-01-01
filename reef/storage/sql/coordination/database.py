@@ -41,6 +41,7 @@ from reef.storage.sql.setup import (
     advisory_lock_key,
     advisory_lock_namespace_of,
     configure_sqlite_wal,
+    optimize_sqlite,
     postgres_url,
     validate_postgres_schema,
 )
@@ -315,6 +316,7 @@ class SQLiteCoordinationDatabase(CoordinationDatabase):
                 # Serialize the table creation of concurrent openers.
                 self.open.exec_driver_sql("BEGIN IMMEDIATE")
                 self.create(self.open, metadata)
+                optimize_sqlite(self.open)
         except BaseException:
             self.close()
             raise

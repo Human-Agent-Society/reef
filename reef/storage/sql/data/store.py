@@ -85,6 +85,7 @@ from reef.storage.sql.setup import (
     advisory_lock_key,
     advisory_lock_namespace_of,
     configure_sqlite_wal,
+    optimize_sqlite,
     postgres_url,
     validate_postgres_schema,
 )
@@ -411,6 +412,7 @@ class SQLiteDataStore(SQLDataStore):
                     self.connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
                 )
                 self.call_totals.start_call_total_fill(self.connection)
+                optimize_sqlite(self.connection)
 
     @contextmanager
     def transaction(
