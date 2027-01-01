@@ -570,8 +570,13 @@ jobs:
           test -s coverage-inputs/.coverage.source
           test -s coverage-inputs/.coverage.sandbox
           python -m coverage combine coverage-inputs/.coverage.source coverage-inputs/.coverage.sandbox
-          python -m coverage report
-          python -m coverage xml
+          # XML enforces the configured floor. Analyze the files a second time
+          # only when per-file diagnostics can help explain a failure.
+          python -m coverage xml || {
+            status=$?
+            python -m coverage report || true
+            exit "$status"
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.python-version == '3.12'
         with:
