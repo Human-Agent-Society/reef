@@ -8,6 +8,8 @@ from typing import Any
 
 from aiohttp import web
 
+from reef.core.errors import RequestStatusError
+from reef.core.http.errors import model_route
 from reef.core.values import strict_json_object
 
 
@@ -32,6 +34,17 @@ class UploadAcceptance(ABC):
 UPLOAD_ACCEPTANCE = web.AppKey("reef_request_acceptance", UploadAcceptance)
 
 
+def query_int(request: web.Request, name: str, default: int) -> int:
+    """Read a query integer that can be bound by both SQLite and PostgreSQL."""
+    try:
+        value = int(request.query.get(name, str(default)))
+    except ValueError:
+        raise web.HTTPBadRequest(text=f"{name} must be an integer") from None
+    if not -(1 << 63) <= value < 1 << 63:
+        raise web.HTTPBadRequest(text=f"{name} must fit in a signed 64-bit integer")
+    return value
+
+
 async def read_object(request: web.Request, *, strict: bool = False) -> dict[str, Any]:
     """The decoded JSON body, which must be an object; anything else is a 400, never a traceback.
 
@@ -40,14 +53,21 @@ async def read_object(request: web.Request, *, strict: bool = False) -> dict[str
     ends after the deployment began stopping is refused before it reaches any model.
     """
     acceptance = request.app.get(UPLOAD_ACCEPTANCE)
-    if acceptance is None:
-        data = await request.read()
-    else:
-        try:
-            data = await asyncio.wait_for(request.read(), acceptance.body_timeout_seconds)
-        except TimeoutError as exc:
-            raise web.HTTPRequestTimeout(text="request body deadline exceeded") from exc
-        acceptance.check_upload_complete()
+    try:
+        if acceptance is None:
+            data = await request.read()
+        else:
+            try:
+                data = await asyncio.wait_for(request.read(), acceptance.body_timeout_seconds)
+            except TimeoutError as exc:
+                raise web.HTTPRequestTimeout(text="request body deadline exceeded") from exc
+            acceptance.check_upload_complete()
+    except web.HTTPRequestEntityTooLarge as exc:
+        if model_route(request):
+            raise
+        raise RequestStatusError(
+            exc.text, code="limit_exceeded", status=413, max_body_bytes=request.client_max_size
+        ) from exc
     if strict:
         try:
             return strict_json_object(data)

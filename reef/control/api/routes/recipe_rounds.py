@@ -20,7 +20,7 @@ from functools import partial
 from aiohttp import web
 
 from reef.control.api.request_handling import RequestHandling
-from reef.control.api.routes.data import archive_response, query_int
+from reef.control.api.routes.data import archive_response
 from reef.control.evaluation_reads import EvaluationReads
 from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations import recipe_actions, recipe_artifacts, recipe_evaluations, recipe_sets, recipe_tasks
@@ -37,7 +37,7 @@ from reef.control.recipe.rounds.models import StateNamespace, round_phase_of
 from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.core.errors import MissingResourceError, RequestStatusError
 from reef.core.http.auth import RoundCredential, RoundPhase, holds_service_token, round_credential
-from reef.core.http.payload import read_object
+from reef.core.http.payload import query_int, read_object
 from reef.core.http.web import add_public_route
 from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.protocol.base import JsonValue, require_text
@@ -137,8 +137,8 @@ def register_recipe_round_routes(
     async def get_records(request: web.Request) -> web.Response:
         credential = credential_of(request)
         try:
-            after_sequence = int(request.query.get("after_sequence", "0"))
-            limit = int(request.query.get("limit", "50"))
+            after_sequence = query_int(request, "after_sequence", 0)
+            limit = query_int(request, "limit", 50)
         except ValueError:
             raise ValueError("after_sequence and limit are integers") from None
         if after_sequence < 0 or not 1 <= limit <= MAX_RECORD_PAGE:
@@ -308,7 +308,7 @@ def register_recipe_round_routes(
         scenario, run_id = request.match_info["scenario"], request.match_info["run_id"]
         try:
             round_number = int(request.match_info["round"])
-            attempt = int(request.query["attempt"]) if "attempt" in request.query else None
+            attempt = query_int(request, "attempt", 0) if "attempt" in request.query else None
         except ValueError:
             raise ValueError("a round and an attempt are integers") from None
         if round_number < 0:

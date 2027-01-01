@@ -4,8 +4,7 @@ Every route raises domain errors and lets this middleware translate them;
 routes never carry their own try/except tables. The table is ordered most
 specific first because a domain exception can mark both a missing resource
 and an unavailable service. Every domain exception is a ``ReefError``.
-An ``InternalError`` is not the caller's fault: the middleware does not
-translate it, so the route answers HTTP 500.
+Unexpected service failures return a generic 500 with a request ID.
 
 A refused request gets one JSON body (``error_response``)::
 
@@ -270,7 +269,7 @@ async def translate_errors(request: web.Request, handler):
 
     A mapped domain error (``ERROR_STATUS_TABLE``) answers ``translate_error``, or ``translate_model_error`` on a
     ``MODEL_ROUTES`` route. An HTTP error that a route raised with a text body answers ``translate_http_error``,
-    except on a model route. An ``InternalError`` and any other exception pass, so the route answers 500.
+    except on a model route. Unexpected failures give a generic JSON 500 on service routes.
 
     The log of a mapped error holds its text. On a model route, a 4xx that Reef itself refused logs only the type
     and the status, because its text can repeat the client's request. Once ``RESPONSE_STARTED`` is set on the
@@ -281,8 +280,6 @@ async def translate_errors(request: web.Request, handler):
     """
     try:
         return await handler(request)
-    except InternalError:
-        raise
     except web.HTTPException as exc:
         if request.get(RESPONSE_STARTED, False):
             logger.warning(
@@ -300,7 +297,7 @@ async def translate_errors(request: web.Request, handler):
         if answer is None:
             raise
         raise raised_answer(answer) from exc
-    except tuple(error_type for error_type, _ in ERROR_STATUS_TABLE) as exc:
+    except Exception as exc:
         if request.get(RESPONSE_STARTED, False):
             redact = model_route(request) and not isinstance(exc, UpstreamStatusError)
             if redact:
@@ -326,7 +323,13 @@ async def translate_errors(request: web.Request, handler):
             raise
         translated = translate_model_error(exc) if model_route(request) else translate_error(exc)
         if translated is None:
-            raise RuntimeError("mapped service error did not translate") from exc
+            if model_route(request) or isinstance(exc, TimeoutError):
+                raise
+            translated = error_response(500, "internal_error", "Internal server error", retryable=False)
+            logger.exception(
+                "%s %r failed (request %s)", request.method, request.path, translated.headers["X-Request-ID"]
+            )
+            raise raised_answer(translated) from exc
         if model_route(request) and translated.status < 500 and not isinstance(exc, UpstreamStatusError):
             # The text of these refusals can repeat the client's request, at any length.
             logger.warning(

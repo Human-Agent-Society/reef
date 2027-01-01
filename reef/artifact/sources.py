@@ -26,7 +26,7 @@ from typing import Any, Self, cast
 from urllib.parse import unquote
 
 from huggingface_hub import HfApi
-from huggingface_hub.errors import HfHubHTTPError, RepositoryNotFoundError, RevisionNotFoundError
+from huggingface_hub.errors import HTTPError, RepositoryNotFoundError, RevisionNotFoundError
 
 from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.composite import link_or_copy
@@ -416,7 +416,7 @@ class HuggingFaceRevisionFiles(SourceFiles):
             info = self.api.model_info(repo, revision=revision, files_metadata=True)
         except (RepositoryNotFoundError, RevisionNotFoundError) as exc:
             raise ValueError(f"{named} names no revision that the service can read: {exc}") from exc
-        except (HfHubHTTPError, OSError) as exc:
+        except (HTTPError, OSError) as exc:
             raise ArtifactSourceError(f"failed to list {named}: {exc}") from exc
         self.revision = HuggingFaceRevision(repo, str(info.sha))
         self.pinned = revision == self.revision.commit
@@ -460,7 +460,7 @@ class HuggingFaceRevisionFiles(SourceFiles):
         try:
             # Without dry_run, the download gives the cached file's path.
             return Path(cast(str, self.api.hf_hub_download(self.revision.repo, path, revision=self.revision.commit)))
-        except (HfHubHTTPError, OSError) as exc:
+        except (HTTPError, OSError) as exc:
             raise ArtifactSourceError(f"failed to read {path} of {self.revision.uri}: {exc}") from exc
 
 
