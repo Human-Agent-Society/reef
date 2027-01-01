@@ -900,7 +900,12 @@ def stored_message(message: str, default: str = "no message") -> str:
 
 
 @pytest.mark.integration
-def test_a_worker_warns_once_with_the_persisted_failure_after_its_last_attempt(caplog):
+def test_a_worker_warns_once_with_the_persisted_failure_after_its_last_attempt(caplog, monkeypatch):
+    # Keep the raw exception trace in this process. The xdist report channel can only carry UTF-8.
+    logger = logging.Logger(workers.__name__, level=logging.WARNING)
+    logger.addHandler(caplog.handler)
+    monkeypatch.setattr(workers, "logger", logger)
+
     @settings(max_examples=12, deadline=None)
     @given(
         st.sampled_from([ItemFailedError, ValueError, PluginConfigError, RuntimeConfigError, RuntimeError]),
@@ -914,6 +919,7 @@ def test_a_worker_warns_once_with_the_persisted_failure_after_its_last_attempt(c
     @example(RuntimeConfigError, "bad runtime config", 2)
     @example(RuntimeError, "modal run failed:\n  the export failed\n", 2)
     @example(RuntimeError, "", 1)
+    @example(RuntimeError, "retry\udb6d", 2)
     def check(error_type, message, limit):
         caplog.clear()
         terminal_attempt = limit if error_type in (RuntimeError, RuntimeConfigError) else 1
@@ -937,9 +943,11 @@ def test_a_worker_warns_once_with_the_persisted_failure_after_its_last_attempt(c
             assert item.state == "failed"
             assert not worker.run_once()
             assert warnings_of(caplog) == [f"work item jobs/a of scenario s failed: {expected}"]
+            errors = [record.exc_info[1] for record in caplog.records if record.levelno == logging.ERROR]
+            assert len(errors) == (0 if error_type is ItemFailedError else terminal_attempt)
+            assert all(type(error) is error_type and str(error) == message for error in errors)
 
-    with caplog.at_level(logging.WARNING, logger="reef.execution.workers"):
-        check()
+    check()
 
 
 @pytest.mark.unit
