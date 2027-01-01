@@ -97,6 +97,9 @@ the right column compare Reef behavior with concrete expectations.
 | Shared trajectories | With disjoint releases and no intervening writes, paging and release order preserve total bytes charged when the last reference leaves. | storage/test_data_store.py |
 | Process log | For append-only output and serialized drains, each nonempty read extends the prefix since launch exactly once and strictly reduces the initial backlog. | deploy/test_process_executors.py |
 | Trial cleanup | For services sharing a lease file, exclusive startup cleanup never overlaps a serving replica, even with a gap between releasing the exclusive lock and acquiring a shared lock. | deploy/test_service_properties.py |
+| Decoded stop strings | Before the first match, keeping the longest stop length minus one characters prevents disclosure of any future match. One fewer can leak text. | inference/engines/vllm/test_vllm_chat_capture.py |
+| Responses event order | Starting empty, each insertion and release keeps the published indices contiguous and the pending indices exactly those received beyond the prefix. | inference/test_dialects.py |
+| Repeated prompts | Automatic links to the oldest identical request add at most one retry per distinct request length on a new path. Newest-copy linking violates this bound. | core/test_trajectory_index.py |
 | Tool announcements | For path-independent matches, the earliest path for each prefix stays optimal under skip and take transitions. | inference/test_chat_stream.py |
 
 [Validator checks](../tests/core/test_state_invariants.py) enumerate 320 work-state tuples and

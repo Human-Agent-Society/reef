@@ -5,7 +5,25 @@ models, not of the Python interpreter, thread interleavings, a database implemen
 """
 
 import pytest
-from z3 import And, Array, Bool, Bools, If, Implies, Int, Ints, IntSort, Not, Or, Reals, Solver, Store, sat, unsat
+from z3 import (
+    And,
+    Array,
+    Bool,
+    Bools,
+    BoolSort,
+    If,
+    Implies,
+    Int,
+    Ints,
+    IntSort,
+    Not,
+    Or,
+    Reals,
+    Solver,
+    Store,
+    sat,
+    unsat,
+)
 
 from reef.core.work.queue import MAX_LOG_LINES
 from reef.execution.work_logs import MAX_FLUSH_RETRIES
@@ -486,3 +504,83 @@ def test_a_completed_submission_cannot_execute_twice_under_the_run_lock():
         Implies(published, runs == count),
         after_time == original,
     )
+
+
+@pytest.mark.unit
+def test_a_stop_crossing_the_decode_boundary_cannot_retract_visible_text():
+    """StopBuffer.feed before any complete match. Positions count decoded characters, with an exclusive end."""
+    decoded, longest, size, end = Ints("decoded longest size end")
+    before = [decoded >= 0, longest >= size, size >= 1, end > decoded, end >= size]
+    visible = If(decoded < longest, 0, decoded - longest + 1)
+    prove(
+        before,
+        And(visible >= 0, visible <= decoded),
+        decoded - visible <= longest - 1,
+        visible <= end - size,
+        Implies(And(decoded >= longest, size == longest, end == decoded + 1), visible == end - size),
+    )
+    # Withholding even one fewer character can reveal a future stop.
+    witness = Solver()
+    witness.add(*before)
+    assert witness.check(visible < decoded, visible + 1 > end - size) == sat
+
+
+@pytest.mark.unit
+def test_a_responses_release_preserves_exactly_the_unpublished_indices():
+    """ResponsesCall.event_frames inserts at most one new index, then drains one position at a time.
+
+    Start with no received or pending indices and frontier zero. The probe is arbitrary. A drain step
+    with no new insertion models another iteration of the while loop.
+    """
+    frontier, incoming, probe = Ints("frontier incoming probe")
+    adding = Bool("adding")
+    received = Array("received", IntSort(), BoolSort())
+    pending = Array("pending", IntSort(), BoolSort())
+    seen = If(adding, Store(received, incoming, True), received)
+    queued = If(adding, Store(pending, incoming, True), pending)
+    release = queued[frontier]
+    after = frontier + If(release, 1, 0)
+    waiting = If(release, Store(queued, frontier, False), queued)
+
+    def accounted(index):
+        return And(
+            Implies(index < frontier, received[index]),
+            pending[index] == And(received[index], index >= frontier),
+        )
+
+    prove(
+        [
+            frontier >= 0,
+            probe >= 0,
+            accounted(probe),
+            accounted(frontier),
+            Implies(adding, And(incoming >= frontier, Not(pending[incoming]))),
+        ],
+        Implies(probe < after, seen[probe]),
+        waiting[probe] == And(seen[probe], probe >= after),
+        Implies(And(probe >= frontier, probe < after), And(probe == frontier, queued[probe])),
+        Implies(Not(release), Not(seen[frontier])),
+    )
+
+
+@pytest.mark.unit
+def test_reusing_the_first_copy_bounds_automatic_paths_by_twice_the_number_of_lengths():
+    """A root has depth one and one distinct request length. Each edge preserves or increases length.
+
+    Equal-length edges retry exactly the same request. The first copy cannot itself be a retry.
+    The bound excludes explicit parent declarations and pre-existing chains.
+    """
+    levels, depth = Ints("levels depth")
+    copied, retry = Bools("copied retry")
+    # Reserve one slot for a retry after every first copy.
+    valid = [levels >= 1, depth >= 1, depth <= 2 * levels - If(copied, 0, 1)]
+    next_levels = levels + If(retry, 0, 1)
+    prove(
+        [*valid, Implies(retry, Not(copied))],
+        depth + 1 <= 2 * next_levels - If(retry, 0, 1),
+        Implies(retry, depth + 1 <= 2 * levels),
+    )
+    # The old newest-copy rule allows a third node with only one request length.
+    witness = Solver()
+    witness.add(*valid)
+    assert witness.check(copied, retry, levels == 1, depth + 1 > 2 * next_levels) == sat
