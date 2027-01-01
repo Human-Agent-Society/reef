@@ -8,9 +8,12 @@ import sys
 from concurrent.futures import Future
 from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "recipes" / "sao" / "examples" / "imo_answerbench"
 
@@ -54,12 +57,14 @@ def stream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ModuleType:
     for name in [name for name in sys.modules if name.split(".")[0] in ("harness", "training_state")]:
         monkeypatch.delitem(sys.modules, name)
     monkeypatch.syspath_prepend(str(EXAMPLE))
-    spec = importlib.util.spec_from_file_location("sao_stream", EXAMPLE / "stream.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    yield module
-    for name in [name for name in sys.modules if name.split(".")[0] in ("harness", "training_state")]:
-        del sys.modules[name]
+    try:
+        spec = importlib.util.spec_from_file_location("sao_stream", EXAMPLE / "stream.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        yield module
+    finally:
+        for name in [name for name in sys.modules if name.split(".")[0] in ("harness", "training_state")]:
+            del sys.modules[name]
 
 
 def run_driver(stream: ModuleType, monkeypatch: pytest.MonkeyPatch, progress: Progress, reasons: list[str]) -> list:
@@ -209,3 +214,45 @@ def test_a_rollout_goes_on_when_the_read_of_the_serving_version_fails(stream, mo
     assert stream.serving_artifact() is None
     # Nothing listens on Reef's port: the rollout failed, and the driver tries it again.
     assert issubclass(ConnectionRefusedError, stream.ROLLOUT_FAILURES)
+
+
+def test_failed_stream_import_restores_example_modules(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    original = ModuleType("harness")
+    monkeypatch.setitem(sys.modules, "harness", original)
+    monkeypatch.delitem(sys.modules, "training_state", raising=False)
+    (tmp_path / "harness.py").write_text("")
+    (tmp_path / "training_state.py").write_text("")
+    (tmp_path / "stream.py").write_text("import harness, training_state\nraise RuntimeError('bad settings')\n")
+    with monkeypatch.context() as patch:
+        patch.setattr(sys.modules[__name__], "EXAMPLE", tmp_path)
+        with pytest.raises(RuntimeError, match="bad settings"):
+            next(stream.__wrapped__(patch, tmp_path))
+    assert sys.modules["harness"] is original
+    assert "training_state" not in sys.modules
+
+
+# Fixes: d7a5e2dd7
+@pytest.mark.unit
+@settings(deadline=None, max_examples=16)
+@given(st.sets(st.sampled_from(["harness", "harness.child", "training_state"])), st.booleans())
+def test_failed_stream_setup_preserves_the_original_imports(existing: set[str], nested: bool) -> None:
+    names = ("harness", "harness.child", "training_state")
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as outer:
+        root = Path(directory)
+        (root / "harness").mkdir()
+        (root / "harness/__init__.py").write_text("")
+        (root / "harness/child.py").write_text("")
+        (root / "training_state.py").write_text("")
+        imports = "import harness.child" if nested else "import harness"
+        (root / "stream.py").write_text(f"{imports}\nimport training_state\nraise RuntimeError('setup failed')\n")
+        previous = {name: ModuleType(name) for name in existing}
+        for name in names:
+            if name in previous:
+                outer.setitem(sys.modules, name, previous[name])
+            else:
+                outer.delitem(sys.modules, name, raising=False)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(sys.modules[__name__], "EXAMPLE", root)
+            with pytest.raises(RuntimeError, match="setup failed"):
+                next(stream.__wrapped__(patch, root))
+        assert {name: sys.modules[name] for name in names if name in sys.modules} == previous

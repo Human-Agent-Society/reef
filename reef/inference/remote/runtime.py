@@ -269,6 +269,9 @@ class ComponentEngines(ServingEngines):
     def check_health(self) -> None:
         self.service.check_health()
 
+    def check_engines_health(self) -> None:
+        self.service.check_engines_health()
+
 
 def with_model(engine_config: Mapping[str, Any], model: str) -> dict[str, Any]:
     """``engine_config``, the input of a serving engine (``serving_engine_config``), with the engines loading

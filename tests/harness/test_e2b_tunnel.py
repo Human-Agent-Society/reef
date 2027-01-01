@@ -28,6 +28,7 @@ import pytest
 from tests.support.polling import wait_until
 
 from reef.execution.sandbox import relay as relay_module
+from reef.execution.sandbox import remote as remote_module
 from reef.execution.sandbox.e2b.executor import TRAFFIC_ACCESS_TOKEN_HEADER, E2BExecutor, E2BSession, template_alias
 from reef.execution.sandbox.process import (
     ProcessOutcome,
@@ -472,7 +473,9 @@ def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content(drop_at:
 
 
 @pytest.mark.unit
-def test_a_reply_that_a_proxy_sends_on_with_its_length_reaches_the_process() -> None:
+def test_a_reply_that_a_proxy_sends_on_with_its_length_reaches_the_process(monkeypatch) -> None:
+    # Let the last idle GET finish during teardown, before another test captures stderr.
+    monkeypatch.setattr(relay_module, "POLL_SECONDS", 0.2)
     # A proxy that has the whole chunked reply before it sends the headers on can give it a Content-Length.
     relay = Relay("test-secret")
     relay_server = serve(relay.tunnel_handler())
@@ -501,7 +504,8 @@ def test_a_reply_that_a_proxy_sends_on_with_its_length_reaches_the_process() -> 
                 self.send_header("Content-Type", answer.getheader("Content-Type", ""))
                 self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            if data:  # A 204 has no body. The stopped pump can already have closed its poll.
+                self.wfile.write(data)
 
         def do_GET(self) -> None:
             self.send_on(b"")
@@ -1169,14 +1173,12 @@ def test_a_reply_that_the_relay_stops_reading_fails_and_frees_its_poller(monkeyp
     pump = TunnelPump(
         f"http://127.0.0.1:{tunnel_server.server_port}", "test-secret", LoopbackPort(gateway_server.server_port)
     )
-    caller = threading.Thread(
-        target=lambda: urllib.request.urlopen(
-            post(f"http://127.0.0.1:{local_server.server_port}/large", {}), timeout=10
-        ).read()
-    )
     try:
         pump.start(timeout=60)
-        caller.start()
+        with pytest.raises(urllib.error.HTTPError) as failed:
+            urllib.request.urlopen(post(f"http://127.0.0.1:{local_server.server_port}/large", {}), timeout=10)
+        with closing(failed.value):
+            assert failed.value.code == 502
         deadline = time.monotonic() + 60
         while (len(replies) < 2 or pump.active) and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -1187,7 +1189,148 @@ def test_a_reply_that_the_relay_stops_reading_fails_and_frees_its_poller(monkeyp
     finally:
         hold.set()
         pump.stop()
-        caller.join(10)
         for server in (local_server, tunnel_server, gateway_server):
             server.shutdown()
             server.server_close()
+
+
+@pytest.mark.unit
+def test_relay_and_pump_cover_configured_answer_seconds_past_default(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(relay_module, "ANSWER_SECONDS", 0.05)
+    monkeypatch.setattr(remote_module, "ANSWER_SECONDS", 0.05)
+    monkeypatch.setattr(relay_module, "POLL_SECONDS", 0.05)
+    payload = json.dumps({"ran": True, "timed_out": "the trial ran past its 4000 s limit"}).encode()
+
+    class DelayedGateway(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            time.sleep(0.2)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    gateway_server = serve(DelayedGateway)
+    try:
+        # Both the relay and the pump honor an explicit answer_seconds above the module default.
+        relay = Relay("test-secret", answer_seconds=2.0)
+        local_server, tunnel_server = serve(relay.local_handler()), serve(relay.tunnel_handler())
+        pump = TunnelPump(
+            f"http://127.0.0.1:{tunnel_server.server_port}",
+            "test-secret",
+            LoopbackPort(gateway_server.server_port),
+            answer_seconds=2.0,
+        )
+        try:
+            pump.start(timeout=60)
+            started = time.monotonic()
+            with urllib.request.urlopen(
+                post(f"http://127.0.0.1:{local_server.server_port}/trial", {}), timeout=10
+            ) as r:
+                assert r.status == 200
+                assert json.loads(r.read()) == json.loads(payload)
+            assert time.monotonic() - started >= 0.15
+        finally:
+            pump.stop()
+            for server in (local_server, tunnel_server):
+                server.shutdown()
+                server.server_close()
+
+        # When only the pump uses the shorter deadline, its sock_read timeout fires with 502 instead of 3600 s.
+        relay = Relay("test-secret", answer_seconds=2.0)
+        local_server, tunnel_server = serve(relay.local_handler()), serve(relay.tunnel_handler())
+        pump = TunnelPump(
+            f"http://127.0.0.1:{tunnel_server.server_port}",
+            "test-secret",
+            LoopbackPort(gateway_server.server_port),
+            answer_seconds=0.05,
+        )
+        try:
+            pump.start(timeout=60)
+            with pytest.raises(urllib.error.HTTPError) as failed:
+                urllib.request.urlopen(post(f"http://127.0.0.1:{local_server.server_port}/trial", {}), timeout=10)
+            assert failed.value.code == 502
+        finally:
+            pump.stop()
+            for server in (local_server, tunnel_server):
+                server.shutdown()
+                server.server_close()
+
+        # The standalone relay script accepts --answer-seconds and rejects invalid values.
+        secret_file = tmp_path / "secret"
+        secret_file.write_text("s3cret", encoding="utf-8")
+        bad = subprocess.run(
+            [
+                sys.executable,
+                str(RELAY_SCRIPT),
+                "--port",
+                "0",
+                "--tunnel-port",
+                "0",
+                "--tunnel-host",
+                "127.0.0.1",
+                "--secret-file",
+                str(secret_file),
+                "--answer-seconds",
+                "0",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert bad.returncode != 0
+        relay_proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(RELAY_SCRIPT),
+                "--port",
+                "0",
+                "--tunnel-port",
+                "0",
+                "--tunnel-host",
+                "127.0.0.1",
+                "--secret-file",
+                str(secret_file),
+                "--answer-seconds",
+                "2.0",
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert relay_proc.stdout is not None
+            ready = re.fullmatch(r"relay ready port=(\d+) tunnel-port=(\d+)", relay_proc.stdout.readline().strip())
+            assert ready is not None
+            local_port, tunnel_port = int(ready[1]), int(ready[2])
+            pump = TunnelPump(
+                f"http://127.0.0.1:{tunnel_port}",
+                "s3cret",
+                LoopbackPort(gateway_server.server_port),
+                answer_seconds=2.0,
+            )
+            try:
+                pump.start(timeout=60)
+                with urllib.request.urlopen(post(f"http://127.0.0.1:{local_port}/trial", {}), timeout=10) as r:
+                    assert r.status == 200
+                    assert json.loads(r.read()) == json.loads(payload)
+            finally:
+                pump.stop()
+        finally:
+            relay_proc.kill()
+            relay_proc.wait()
+    finally:
+        gateway_server.shutdown()
+        gateway_server.server_close()
+
+    for bad_value in (0, -1, float("inf"), float("nan"), True):
+        with pytest.raises(ValueError, match="answer_seconds"):
+            Relay("test-secret", answer_seconds=bad_value)
+        with pytest.raises(ValueError, match="answer_seconds"):
+            TunnelPump("http://127.0.0.1:1", "test-secret", LoopbackPort(1), answer_seconds=bad_value)

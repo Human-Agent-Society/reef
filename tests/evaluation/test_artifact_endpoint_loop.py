@@ -6,6 +6,7 @@ import gc
 import http.client
 import json
 import socket
+import struct
 import threading
 import urllib.error
 import urllib.request
@@ -14,6 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.serving import ServedArtifact
 from reef.evaluation.service import artifact_endpoint_server
@@ -224,6 +227,34 @@ def test_artifact_endpoint_returns_503_when_closed_before_stream_headers() -> No
         assert events == ["close", "release"]
 
 
+# Fixes: 7f29b4ea0
+@settings(max_examples=12, deadline=None)
+@given(st.sampled_from(["artifact", "served_model"]), st.text(max_size=50), st.booleans(), st.integers(0, 1024))
+@example("artifact", "unfinished", True, 3)
+def test_cut_stream_closes_only_its_response_and_the_next_request_can_finish(kind, text, reset, position):
+    """After any split in the first event, an incomplete stream must fail the HTTP read."""
+    body = b"data: " + json.dumps({"text": text}, ensure_ascii=False).encode() + b"\n\n"
+    split = 1 + position % (len(body) - 1)
+    done = b"data: [DONE]\n\n"
+
+    async def cut():
+        yield body[:split]
+        yield body[split:]
+        if reset:
+            raise ConnectionResetError("engine disconnected")
+
+    async def complete():
+        yield body
+        yield done
+
+    with open_endpoint(kind) as endpoint:
+        answer_chunks(endpoint, cut)
+        with pytest.raises((http.client.IncompleteRead, ConnectionError)):
+            post_json(endpoint.url, {"stream": True})
+        answer_chunks(endpoint, complete)
+        assert post_json(endpoint.url, {"stream": True}) == (200, body + done)
+
+
 @pytest.mark.parametrize("kind", ["artifact", "served_model"])
 def test_a_stream_that_fails_or_never_ends_cuts_its_answer_alone(kind: str, monkeypatch, caplog) -> None:
     async def failing() -> AsyncIterator[bytes]:
@@ -364,12 +395,29 @@ def test_an_agent_gets_the_error_of_a_failed_call_also_when_the_capture_observer
         def call_captured(self, turn) -> None:
             raise RuntimeError("the observer failed")
 
-    # A port that is bound and does not listen refuses each connection: the upstream does not answer. The socket
-    # stays bound during the call, so a server of another test cannot take the port.
+    # A local listener that accepts and immediately resets (SO_LINGER 1, 0) refuses each connection promptly on both
+    # Linux and macOS (XNU silently drops SYNs to a bound non-listening socket) while keeping the port reserved.
     proxy = SharedCaptureProxy()
-    with socket.socket() as unused:
-        unused.bind(("127.0.0.1", 0))
-        port = unused.getsockname()[1]
+    stopping = threading.Event()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(0.05)
+        port = listener.getsockname()[1]
+
+        def refuse() -> None:
+            while not stopping.is_set():
+                try:
+                    connection, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with connection, contextlib.suppress(OSError):
+                    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+        refuser = threading.Thread(target=refuse, daemon=True)
+        refuser.start()
         proxy.start()
         try:
             path = proxy.register_trial(
@@ -384,6 +432,8 @@ def test_an_agent_gets_the_error_of_a_failed_call_also_when_the_capture_observer
             turns = proxy.unregister_trial("trial-1")
         finally:
             proxy.stop()
+            stopping.set()
+            refuser.join(timeout=5.0)
     assert refused.value.code == 502 and b"reef-client serve" in refused.value.read()
     assert [turn["status"] for turn in turns] == [502]
 
@@ -423,6 +473,15 @@ def test_an_endpoint_stops_its_loop_when_a_call_or_the_connections_do_not_end(ki
     ]
     assert endpoint.server.loop is None and thread is not None and not thread.is_alive()
     assert loop is not None and loop.is_closed()
+
+    # A timed-out task can never run its done callback on the now closed loop.
+    async def restarted(path: str, payload: dict):
+        return 200, {"ok": True}
+
+    monkeypatch.setattr(endpoint, "answer", restarted)
+    with endpoint:
+        assert post_json(endpoint.url, {}) == (200, b'{"ok": true}')
+        assert all(task.get_loop() is endpoint.server.loop for task in endpoint.server.registration.inflight_tasks)
 
 
 def test_artifact_endpoint_closes_fast_without_five_second_stall() -> None:
@@ -585,3 +644,47 @@ def test_a_shared_host_refuses_the_call_of_a_rollout_that_does_not_drain(monkeyp
         assert refused.value.code == 503
     finally:
         host.close()
+
+
+def test_served_rollout_keeps_its_route_until_cancelled_calls_finish(monkeypatch) -> None:
+    from reef.evaluation.service.endpoints import LocalCandidateEndpoints
+
+    started, finish, released = threading.Event(), threading.Event(), threading.Event()
+
+    @contextlib.contextmanager
+    def serving_runtime(scenario, served):
+        try:
+            yield SimpleNamespace(serves_any_artifact=False)
+        finally:
+            released.set()
+
+    async def slow_call(self, path, payload):
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            while not finish.is_set():
+                await asyncio.sleep(0.01)
+            raise
+
+    monkeypatch.setattr(ArtifactEndpoint, "answer", slow_call)
+    served = ServedArtifact("art-1", "http://engine.test", "m")
+    rollout = SimpleNamespace(
+        scenario="s", served=served, evaluation_id="e", task_index=0, repeat=0, log_probs=False, serving_config=None
+    )
+    endpoints = LocalCandidateEndpoints(SimpleNamespace(serving_runtime=serving_runtime))
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with endpoints.open(rollout, served) as endpoint:
+                call = pool.submit(post_json, endpoint.url, {})
+                assert started.wait(timeout=5)
+                monkeypatch.setattr(artifact_endpoint_server, "LOOP_STEP_TIMEOUT_SECONDS", 0.2)
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                call.result(timeout=5)
+            assert refused.value.code == 503
+            assert not released.is_set()
+            finish.set()
+            assert released.wait(timeout=5)
+    finally:
+        finish.set()
+        endpoints.close()

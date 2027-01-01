@@ -113,9 +113,10 @@ Each round of `recipe/src/run.py` does two things:
 A rollout is stale when the version of its last call is not among the `max_artifact_lag + 1` newest versions that
 served.
 
-A reply ended abnormally when it reached a token limit, or when an abort, a filter or an error cut it. Reef
-[does not train such a reply](../../docs/reference/configuration-training.rst#what-a-job-of-trajectories-trains). So a
-truncated rollout with a low score teaches nothing: give the calls a token limit that most replies stay below.
+A reply ended abnormally when it reached a token limit, when a stop string ended it (`stop_sequence`, so a trajectory
+keeps the turn as context instead of training an unsampled end-of-turn token), or when an abort, a filter or an error
+cut it. Reef [does not train such a reply](../../docs/reference/configuration-training.rst#what-a-job-of-trajectories-trains).
+So a truncated rollout with a low score teaches nothing: give the calls a token limit that most replies stay below.
 
 Without enough rollouts, the round starts no job, and the next round opens when as many new reports came as are
 missing.

@@ -22,6 +22,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 
 from reef.core.work.queue import MAX_LOG_LINES, MAX_LOG_MESSAGE, WorkItem, WorkLogLine
+from reef.protocol.base import failure_text
 from reef.storage.coordination.work_queue import WorkConflictError, WorkQueue
 
 logger = logging.getLogger(__name__)
@@ -118,7 +119,7 @@ class AttemptLog:
                     record.created,
                     record.levelname,
                     record.name,
-                    record_text(record)[:MAX_LOG_MESSAGE],
+                    failure_text(record_text(record))[:MAX_LOG_MESSAGE],
                 )
             self.pending.append(line)
             self.count += 1

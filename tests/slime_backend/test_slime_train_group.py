@@ -28,6 +28,7 @@ def _worker(rank):
         init=_RemoteMethod(0),
         pop_metrics=_RemoteMethod({"rank": rank}),
         save_model=_RemoteMethod(f"saved-{rank}"),
+        export_hf=_RemoteMethod(f"exported-{rank}"),
         parallel_layout=_RemoteMethod({"dp_size": 2, "cp_size": 1}),
     )
 
@@ -68,9 +69,11 @@ def test_train_group_methods_fan_out(ray_group) -> None:
     # The start read the workers' parallel layout, which the batch split reads.
     assert group.train_parallel_config == {"dp_size": 2, "cp_size": 1}
     assert group.save_model(4, force_sync=True) == ["saved-0", "saved-1"]
+    assert group.export_hf(4) == ["exported-0", "exported-1"]
     for worker in workers:
         assert worker.parallel_layout.calls == [((), {})]
         assert worker.save_model.calls == [((4,), {"force_sync": True})]
+        assert worker.export_hf.calls == [((4,), {})]
     metrics = group.async_pop_metrics()
     assert isinstance(metrics, ExecutorFuture)
     assert resolve(metrics) == [{"rank": 0}, {"rank": 1}]  # every rank drains: the last pipeline stage logs a step

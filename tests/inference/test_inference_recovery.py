@@ -1,6 +1,8 @@
 """Backend-independent inference pause, recovery and termination contracts."""
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from reef.inference.engines.recovery import InferenceControl, InferenceEngineGroup
 
@@ -11,6 +13,7 @@ class MemoryEngines(InferenceEngineGroup):
         self.failure = None
         self.paused = False
         self.dead_engines = 0
+        self.record_slot_checks = False
 
     def event(self, name):
         self.events.append(name)
@@ -38,6 +41,13 @@ class MemoryEngines(InferenceEngineGroup):
     def terminate(self):
         self.event("terminate_engines")
         return 2
+
+    def require_live_slots(self):
+        if self.failure == "require_live_slots":
+            self.events.append("require_live_slots")
+            raise RuntimeError("failed require_live_slots")
+        if self.record_slot_checks:
+            self.events.append("require_live_slots")
 
 
 @pytest.fixture
@@ -71,15 +81,43 @@ def test_partial_pause_failure_preserves_recovery_barrier(control):
     assert engines.paused
 
 
-@pytest.mark.parametrize("failure", ["recover_engines", "pause_engines"])
+@pytest.mark.parametrize("failure", ["recover_engines", "pause_engines", "require_live_slots"])
 def test_recovery_failure_keeps_the_pause(control, failure):
     controller, engines, _ = control
     controller.pause()
-    if failure == "pause_engines":
+    if failure in ("pause_engines", "require_live_slots"):
         engines.dead_engines = 1
     engines.failure = failure
     with pytest.raises(RuntimeError, match=f"failed {failure}"):
         controller.recover()
+    assert controller.paused
+    assert not controller.pause_confirmed
+
+
+def test_recovery_checks_live_slots_only_while_paused(control):
+    controller, engines, events = control
+    engines.record_slot_checks = True
+    engines.dead_engines = 1
+    assert controller.recover() == 1
+    assert events == ["recover_engines"]
+
+    controller.pause()
+    events.clear()
+    assert controller.recover() == 0
+    assert events == ["recover_engines", "require_live_slots"]
+    assert controller.pause_confirmed
+
+    engines.dead_engines = 1
+    events.clear()
+    assert controller.recover() == 1
+    assert events == ["recover_engines", "pause_engines", "require_live_slots"]
+    assert controller.pause_confirmed
+
+    engines.failure = "require_live_slots"
+    events.clear()
+    with pytest.raises(RuntimeError, match="failed require_live_slots"):
+        controller.recover()
+    assert events == ["recover_engines", "require_live_slots"]
     assert controller.paused
     assert not controller.pause_confirmed
 
@@ -146,3 +184,27 @@ def test_recovery_skips_redundant_pause_only_when_confirmed_and_none_replaced(co
     assert controller.recover() == 0
     assert events == ["recover_engines", "pause_engines"]
     assert controller.pause_confirmed
+
+
+# Fixes: 830c203ab
+@given(st.lists(st.tuples(st.integers(0, 8), st.booleans()), min_size=1, max_size=12))
+def test_paused_recovery_cannot_reuse_confirmation_after_a_missing_slot(attempts):
+    events = []
+    engines = MemoryEngines(events)
+    engines.record_slot_checks = True
+    controller = InferenceControl(engines)
+    controller.pause()
+    confirmed = True
+    for replaced, missing in attempts:
+        events.clear()
+        engines.dead_engines = replaced
+        engines.failure = "require_live_slots" if missing else None
+        if missing:
+            with pytest.raises(RuntimeError, match="require_live_slots"):
+                controller.recover()
+        else:
+            assert controller.recover() == replaced
+        pauses = ["pause_engines"] if replaced or not confirmed else []
+        assert events == ["recover_engines", *pauses, "require_live_slots"]
+        confirmed = not missing
+        assert controller.paused and controller.pause_confirmed == confirmed

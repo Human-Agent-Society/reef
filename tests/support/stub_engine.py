@@ -96,6 +96,9 @@ class StubEngine:
     def continue_generation(self) -> dict[str, Any]:
         return {"success": True}
 
+    def check_health(self) -> None:
+        """Nothing to check: the stand-in engine owns no external server process."""
+
     def shutdown(self) -> None:
         """Nothing to stop: the engine holds no process. ``retire_engines`` calls this, then kills the actor."""
 

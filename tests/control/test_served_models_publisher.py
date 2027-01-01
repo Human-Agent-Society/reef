@@ -5,11 +5,13 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from threading import Event, RLock, Thread
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from sqlalchemy.event import listen, remove
 from sqlalchemy.exc import OperationalError
 from tests.support.polling import became_true, wait_for_value
@@ -399,7 +401,7 @@ def test_a_manual_retry_starts_at_once_and_resets_the_delay() -> None:
     fail_current_request(store, now=0.0)
     published_round(publisher, now=60.0)
     fail_current_request(store, now=60.0)
-    assert store.serving_requests.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
+    assert store.serving_requests.current_request("math").metadata[AUTOMATIC_RETRIES] == 1
 
     # Activate and restore publish with retry_failed: the retry starts before the 120 s delay ends.
     publisher.publish(registry.scenario, retry_failed=True, now=61.0)
@@ -723,3 +725,72 @@ def test_steady_state_round_skips_serving_writes(monkeypatch: pytest.MonkeyPatch
     assert len(request_calls) == 4
     publisher.stop()
     assert publisher.lease is None
+
+
+# Fixes: 533f5bb56
+@settings(max_examples=5, deadline=None)
+@given(st.integers(2, 4), st.integers(1, 1000))
+def test_the_lease_outlives_repeated_renewals_during_a_blocked_publish(renewals, epoch):
+    held = HeldRegistry(Runtime())
+    store = coordination(lease_seconds=1.5)
+    publisher = ServedModelsPublisher(
+        held, store, Instance(), instance_id=f"control-{epoch}", stop_delay_seconds=60, interval_seconds=0.02
+    )
+    publisher.start()
+    try:
+        assert held.reading.wait(15)
+        expires = store.control_lease.current().expires_at
+        for _ in range(renewals):
+            assert became_true(renewed_after(store, store.control_lease.current().expires_at), timeout_seconds=15)
+        assert store.control_lease.acquire("standby", now=expires + 0.001) is None
+        assert held.reads == 1 and store.serving_requests.current_request("math") is None
+    finally:
+        held.release.set()
+        publisher.stop()
+
+
+# Fixes: cafa64999
+@pytest.mark.unit
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.tuples(st.booleans(), st.booleans()), min_size=1, max_size=8))
+@example([(True, False), (False, False), (True, True), (False, True)])
+def test_every_publish_and_withdraw_enters_the_registry_before_the_scenario_lock(actions):
+    """A commit already holds a registry lock. Check both paths at each scenario lock acquisition."""
+    order = []
+
+    class ObservedRegistry(Registry):
+        @contextmanager
+        def lock_for(self, scenario, *, blocking=True):
+            with super().lock_for(scenario, blocking=blocking) as held:
+                order.append(scenario)
+                try:
+                    yield held
+                finally:
+                    order.pop()
+
+    registry = ObservedRegistry(Runtime())
+    observed = []
+
+    class ScenarioLock:
+        def __enter__(self):
+            observed.append(tuple(order))
+
+        def __exit__(self, *args):
+            assert observed[-1] == tuple(order)
+
+    store = coordination()
+    try:
+        publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control-1", stop_delay_seconds=60)
+        publisher.acquire(now=0.0)
+        publisher.scenario_locks["math"] = ScenarioLock()
+        for i, (publish, under_lock) in enumerate(actions, 1):
+            with registry.lock_for("math") if under_lock else nullcontext():
+                if publish:
+                    publisher.publish(registry.scenario, now=float(i))
+                else:
+                    publisher.withdraw("math", now=float(i))
+            assert observed[-1] == ("math",) * (1 + int(under_lock))
+            assert not order
+        assert len(observed) == len(actions)
+    finally:
+        store.close()

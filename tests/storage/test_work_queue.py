@@ -29,7 +29,15 @@ from reef.core.work.inference import (
     ScenarioModel,
     ScheduledStop,
 )
-from reef.core.work.queue import DEFERRED_ATTEMPTS, OPEN_STATES, RUN_SCOPE, NewWork, WorkItem, WorkLogLine
+from reef.core.work.queue import (
+    ATTEMPT_STARTED_AT,
+    DEFERRED_ATTEMPTS,
+    OPEN_STATES,
+    RUN_SCOPE,
+    NewWork,
+    WorkItem,
+    WorkLogLine,
+)
 from reef.execution import workers
 from reef.execution.workers import (
     ItemAttemptFailedError,
@@ -372,7 +380,8 @@ def test_a_deferred_give_back_counts_apart_and_only_for_the_attempt_that_holds_t
         attempt=first.attempt_count,
     )
     assert (deferred.stopped_attempt_count, deferred.deferred_attempt_count) == (1, 1)
-    assert deferred.metadata == {DEFERRED_ATTEMPTS: 1}
+    assert deferred.started_at is None and deferred.attempt_started_at == 1.0
+    assert deferred.metadata == {DEFERRED_ATTEMPTS: 1, ATTEMPT_STARTED_AT: {"attempt": 1, "at": 1.0}}
     # A worker that stops gives the item back too; that is no refusal of capacity. An item without the key, such as
     # one that an earlier Reef gave back, has the count 0.
     queue.take("jobs", "w", ["training_job:tinker"], now=31)
@@ -436,6 +445,70 @@ def test_assignment_records_the_current_attempts_run_scope(open_coordination):
     assert unscoped.run_scope is None
     # A worker from a release without run scopes leaves the previous metadata in place on take.
     assert dataclasses.replace(unscoped, metadata=scoped.metadata).run_scope is None
+
+
+@pytest.mark.unit
+def test_give_back_clears_started_at_until_an_attempt_runs_and_attempt_started_at_tracks_each_take(open_coordination):
+    queue = open_coordination().queue
+    queue.append(job("a"), now=0)
+    # Pure deferral and worker-stop waits clear started_at so wait time does not count as run time.
+    first = queue.take("jobs", "w", ["training_job:tinker"], now=10)
+    assert (first.started_at, first.attempt_started_at) == (10.0, 10.0)
+    deferred = queue.give_back("jobs", "a", "w", now=12, available_at=50, error="waiting for capacity", deferred=True)
+    assert (deferred.state, deferred.started_at, deferred.attempt_started_at) == ("queued", None, 10.0)
+    second = queue.take("jobs", "w", ["training_job:tinker"], now=50)
+    assert (second.started_at, second.attempt_started_at) == (50.0, 50.0)
+    stopped = queue.give_back("jobs", "a", "w", now=55, available_at=100)
+    assert (stopped.state, stopped.started_at, stopped.attempt_started_at) == ("queued", None, 50.0)
+    # A final deferred give-back when every attempt was deferred also leaves started_at as None.
+    third = queue.take("jobs", "w", ["training_job:tinker"], now=100)
+    assert (third.started_at, third.attempt_started_at) == (100.0, 100.0)
+    parked = queue.give_back("jobs", "a", "w", now=102, error="waiting for capacity", deferred=True, final=True)
+    assert (parked.state, parked.started_at, parked.attempt_started_at, parked.ended_at) == (
+        "failed",
+        None,
+        100.0,
+        102.0,
+    )
+    queue.retry("jobs", "a", now=200, keep_deferrals=True)
+    # The first attempt that actually runs (and fails) anchors started_at across subsequent deferrals and retries.
+    fourth = queue.take("jobs", "w", ["training_job:tinker"], now=5000)
+    assert (fourth.started_at, fourth.attempt_started_at) == (5000.0, 5000.0)
+    failed = queue.fail("jobs", "a", "w", "transient", retryable=True, now=5005)
+    assert (failed.state, failed.started_at, failed.attempt_started_at) == ("queued", 5000.0, 5000.0)
+    fifth = queue.take("jobs", "w", ["training_job:tinker"], now=6000)
+    assert (fifth.started_at, fifth.attempt_started_at) == (5000.0, 6000.0)
+    # A deferral after a real attempt keeps the earlier started_at.
+    later_deferred = queue.give_back("jobs", "a", "w", now=6005, error="waiting for capacity", deferred=True)
+    assert (later_deferred.started_at, later_deferred.attempt_started_at) == (5000.0, 6000.0)
+    sixth = queue.take("jobs", "w", ["training_job:tinker"], now=7000)
+    assert (sixth.started_at, sixth.attempt_started_at) == (5000.0, 7000.0)
+    done = queue.finish("jobs", "a", "w", {"ok": True}, now=7008)
+    assert (done.started_at, done.attempt_started_at, done.ended_at) == (5000.0, 7000.0, 7008.0)
+
+    # Callers cannot overwrite ATTEMPT_STARTED_AT through metadata mutations.
+    with pytest.raises(ValueError, match="reserved"):
+        queue.write_metadata("jobs", "a", ATTEMPT_STARTED_AT, {"attempt": 6, "at": 1.0})
+    with pytest.raises(ValueError, match="reserved"):
+        queue.retry("jobs", "a", now=7070, metadata={ATTEMPT_STARTED_AT: {"attempt": 6, "at": 1.0}})
+    with pytest.raises(ValueError, match="reserved"):
+        ItemAttemptFailedError(RuntimeError("failed"), {ATTEMPT_STARTED_AT: {"attempt": 6, "at": 1.0}})
+    queue.retry("jobs", "a", now=7070)
+    seventh = queue.take("jobs", "w", ["training_job:tinker"], now=7080)
+    with pytest.raises(ValueError, match="reserved"):
+        queue.fail("jobs", "a", "w", "failed", retryable=True, claim=seventh, metadata={ATTEMPT_STARTED_AT: None})
+    with pytest.raises(ValueError, match="reserved"):
+        queue.give_back("jobs", "a", "w", claim=seventh, metadata={ATTEMPT_STARTED_AT: None})
+    queue.fail("jobs", "a", "w", "failed", retryable=False, claim=seventh, now=7085)
+    with pytest.raises(ValueError, match="reserved"):
+        queue.relabel_failed("jobs", "a", "stopped", {ATTEMPT_STARTED_AT: None})
+
+    # Older rows without ATTEMPT_STARTED_AT fall back to started_at on attempt 1 only.
+    legacy_first = WorkItem("jobs", "legacy-1", "s", "k", {}, attempt_count=1, started_at=42.0)
+    assert legacy_first.attempt_started_at == 42.0
+    legacy_second = WorkItem("jobs", "legacy-2", "s", "k", {}, attempt_count=2, started_at=42.0)
+    assert legacy_second.attempt_started_at is None
+    assert WorkItem("jobs", "unstarted", "s", "k", {}).attempt_started_at is None
 
 
 @pytest.mark.unit
@@ -701,7 +774,8 @@ def test_a_new_attempt_with_the_same_worker_id_fences_checkpoint_writes(open_coo
         queue.write_metadata("jobs", "a", "content", "first", lease=("worker", first.attempt_count))
     with pytest.raises(WorkLeaseLostError):
         queue.append_progress("jobs", "a", "worker", {"content": "first"}, number=0, attempt=first.attempt_count)
-    assert queue.read("jobs", "a").metadata == {}
+    assert "content" not in queue.read("jobs", "a").metadata
+    assert queue.read("jobs", "a").attempt_started_at == replacement.attempt_started_at
     assert queue.read("jobs", "a").progress == ()
 
     saved = queue.write_metadata("jobs", "a", "content", "new", lease=("worker", replacement.attempt_count))
@@ -962,7 +1036,7 @@ def test_a_retried_item_waits_for_capacity_as_a_new_item_does(monkeypatch):
         again = queue.retry("jobs", "a")
         # The retry keeps the attempt counts and the other metadata, and counts the refusals from zero.
         assert (again.attempt_count, again.stopped_attempt_count, again.deferred_attempt_count) == (3, 2, 0)
-        assert again.metadata == {"run": "r1"}
+        assert DEFERRED_ATTEMPTS not in again.metadata and again.metadata["run"] == "r1"
         assert refused.run_once()
         item = queue.read("jobs", "a")
         assert (item.state, item.error) == ("queued", "waiting for sandbox capacity")
@@ -1070,8 +1144,9 @@ def test_a_producer_cancels_many_items_in_one_call_and_final_items_stay(open_coo
         queue.extend_lease("jobs", held.id, "w2", now=5)
     assert queue.cancel_items("jobs", requested, "again") == 0
     assert queue.cancel_items("jobs", [], "cancelled") == 0
+    assert queue.cancel_items("jobs", ids, "") == 0
     with pytest.raises(ValueError):
-        queue.cancel_items("jobs", ids, "")
+        queue.write_metadata("jobs", ids[0], "", "v")
 
 
 @pytest.mark.unit
@@ -1084,11 +1159,15 @@ def test_a_reader_sets_metadata_on_any_item_and_an_equal_value_changes_nothing(o
 
     # A final item takes metadata too; its state, result and times stay.
     noted = queue.write_metadata("jobs", "a", "experiment", {"run_id": "r"})
-    assert noted.metadata == {"experiment": {"run_id": "r"}}
+    assert noted.metadata == {"experiment": {"run_id": "r"}, ATTEMPT_STARTED_AT: {"attempt": 1, "at": 1.0}}
     assert (noted.state, noted.result, noted.ended_at) == ("finished", {"ok": True}, 2)
     assert noted.changed_sequence > done.changed_sequence
     assert queue.write_metadata("jobs", "a", "experiment", {"run_id": "r"}) == noted
-    assert queue.write_metadata("jobs", "a", "other", 1).metadata == {"experiment": {"run_id": "r"}, "other": 1}
+    assert queue.write_metadata("jobs", "a", "other", 1).metadata == {
+        "experiment": {"run_id": "r"},
+        "other": 1,
+        ATTEMPT_STARTED_AT: {"attempt": 1, "at": 1.0},
+    }
     # Retention counts from the end, not from the last metadata change.
     assert queue.maintenance.delete_final(finished_before=3) == 1
 
@@ -1410,6 +1489,146 @@ def test_unchanged_serving_request_skips_write_lock_and_checks_lease(open_coordi
     assert writes == []
     retried = table.request("s", payload, control_lease_number=lease.number, retry_failed=True, now=6)
     assert retried.id != first.id and writes == [WORK_SEQUENCE]
+
+
+@pytest.mark.unit
+def test_registered_calls_survive_withdrawal_and_block_stale_cache_hits(open_coordination):
+    stores = open_coordination()
+    lease = stores.lease.acquire("control", now=0)
+    table = stores.served
+    served = ServedArtifact("a", "http://engine", "model")
+    other = ServedArtifact("b", served.url, served.model_name)
+    table.write(ScenarioModel("s"), served, control_lease_number=lease.number)
+    table.write(ScenarioModel("t"), other, control_lease_number=lease.number)
+    sequence = table.changed_sequence()
+    first = table.begin_request("s", served)
+    second = table.begin_request("t", other)
+    assert first and second and first != second
+    assert table.begin_request("s", other) is None and table.changed_sequence() == sequence
+    harness = table.begin_request("s", other, require_artifact=False)
+    assert harness
+    table.end_request(harness)
+    assert not table.has_requests(ServedArtifact("a", served.url, "another-model"))
+    table.delete(ScenarioModel("s"), control_lease_number=lease.number)
+    assert table.begin_request("s", served) is None
+    table.end_request(second)
+    table.end_request(second)
+    assert table.has_requests(other)
+    table.end_request(first)
+    assert not table.has_requests(other)
+
+
+@pytest.mark.unit
+def test_one_statement_finds_the_due_stops_and_the_idle_ones(open_coordination):
+    stores = open_coordination()
+    lease = stores.lease.acquire("control", now=0)
+    table = stores.served
+    assert table.due_or_idle_stops(10) == ()
+    due = ScheduledStop(ServedArtifact("due", "http://one", "m1"), 10)
+    busy = ScheduledStop(ServedArtifact("busy", "http://two", "m2"), 20)
+    # Each idle endpoint has the URL of one busy endpoint and the model of the other.
+    idle = ScheduledStop(ServedArtifact("idle", "http://one", "m2"), 30)
+    busy_alias = ScheduledStop(ServedArtifact("alias", "http://two", "m2"), 40)
+    other_idle = ScheduledStop(ServedArtifact("other", "http://two", "m1"), 50)
+    for stop in (other_idle, busy_alias, idle, busy, due):
+        table.schedule_stop(stop, control_lease_number=lease.number)
+    calls = []
+    for stop in (due, due, busy, busy):
+        table.write(ScenarioModel("s"), stop.served, control_lease_number=lease.number)
+        calls.append(table.begin_request("s", stop.served))
+        table.delete(ScenarioModel("s"), control_lease_number=lease.number)
+    assert all(calls)
+    statements = []
+
+    def record_statement(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    engine = table.database.engine
+    sqlalchemy.event.listen(engine, "before_cursor_execute", record_statement)
+    try:
+        found = table.due_or_idle_stops(10)
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", record_statement)
+    assert len(statements) == 1
+    assert found == (due, idle, other_idle)
+    table.end_request(calls.pop())
+    assert table.due_or_idle_stops(10) == found
+    table.end_request(calls.pop())
+    assert table.due_or_idle_stops(10) == (due, busy, idle, busy_alias, other_idle)
+
+
+@pytest.mark.unit
+def test_admission_rechecks_a_binding_republished_while_waiting_for_the_row(open_coordination, monkeypatch):
+    stores = open_coordination()
+    table = stores.served
+    lease = stores.lease.acquire("control", now=0)
+    served = ServedArtifact("a", "http://engine", "model")
+    table.write(ScenarioModel("s"), served, control_lease_number=lease.number)
+    # Simulate the old row disappearing under PostgreSQL's locking SELECT. Only the next
+    # statement sees the identical binding in the new publication.
+    monkeypatch.setattr(type(table.database), "locks_rows", True)
+
+    def miss_old_row(conn, clause, multiparams, params, execution_options, result):
+        assert result.fetchone() is not None
+
+    engine = table.database.engine
+    sqlalchemy.event.listen(engine, "after_execute", miss_old_row, once=True)
+    try:
+        assert table.begin_request("s", served)
+    finally:
+        sqlalchemy.event.remove(engine, "after_execute", miss_old_row)
+    assert table.has_requests(served)
+
+
+@pytest.mark.unit
+def test_withdrawal_waits_for_an_admission_that_already_read_the_binding(open_coordination):
+    stores = open_coordination()
+    lease = stores.lease.acquire("control", now=0)
+    table = stores.served
+    served = ServedArtifact("a", "http://engine", "model")
+    table.write(ScenarioModel("s"), served, control_lease_number=lease.number)
+    inserting, release, withdrawing, withdrawn = (threading.Event() for _ in range(4))
+
+    def before_insert(conn, cursor, statement, params, context, many):
+        if context.isinsert and context.compiled.statement.table.name == "serving_request":
+            inserting.set()
+            assert release.wait(10)
+
+    def withdraw():
+        withdrawing.set()
+        table.request("s", WITHDRAWAL, control_lease_number=lease.number, stop_delay_seconds=10, now=1)
+        withdrawn.set()
+
+    engine = table.database.engine
+    sqlalchemy.event.listen(engine, "before_cursor_execute", before_insert)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            admission = executor.submit(table.begin_request, "s", served)
+            try:
+                assert inserting.wait(5)
+                retirement = executor.submit(withdraw)
+                assert withdrawing.wait(5)
+                assert not withdrawn.wait(0.05)
+            finally:
+                release.set()
+            assert admission.result(5)
+            retirement.result(5)
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", before_insert)
+    assert table.due_stops(11) == (ScheduledStop(served, 11),)
+    assert table.has_requests(served) and table.begin_request("s", served) is None
+
+
+@pytest.mark.unit
+def test_a_failed_request_cleanup_does_not_fail_the_answer(open_coordination, monkeypatch, caplog):
+    table = open_coordination().served
+
+    def unavailable(*, write):
+        raise OSError("offline")
+
+    monkeypatch.setattr(table.database, "connection", unavailable)
+    table.end_request("request")
+    assert "stop deadline still applies" in caplog.text
 
 
 @pytest.mark.unit
@@ -1931,7 +2150,7 @@ def test_caught_validation_before_opening_sql_aborts_receipt_and_work(open_coord
     def operation(transaction):
         transaction.append(job("rollback-validation"), now=0)
         with suppress(ValueError):
-            transaction.cancel("jobs", "rollback-validation", "")
+            transaction.write_metadata("jobs", "rollback-validation", "", "v")
         return {"ignored": True}
 
     with pytest.raises(ReefError, match="failed queue operation"):
@@ -2845,3 +3064,49 @@ def test_a_backlog_reads_only_the_open_items_of_its_queue() -> None:
         assert "work_item_by_queue_order (queue=? AND state=?)" in steps
         assert "work_item_active_by_serial (queue=? AND serial_key=? AND created_sequence<?)" in steps
         assert "SCAN" not in steps
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("raw_error", "expected"),
+    [
+        ("", "no message"),
+        ("   \n\t", "no message"),
+        ("Stderr: None. ", "Stderr: None."),
+        ("bad\x00record", "bad\\x00record"),
+        ("caf\udce9", "caf\\udce9"),
+    ],
+)
+def test_failure_text_sanitizes_all_work_queue_error_methods(open_coordination, raw_error, expected):
+    from typing import cast
+
+    from reef.protocol.base import failure_text
+
+    queue = open_coordination().queue
+    queue.append_many([job(f"item-{idx}", serial_key=None) for idx in range(4)], now=0)
+
+    claimed_fail = queue.take("jobs", "w1", ["training_job:tinker"], now=1)
+    assert claimed_fail is not None
+    failed = queue.fail("jobs", claimed_fail.id, "w1", raw_error, retryable=False, claim=claimed_fail, now=2)
+    assert failed.state == "failed" and failed.error == expected
+
+    relabelled = queue.relabel_failed("jobs", failed.id, raw_error, {"note": "updated"})
+    assert relabelled is not None and relabelled.error == expected
+
+    claimed_give_back = queue.take("jobs", "w2", ["training_job:tinker"], now=3)
+    assert claimed_give_back is not None
+    returned = queue.give_back("jobs", claimed_give_back.id, "w2", error=raw_error, claim=claimed_give_back, now=4)
+    assert returned.state == "queued" and returned.error == expected
+
+    cancelled = queue.cancel("jobs", "item-2", raw_error)
+    assert cancelled is not None and cancelled.state == "failed" and cancelled.error == expected
+
+    assert queue.cancel_items("jobs", ["item-3"], raw_error) == 1
+    batch_item = queue.read("jobs", "item-3")
+    assert batch_item is not None and batch_item.state == "failed" and batch_item.error == expected
+
+    # Invalid caller input (non-string error or blank identifiers) is still rejected.
+    with pytest.raises(ValueError, match="string"):
+        failure_text(cast(str, 123))
+    with pytest.raises(ValueError):
+        queue.append(NewWork("jobs", " bad-id ", "s", "job"))

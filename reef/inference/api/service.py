@@ -94,6 +94,7 @@ from reef.core.http.wire import (
     RECORD_HEADER,
     SESSION_KEY_HEADER,
     HeaderError,
+    decode_header_value,
     parse_request_headers,
 )
 from reef.core.serving import ServedArtifact
@@ -158,7 +159,8 @@ class InferenceReplica:
     (``CallRecords``), and ``streams`` relays a streaming call and appends its record (``StreamRelay``). The replica
     makes both from its other values.
     ``engines`` gives the handler of each row's engine; ``timeout_seconds`` is the positive time that the replica
-    waits for an engine; ``for_codex`` is whether streams are rewritten for a Codex client. ``connections`` is the
+    waits for an engine; ``stream_rewrites`` are the names of the changes to its streams
+    (``run.stream_rewrites`` of the adapter). ``connections`` is the
     replica's own outbound session (``ProviderConnections``), which it gives to each handler that answers a request
     and to the handlers that this handler gives the call to.
     ``named_models`` are the models outside Reef that scripts call by name (``answer_named``).
@@ -171,7 +173,7 @@ class InferenceReplica:
     storage: ScenarioStorage
     engines: EngineClients
     timeout_seconds: float = 300.0
-    for_codex: bool = False
+    stream_rewrites: tuple[str, ...] = ()
     connections: ProviderConnections = field(default_factory=ProviderConnections)
     named_models: NamedModels = field(default_factory=lambda: NamedModels({}))
     records: CallRecords = field(init=False)
@@ -181,7 +183,7 @@ class InferenceReplica:
         if not self.timeout_seconds > 0:
             raise ValueError("timeout_seconds is positive")
         self.records = CallRecords(self.storage)
-        self.streams = StreamRelay(self.records, self.timeout_seconds, self.for_codex)
+        self.streams = StreamRelay(self.records, self.timeout_seconds, self.stream_rewrites)
 
     def handler(self, served: ServedArtifact) -> InferenceHandler:
         """The handler of ``served``'s engine, which sends its calls through ``connections``; 503 without one."""
@@ -206,6 +208,7 @@ class InferenceReplica:
 
     async def forward(
         self,
+        scenario: str,
         served: ServedArtifact,
         call: ModelCall,
         *,
@@ -219,14 +222,15 @@ class InferenceReplica:
         ``RuntimeLoadMismatchError`` when the engine refuses the row's model name (421); ``answer`` then retries
         once."""
         try:
-            return await asyncio.wait_for(
-                call.send(
-                    InferenceArtifact(
-                        served.artifact_id, served_model=served.model_name, serving_config=serving_config
-                    )
-                ),
-                timeout=self.timeout_seconds,
-            )
+            async with self.rows.cache.hold(scenario, served, tracked=call.handler.tracks_requests):
+                return await asyncio.wait_for(
+                    call.send(
+                        InferenceArtifact(
+                            served.artifact_id, served_model=served.model_name, serving_config=serving_config
+                        )
+                    ),
+                    timeout=self.timeout_seconds,
+                )
         except UpstreamStatusError as exc:
             if exc.status == 421:
                 raise RuntimeLoadMismatchError("the engine refused the selected binding") from exc
@@ -263,7 +267,8 @@ class InferenceReplica:
             raise ValueError(str(exc)) from exc
         payload = await read_object(request)
         # A request without the header, or with an empty one, has no session key.
-        session_key = request.headers.get(SESSION_KEY_HEADER) or None
+        raw_session_key = request.headers.get(SESSION_KEY_HEADER)
+        session_key = decode_header_value(raw_session_key) if raw_session_key else None
         binding_id = request.headers.get(BINDING_HEADER)
         attempt_id = request.headers.get(ATTEMPT_HEADER)
         strict = single_attempt
@@ -318,20 +323,25 @@ class InferenceReplica:
                     # A bound attempt runs at most once, so no handler sends it again after a lost connection.
                     with self.connections.while_call_runs(sends_once=strict):
                         if streaming:
-                            return await self.streams.relay_stream(
-                                request,
-                                path,
-                                parsed,
-                                call,
-                                served,
-                                record=record,
-                                traffic=traffic,
-                                serving_config=serving_config,
-                                client_records_cut=request.headers.get(CLIENT_RECORDS_CUT_HEADER, "").strip().lower()
-                                in ("1", "true"),
-                            )
+                            async with self.rows.cache.hold(
+                                parsed.scenario, served, tracked=call.handler.tracks_requests
+                            ):
+                                return await self.streams.relay_stream(
+                                    request,
+                                    path,
+                                    parsed,
+                                    call,
+                                    served,
+                                    record=record,
+                                    traffic=traffic,
+                                    serving_config=serving_config,
+                                    client_records_cut=request.headers.get(CLIENT_RECORDS_CUT_HEADER, "")
+                                    .strip()
+                                    .lower()
+                                    in ("1", "true"),
+                                )
                         answered = await answer_while_connected(
-                            request, self.forward(served, call, serving_config=serving_config)
+                            request, self.forward(parsed.scenario, served, call, serving_config=serving_config)
                         )
                     if answered is None:
                         return web.Response(status=CLIENT_CLOSED_REQUEST_STATUS, reason="Client Closed Request")
@@ -421,7 +431,7 @@ class InferenceReplica:
         try:
             await response.prepare(request)
             async with asyncio.timeout_at(deadline):
-                relay = SSERelay(path, response, for_codex=False, captured_stream=False)
+                relay = SSERelay(path, response, stream_rewrites=(), captured_stream=False)
                 async for chunk in named.handler.visible_events(upstream.chunks):
                     if await relay.feed(chunk):
                         break

@@ -14,6 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from reef.inference.engines.sglang import engine as engine_module
 from reef.inference.engines.sglang import plugin as sglang_plugin
@@ -52,6 +54,18 @@ def test_engine_extension_preserves_version_and_adapter_unload_requests(engine) 
         ("load_lora_adapter", {"lora_name": "adapter", "lora_path": "/release/adapter"}),
         ("unload_lora_adapter", {"lora_name": "adapter"}),
     ]
+
+
+@pytest.mark.unit
+@pytest.mark.unit
+def test_check_health_reflects_server_process_liveness(engine) -> None:
+    with pytest.raises(RuntimeError, match="not running"):
+        engine.check_health()
+    engine.process = SimpleNamespace(is_alive=lambda: True)
+    engine.check_health()
+    engine.process = SimpleNamespace(is_alive=lambda: False)
+    with pytest.raises(RuntimeError, match="not running"):
+        engine.check_health()
 
 
 @pytest.mark.unit
@@ -609,3 +623,26 @@ def test_retract_flush_preserves_pending_grammar_and_gpu_guards(scheduler) -> No
     assert queue == [request]
     request.grammar.set_result("compiled grammar")
     assert request.grammar.result() == "compiled grammar"
+
+
+# Fixes: 85a14def0
+@pytest.mark.unit
+@given(st.lists(st.text("abc0123456789", min_size=1, max_size=8), min_size=1, max_size=5), st.booleans())
+def test_disk_adapter_loads_need_no_distributed_request_schema(names, dashed):
+    option = "enable-lora" if dashed else "enable_lora"
+    config = SGLangSettings("model", 1, 1, 1, options={option: True})
+    assert config.options["enable_lora"] is True
+    assert config.options["disable_radix_cache"] is True
+    calls = []
+    with pytest.MonkeyPatch.context() as changes:
+        changes.setitem(sys.modules, "sglang.srt.managers.io_struct", types.ModuleType("io_struct"))
+        actor = ReefSGLangEngine(config, rank=0)
+        changes.setattr(actor, "_make_request", lambda endpoint, body: calls.append((endpoint, body)))
+        try:
+            for i, name in enumerate(names):
+                actor.load_lora_adapter_from_disk(name, f"/release/{i}")
+        finally:
+            actor.http_session.close()
+    assert calls == [
+        ("load_lora_adapter", {"lora_name": name, "lora_path": f"/release/{i}"}) for i, name in enumerate(names)
+    ]

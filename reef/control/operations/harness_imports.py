@@ -20,7 +20,7 @@ from collections.abc import Mapping
 from reef.artifact.artifact import ArtifactConflictError, ArtifactError, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_import
-from reef.core.errors import InternalError, ScenarioNotFoundError
+from reef.core.errors import InternalError, ScenarioCapacityFullError, ScenarioNotFoundError, ServiceUnavailableError
 from reef.core.work.harness import (
     HARNESS_SYNC_KIND,
     HARNESS_SYNC_KIND_CONTRACT,
@@ -31,7 +31,7 @@ from reef.core.work.harness import (
     ImportRefusal,
 )
 from reef.core.work.queue import WorkItem
-from reef.execution.workers import QueueWorker
+from reef.execution.workers import ItemDeferredError, QueueWorker
 from reef.protocol.base import JsonValue, MessageError, ReefError
 from reef.storage.coordination.work_queue import WorkQueue
 
@@ -141,10 +141,15 @@ class HarnessSyncWorker(QueueWorker):
 
     Values: as ``QueueWorker``, on ``HARNESS_SYNC_QUEUE``; ``dispatcher`` runs control. A refused import
     finishes its item with ``{"refused": ...}``, so the harness service answers with its error; an artifact store
-    failure fails the attempt, which a later attempt retries.
+    failure, or an unavailable service that the import needs, fails the attempt, which a later attempt retries. An
+    import that finds no free load slot waits in the queue, and its attempt does not count.
 
     Purpose: the assembly of a process that runs control starts one.
     """
+
+    #: A person waits for the import, so it looks for a free load slot often.
+    first_deferral_seconds = 1.0
+    max_deferral_seconds = 30.0
 
     def __init__(self, queue: WorkQueue, dispatcher: Dispatcher, *, worker_id: str, poll_seconds: float = 0.2) -> None:
         super().__init__(
@@ -163,8 +168,11 @@ class HarnessSyncWorker(QueueWorker):
             return HarnessSyncResult(ImportRefusal("scenario_not_found", str(exc))).to_json()
         except ArtifactNotFoundError as exc:
             return HarnessSyncResult(ImportRefusal("not_found", str(exc))).to_json()
-        except (ArtifactError, InternalError):
-            # The artifact store or Reef itself failed: a retry of the same import can pass.
+        except ScenarioCapacityFullError as exc:
+            # ``reef.max-loaded-scenarios`` leaves no slot now, and a training job can hold one for hours.
+            raise ItemDeferredError(f"waiting for a free load slot: {exc}") from exc
+        except (ArtifactError, InternalError, ServiceUnavailableError):
+            # The artifact store, a service that the import needs or Reef itself failed: a retry can pass.
             raise
         except (ReefError, ValueError) as exc:
             # The files or the scenario refuse the import, such as a tree that the trainer cannot start from.

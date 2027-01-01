@@ -5,8 +5,10 @@ import math
 import re
 import sys
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 
+import numpy as np
 import pytest
 import yaml
 
@@ -14,9 +16,10 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from recipes.tttd.examples.tttd.harness import _result_codec
 from recipes.tttd.examples.tttd.harness.agent import ReefTTTDiscoverHarness
 from recipes.tttd.examples.tttd.harness.config import RunConfig
-from recipes.tttd.examples.tttd.harness.sandbox import execute_program
+from recipes.tttd.examples.tttd.harness.sandbox import ProgramExecutionError, execute_program
 from recipes.tttd.examples.tttd.harness.search import (
     Candidate,
     PUCTArchive,
@@ -348,3 +351,170 @@ def test_sandbox_environment_excludes_operator_secrets(monkeypatch):
     result = execute_program(source, entrypoint="entrypoint", timeout_s=30, max_cpus=1)
     assert result.result["token"] is None
     assert result.result["path"] is True
+
+
+def test_sandbox_preserves_array_dtype_shape_and_container_types():
+    source = """
+import numpy as np
+
+def run(*, rows):
+    values = np.arange(rows * 6, dtype=">i2").reshape(rows, 6)[:, ::2]
+    print("finished")
+    return {"tuple": (values, [np.int64(rows), True, None])}
+"""
+    execution = execute_program(source, entrypoint_kwargs={"rows": 2}, timeout_s=30)
+    values, metadata = execution.result["tuple"]
+    assert isinstance(execution.result["tuple"], tuple)
+    assert isinstance(metadata, list)
+    assert metadata == [2, True, None]
+    assert values.dtype == np.dtype(">i2")
+    np.testing.assert_array_equal(values, [[0, 2, 4], [6, 8, 10]])
+    assert execution.stdout == "finished\n"
+
+
+@pytest.mark.parametrize("expression", ["object()", "np.array([None], dtype=object)"])
+def test_sandbox_rejects_unsupported_result_before_scoring(expression):
+    from recipes.tttd.examples.tttd.harness.scorer import ProgramScorer
+
+    def reward(_result):
+        pytest.fail("invalid result reached the reward function")
+
+    scorer = ProgramScorer(reward, prelude="import numpy as np", eval_timeout_s=30)
+    with pytest.raises(ValueError, match="unsupported"):
+        scorer(f"```python\ndef run():\n    return {expression}\n```")
+
+
+def test_sandbox_preserves_child_exception():
+    with pytest.raises(ProgramExecutionError, match="ValueError: invalid construction"):
+        execute_program("def run(): raise ValueError('invalid construction')", timeout_s=30)
+
+
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [
+        (b'{"ok":1,"value":null}', "envelope is invalid"),
+        (b'{"ok":true,"ok":false,"value":null}', "duplicate"),
+        (b'{"ok":false,"value":[]}', "error must be text"),
+        (b'{"ok":true,"value":{"array":["|O",[1],""]}}', "unsupported result array dtype"),
+        (b'{"ok":true,"value":{"array":["<f8",[-1],""]}}', "invalid result array shape"),
+        (b'{"ok":true,"value":{"array":["<f8",[2000000],""]}}', "array is too large"),
+        (b'{"ok":true,"value":{"array":["<f8",[1],"AAAA"]}}', "invalid result array byte length"),
+    ],
+)
+def test_result_decoder_rejects_invalid_data(payload, error):
+    with pytest.raises(ValueError, match=error):
+        _result_codec.read_result(BytesIO(payload))
+
+
+def test_result_decoder_bounds_file_read(monkeypatch):
+    monkeypatch.setattr(_result_codec, "MAX_RESULT_BYTES", 32)
+    result_file = BytesIO(b" " * 64)
+    with pytest.raises(ValueError, match="program result is too large"):
+        _result_codec.read_result(result_file)
+    assert result_file.tell() == 33
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [
+        ({"score": 0.0, "reason": "program failed", "valid": False}, "program failed"),
+        ({"score": 1.0, "reason": "rejected", "valid": False}, "rejected"),
+        ({"score": 0.0, "reason": "legacy failure"}, "legacy failure"),
+        ({"score": -1.0, "reason": "negative score"}, "negative score"),
+        ({"score": float("nan"), "reason": "bad number", "valid": True}, "bad number"),
+    ],
+)
+def test_judge_scorer_rejects_invalid_and_non_finite_responses(monkeypatch, payload, error):
+    from recipes.tttd.examples.tttd.harness import scorer as scorer_module
+
+    class Response(BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr(
+        scorer_module.urllib.request, "urlopen", lambda *_args, **_kwargs: Response(json.dumps(payload).encode())
+    )
+    judge = scorer_module.JudgeScorer("http://judge.local")
+
+    with pytest.raises(ValueError, match=re.escape(error)):
+        judge("```python\nx = 1\n```")
+
+
+@pytest.mark.unit
+def test_judge_scorer_accepts_valid_zero_score_response(monkeypatch):
+    from recipes.tttd.examples.tttd.harness import scorer as scorer_module
+
+    class Response(BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    payload = {"score": 0.0, "reason": "sum of radii = 0.000000000000", "valid": True}
+    monkeypatch.setattr(
+        scorer_module.urllib.request, "urlopen", lambda *_args, **_kwargs: Response(json.dumps(payload).encode())
+    )
+    scored = scorer_module.JudgeScorer("http://judge.local")("```python\nx = 1\n```")
+
+    assert scored.reward == 0.0
+    assert scored.value == 0.0
+
+
+def test_judge_rejected_programs_stay_out_of_puct_archive(monkeypatch, tmp_path):
+    import importlib.util
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    from recipes.tttd.examples.tttd.harness.scorer import JudgeScorer
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "judge"))
+    judge_path = EXAMPLE / "harbor" / "circle_packing_26" / "environment" / "judge_server.py"
+    spec = importlib.util.spec_from_file_location("test_tttd_archive_judge", judge_path)
+    assert spec is not None and spec.loader is not None
+    judge_server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(judge_server)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), judge_server.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    valid_code = (
+        "def run_packing():  # VALID\n"
+        "    centers = [[(2 * i + 1) / 12, (2 * j + 1) / 12] for i in range(6) for j in range(6)][:26]\n"
+        "    return centers, [1 / 12] * 26, 26 / 12\n"
+    )
+    crash_code = "def run_packing():  # CRASH\n    raise RuntimeError('attempt %d')\n"
+    parents: list[str] = []
+
+    def generate(request):
+        prompt = request["messages"][0]["content"]
+        parents.append("valid" if "# VALID" in prompt else "CRASHED" if "# CRASH" in prompt else "seed")
+        code = valid_code if len(parents) == 1 else crash_code % len(parents)
+        return {"choices": [{"message": {"content": f"```python\n{code}\n```"}}]}
+
+    try:
+        harness = TTTDiscoverHarness(
+            generate,
+            JudgeScorer(f"http://127.0.0.1:{server.server_port}", timeout_s=60),
+            "Pack 26 circles.",
+            model="test-model",
+            groups_per_step=2,
+            rollouts_per_group=3,
+            max_workers=1,
+        )
+        for step in range(3):
+            harness.run_step(step)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    stored = [item for item in harness.archive.candidates if not item.seed]
+    assert len(stored) == 1
+    assert "# VALID" in stored[0].solution
+    assert stored[0].q == pytest.approx(26 / 12)
+    assert "CRASHED" not in parents

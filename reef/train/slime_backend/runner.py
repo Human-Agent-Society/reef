@@ -12,8 +12,9 @@ import os
 import uuid
 from collections.abc import Mapping
 from dataclasses import replace
+from itertools import accumulate
 from pathlib import Path
-from statistics import fmean
+from statistics import mean
 from typing import Any
 
 from reef.core.closing import CloseErrors
@@ -41,13 +42,14 @@ from reef.train.slime_backend.jobs import (
 )
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
+from reef.train.slime_backend.objectives.native import SLIME_SYNC_ROLLOUT_PATH
 from reef.train.slime_backend.objectives.score_centering import ScoreCentering, settings_from_args
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.preparation import prepare_slime_job, slime_payload_steps, to_slime_rollout_data
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, TrainingBatchProcessor
 from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
-from reef.train.slime_backend.reef_adapters.startup import job_runtime_env, load_start_checkpoint
+from reef.train.slime_backend.reef_adapters.startup import job_runtime_env, load_start_checkpoint, set_startup_schedule
 from reef.train.slime_backend.reef_adapters.train_groups import (
     DEFAULT_TRAIN_TIMEOUT_S,
     SlimeTrainGroup,
@@ -57,9 +59,11 @@ from reef.train.slime_backend.reef_adapters.train_groups import (
 )
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     CheckpointStorage,
+    checkpoint_record_path,
     critic_checkpoint_due,
     is_optimizer_state_loaded,
     latest_megatron_iteration,
+    publication_step,
 )
 from reef.train.slime_backend.reef_adapters.worker_hooks import OPTIMIZER_UPDATES_METRIC
 from reef.train.slime_backend.resources import SlimeDeploymentResources, retire_lease
@@ -68,8 +72,10 @@ from reef.train.slime_backend.rollout_group import (
     SGLANG_PLUGIN_ENV,
     SlimeRolloutGroup,
     dispose_serving,
+    serving_config_digest,
     serving_exists,
     serving_session,
+    serving_session_args,
 )
 from reef.train.slime_backend.rollout_state import (
     TaskJobSource,
@@ -84,6 +90,7 @@ from reef.train.slime_backend.rollout_state import (
 )
 from reef.train.slime_backend.rollouts import has_group_baseline
 from reef.train.slime_backend.settings import SlimeSettings
+from reef.train.slime_backend.single_job import CheckpointPublisher, publish_saved_checkpoint
 from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError, task_name
 
 logger = logging.getLogger(__name__)
@@ -151,7 +158,11 @@ class SlimeJobRunner(SlimeJobs):
         train_timeout_s: float = DEFAULT_TRAIN_TIMEOUT_S,
         resources: SlimeDeploymentResources | None = None,
         rollout_group: SlimeRolloutGroup | None = None,
+        publish_checkpoint: CheckpointPublisher | None = None,
     ) -> None:
+        if lora and publish_checkpoint is not None:
+            raise ValueError("checkpoint publication requires full weights")
+        self.publish_checkpoint = publish_checkpoint
         self.rollout_group = rollout_group
         self.train_timeout_s = train_timeout_s
         #: The chat template of the trained model, made at the first job that renders a trajectory.
@@ -308,14 +319,35 @@ class SlimeJobRunner(SlimeJobs):
 
     # -- One job
 
+    def publish_rollout(self, job_id: str, rollout_id: int, step: int, *, new_save: bool = False) -> None:
+        """Offer a pinned save only after the storage lock has been released."""
+        if new_save:
+            if self.publish_checkpoint is None:
+                return
+        else:
+            record = read_json(checkpoint_record_path(self.root, rollout_id))
+            if record is None or publication_step(record) is None:
+                return
+        if self.publish_checkpoint is None:
+            raise RuntimeError(f"job {job_id} step {step} needs a checkpoint publisher to resume")
+        publish_saved_checkpoint(self.storage, job_id, rollout_id, step, self.publish_checkpoint)
+
     def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
+        # An interruption can leave a recorded checkpoint waiting for its acknowledgement.
+        # Replay before an end-of-plan return or any new training.
+        saved = self.saved(directory)
+        if saved:
+            last_rollout = SlimeStart.read(Path(saved[-1].path)).rollout_id
+            if last_rollout is not None:
+                self.publish_rollout(job.job_id, last_rollout, saved[-1].step)
         parameters = self.job_parameters(job.parameters, is_submitted=True)
         if parameters.dataset is not None:
-            return self.run_dataset(job, directory, parameters.dataset, parameters.save_interval)
+            return self.run_dataset(
+                job, directory, parameters.dataset, parameters.save_interval, parameters.resume_step
+            )
         if parameters.harbor is not None:
             return self.run_task_job(job, directory, parameters.harbor, parameters.save_interval)
         start = SlimeStart.read(Path(job.start))
-        saved = self.saved(directory)
         started = read_json(directory / ROLLOUT_FILE)
         # The workers hold the job's last saved rollout, or its start before it saved one. After a restart that
         # stopped the job once Megatron saved a rollout, they hold that rollout, which the loop below records.
@@ -347,10 +379,20 @@ class SlimeJobRunner(SlimeJobs):
         next_state = dict(prepared.next_algorithm_state)
         payload = prepared.payload
         if payload is None:
+            if parameters.resume_step:
+                raise ValueError("resume_step exceeds the empty training plan")
             # The objective skipped the job's data: the job saves no checkpoint.
             return {**prepared.metrics, **rollout_metrics, "trained_steps": 0}
         algorithm = self.algorithm
         algorithm.validate_payload(payload)
+        step_count = len(payload["external_step_sizes"])
+        interval = parameters.save_interval or step_count
+        done = saved[-1].step if saved else parameters.resume_step
+        if done > step_count:
+            raise ValueError(f"resume_step {done} exceeds the plan of {step_count} batches")
+        if done == step_count:
+            self.job_trained_steps = done
+            return {**prepared.metrics, **rollout_metrics, "trained_steps": done}
         if saved:
             # A resumed job continues after its last saved checkpoint, with that checkpoint's schedule progress.
             schedule_state = SlimeStart.read(Path(saved[-1].path)).schedule_state
@@ -358,30 +400,38 @@ class SlimeJobRunner(SlimeJobs):
             schedule_state = resolve_learning_rate_schedule_state(
                 start.schedule_state, parameters.learning_rate_schedule
             )
+            if parameters.resume_step and schedule_state != start.schedule_state:
+                raise ValueError("resume_step requires the original recipe schedule progress")
         if schedule_state is not None and self.args.decoupled_lr is not None:
             raise RuntimeError("a job's learning_rate_schedule cannot drive --decoupled-lr parameter groups")
-        step_count = len(payload["external_step_sizes"])
-        interval = parameters.save_interval or step_count
-        done = saved[-1].step if saved else 0
-        runs = [(first, min(first + interval, step_count)) for first in range(done, step_count, interval)]
-        if runs:
-            if type(algorithm).build_rollout_data is SlimeAlgorithm.build_rollout_data:
-                # The policy builder preserves the rows and their token lengths.
-                projection = {
-                    "rollout_ids": payload["rollout_ids"],
-                    "external_step_sizes": payload["external_step_sizes"],
-                }
-                if self.batch_processor.args.use_dynamic_batch_size:
-                    projection["tokens"] = [row[1] for row in payload["samples"]]
-                self.batch_processor.check_external_steps(projection, done)
-            else:
-                # A custom builder can change the projected rows. Use the same payload slices as training.
-                for first, last in runs:
-                    self.batch_processor.check_external_steps(
-                        to_slime_rollout_data(slime_payload_steps(payload, first, last), algorithm),
-                        0,
-                        step_offset=first,
-                    )
+        # Keep the original checkpoint boundaries even when the cursor falls inside an interval.
+        runs = [
+            (max(first, done), min(first + interval, step_count))
+            for first in range(done - done % interval, step_count, interval)
+        ]
+        # Reuse the same step boundaries for preflight and training. A single rollout needs no index.
+        offsets = list(accumulate(payload["external_step_sizes"], initial=0)) if len(runs) > 1 else None
+        if self.loaded_rollout_id is None and done and self.critic_only_steps and start.next_rollout_id is None:
+            raise ValueError("resume_step with critic warm-up requires the saved rollout position")
+        if type(algorithm).build_rollout_data is SlimeAlgorithm.build_rollout_data:
+            # The policy builder preserves the rows and their token lengths.
+            projection = {
+                "rollout_ids": payload["rollout_ids"],
+                "external_step_sizes": payload["external_step_sizes"],
+            }
+            if self.batch_processor.args.use_dynamic_batch_size:
+                projection["tokens"] = [row[1] for row in payload["samples"]]
+            self.batch_processor.check_external_steps(projection, done)
+        else:
+            # A custom builder can change the projected rows. Use the same payload slices as training.
+            for first, last in runs:
+                steps = slime_payload_steps(payload, first, last, rollout_offsets=offsets)
+                self.batch_processor.check_external_steps(
+                    to_slime_rollout_data(steps, algorithm), 0, step_offset=first
+                )
+        # Warm-up counts rollouts. Neither input batches nor successful updates determine their number.
+        if self.loaded_rollout_id is None and start.next_rollout_id is not None:
+            self.next_rollout_id = start.next_rollout_id
         metrics: dict[str, Any] = {**prepared.metrics, **rollout_metrics}
         self.job_trained_steps = done
         try:
@@ -395,7 +445,7 @@ class SlimeJobRunner(SlimeJobs):
                     objective, state = start.objective, dict(start.algorithm_state)
                 # Optimizer steps advance only a job's own schedule.
                 next_schedule = None if schedule_state is None else schedule_state.advanced(last - first)
-                steps = slime_payload_steps(payload, first, last)
+                steps = slime_payload_steps(payload, first, last, rollout_offsets=offsets)
                 rollout = SlimeRound(self.next_rollout_id, last, schedule_state, next_schedule, objective, state)
                 started = read_json(directory / ROLLOUT_FILE)
                 if started is not None and started["step"] == last and started["rollout_id"] == self.loaded_rollout_id:
@@ -405,10 +455,9 @@ class SlimeJobRunner(SlimeJobs):
                     owned = self.storage.check_rollout_owner(job.job_id, rollout.rollout_id)
                     # The workers hold the trained rollout, also when the recording of its checkpoint fails.
                     self.job_trained_steps = last
-                    schedule_state = self.recovered_schedule(rollout, owned)
+                    schedule_state = self.recovered_schedule(rollout, owned, started)
                     rewards = to_slime_rollout_data(dict(steps), algorithm)["rewards"]
-                    self.storage.complete(job.job_id, rollout.rollout_id, reward=math.fsum(rewards) / len(rewards))
-                    self.record_rollout(directory, rollout, schedule_state, {})
+                    self.recover_rollout(job.job_id, directory, rollout, schedule_state, {}, reward=mean(rewards))
                     metrics.update(rollout_id=rollout.rollout_id, resumed=1)
                 else:
                     write_json(directory / ROLLOUT_FILE, {"rollout_id": rollout.rollout_id, "step": last})
@@ -428,20 +477,31 @@ class SlimeJobRunner(SlimeJobs):
         metrics["trained_steps"] = self.job_trained_steps
         return metrics
 
-    def recovered_schedule(self, rollout: SlimeRound, owned: bool) -> LearningRateScheduleState | None:
-        """Read a confirmed start for this rollout, or use the planned count if no start was written."""
+    def recovered_schedule(
+        self, rollout: SlimeRound, owned: bool, started: Mapping[str, Any]
+    ) -> LearningRateScheduleState | None:
+        """Use the confirmed schedule from the start or the intent recorded before the native save."""
         start_dir = self.starts_root / f"rollout_{rollout.rollout_id}"
         path = start_dir / START_STATE
         if self.starts_root.is_symlink() or start_dir.is_symlink() or path.is_symlink():
             raise RuntimeError(f"checkpoint start is unsafe: {path}")
-        if not path.exists():
+        confirmed = None
+        if "schedule_state" in started:
+            confirmed = LearningRateScheduleState.from_dict(started["schedule_state"])
+        if path.exists():
+            if not owned or not path.is_file():
+                raise RuntimeError(f"checkpoint start has no matching storage record: {path}")
+            start = SlimeStart.read(start_dir)
+            if (start.rollout_id, start.objective) != (rollout.rollout_id, rollout.objective):
+                raise RuntimeError(f"checkpoint start has the wrong rollout or objective: {path}")
+            recovered = start.schedule_state
+            if confirmed is not None and confirmed != recovered:
+                raise RuntimeError(f"checkpoint start disagrees with the confirmed schedule: {path}")
+        elif confirmed is not None:
+            recovered = confirmed
+        else:
+            # Legacy drivers did not persist the rank consensus before saving.
             return rollout.next_schedule
-        if not owned or not path.is_file():
-            raise RuntimeError(f"checkpoint start has no matching storage record: {path}")
-        start = SlimeStart.read(start_dir)
-        if (start.rollout_id, start.objective) != (rollout.rollout_id, rollout.objective):
-            raise RuntimeError(f"checkpoint start has the wrong rollout or objective: {path}")
-        recovered = start.schedule_state
         if rollout.schedule_state is None:
             if recovered is None:
                 return None
@@ -479,7 +539,9 @@ class SlimeJobRunner(SlimeJobs):
         with self.storage.admit(rollout_id=rollout.rollout_id, active_rollouts=protected) as storage_plan:
             if storage_plan["blocked"]:
                 # The job fails; its data was consumed when Reef submitted it.
-                raise RuntimeError(f"checkpoint storage is full: {'; '.join(storage_plan['reasons'])}")
+                raise RuntimeError(
+                    f"checkpoint storage is full at step {rollout.step}: {'; '.join(storage_plan['reasons'])}"
+                )
             saved_schedule = rollout.schedule_state
             algorithm_metrics = algorithm.prepare_rollout(rollout_data)
             if rollout.schedule_state != self.schedule_state:
@@ -530,9 +592,95 @@ class SlimeJobRunner(SlimeJobs):
                     if completed_steps:
                         rates = rollout.schedule_state.learning_rates(completed_steps)
                         metrics.update(learning_rate_metrics(rates, saved_schedule))
+            if saved_schedule is not None:
+                # A restart can see Megatron's tracker before it sees the start or the retention record.
+                write_json(
+                    directory / ROLLOUT_FILE,
+                    {
+                        "rollout_id": rollout.rollout_id,
+                        "step": rollout.step,
+                        "schedule_state": saved_schedule.to_dict(),
+                    },
+                )
             rewards = rollout_data["rewards"]
-            self.save_rollout(job, directory, rollout, saved_schedule, metrics, math.fsum(rewards) / len(rewards))
+            self.save_rollout(job, directory, rollout, saved_schedule, metrics, mean(rewards))
+        self.publish_rollout(job.job_id, rollout.rollout_id, rollout.step, new_save=True)
         return saved_schedule
+
+    def recover_rollout(
+        self,
+        job_id: str,
+        directory: Path,
+        rollout: SlimeRound,
+        schedule_state: LearningRateScheduleState | None,
+        fallback_metrics: Mapping[str, object],
+        *,
+        reward: float | None,
+    ) -> None:
+        """Record and offer the same checkpoint a transfer-only retry may already have delivered."""
+        publication = self.complete_recovered_rollout(
+            job_id,
+            rollout.rollout_id,
+            reward=reward,
+            schedule_state=None if schedule_state is None else schedule_state.to_dict(),
+        )
+        metrics = fallback_metrics
+        if publication is not None:
+            if publication["step"] != rollout.step or not isinstance(publication["metrics"], Mapping):
+                raise ValueError("the recovered rollout disagrees with the checkpoint publication")
+            metrics = publication["metrics"]
+        self.record_rollout(directory, rollout, schedule_state, metrics)
+        self.publish_rollout(job_id, rollout.rollout_id, rollout.step)
+
+    def complete_recovered_rollout(
+        self,
+        job_id: str,
+        rollout_id: int,
+        *,
+        reward: float | None,
+        schedule_state: Mapping[str, Any] | None,
+    ) -> Mapping[str, object] | None:
+        """Finish an earlier driver's save and return its journaled publication metadata, if present.
+
+        When a Case-3 pre-save intent remains, hold the storage lock while checking the export,
+        applying any required evictions, re-exporting the missing Hugging Face checkpoint from the
+        already-loaded actor weights, and publishing the storage record so concurrent reconciliation
+        cannot delete the in-progress export.
+        """
+        with self.storage.hold_lock():
+            pending = self.storage.read_pending_intent()
+            if pending is not None:
+                if (pending["job_id"], pending["rollout_id"]) != (job_id, rollout_id):
+                    raise RuntimeError(
+                        f"rollout {pending['rollout_id']} of job {pending['job_id']} has an incomplete save; "
+                        f"cannot finish rollout {rollout_id} of job {job_id}"
+                    )
+                if not self.storage.is_hf_export_complete(rollout_id):
+                    protected = (
+                        {rollout_id} if self.loaded_rollout_id is None else {self.loaded_rollout_id, rollout_id}
+                    )
+                    storage_plan = self.storage.prepare_recovery_space(active_rollouts=protected)
+                    if storage_plan["blocked"]:
+                        raise RuntimeError(f"checkpoint storage is full: {'; '.join(storage_plan['reasons'])}")
+                    if self.storage.read_pending_intent() is None:
+                        raise RuntimeError(
+                            f"pending save intent for rollout {rollout_id} of job {job_id} was discarded before export"
+                        )
+                    self.group.export_hf(rollout_id)
+                self.storage.finish_pending_save(job_id, rollout_id)
+                return pending.get("publication")
+        record = self.storage.completed_record(job_id, rollout_id)
+        if record is not None:
+            if "scheduler_samples" in record and (
+                "schedule_state" not in record or record["schedule_state"] != schedule_state
+            ):
+                raise ValueError("the job or recipe schedule differs from the published checkpoint")
+            return record.get("publication")
+        if schedule_state is None:
+            self.storage.complete(job_id, rollout_id, reward=reward)
+        else:
+            self.storage.complete(job_id, rollout_id, reward=reward, schedule_state=schedule_state)
+        return None
 
     def save_rollout(
         self,
@@ -545,6 +693,23 @@ class SlimeJobRunner(SlimeJobs):
     ) -> None:
         """Save the trained ``rollout``'s checkpoint pair, with ``reward`` for retention (None when the rollout
         reported none), and record it."""
+        schedule = None if schedule_state is None else schedule_state.to_dict()
+        self.storage.begin_save(
+            job.job_id,
+            rollout.rollout_id,
+            reward=reward,
+            schedule_state=schedule,
+            publication=(
+                {
+                    "step": rollout.step,
+                    "metrics": dict(metrics),
+                    "objective": rollout.objective,
+                    "algorithm_state": dict(rollout.algorithm_state),
+                }
+                if self.publish_checkpoint is not None
+                else None
+            ),
+        )
         self.group.save_model(rollout.rollout_id, force_sync=True)
         if self.critic_group is not None and critic_checkpoint_due(
             rollout.rollout_id, self.storage.critic_save_interval
@@ -552,16 +717,33 @@ class SlimeJobRunner(SlimeJobs):
             # The critic's weights and optimizer persist beside the actor's, so the value head survives a restart.
             # No Hugging Face export: the critic never serves.
             self.critic_group.save_model(rollout.rollout_id, force_sync=True)
-        self.storage.complete(job.job_id, rollout.rollout_id, reward=reward)
+        self.storage.record_saved(
+            job.job_id,
+            rollout.rollout_id,
+            reward=reward,
+            schedule_state=schedule,
+        )
         self.record_rollout(directory, rollout, schedule_state, metrics)
 
     def run_dataset(
-        self, job: TrainingJob, directory: Path, settings: DatasetSettings, save_interval: int | None
+        self,
+        job: TrainingJob,
+        directory: Path,
+        settings: DatasetSettings,
+        save_interval: int | None,
+        resume_step: int = 0,
     ) -> Mapping[str, Any]:
         """Train a dataset job with Slime's own loop: ``epochs`` passes over the dataset, in rollouts that Slime generates."""
         if self.rollout_group is None:
             raise RuntimeError("a dataset job rolls out on Slime's serving session, which this runner lacks")
-        done = self.resume_slime_loop(job, directory)
+        if resume_step and (
+            self.args.rollout_function_path != SLIME_SYNC_ROLLOUT_PATH
+            or self.args.partial_rollout
+            or self.args.dynamic_sampling_filter_path
+            or self.args.over_sampling_batch_size not in (None, self.args.rollout_batch_size)
+        ):
+            raise ValueError("resume_step requires a fixed number of prompts per rollout")
+        done = self.resume_slime_loop(job, directory) or resume_step
         write_json(
             self.root / DATASET_FILE,
             {"job_id": job.job_id, "path": str(settings.path), "skip_rollouts": done, "token": uuid.uuid4().hex},
@@ -569,6 +751,8 @@ class SlimeJobRunner(SlimeJobs):
         total = self.rollout_group.rollouts_per_epoch() * settings.epochs
         if total == 0:
             raise ValueError(f"the dataset {settings.path} holds fewer prompts than one rollout batch")
+        if done > total:
+            raise ValueError(f"resume_step {done} exceeds the plan of {total} rollouts")
         return {"dataset_rollouts": total, **self.run_slime_loop(job, directory, done, total, save_interval)}
 
     def run_task_job(
@@ -613,8 +797,7 @@ class SlimeJobRunner(SlimeJobs):
             if reward is not None:
                 metrics["rollout/raw_reward"] = reward
             try:
-                self.storage.complete(job.job_id, rollout.rollout_id, reward=reward)
-                self.record_rollout(directory, rollout, None, metrics)
+                self.recover_rollout(job.job_id, directory, rollout, None, metrics, reward=reward)
             except Exception:
                 # The workers hold the trained rollout, also when the recording of its checkpoint fails.
                 write_json(directory / DRIVER_ERROR_FILE, {"metrics": {"trained_steps": started["step"]}})
@@ -622,6 +805,8 @@ class SlimeJobRunner(SlimeJobs):
             return started["step"]
         held = SlimeStart.read(Path(saved[-1].path if saved else job.start))
         self.check_held_weights(held.rollout_id, job.start)
+        if held.next_rollout_id is not None:
+            self.next_rollout_id = held.next_rollout_id
         return recorded
 
     def run_slime_loop(
@@ -651,15 +836,18 @@ class SlimeJobRunner(SlimeJobs):
         counts from the last saved checkpoint (``done``): the steps that a stopped driver trained after that checkpoint
         ended with it.
 
-        If sync or generation raises, attempt engine release before re-raising that failure. Log any release
-        failure in this case. After successful generation, a release failure stops the rollout before training.
+        If sync or generation raises an ``Exception``, attempt engine release before re-raising that failure and
+        log any release failure. If a non-``Exception`` ``BaseException`` (such as ``SystemExit`` or
+        ``KeyboardInterrupt``) interrupts sync or generation, mark the rollout group as interrupted and skip the
+        blocking release so closing terminates the busy manager immediately. After successful generation, a release
+        failure stops the rollout before training.
         """
         if self.rollout_group is None:
             raise RuntimeError("Slime's own loop rolls out on the serving session, which this runner lacks")
         interval = save_interval or total
         metrics: dict[str, Any] = {}
-        if done:
-            previous_metrics = self.saved(directory)[-1].metrics
+        if done and (saved := self.saved(directory)):
+            previous_metrics = saved[-1].metrics
             if "rollout/raw_reward" in previous_metrics:
                 metrics["rollout/raw_reward"] = previous_metrics["rollout/raw_reward"]
         results_offset = 0
@@ -690,11 +878,14 @@ class SlimeJobRunner(SlimeJobs):
                     # run a job again whose driver failed after it.
                     write_json(directory / ROLLOUT_FILE, {"rollout_id": rollout_id, "step": step})
                     data = self.rollout_group.generate(rollout_id)
-                except BaseException:
+                except Exception:
                     try:
                         self.rollout_group.release()
                     except BaseException:
                         logging.getLogger(__name__).exception("could not release Slime rollout engines")
+                    raise
+                except BaseException:
+                    self.rollout_group.mark_generation_interrupted()
                     raise
                 self.rollout_group.release()
                 if tasks is not None:
@@ -717,7 +908,8 @@ class SlimeJobRunner(SlimeJobs):
                         raise JobFailedWithMetricsError(
                             str(exc), untrained_rollout_metrics([name for name, _ in tasks.tasks], all_results)
                         ) from exc
-                    task_reward = fmean(result.reward for result in new_results if result.reward is not None)
+                    # Two finite scores can overflow a float sum even when their mean fits.
+                    task_reward = mean(result.reward for result in new_results if result.reward is not None)
                 else:
                     task_reward = None
                 self.resolve(self.group.async_train(rollout_id, data))
@@ -743,9 +935,12 @@ class SlimeJobRunner(SlimeJobs):
                 protected = set() if self.loaded_rollout_id is None else {self.loaded_rollout_id}
                 with self.storage.admit(rollout_id=rollout_id, active_rollouts=protected) as storage_plan:
                     if storage_plan["blocked"]:
-                        raise RuntimeError(f"checkpoint storage is full: {'; '.join(storage_plan['reasons'])}")
+                        raise RuntimeError(
+                            f"checkpoint storage is full at step {step}: {'; '.join(storage_plan['reasons'])}"
+                        )
                     write_json(directory / ROLLOUT_FILE, {"rollout_id": rollout_id, "step": step, "reward": reward})
                     self.save_rollout(job, directory, rollout, None, rollout_metrics, reward)
+                self.publish_rollout(job.job_id, rollout_id, step, new_save=True)
                 metrics["rollout_id"] = rollout_id
         except TooManyRolloutsFailedError as exc:
             raise TooManyRolloutsFailedError(str(exc), {**exc.metrics, "trained_steps": trained_steps}) from exc
@@ -796,7 +991,13 @@ class SlimeWorkers:
         self.has_closed = False
 
     def start(
-        self, settings: SlimeSettings, job: TrainingJob, directory: Path, *, serving: bool = False
+        self,
+        settings: SlimeSettings,
+        job: TrainingJob,
+        directory: Path,
+        *,
+        serving: bool = False,
+        publish_checkpoint: CheckpointPublisher | None = None,
     ) -> SlimeJobRunner:
         """Prepare the arguments, place the job, start its workers (and engines) and return the runner.
 
@@ -816,10 +1017,19 @@ class SlimeWorkers:
         parameters = SlimeJobParameters.from_parameters(job.parameters, is_submitted=True)
         family = objective_loss_family(parameters.objective)
         args, loss_family_config, retention = job_slime_arguments(settings, family, parameters)
-        storage = prepare_checkpoint_storage(args, retention)
-        load_start_checkpoint(
-            args, continued_rollout_id(job, directory, storage.megatron_root), parameters.load_optimizer_state
-        )
+        if publish_checkpoint is not None and args.megatron_lora_rank:
+            raise ValueError("checkpoint publication requires full weights")
+        storage = prepare_checkpoint_storage(args, retention, jobs_root=directory.parent, reconcile=True)
+        selected = continued_rollout_id(job, directory, storage.megatron_root)
+        pending = storage.read_pending_intent()
+        if pending is not None and (pending["job_id"], pending["rollout_id"]) != (job.job_id, selected):
+            raise RuntimeError(
+                f"rollout {pending['rollout_id']} of job {pending['job_id']} has an incomplete save; "
+                f"cannot start job {job.job_id} until that job finishes it"
+            )
+        load_start_checkpoint(args, selected, parameters.load_optimizer_state)
+        if selected is None:
+            set_startup_schedule(args, SlimeStart.read(Path(job.start)).scheduler_samples)
         with_engines = serving and bool(args.rollout_num_gpus)
         runtime_env = job_runtime_env()
         if with_engines:
@@ -840,7 +1050,11 @@ class SlimeWorkers:
 
         if with_engines:
             # The component's save root records its one serving session: the job's directory is in its jobs.
-            self.rollout_group = SlimeRolloutGroup.start(args, serving_record(args, directory.parent.parent))
+            root = directory.parent.parent
+            is_rollout = parameters.dataset is not None or parameters.harbor is not None
+            serving_args = serving_session_args(args, is_rollout=is_rollout, family=family)
+            lease = serving_record(serving_args, root)
+            self.rollout_group = SlimeRolloutGroup.start(serving_args, lease, serving_file=root / SERVING_FILE)
             resources.adopt(self.rollout_group.placements)
         actor_group, critic_group = create_train_groups(
             args,
@@ -863,6 +1077,7 @@ class SlimeWorkers:
             train_timeout_s=settings.train_timeout_s,
             resources=resources,
             rollout_group=self.rollout_group,
+            publish_checkpoint=publish_checkpoint,
         )
         return self.runner
 
@@ -888,15 +1103,22 @@ class SlimeWorkers:
 
 
 def start_slime_runner(
-    settings: SlimeSettings, job: TrainingJob, directory: Path, *, serving: bool = False
+    settings: SlimeSettings,
+    job: TrainingJob,
+    directory: Path,
+    *,
+    serving: bool = False,
+    publish_checkpoint: CheckpointPublisher | None = None,
 ) -> SlimeJobRunner:
     """Start the workers of ``job`` (``SlimeWorkers.start``) and return the runner, which the caller closes.
 
+    For full weights, an optional synchronous publisher takes the job ID and each saved checkpoint.
+    It owns its timeout, cancellation and retries by job ID and step. Raise to stop the job and retain the export.
     A failed start releases what it took and raises its error, or the error of that release.
     """
     workers = SlimeWorkers()
     try:
-        return workers.start(settings, job, directory, serving=serving)
+        return workers.start(settings, job, directory, serving=serving, publish_checkpoint=publish_checkpoint)
     except BaseException:
         workers.close()
         raise
@@ -907,8 +1129,10 @@ def serving_record(args: SlimeArguments, root: Path) -> str:
 
     ``root`` is the component's save root, whose ``SERVING_FILE`` records its one session. Each scenario's save root
     has a session of its own, which holds the rollout engines' GPUs. So the recorded session is disposed and its
-    processes are retired before a new lease replaces its record, also when its owner already ended: a disposal that
-    did not end can have left processes. If this fails, the call raises, and the record stays for the next one.
+    processes are retired before a new lease replaces its record when the session name changes, when its rollout
+    configuration digest changes, when an interrupted colocated driver marked ``needs_dispose``, or when its owner
+    already ended: a disposal that did not end can have left processes. A legacy record without ``config_digest``
+    is disposed and replaced once. If this fails, the call raises, and the record stays for the next one.
     A new lease is recorded before the session starts, so the component disposes a session whose driver failed while
     starting it. A save root serves one deployment: a second one would attach to the running session under the same
     lease.
@@ -918,14 +1142,20 @@ def serving_record(args: SlimeArguments, root: Path) -> str:
     (``start_single_job``) takes no lock, and must be the only one that uses its save root.
     """
     session = serving_session(args)
+    digest = serving_config_digest(args)
     record = read_json(root / SERVING_FILE)
     if record is not None:
-        if record["session"] == session and serving_exists(session):
+        if (
+            record["session"] == session
+            and not record.get("needs_dispose")
+            and record.get("config_digest") == digest
+            and serving_exists(session)
+        ):
             return record["lease"]
         dispose_serving(record["session"], SERVING_DISPOSE_TIMEOUT_S)
         retire_lease(record["lease"], [])
     lease = uuid.uuid4().hex
-    write_json(root / SERVING_FILE, {"session": session, "lease": lease})
+    write_json(root / SERVING_FILE, {"session": session, "lease": lease, "config_digest": digest})
     return lease
 
 

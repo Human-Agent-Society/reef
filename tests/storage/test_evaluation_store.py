@@ -15,6 +15,9 @@ from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyM
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
 from reef.core.labels import check_labels
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.storage.data import store as data_module
+from reef.storage.data.item_kinds import task_partition
+from reef.storage.data.items import NewItem
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
     EvaluationStart,
@@ -524,3 +527,43 @@ def test_a_request_without_an_artifact_runs_a_harness_that_calls_no_model():
     ):
         with pytest.raises(ValueError, match=message):
             ArtifactEvaluationRequest(*artifact, **fields)
+
+
+@pytest.mark.parametrize(
+    ("raw_error", "expected"),
+    [
+        ("", "no message"),
+        ("   \n\t", "no message"),
+        ("Stderr: None. ", "Stderr: None."),
+        ("bad\x00record", "bad\\x00record"),
+        ("caf\udce9", "caf\\udce9"),
+    ],
+)
+def test_evaluation_fail_sanitizes_error_text(open_durable_storage, raw_error, expected):
+    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        evaluations.create(evaluation_id="e1", owner="service-a", request=REQUEST, created_at=10.0)
+        failed = evaluations.fail("e1", error=raw_error, finished_at=20.0)
+        assert failed.state == "failed" and failed.error == expected
+        stored = evaluations.read("e1")
+        assert stored is not None and stored.error == expected
+
+
+@pytest.mark.parametrize("state", ["queued", "running"])
+def test_an_unloaded_evaluation_keeps_its_pinned_files_after_purge(storage, tmp_path, monkeypatch, state):
+    monkeypatch.setattr(data_module, "TASK_FILES_TTL_SECONDS", -1.0)
+    task = tmp_path / "add"
+    task.mkdir()
+    data = storage.data_store
+    (item,) = data.create("owner", [NewItem("add", task, {"kind": "task"})])
+    request = replace(REQUEST, task_names=("add",), task_digests=(item.digest,))
+    with closing(storage.open("math")) as session:
+        session.evaluations.create(evaluation_id="e1", owner="service", request=request, created_at=10, state=state)
+    assert data.delete("owner", "add")
+    assert data.deleted_items.purge("owner", "add")
+    data.maintain()
+    assert data.task_path(item).is_dir()
+    with closing(storage.open("math")) as session:
+        session.evaluations.fail("e1", error="cancelled", finished_at=20)
+    data.maintain()
+    assert not data.task_files.contains(task_partition("owner"), item.digest, "add")

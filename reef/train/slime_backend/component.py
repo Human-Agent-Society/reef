@@ -115,6 +115,7 @@ from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import (
 from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
 from reef.train.slime_backend.reef_adapters.startup import check_start_checkpoint, prepare_slime_arguments
 from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
+from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 from reef.train.slime_backend.single_job import STARTS_DIRECTORY
@@ -335,6 +336,7 @@ class SlimeTrainingComponent(SlimeJobs):
             execution=settings.execution,
         )
         # Without a deployment model, the driver of each job checks the storage with the model of its scenario.
+        # Prior worker release is not confirmed at construction, so keep preflight non-destructive.
         prepare_checkpoint_storage(args, retention, check_capacity=args.hf_checkpoint is not None)
         #: The arguments of each loss family, options and algorithm options that a checked job named, by the family's
         #: name or reference (``loss_family_reference``) and the two options as canonical JSON.
@@ -385,11 +387,43 @@ class SlimeTrainingComponent(SlimeJobs):
             )
         super().__init__(args, lora=lora)
 
-    def check_start(self, job: TrainingJob, parameters: SlimeJobParameters) -> None:
+    def terminal_intent_clears_tracker(self, args: SlimeArguments) -> bool:
+        """Whether a terminal owner's pending save intent explains the tracker in ``args.save`` and clearing it
+        removes the tracker completely (read-only; performs no reconciliation)."""
+        critic_root = (args.critic_save or f"{args.save}-critic") if args.use_critic else None
+        storage = CheckpointStorage(
+            RetentionSettings(),
+            hf_template=args.save_hf,
+            megatron_root=args.save,
+            critic_root=critic_root,
+            jobs_root=self.jobs_root,
+        )
+        return storage.terminal_intent_clears_tracker()
+
+    def check_start(
+        self,
+        job: TrainingJob,
+        parameters: SlimeJobParameters,
+        *,
+        defer_terminal_intent: bool = True,
+    ) -> None:
         """A job's driver loads the checkpoint that the job continues: any rollout whose Megatron checkpoint
-        retention kept in the job's save root, or the startup weights (``check_start_checkpoint``)."""
+        retention kept in the job's save root, or the startup weights (``check_start_checkpoint``).
+
+        When ``defer_terminal_intent`` is true (submission and pre-launch checks before ``driver_lock`` is held),
+        defer the stale-tracker base-start refusal if a terminal owner's pending save intent explains the tracker and
+        discarding it removes the tracker. Reconciliation runs under ``driver_lock`` after prior worker release is
+        confirmed (``check_launch`` or ``SlimeWorkers.start``), where the check is strict.
+        """
         args = self.save_root_args(self.save_root_of(job))
         rollout_id = continued_rollout_id(job, self.job_directory(job.job_id), Path(args.save))
+        if (
+            defer_terminal_intent
+            and rollout_id is None
+            and not parameters.load_optimizer_state
+            and self.terminal_intent_clears_tracker(args)
+        ):
+            return
         check_start_checkpoint(args, rollout_id, parameters.load_optimizer_state)
 
     def root_start(self, root: ScenarioRoot) -> str:
@@ -1172,8 +1206,9 @@ class SlimeTrainingComponent(SlimeJobs):
         last time, if the job's result could not be written, or if another component waits for a driver. The last check
         comes before this component's next job, so a queue of jobs here does not keep the other component waiting.
 
-        The error of that write is raised and ends the job thread. A restart resumes the job from its checkpoints.
-        A closing component writes no result. ``close_resources`` then stops the driver and raises its error.
+        The error of that write is raised; the job thread of the base catches it and runs the job again after a short
+        delay, from its checkpoints. A closing component writes no result. ``close_resources`` then stops the driver
+        and raises its error.
         """
         is_recorded = False
         try:
@@ -1298,8 +1333,8 @@ class SlimeTrainingComponent(SlimeJobs):
             parameters = SlimeJobParameters.from_parameters(job.parameters, is_submitted=True)
             settings = replace(files.settings, arguments=(*files.settings.arguments, NO_ROLLOUT_ENGINES))
             args, _, retention = job_slime_arguments(settings, objective_loss_family(parameters.objective), parameters)
-            prepare_checkpoint_storage(args, retention)
-            self.check_start(job, parameters)
+            prepare_checkpoint_storage(args, retention, jobs_root=self.jobs_root, reconcile=True)
+            self.check_start(job, parameters, defer_terminal_intent=False)
         except (OSError, RuntimeError, ValueError) as exc:
             saved = self.saved(self.job_directory(job.job_id))
             raise JobFailedWithMetricsError(str(exc), {"trained_steps": saved[-1].step if saved else 0}) from exc

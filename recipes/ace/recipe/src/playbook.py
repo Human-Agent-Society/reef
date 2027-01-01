@@ -30,7 +30,8 @@ SECTION_LINE = re.compile(r"### (.*)")
 TAGS = ("helpful", "harmful", "neutral")
 #: Texts that carry a credential, by the shapes that Reef refuses in a harness.
 SECRET_TEXT = re.compile(
-    r"(?:sk-[A-Za-z0-9_-]{16,}"
+    # The rule of Reef's own check (``reef.harness.tree.checks``): a key starts a token, so ``task-`` holds none.
+    r"(?:(?:(?<![A-Za-z0-9_-])|(?<=\\[bfnrt])|(?<=\\u[0-9A-Fa-f]{4})|(?<=%[0-9A-Fa-f]{2}))sk-[A-Za-z0-9_-]{16,}"
     r"|ghp_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|gho_[A-Za-z0-9]{20,}"

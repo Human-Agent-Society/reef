@@ -11,11 +11,14 @@ import io
 import json
 import logging
 import socket
+import socketserver
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import NoReturn
 
@@ -32,10 +35,16 @@ from tests.routing.routing_fakes import (
 )
 
 from reef.config.settings import ServiceSettings
+from reef.deploy.stack import _Stack
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.managed.containers import ContainerCommandError, ContainerEvent, ContainerInventory, ContainerState
-from reef.routing.managed.deployment_controller import IMAGE_BUILD_LOG, RoutingDeploymentController
+from reef.routing.managed.deployment_controller import (
+    IMAGE_BUILD_LOG,
+    INSPECT_FAILURE_LIMIT,
+    RoutingDeploymentController,
+)
 from reef.routing.managed.deployment_controller_policy import RoutingDeploymentError, RoutingReadinessTimeoutError
+from reef.routing.managed.docker_compose import DockerComposeRuntime
 from reef.routing.managed.policy import PolicyState
 from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingControlError, RoutingControlTimeoutError
 from reef.routing.managed.registry import DeploymentOwnership, DeploymentRegistry, RoutingOwnershipError
@@ -1059,3 +1068,184 @@ def test_routing_requires_a_deployment_identity(tmp_path: Path) -> None:
             FakeRuntime([]),
             registry_root=tmp_path,
         )
+
+
+def test_a_transient_docker_http_500_on_inspect_keeps_a_healthy_stack_running(
+    case: ControllerCase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A single HTTP 500 from Docker during periodic inspection must not stop a healthy stack."""
+    opened(case)
+    controller, ownership = case.controller, case.controller.ownership
+    assert ownership is not None
+    assert controller.policy.restart_policy == "bounded"
+    labels = {
+        **ownership.labels,
+        "com.docker.compose.project": ownership.project_name,
+        "com.docker.compose.service": "semantic-router",
+    }
+    good_read = threading.Event()
+    state = {"failures": 1, "good_reads": 0}
+
+    class Daemon(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def address_string(self) -> str:
+            return "unix"
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            status, body = 200, []
+            if state["failures"] > 0:
+                state["failures"] -= 1
+                status, body = 500, {"message": "context deadline exceeded"}
+            elif self.path.startswith("/containers/json"):
+                body = [{"Id": "router-0"}]
+            elif self.path.startswith("/containers/router-0"):
+                state["good_reads"] += 1
+                good_read.set()
+                container_state = {"Running": True, "Paused": False, "Health": {"Status": "healthy"}}
+                body = {"Id": "router-0", "State": container_state, "Config": {"Labels": labels}}
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with tempfile.TemporaryDirectory(prefix="reef-docker-") as socket_dir:
+        socket_path = Path(socket_dir) / "d.sock"
+        daemon = Daemon(str(socket_path), Handler)
+        threading.Thread(target=daemon.serve_forever, daemon=True).start()
+        monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+        monkeypatch.setenv("DOCKER_HOST", f"unix://{socket_path}")
+        monkeypatch.setattr(case.runtime, "inspect", DockerComposeRuntime().inspect)
+
+        stack = _Stack({}, [], tmp_path, 1, tmp_path / "config", routing_controller=controller)
+        controller.next_inspect = 0
+
+        def stop_after_recovery_read() -> None:
+            good_read.wait(timeout=5)
+            stack.stop_requested = True
+
+        stopper = threading.Thread(target=stop_after_recovery_read, daemon=True)
+        stopper.start()
+        try:
+            stack.run_until_stopped()
+            stopper.join(timeout=2)
+            assert stack.stop_requested, "one failed Docker read stopped the stack"
+            assert good_read.is_set(), "Docker recovery read did not succeed before timeout"
+            assert controller.state == "ready"
+            assert controller.restart_count == 0
+            assert controller.inspect_failures == 0
+            assert state["good_reads"] >= 1
+            events = [
+                json.loads(line)
+                for line in (controller.directory / "lifecycle-events.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            inspect_events = [event for event in events if event["state"] == "inspect_failed"]
+            assert len(inspect_events) == 1
+            assert inspect_events[0]["failures"] == 1
+            assert "500" in str(inspect_events[0]["reason"])
+            stack.shutdown()
+            assert stack.exit_code == 0
+        finally:
+            stack.stop_requested = True
+            stopper.join(timeout=2)
+            daemon.shutdown()
+            daemon.server_close()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ContainerCommandError("Docker HTTP request failed with status 500"),
+        OSError(errno.ECONNRESET, "connection reset by peer"),
+    ],
+    ids=["command_error", "os_error"],
+)
+def test_periodic_inspect_failures_recover_only_after_consecutive_limit(
+    case: ControllerCase, monkeypatch: pytest.MonkeyPatch, clock: SteppingClock, error: Exception
+) -> None:
+    opened(case)
+    remaining = 0
+    original_inspect = case.runtime.inspect
+
+    def flaky_inspect(ownership: DeploymentOwnership, timeout_seconds: float = 5) -> ContainerInventory:
+        nonlocal remaining
+        if remaining > 0:
+            remaining -= 1
+            raise error
+        return original_inspect(ownership, timeout_seconds)
+
+    monkeypatch.setattr(case.runtime, "inspect", flaky_inspect)
+
+    # Fewer than INSPECT_FAILURE_LIMIT failures record inspect_failed, retry after 1s, and reset on success.
+    remaining = INSPECT_FAILURE_LIMIT - 1
+    for expected_failures in range(1, INSPECT_FAILURE_LIMIT):
+        case.controller.next_inspect = clock.now
+        case.controller.tick()
+        assert case.controller.state == "ready"
+        assert case.controller.inspect_failures == expected_failures
+        assert case.controller.next_inspect == clock.now + 1
+        assert "remove" not in case.actions and "start" not in case.actions
+
+    case.controller.next_inspect = clock.now
+    case.controller.tick()
+    assert case.controller.inspect_failures == 0
+    assert case.controller.next_inspect == clock.now + 5
+    assert case.controller.restart_count == 0
+
+    # Reaching INSPECT_FAILURE_LIMIT consecutive failures triggers bounded recovery.
+    remaining = INSPECT_FAILURE_LIMIT
+    for expected_failures in range(1, INSPECT_FAILURE_LIMIT):
+        case.controller.next_inspect = clock.now
+        case.controller.tick()
+        assert case.controller.inspect_failures == expected_failures
+        assert case.controller.restart_count == 0
+
+    case.controller.next_inspect = clock.now
+    case.controller.tick()
+    assert case.controller.state == "ready"
+    assert case.controller.restart_count == 1
+    assert case.controller.inspect_failures == 0
+    assert case.actions.index("control:close") < case.actions.index("remove") < case.actions.index("start")
+    assert case.actions.index("start") < case.actions.index("control:open")
+
+
+def test_slow_failed_periodic_inspect_schedules_retry_after_failure(
+    case: ControllerCase, monkeypatch: pytest.MonkeyPatch, clock: SteppingClock
+) -> None:
+    opened(case)
+
+    def slow_failing_inspect(ownership: DeploymentOwnership, timeout_seconds: float = 5) -> ContainerInventory:
+        clock.sleep(2)
+        raise ContainerCommandError("Docker HTTP request failed with status 500")
+
+    monkeypatch.setattr(case.runtime, "inspect", slow_failing_inspect)
+    started = clock.now
+    case.controller.next_inspect = started
+    case.controller.tick()
+    assert case.controller.state == "ready"
+    assert case.controller.inspect_failures == 1
+    assert clock.now == started + 2
+    assert case.controller.next_inspect == clock.now + 1
+
+
+def test_ownership_conflict_on_periodic_inspect_is_fatal_immediately(
+    case: ControllerCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened(case)
+
+    def foreign_owner(ownership: DeploymentOwnership, timeout_seconds: float = 5) -> ContainerInventory:
+        raise RoutingOwnershipError("refusing to adopt or change a foreign routing container")
+
+    monkeypatch.setattr(case.runtime, "inspect", foreign_owner)
+    case.controller.next_inspect = 0
+    with pytest.raises(RoutingOwnershipError, match="foreign"):
+        case.controller.tick()
+    assert case.controller.restart_count == 0
+    assert "remove" not in case.actions and "start" not in case.actions

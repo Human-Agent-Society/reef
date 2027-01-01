@@ -12,16 +12,20 @@ import weakref
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 from tests.support.harbor_tasks import task_for
 from tests.support.runtime_stubs import StubFacts
 from tests.support.trajectory_uploads import (
     TOKEN,
     dispatcher_for,
+    install_policy,
     served,
     trajectory_lines,
     upload_live,
@@ -116,6 +120,15 @@ def test_a_query_pages_by_sequence_and_a_task_item_reads_without_content(tmp_pat
         ):
             assert (await client.get(base + query, headers=AUTH)).status == 400, query
         assert (await client.delete(f"{base}/missing", headers=AUTH)).status == 404
+
+        install_policy(dispatcher)
+        assert (await client.delete(f"{base}/task-a", headers=AUTH)).status == 200
+        assert (await client.get(f"{base}/task-a", headers=AUTH)).status == 404
+        assert (await (await client.get(f"{base}?kind=task", headers=AUTH)).json())["items"] == []
+        download = await client.get(f"{base}/task-a/archive", headers=AUTH)
+        assert download.status == 200, await download.text()
+        with tarfile.open(fileobj=io.BytesIO(await download.read()), mode="r:gz") as files:
+            assert "task-a/instruction.md" in files.getnames()
 
     served(dispatcher, check)
 
@@ -214,8 +227,13 @@ def test_a_batch_read_and_a_count_answer_for_one_owner(tmp_path: Path) -> None:
     served(dispatcher, check)
 
 
-def test_a_delete_of_several_items_takes_them_out_of_their_scenario_until_a_restore(tmp_path: Path) -> None:
+@pytest.mark.parametrize("managed", [True, False])
+def test_a_delete_of_several_items_takes_them_out_of_their_scenario_until_a_restore(
+    tmp_path: Path, managed: bool
+) -> None:
     dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    if managed:
+        install_policy(dispatcher)
 
     async def samples(client: TestClient) -> list[str]:
         page = await (await client.get("/reef/scenarios/math/samples", headers=AUTH)).json()
@@ -248,8 +266,11 @@ def test_a_delete_of_several_items_takes_them_out_of_their_scenario_until_a_rest
     served(dispatcher, check)
 
 
-def test_a_deleted_item_is_listed_restored_to_its_scenario_and_purged(tmp_path: Path) -> None:
+@pytest.mark.parametrize("managed", [True, False])
+def test_a_deleted_item_is_listed_restored_to_its_scenario_and_purged(tmp_path: Path, managed: bool) -> None:
     dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    if managed:
+        install_policy(dispatcher)
 
     async def samples(client: TestClient) -> list[str]:
         page = await (await client.get("/reef/scenarios/math/samples", headers=AUTH)).json()
@@ -269,7 +290,14 @@ def test_a_deleted_item_is_listed_restored_to_its_scenario_and_purged(tmp_path: 
         listing = await (await client.get(f"{deleted}?kind=trajectory&limit=1", headers=AUTH)).json()
         (newest,) = listing["items"]
         assert newest["id"] == "t2" and "content" not in newest
-        assert newest["purge_at"] - newest["deleted_at"] == 30 * 24 * 3600
+        reference = await client.get(f"{base}/t1?reference=1", headers=AUTH)
+        if managed:
+            assert newest["purge_at"] is None
+            assert (await reference.json())["id"] == "t1"
+            assert await samples(client) == ["t3"]
+        else:
+            assert reference.status == 404
+            assert newest["purge_at"] - newest["deleted_at"] == 30 * 24 * 3600
         assert listing["next"] == newest["sequence"]
         rest = await (await client.get(f"{deleted}?before={listing['next']}", headers=AUTH)).json()
         assert ([item["id"] for item in rest["items"]], rest["next"]) == (["t1"], None)
@@ -374,6 +402,7 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
                 "split": "eval",
                 "item_count": 1,
                 "via": "coding",
+                "generation": None,
             },
             {
                 "scenario": "math",
@@ -382,6 +411,7 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
                 "split": "eval",
                 "item_count": 2,
                 "via": "coding",
+                "generation": None,
             },
         ]
         # The scenario holds the collection, so it uses the tasks of its benchmarks, and no task item changed.
@@ -392,8 +422,19 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
         assert (holds["kind"], holds["holds"]) == ("benchmark", [])
         held_collections = "/reef/namespaces/acme/scenarios/math/collections"
         holds = await (await client.get(held_collections, headers=AUTH)).json()
+        assert len(holds["holds"]) == 1
+        coding_generation = holds["holds"][0]["generation"]
+        assert isinstance(coding_generation, str) and coding_generation
         assert holds["holds"] == [
-            {"scenario": "math", "kind": "collection", "name": "coding", "split": "eval", "item_count": 2, "via": None}
+            {
+                "scenario": "math",
+                "kind": "collection",
+                "name": "coding",
+                "split": "eval",
+                "item_count": 2,
+                "via": None,
+                "generation": coding_generation,
+            }
         ]
         # A task in two held benchmarks is used once through each.
         tasks = (await (await client.get("/reef/scenarios/math/tasks", headers=AUTH)).json())["tasks"]
@@ -406,7 +447,11 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
         # A client holds and releases one benchmark; a task that joins a held benchmark joins the scenario.
         one = await client.put(f"{held}/extra", headers=AUTH, json={"split": "eval"})
         assert one.status == 200, await one.text()
-        assert await one.json() == {
+        one_body = await one.json()
+        extra_generation = one_body["generation"]
+        assert isinstance(extra_generation, str) and extra_generation
+        assert one.headers["ETag"] == f'"{extra_generation}"'
+        assert one_body == {
             "owner": "acme",
             "scenario": "math",
             "kind": "benchmark",
@@ -414,6 +459,7 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
             "split": "eval",
             "item_count": 1,
             "via": None,
+            "generation": extra_generation,
             "synced": True,
         }
         joined = {"ids": ["sort"], "patch": {"benchmarks": ["full", "extra"]}}
@@ -438,7 +484,11 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
         assert (await client.post(f"{base}/metadata", headers=AUTH, json=named)).status == 200
         one = await client.put(f"{sets}/day-1", headers=AUTH, json={})
         assert one.status == 200, await one.text()
-        assert await one.json() == {
+        one_body = await one.json()
+        day1_generation = one_body["generation"]
+        assert isinstance(day1_generation, str) and day1_generation
+        assert one.headers["ETag"] == f'"{day1_generation}"'
+        assert one_body == {
             "owner": "acme",
             "scenario": "math",
             "kind": "trajectory_set",
@@ -446,11 +496,12 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
             "split": "train",
             "item_count": 1,
             "via": None,
+            "generation": day1_generation,
             "synced": True,
         }
         # The body can name the one split of the answer.
         again = await client.put(f"{sets}/day-1", headers=AUTH, json={"split": "train"})
-        assert again.status == 200 and await again.json() == await one.json()
+        assert again.status == 200 and await again.json() == one_body
         for body in ({"split": "eval"}, {"split": None}, {"split": "train", "more": 1}):
             refused = await client.put(f"{sets}/day-1", headers=AUTH, json=body)
             assert refused.status == 400 and "a trajectory set is held for training" in await refused.text()
@@ -559,7 +610,15 @@ def test_a_scenario_that_holds_a_collection_follows_a_change_to_the_collection(t
             f"{stored}/outer/scenarios", headers=AUTH, json={"scenario": "math", "split": "eval"}
         )
         assert (await again.json())["holds"] == [
-            {"scenario": "math", "kind": "benchmark", "name": "full", "split": "eval", "item_count": 1, "via": "outer"}
+            {
+                "scenario": "math",
+                "kind": "benchmark",
+                "name": "full",
+                "split": "eval",
+                "item_count": 1,
+                "via": "outer",
+                "generation": None,
+            }
         ]
         listed = await (await client.get(held, headers=AUTH)).json()
         assert [(hold["name"], hold["split"]) for hold in listed["holds"]] == [("outer", "eval")]
@@ -644,7 +703,10 @@ def test_the_holds_of_a_set_name_each_scenario_that_holds_it(tmp_path: Path) -> 
 
         found = await client.get(holds, params={"kind": "benchmark", "name": "lite"}, headers=AUTH)
         assert found.status == 200, await found.text()
-        assert await found.json() == {
+        found_body = await found.json()
+        math_generation = found_body["holds"][1]["generation"]
+        assert isinstance(math_generation, str) and math_generation
+        assert found_body == {
             "owner": "acme",
             "kind": "benchmark",
             "name": "lite",
@@ -656,6 +718,7 @@ def test_the_holds_of_a_set_name_each_scenario_that_holds_it(tmp_path: Path) -> 
                     "split": "eval",
                     "item_count": 0,
                     "via": "outer",
+                    "generation": None,
                 },
                 {
                     "scenario": "math",
@@ -664,6 +727,7 @@ def test_the_holds_of_a_set_name_each_scenario_that_holds_it(tmp_path: Path) -> 
                     "split": "eval",
                     "item_count": 0,
                     "via": None,
+                    "generation": math_generation,
                 },
             ],
         }
@@ -1274,7 +1338,19 @@ def record_item_body(record_id: str, content: object, scenarios: dict[str, str])
     return {"items": [{"id": f"old/{record_id}", "content": record, "metadata": metadata}]}
 
 
-def test_a_deployment_that_trains_weights_refuses_each_new_item_that_holds_an_image(tmp_path: Path) -> None:
+# Fixes: ce4735ac8
+@settings(max_examples=6, deadline=None)
+@given(st.integers(0, 5), st.integers(0, 5))
+@example(0, 0)
+@example(1, 0)
+def test_a_deployment_that_trains_weights_refuses_each_new_item_that_holds_an_image(before, after):
+    text = {"type": "text", "text": "q"}
+    parts = [text] * before + [IMAGE_PART] + [text] * after
+    with TemporaryDirectory() as root:
+        check_image_item(Path(root), parts)
+
+
+def check_image_item(tmp_path: Path, parts) -> None:
     dispatcher = dispatcher_for(tmp_path, live=upload_live())
     data = "/reef/namespaces/acme/data"
     image_step = {"step_id": 1, "source": "user", "message": [{"type": "image", "source": {"path": "a.png"}}]}
@@ -1288,7 +1364,7 @@ def test_a_deployment_that_trains_weights_refuses_each_new_item_that_holds_an_im
     async def check(client: TestClient) -> None:
         # Also an item that names no scenario.
         for record_id, scenarios in [("r1", {"s": "train"}), ("r2", {})]:
-            refused = await client.post(data, headers=AUTH, json=record_item_body(record_id, [IMAGE_PART], scenarios))
+            refused = await client.post(data, headers=AUTH, json=record_item_body(record_id, parts, scenarios))
             assert refused.status == 400
             assert f"item 'old/{record_id}' holds an image" in await refused.text()
         refused = await upload_trajectories(client, AUTH, lines=(json.dumps(trajectory) + "\n").encode(), base=data)
@@ -1542,6 +1618,10 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
             def write(self, uri, source):
                 written.append(Path(source).read_bytes())
 
+            def write_export(self, uri, source):
+                self.write(uri, source)
+                return
+
         export_req = DataExportRequest(owner="acme", uri="file:///out.tar.gz", ids=("s/rec-2", "s/rec-1"))
         result = run_export(data, FakeWriters(), export_req)
         assert result.items == 2
@@ -1582,3 +1662,234 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
         with pytest.raises(ItemNotFoundError, match="replaced item 's/rec-2'"):
             delete_items(data, "acme", {"ids": ["s/rec-1", "s/rec-2"]})
         assert queue.seq == requested + 2
+
+
+def test_conditional_hold_release_uses_etag_and_if_match(tmp_path: Path, monkeypatch) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+
+    async def check(client: TestClient) -> None:
+        assert (
+            await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        ).status == 201
+        assert (
+            await client.put("/reef/namespaces/acme/collections/nightly", headers=AUTH, json={"benchmarks": ["lite"]})
+        ).status == 200
+        holds = "/reef/namespaces/acme/scenarios/math"
+
+        # PUT returns generation in body and ETag header; repeated PUT preserves it.
+        first = await client.put(f"{holds}/benchmarks/lite", headers=AUTH, json={"split": "eval"})
+        assert first.status == 200, await first.text()
+        first_body = await first.json()
+        gen1 = first_body["generation"]
+        assert isinstance(gen1, str) and gen1
+        assert first.headers["ETag"] == f'"{gen1}"'
+        again = await client.put(f"{holds}/benchmarks/lite", headers=AUTH, json={"split": "eval"})
+        assert again.status == 200
+        assert (await again.json())["generation"] == gen1 and again.headers["ETag"] == f'"{gen1}"'
+
+        # Malformed or duplicate If-Match headers answer 400, as does missing split on benchmark/collection.
+        for bad_etag in ("", "*", 'W/"abc"', "abc", '"a b"', '"a", "b"', '"a:1"'):
+            bad = await client.delete(
+                f"{holds}/benchmarks/lite", params={"split": "eval"}, headers={**AUTH, "If-Match": bad_etag}
+            )
+            assert bad.status == 400, (bad_etag, await bad.text())
+        dup = await client.delete(
+            f"{holds}/benchmarks/lite",
+            params={"split": "eval"},
+            headers=[("Authorization", AUTH["Authorization"]), ("If-Match", f'"{gen1}"'), ("If-Match", f'"{gen1}"')],
+        )
+        assert dup.status == 400, await dup.text()
+        missing_split = await client.delete(f"{holds}/benchmarks/lite", headers={**AUTH, "If-Match": f'"{gen1}"'})
+        assert missing_split.status == 400, await missing_split.text()
+
+        # Stale If-Match returns 412 precondition_failed and leaves the hold intact.
+        stale = await client.delete(
+            f"{holds}/benchmarks/lite", params={"split": "eval"}, headers={**AUTH, "If-Match": '"other"'}
+        )
+        assert stale.status == 412, await stale.text()
+        assert (await stale.json())["error"]["code"] == "precondition_failed"
+
+        # Matching If-Match releases the hold; repeating it on the absent hold returns 412.
+        released = await client.delete(
+            f"{holds}/benchmarks/lite", params={"split": "eval"}, headers={**AUTH, "If-Match": f'"{gen1}"'}
+        )
+        assert released.status == 200 and (await released.json())["released"] is True
+        absent = await client.delete(
+            f"{holds}/benchmarks/lite", params={"split": "eval"}, headers={**AUTH, "If-Match": f'"{gen1}"'}
+        )
+        assert absent.status == 412 and (await absent.json())["error"]["code"] == "precondition_failed"
+
+        # Re-holding issues a fresh generation; the old ETag cannot release the new hold.
+        second = await client.put(f"{holds}/benchmarks/lite", headers=AUTH, json={"split": "eval"})
+        gen2 = (await second.json())["generation"]
+        assert gen2 != gen1 and second.headers["ETag"] == f'"{gen2}"'
+        stale_reheld = await client.delete(
+            f"{holds}/benchmarks/lite", params={"split": "eval"}, headers={**AUTH, "If-Match": f'"{gen1}"'}
+        )
+        assert stale_reheld.status == 412
+        assert (
+            await client.delete(
+                f"{holds}/benchmarks/lite", params={"split": "eval"}, headers={**AUTH, "If-Match": f'"{gen2}"'}
+            )
+        ).status == 200
+
+        # Trajectory sets and collections support ETag and If-Match release too.
+        traj = await client.put(f"{holds}/trajectory-sets/day-1", headers=AUTH, json={})
+        traj_etag = traj.headers["ETag"]
+        assert (
+            await client.delete(f"{holds}/trajectory-sets/day-1", headers={**AUTH, "If-Match": '"other"'})
+        ).status == 412
+        assert (
+            await client.delete(f"{holds}/trajectory-sets/day-1", headers={**AUTH, "If-Match": traj_etag})
+        ).status == 200
+
+        coll = await client.put(f"{holds}/collections/nightly", headers=AUTH, json={"split": "eval"})
+        coll_etag = coll.headers["ETag"]
+        assert (
+            await client.delete(f"{holds}/collections/nightly", headers={**AUTH, "If-Match": coll_etag})
+        ).status == 400
+        assert (
+            await client.delete(
+                f"{holds}/collections/nightly", params={"split": "eval"}, headers={**AUTH, "If-Match": coll_etag}
+            )
+        ).status == 200
+
+        # An older store plugin whose release lacks expected_generation still serves unconditional DELETE.
+        store = dispatcher.data.require_store()
+        original_release = store.holds.release
+        monkeypatch.setattr(
+            store.holds,
+            "release",
+            lambda owner, scenario, kind, name, split: original_release(owner, scenario, kind, name, split),
+        )
+        unconditional = await client.delete(f"{holds}/benchmarks/lite", params={"split": "eval"}, headers=AUTH)
+        assert unconditional.status == 200 and (await unconditional.json())["released"] is False
+
+    served(dispatcher, check)
+
+
+def test_metadata_updates_enforce_expected_revisions(tmp_path: Path, monkeypatch) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    base = "/reef/namespaces/acme/data"
+    record = {
+        "agent_record_id": "t1",
+        "request_type": "report",
+        "payload": {"score": 1.0},
+        "created_at": 1.0,
+        "references": [],
+        "artifact_id": None,
+    }
+    metadata = {"kind": "record", "origin": {"scenario": "old", "artifact_id": None}}
+
+    async def check(client: TestClient) -> None:
+        created = await client.post(
+            base,
+            headers=AUTH,
+            json={
+                "items": [
+                    {"id": "old/t1", "content": record, "metadata": metadata},
+                    {"id": "old/t2", "content": {**record, "agent_record_id": "t2"}, "metadata": metadata},
+                ]
+            },
+        )
+        assert created.status == 201, await created.text()
+        assert [item["metadata_revision"] for item in (await created.json())["items"]] == [1, 1]
+        assert (await (await client.get(f"{base}/old/t1", headers=AUTH)).json())["metadata_revision"] == 1
+
+        # Matching expected_revisions succeeds on /metadata and /metadata/lists.
+        patched = await client.post(
+            f"{base}/metadata",
+            headers=AUTH,
+            json={
+                "ids": ["old/t1", "old/t2"],
+                "patch": {"note": "v2"},
+                "expected_revisions": {"old/t1": 1, "old/t2": 1},
+            },
+        )
+        assert patched.status == 200, await patched.text()
+        assert [item["metadata_revision"] for item in (await patched.json())["items"]] == [2, 2]
+
+        listed = await client.post(
+            f"{base}/metadata/lists",
+            headers=AUTH,
+            json={
+                "ids": ["old/t1"],
+                "lists": {"tags": {"add": ["gold"]}},
+                "expected_revisions": {"old/t1": 2},
+            },
+        )
+        assert listed.status == 200, await listed.text()
+        assert (await listed.json())["items"][0]["metadata_revision"] == 3
+
+        # Stale expected_revisions fails atomically with 412 and leaves neither item changed.
+        stale = await client.post(
+            f"{base}/metadata",
+            headers=AUTH,
+            json={
+                "ids": ["old/t1", "old/t2"],
+                "patch": {"note": "v3"},
+                "expected_revisions": {"old/t1": 2, "old/t2": 2},
+            },
+        )
+        assert stale.status == 412, await stale.text()
+        assert (await stale.json())["error"]["code"] == "precondition_failed"
+        assert (await (await client.get(f"{base}/old/t2", headers=AUTH)).json())["metadata"]["note"] == "v2"
+
+        stale_list = await client.post(
+            f"{base}/metadata/lists",
+            headers=AUTH,
+            json={
+                "ids": ["old/t1", "old/t2"],
+                "lists": {"tags": {"add": ["silver"]}},
+                "expected_revisions": {"old/t1": 2, "old/t2": 2},
+            },
+        )
+        assert stale_list.status == 412, await stale_list.text()
+        assert (await stale_list.json())["error"]["code"] == "precondition_failed"
+        assert "tags" not in (await (await client.get(f"{base}/old/t2", headers=AUTH)).json())["metadata"]
+
+        # Invalid expected_revisions returns 400.
+        for bad in (None, {}, {"other": 1}, {"old/t1": 0}, {"old/t1": True}, ["old/t1"]):
+            resp = await client.post(
+                f"{base}/metadata",
+                headers=AUTH,
+                json={"ids": ["old/t1"], "patch": {"note": "bad"}, "expected_revisions": bad},
+            )
+            assert resp.status == 400, (bad, await resp.text())
+
+        # Deleted item named in expected_revisions returns 412.
+        assert (await client.delete(f"{base}/old/t1", headers=AUTH)).status == 200
+        deleted_check = await client.post(
+            f"{base}/metadata",
+            headers=AUTH,
+            json={"ids": ["old/t1"], "patch": {"note": "ghost"}, "expected_revisions": {"old/t1": 3}},
+        )
+        assert deleted_check.status == 412, await deleted_check.text()
+        assert (await deleted_check.json())["error"]["code"] == "precondition_failed"
+
+        # Older plugins whose update / update_lists lack expected_revisions still serve unconditional calls.
+        store = dispatcher.data.require_store()
+        orig_update = store.update
+        orig_update_lists = store.update_lists
+        monkeypatch.setattr(
+            store,
+            "update",
+            lambda owner, item_ids, patch: orig_update(owner, item_ids, patch),
+        )
+        monkeypatch.setattr(
+            store,
+            "update_lists",
+            lambda owner, item_ids, changes: orig_update_lists(owner, item_ids, changes),
+        )
+        assert (
+            await client.post(f"{base}/metadata", headers=AUTH, json={"ids": ["old/t2"], "patch": {"note": "plain"}})
+        ).status == 200
+        assert (
+            await client.post(
+                f"{base}/metadata/lists",
+                headers=AUTH,
+                json={"ids": ["old/t2"], "lists": {"tags": {"add": ["plain"]}}},
+            )
+        ).status == 200
+
+    served(dispatcher, check)

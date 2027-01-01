@@ -35,6 +35,8 @@ from typing import Any
 from urllib.parse import urlencode
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.harness_jobs import IdleMethod, harness_jobs
 from tests.support.harness_service import harness_dispatcher
 from tests.support.polling import wait_until
@@ -1099,6 +1101,7 @@ def test_a_conversation_reads_as_text_with_its_tool_calls() -> None:
     )
 
 
+# Fixes: 7f32ae7f1
 def test_the_deadline_of_a_call_covers_every_address_of_its_host(endpoint: Endpoint, monkeypatch) -> None:
     connected = []
 
@@ -1107,6 +1110,8 @@ def test_the_deadline_of_a_call_covers_every_address_of_its_host(endpoint: Endpo
             connected.append(address[0])
             if address[0] == "192.0.2.1":
                 time.sleep(30)
+            if address[0] != "127.0.0.1":
+                raise ConnectionRefusedError(address[0])
             super().connect(address)
 
     # The second address of the host answers. The call has no time left to ask it.
@@ -1117,14 +1122,33 @@ def test_the_deadline_of_a_call_covers_every_address_of_its_host(endpoint: Endpo
     endpoint.replies = ["{}"]
     before = signal.getsignal(signal.SIGALRM)
     models = source_module("models")
+    # This fake host resolves to the test server. A proxy would send an absolute URL to its handler.
+    monkeypatch.setenv("no_proxy", "model.test")
     monkeypatch.setenv("REEF_MODELS_URL", f"http://model.test:{port}/models")
     model = models.Model("round-token", "proposer", 1.0)
     with pytest.raises(models.ModelUnavailableError, match="no whole reply in 1 seconds"):
         model.chat("Be brief.", "Propose.")
     assert connected == ["192.0.2.1"] and endpoint.requests == []
     assert signal.getsignal(signal.SIGALRM) is before and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
-    found.pop(0)
-    assert model.chat("Be brief.", "Propose.") == "{}"
+    working = found[-1]
+
+    @settings(max_examples=10, deadline=None)
+    @example([])
+    @example([2, 3])
+    @given(st.lists(st.integers(2, 254), max_size=6))
+    def retry(refusals):
+        # An immediate refusal leaves the next address eligible on a fresh call.
+        connected.clear()
+        endpoints = [f"192.0.2.{i}" for i in refusals]
+        found[:] = [(*working[:-1], (host, port)) for host in endpoints] + [working]
+        endpoint.replies = ["{}"]
+        count = len(endpoint.requests)
+        assert model.chat("Be brief.", "Propose.") == "{}"
+        assert connected == [*endpoints, "127.0.0.1"]
+        assert len(endpoint.requests) == count + 1
+        assert signal.getsignal(signal.SIGALRM) is before and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+    retry()
 
 
 def test_an_answer_without_text_is_no_reply() -> None:
@@ -1139,3 +1163,11 @@ def test_a_round_without_the_url_of_the_models_says_what_is_missing(monkeypatch)
     models = source_module("models")
     with pytest.raises(models.SettingsError, match=r"'proposer' names a model of inference\.models"):
         models.Model("round-token", "proposer", 1.0)
+
+
+@pytest.mark.integration
+def test_an_object_in_the_reasoning_is_no_part_of_the_proposal(rounds: Callable[..., MetaHarnessRounds]) -> None:
+    search = rounds(iterations=1)
+    reasoning = 'The config is {"tools": []}, so I only change the rules.'
+    search.finished(f"<think>\n{reasoning}\n</think>\n\n{proposal_reply(SEED, tree(4))}")
+    assert search.state()["attempts"] == [] and search.serving() == tree(4)

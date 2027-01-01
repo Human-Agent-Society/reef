@@ -16,7 +16,7 @@ from sqlalchemy import bindparam, delete, insert, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.trajectory.atif_calls import call_shape
-from reef.core.trajectory.index import ParentCandidate, RecentRequestValues, call_key
+from reef.core.trajectory.index import CreateValues, ParentCandidate, RecentRequestValues, call_key
 from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError, canonical_json
 from reef.storage.data.item_kinds import TaskFilesReference
@@ -26,7 +26,15 @@ from reef.storage.data.item_writes import (
     replaced_task_digest,
     replaced_trajectory_digest,
 )
-from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem, ScenarioArchivedError, StoredItem
+from reef.storage.data.items import (
+    ItemConflictError,
+    ItemNotFoundError,
+    ItemRevisionConflictError,
+    NewItem,
+    ScenarioArchivedError,
+    StoredItem,
+    check_expected_revisions,
+)
 from reef.storage.data.metadata import (
     ListChange,
     changed_lists,
@@ -70,14 +78,14 @@ def trajectory_batches[T](values: Iterable[tuple[T, int]]) -> Iterator[list[T]]:
 class PendingCreate:
     """A ``create`` call whose rows are ready, and that waits for a transaction that writes them. ``parents`` holds
     the stored nodes that can be the parent of a node in ``calls`` (``TrajectoryNodes.candidates``), read before the
-    lock. ``expected_instance_ids`` is None, or the instance of each stored set that the transaction checks before it
+    lock. None asks the transaction to read them under the lock. ``expected_instance_ids`` is None, or the instance of each stored set that the transaction checks before it
     writes the rows (``check_expected_instances``)."""
 
     prepared: list[tuple[NewItem, dict[str, Any], str]]
     values: dict[str, dict[str, Any]]
     calls: dict[str, NewNode]
     generation: tuple[str, str] | None
-    parents: dict[tuple[str, str], list[ParentCandidate]] = field(default_factory=dict)
+    parents: dict[tuple[str, str], list[ParentCandidate]] | None = None
     expected_instance_ids: dict[str, dict[str, str]] | None = None
     done: Event = field(default_factory=Event)
     lead: bool = False
@@ -91,8 +99,8 @@ class ItemWrites:
     ``item_deletes`` are the uses, sets, call totals and deletes that a write changes in its transaction. ``waiting``
     maps each group of concurrent creates, an owner and the set of the scenarios of its items, to its creates that wait
     for a transaction, in the order they came; ``group_lock`` guards it. A group has a key only while a create of it
-    waits or writes. ``request_values`` keeps the request values of the record items written last, so a create hashes
-    only the messages that a model call adds to its conversation (``RecentRequestValues``).
+    waits or writes. ``request_values`` keeps the request values of the record items written last, so a create encodes
+    and hashes only the messages that a model call adds to its conversation (``RecentRequestValues``).
 
     Purpose: ``SQLDataStore`` delegates ``create``, ``replace_trajectories``, ``update``, ``replace_task``,
     ``replace_trajectory`` and ``scenario_generation`` of ``DataStore`` to it. Concurrent creates of one group share
@@ -124,7 +132,8 @@ class ItemWrites:
         expected_instance_ids: Mapping[str, Mapping[str, str]] | None = None,
     ) -> PendingCreate:
         """Validate a create and prepare its rows and segments before taking the transaction's write locks."""
-        prepared = prepared_items(owner, items, self.database.task_files)
+        request_values = CreateValues(recent=self.request_values)
+        prepared = prepared_items(owner, items, self.database.task_files, request_values)
         expected = (
             None
             if expected_instance_ids is None
@@ -160,8 +169,8 @@ class ItemWrites:
             content = dict(item.content) if isinstance(item.content, Mapping) else None
             place = places.get(item.item_id)
             payload = content["payload"] if content is not None and metadata["kind"] == "record" else None
-            key = None if payload is None else call_key(payload, self.request_values)
             shape = None if payload is None else call_shape(payload)
+            key = None if payload is None or shape is None else call_key(payload, request_values, shape)
             if content is not None and shape is not None:
                 content["payload"] = {}
             if payload is not None and key is not None and shape is not None:
@@ -190,8 +199,10 @@ class ItemWrites:
                 "segment_offset": None if place is None else place.offset,
                 "segment_length": None if place is None else place.length,
             }
-        parents: dict[tuple[str, str], list[ParentCandidate]] = {}
-        if calls:
+        # A second identical reply can arrive after an optimistic read. Resolve ties at write time,
+        # even when this batch also has ordinary calls and some of its inserts are duplicates.
+        parents = None
+        if calls and not any(call.key.require_unique_reply for call in calls.values()):
             # The parents are read here, so the transaction that holds the lock does not wait for these reads.
             with self.database.transaction(read_only=True) as connection:
                 parents = self.database.trajectory_nodes(owner).candidates(connection, list(calls.values()))
@@ -329,7 +340,6 @@ class ItemWrites:
         prepared = [entry for pending in batch for entry in pending.prepared]
         values: dict[str, dict[str, Any]] = {}
         calls: dict[str, NewNode] = {}
-        parents: dict[tuple[str, str], dict[int, ParentCandidate]] = {}
         first: dict[str, PendingCreate] = {}
         for pending in batch:
             for item_id, value in pending.values.items():
@@ -337,8 +347,11 @@ class ItemWrites:
                 first.setdefault(item_id, pending)
             for item_id, call in pending.calls.items():
                 calls.setdefault(item_id, call)
-            for key, found in pending.parents.items():
-                parents.setdefault(key, {}).update((candidate.sequence, candidate) for candidate in found)
+        # The candidates that a create read hold only the nodes that its own calls can take (``candidates``), as of
+        # its read. Another create of the batch can need a node that that read left out, so a batch of several
+        # creates with calls reads its candidates in the transaction.
+        with_calls = [pending for pending in batch if pending.calls]
+        parents = with_calls[0].parents if len(with_calls) == 1 else None
         with transaction as connection:
             holds = self.item_uses.lock_uses(connection, owner, [metadata for _, metadata, _ in prepared])
             # The items of each checked set name it, so lock_uses took HOLDS_LOCK, and no stored set changes here.
@@ -355,6 +368,17 @@ class ItemWrites:
                 connection, owner, (row["segment_id"] for row in values.values() if row["segment_id"])
             )
             sequences = self.database.write_new_items(connection, list(values.values()))
+            if self.item_deletes.lifecycle is not None and sequences:
+                # Check after the unique insert, which serializes with deactivation. Never read retained payloads.
+                inactive = self.database.deleted_table
+                for keys in batches(list(sequences)):
+                    reserved = connection.scalar(
+                        select(inactive.c.item_id)
+                        .where(inactive.c.owner == owner, inactive.c.item_id.in_(keys))
+                        .limit(1)
+                    )
+                    if reserved is not None:
+                        raise ItemConflictError(f"item {reserved!r} of {owner!r} is inactive")
             metadata_of = {entry[0].item_id: entry[1] for entry in reversed(prepared)}
             inserted = {item_id: (sequence, metadata_of[item_id]) for item_id, sequence in sequences.items()}
             self.item_uses.write_uses(connection, owner, inserted, holds)
@@ -367,7 +391,7 @@ class ItemWrites:
                     for item_id, sequence in sorted(sequences.items(), key=lambda pair: pair[1])
                     if item_id in calls
                 ],
-                {key: list(found.values()) for key, found in parents.items()},
+                parents,
             )
             # Check every create against the first row for this ID, including concurrent retries. A conflict rolls
             # back all inserts of this batch.
@@ -398,18 +422,36 @@ class ItemWrites:
                 for pending in batch
             ]
 
-    def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:
-        return self.patch_items(owner, item_ids, patch, lambda metadata: patch)
+    def update(
+        self,
+        owner: str,
+        item_ids: Sequence[str],
+        patch: Mapping[str, Any],
+        *,
+        expected_revisions: Mapping[str, int] | None = None,
+    ) -> tuple[StoredItem, ...]:
+        return self.patch_items(owner, item_ids, patch, lambda metadata: patch, expected_revisions=expected_revisions)
 
     def update_lists(
-        self, owner: str, item_ids: Sequence[str], changes: Mapping[str, ListChange]
+        self,
+        owner: str,
+        item_ids: Sequence[str],
+        changes: Mapping[str, ListChange],
+        *,
+        expected_revisions: Mapping[str, int] | None = None,
     ) -> tuple[StoredItem, ...]:
         if not changes:
             raise ValueError("a change of lists names at least one key")
         # The patch names each value of a changed set key, so that the transaction locks the scenarios that hold
         # one of these sets.
         named = {key: [*change.added, *change.removed] for key, change in changes.items()}
-        return self.patch_items(owner, item_ids, named, lambda metadata: changed_lists(metadata, changes))
+        return self.patch_items(
+            owner,
+            item_ids,
+            named,
+            lambda metadata: changed_lists(metadata, changes),
+            expected_revisions=expected_revisions,
+        )
 
     def join_set(self, owner: str, kind: str, name: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
         check_set_key(kind, name, None)
@@ -421,6 +463,8 @@ class ItemWrites:
         item_ids: Sequence[str],
         patch: Mapping[str, Any],
         patch_of: Callable[[Mapping[str, Any]], Mapping[str, Any]],
+        *,
+        expected_revisions: Mapping[str, int] | None = None,
     ) -> tuple[StoredItem, ...]:
         """Apply to each item the patch that ``patch_of`` gives for its metadata, read under the item's lock, in one
         transaction. ``patch`` names the scenarios that these patches change, and has a key of ``SET_KEYS`` when they
@@ -432,6 +476,9 @@ class ItemWrites:
         sequence, so a write of it needs no lock of its scenario."""
         check_owner(owner)
         unique_ids = list(dict.fromkeys(item_ids))
+        checked_revisions = (
+            None if expected_revisions is None else check_expected_revisions(unique_ids, expected_revisions)
+        )
         if not unique_ids:
             return ()
         with self.database.transaction() as connection:
@@ -463,6 +510,17 @@ class ItemWrites:
             self.database.lock_scenarios(connection, owner, marked)
             # A patch merges into the whole metadata, so a concurrent patch must read after this one commits.
             existing = self.database.rows(connection, owner, unique_ids, lock=True, content=False)
+            if checked_revisions is not None:
+                for item_id, expected in checked_revisions.items():
+                    existing_row = existing.get(item_id)
+                    if existing_row is None:
+                        raise ItemRevisionConflictError(f"{owner!r} stores no item {item_id!r}")
+                    current_revision = int(existing_row["metadata_revision"])
+                    if current_revision != expected:
+                        raise ItemRevisionConflictError(
+                            f"item {item_id!r} of {owner!r} has metadata_revision {current_revision}, "
+                            f"expected {expected}"
+                        )
             missing = [item_id for item_id in unique_ids if item_id not in existing]
             if missing:
                 raise ItemNotFoundError(f"{owner!r} stores no item {missing[0]!r}")
@@ -471,14 +529,27 @@ class ItemWrites:
                 for item_id in unique_ids
                 for metadata in (json.loads(existing[item_id]["metadata_json"]),)
             }
+            encoded = {item_id: canonical_json(metadata) for item_id, metadata in patched.items()}
+            next_revisions = {
+                item_id: (
+                    int(existing[item_id]["metadata_revision"]) + 1
+                    if encoded[item_id] != existing[item_id]["metadata_json"]
+                    else int(existing[item_id]["metadata_revision"])
+                )
+                for item_id in unique_ids
+            }
             items = self.database.items_table
             connection.execute(
                 update(items)
                 .where(items.c.owner == owner, items.c.item_id == bindparam("row_item_id"))
-                .values(metadata_json=bindparam("metadata_json")),
+                .values(metadata_json=bindparam("metadata_json"), metadata_revision=bindparam("metadata_revision")),
                 [
-                    {"row_item_id": item_id, "metadata_json": canonical_json(metadata)}
-                    for item_id, metadata in patched.items()
+                    {
+                        "row_item_id": item_id,
+                        "metadata_json": encoded[item_id],
+                        "metadata_revision": next_revisions[item_id],
+                    }
+                    for item_id in unique_ids
                 ],
             )
             changed = {
@@ -494,7 +565,14 @@ class ItemWrites:
                     )
                 self.item_sets.insert_sets(connection, owner, changed)
             return tuple(
-                StoredItem(existing[item_id]["sequence"], owner, item_id, metadata, existing[item_id]["digest"])
+                StoredItem(
+                    existing[item_id]["sequence"],
+                    owner,
+                    item_id,
+                    metadata,
+                    existing[item_id]["digest"],
+                    metadata_revision=next_revisions[item_id],
+                )
                 for item_id, metadata in patched.items()
             )
 
@@ -534,8 +612,18 @@ class ItemWrites:
             metadata = json.loads(row["metadata_json"])
             # The locks order this write with the other writes of the item's scenarios, as an update does.
             self.item_uses.lock_uses(connection, owner, [metadata])
-            row = self.database.rows(connection, owner, [item_id], lock=True, content=False)[item_id]
-            stored = StoredItem(row["sequence"], owner, item_id, metadata, row["digest"])
+            locked = self.database.rows(connection, owner, [item_id], lock=True, content=False).get(item_id)
+            if locked is None:
+                raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
+            metadata = json.loads(locked["metadata_json"])
+            stored = StoredItem(
+                locked["sequence"],
+                owner,
+                item_id,
+                metadata,
+                locked["digest"],
+                metadata_revision=int(locked["metadata_revision"]),
+            )
             digest = replaced_task_digest(owner, stored, files, self.database.task_files)
             if digest == stored.digest:
                 return stored
@@ -552,7 +640,14 @@ class ItemWrites:
             row = self.database.rows(connection, owner, [item_id], content=False).get(item_id)
         if row is None:
             raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
-        found = StoredItem(row["sequence"], owner, item_id, json.loads(row["metadata_json"]), row["digest"])
+        found = StoredItem(
+            row["sequence"],
+            owner,
+            item_id,
+            json.loads(row["metadata_json"]),
+            row["digest"],
+            metadata_revision=int(row["metadata_revision"]),
+        )
         digest = replaced_trajectory_digest(found, content, self.database.task_files)
         if digest == found.digest:
             return found
@@ -569,7 +664,14 @@ class ItemWrites:
             row = self.database.rows(connection, owner, [item_id], lock=True, content=False).get(item_id)
             if row is None:
                 raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
-            stored = StoredItem(row["sequence"], owner, item_id, json.loads(row["metadata_json"]), row["digest"])
+            stored = StoredItem(
+                row["sequence"],
+                owner,
+                item_id,
+                json.loads(row["metadata_json"]),
+                row["digest"],
+                metadata_revision=int(row["metadata_revision"]),
+            )
             if digest == stored.digest:
                 return stored
             if place is not None:

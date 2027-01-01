@@ -51,6 +51,15 @@ def test_the_built_in_rules_activate_always_never_or_after_an_evaluation_that_pa
 
 
 @pytest.mark.unit
+def test_decided_outcome_agrees_with_the_final_mean_when_the_sum_overflows() -> None:
+    rule = EvaluatedActivation(1e308)
+    for score, decision in ((1e308, "pass"), (-1e308, "fail")):
+        observed = [score, score]
+        assert rule.decided_outcome(2, observed, score_bounds=(-1e308, 1e308)) == decision
+        assert rule.activates_evaluated("a1", evaluation(*observed)) == (decision == "pass")
+
+
+@pytest.mark.unit
 def test_the_evaluated_activation_needs_its_share_of_scored_rollouts() -> None:
     # 1 of 100 rollouts has a score, and that score is perfect.
     scores = RolloutScores((("t", (RolloutScore.scored(1.0), *[RolloutScore.failed()] * 99)),))

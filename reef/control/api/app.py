@@ -22,6 +22,7 @@ from reef.control.api.routes import register_routes
 from reef.control.api.routes.harness import register_harness_routes
 from reef.control.api.routes.records import register_record_routes
 from reef.control.dispatcher import Dispatcher
+from reef.control.dispatcher_lifecycle import DispatcherLifecycle
 from reef.control.evaluations.admission import EvaluationAdmission
 from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.control.evaluations.automatic import NewArtifacts
@@ -31,13 +32,18 @@ from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.scenario.live_objects import harness_adapter
 from reef.control.scenario.registry import ScenarioDirectory
+from reef.control.workers.serving import ServingWorker
 from reef.core.http.auth import RequestAuthorizer, normalize_tokens
 from reef.core.http.cors import configure_browser_access
 from reef.core.http.errors import MODEL_ROUTES, error_response, raised_answer
 from reef.core.http.web import add_public_route, service_application
+from reef.core.work.queue import OPEN_STATES
+from reef.core.work.training import JOB_KIND_CONTRACT, JOBS_QUEUE
+from reef.harness.adapters import adapter_stream_rewrites
 from reef.inference.api.app import deployment_replica
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy
+from reef.inference.api.row_selection import StartingScenarioListener
 from reef.inference.api.startup_status import KnownScenarios
 from reef.inference.contracts import InferenceHandler
 from reef.inference.named_models import NamedModels
@@ -57,6 +63,8 @@ from reef.routing.lifecycle_app import (
 )
 from reef.routing.manifest import RoutingRequestError, RoutingSnapshot, check_policy_change
 from reef.routing.preview import PreviewSettings, RoutingPreviewClient
+from reef.storage.coordination.work_queue import WorkQueue
+from reef.storage.data.store import DataStore
 from reef.storage.scenario.records import RecordRetention
 
 logger = logging.getLogger(__name__)
@@ -158,6 +166,19 @@ class RoutingPublication(RoutingPublisher):
         self.request_handling.routing = self.candidate(manifest_path, snapshot_version, router_config_hash)
 
 
+def maintain_training_data(store: DataStore, queue: WorkQueue) -> None:
+    """Renew each queued or in-flight job's data before reclaiming expired directories.
+
+    Reading the queue first also protects jobs on the first sweep after a long shutdown. A failed read prevents
+    this sweep from deleting data it could not check. Several jobs can share a directory.
+    """
+    jobs = queue.items(JOBS_QUEUE, states=OPEN_STATES)
+    references = [JOB_KIND_CONTRACT.payload_of(item).data for item in jobs]
+    for reference in {str(data["key"]): data for data in references}.values():
+        store.job_directories.open(reference)
+    store.maintain()
+
+
 def maintain_data_store(app: web.Application, dispatcher: Dispatcher) -> None:
     """While ``app`` runs, call ``DataStore.maintain`` every ``DATA_STORE_MAINTENANCE_SECONDS``, when ``dispatcher``
     runs the data service and has a data store. A failed call is logged, and the next call tries again.
@@ -177,7 +198,9 @@ def maintain_data_store(app: web.Application, dispatcher: Dispatcher) -> None:
         async def run() -> None:
             while not stopped.is_set():
                 try:
-                    await loop.run_in_executor(maintenance_thread, data_store.maintain)
+                    await loop.run_in_executor(
+                        maintenance_thread, maintain_training_data, data_store, dispatcher.coordination.work_queue
+                    )
                 except Exception:
                     logger.exception("data store maintenance failed; will retry on the next run")
                 try:
@@ -202,6 +225,8 @@ def create_harness_app(
     *,
     tokens: str | Iterable[str] | None = None,
     console_origins: Iterable[str] = (),
+    allowed_hosts: Iterable[str] = (),
+    bind_host: str | None = None,
     inference_url: str | None = None,
     authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
@@ -209,14 +234,15 @@ def create_harness_app(
 
     ``dispatcher`` runs the harness service and no control (``reef serve --service harness``): it loads each
     scenario on demand, without activating it, and reads its commits and artifacts. An import goes to control as a
-    ``harness_sync`` item (``QueuedImports``). ``inference_url`` is ``harness.inference_url``. ``authorizer``
-    replaces the default bearer-token authorizer when given. The app closes the dispatcher on cleanup.
+    ``harness_sync`` item (``QueuedImports``). ``inference_url`` is ``harness.inference_url``. ``allowed_hosts`` and
+    ``bind_host`` extend the ``Host`` headers accepted when authentication is disabled. ``authorizer`` replaces the
+    default bearer-token authorizer when given. The app closes the dispatcher on cleanup.
     """
     if not dispatcher.services.runs_harness or dispatcher.services.runs_control:
         raise ValueError("the harness app runs the harness service without control")
     request_handling = RequestHandling(dispatcher, inference_url=inference_url)
     app = service_application(tokens, authorizer=authorizer)
-    configure_browser_access(app, console_origins)
+    configure_browser_access(app, console_origins, allowed_hosts=allowed_hosts, bind_host=bind_host)
     app[REQUEST_HANDLING_KEY] = request_handling
     register_harness_routes(
         app, request_handling=request_handling, imports=QueuedImports(dispatcher.coordination.work_queue)
@@ -247,7 +273,7 @@ def register_routed_chat(app: web.Application, *, request_handling: RequestHandl
             # Before the upload: a managed deployment already captured its adapter when it admitted this request.
             request.get(ADMITTED_ROUTING, request_handling.routing),
             request_handling.routed,
-            for_codex=harness_adapter(request_handling.dispatcher.live) == "codex",
+            stream_rewrites=adapter_stream_rewrites(harness_adapter(request_handling.dispatcher.live)),
         )
 
     # A routed chat is a model call: its client reads a provider's error bodies (``MODEL_ROUTES``).
@@ -443,12 +469,28 @@ def assemble_evaluations(
     return ArtifactEvaluations(admission, dispatcher.settings, new_artifacts)
 
 
+class PreloadPriorityListener(StartingScenarioListener):
+    """Forward starting model requests to control's preload queue and the serving worker."""
+
+    def __init__(self, lifecycle: DispatcherLifecycle | None, serving_worker: ServingWorker | None = None) -> None:
+        self.lifecycle = lifecycle
+        self.serving_worker = serving_worker
+
+    def scenario_starting(self, scenario: str) -> None:
+        if self.lifecycle is not None:
+            self.lifecycle.prioritize_preload(scenario)
+        if self.serving_worker is not None:
+            self.serving_worker.prioritize_scenario(scenario)
+
+
 def create_app(
     dispatcher: Dispatcher,
     *,
     tokens: str | Iterable[str] | None = None,
     evaluation_tokens: str | Iterable[str] | None = None,
     console_origins: Iterable[str] = (),
+    allowed_hosts: Iterable[str] = (),
+    bind_host: str | None = None,
     inference_handler: InferenceHandler | None = None,
     inference_retry_policy: InferenceRetryPolicy | None = None,
     close_dispatcher: bool = False,
@@ -537,7 +579,7 @@ def create_app(
         app.cleanup_ctx.append(request_handling.routed.connections.while_app_runs)
     if lifecycle is not None and writes is not None:
         serve_managed_lifecycle(app, request_handling, lifecycle, writes)
-    configure_browser_access(app, console_origins)
+    configure_browser_access(app, console_origins, allowed_hosts=allowed_hosts, bind_host=bind_host)
 
     # The routes: control's and those of the other services that the dispatcher runs, or the routed ones only.
     artifact_evaluations = assemble_evaluations(dispatcher) if evaluations is None else evaluations
@@ -549,11 +591,19 @@ def create_app(
                 dispatcher.live.runtime,
                 upstream_api_key=upstream_api_key,
                 inference_timeout_s=inference_timeout_s,
-                for_codex=harness_adapter(dispatcher.live) == "codex",
+                stream_rewrites=adapter_stream_rewrites(harness_adapter(dispatcher.live)),
                 inference_handler=inference_handler,
                 connection_limit=inference_connection_limit,
                 scenarios=DirectoryScenarios(dispatcher.scenarios),
                 named_models=named_models,
+                on_starting=(
+                    PreloadPriorityListener(
+                        dispatcher.lifecycle if dispatcher.services.runs_control else None,
+                        dispatcher.serving_worker,
+                    )
+                    if dispatcher.services.runs_control or dispatcher.serving_worker is not None
+                    else None
+                ),
             )
         else:
             replica = None

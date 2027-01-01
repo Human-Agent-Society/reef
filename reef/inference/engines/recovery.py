@@ -31,6 +31,13 @@ class InferenceEngineGroup(ABC):
     def terminate(self) -> int:
         """Retire the engines after an uncertain update; return the number of engines it retired."""
 
+    def require_live_slots(self) -> None:
+        """Raise if any engine slot is missing after recovery while paused.
+
+        The default is a no-op for engine groups that do not expose individual slots.
+        """
+        return
+
 
 class InferenceControl:
     """Coordinate pause and recovery of the engines.
@@ -56,7 +63,10 @@ class InferenceControl:
     - ``recover`` replaces dead engines and returns how many slots it
       refilled. When ``paused`` is True and either ``replaced > 0`` or
       ``pause_confirmed`` is False, it pauses the engines again so replacements
-      and unconfirmed pauses stay paused.
+      and unconfirmed pauses stay paused. While ``paused`` is True, it then
+      calls ``_engines.require_live_slots()`` before returning (and before
+      setting ``pause_confirmed`` to True) so recovery never succeeds with an
+      empty slot.
     """
 
     def __init__(self, engines: InferenceEngineGroup) -> None:
@@ -88,9 +98,11 @@ class InferenceControl:
         """Replace dead engines (``InferenceEngineGroup.recover``) and return the number of slots it refilled."""
         try:
             replaced = self._engines.recover()
-            if self.paused and (replaced > 0 or not self.pause_confirmed):
-                self.pause_confirmed = False
-                self._engines.pause()
+            if self.paused:
+                if replaced > 0 or not self.pause_confirmed:
+                    self.pause_confirmed = False
+                    self._engines.pause()
+                self._engines.require_live_slots()
                 self.pause_confirmed = True
             return replaced
         except BaseException:

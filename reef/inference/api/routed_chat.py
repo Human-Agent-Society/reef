@@ -44,7 +44,11 @@ def record_stream_and_persist(
 
 
 async def relay_routed_stream(
-    request: web.Request, routed: RoutedInference, for_codex: bool, upstream: InferenceStream, pending: RoutedAttempt
+    request: web.Request,
+    routed: RoutedInference,
+    stream_rewrites: tuple[str, ...],
+    upstream: InferenceStream,
+    pending: RoutedAttempt,
 ) -> web.StreamResponse:
     """Relay an open provider SSE stream and store its attempt before sending its receipt.
 
@@ -56,6 +60,7 @@ async def relay_routed_stream(
     body = bytearray()
     error: str | None = None
     record_attempted = False
+    unhandled = False
     response: web.StreamResponse | None = None
     try:
         # Only Reef issues receipts and artifact headers. This request selected an external target.
@@ -73,7 +78,7 @@ async def relay_routed_stream(
         response = web.StreamResponse(status=upstream.status, headers=headers)
         await response.prepare(request)
         # An external target has no Reef capture: its stream ends at its terminal frame, as an opaque proxy's does.
-        relay = SSERelay(request.path, response, for_codex=for_codex, captured_stream=False)
+        relay = SSERelay(request.path, response, stream_rewrites=stream_rewrites, captured_stream=False)
         async for chunk in upstream.chunks:
             if upstream.record_response is None:
                 body.extend(chunk)
@@ -109,43 +114,59 @@ async def relay_routed_stream(
     except ConnectionResetError as exc:
         if response is None:
             error = f"{type(exc).__name__}: {exc}"
+            unhandled = True
             raise
         error = ROUTED_DISCONNECT_ERROR
     except asyncio.CancelledError:
         error = ROUTED_CANCELLED_ERROR
+        unhandled = True
         raise
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
+        unhandled = True
+        raise
+    except BaseException:
+        unhandled = True
         raise
     finally:
         if error is not None:
             logger.warning("routed stream for record %s ended early: %s", pending.item.agent_record_id, error)
         try:
-            await upstream.close()
-        finally:
-            if not record_attempted:
-                raw_body = b"" if upstream.record_response is not None else bytes(body)
-                await routed.persist(
-                    asyncio.to_thread(
-                        record_stream_and_persist,
-                        routed,
-                        pending,
-                        upstream,
-                        raw_body,
-                        complete=False,
-                        error=error,
-                        aggregated_text=None,
-                        aborted=None,
+            try:
+                await upstream.close()
+            finally:
+                if not record_attempted:
+                    raw_body = b"" if upstream.record_response is not None else bytes(body)
+                    await routed.persist(
+                        asyncio.to_thread(
+                            record_stream_and_persist,
+                            routed,
+                            pending,
+                            upstream,
+                            raw_body,
+                            complete=False,
+                            error=error,
+                            aggregated_text=None,
+                            aborted=None,
+                        )
                     )
-                )
-    if error is not None and error != INFERENCE_ABORT_ERROR and request.transport is not None:
-        # Standard SDKs accept a clean HTTP EOF even without an SSE terminal event.
-        request.transport.abort()
+        except BaseException:
+            unhandled = True
+            raise
+        finally:
+            if (
+                (unhandled or (error is not None and error != INFERENCE_ABORT_ERROR))
+                and response is not None
+                and response.prepared
+                and request.transport is not None
+            ):
+                # Standard SDKs accept a clean HTTP EOF even without an SSE terminal event.
+                request.transport.abort()
     return response
 
 
 async def serve_routed_chat(
-    request: web.Request, routing: RoutingAdapter | None, routed: RoutedInference, *, for_codex: bool
+    request: web.Request, routing: RoutingAdapter | None, routed: RoutedInference, *, stream_rewrites: tuple[str, ...]
 ) -> web.StreamResponse:
     """Select a target under ``routing``, the policy that this request keeps, call it, and store each attempt."""
     try:
@@ -182,7 +203,7 @@ async def serve_routed_chat(
                 scenario_model=scenario_model,
                 create=create,
             )
-            return await relay_routed_stream(request, routed, for_codex, stream, pending)
+            return await relay_routed_stream(request, routed, stream_rewrites, stream, pending)
         response, item = await routed.infer_routed(
             request.headers, payload, request.path, decision, handler, scenario_model=scenario_model, create=create
         )

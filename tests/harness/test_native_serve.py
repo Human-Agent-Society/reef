@@ -13,14 +13,18 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 from tests.support.harness_render import native_hook, native_json, native_tool
 from tests.support.native_serve import (
     NATIVE,
@@ -298,6 +302,38 @@ def test_a_poll_that_times_out_retries_at_the_interval_and_a_reef_that_is_down_b
     assert [event["retry_in_s"] for event in events] == [0.01, 0.01, 0.01, 0.01, 0.02]
 
 
+def mount_logged(log: Path, artifact_id: str) -> bool:
+    return any(event["artifact_id"] == artifact_id for event in typed(logged_events(log), "harness/mount"))
+
+
+# Fixes: a026d69b0
+@pytest.mark.unit
+@given(
+    st.lists(st.sampled_from(["harness/mount-failed", "artifact/poll-failed", "harness/mount"]), max_size=12),
+    st.integers(min_value=2, max_value=999),
+)
+def test_retry_waits_for_the_target_mount_in_the_log(intervening: list[str], target: int) -> None:
+    """Simulate a status change that precedes installation by any number of log entries."""
+    artifact = f"r{target}"
+    with TemporaryDirectory() as directory:
+        log = Path(directory) / serve_types.SERVE_LOG
+        assert not mount_logged(log, artifact)
+        with log.open("w") as events:
+
+            def append(kind: str, name: str) -> None:
+                events.write(json.dumps({"type": kind, "data": {"artifact_id": name}}) + "\n")
+                events.flush()
+
+            append("harness/mount", "r1")
+            append("harness/mount-failed", artifact)
+            assert not mount_logged(log, artifact)
+            for kind in intervening:
+                append(kind, "r1" if kind == "harness/mount" else artifact)
+                assert not mount_logged(log, artifact)
+            append("harness/mount", artifact)
+            assert mount_logged(log, artifact)
+
+
 def test_a_manifest_fetch_that_times_out_is_retried_by_the_next_poll(tmp_path: Path, reef: FakeReef) -> None:
     """The head moved, the poll saw it, and the manifest read then waited behind the next step's lock: the mount
     fails on the timeout, and the next poll that names the head announces it again instead of leaving it."""
@@ -308,7 +344,7 @@ def test_a_manifest_fetch_that_times_out_is_retried_by_the_next_poll(tmp_path: P
         reef.publish("r2", {**tool_files("one"), **tool_files("two")}, parent="r1")
         # The artifact ID changes before installation and the mount log write finish.
         wait_until(
-            lambda: any(m["artifact_id"] == "r2" for m in typed(logged_events(log), "harness/mount")),
+            lambda: mount_logged(log, "r2"),
         )
         assert server.status()["artifact_id"] == "r2"
         failed = typed(logged_events(log), "harness/mount-failed")
@@ -369,7 +405,7 @@ def test_a_malformed_request_answers_an_error_and_the_socket_path_falls_back_to_
     (deep / "native").mkdir(parents=True)
     (deep / "native" / "models.json").write_text("{}")
     assert (
-        str(serve_types.socket_path(deep)).startswith("/tmp/reef-native-")
+        str(serve_types.socket_path(deep)).startswith(f"/tmp/reef-native-{os.getuid()}/")
         and serve_types.socket_path(deep).suffix == ".sock"
     )
     assert serve_types.socket_path(deep) == serve_types.socket_path(deep / "native") != serve_types.socket_path(dest)
@@ -383,6 +419,55 @@ def test_a_malformed_request_answers_an_error_and_the_socket_path_falls_back_to_
     shutil.rmtree(dest / serve_types.SOURCE_DIR)
     with pytest.raises(ServeError, match=r"no source tree under .* and Reef answered none"):
         Server(dest, scenario=SCENARIO).start()
+
+
+def deep_tree(tmp_path: Path) -> Path:
+    """A tree whose ``native/serve.sock`` path is too long for a socket address, so the fallback is used."""
+    deep = tmp_path / ("d" * 60) / ("e" * 60)
+    (deep / "native").mkdir(parents=True)
+    (deep / "native" / "models.json").write_text("{}")
+    return deep
+
+
+def test_the_fallback_socket_lives_in_a_private_directory_of_this_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serve_types, "SHORT_SOCKET_ROOT", tmp_path)
+    directory = serve_types.private_socket_directory()
+    assert directory == tmp_path / f"reef-native-{os.getuid()}"
+    assert stat.S_ISDIR(directory.lstat().st_mode)
+    assert directory.lstat().st_uid == os.getuid()
+    assert stat.S_IMODE(directory.lstat().st_mode) == 0o700
+    assert serve_types.socket_path(deep_tree(tmp_path)).parent == directory
+
+
+def test_the_fallback_socket_refuses_a_directory_open_to_other_users(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serve_types, "SHORT_SOCKET_ROOT", tmp_path)
+    directory = tmp_path / f"reef-native-{os.getuid()}"
+    directory.mkdir()
+    directory.chmod(0o755)
+    with pytest.raises(ServeError, match="not a private directory"):
+        serve_types.socket_path(deep_tree(tmp_path))
+
+
+def test_the_fallback_socket_refuses_a_symlink_in_place_of_the_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serve_types, "SHORT_SOCKET_ROOT", tmp_path)
+    (tmp_path / f"reef-native-{os.getuid()}").symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ServeError, match="not a private directory"):
+        serve_types.socket_path(deep_tree(tmp_path))
+
+
+def test_the_fallback_socket_refuses_a_file_in_place_of_the_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serve_types, "SHORT_SOCKET_ROOT", tmp_path)
+    (tmp_path / f"reef-native-{os.getuid()}").write_text("taken")
+    with pytest.raises(ServeError, match="not a private directory"):
+        serve_types.socket_path(deep_tree(tmp_path))
 
 
 # -- the subcommands, end to end ---------------------------------------------------------------------------
@@ -1398,3 +1483,63 @@ def test_stop_settles_queued_mount_and_rejects_post_stop_enqueue(tmp_path: Path,
     after_stop = server._enqueue(serve._Pending("r2", "release"))
     assert after_stop.wait(1.0) == {"mounted": False, "artifact_id": "r2", "error": "server stopped"}
     assert server.queued_mount is None
+
+
+def test_serve_session_and_outputs_replace_lone_surrogates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import argparse
+    import io
+
+    echoed: list[str] = []
+
+    class Sink(serve_types.EventSink):
+        def send(self, line: str) -> None:
+            echoed.append(line)
+
+    path = tmp_path / "session.jsonl"
+    session = serve_types.ServeSession(path, Sink())
+    try:
+        session.write("tool/result", {"content": "caf\udce9.txt", "arguments": {"text": "\ud83d"}})
+    finally:
+        session.close()
+    raw = path.read_bytes().decode("utf-8")
+    assert json.loads(raw)["data"] == {"content": "caf\ufffd.txt", "arguments": {"text": "\ufffd"}}
+    assert len(echoed) == 1 and json.loads(echoed[0].encode("utf-8").decode("utf-8"))["data"] == {
+        "content": "caf\ufffd.txt",
+        "arguments": {"text": "\ufffd"},
+    }
+
+    # Socket handler reply containing a lone surrogate encodes cleanly as valid UTF-8 JSON.
+    class FakeReef:
+        def handle(self, req: Any, sink: serve_types.EventSink) -> dict[str, Any]:
+            return {"type": "turn/result", "data": {"exit": 0, "text": "bad\ud83d"}}
+
+    class FakeServer:
+        reef = FakeReef()
+
+    handler = object.__new__(serve._Handler)
+    handler.server = FakeServer()
+    handler.rfile = io.BytesIO(b'{"turn": {"prompt": "hi"}}\n')
+    handler.wfile = io.BytesIO()
+    handler.handle()
+    assert json.loads(handler.wfile.getvalue().decode("utf-8")) == {
+        "type": "turn/result",
+        "data": {"exit": 0, "text": "bad\ufffd"},
+    }
+
+    # CLI turn_command sanitizes both JSON and --quiet stdout output.
+    (tmp_path / "native").mkdir()
+    (tmp_path / "native" / "models.json").write_text("{}")
+    monkeypatch.setattr(
+        serve,
+        "request",
+        lambda *args, **kwargs: {"type": "turn/result", "data": {"exit": 0, "text": "hi\udce9"}},
+    )
+    for quiet, expected in (
+        (False, '{"type": "turn/result", "data": {"exit": 0, "text": "hi\ufffd"}}\n'),
+        (True, "hi\ufffd\n"),
+    ):
+        args = argparse.Namespace(tree=tmp_path, socket=None, prompt="hi", session=None, workdir=".", quiet=quiet)
+        assert serve.turn_command(args) == 0
+        assert capsys.readouterr().out == expected

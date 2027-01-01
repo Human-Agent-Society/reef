@@ -180,6 +180,7 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
     @contextmanager
     def in_use(self, key: str) -> Iterator[None]:
         """Record a use of ``key`` now, run the block, and record a use again when the block ends."""
-        self.uses.write_use(key, time.time())
-        yield
-        self.uses.write_use(key, time.time())
+        with self.task_files.publication():
+            self.uses.write_use(key, time.time())
+            yield
+            self.uses.write_use(key, time.time())

@@ -27,7 +27,9 @@ def parse_submission(content_type: str, body: bytes) -> tuple[str, str, str]:
     for part in message.iter_parts():
         name = part.get_param("name", header="content-disposition")
         if name:
-            fields[name] = part.get_content()
+            payload = part.get_payload(decode=True)
+            charset = part.get_content_charset() or "utf-8"
+            fields[name] = payload.decode(charset) if isinstance(payload, bytes) else part.get_content()
     return fields.get("pid", ""), fields.get("lang", ""), fields.get("code", "")
 
 
@@ -37,6 +39,8 @@ def serve(judge: Judge, *, host: str = "127.0.0.1", port: int, max_workers: int 
     pool = ThreadPoolExecutor(max_workers=max_workers)
 
     def evaluate(sid: str, pid: str, language: str, code: str) -> None:
+        with lock:
+            results[sid] = {"status": "running"}
         try:
             payload = judge(pid, language, code)
             score = float(payload.get("score", 0.0))
@@ -101,6 +105,8 @@ def serve(judge: Judge, *, host: str = "127.0.0.1", port: int, max_workers: int 
                 self.reply(400, {"error": "code is empty"})
                 return
             sid = uuid4().hex
+            with lock:
+                results[sid] = {"status": "queued"}
             pool.submit(evaluate, sid, pid, language, code)
             self.reply(200, {"sid": sid})
 

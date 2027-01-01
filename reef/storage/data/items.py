@@ -7,12 +7,12 @@ one group, ``DeletedItem`` is an item that a delete removed, and ``ItemUse`` is 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from reef.core.errors import MissingResourceError, ResourceConflictError
+from reef.core.errors import MissingResourceError, RequestStatusError, ResourceConflictError
 from reef.core.work.data import ItemKind
 from reef.protocol.base import ReefError
 from reef.storage.data.item_kinds import TaskFilesReference
@@ -35,6 +35,36 @@ class ItemNotFoundError(MissingResourceError):
     """
 
     code = "item_not_found"
+
+
+class ItemRevisionConflictError(RequestStatusError):
+    """An item is absent or its metadata revision does not match the caller's precondition (HTTP 412).
+
+    Its code is ``precondition_failed``, its status is 412, and it is not retryable: the caller reads the item again
+    before sending another metadata update.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="precondition_failed", status=412, retryable=False)
+
+
+def check_expected_revisions(item_ids: Sequence[str], expected_revisions: object) -> dict[str, int]:
+    """Return ``expected_revisions`` as a ``{item_id: revision}`` dict if it is a valid precondition for a metadata
+    update of ``item_ids`` (RFC #3475): a non-empty mapping from item IDs present in ``item_ids`` to positive integer
+    revisions. Raise ``ValueError`` otherwise."""
+    if not isinstance(expected_revisions, Mapping) or not expected_revisions:
+        raise ValueError("expected_revisions is a non-empty object mapping item IDs to positive integer revisions")
+    allowed = set(item_ids)
+    checked: dict[str, int] = {}
+    for item_id, revision in expected_revisions.items():
+        if not isinstance(item_id, str) or not item_id:
+            raise ValueError("each key of expected_revisions is a non-empty item ID")
+        if item_id not in allowed:
+            raise ValueError(f"expected_revisions names {item_id!r}, which is not in ids")
+        if type(revision) is not int or revision < 1:
+            raise ValueError(f"expected_revisions[{item_id!r}] is a positive int")
+        checked[item_id] = revision
+    return checked
 
 
 class ScenarioArchivedError(ReefError):
@@ -87,6 +117,11 @@ class StoredItem:
     digest: str
     content: Mapping[str, Any] | None = field(default=None, compare=False)
     inserted: bool = field(default=False, compare=False)
+    metadata_revision: int = 1
+
+    def __post_init__(self) -> None:
+        if type(self.metadata_revision) is not int or self.metadata_revision < 1:
+            raise ValueError("an item's metadata_revision is a positive int")
 
     @property
     def kind(self) -> ItemKind:

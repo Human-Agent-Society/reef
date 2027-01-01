@@ -13,7 +13,9 @@ from pathlib import Path
 
 import pytest
 import yaml
+from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
 from tests.support.job_data import content_job_id, job_data_ref
 from tests.support.local_rounds import run_rounds
 from tests.support.round_scripts import TOKEN
@@ -35,14 +37,24 @@ from reef.core.evaluation.policy import PolicyModel
 from reef.core.plugins import class_reference
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
+from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.deploy import orchestrator
 from reef.deploy.training import local_model_required
-from reef.inference.tinker import TINKER_URL, TinkerInferenceRuntime
+from reef.inference.engine_clients import DeploymentEngineClients
+from reef.inference.tinker import (
+    TINKER_ROUTE_PREFIX,
+    TINKER_URL,
+    TinkerInferenceRuntime,
+    parse_tinker_route_name,
+    tinker_route_name,
+)
 from reef.integration.tinker.checkpoint import MANIFEST
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingArtifactLayout
+from reef.train.entropic_advantages import adaptive_entropic_advantages
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE, RESULT_FILE
 from reef.train.objectives import TrainingSignal
@@ -509,14 +521,16 @@ def test_a_base_root_of_the_model_rank_and_service_is_admitted_and_samples_the_b
 
     # The runtime samples the base model for it, before and after a trained snapshot.
     first = inference.activate_checkpoint(base)
-    assert inference.served_model_name("s") == MODEL
+    assert inference.served_model_name("s") == tinker_route_name(MODEL, None)
     assert inference.artifact_model(base) == PolicyModel(MODEL, None)
-    assert inference.serve_artifact(base, scenario="s", serving_config={}).model_name == MODEL
+    assert inference.serve_artifact(base, scenario="s", serving_config={}).model_name == tinker_route_name(MODEL, None)
     (checkpoint,) = train(component, batch(), reference(objective)).checkpoints
     trained = inference.activate_checkpoint(Artifact.local(Path(checkpoint.artifact_path)))
-    assert trained != first and inference.served_model_name("s") == "tinker://update-1/sampler"
+    assert trained != first and inference.served_model_name("s") == tinker_route_name(
+        MODEL, "tinker://update-1/sampler"
+    )
     again = inference.activate_checkpoint(base)
-    assert again not in (first, trained) and inference.served_model_name("s") == MODEL
+    assert again not in (first, trained) and inference.served_model_name("s") == tinker_route_name(MODEL, None)
     assert inference.sampler_load(MODEL) == (MODEL, None, again)
     with pytest.raises(ValueError, match="stands for org/other on hosted Tinker, not for"):
         inference.activate_checkpoint(base_root(tmp_path / "foreign", {"model": "org/other", "lora_rank": "32"}))
@@ -524,7 +538,7 @@ def test_a_base_root_of_the_model_rank_and_service_is_admitted_and_samples_the_b
         inference.activate_checkpoint(
             base_root(tmp_path / "elsewhere", {"model": MODEL, "lora_rank": "32", "service": "http://spindle"})
         )
-    assert inference.served_model_name("s") == MODEL
+    assert inference.served_model_name("s") == tinker_route_name(MODEL, None)
     # Training starts from it too: the base start, which is a new LoRA of the model.
     assert component.import_start(base.local_path) == component.base_start
     assert component.start_at(Path(component.base_start)) == FRESH
@@ -689,6 +703,104 @@ def test_a_sample_longer_than_the_models_context_window_is_left_out_before_the_s
     assert len(client.calls) == 1, "a job whose every sample is too long trains nothing"
 
 
+def rewarded_sample(
+    group: str, reward: float, *, token: int = 20, oversized: bool = False, segment: dict[str, int] | None = None
+) -> TrajectorySample:
+    """A trajectory sample with a finite reward, optional segment mark, and optional over-window tokens."""
+    sample = item(group=group, token=token)
+    sample.trajectory["extra"]["reef"]["reward"] = reward
+    if oversized:
+        sample.trajectory["extra"]["reef"]["training"].update(
+            tokens=[10, 11, token, 21, 22, 23],
+            loss_mask=[1, 0, 1, 0],
+            rollout_log_probs=[-0.2, -0.4, -0.1, -0.3],
+        )
+    return sample if segment is None else sample.with_training(segment=segment)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("oversized_index", [0, 1])
+def test_a_partially_fitting_multi_segment_attempt_is_left_out_atomically(component, client, oversized_index):
+    partial_attempt = tuple(
+        rewarded_sample(
+            "partial",
+            1.0,
+            token=20 + index,
+            oversized=index == oversized_index,
+            segment={"index": index, "count": 2},
+        )
+        for index in range(2)
+    )
+    client.window = 4
+    data = JobData(
+        "partial-gmb",
+        (
+            *partial_attempt,
+            rewarded_sample("partial", 1.0, token=22),
+            rewarded_sample("valid", 1.0, token=23),
+            rewarded_sample("valid", 0.0, token=24),
+        ),
+    )
+    status = train(component, data, "group_mean_baseline", batch_size=3)
+    assert status.state == "finished" and len(status.checkpoints) == 1, status.error
+    assert status.metrics["unrenderable_samples"] == 2
+    assert status.metrics["constant_groups"] == 1
+    ((_, steps, _),) = client.calls
+    assert [(row.tokens, row.advantage) for rows in steps for row in rows] == [
+        ((10, 11, 22, 21), 0.0),
+        ((10, 11, 23, 21), 0.5),
+        ((10, 11, 24, 21), -0.5),
+    ]
+
+    only_partial = train(component, JobData("only-partial", partial_attempt), "group_mean_baseline", batch_size=2)
+    assert only_partial.state == "finished" and only_partial.metrics["unrenderable_samples"] == 2
+    assert len(client.calls) == 1, "a job whose only multi-segment attempt overflows trains nothing"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("oversized_index", [0, 1])
+def test_a_partially_fitting_multi_segment_attempt_drops_before_tttd_comparison_sets(
+    component, client, oversized_index
+):
+    partial_attempt = tuple(
+        rewarded_sample(
+            "partial",
+            1.0,
+            token=20 + index,
+            oversized=index == oversized_index,
+            segment={"index": index, "count": 2},
+        )
+        for index in range(2)
+    )
+    client.window = 4
+    data = JobData(
+        "partial-tttd",
+        (
+            *partial_attempt,
+            rewarded_sample("partial", 1.0, token=22),
+            rewarded_sample("partial", 0.0, token=23),
+            rewarded_sample("valid", 0.0, token=24),
+            rewarded_sample("valid", 0.5, token=25),
+            rewarded_sample("valid", 1.0, token=26),
+        ),
+    )
+    status = train(component, data, "tttd", batch_size=3)
+    assert status.state == "finished" and len(status.checkpoints) == 1, status.error
+    assert status.metrics["unrenderable_samples"] == 2
+    assert status.metrics["small_groups"] == 1
+    expected_valid, _ = adaptive_entropic_advantages([0.0, 0.5, 1.0])
+    ((_, steps, _),) = client.calls
+    rows = [row for step in steps for row in step]
+    assert [row.tokens for row in rows] == [
+        (10, 11, 22, 21),
+        (10, 11, 23, 21),
+        (10, 11, 24, 21),
+        (10, 11, 25, 21),
+        (10, 11, 26, 21),
+    ]
+    assert [row.advantage for row in rows] == pytest.approx([0.0, 0.0, *expected_valid])
+
+
 def test_loss_alignment_mask_and_ttdd_centered_kl():
     rows = [TokenRow((10, 11, 20, 21), (1, 0), (-0.2, -0.4), 2.0), TokenRow((10, 30), (1,), (-0.6,), -1.0)]
     inputs = ImportanceSamplingLoss().inputs(rows, [], kl_coef=0)
@@ -831,7 +943,7 @@ def test_activation_serves_the_new_sampler_and_freezes_older_snapshots(component
     base = empty_artifact(tmp_path)
     first = inference.activate_checkpoint(base)
     assert inference.served_artifact(base.artifact_id, "s") == ServedArtifact(
-        base.artifact_id, TINKER_URL, "tinker://base/sampler"
+        base.artifact_id, TINKER_URL, tinker_route_name(MODEL, "tinker://base/sampler")
     )
     assert inference.served_artifact("unbound-artifact", "s") is None
     (checkpoint,) = train(component, batch(), reference(objective)).checkpoints
@@ -840,10 +952,10 @@ def test_activation_serves_the_new_sampler_and_freezes_older_snapshots(component
     assert selected != first
     assert inference.served_artifact(base.artifact_id, "s") is None
     assert inference.served_artifact(published.artifact_id, "s") == ServedArtifact(
-        published.artifact_id, TINKER_URL, "tinker://update-1/sampler"
+        published.artifact_id, TINKER_URL, tinker_route_name(MODEL, "tinker://update-1/sampler")
     )
     # The served row names the active sampler; a request under an older sampler's name keeps that sampler's load.
-    assert inference.served_model_name("s") == "tinker://update-1/sampler"
+    assert inference.served_model_name("s") == tinker_route_name(MODEL, "tinker://update-1/sampler")
     assert inference.sampler_load("tinker://base/sampler") == (MODEL, "tinker://base/sampler", first)
     assert inference.sampler_load("tinker://update-1/sampler") == (MODEL, "tinker://update-1/sampler", selected)
     # Each snapshot's model is the base with that snapshot's sampler, whichever snapshot is served.
@@ -1006,7 +1118,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(d
         published = scenario.repository.require_current_artifact()
         assert published.revision != base
         wait_for_serving(first)
-        assert inference.served_model_name("math") == "tinker://update-1/sampler"
+        assert inference.served_model_name("math") == tinker_route_name(MODEL, "tinker://update-1/sampler")
         assert TinkerCheckpoint.read(Path(state.start)).state_path == "tinker://update-1/state"
         step = scenario.commit_number
     finally:
@@ -1029,7 +1141,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(d
         assert scenario.repository.require_current_artifact().revision == base
         wait_for_serving(second)
         # The root is a base root: serving samples the base model, and the next job starts a new LoRA of it.
-        assert inference.served_model_name("math") == MODEL
+        assert inference.served_model_name("math") == tinker_route_name(MODEL, None)
         # The training start names the root snapshot; the training service imports it when a job starts from it.
         named = SnapshotStart.from_text(loop_state(scenario).start)
         assert named == SnapshotStart(base)
@@ -1184,23 +1296,408 @@ def test_a_runtime_without_a_model_serves_each_scenario_the_model_that_it_names(
             runtime.served_model_name("a")
         runtime.set_scenario_model("a", "org/a")
         runtime.set_scenario_model("b", "org/b")
-        assert (runtime.served_model_name("a"), runtime.served_model_name("b")) == ("org/a", "org/b")
+        assert (runtime.served_model_name("a"), runtime.served_model_name("b")) == (
+            tinker_route_name("org/a", None),
+            tinker_route_name("org/b", None),
+        )
         base_a = base_root(tmp_path / "a", {"model": "org/a", "lora_rank": "32"})
         runtime.activate_checkpoint(base_a, scenario="a")
         with pytest.raises(ValueError, match="stands for org/a on hosted Tinker, not for org/b"):
             runtime.activate_checkpoint(base_a, scenario="b")
         TinkerCheckpoint("org/b", 32, "tinker://b/state", "tinker://b/sampler").write(tmp_path / "b")
         runtime.activate_checkpoint(Artifact.local(tmp_path / "b"), scenario="b")
-        assert (runtime.served_model_name("a"), runtime.served_model_name("b")) == ("org/a", "tinker://b/sampler")
+        assert (runtime.served_model_name("a"), runtime.served_model_name("b")) == (
+            tinker_route_name("org/a", None),
+            tinker_route_name("org/b", "tinker://b/sampler"),
+        )
         assert runtime.artifact_model(Artifact.local(tmp_path / "b")) == PolicyModel("org/b", "tinker://b/sampler")
-        # Each request samples with the sampler of the model that its name stands for.
+        # Each request samples with the sampler of the model that its name stands for, and returns a clean model name.
         handler = runtime.inference_handler
         request = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}
-        handler.sample({**request, "model": runtime.served_model_name("a")})
-        handler.sample({**request, "model": runtime.served_model_name("b")})
+        assert handler.sample({**request, "model": runtime.served_model_name("a")})["model"] == "org/a"
+        assert handler.sample({**request, "model": runtime.served_model_name("b")})["model"] == "tinker://b/sampler"
         assert [sampled[0] for sampled in samplers.made["org/a"].sampled] == [None]
         assert [sampled[0] for sampled in samplers.made["org/b"].sampled] == ["tinker://b/sampler"]
         with pytest.raises(UpstreamStatusError, match="no Tinker model serves"):
             handler.sample({**request, "model": "tinker://unknown/sampler"})
     finally:
         runtime.shutdown()
+
+
+def fake_tinker_sdk(*, close_error: Exception | None = None):
+    """A minimal Tinker SDK double recording session close statuses and optionally failing ``Service.close``."""
+    from types import SimpleNamespace
+
+    events: list[tuple[object, ...]] = []
+
+    class Future:
+        def __init__(self, value: object, error: Exception | None = None) -> None:
+            self.value = value
+            self.error = error
+
+        def result(self, timeout: float | None = None) -> object:
+            if self.error is not None:
+                raise self.error
+            return self.value
+
+    class Trainer:
+        def forward_backward(self, data, loss_fn, loss_fn_config=None):
+            return Future(SimpleNamespace(metrics={"loss:sum": -1.0}))
+
+        def optim_step(self, adam_params):
+            return Future(None)
+
+        def save_state(self, name, ttl_seconds):
+            return Future(SimpleNamespace(path=f"tinker://{name}/state"))
+
+        def save_weights_for_sampler(self, name, ttl_seconds):
+            return Future(SimpleNamespace(path=f"tinker://{name}/sampler"))
+
+    class Service:
+        def create_rest_client(self):
+            return self
+
+        def get_server_capabilities(self):
+            return SimpleNamespace(supported_models=[SimpleNamespace(model_name=MODEL, max_context_length=40960)])
+
+        def get_weights_info_by_tinker_path(self, path):
+            return Future(SimpleNamespace(base_model=MODEL, is_lora=True, lora_rank=32))
+
+        def create_training_client_from_state_with_optimizer(self, path):
+            return Trainer()
+
+        def create_lora_training_client(self, *, base_model, rank, seed):
+            return Trainer()
+
+        def close(self, status):
+            events.append(("close", status))
+            return Future(None, error=close_error)
+
+    class FakeModelInput:
+        @staticmethod
+        def from_ints(tokens):
+            return tuple(tokens)
+
+    return SimpleNamespace(
+        TinkerError=RuntimeError,
+        NotFoundError=LookupError,
+        BadRequestError=ValueError,
+        ModelInput=FakeModelInput,
+        Datum=SimpleNamespace,
+        TensorData=SimpleNamespace,
+        AdamParams=SimpleNamespace,
+        SamplingParams=SimpleNamespace,
+        events=events,
+        ServiceClient=lambda **kwargs: Service(),
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("save_interval", "steps"), [(None, [3]), (1, [1, 2, 3])])
+def test_a_finished_job_closes_its_session_as_success(tmp_path, monkeypatch, save_interval, steps):
+    from reef.train.tinker_backend.client import TinkerSDKClient
+
+    sdk = fake_tinker_sdk()
+    monkeypatch.setattr("reef.train.tinker_backend.client.tinker_sdk", lambda: sdk)
+    monkeypatch.setattr("reef.integration.tinker.sampling.tinker_sdk", lambda: sdk)
+    monkeypatch.setattr("reef.integration.tinker.service.tinker_sdk", lambda: sdk)
+    settings = TinkerSettings(state_dir=str(tmp_path / "state"), train_timeout_s=10)
+    sdk_client = TinkerSDKClient(MODEL, settings, "test-only", lora_rank=32, seed=0)
+    component = TinkerTrainingComponent(MODEL, settings, SingleModelClients(MODEL, sdk_client))
+    component.start_jobs()
+    sdk.events.clear()
+    try:
+        status = train(component, batch(3), reference(SampleObjective()), save_interval=save_interval)
+    finally:
+        component.close()
+    closed = [event[1] for event in sdk.events if event[0] == "close"]
+    assert status.state == "finished" and [item.step for item in status.checkpoints] == steps
+    assert closed[:1] == ["success"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("save_interval", [None, 1])
+def test_a_job_with_saved_weights_finishes_when_session_close_fails(tmp_path, monkeypatch, caplog, save_interval):
+    from reef.train.tinker_backend.client import TinkerSDKClient
+
+    sdk = fake_tinker_sdk(close_error=TimeoutError("the session finish did not answer"))
+    monkeypatch.setattr("reef.train.tinker_backend.client.tinker_sdk", lambda: sdk)
+    monkeypatch.setattr("reef.integration.tinker.sampling.tinker_sdk", lambda: sdk)
+    monkeypatch.setattr("reef.integration.tinker.service.tinker_sdk", lambda: sdk)
+    settings = TinkerSettings(state_dir=str(tmp_path / "state"), train_timeout_s=10)
+    sdk_client = TinkerSDKClient(MODEL, settings, "test-only", lora_rank=32, seed=0)
+    component = TinkerTrainingComponent(MODEL, settings, SingleModelClients(MODEL, sdk_client))
+    component.start_jobs()
+    sdk.events.clear()
+    with caplog.at_level("WARNING", logger="reef.integration.tinker.service"):
+        status = train(component, batch(3), reference(SampleObjective()), save_interval=save_interval)
+    component.close()
+    steps = [item.step for item in status.checkpoints]
+    assert status.state == "finished" and steps == ([3] if save_interval is None else [1, 2, 3])
+    assert "the session finish did not answer" in caplog.text
+
+
+@pytest.mark.unit
+def test_served_tinker_endpoint_returns_upstream_status_and_reason(tmp_path):
+    import httpx
+
+    class FailingSampler(RemoteClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.error: Exception | None = None
+
+        def sample(self, sampler_path, prompt, params, *, topk_logprobs):
+            if self.error is not None:
+                raise self.error
+            return super().sample(sampler_path, prompt, params, topk_logprobs=topk_logprobs)
+
+    remote = FailingSampler()
+    training = TinkerTrainingComponent(
+        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), SingleModelClients(MODEL, RemoteClient())
+    )
+    runtime = TinkerInferenceRuntime(SameSampler(remote), base_model=MODEL)
+    dispatcher = dispatcher_for(tmp_path, live=LiveObjects(runtime=runtime, training=training))
+    served = Served(create_app(dispatcher, tokens=TOKEN))
+    try:
+        dispatcher.lifecycle.registry.get_or_create("math")
+        wait_for_serving(dispatcher)
+        headers = {"Authorization": f"Bearer {TOKEN}", "x-reef-scenario": "math"}
+        chat = {"messages": [{"role": "user", "content": "hi"}]}
+        for status, expected, message, retry_after in (
+            (402, 402, "billing required", None),
+            (403, 403, "forbidden key", None),
+            (429, 429, "slow down", 7.0),
+            (503, 502, "backend down", None),
+            (504, 502, "upstream timed out", None),
+        ):
+            remote.error = UpstreamStatusError(message, status=status, retry_after_seconds=retry_after)
+            answer = httpx.post(
+                f"http://127.0.0.1:{served.port}/v1/chat/completions", json=chat, headers=headers, timeout=30
+            )
+            assert answer.status_code == expected
+            assert message in answer.text
+            if retry_after is not None:
+                assert answer.headers["Retry-After"] == "7"
+    finally:
+        served.close()
+        dispatcher.close()
+        training.close()
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("base_model", "sampler_path"),
+    [
+        ("Qwen/Qwen3-8B", None),
+        ("Qwen/Qwen3-8B", "tinker://demo/sampler"),
+        ("org/model.with-dots_and/slashes", "tinker://run.1/sampler_weights/4"),
+        (f"{TINKER_ROUTE_PREFIX}literal", None),
+        ("org/héllo-model", "tinker://run/sampler"),
+    ],
+)
+def test_tinker_route_name_round_trips(base_model, sampler_path):
+    route = tinker_route_name(base_model, sampler_path)
+    assert route.startswith(TINKER_ROUTE_PREFIX)
+    assert parse_tinker_route_name(route) == (base_model, sampler_path)
+
+
+def test_tinker_route_name_validation_and_sampler_load_fallbacks():
+    assert parse_tinker_route_name("Qwen/Qwen3-8B") is None
+    assert parse_tinker_route_name("tinker://run/sampler") is None
+    for base_model, sampler_path in [("", None), ("", "tinker://run/sampler"), ("org/m", "")]:
+        with pytest.raises(ValueError):
+            tinker_route_name(base_model, sampler_path)
+    for bad in [
+        TINKER_ROUTE_PREFIX,
+        f"{TINKER_ROUTE_PREFIX}missing-dot",
+        f"{TINKER_ROUTE_PREFIX}.",
+        f"{TINKER_ROUTE_PREFIX}.tinker://run/sampler",
+        f"{TINKER_ROUTE_PREFIX}!!!.tinker://run/sampler",
+        f"{TINKER_ROUTE_PREFIX}YWJj=.",
+        f"{TINKER_ROUTE_PREFIX}YWJ.",
+        f"{TINKER_ROUTE_PREFIX}_w.",
+    ]:
+        with pytest.raises(ValueError, match="invalid Tinker route name"):
+            parse_tinker_route_name(bad)
+
+    unconfigured = TinkerInferenceRuntime(ModelSamplers(), base_model=None)
+    configured = TinkerInferenceRuntime(ModelSamplers(), base_model="org/default")
+    try:
+        for bad in ["", f"{TINKER_ROUTE_PREFIX}missing-dot", f"{TINKER_ROUTE_PREFIX}YWJ.", "tinker://unknown/sampler"]:
+            with pytest.raises(UpstreamStatusError) as exc:
+                unconfigured.sampler_load(bad)
+            assert exc.value.status == 400
+        # Unencoded base models remain readable during rolling upgrades even without a deployment model.
+        model, sampler_path, _ = unconfigured.sampler_load("Qwen/Qwen3-8B")
+        assert (model, sampler_path) == ("Qwen/Qwen3-8B", None)
+        # An unknown raw sampler path falls back to the deployment's base model when configured.
+        model, sampler_path, _ = configured.sampler_load("tinker://unknown/sampler")
+        assert (model, sampler_path) == ("org/default", "tinker://unknown/sampler")
+        with pytest.raises(UpstreamStatusError) as exc:
+            configured.sampler_load("")
+        assert exc.value.status == 400
+    finally:
+        unconfigured.shutdown()
+        configured.shutdown()
+
+
+def sse_models(text: str) -> list[str]:
+    """The ``model`` field of every JSON event in an SSE response body."""
+    events = [
+        json.loads(line.removeprefix("data: "))
+        for line in text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    assert events
+    return [event["model"] for event in events]
+
+
+def test_every_tinker_inference_replica_answers_base_and_trained_checkpoints(tmp_path):
+    coordination = memory_coordination()
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    lease = coordination.control_lease.acquire("control-1").number
+    owner_samplers = ModelSamplers()
+    replica_samplers = ModelSamplers()
+    owner = TinkerInferenceRuntime(owner_samplers, base_model=None)
+    replica = TinkerInferenceRuntime(replica_samplers, base_model=None)
+    try:
+        base_a = base_root(tmp_path / "base-a", {"model": MODEL, "lora_rank": "32"})
+        owner.activate_checkpoint(base_a, scenario="demo")
+        served_base = owner.served_artifact(base_a.artifact_id, "demo")
+        assert served_base is not None
+        assert served_base.model_name == tinker_route_name(MODEL, None)
+        coordination.served_models.write(ScenarioModel("demo", ACTIVE), served_base, control_lease_number=lease)
+
+        TinkerCheckpoint(MODEL, 32, "tinker://demo/state", "tinker://demo/sampler").write(tmp_path / "ckpt-demo")
+        ckpt_demo = Artifact.local(tmp_path / "ckpt-demo")
+        TinkerCheckpoint("org/other", 32, "tinker://other/state", "tinker://other/sampler").write(
+            tmp_path / "ckpt-other"
+        )
+        ckpt_other = Artifact.local(tmp_path / "ckpt-other")
+
+        def build_client(runtime: TinkerInferenceRuntime) -> TestClient:
+            app = build_inference_app(
+                coordination,
+                storage,
+                DeploymentEngineClients(runtime, provider_key=None, timeout_seconds=30.0),
+                tokens=None,
+            )
+            return TestClient(TestServer(app))
+
+        async def check() -> None:
+            async with build_client(owner) as first, build_client(replica) as second:
+                chat = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}
+                # 1. Base model served on both replicas (buffered and streaming), with clean response["model"].
+                for client in (first, second):
+                    reply = await client.post("/v1/chat/completions", headers={"x-reef-scenario": "demo"}, json=chat)
+                    assert reply.status == 200, await reply.text()
+                    assert (await reply.json())["model"] == MODEL
+                    stream = await client.post(
+                        "/v1/chat/completions", headers={"x-reef-scenario": "demo"}, json={**chat, "stream": True}
+                    )
+                    assert stream.status == 200
+                    text = await stream.text()
+                    assert TINKER_ROUTE_PREFIX not in text and set(sse_models(text)) == {MODEL}
+                assert [row[0] for row in owner_samplers.made[MODEL].sampled] == [None, None]
+                assert [row[0] for row in replica_samplers.made[MODEL].sampled] == [None, None]
+
+                # 2. Trained checkpoints on two different base models via served_artifact and serve_artifact.
+                owner.activate_checkpoint(ckpt_demo, scenario="demo")
+                served_demo = owner.served_artifact(ckpt_demo.artifact_id, "demo")
+                served_other = owner.serve_artifact(ckpt_other, scenario="other", serving_config={})
+                assert served_demo is not None and served_other is not None
+                coordination.served_models.write(
+                    ScenarioModel("demo", ACTIVE), served_demo, control_lease_number=lease
+                )
+                coordination.served_models.write(
+                    ScenarioModel("other", ACTIVE), served_other, control_lease_number=lease
+                )
+
+                for scenario, base_model, sampler_path in (
+                    ("demo", MODEL, "tinker://demo/sampler"),
+                    ("other", "org/other", "tinker://other/sampler"),
+                ):
+                    for client in (first, second):
+                        reply = await client.post(
+                            "/v1/chat/completions", headers={"x-reef-scenario": scenario}, json=chat
+                        )
+                        assert reply.status == 200, await reply.text()
+                        assert (await reply.json())["model"] == sampler_path
+                        stream = await client.post(
+                            "/v1/chat/completions",
+                            headers={"x-reef-scenario": scenario},
+                            json={**chat, "stream": True},
+                        )
+                        assert stream.status == 200
+                        text = await stream.text()
+                        assert TINKER_ROUTE_PREFIX not in text and set(sse_models(text)) == {sampler_path}
+                    assert [row[0] for row in replica_samplers.made[base_model].sampled][-2:] == [sampler_path] * 2
+
+                # 3. Unencoded base-model row written before an upgrade still answers on the non-owner replica.
+                coordination.served_models.write(
+                    ScenarioModel("legacy", ACTIVE),
+                    ServedArtifact("legacy-id", TINKER_URL, "org/legacy"),
+                    control_lease_number=lease,
+                )
+                legacy = await second.post("/v1/chat/completions", headers={"x-reef-scenario": "legacy"}, json=chat)
+                assert legacy.status == 200, await legacy.text()
+                assert (await legacy.json())["model"] == "org/legacy"
+                assert [row[0] for row in replica_samplers.made["org/legacy"].sampled] == [None]
+
+        asyncio.run(check())
+    finally:
+        owner.shutdown()
+        replica.shutdown()
+
+
+def test_non_owner_replica_uses_scenario_model_instead_of_default_base_model(tmp_path):
+    coordination = memory_coordination()
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    lease = coordination.control_lease.acquire("control-1").number
+    owner_samplers = ModelSamplers()
+    replica_samplers = ModelSamplers()
+    owner = TinkerInferenceRuntime(owner_samplers, base_model="org/default")
+    replica = TinkerInferenceRuntime(replica_samplers, base_model="org/default")
+    try:
+        owner.set_scenario_model("other", "org/other")
+        base_other = base_root(tmp_path / "base-other", {"model": "org/other", "lora_rank": "32"})
+        owner.activate_checkpoint(base_other, scenario="other")
+        served_base = owner.served_artifact(base_other.artifact_id, "other")
+        assert served_base is not None
+        TinkerCheckpoint("org/other", 32, "tinker://other/state", "tinker://other/sampler").write(tmp_path / "ckpt")
+        ckpt = Artifact.local(tmp_path / "ckpt")
+        served_ckpt = owner.serve_artifact(ckpt, scenario="other", serving_config={})
+        assert served_ckpt is not None
+
+        def build_client(runtime: TinkerInferenceRuntime) -> TestClient:
+            app = build_inference_app(
+                coordination,
+                storage,
+                DeploymentEngineClients(runtime, provider_key=None, timeout_seconds=30.0),
+                tokens=None,
+            )
+            return TestClient(TestServer(app))
+
+        async def check() -> None:
+            async with build_client(replica) as second:
+                chat = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}
+                for served, expected_model in (
+                    (served_base, "org/other"),
+                    (served_ckpt, "tinker://other/sampler"),
+                ):
+                    coordination.served_models.write(
+                        ScenarioModel("other", ACTIVE), served, control_lease_number=lease
+                    )
+                    reply = await second.post("/v1/chat/completions", headers={"x-reef-scenario": "other"}, json=chat)
+                    assert reply.status == 200, await reply.text()
+                    assert (await reply.json())["model"] == expected_model
+                assert "org/default" not in replica_samplers.made
+                assert [row[0] for row in replica_samplers.made["org/other"].sampled] == [
+                    None,
+                    "tinker://other/sampler",
+                ]
+
+        asyncio.run(check())
+    finally:
+        owner.shutdown()
+        replica.shutdown()

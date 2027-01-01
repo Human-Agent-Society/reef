@@ -366,6 +366,17 @@ Record retention
 indexes and delayed cleanup take more, and SQLite does not shrink its file. A recipe's
 script can no longer read a record that Reef removed. So set a limit that keeps the reports until a round reads them.
 
+A service that embeds Reef can call ``data_store.record_retention.use_segment_archive()`` on every
+retention writer before startup. This optional policy applies the limit to inference bodies still in SQL.
+The sweep writes excess bodies and conversation nodes to the configured segment store. It verifies each
+segment before it clears the inline bytes. Old calls, reports and their links stay readable. Explicit
+deletion, restore and purge still apply. This policy does not limit segment or metadata growth.
+
+Use one durable segment backend for all readers and writers. Stop old retention writers before the switch.
+If storage fails or no backend is configured, the sweep reports an error and keeps the remaining bytes
+until a later sweep succeeds. Reverting to the default policy allows deletion again. Keep the backend
+available to read existing segments.
+
 Back up a deployment
 ~~~~~~~~~~~~~~~~~~~~
 
@@ -722,6 +733,10 @@ With Docker on the same host as Reef, the URL depends on the system:
 Set the variables that a recipe names in ``src.secrets`` in the environment of the evaluation service. Docker does not
 limit which hosts a script reaches; E2B and Modal do (`Network and secrets
 <recipes/recipe-scripts.rst#network-and-secrets>`__).
+
+Reef sets ``HARBOR_TELEMETRY=0`` in the environment of each ``harbor run`` unless that variable is already set, so
+Harbor sends no telemetry. To allow Harbor's telemetry, set ``HARBOR_TELEMETRY=1`` in the environment of the
+evaluation service.
 
 Run each round in a one-time sandbox
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

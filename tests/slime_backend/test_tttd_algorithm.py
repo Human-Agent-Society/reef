@@ -9,11 +9,17 @@ from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from tests.support.chat_templates import CharTemplate
 from tests.support.trajectories import policy_trajectory
 
+from reef.core.trajectory.rendering import rendered_job_data
+from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
+from reef.train.entropic_advantages import adaptive_entropic_advantages
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+from reef.train.slime_backend.preparation import prepare_slime_job
+from reef.train.step_scheduling import StepScheduling
 
 #: The built-in name of the TTT-Discover algorithm on Slime: each job's objective, and the workers' loss family.
 TTTD = "tttd"
@@ -144,3 +150,58 @@ def test_tttd_objective_flags_a_batch_of_constant_groups(rewards: tuple[float, .
         ),
     )
     assert resolve_objective(TTTD).prepare_job(job, {}).metrics["constant_groups_retained"] == constant_groups
+
+
+def rendered_attempt(name: str, reward: float, turns: int, group: str = "task") -> TrajectorySample:
+    """One scored ATIF attempt of ``turns`` user/agent exchanges for reasoning-dropping rendering."""
+    steps = []
+    for turn in range(turns):
+        steps.append({"step_id": 2 * turn + 1, "source": "user", "message": f"q{turn}"})
+        steps.append({"step_id": 2 * turn + 2, "source": "agent", "message": f"a{turn}"})
+    document = {
+        "schema_version": "ATIF-v1.7",
+        "agent": {"name": "a"},
+        "steps": steps,
+        "extra": {"reef": {"reward": reward, "source_agent_record_id": name}},
+    }
+    return TrajectorySample(document, group_id=group)
+
+
+@pytest.mark.unit
+def test_slime_tttd_counts_multi_segment_attempts_once() -> None:
+    attempts = (
+        rendered_attempt("p0", 1.0, 3, group="pair"),
+        rendered_attempt("p1", 0.0, 1, group="pair"),
+        rendered_attempt("a", 1.0, 4, group="main"),
+        rendered_attempt("b", 0.5, 1, group="main"),
+        rendered_attempt("c", 0.0, 1, group="main"),
+        rendered_attempt("d", 0.0, 1, group="main"),
+    )
+    data, left_out = rendered_job_data(JobData("tttd", attempts), CharTemplate(drop_history=True))
+    assert left_out == ()
+    expected, beta = adaptive_entropic_advantages([1.0, 0.5, 0.0, 0.0])
+    wanted = (0.0, 0.0, 0.0, 0.0, *([expected[0]] * 4), *expected[1:])
+    prepared = prepare_slime_job(data, TTTD, {}, StepScheduling(), step_size=16)
+    assert prepared.payload is not None
+    assert prepared.payload["advantages"] == pytest.approx(wanted)
+    assert prepared.metrics["advantages"] == pytest.approx(wanted)
+    assert prepared.metrics["adaptive_betas"] == pytest.approx((0.0, beta))
+    assert prepared.metrics["small_groups"] == 1
+
+
+@pytest.mark.unit
+def test_slime_tttd_rejects_malformed_segments_and_mismatched_rewards() -> None:
+    seg0 = replace(policy_trajectory("a", (5, 1), (1,), (-0.1,), 1.0), group_id="g").with_training(
+        segment={"index": 0, "count": 2}
+    )
+    seg1_wrong_reward = replace(policy_trajectory("a", (5, 1), (1,), (-0.1,), 0.0), group_id="g").with_training(
+        segment={"index": 1, "count": 2}
+    )
+    other = replace(policy_trajectory("b", (5, 1), (1,), (-0.1,), 0.0), group_id="g")
+    third = replace(policy_trajectory("c", (5, 1), (1,), (-0.1,), 0.0), group_id="g")
+    with pytest.raises(ValueError, match="share the same reward"):
+        prepare_slime_job(
+            JobData("bad-reward", (seg0, seg1_wrong_reward, other, third)), TTTD, {}, StepScheduling(), step_size=8
+        )
+    with pytest.raises(ValueError, match="expected segment 1 of 2"):
+        prepare_slime_job(JobData("bad-run", (seg0, other, third)), TTTD, {}, StepScheduling(), step_size=8)

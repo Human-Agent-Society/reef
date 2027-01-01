@@ -166,11 +166,11 @@ Import from ``reef.plugins.data_store``.
 
 **Functions**
 
-``check_expected_instance_id``, ``check_expected_instances``, ``check_owner``, ``copied_record``, ``created_metadata``, ``directory_key``, ``evaluation_call_item``, ``files_digest``, ``held_sets``, ``patched_metadata``, ``record_item``, ``run_call_summary``, ``run_session_trajectories``, ``segment_lines``, ``task_directory_digest``, ``task_file_order``, ``task_limit_errors``, ``task_partition``.
+``check_expected_generation``, ``check_expected_instance_id``, ``check_expected_instances``, ``check_expected_revisions``, ``check_owner``, ``copied_record``, ``created_metadata``, ``directory_key``, ``evaluation_call_item``, ``files_digest``, ``held_sets``, ``patched_metadata``, ``record_item``, ``run_call_summary``, ``run_session_trajectories``, ``segment_lines``, ``task_directory_digest``, ``task_file_order``, ``task_limit_errors``, ``task_partition``.
 
 **Other classes and values**
 
-``DataStore``, ``DeletedItem``, ``DeletedItems``, ``Dispatcher``, ``EvaluationCallTotalStore``, ``EvaluationCallTotals``, ``FilesDigest``, ``ItemFilter``, ``ItemGroup``, ``ItemUse``, ``ItemUses``, ``JobDataReader``, ``JobDataRef``, ``JobDirectories``, ``JobDirectoryUses``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``ListChange``, ``ListedSet``, ``LocalJobData``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PostgresDataStore``, ``RecordLink``, ``RecordLoss``, ``RecordRetentionStore``, ``RunCallStore``, ``SQLiteDataStore``, ``SampleBatches``, ``ScenarioHold``, ``ScenarioHolds``, ``ScenarioUses``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``StoredSets``, ``TaskCollection``, ``TaskCollectionStore``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TaskLimitChecker``, ``TaskLimitError``, ``TrainingJob``.
+``DataStore``, ``DeletedItem``, ``DeletedItems``, ``Dispatcher``, ``EvaluationCallTotalStore``, ``EvaluationCallTotals``, ``FilesDigest``, ``ItemFilter``, ``ItemGroup``, ``ItemLifecycle``, ``ItemUse``, ``ItemUses``, ``JobDataReader``, ``JobDataRef``, ``JobDirectories``, ``JobDirectoryUses``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``ListChange``, ``ListedSet``, ``LocalJobData``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PostgresDataStore``, ``RecordLink``, ``RecordLoss``, ``RecordRetentionStore``, ``RunCallStore``, ``SQLiteDataStore``, ``SampleBatches``, ``ScenarioHold``, ``ScenarioHolds``, ``ScenarioUses``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``StoredSets``, ``TaskCollection``, ``TaskCollectionStore``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TaskLimitChecker``, ``TaskLimitError``, ``TrainingJob``.
 
 **Constants**
 
@@ -178,7 +178,7 @@ Import from ``reef.plugins.data_store``.
 
 **Errors**
 
-``CollectionNotFoundError``, ``ItemConflictError``, ``ItemNotFoundError``, ``PluginConfigError``, ``ScenarioArchivedError``, ``SegmentNotFoundError``, ``SetInUseError``, ``SetNotFoundError``, ``SetRevisionConflictError``, ``TaskFilesNotFoundError``, ``TaskStoreError``.
+``CollectionNotFoundError``, ``HoldPreconditionError``, ``ItemConflictError``, ``ItemNotFoundError``, ``ItemRevisionConflictError``, ``PluginConfigError``, ``ScenarioArchivedError``, ``SegmentNotFoundError``, ``SetInUseError``, ``SetNotFoundError``, ``SetRevisionConflictError``, ``TaskFilesNotFoundError``, ``TaskStoreError``.
 
 evaluation
 ----------
@@ -385,7 +385,7 @@ Import from ``reef.plugins.sandbox``.
 training_backend
 ----------------
 
-The training service gives each job to the ``TrainingComponent`` of the deployment's backend, and reads the checkpoints that it saves. ``TrainingBackendFacts`` says what the backend needs and accepts, from its configuration alone, so that control can check a job before a GPU starts. A deployment names a ``TrainingDeployment`` in ``training.backend``: it reads the options of the backend and says which component and which serving the deployment gets. A component reads the samples of each job from its job data directory, of format ``JOB_DATA_FORMAT``, ``REPEATED_JOB_DATA_FORMAT`` when a trajectory trains more than once, or ``IMAGE_JOB_DATA_FORMAT`` when a trajectory holds an image. A component that runs the job elsewhere copies the directory, checks the copy with ``verify_job_data``, and finds each task in its own copy of the task file store by ``job_tasks``. These reads need no data store. ``rendered_job_data`` renders the trajectories of a job with the ``ChatTemplate`` of the model, and ``render_trajectory`` renders one trajectory. ``TokenizerChatTemplate`` is the template of a Hugging Face tokenizer.
+The training service gives each job to the ``TrainingComponent`` of the deployment's backend, and reads the checkpoints that it saves. ``TrainingBackendFacts`` says what the backend needs and accepts, from its configuration alone, so that control can check a job before a GPU starts. A deployment names a ``TrainingDeployment`` in ``training.backend``: it reads the options of the backend and says which component and which serving the deployment gets. A component reads the samples of each job from its job data directory, of format ``JOB_DATA_FORMAT``, ``REPEATED_JOB_DATA_FORMAT`` when a trajectory trains more than once, or ``IMAGE_JOB_DATA_FORMAT`` when a trajectory holds an image. A component that runs the job elsewhere copies the directory, checks the copy with ``verify_job_data``, and finds each task in its own copy of the task file store by ``job_tasks``. These reads need no data store. ``rendered_job_data`` renders the trajectories of a job with the ``ChatTemplate`` of the model, and ``render_trajectory`` renders one trajectory. ``TokenizerChatTemplate`` is the template of a Hugging Face tokenizer. A training image can publish the files of one attempt with ``write_checkpoint_atomic``. Its backend checks the ``CheckpointManifest`` and the files with ``verify_checkpoint`` before accepting the result.
 
 Import from ``reef.plugins.training_backend``.
 
@@ -410,11 +410,11 @@ Import from ``reef.plugins.training_backend``.
 
 **Functions**
 
-``atif_agent``, ``atif_messages``, ``deep_merge``, ``exchange_messages``, ``flatten_content``, ``job_data_key``, ``job_data_kind``, ``job_data_rows``, ``job_data_samples``, ``job_header``, ``job_runtime_env``, ``job_task_files``, ``job_tasks``, ``make_trajectory``, ``normalize_tool_call``, ``objective_family``, ``primary_reward``, ``read_job_data``, ``recorded_template_arguments``, ``render_trajectory``, ``rendered_job_data``, ``saved_rollout_id``, ``single_job_arguments``, ``start_single_job``, ``trained_turns``, ``trajectory_calls``, ``trajectory_tools``, ``verify_job_data``, ``write_job_data``.
+``atif_agent``, ``atif_messages``, ``deep_merge``, ``exchange_messages``, ``flatten_content``, ``job_data_key``, ``job_data_kind``, ``job_data_rows``, ``job_data_samples``, ``job_header``, ``job_runtime_env``, ``job_task_files``, ``job_tasks``, ``make_trajectory``, ``normalize_tool_call``, ``objective_family``, ``primary_reward``, ``read_job_data``, ``recorded_template_arguments``, ``render_trajectory``, ``rendered_job_data``, ``saved_rollout_id``, ``single_job_arguments``, ``start_single_job``, ``trained_turns``, ``trajectory_calls``, ``trajectory_tools``, ``verify_checkpoint``, ``verify_job_data``, ``write_checkpoint_atomic``, ``write_job_data``.
 
 **Other classes and values**
 
-``AgentMethod``, ``Artifact``, ``ArtifactFiles``, ``ArtifactFormat``, ``ArtifactLayout``, ``ArtifactRepository``, ``ArtifactValidator``, ``ComponentEntry``, ``ComponentSpec``, ``ConfiguredFactory``, ``DefaultStart``, ``EngineWeights``, ``FileTree``, ``JobDataReader``, ``JobDataRef``, ``JobPayload``, ``JobRequestSummary``, ``JobRow``, ``JobSource``, ``JobStatus``, ``JobTask``, ``Message``, ``RenderedTrajectory``, ``RootSource``, ``SaveRoot``, ``SavedCheckpoint``, ``ScenarioRoot``, ``SlimeJobParameters``, ``SnapshotComponents``, ``SnapshotRef``, ``SourceFiles``, ``TeacherRequest``, ``TinkerArtifact``, ``TinkerSamplerWeights``, ``TrainingJob``, ``WrittenJobData``.
+``AgentMethod``, ``Artifact``, ``ArtifactFiles``, ``ArtifactFormat``, ``ArtifactLayout``, ``ArtifactRepository``, ``ArtifactValidator``, ``CheckpointFile``, ``CheckpointManifest``, ``ComponentEntry``, ``ComponentSpec``, ``ConfiguredFactory``, ``DefaultStart``, ``EngineWeights``, ``FileTree``, ``JobDataReader``, ``JobDataRef``, ``JobPayload``, ``JobRequestSummary``, ``JobRow``, ``JobSource``, ``JobStatus``, ``JobTask``, ``Message``, ``RenderedTrajectory``, ``RootSource``, ``SaveRoot``, ``SavedCheckpoint``, ``ScenarioRoot``, ``SlimeJobParameters``, ``SnapshotComponents``, ``SnapshotRef``, ``SourceFiles``, ``TeacherRequest``, ``TinkerArtifact``, ``TinkerSamplerWeights``, ``TrainingJob``, ``WrittenJobData``.
 
 **Constants**
 
@@ -438,7 +438,7 @@ Import from ``reef.plugins.work_queue``.
 
 **Built-in classes to build on or to select**
 
-``DataWorker``, ``EvaluationRolloutWorker``, ``TaskTemplateWorker``.
+``DataWorker``, ``EvaluationRolloutWorker``, ``RoundTrialWorker``, ``TaskTemplateWorker``.
 
 **Functions**
 

@@ -83,7 +83,7 @@ from reef.execution.sandbox.process import (
     SandboxProgram,
     SandboxUnavailableError,
 )
-from reef.execution.sandbox.relay import ANSWER_SECONDS, REOFFER_SECONDS
+from reef.execution.sandbox.relay import ANSWER_SECONDS, REOFFER_SECONDS, validate_answer_seconds
 from reef.execution.sandbox.untrusted_archive import UntrustedArchiveError, unpack_untrusted
 
 logger = logging.getLogger(__name__)
@@ -467,6 +467,8 @@ class RemoteSession(ProgramExecutor):
         #: Whether the relay script is in the sandbox; the lock lets one of several ports write it.
         self.relay_written = False
         self.relay_lock = threading.Lock()
+        #: Optional per-session override for the relay and tunnel response deadline (defaults to ``ANSWER_SECONDS``).
+        self.answer_seconds: float | None = None
 
     @abstractmethod
     def write_file(self, path: str, data: bytes, *, as_root: bool = False) -> None:
@@ -554,12 +556,25 @@ class RemoteSession(ProgramExecutor):
                     self.relay_written = True
             self.write_file(secret_file, secret.encode(), as_root=True)
             self.run(f"chmod 600 {secret_file}", as_root=True)
+            answer_seconds = None if self.answer_seconds is None else validate_answer_seconds(self.answer_seconds)
+            answer_option = "" if answer_seconds is None else f" --answer-seconds {answer_seconds}"
             self.start(
                 f"python3 /root/reef-relay.py --port {port} --tunnel-port {tunnel_port} --secret-file {secret_file}"
-                f" --address {shlex.quote(address)}",
+                f" --address {shlex.quote(address)}{answer_option}",
                 as_root=True,
             )
-            pump = TunnelPump(self.public_url(tunnel_port), secret, destination, tunnel_headers=self.tunnel_headers())
+            if answer_seconds is None:
+                pump = TunnelPump(
+                    self.public_url(tunnel_port), secret, destination, tunnel_headers=self.tunnel_headers()
+                )
+            else:
+                pump = TunnelPump(
+                    self.public_url(tunnel_port),
+                    secret,
+                    destination,
+                    tunnel_headers=self.tunnel_headers(),
+                    answer_seconds=answer_seconds,
+                )
         except Exception as exc:
             raise ProgramLaunchError(f"the {self.provider} relay for port {port} did not start: {exc}") from exc
         pump.start()
@@ -599,8 +614,9 @@ class RemoteSession(ProgramExecutor):
         raise ProgramLaunchError(f"a {self.provider} sandbox cannot give a file piece by piece")
 
     def write_tree(self, directory: Path, remote: str) -> None:
-        """Copy the contents of ``directory`` to the absolute sandbox path ``remote``, owned by root. Files that are
-        there already stay, unless the copy holds the same name."""
+        """Copy the contents of ``directory`` to the absolute sandbox path ``remote``, owned by root.
+        Preserve the host task's modes, including which scripts its runner can execute. Existing files
+        stay unless the copy holds the same name."""
         target = shlex.quote(remote)
         with self.copy_archive() as archive:
             try:
@@ -608,7 +624,7 @@ class RemoteSession(ProgramExecutor):
             except Exception as exc:
                 raise ProgramLaunchError(f"could not copy {remote} to the {self.provider} sandbox: {exc}") from exc
             outcome = self.execute(
-                f"mkdir -p {target} && tar xzf {archive} --no-same-owner -C {target}", env={}, timeout=TREE_COPY_S
+                f"mkdir -p {target} && tar xzpf {archive} --no-same-owner -C {target}", env={}, timeout=TREE_COPY_S
             )
         if outcome.exit_code != 0:
             raise ProgramLaunchError(
@@ -797,7 +813,9 @@ class TunnelPump:
         *,
         pollers: int = POLLERS,
         tunnel_headers: Mapping[str, str] | None = None,
+        answer_seconds: float | None = None,
     ) -> None:
+        self.answer_seconds = None if answer_seconds is None else validate_answer_seconds(answer_seconds)
         folded_names: set[str] = set()
         for name, value in (tunnel_headers or {}).items():
             if not isinstance(name, str) or not HEADER_NAME.fullmatch(name):
@@ -819,7 +837,8 @@ class TunnelPump:
         self.ready = threading.Event()
         self.failure: str | None = None
         self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_until_complete, args=(self.main(),), daemon=True)
+        # A session may close before the pump starts. Create the coroutine only in its consumer.
+        self.thread = threading.Thread(target=lambda: self.loop.run_until_complete(self.main()), daemon=True)
         self.task: asyncio.Task[None] | None = None
 
     def evict_completed(self) -> None:
@@ -902,7 +921,15 @@ class TunnelPump:
                 answered = await self.serve(tunnel, local, request)
             finally:
                 self.active.discard(request_id)
-                retention = self.COMPLETED_RETENTION_S if answered else self.UNANSWERED_RETENTION_S
+                retention = (
+                    self.COMPLETED_RETENTION_S
+                    if answered
+                    else (
+                        self.UNANSWERED_RETENTION_S
+                        if self.answer_seconds is None
+                        else self.answer_seconds + REOFFER_SECONDS
+                    )
+                )
                 self.completed[request_id] = self.loop.time() + retention
                 self.completed.move_to_end(request_id)
                 self.evict_completed()
@@ -911,6 +938,7 @@ class TunnelPump:
         """Answer ``request`` on the relay: whether the relay took an answer for it, a reply or an abort."""
         reply = f"{self.url}/reply/{request['id']}"
         stream_headers = {**self.headers, "Content-Type": self.STREAM_CONTENT_TYPE}
+        answer_seconds = ANSWER_SECONDS if self.answer_seconds is None else self.answer_seconds
 
         def pack_frame(tag: bytes, payload: bytes) -> bytes:
             return tag + struct.pack("!I", len(payload)) + payload
@@ -933,7 +961,7 @@ class TunnelPump:
                         data=watched_body(),
                         headers=stream_headers,
                         allow_redirects=False,
-                        timeout=ClientTimeout(total=None, sock_connect=30, sock_read=3600),
+                        timeout=ClientTimeout(total=None, sock_connect=30, sock_read=answer_seconds),
                     )
                 except AttributeError as exc:
                     # When the relay closes the connection while the body still streams, aiohttp can drop the
@@ -1013,7 +1041,7 @@ class TunnelPump:
                     headers=headers,
                     data=body or None,
                     allow_redirects=False,
-                    timeout=ClientTimeout(total=None, sock_read=3600),
+                    timeout=ClientTimeout(total=None, sock_read=answer_seconds),
                 ) as response:
                     head = {
                         "status": response.status,

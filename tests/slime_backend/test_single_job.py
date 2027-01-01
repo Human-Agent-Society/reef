@@ -61,7 +61,11 @@ def test_the_runner_of_a_job_starts_engines_only_for_a_job_that_rolls_out(
     runner_module = ModuleType("reef.train.slime_backend.runner")
     started = {}
 
-    def start_slime_runner(settings, job, directory, *, serving):
+    def publish(job_id, checkpoint):
+        pytest.fail("the publisher runs on a save, never during setup")
+
+    def start_slime_runner(settings, job, directory, *, serving, publish_checkpoint):
+        assert publish_checkpoint is publish
         started.update(settings=settings, job=job, directory=directory, serving=serving)
         return "the runner"
 
@@ -77,6 +81,7 @@ def test_the_runner_of_a_job_starts_engines_only_for_a_job_that_rolls_out(
         ray_address="127.0.0.1:6379",
         namespace="reef",
         train_timeout_seconds=60.0,
+        publish_checkpoint=publish,
     )
     assert runner == "the runner"
     assert (started["job"], started["directory"], started["serving"]) == (job, save.job_directory("a-job"), rolls_out)
@@ -132,3 +137,59 @@ def test_the_tools_take_the_export_template_of_the_process(tmp_path: Path) -> No
     (tmp_path / "hf" / "checkpoint-3").mkdir(parents=True)
     complete_rollout(save, 3, "a-job", export_template=template)
     assert continues_rollout(save, 3, None, export_template=template) is True
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("samples,updates", [(0, 0), (49, 4)])
+def test_weights_only_progress_round_trips_separately_from_weights(tmp_path, samples, updates):
+    from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
+    from reef.train.slime_backend.checkpoints import SlimeStart
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    source = SaveRoot(tmp_path / "old", tmp_path / "old" / "megatron")
+    state = LearningRateScheduleState(LearningRateSchedule("warmup", 1e-4, warmup_steps=8), updates)
+    SlimeStart(7, None, {}, state).write(source.rollout_start(7))
+    with pytest.raises(ValueError, match="sample count"):
+        source.schedule_progress(7)
+    save_scheduler_progress(source.megatron_root, 7, samples)
+    source.megatron_checkpoint(7).mkdir(parents=True)
+    (source.megatron_checkpoint(7) / "weights.distcp").write_bytes(b"weights")
+    source.megatron_tracker.write_text("7")
+    # A native iteration can exist before the driver records a complete recovery pair.
+    with pytest.raises(ValueError, match="published"):
+        source.schedule_progress(7)
+    from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings
+
+    storage = CheckpointStorage(
+        RetentionSettings(), hf_template=str(source.root / "hf" / "{rollout_id}"), megatron_root=source.megatron_root
+    )
+    (source.root / "hf" / "7").mkdir(parents=True)
+    storage.complete("job", 7, reward=None, schedule_state=state.to_dict())
+    progress = source.schedule_progress(7)
+    fresh = SaveRoot(tmp_path / "new", tmp_path / "new" / "megatron")
+    path = fresh.write_base_start(schedule_progress=progress)
+    start = SlimeStart.read(path)
+    assert start.rollout_id is None
+    assert start.scheduler_samples == samples
+    assert start.next_rollout_id == 8
+    assert start.schedule_state == state
+    assert not fresh.megatron_root.exists()
+
+    # A valid start for the same rollout can still describe different confirmed updates.
+    SlimeStart(7, None, {}, state.advanced(1)).write(source.rollout_start(7))
+    with pytest.raises(ValueError, match="schedule"):
+        source.schedule_progress(7)
+    with pytest.raises(ValueError, match="schedule"):
+        storage.complete("job", 7, reward=None, schedule_state=state.advanced(1).to_dict())
+    SlimeStart(7, None, {}, state).write(source.rollout_start(7))
+    assert source.schedule_progress(7) == progress
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("invalid", [None, True, 0, -1, 1.5, "1"])
+def test_reject_invalid_next_rollout_id_before_writing_a_start(tmp_path, invalid):
+    save = SaveRoot(tmp_path, tmp_path / "megatron")
+    progress = {"scheduler_samples": 0, "schedule_state": None, "next_rollout_id": invalid}
+    with pytest.raises(ValueError, match="next rollout ID"):
+        save.write_base_start(schedule_progress=progress)
+    assert not save.base_start.exists()

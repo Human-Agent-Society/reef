@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import itertools
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.harbor_tasks import task_for
 from tests.support.samples import made_task, store_older_samples
 
@@ -188,13 +191,28 @@ def test_a_commit_counts_each_sample_it_consumed_once_for_its_trainer(scenario):
     assert second.train_counts == {"": 1, "b": 1}
 
 
+# Fixes: 2cc36233f
 def test_a_commit_counts_more_samples_than_one_statement_can_name(scenario):
     # PostgreSQL takes at most 65535 parameters in one statement, and each count row has several.
-    sample_ids = [f"t{index}" for index in range(20_000)]
-    commit = training_commit(1, *(consumed_sample_id(sample_id) for sample_id in sample_ids))
-    scenario.session.append_commit(expected_commit_number=0, commit=commit)
-    counts = scenario.session.training_state.train_counts(sample_ids)
-    assert len(counts) == len(sample_ids) and counts["t19999"] == {"": 1}
+    # Give each generated commit its own disjoint sample IDs and replay it against the same session.
+    commits = itertools.count(1)
+
+    @settings(max_examples=3, deadline=None)
+    @given(st.integers(20_000, 22_100), st.sampled_from([None, "a", "b"]))
+    @example(20_003, None)
+    def check(number, component):
+        step = next(commits)
+        sample_ids = [f"t{step}-{index}" for index in range(number)]
+        commit = training_commit(
+            step, *(consumed_sample_id(sample_id) for sample_id in sample_ids), component=component
+        )
+        scenario.session.append_commit(expected_commit_number=step - 1, commit=commit)
+        # Replaying a durable commit must not repeat any batch, including the last partial batch.
+        scenario.session.append_commit(expected_commit_number=step - 1, commit=commit)
+        counts = scenario.session.training_state.train_counts(sample_ids)
+        assert counts == {sample_id: {component or "": 1} for sample_id in sample_ids}
+
+    check()
 
 
 def test_train_counts_survive_an_item_that_leaves_and_comes_back(scenario):
@@ -234,6 +252,7 @@ def test_a_commit_that_fails_stores_nothing_and_a_retry_counts_once(scenario, mo
     assert len(session.history()) == 1
 
 
+# Fixes: f468d33a9
 def test_imported_tasks_are_the_tasks_that_no_trainer_made_and_their_listing_reads_no_files(scenario, monkeypatch):
     samples = scenario.samples
     scenario.data.create("acme", [upload("t1", math="train")])
@@ -250,10 +269,24 @@ def test_imported_tasks_are_the_tasks_that_no_trainer_made_and_their_listing_rea
     def refuse(item):
         raise AssertionError(f"the listing read the files of {item.item_id}")
 
-    monkeypatch.setattr(scenario.data, "task_path", refuse)
-    assert [
-        (task.sample_id, task.split, task.digest, task.train_counts) for task in samples.listed_imported_tasks()
-    ] == [("task-a", "train", train.digest, {}), ("held", "eval", held.sample.metadata["task"]["files_digest"], {})]
+    @settings(max_examples=4, deadline=None)
+    @given(st.integers(1, 12))
+    @example(1)
+    @example(2)
+    @example(10)
+    def check(page_size):
+        with monkeypatch.context() as patch:
+            patch.setattr("reef.storage.scenario.samples.MAX_QUERY_LIMIT", page_size)
+            patch.setattr(scenario.data, "task_path", refuse)
+            assert [
+                (task.sample_id, task.split, task.digest, task.train_counts)
+                for task in samples.listed_imported_tasks()
+            ] == [
+                ("task-a", "train", train.digest, {}),
+                ("held", "eval", held.sample.metadata["task"]["files_digest"], {}),
+            ]
+
+    check()
 
 
 def test_a_restart_counts_the_trained_samples_from_the_commits(open_durable_storage):

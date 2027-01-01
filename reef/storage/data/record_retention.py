@@ -17,14 +17,25 @@ class RecordRetentionStore(ABC):
     owner is a ``ValueError``.
     """
 
+    def use_segment_archive(self) -> None:
+        """Select non-destructive retention for this store before its first sweep.
+
+        In this mode ``prune`` limits inline inference content. It moves content into the segment store, keeps
+        record identities, links and uses, and returns zero deletions. A missing or unavailable segment store
+        leaves the excess in place and raises. A store without this capability rejects the opt-in.
+        """
+        raise NotImplementedError("this store cannot archive records to segments")
+
     @abstractmethod
     def prune(self, max_bytes: int) -> int:
-        """Delete the oldest record items of the source ``inference``, across owners, until those items hold at most
+        """By default, delete the oldest record items of the source ``inference``, across owners, until those items hold at most
         ``max_bytes``, and return their number.
 
-        Each deleted item adds to the ``RecordLoss`` of its origin scenario. Do not delete an evaluation call, and do
-        not count its bytes. A retry of a deleted record stores it again. A pruned item is gone for good: it does not
-        become a deleted item.
+        Soft-deleted inference records are purged before live records are evicted, except when an ``ItemLifecycle``
+        owns inactive items, in which case those inactive records are neither purged nor counted against live
+        retention. Each deleted live item adds to the ``RecordLoss`` of its origin scenario. Do not delete an
+        evaluation call, and do not count its bytes. A retry of a deleted record stores it again. A pruned item is
+        gone for good: it does not become a deleted item.
         """
 
     @abstractmethod

@@ -179,7 +179,7 @@ def test_sighup_anywhere_in_a_managed_lifecycle_only_records_a_reload(
     assert owner["previous_calls"] == previous_calls
 
 
-def test_an_ordinary_deployment_installs_no_sighup_handler_and_makes_no_routing_controller(
+def test_an_ordinary_deployment_stops_on_sighup_and_makes_no_routing_controller(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def forbidden(*args: object, **kwargs: object) -> NoReturn:
@@ -188,7 +188,13 @@ def test_an_ordinary_deployment_installs_no_sighup_handler_and_makes_no_routing_
     monkeypatch.setattr(orchestrator, "DockerComposeRuntime", forbidden)
     monkeypatch.setattr(orchestrator, "RoutingDeploymentController", forbidden)
     installed = []
-    monkeypatch.setattr(orchestrator.signal, "signal", lambda signum, handler: installed.append(signum))
+
+    def install(signum, handler):
+        installed.append((signum, handler))
+        return ("before reef serve", signum)
+
+    monkeypatch.setattr(orchestrator.signal, "getsignal", lambda signum: signal.SIG_DFL)
+    monkeypatch.setattr(orchestrator.signal, "signal", install)
 
     class Stack(_Stack):
         """The real stack with no services: it starts and runs nothing, so only its signal setup is observed."""
@@ -210,8 +216,11 @@ def test_an_ordinary_deployment_installs_no_sighup_handler_and_makes_no_routing_
         )
     )
     assert orchestrator._run_orchestrator(str(path)) == 0
-    assert signal.SIGTERM in installed and signal.SIGINT in installed
-    assert signal.SIGHUP not in installed
+    signums = [signum for signum, _ in installed]
+    assert signal.SIGTERM in signums and signal.SIGINT in signums
+    # No reload handler: one hangup handler stops the stack, then the handler from before reef serve comes back.
+    stop, restored = (handler for signum, handler in installed if signum == signal.SIGHUP)
+    assert stop.__name__ == "stop_on_hangup" and restored == ("before reef serve", signal.SIGHUP)
 
 
 @pytest.mark.parametrize("service", ["control", "inference"])

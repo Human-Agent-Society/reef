@@ -35,9 +35,10 @@ from reef.core.trajectory.payloads import (
 #: context window is an error, not a reply.
 TRUNCATED_FINISH_REASONS = frozenset({"length", "max_output_tokens", "max_tokens", "model_context_window_exceeded"})
 #: The finish reasons of a reply that did not end as the model chose: a truncated reply (``TRUNCATED_FINISH_REASONS``),
-#: an engine abort, a provider filter or refusal, or a response that failed or was cancelled. Any other reason, and
-#: a reply without one, ended normally.
+#: a stop-string match (``"stop_sequence"``), an engine abort, a provider filter or refusal, or a response that failed
+#: or was cancelled. Any other reason, and a reply without one, ended normally.
 ABNORMAL_FINISH_REASONS = TRUNCATED_FINISH_REASONS | {
+    "stop_sequence",
     "abort",
     "content_filter",
     "refusal",
@@ -45,20 +46,63 @@ ABNORMAL_FINISH_REASONS = TRUNCATED_FINISH_REASONS | {
     "failed",
     "cancelled",
 }
+#: The abnormal finish reasons whose recorded ``prompt_token_ids`` and ``completion_token_ids`` still form a genuine
+#: sampled prefix: a truncated reply (``TRUNCATED_FINISH_REASONS``) or a stop-string match (``"stop_sequence"``).
+SAMPLED_PREFIX_FINISH_REASONS = TRUNCATED_FINISH_REASONS | {"stop_sequence"}
+
+
+def matched_stop_string(choice: Mapping[str, object]) -> str | None:
+    """The stop string that ended a chat completion ``choice``, or ``None``.
+
+    Reads SGLang's ``meta_info.finish_reason.matched`` (when ``meta_info.finish_reason`` is a mapping with
+    ``type == "stop"``), vLLM's ``meta_info.stop_reason`` (when ``meta_info.finish_reason`` is ``None`` or
+    ``"stop"``), or a direct ``choice["stop_reason"]``, only when ``choice["finish_reason"]`` is ``"stop"`` or
+    ``"tool_calls"`` and the matched value is a non-empty string. A reply with a parsed tool call reports
+    ``"tool_calls"`` in place of ``"stop"`` and keeps the engine's match. EOS and stop-token-ID stops carry an integer
+    or ``None``, not a string.
+    """
+    if choice.get("finish_reason") not in ("stop", "tool_calls"):
+        return None
+    meta = choice.get("meta_info")
+    if isinstance(meta, Mapping):
+        engine_finish = meta.get("finish_reason")
+        if isinstance(engine_finish, Mapping):
+            if engine_finish.get("type") != "stop":
+                return None
+            matched: object = engine_finish.get("matched")
+        elif engine_finish in (None, "stop"):
+            matched = meta.get("stop_reason")
+        else:
+            return None
+        if isinstance(matched, str) and matched:
+            return matched
+    stop_reason = choice.get("stop_reason")
+    return stop_reason if isinstance(stop_reason, str) and stop_reason else None
 
 
 def response_finish_reason(response: Mapping[str, Any]) -> str | None:
     """Why the model stopped its reply in ``response``, or ``None`` when the response does not tell.
 
-    It is the ``finish_reason`` of a chat completion's first choice, the ``stop_reason`` of an Anthropic message, or
-    the ``incomplete_details.reason`` of an OpenAI response, else that response's ``status``: the first of these
-    that is a non-empty string.
+    It is ``"stop_sequence"`` when a stop string ended the reply: a chat completion's first choice whose
+    ``finish_reason`` is ``"stop"`` or ``"tool_calls"`` and in which ``matched_stop_string`` finds a stop string, or
+    an Anthropic message with a non-empty ``stop_sequence`` whose ``stop_reason`` is ``None``, ``"end_turn"``,
+    ``"stop_sequence"``, or ``"tool_use"``. Otherwise it is the ``finish_reason`` of a chat completion's first
+    choice, the ``stop_reason`` of an Anthropic message, or the ``incomplete_details.reason`` of an OpenAI response,
+    else that response's ``status``: the first of these that is a non-empty string.
     """
     choices = response.get("choices")
     choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], Mapping) else {}
+    choice_reason = choice.get("finish_reason")
+    stop_sequence = response.get("stop_sequence")
+    if (choice_reason in ("stop", "tool_calls") and matched_stop_string(choice) is not None) or (
+        isinstance(stop_sequence, str)
+        and stop_sequence
+        and response.get("stop_reason") in (None, "end_turn", "stop_sequence", "tool_use")
+    ):
+        return "stop_sequence"
     details = response.get("incomplete_details")
     candidates = (
-        choice.get("finish_reason"),
+        choice_reason,
         response.get("stop_reason"),
         details.get("reason") if isinstance(details, Mapping) else None,
         response.get("status") if isinstance(response.get("output"), list) else None,
@@ -307,10 +351,10 @@ def without_metrics(element: Mapping[str, Any]) -> dict[str, Any]:
 # --- Trajectories ------------------------------------------------------------------------------------------------
 
 
-def plain_message(message: Any) -> Any:
-    """An ATIF message whose parts are all text as one string, as ATIF writes text-only content."""
+def plain_message(message: Any, separator: str = "") -> Any:
+    """An ATIF message whose parts are all text as one string, with ``separator`` between the parts."""
     if isinstance(message, list) and all(part.get("type") == "text" for part in message):
-        return "".join(str(part.get("text", "")) for part in message)
+        return separator.join(str(part.get("text", "")) for part in message)
     return message
 
 
@@ -319,14 +363,23 @@ def folded_steps(entries: Sequence[Sequence[Mapping[str, Any]]]) -> list[dict[st
 
     Each observation result joins the observation of the latest step that made its tool call. A result whose call
     no step made becomes a ``user`` step with its content, and keeps the result in ``extra.reef.observation``.
+    A line break joins the text parts of a message or a tool result that the model read, as the engine handlers join
+    them for the prompt (``reef.inference.chat.text_only_content``). An earlier reply in the request counts too.
+    Nothing joins the parts of the call's own reply.
     """
     steps: list[dict[str, Any]] = []
     for entry in entries:
         for element in entry:
             if "source" in element:
-                steps.append({"step_id": len(steps) + 1, **element, "message": plain_message(element["message"])})
+                is_reply = element["source"] == "agent" and not element.get("is_copied_context")
+                separator = "" if is_reply else "\n"
+                message = plain_message(element["message"], separator)
+                steps.append({"step_id": len(steps) + 1, **element, "message": message})
                 continue
-            call_id = element.get("source_call_id")
+            result = dict(element)
+            if "content" in result:
+                result["content"] = plain_message(result["content"], "\n")
+            call_id = result.get("source_call_id")
             owner = next(
                 (
                     candidate
@@ -340,17 +393,18 @@ def folded_steps(entries: Sequence[Sequence[Mapping[str, Any]]]) -> list[dict[st
                     {
                         "step_id": len(steps) + 1,
                         "source": "user",
-                        "message": element.get("content") if element.get("content") is not None else "",
-                        "extra": {"reef": {"observation": dict(element)}},
+                        "message": result.get("content") if result.get("content") is not None else "",
+                        "extra": {"reef": {"observation": result}},
                     }
                 )
             else:
-                owner.setdefault("observation", {"results": []})["results"].append(dict(element))
+                owner.setdefault("observation", {"results": []})["results"].append(result)
     return steps
 
 
 __all__ = [
     "ABNORMAL_FINISH_REASONS",
+    "SAMPLED_PREFIX_FINISH_REASONS",
     "TRUNCATED_FINISH_REASONS",
     "AtifCall",
     "CallShape",
@@ -359,6 +413,7 @@ __all__ = [
     "atif_reply",
     "call_shape",
     "folded_steps",
+    "matched_stop_string",
     "plain_message",
     "provider_payload",
     "response_finish_reason",

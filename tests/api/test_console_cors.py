@@ -5,6 +5,8 @@ import asyncio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.coordination import memory_coordination
 
 from reef.config.parsing import service_config_from_mapping
@@ -175,15 +177,153 @@ def test_streaming_responses_and_errors_have_cors_headers():
     asyncio.run(run())
 
 
-def test_browser_access_is_disabled_by_default():
+# Fixes: 8b8309cdb
+@settings(max_examples=12, deadline=None)
+@given(
+    st.builds(
+        lambda scheme, port: f"{scheme}://client.example:{port}",
+        st.sampled_from(["https", "http"]),
+        st.integers(1, 65535),
+    )
+)
+@example(ORIGIN)
+@example("http://localhost:8000")
+@example("https://console.example")
+def test_browser_access_is_disabled_by_default(origin):
     async def run():
-        client, _ = make_client(())
+        client, calls = make_client(())
         async with client:
-            response = await client.options(
-                "/reef/train", headers={"Origin": ORIGIN, "Access-Control-Request-Method": "POST"}
+            preflight = await client.options(
+                "/reef/train", headers={"Origin": origin, "Access-Control-Request-Method": "POST"}
             )
-            assert response.status == 401
-            assert "Access-Control-Allow-Origin" not in response.headers
+            assert preflight.status == 403
+            assert "Access-Control-Allow-Origin" not in preflight.headers
+            assert (await preflight.json())["error"]["code"] == "forbidden"
+            simple = await client.post(
+                "/reef/train",
+                headers={
+                    "Origin": origin,
+                    "Authorization": "Bearer local-secret",
+                    "Content-Type": "text/plain",
+                },
+                data="{}",
+            )
+            assert simple.status == 403
+            assert "Access-Control-Allow-Origin" not in simple.headers
+            assert (await simple.json())["error"]["code"] == "forbidden"
+            assert calls == []
+            non_browser = await client.post("/reef/train", headers={"Authorization": "Bearer local-secret"})
+            assert non_browser.status == 200
+            assert calls == ["/reef/train"]
+            assert "Access-Control-Allow-Origin" not in non_browser.headers
+
+    asyncio.run(run())
+
+
+def test_unauthenticated_app_with_empty_console_origins_refuses_foreign_origin(dispatcher_stack, monkeypatch):
+    dispatcher = dispatcher_stack.enter_context(
+        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
+    )
+    monkeypatch.setattr(assembly, "build_dispatcher", lambda *args, **kwargs: dispatcher)
+    settings = service_config_from_mapping({"reef": {}})
+
+    async def run():
+        async with TestClient(TestServer(assembly.build_app(settings))) as client:
+            denied = await client.post(
+                "/reef/scenarios",
+                headers={"Origin": "https://other.example", "Content-Type": "text/plain"},
+                data='{"name": "from-another-origin", "serves": false}',
+            )
+            assert denied.status == 403
+            assert "Access-Control-Allow-Origin" not in denied.headers
+            assert (await denied.json())["error"]["code"] == "forbidden"
+            listed = await client.get("/reef/scenarios")
+            assert listed.status == 200
+            assert [row["scenario"] for row in (await listed.json())["scenarios"]] == []
+
+            allowed = await client.post(
+                "/reef/scenarios",
+                headers={"Content-Type": "text/plain"},
+                data='{"name": "from-local-client", "serves": false}',
+            )
+            assert allowed.status == 201
+            listed_after = await client.get("/reef/scenarios")
+            assert [row["scenario"] for row in (await listed_after.json())["scenarios"]] == ["from-local-client"]
+
+    asyncio.run(run())
+
+
+def test_standalone_services_enforce_console_origins(tmp_path):
+    from dataclasses import replace
+
+    from reef.config.settings import ServiceSettings
+    from reef.deploy.orchestrator import resolve_deployment_config
+    from reef.deploy.server.services import build_service_app
+
+    base = ServiceSettings(
+        agent_record_dir=str(tmp_path / "records"),
+        artifact_work_dir=str(tmp_path / "work"),
+        artifact_cache_dir=str(tmp_path / "cache"),
+        artifact_backend={
+            "module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend",
+            "config": {"label": "memory"},
+        },
+        tokens=("local-secret",),
+    )
+    raw_training = {
+        "inference": {},
+        "training": {"backend": "tests.support.training_deployment:LocalDeployment"},
+    }
+    training_cfg, _ = resolve_deployment_config(raw_training, None, tmp_path / "serve.yaml")
+    training_settings = replace(
+        service_config_from_mapping(training_cfg),
+        agent_record_dir=base.agent_record_dir,
+        artifact_work_dir=base.artifact_work_dir,
+        artifact_cache_dir=base.artifact_cache_dir,
+        artifact_backend=base.artifact_backend,
+        tokens=base.tokens,
+    )
+
+    async def run():
+        for service_name, cfg in (
+            ("inference", base),
+            ("evaluation", base),
+            ("training", training_settings),
+        ):
+            app = build_service_app(service_name, cfg, environ={})
+            async with TestClient(TestServer(app)) as client:
+                denied = await client.get("/healthz", headers={"Origin": "https://other.example"})
+                assert denied.status == 403
+                assert "Access-Control-Allow-Origin" not in denied.headers
+                assert (await denied.json())["error"]["code"] == "forbidden"
+                ok = await client.get("/healthz")
+                assert ok.status == 200
+
+        inference_empty = build_service_app("inference", base, environ={})
+        async with TestClient(TestServer(inference_empty)) as client:
+            model_denied = await client.post(
+                "/v1/chat/completions",
+                headers={"Origin": "https://other.example", "Authorization": "Bearer local-secret"},
+                json={},
+            )
+            assert model_denied.status == 403
+            assert model_denied.content_type == "text/plain"
+            assert await model_denied.text() == "console origin is not allowed"
+
+        inference_allowed = build_service_app("inference", replace(base, console_origins=(ORIGIN,)), environ={})
+        async with TestClient(TestServer(inference_allowed)) as client:
+            preflight = await client.options(
+                "/v1/chat/completions",
+                headers={"Origin": ORIGIN, "Access-Control-Request-Method": "POST"},
+            )
+            assert preflight.status == 204
+            assert preflight.headers["Access-Control-Allow-Origin"] == ORIGIN
+            unlisted = await client.post(
+                "/v1/chat/completions",
+                headers={"Origin": "https://other.example", "Authorization": "Bearer local-secret"},
+                json={},
+            )
+            assert unlisted.status == 403
 
     asyncio.run(run())
 
@@ -238,5 +378,376 @@ def test_serve_settings_enable_browser_access_on_real_scenario_routes(dispatcher
             assert response.status == 200
             assert response.headers["Access-Control-Allow-Origin"] == ORIGIN
             assert [row["scenario"] for row in (await response.json())["scenarios"]] == ["existing-local"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "localhost",
+        "LOCALHOST:8900",
+        "localhost.",
+        "sub.localhost",
+        "a.b.localhost.:8900",
+        "127.0.0.1",
+        "127.0.0.1:8900",
+        "10.0.0.5:8080",
+        "[::1]",
+        "[::1]:8900",
+        "[0:0:0:0:0:0:0:1]:8900",
+    ],
+)
+def test_host_header_allows_loopback_and_ip_literals(host):
+    from reef.core.http.origins import host_header_allowed
+
+    assert host_header_allowed(host, frozenset())
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "",
+        " ",
+        "evil.example",
+        "evil.example:8900",
+        "evil.example.",
+        "localhost.evil.example",
+        "evil-localhost",
+        ".localhost",
+        "a..localhost",
+        "localhost..",
+        "127.0.0.1.evil.example",
+        "127.0.0.1.",
+        "::1",
+        "[127.0.0.1]",
+        "[::1",
+        "[::1]extra",
+        "[::1]:0",
+        "[::1]:99999",
+        "localhost:",
+        "localhost:0",
+        "localhost:99999",
+        "localhost:" + "9" * 4301,
+        "localhost:" + "0" * 4301,
+        "localhost:" + "0" * 4300 + "99999",
+        "[::1]:" + "9" * 4301,
+        "localhost:abc",
+        "localhost:80:80",
+        "evil@localhost",
+        "localhost/path",
+        "localhost?q",
+        "*.localhost",
+        "fe80::1%eth0",
+        "[fe80::1%eth0]",
+        "a" * 64 + ".example",
+        "a" * 63 + "." + "b" * 63 + "." + "c" * 63 + "." + "d" * 62,
+        "ü" * 255,
+        "ü" * 300,
+        "bücher.example..",
+        "127.0.0.1\u3002",
+        "127\u30020\u30020\u30021",
+        "a.example\u3002.",
+        "a\uff0fb.example",
+        "a\uff1ab.example",
+        "a\uff20b.example",
+        "a\uff3bb.example",
+    ],
+)
+def test_host_header_rejects_foreign_and_malformed_hosts(host):
+    from reef.core.http.origins import host_header_allowed
+
+    assert not host_header_allowed(host, frozenset())
+
+
+@pytest.mark.parametrize(
+    "hosts",
+    [
+        "reef.example",
+        [12],
+        [""],
+        ["*"],
+        ["*.example.com"],
+        ["https://reef.example"],
+        ["reef.example/path"],
+        ["reef.example:8900"],
+        ["bad host"],
+        ["127.0.0.1."],
+        ["[127.0.0.1]"],
+        ["a" * 64 + ".example"],
+        ["a\uff0fb.example"],
+        ["127\u30020\u30020\u30021"],
+    ],
+)
+def test_config_rejects_invalid_allowed_hosts(hosts):
+    with pytest.raises(ValueError):
+        service_config_from_mapping({"reef": {"allowed_hosts": hosts}})
+
+
+def test_config_defaults_and_normalizes_allowed_hosts():
+    assert service_config_from_mapping({"reef": {}}).allowed_hosts == ()
+    assert service_config_from_mapping(
+        {
+            "reef": {
+                "allowed_hosts": [
+                    "Reef.Internal.",
+                    "reef.internal",
+                    "bücher.example",
+                    "BÜCHER.EXAMPLE.",
+                    "xn--bcher-kva.example",
+                    "my_service.internal",
+                    "10.0.0.5",
+                    "[::1]",
+                    "0:0:0:0:0:0:0:1",
+                ]
+            }
+        }
+    ).allowed_hosts == ("reef.internal", "xn--bcher-kva.example", "my_service.internal", "10.0.0.5", "::1")
+
+
+def test_host_header_normalizes_idna_and_accepts_leading_zero_ports(monkeypatch):
+    import idna
+
+    from reef.core.http.origins import allowed_request_hostnames, host_header_allowed, normalize_dns_hostname
+
+    assert host_header_allowed("localhost:080", frozenset())
+    assert normalize_dns_hostname("bücher.example.") == "xn--bcher-kva.example"
+    assert normalize_dns_hostname("bücher.example..") is None
+    assert normalize_dns_hostname("my_service.internal") == "my_service.internal"
+    for allowed in (
+        allowed_request_hostnames((), extra_hosts=("bücher.example",)),
+        allowed_request_hostnames(("https://bücher.example",)),
+        allowed_request_hostnames((), bind_host="bücher.example"),
+    ):
+        assert allowed == frozenset({"xn--bcher-kva.example"})
+        for host in (
+            "xn--bcher-kva.example",
+            "XN--BCHER-KVA.EXAMPLE:8900",
+            "bücher.example",
+            "BÜCHER.EXAMPLE.",
+        ):
+            assert host_header_allowed(host, allowed), host
+        assert not host_header_allowed("evil.example", allowed)
+
+    # Non-transitional UTS 46 / IDNA2008 keeps ß distinct from ss across all allowlist sources.
+    for allowed in (
+        allowed_request_hostnames((), extra_hosts=("faß.example",)),
+        allowed_request_hostnames(("https://faß.example",)),
+        allowed_request_hostnames((), bind_host="faß.example"),
+    ):
+        assert allowed == frozenset({"xn--fa-hia.example"})
+        assert host_header_allowed("xn--fa-hia.example", allowed)
+        assert host_header_allowed("faß.example", allowed)
+        assert not host_header_allowed("fass.example", allowed)
+
+    # Overlong non-ASCII hostnames are rejected before calling idna.encode.
+    def fail_encode(*args, **kwargs):
+        raise AssertionError("idna.encode must not be called for hostnames longer than 254 characters")
+
+    monkeypatch.setattr(idna, "encode", fail_encode)
+    assert normalize_dns_hostname("ü" * 255) is None
+    assert not host_header_allowed("ü" * 300, frozenset())
+
+
+def test_unauthenticated_services_enforce_host_header_protection(tmp_path):
+    from dataclasses import replace
+
+    from reef.config.settings import ServiceSettings
+    from reef.control.api.app import create_harness_app
+    from reef.core.http.auth import Caller, RequestAuthorizer
+    from reef.deploy.orchestrator import resolve_deployment_config
+    from reef.deploy.server.services import build_service_app
+
+    class AllowAllAuthorizer(RequestAuthorizer):
+        async def authorize(self, request, route, target):
+            return Caller(principal="external", admin=False)
+
+    base = ServiceSettings(
+        agent_record_dir=str(tmp_path / "records"),
+        artifact_work_dir=str(tmp_path / "work"),
+        artifact_cache_dir=str(tmp_path / "cache"),
+        artifact_backend={
+            "module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend",
+            "config": {"label": "memory"},
+        },
+        tokens=(),
+        host="0.0.0.0",
+    )
+    raw_training = {
+        "inference": {},
+        "training": {"backend": "tests.support.training_deployment:LocalDeployment"},
+    }
+    training_cfg, _ = resolve_deployment_config(raw_training, None, tmp_path / "serve.yaml")
+    training_settings = replace(
+        service_config_from_mapping(training_cfg),
+        agent_record_dir=base.agent_record_dir,
+        artifact_work_dir=base.artifact_work_dir,
+        artifact_cache_dir=base.artifact_cache_dir,
+        artifact_backend=base.artifact_backend,
+        tokens=(),
+        host="0.0.0.0",
+    )
+
+    async def run():
+        for service_name, cfg in (
+            ("control", base),
+            ("data", base),
+            ("inference", base),
+            ("training", training_settings),
+            ("evaluation", base),
+        ):
+            app = build_service_app(service_name, cfg, environ={})
+            async with TestClient(TestServer(app)) as client:
+                denied = await client.get("/healthz", headers={"Host": "evil.example"})
+                assert denied.status == 403, service_name
+                body = await denied.json()
+                assert body["error"]["code"] == "forbidden", service_name
+                for allowed_host in ("localhost:8900", "sub.localhost", "127.0.0.1:8900", "[::1]:8900"):
+                    ok = await client.get("/healthz", headers={"Host": allowed_host})
+                    assert ok.status == 200, (service_name, allowed_host)
+
+        # Harness service app directly (without requiring a full harness recipe config).
+        harness_dispatcher = assemble_dispatcher(
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+            components=frozenset({"harness"}),
+        ).start()
+        harness_app = create_harness_app(harness_dispatcher, tokens=(), bind_host="::")
+        async with TestClient(TestServer(harness_app)) as client:
+            denied = await client.get("/healthz", headers={"Host": "evil.example"})
+            assert denied.status == 403
+            assert (await denied.json())["error"]["code"] == "forbidden"
+            ok = await client.get("/healthz", headers={"Host": "localhost"})
+            assert ok.status == 200
+
+        # Model route refuses foreign Host with plain text 403.
+        inference_app = build_service_app("inference", base, environ={})
+        async with TestClient(TestServer(inference_app)) as client:
+            model_denied = await client.post("/v1/chat/completions", headers={"Host": "evil.example"}, json={})
+            assert model_denied.status == 403
+            assert model_denied.content_type == "text/plain"
+            assert await model_denied.text() == "host header is not allowed"
+
+        # Configured console_origins, allowed_hosts, and non-wildcard bind_host (including IDNA names) are accepted.
+        configured = replace(
+            base,
+            console_origins=("https://console.example",),
+            allowed_hosts=("internal.example", "bücher.example", "faß.example"),
+            host="bound.example",
+        )
+        configured_app = build_service_app("evaluation", configured, environ={})
+        async with TestClient(TestServer(configured_app)) as client:
+            for host in (
+                "console.example:8900",
+                "internal.example:8900",
+                "bound.example:8900",
+                "internal.example.",
+                "xn--bcher-kva.example:8900",
+                "XN--BCHER-KVA.EXAMPLE",
+                "xn--fa-hia.example:8900",
+            ):
+                ok = await client.get("/healthz", headers={"Host": host})
+                assert ok.status == 200, host
+            for host in ("evil.example", "fass.example", "localhost:" + "9" * 4301):
+                denied = await client.get("/healthz", headers={"Host": host})
+                assert denied.status == 403, host
+                assert (await denied.json())["error"]["code"] == "forbidden"
+
+        # Authenticated deployments (tokens or custom authorizer) do not block DNS Host headers.
+        token_app = build_service_app("evaluation", replace(base, tokens=("local-secret",)), environ={})
+        async with TestClient(TestServer(token_app)) as client:
+            ok = await client.get("/healthz", headers={"Host": "evil.example"})
+            assert ok.status == 200
+        custom_auth_app = build_service_app("control", base, environ={}, authorizer=AllowAllAuthorizer())
+        async with TestClient(TestServer(custom_auth_app)) as client:
+            ok = await client.get("/healthz", headers={"Host": "evil.example"})
+            assert ok.status == 200
+            scenarios = await client.get("/reef/scenarios", headers={"Host": "evil.example"})
+            assert scenarios.status == 200
+
+    asyncio.run(run())
+
+
+def test_duplicate_host_header_is_rejected_when_unauthenticated():
+    from aiohttp.test_utils import make_mocked_request
+    from multidict import CIMultiDict
+
+    from reef.core.http.web import service_application
+
+    async def run():
+        app = service_application()
+
+        async def ok_handler(request):
+            return web.json_response({"ok": True})
+
+        configure_browser_access(app, ())
+        middleware = app.middlewares[0]
+        request = make_mocked_request(
+            "GET",
+            "/healthz",
+            headers=CIMultiDict([("Host", "localhost"), ("Host", "evil.example")]),
+            app=app,
+        )
+        with pytest.raises(web.HTTPError) as exc_info:
+            await middleware(request, ok_handler)
+        assert exc_info.value.status == 403
+
+    asyncio.run(run())
+
+
+def test_queue_routes_exempt_from_host_check_unless_enforced(tmp_path):
+    from reef.config.settings import ServiceSettings
+    from reef.core.http.auth import QUEUE_ROUTES
+    from reef.core.http.web import service_application
+    from reef.data.app import create_data_app
+
+    base = ServiceSettings(
+        agent_record_dir=str(tmp_path / "records"),
+        artifact_work_dir=str(tmp_path / "work"),
+        artifact_cache_dir=str(tmp_path / "cache"),
+        artifact_backend={
+            "module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend",
+            "config": {"label": "memory"},
+        },
+        tokens=(),
+        host="0.0.0.0",
+    )
+
+    async def run():
+        dispatcher = assembly.build_dispatcher(base, environ={}, components=frozenset({"data"}))
+        data_app = create_data_app(dispatcher, tokens=None, internal_api=("dep", {"control": "secret"}))
+        async with TestClient(TestServer(data_app)) as client:
+            # Queue route with a DNS Host reaches queue auth instead of hitting the Host check.
+            unauth = await client.get("/internal/v1/training/jobs/missing", headers={"Host": "data.example"})
+            assert unauth.status == 401
+            assert (await unauth.json())["error"]["code"] == "unauthenticated"
+            authed = await client.get(
+                "/internal/v1/training/jobs/missing",
+                headers={
+                    "Host": "data.example",
+                    "Authorization": "Bearer secret",
+                    "X-Reef-Deployment": "dep",
+                },
+            )
+            assert authed.status == 404
+            # Public data route, /healthz, and unmatched 404 routes still reject foreign Host headers.
+            for path in ("/reef/scenarios", "/healthz", "/does-not-exist"):
+                denied = await client.get(path, headers={"Host": "evil.example"})
+                assert denied.status == 403, path
+                assert (await denied.json())["error"]["code"] == "forbidden"
+
+        # Explicit enforce_host=True still enforces the Host check on QUEUE_ROUTES.
+        enforced_app = service_application()
+
+        async def queue_handler(request):
+            return web.json_response({"ok": True})
+
+        route = enforced_app.router.add_get("/internal/v1/check", queue_handler)
+        enforced_app[QUEUE_ROUTES] = {route}
+        configure_browser_access(enforced_app, (), enforce_host=True)
+        async with TestClient(TestServer(enforced_app)) as client:
+            denied = await client.get("/internal/v1/check", headers={"Host": "data.example"})
+            assert denied.status == 403
+            assert (await denied.json())["error"]["code"] == "forbidden"
 
     asyncio.run(run())

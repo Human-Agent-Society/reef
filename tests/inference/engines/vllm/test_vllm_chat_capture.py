@@ -47,7 +47,12 @@ def live_artifact() -> InferenceArtifact:
     return InferenceArtifact("artifact:engine:6")
 
 
-def generate_response(*, finish_reason="stop", token_ids=None, logprobs=None):
+#: An assistant tool call as a request carries it, and as the chat template takes it: with object arguments.
+TOOL_CALL = {"id": "c", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+RENDERED_TOOL_CALL = {"id": "c", "type": "function", "function": {"name": "read", "arguments": {}}}
+
+
+def generate_response(*, finish_reason="stop", stop_reason=None, token_ids=None, logprobs=None):
     if token_ids is None:
         token_ids = [20, 21]
     if logprobs is None:
@@ -57,12 +62,13 @@ def generate_response(*, finish_reason="stop", token_ids=None, logprobs=None):
         {"token": f"token_id:{token_id}", "logprob": logprob, "bytes": None}
         for token_id, logprob in zip(token_ids, logprobs, strict=True)
     ]
+    choice = {"index": 0, "token_ids": token_ids, "logprobs": {"content": content}, "finish_reason": finish_reason}
+    if stop_reason is not None:
+        choice["stop_reason"] = stop_reason
     return {
         "request_id": "generate-tokens-1",
         "model": "served-model",
-        "choices": [
-            {"index": 0, "token_ids": token_ids, "logprobs": {"content": content}, "finish_reason": finish_reason}
-        ],
+        "choices": [choice],
         "usage": {"prompt_tokens": 2, "completion_tokens": len(token_ids), "total_tokens": 2 + len(token_ids)},
     }
 
@@ -74,30 +80,35 @@ def stream_events_for(body):
     entries = choice["logprobs"]["content"]
     request_id = body.get("request_id")
     finish_reason = choice["finish_reason"]
+    stop_reason = choice.get("stop_reason")
     usage = body.get("usage")
     if not token_ids:
+        terminal_choice = {"index": 0, "token_ids": [], "logprobs": None, "finish_reason": finish_reason}
+        if stop_reason is not None:
+            terminal_choice["stop_reason"] = stop_reason
         return [
             {
                 "request_id": request_id,
                 "output_mode": "tokens",
-                "choices": [{"index": 0, "token_ids": [], "logprobs": None, "finish_reason": finish_reason}],
+                "choices": [terminal_choice],
                 "usage": usage,
             }
         ]
     events = []
     for index, (token_id, entry) in enumerate(zip(token_ids, entries, strict=True)):
         is_last = index == len(token_ids) - 1
+        event_choice = {
+            "index": 0,
+            "token_ids": [token_id],
+            "logprobs": {"content": [{"token_id": token_id, "logprob": entry["logprob"]}]},
+            "finish_reason": finish_reason if is_last else None,
+        }
+        if is_last and stop_reason is not None:
+            event_choice["stop_reason"] = stop_reason
         event = {
             "request_id": request_id,
             "output_mode": "tokens",
-            "choices": [
-                {
-                    "index": 0,
-                    "token_ids": [token_id],
-                    "logprobs": {"content": [{"token_id": token_id, "logprob": entry["logprob"]}]},
-                    "finish_reason": finish_reason if is_last else None,
-                }
-            ],
+            "choices": [event_choice],
         }
         if is_last and usage is not None:
             event["usage"] = usage
@@ -157,6 +168,35 @@ def test_pinned_vllm_chat_sends_the_selected_weight_name_and_the_base_model() ->
 
 
 @pytest.mark.unit
+def test_developer_message_reaches_the_template_as_a_system_message() -> None:
+    async def run(base_url, received):
+        tokenizer = FakeTokenizer()
+        backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=tokenizer)
+        response = await backend.inference(
+            live_artifact(),
+            "/v1/chat/completions",
+            {
+                "model": "served-model",
+                "messages": [
+                    {"role": "developer", "content": "Answer in French."},
+                    {"role": "user", "content": "hello"},
+                ],
+                "max_tokens": 2,
+            },
+        )
+        assert tokenizer.rendered_messages == (
+            [
+                {"role": "system", "content": "Answer in French."},
+                {"role": "user", "content": "hello"},
+            ],
+            {},
+        )
+        assert response["choices"][0]["message"]["content"] == "<20><21>"
+
+    asyncio.run(serve(generate_response(), run))
+
+
+@pytest.mark.unit
 def test_vllm_facade_answers_from_engine_ids_without_retokenizing() -> None:
     async def run(base_url, received):
         tokenizer = FakeTokenizer()
@@ -197,6 +237,91 @@ def test_vllm_facade_answers_from_engine_ids_without_retokenizing() -> None:
     captured = VLLMGenerateClient().parse(body)
     assert captured.output_ids == [20, 21]
     assert captured.rollout_log_probs == [-0.25, -0.5]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("messages", "rendered"),
+    [
+        (
+            [{"role": "user", "content": [{"type": "text", "text": "Say hi."}]}],
+            [{"role": "user", "content": "Say hi."}],
+        ),
+        (
+            [
+                {"role": "system", "content": [{"type": "text", "text": "Be brief."}]},
+                {"role": "user", "content": [{"type": "text", "text": "Go."}]},
+            ],
+            [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Go."}],
+        ),
+        (
+            [
+                {"role": "user", "content": "Go."},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "One."}, {"type": "text", "text": "Two."}],
+                },
+                {"role": "user", "content": "On."},
+            ],
+            [
+                {"role": "user", "content": "Go."},
+                {"role": "assistant", "content": "One.\nTwo."},
+                {"role": "user", "content": "On."},
+            ],
+        ),
+        (
+            [
+                {"role": "user", "content": "Go."},
+                {"role": "assistant", "content": None, "tool_calls": [TOOL_CALL]},
+                {"role": "tool", "tool_call_id": "c", "content": [{"type": "text", "text": "42"}]},
+            ],
+            [
+                {"role": "user", "content": "Go."},
+                {"role": "assistant", "content": None, "tool_calls": [RENDERED_TOOL_CALL]},
+                {"role": "tool", "tool_call_id": "c", "content": "42"},
+            ],
+        ),
+    ],
+)
+def test_vllm_facade_renders_content_of_text_parts_as_one_string(messages, rendered) -> None:
+    """pi sends each user message as a list of text parts, which a chat template takes as one string."""
+
+    async def run(base_url, received) -> None:
+        tokenizer = FakeTokenizer()
+        backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=tokenizer)
+        response = await backend.inference(
+            live_artifact(),
+            "/v1/chat/completions",
+            {"model": "served-model", "messages": messages, "max_completion_tokens": 2},
+        )
+        assert tokenizer.rendered_messages == (rendered, {})
+        assert response["choices"][0]["message"]["content"] == "<20><21>"
+
+    asyncio.run(serve(generate_response(), run))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "content",
+    [
+        [],
+        [{"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}],
+        [{"type": "text", "text": "hi"}, {"type": "image_url"}],
+        [{"type": "text"}],
+        [{"type": "text", "text": 7}],
+    ],
+)
+def test_vllm_facade_rejects_content_that_is_not_text_alone(content: object) -> None:
+    async def run() -> None:
+        backend = VLLMInferenceHandler("http://127.0.0.1:9", model_path="model", tokenizer=FakeTokenizer())
+        with pytest.raises(ValueError, match="text-only message content"):
+            await backend.inference(
+                live_artifact(),
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": content}], "max_completion_tokens": 2},
+            )
+
+    asyncio.run(run())
 
 
 @pytest.mark.unit
@@ -251,6 +376,37 @@ def test_vllm_sampling_params_and_adapter_selection_use_vllm_names() -> None:
     assert unaddressed["sampling_params"]["logprobs"] == 0
     with pytest.raises(ValueError, match="max_completion_tokens"):
         client.sampling_params({"max_tokens": 0}, {})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("request_body", "defaults", "expected"),
+    [
+        ({}, {}, None),
+        ({"max_tokens": None}, {}, None),
+        ({"max_completion_tokens": None, "max_tokens": 5}, {}, 5),
+        ({"max_tokens": None}, {"max_tokens": 2048}, 2048),
+        ({}, {"max_tokens": 2048}, 2048),
+        ({}, {"max_tokens": None}, None),
+        ({"max_completion_tokens": 7}, {"max_tokens": 2048}, 7),
+        ({"max_tokens": 9}, {"max_tokens": 2048}, 9),
+        ({"max_new_tokens": 11}, {"max_tokens": 2048}, 11),
+        ({"vllm_sampling_params": {"max_tokens": 13}}, {}, 13),
+    ],
+)
+def test_vllm_sampling_params_preserve_explicit_limits_and_omit_when_unset(request_body, defaults, expected) -> None:
+    sampling = VLLMGenerateClient().sampling_params(request_body, defaults)
+    if expected is None:
+        assert "max_tokens" not in sampling
+    else:
+        assert sampling["max_tokens"] == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad_limit", [0, -1, True, "5"])
+def test_vllm_sampling_params_reject_invalid_token_limits(bad_limit) -> None:
+    with pytest.raises(ValueError, match="max_completion_tokens must be a positive integer"):
+        VLLMGenerateClient().sampling_params({"max_completion_tokens": bad_limit, "max_tokens": 10}, {})
 
 
 @pytest.mark.parametrize(
@@ -497,7 +653,7 @@ def test_vllm_live_anthropic_stream_emits_error_frame_for_unusable_tool_call(arg
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("finish_reason", ["stop", "abort"])
+@pytest.mark.parametrize("finish_reason", ["stop", "abort", "length"])
 def test_vllm_tool_call_parser_adapts_vllm_extraction(finish_reason: str) -> None:
     class FakeVLLMParser:
         def __init__(self) -> None:
@@ -539,7 +695,9 @@ def test_vllm_tool_call_parser_adapts_vllm_extraction(finish_reason: str) -> Non
         assert [call["function"] for call in message["tool_calls"]] == [
             {"name": "read", "arguments": '{"path":"README.md"}'}
         ]
-        expected_finish_reason = "abort" if finish_reason == "abort" else "tool_calls"
+        # A parser reads a call that the token limit cut short too: only ``stop`` becomes ``tool_calls``, so the
+        # client hears ``length`` and does not run half of a call.
+        expected_finish_reason = "tool_calls" if finish_reason == "stop" else finish_reason
         assert response["choices"][0]["finish_reason"] == expected_finish_reason
         assert "training" not in response
 
@@ -557,7 +715,8 @@ def test_vllm_tool_call_parser_adapts_vllm_extraction(finish_reason: str) -> Non
         frames = [frame async for frame in stream.chunks]
         assert b"message_stop" in frames[-1]
         assert "training" not in stream.record_response
-        assert stream.record_response["stop_reason"] == ("end_turn" if finish_reason == "abort" else "tool_use")
+        expected_stop_reason = {"stop": "tool_use", "abort": "end_turn", "length": "max_tokens"}[finish_reason]
+        assert stream.record_response["stop_reason"] == expected_stop_reason
         assert inference_aborted(stream.record_response) is (finish_reason == "abort")
         assert stream.record_response["content"][0]["type"] == "tool_use"
 
@@ -1240,8 +1399,9 @@ def test_incremental_token_decoder_bounds_window_on_long_whitespace_runs() -> No
 
     # ``push_now`` is ``push`` while the lock is free, and changes nothing while another thread holds it.
     lock = threading.Lock()
-    waiting, pushed = IncrementalTokenDecoder(TrackingByteTokenizer(), lock), IncrementalTokenDecoder(
-        TrackingByteTokenizer(), threading.Lock()
+    waiting, pushed = (
+        IncrementalTokenDecoder(TrackingByteTokenizer(), lock),
+        IncrementalTokenDecoder(TrackingByteTokenizer(), threading.Lock()),
     )
     for token in b"a \xe2\x82\xac b":
         with lock:
@@ -1453,3 +1613,147 @@ def test_vllm_stream_cancellation_during_reasoning_detection_closes_upstream(
 
     asyncio.run(run())
     assert closed == [True]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("stop_sequences", "finish_reason", "stop_reason", "expected_reason", "expected_sequence"),
+    [
+        (["STOP", "END"], "stop", "END", "stop_sequence", "END"),
+        (["STOP", "END"], "stop", None, "end_turn", None),
+        (["STOP", "END"], "stop", 2, "end_turn", None),
+        (["STOP", "END"], "stop", "<|eot|>", "end_turn", None),
+        (None, "stop", "END", "end_turn", None),
+        (["STOP", "END"], "length", "END", "max_tokens", None),
+        (["STOP", "END"], "abort", "END", "end_turn", None),
+    ],
+    ids=[
+        "matched-stop-string",
+        "eos-none",
+        "stop-token-id",
+        "unrequested-stop-string",
+        "no-stop-sequences",
+        "max-tokens",
+        "abort",
+    ],
+)
+def test_vllm_anthropic_reports_matched_stop_sequence_buffered_and_streamed(
+    stop_sequences: list[str] | None,
+    finish_reason: str,
+    stop_reason: str | int | None,
+    expected_reason: str,
+    expected_sequence: str | None,
+) -> None:
+    body = generate_response(finish_reason=finish_reason, stop_reason=stop_reason)
+
+    async def run(base_url, received):
+        backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=FakeTokenizer())
+        payload: dict[str, object] = {
+            "model": "served-model",
+            "messages": [{"role": "user", "content": "count"}],
+            "max_tokens": 32,
+        }
+        if stop_sequences is not None:
+            payload["stop_sequences"] = stop_sequences
+
+        buffered = await backend.inference(live_artifact(), "/v1/messages", dict(payload))
+        assert buffered["stop_reason"] == expected_reason
+        assert buffered["stop_sequence"] == expected_sequence
+
+        stream = await backend.inference_stream(live_artifact(), "/v1/messages", {**payload, "stream": True})
+        frames = [frame async for frame in stream.chunks]
+        events = list(stream_events(frames))
+        (delta,) = [event["delta"] for event in events if event.get("type") == "message_delta"]
+        assert delta["stop_reason"] == expected_reason
+        assert delta["stop_sequence"] == expected_sequence
+        folded = fold_stream(events)
+        assert folded["stop_reason"] == expected_reason
+        assert folded["stop_sequence"] == expected_sequence
+        assert stream.record_response is not None
+        assert stream.record_response["stop_reason"] == expected_reason
+        assert stream.record_response["stop_sequence"] == expected_sequence
+
+    asyncio.run(serve(body, run))
+
+
+@pytest.mark.unit
+def test_vllm_anthropic_tool_use_keeps_the_matched_stop_sequence() -> None:
+    class FakeVLLMParser:
+        def extract_tool_calls(self, text, request):
+            return SimpleNamespace(
+                tools_called=True,
+                tool_calls=[SimpleNamespace(function=SimpleNamespace(name="lookup", arguments='{"q":"x"}'))],
+                content="",
+            )
+
+    async def run(base_url, received):
+        backend = VLLMInferenceHandler(
+            base_url,
+            model_path="model",
+            tokenizer=FakeTokenizer(),
+            tool_call_parser="hermes",
+            client=FixedParserClient(VLLMToolCallParser(FakeVLLMParser(), request=None)),
+        )
+        payload = {
+            "model": "served-model",
+            "messages": [{"role": "user", "content": "search"}],
+            "tools": [{"name": "lookup", "input_schema": {"type": "object"}}],
+            "max_tokens": 32,
+            "stop_sequences": ["END"],
+        }
+        buffered = await backend.inference(live_artifact(), "/v1/messages", dict(payload))
+        assert buffered["stop_reason"] == "tool_use"
+        assert buffered["stop_sequence"] == "END"
+
+        stream = await backend.inference_stream(live_artifact(), "/v1/messages", {**payload, "stream": True})
+        frames = [frame async for frame in stream.chunks]
+        (delta,) = [event["delta"] for event in stream_events(frames) if event.get("type") == "message_delta"]
+        assert delta["stop_reason"] == "tool_use"
+        assert delta["stop_sequence"] == "END"
+        assert stream.record_response is not None
+        assert stream.record_response["stop_reason"] == "tool_use"
+        assert stream.record_response["stop_sequence"] == "END"
+
+    asyncio.run(serve(generate_response(finish_reason="stop", stop_reason="END"), run))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stop_reason", ["END", 0])
+def test_vllm_stream_capture_preserves_stop_reason_across_trailing_usage_event(stop_reason: str | int) -> None:
+    capture = VLLMStreamCapture()
+    capture.accept(
+        {
+            "request_id": "vllm-stop-1",
+            "choices": [
+                {
+                    "index": 0,
+                    "token_ids": [20],
+                    "logprobs": {"content": [{"token_id": 20, "logprob": -0.25}]},
+                    "finish_reason": None,
+                }
+            ],
+        }
+    )
+    capture.accept(
+        {
+            "request_id": "vllm-stop-1",
+            "choices": [
+                {
+                    "index": 0,
+                    "token_ids": [],
+                    "logprobs": None,
+                    "finish_reason": "stop",
+                    "stop_reason": stop_reason,
+                }
+            ],
+        }
+    )
+    capture.accept(
+        {
+            "request_id": "vllm-stop-1",
+            "choices": [],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+        }
+    )
+    captured = VLLMGenerateClient().parse(capture.response())
+    assert captured.public_meta["stop_reason"] == stop_reason

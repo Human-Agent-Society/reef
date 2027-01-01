@@ -63,6 +63,17 @@ from reef.routing.managed.docker_compose import DockerComposeRuntime
 OPEN_FILE_LIMIT = 65535
 
 
+def hangup_stops_stack(routing_controller: RoutingDeploymentController | None) -> bool:
+    """Whether a hangup stops the stack: on POSIX, without managed routing, unless SIGHUP is already ignored.
+
+    A local process runs in a session of its own, so a closed terminal or SSH session hangs up only this process.
+    The default action would end this process and leave the others running. An ignored SIGHUP (``nohup``) stays
+    ignored. A routed deployment uses SIGHUP to reload its policy instead. Read it before this process installs a
+    handler of its own.
+    """
+    return os.name == "posix" and routing_controller is None and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN
+
+
 class DeployStartupError(InternalError):
     """A deployment failed to start; includes its reason and local log location."""
 
@@ -393,7 +404,7 @@ def _run_orchestrator(
         )
     preparation_sigterm = signal.getsignal(signal.SIGTERM)
     preparation_sigint = signal.getsignal(signal.SIGINT)
-    # Ordinary deployments never touch SIGHUP, which some platforms lack.
+    # SIGHUP exists only on POSIX. An ordinary deployment sets its own SIGHUP handler around the stack below.
     preparation_sighup = signal.getsignal(signal.SIGHUP) if routing_controller is not None else signal.SIG_DFL
 
     def stop_routing_preparation(signum: int, frame: FrameType | None) -> None:
@@ -443,28 +454,55 @@ def _run_orchestrator(
         )
 
         def interrupt_startup(signum: int, frame: FrameType | None) -> None:
-            if routing_controller is not None:
-                stack.force_stop_requested = stack.stop_requested
-                stack.stop_requested = True
-                routing_controller.request_stop(force=stack.force_stop_requested)
+            # Record intent only; raising here would abort shutdown() or replace a startup error.
+            if stack.stop_requested or stack._stopping.is_set() or stack._closed:
+                stack.force_stop_requested = True
             else:
-                log_status("received signal during startup, shutting down")
-                raise KeyboardInterrupt
+                stack.stop_requested = True
+            if routing_controller is not None:
+                routing_controller.request_stop(force=stack.force_stop_requested)
+
+        hangup_received = False
+
+        def stop_on_hangup(signum: int, frame: FrameType | None) -> None:
+            nonlocal hangup_received
+            # A closed terminal hangs up more than once (its shell, then the kernel), and every later write to it
+            # fails. The first hangup is one stop request with the full grace period; later ones are ignored.
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            if hangup_received:
+                return
+            hangup_received = True
+            with open(os.devnull, "w") as devnull:
+                for descriptor in terminal_descriptors:
+                    os.dup2(devnull.fileno(), descriptor)
+            stack.stop_requested = True
+            if routing_controller is not None:
+                routing_controller.request_stop(force=False)
 
         # block() installs the steady-state handler only after every process is
-        # ready. Until then, interruption must unwind start() and stop its peers.
+        # ready. Until then, interruption must unwind start() and stop its peers
+        # without raising out of cleanup.
         previous_sigterm = signal.signal(signal.SIGTERM, interrupt_startup)
-        previous_sigint = signal.getsignal(signal.SIGINT)
-        if routing_controller is not None:
-            signal.signal(signal.SIGINT, interrupt_startup)
+        previous_sigint = signal.signal(signal.SIGINT, interrupt_startup)
+        hangup_stops = hangup_stops_stack(routing_controller)
+        terminal_descriptors = [descriptor for descriptor in (1, 2) if os.isatty(descriptor)]
+        previous_sighup = signal.signal(signal.SIGHUP, stop_on_hangup) if hangup_stops else signal.SIG_DFL
         try:
             try:
                 stack.start()
+            except InterruptedError as exc:
+                if routing_controller is None and stack.stop_requested:
+                    stack._stopping.set()
+                else:
+                    raise DeployStartupError(
+                        f"deployment startup failed: {exc}\n  logs: {run_dir.resolve()}/*.log"
+                    ) from exc
             except Exception as exc:
                 raise DeployStartupError(
                     f"deployment startup failed: {exc}\n  logs: {run_dir.resolve()}/*.log"
                 ) from exc
-            stack.block()
+            else:
+                stack.block()
         except KeyboardInterrupt:
             # Startup signals unwind the launch tasks before final cleanup.
             stack._stopping.set()
@@ -474,6 +512,8 @@ def _run_orchestrator(
             finally:
                 signal.signal(signal.SIGTERM, previous_sigterm)
                 signal.signal(signal.SIGINT, previous_sigint)
+                if hangup_stops:
+                    signal.signal(signal.SIGHUP, previous_sighup)
         return stack.exit_code
     finally:
         try:

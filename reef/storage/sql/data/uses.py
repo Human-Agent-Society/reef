@@ -89,7 +89,14 @@ class SQLItemUses(ItemUses):
         columns = (
             tuple(items.c)
             if content
-            else (items.c.sequence, items.c.owner, items.c.item_id, items.c.metadata_json, items.c.digest)
+            else (
+                items.c.sequence,
+                items.c.owner,
+                items.c.item_id,
+                items.c.metadata_json,
+                items.c.metadata_revision,
+                items.c.digest,
+            )
         )
         statement = (
             select(

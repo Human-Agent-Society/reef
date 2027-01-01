@@ -300,16 +300,7 @@ def test_codex_bundled_model_catalog_matches_the_pin() -> None:
     assert bundled_model_catalog() == {model["slug"]: model for model in json.loads(result.stdout)["models"]}
 
 
-#: Codex 0.158.0 leaves the sentence on checklists out of gpt-5.5's own prompt, but keeps it from a model catalog,
-#: so a run with model metadata on gpt-5.5 sends one sentence more than Codex does.
-GPT_5_5_KEEPS_A_SENTENCE = pytest.mark.xfail(
-    strict=True, reason="Codex drops gpt-5.5's checklist sentence only for its own catalog"
-)
-
-
-@pytest.mark.parametrize(
-    "model", [pytest.param("gpt-5.5", marks=GPT_5_5_KEEPS_A_SENTENCE), "gpt-5.6-sol", "gpt-6-astra"]
-)
+@pytest.mark.parametrize("model", ["gpt-5.5", "gpt-5.6-sol", "gpt-6-astra"])
 def test_codex_model_switch_keeps_bundled_instructions_and_tools(model: str) -> None:
     server, base_url = started_server()
     try:
@@ -332,8 +323,8 @@ def test_codex_model_switch_keeps_bundled_instructions_and_tools(model: str) -> 
 @pytest.mark.parametrize(
     "model",
     [
-        pytest.param("gpt-5.5", marks=GPT_5_5_KEEPS_A_SENTENCE),
-        pytest.param("openai/gpt-5.5", marks=GPT_5_5_KEEPS_A_SENTENCE),
+        "gpt-5.5",
+        "openai/gpt-5.5",
         "gpt-5.6-sol",
         "openai/gpt-5.6-sol",
         "gpt-6-astra",

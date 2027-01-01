@@ -8,6 +8,7 @@ alone holds a scenario's state; the local directory holds no scenario state.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import time
 import uuid
@@ -27,7 +28,7 @@ from reef.core.errors import ScenarioDeletedError
 from reef.core.trainer_stores import TrainerStores
 from reef.protocol.base import ReefError
 from reef.storage.data.local_tasks import LocalTaskFileStore
-from reef.storage.data.store import DataStore
+from reef.storage.data.store import DataStore, EvaluationTaskPins
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.item_storage import ItemScenarioStorage
@@ -41,6 +42,7 @@ from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
+    active_task_digests,
     evaluation_digest_table,
     evaluation_labels_table,
     evaluation_model_table,
@@ -62,7 +64,12 @@ from reef.storage.sql.scenario.schema import (
 )
 from reef.storage.sql.scenario.state_documents import SQLStateStorage, state_document_table
 from reef.storage.sql.schema_upgrades import upgrade_schema
-from reef.storage.sql.setup import postgres_url, validate_postgres_schema
+from reef.storage.sql.setup import (
+    advisory_lock_key,
+    advisory_lock_namespace_of,
+    postgres_url,
+    validate_postgres_schema,
+)
 from reef.storage.sql.tables import ScopedTable
 
 
@@ -111,10 +118,14 @@ class PostgresRecordDatabase:
     Store generations isolate archived data from a newly created scenario with
     the same name. Sessions share this pool and return connections after each
     operation. Closing the database does not delete data.
+    ``advisory_lock_namespace`` scopes the advisory lock keys (``advisory_lock_namespace_of``).
     """
 
-    def __init__(self, database_url: str, *, schema: str = "reef_records") -> None:
+    def __init__(
+        self, database_url: str, *, schema: str = "reef_records", advisory_lock_namespace: str | None = None
+    ) -> None:
         validate_postgres_schema(schema)
+        self.advisory_lock_namespace = advisory_lock_namespace_of(schema, advisory_lock_namespace)
         #: True after ``close``; a transaction then raises ``RuntimeError``.
         self.closed = False
         self._schema = schema
@@ -151,9 +162,7 @@ class PostgresRecordDatabase:
         try:
             with self._engine.begin() as connection:
                 # DDL check-then-create also needs serialization across service starts.
-                key = int.from_bytes(
-                    hashlib.sha256(f"reef-record-schema:{schema}".encode()).digest()[:8], "big", signed=True
-                )
+                key = advisory_lock_key("reef-record-schema", namespace=self.advisory_lock_namespace)
                 connection.execute(select(func.pg_advisory_xact_lock(key)))
                 connection.execute(CreateSchema(schema, if_not_exists=True))
                 upgrade_schema(
@@ -219,8 +228,7 @@ class PostgresRecordDatabase:
     def lock_generation(self, connection: Connection, name: str) -> tuple[str, str | None]:
         """Lock this schema's name until commit. Return the active key and the current ID, if any."""
         # No row exists at first open. Both creators and archivers must serialize before checking for one.
-        digest = hashlib.sha256(f"reef-record-generation:{self.schema}:{name}".encode()).digest()
-        lock_id = int.from_bytes(digest[:8], "big", signed=True)
+        lock_id = advisory_lock_key("reef-record-generation", name, namespace=self.advisory_lock_namespace)
         connection.execute(select(func.pg_advisory_xact_lock(lock_id)))
         key = hashlib.sha256(name.encode("utf-8")).hexdigest()
         active = connection.execute(
@@ -309,14 +317,24 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
 
     A URL creates an owned pool; a PostgresRecordDatabase shares its pool with
     other sessions. ``name`` identifies the scenario across restarts, and ``schema``
-    isolates deployments when constructing from a URL.
+    isolates deployments when constructing from a URL. ``advisory_lock_namespace`` is for a URL too: a shared
+    database has its own, and naming another one raises ``ValueError``.
     """
 
     def __init__(
-        self, database: str | PostgresRecordDatabase, *, name: str = "default", schema: str = "reef_records"
+        self,
+        database: str | PostgresRecordDatabase,
+        *,
+        name: str = "default",
+        schema: str = "reef_records",
+        advisory_lock_namespace: str | None = None,
     ) -> None:
         self._owns_database = isinstance(database, str)
-        self._database = PostgresRecordDatabase(database, schema=schema) if isinstance(database, str) else database
+        if isinstance(database, str):
+            database = PostgresRecordDatabase(database, schema=schema, advisory_lock_namespace=advisory_lock_namespace)
+        elif advisory_lock_namespace is not None:
+            raise ValueError("advisory_lock_namespace is for a database URL; a shared database has its own")
+        self._database = database
         self._lock = RLock()
         self._closed = False
         try:
@@ -359,7 +377,7 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
             ScopedTable(self._database.stage_record_table, scope=scope),
         )
 
-    def evaluation_store(self) -> SQLEvaluationStore:
+    def evaluation_store(self, task_files: TaskFileStore | None = None) -> SQLEvaluationStore:
         """Open the artifact evaluations of this store generation."""
         scope = {"storage_id": self.storage_id}
         return SQLEvaluationStore(
@@ -373,6 +391,7 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
             self._database.evaluation_pending_activation_table,
             self._database.evaluation_model_table,
             self._database.evaluation_labels_table,
+            task_files,
         )
 
     def commit_history(self) -> SQLCommitHistory:
@@ -420,14 +439,15 @@ class PostgresScenarioSnapshot(SQLScenarioDatabase):
         """The owner of the transaction ends it, so closing changes nothing."""
 
 
-class PostgresScenarioStorage(ItemScenarioStorage):
+class PostgresScenarioStorage(ItemScenarioStorage, EvaluationTaskPins):
     """Keep every scenario's commits, settings and tasks in one PostgreSQL schema, and its records as record items in
     ``data`` (``ItemRecordStore``).
 
     It keeps no scenario state in files under ``directory``. ``task_files`` keeps the files of published tasks. The
     default is a ``LocalTaskFileStore`` in ``directory/task-files``. ``data`` is the data store. The default is a
     ``PostgresDataStore`` in the schema ``<schema>_data`` of the same database, so that two record schemas do not
-    share records; the storage closes a default data store with itself.
+    share records; the storage closes a default data store with itself. ``advisory_lock_namespace`` scopes the
+    advisory lock keys (``advisory_lock_namespace_of``), and a default data store uses ``<namespace>_data``.
     Deployment assembly gives its data store. Each name in busy_scenarios has one factory operation in progress.
     Each name in archiving_scenarios has its ``archive`` in progress, which is one of these operations. The
     condition protects both sets and the closing and closed flags. Close stops admission, waits for busy_scenarios
@@ -444,10 +464,13 @@ class PostgresScenarioStorage(ItemScenarioStorage):
         data: DataStore | None = None,
         observers: tuple[CommitObserver, ...] = (),
         task_import: TaskImport | None = None,
+        advisory_lock_namespace: str | None = None,
     ) -> None:
         self._directory = Path(directory)
         self._directory.mkdir(parents=True, exist_ok=True)
-        self._database = PostgresRecordDatabase(database_url, schema=schema)
+        self._database = PostgresRecordDatabase(
+            database_url, schema=schema, advisory_lock_namespace=advisory_lock_namespace
+        )
         self._schema = schema
         self.condition = Condition()
         self.busy_scenarios: set[str] = set()
@@ -457,14 +480,30 @@ class PostgresScenarioStorage(ItemScenarioStorage):
         self.task_files = LocalTaskFileStore(self._directory / "task-files") if task_files is None else task_files
         self._owns_data = data is None
         try:
-            super().__init__(
-                PostgresDataStore(database_url, self.task_files, schema=f"{schema}_data") if data is None else data,
-                observers,
-                task_import,
-            )
+            if data is None:
+                data = PostgresDataStore(
+                    database_url,
+                    self.task_files,
+                    schema=f"{schema}_data",
+                    advisory_lock_namespace=f"{self._database.advisory_lock_namespace}_data",
+                )
+            super().__init__(data, observers, task_import)
+            self.data.evaluation_task_pins = self
         except BaseException:
             self._database.close()
             raise
+
+    def pinned_task_digests(self) -> set[str]:
+        """The queued and running evaluations of every current generation."""
+        database = self._database
+        stores = database._stores
+        query = (
+            active_task_digests(database.evaluation_table, database.evaluation_digest_table)
+            .join(stores, stores.c.storage_id == database.evaluation_table.c.storage_id)
+            .where(stores.c.active_key.is_not(None))
+        )
+        with database.transaction(read_only=True) as connection:
+            return {digest for text in connection.scalars(query) for digest in json.loads(text)}
 
     @property
     def durable(self) -> bool:
@@ -505,7 +544,7 @@ class PostgresScenarioStorage(ItemScenarioStorage):
                     database.commit_history(),
                     states=database.state_storage(),
                     training_state=database.training_state(),
-                    evaluations=database.evaluation_store(),
+                    evaluations=database.evaluation_store(self.data.task_files),
                     database=database,
                     observers=self.observers,
                 )

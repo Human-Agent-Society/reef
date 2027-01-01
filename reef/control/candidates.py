@@ -7,21 +7,32 @@ verifier trajectory of a rollout as an item of the scenario owner's data store.
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, nullcontext
+import logging
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from threading import Lock
 
 from reef.artifact.artifact import Artifact
 from reef.control.scenario.access import ScenarioAccess
 from reef.core.evaluation.calls import EvaluationCall, EvaluationTrajectory
+from reef.core.records_types import (
+    FALLBACK_RECORD_KEY,
+    UNENCODABLE_RECORD_ERRORS,
+    fallback_record_payload,
+    is_utf8_json,
+)
 from reef.core.serving import ServedArtifact
 from reef.evaluation.service.endpoints import CandidateArtifacts
 from reef.inference.contracts import InferenceRuntime
 from reef.protocol.base import ReefError
 from reef.storage.coordination.served_models import ServedModels
-from reef.storage.data.items import ScenarioArchivedError
+from reef.storage.data.items import NewItem, ScenarioArchivedError
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.record_items import evaluation_call_item, evaluation_trajectory_item
+
+logger = logging.getLogger(__name__)
 
 
 class ScenarioCandidates(CandidateArtifacts):
@@ -49,7 +60,8 @@ class ScenarioCandidates(CandidateArtifacts):
         with self.lock:
             self.evaluation_data_known.pop(scenario, None)
 
-    def serving_runtime(self, scenario: str, served: ServedArtifact) -> InferenceRuntime:
+    @contextmanager
+    def serving_runtime(self, scenario: str, served: ServedArtifact) -> Iterator[InferenceRuntime]:
         """The runtime of ``scenario``, which serves the model of ``served`` now (``CandidateArtifacts``).
 
         ``served`` is a route of ``scenario`` still when one of its routes, active or beside, has the same URL and
@@ -59,11 +71,23 @@ class ScenarioCandidates(CandidateArtifacts):
             runtime, has_weights = current.runtime, current.components.loaded_component is not None
         if runtime is None:
             raise ReefError(f"scenario {scenario!r} has no runtime")
+        handler = runtime.handler_for(served.url)
+        if handler is not None and handler.tracks_requests:
+            # One rollout can make several calls through its loopback endpoint.
+            request_id = self.served_models.begin_request(scenario, served, require_artifact=has_weights)
+            if request_id is None:
+                raise ReefError(f"scenario {scenario!r} no longer serves the model that this evaluation started with")
+            try:
+                yield runtime
+            finally:
+                self.served_models.end_request(request_id)
+            return
         for route in self.served_models.read_scenario(scenario).values():
             if (route.url, route.model_name) == (served.url, served.model_name) and (
                 not has_weights or route.artifact_id == served.artifact_id
             ):
-                return runtime
+                yield runtime
+                return
         raise ReefError(f"scenario {scenario!r} no longer serves the model that this evaluation started with")
 
     def candidate(self, scenario: str, artifact_id: str, component: str | None) -> tuple[InferenceRuntime, Artifact]:
@@ -90,7 +114,8 @@ class ScenarioCandidates(CandidateArtifacts):
         self, scenario: str, task_name: str, *, stored: bool = False
     ) -> tuple[Path, str | None]:
         """The directory and stored digest of the current task used by ``scenario``; with ``stored``, the directory
-        of the stored files (``TaskFileStore.stored_path``).
+        of the stored files (``TaskFileStore.stored_path``). A managed archive keeps the last version of a task
+        that belonged to this scenario's eval split.
 
         The scenario's lock covers the read of the task's item, not the read of its directory. The task file store
         can wait for a long time before it gives a directory, and every lookup of the scenario in this process waits
@@ -98,6 +123,12 @@ class ScenarioCandidates(CandidateArtifacts):
         with self.access.locked(scenario) as current:
             samples = self.access.registry.storage.sample_store(scenario, current.store)
             item = None if samples is None else samples.task_item(task_name)
+            # An unpinned evaluation has only a name. Archival withdraws its live use, but the
+            # retained metadata still records which scenario could evaluate that task.
+            if samples is not None and item is None and samples.data.deleted_items.lifecycle is not None:
+                retained = samples.data.read_reference(samples.owner, task_name)
+                if retained is not None and retained.kind == "task" and retained.scenarios.get(scenario) == "eval":
+                    item = retained
         if samples is None or item is None:
             raise ReefError(f"scenario {scenario!r} uses no task {task_name!r}")
         if stored:
@@ -122,7 +153,7 @@ class ScenarioCandidates(CandidateArtifacts):
         return path
 
     def package_uri(self, owner: str, item: str) -> str:
-        current = self.data_store.read(owner, item) if self.data_store is not None else None
+        current = self.data_store.read_reference(owner, item) if self.data_store is not None else None
         if (
             current is None
             or current.kind != "artifact"
@@ -144,12 +175,55 @@ class ScenarioCandidates(CandidateArtifacts):
             return None
         return self.access.registry.storage.read_settings(scenario).owner
 
+    def write_evaluation_call(
+        self,
+        data: DataStore,
+        owner: str,
+        generation: str,
+        item: NewItem,
+        scenario: str,
+        artifact_id: str | None,
+        evaluation_id: str,
+        call: EvaluationCall,
+    ) -> None:
+        """Persist ``item``, falling back to an ASCII-JSON payload if the call body cannot be linked or encoded."""
+        try:
+            data.create(owner, [item], generation=generation)
+        except UNENCODABLE_RECORD_ERRORS as exc:
+            fallback_payload = fallback_record_payload(
+                call.request or {},
+                call.response,
+                exc,
+                artifact_id=artifact_id,
+                include_response=False,
+            )
+            summary = call.summary
+            if summary.finish_reason is not None and (
+                "\0" in summary.finish_reason or not is_utf8_json(summary.finish_reason)
+            ):
+                summary = replace(summary, finish_reason=None)
+            fallback = evaluation_call_item(
+                scenario,
+                artifact_id,
+                evaluation_id,
+                replace(call, summary=summary, request=fallback_payload, response={}),
+            )
+            data.create(owner, [fallback], generation=generation)
+            logger.warning(
+                "stored fallback record %s for evaluation %s in %s: %s",
+                fallback.item_id,
+                evaluation_id,
+                scenario,
+                fallback_payload[FALLBACK_RECORD_KEY]["reason"],
+            )
+
     def add_evaluation_call(
         self, scenario: str, evaluation_id: str, artifact_id: str | None, call: EvaluationCall
     ) -> None:
         """Keep ``call`` of evaluation ``evaluation_id`` as a record item of the owner of ``scenario``, for the current
         generation of the scenario (``CandidateArtifacts``). ``ReefError`` without a data store;
-        ``ScenarioArchivedError`` when the scenario was archived meanwhile.
+        ``ScenarioArchivedError`` when the scenario was archived meanwhile. An unencodable or unlinkable request or
+        response body is stored as a fallback record.
 
         The create checks the generation under the data store's lock, so a generation that ``evaluation_data``
         remembered and that ended meanwhile refuses the call. Then the call is written once more, with the
@@ -157,13 +231,13 @@ class ScenarioCandidates(CandidateArtifacts):
         item = evaluation_call_item(scenario, artifact_id, evaluation_id, call)
         data, owner, generation = self.evaluation_data(scenario)
         try:
-            data.create(owner, [item], generation=generation)
+            self.write_evaluation_call(data, owner, generation, item, scenario, artifact_id, evaluation_id, call)
         except ScenarioArchivedError:
             with self.lock:
                 if self.evaluation_data_known.get(scenario) == (data, owner, generation):
                     self.evaluation_data_known.pop(scenario)
             data, owner, generation = self.evaluation_data(scenario)
-            data.create(owner, [item], generation=generation)
+            self.write_evaluation_call(data, owner, generation, item, scenario, artifact_id, evaluation_id, call)
 
     def add_evaluation_trajectory(self, scenario: str, evaluation_id: str, trajectory: EvaluationTrajectory) -> None:
         """Keep ``trajectory``, which a verifier of evaluation ``evaluation_id`` wrote, as a trajectory item of the

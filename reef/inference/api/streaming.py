@@ -8,9 +8,10 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from aiohttp import web
-from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, stream_events
+from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
+from reef.core.http.wire import decode_header_value
 from reef.inference.chat_streaming import (
     CHECKED_FRAME_BYTES,
     is_error_event,
@@ -19,6 +20,7 @@ from reef.inference.chat_streaming import (
     payload_failure,
     sse_frame,
     sse_payloads,
+    stored_stream_events,
 )
 from reef.inference.types import InferenceStream
 
@@ -132,12 +134,13 @@ def stream_record(
     error: str | None = None,
     aggregated_text: str | object | None = UNSET_AGGREGATED_TEXT,
 ) -> dict[str, Any]:
+    decoded_headers = {decode_header_value(name): decode_header_value(value) for name, value in stream.headers.items()}
     record_response = stream.record_response
     if record_response is not None:
         captured_response = dict(record_response)
         captured_response["stream_delivery"] = {
             "status": stream.status,
-            "headers": stream.headers,
+            "headers": decoded_headers,
             "complete": complete,
             **({"error": error} if error is not None else {}),
         }
@@ -145,7 +148,7 @@ def stream_record(
     response: dict[str, Any] = {
         "stream": True,
         "status": stream.status,
-        "headers": stream.headers,
+        "headers": decoded_headers,
         "complete": complete,
     }
     try:
@@ -232,7 +235,7 @@ def aggregate_sse_text(body: str) -> str | None:
     Completions, Responses and Anthropic shapes); None for tool-using turns or
     when no text is recognized."""
     text = StreamedText()
-    for event in stream_events([body.encode()]):
+    for event in stored_stream_events(body.encode()):
         text.add(event)
         if text.has_tool_use:
             return None
@@ -242,8 +245,9 @@ def aggregate_sse_text(body: str) -> str | None:
 class SSERelay:
     """Relays an engine's SSE frames to the client, holding back the terminal event.
 
-    Values: ``path`` is the route; ``response`` the client's stream; ``for_codex`` whether frames are rewritten for
-    a Codex client; ``chat_identity`` the chat-completion identity of the first frame that carries one; ``terminal``
+    Values: ``path`` is the route; ``response`` the client's stream; ``stream_rewrites`` the names of
+    the changes to its frames (``run.stream_rewrites`` of the adapter); ``chat_identity``
+    the chat-completion identity of the first frame that carries one; ``terminal``
     the held-back terminal frame, once it arrived. ``captured_stream`` is true when the handler keeps the response
     of the stream for the record (``InferenceStream.record_response``). It requires consuming and checking bytes
     after the terminal frame; an opaque proxy instead ends at the first terminal frame, regardless of chunk
@@ -265,10 +269,12 @@ class SSERelay:
     Purpose: the replica writes the record's receipt frames before the terminal event.
     """
 
-    def __init__(self, path: str, response: web.StreamResponse, *, for_codex: bool, captured_stream: bool) -> None:
+    def __init__(
+        self, path: str, response: web.StreamResponse, *, stream_rewrites: tuple[str, ...], captured_stream: bool
+    ) -> None:
         self.path = path
         self.response = response
-        self.for_codex = for_codex
+        self.stream_rewrites = stream_rewrites
         self.captured_stream = captured_stream
         self.decoder = SSEFrameDecoder()
         self.chat_identity: dict[str, Any] = {}
@@ -361,7 +367,7 @@ class SSERelay:
                 self.error = self.error or failure
                 if failure != INFERENCE_ABORT_ERROR:
                     self.stream_error = self.stream_error or failure
-            if self.for_codex:
+            if "openrouter_web_search" in self.stream_rewrites:
                 frame = frame_for_codex_from_payload(frame, payload)
             if is_terminal_sse_payload(self.path, data, payload):
                 self.terminal = frame

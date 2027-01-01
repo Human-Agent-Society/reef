@@ -42,6 +42,7 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.learning_rate import learning_rate_metrics, resolve_learning_rate_schedule_state
 from reef.train.local_jobs import LocalJobComponent
+from reef.train.objectives import group_attempts
 from reef.train.task_rollouts import (
     RolloutSettings,
     RolloutTokens,
@@ -87,9 +88,10 @@ class TinkerJobComponent(LocalJobComponent, ABC):
     samples, and reports the rollouts' metrics (``TaskJobRollouts.metrics``)
     in the job's metrics.
 
-    A sample that cannot render, or whose tokens after the first are more than
-    the model's context window (``TinkerClient.context_window``), does not
-    train; the job metric ``unrenderable_samples`` counts these samples.
+    A sample that cannot render, or whose tokens after the first (or any sibling
+    segment of its attempt) are more than the model's context window
+    (``TinkerClient.context_window``), does not train; the job metric
+    ``unrenderable_samples`` counts these samples.
 
     With a ``score_centering``, a policy-gradient job trains as score-centered
     ``cispo`` (``prepare_tinker_job``), and a task job's rollouts record the
@@ -344,10 +346,12 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         sampler = self.clients.sampler(model)
         if sampler is None:
             raise RuntimeError("this Tinker component has no sampler, so it cannot roll tasks out")
-        prompt = sampler.render([{"role": "user", "content": "Hi"}], template_kwargs={})
+        prompt: list[int] | None = None
         deadline = time.monotonic() + SAMPLER_WARM_TIMEOUT_S
         while True:
             try:
+                if prompt is None:
+                    prompt = sampler.render([{"role": "user", "content": "Hi"}], template_kwargs={})
                 sampler.sample(sampler_path, prompt, {"max_tokens": 1}, topk_logprobs=0)
                 return
             except TimeoutError:
@@ -375,10 +379,16 @@ class TinkerJobComponent(LocalJobComponent, ABC):
             data, unrenderable = rendered_job_data(data, client.chat_template(self._config.chat_template_kwargs or {}))
             left_out += len(unrenderable)
         # Tinker refuses a whole optimizer step for one row whose targets, every token but the first, are longer than
-        # the model's context window, so such a sample is left out as one that cannot render.
+        # the model's context window, so such a sample and any sibling segments of its attempt are left out as ones
+        # that cannot render.
         window = client.context_window()
         if window is not None:
-            fitting = tuple(sample for sample in trajectories(data) if len(sample.training["tokens"]) - 1 <= window)
+            fitting = tuple(
+                sample
+                for attempt in group_attempts(trajectories(data))
+                if all(len(segment.training["tokens"]) - 1 <= window for segment in attempt)
+                for sample in attempt
+            )
             left_out += len(data.samples) - len(fitting)
             data = JobData(data.data_id, fitting, request=data.request)
         if left_out:

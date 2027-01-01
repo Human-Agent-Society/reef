@@ -344,3 +344,43 @@ def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_roo
 def test_the_deployment_rejects_an_invalid_task_file_backend(backend):
     with pytest.raises(ValueError, match="task-file-backend"):
         ServiceSettings(task_file_backend=backend)
+
+
+def test_task_file_removal_retries_a_failed_read_only_tree_cleanup(tmp_path, monkeypatch):
+    source = tmp_path / "task"
+    source.mkdir()
+    (source / "instruction").write_text("instructions")
+    files = LocalTaskFileStore(tmp_path / "files")
+    digest = files.write("data/acme", source)
+    files.path("data/acme", digest).chmod(0o500)
+
+    def failed(tree):
+        raise OSError("removal interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(local_tasks, "remove_task_tree", failed)
+        assert files.reclaim_unused(lambda candidates: set(), now=100, ttl=0) == 0
+    assert list((files.directory / ".trash").iterdir())
+    # A retry of the same publication cannot see a partially removed directory.
+    assert files.write("data/acme", source) == digest
+    assert files.reclaim_unused(lambda candidates: candidates, now=101, ttl=0) == 0
+    assert list((files.directory / ".trash").iterdir()) == []
+    assert files.path("data/acme", digest).joinpath("instruction").read_text() == "instructions"
+
+
+def test_disappearing_digests_do_not_interrupt_reclamation(tmp_path, monkeypatch):
+    source = tmp_path / "task"
+    source.mkdir()
+    files = LocalTaskFileStore(tmp_path / "files")
+    digest = files.write("data/acme", source)
+    other = files.write("data/other", source)
+    gone = files.partition_directory("data/acme") / digest
+    original = Path.lstat
+
+    def missing(path):
+        if path == gone:
+            raise FileNotFoundError("removed during listing")
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", missing)
+    assert files.digests() == (("data/other", other),)

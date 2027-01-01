@@ -34,7 +34,7 @@ from reef.storage.sql.setup import postgres_url, validate_postgres_schema
 class ServerSection:
     """HTTP bind, authentication, routing, recipe run, and scenario-limit fields of ``ServiceSettings``.
 
-    Values: matches the 15 ``reef.*`` fields of ``ServiceSettings`` plus
+    Values: matches the 16 ``reef.*`` fields of ``ServiceSettings`` plus
     ``routing_deployment``. ``routing_manifest`` is None or a non-empty path.
     ``scenario_idle_unload_s`` is None or positive. ``max_loaded_scenarios`` and
     ``max_scenarios`` satisfy ``ScenarioLimits`` and cannot be set together with
@@ -49,6 +49,7 @@ class ServerSection:
     allow_unauthenticated: bool = False
     served_url: str | None = None
     console_origins: tuple[str, ...] = ()
+    allowed_hosts: tuple[str, ...] = ()
     routing_manifest: str | None = None
     routing_deployment: RoutingDeploymentSettings = field(default_factory=RoutingDeploymentSettings)
     recipe_sources: str | Mapping[str, Any] | None = None
@@ -101,8 +102,8 @@ class InferenceSection:
 
     Values: matches the 23 ``inference.*`` fields of ``ServiceSettings`` plus
     ``inference_runtime``. ``inference_connection_limit`` is None or a positive
-    integer (not bool). ``inference_max_loaded_adapters`` is a positive integer
-    (not bool). ``inference_prefix_sharing`` is None or bool. ``inference_serving``
+    integer (not bool). ``inference_max_loaded_adapters`` is None or a positive
+    integer (not bool). ``inference_prefix_sharing`` is None or bool. ``inference_serving``
     is None or a non-empty string. ``inference_serving_config`` is a mapping.
     Purpose: ``ServiceSettings.inference`` constructs and validates this view, and
     ``ServiceSettings.from_sections`` reads it.
@@ -117,7 +118,7 @@ class InferenceSection:
     inference_remote: Mapping[str, Any] = field(default_factory=dict)
     inference_serving: str | None = None
     inference_serving_config: Mapping[str, Any] = field(default_factory=dict)
-    inference_max_loaded_adapters: int = 1
+    inference_max_loaded_adapters: int | None = None
     inference_prefix_sharing: bool | None = None
     upstream_url: str | None = None
     upstream_api_key: str | None = None
@@ -140,7 +141,7 @@ class InferenceSection:
         ):
             raise ValueError("inference.connection-limit must be a positive integer")
         adapters = self.inference_max_loaded_adapters
-        if isinstance(adapters, bool) or not isinstance(adapters, int) or adapters <= 0:
+        if adapters is not None and (isinstance(adapters, bool) or not isinstance(adapters, int) or adapters <= 0):
             raise ValueError("inference.max-loaded-adapters must be a positive int")
         if self.inference_prefix_sharing is not None and not isinstance(self.inference_prefix_sharing, bool):
             raise ValueError("inference.prefix-sharing must be true or false")

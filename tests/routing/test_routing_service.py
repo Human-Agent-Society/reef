@@ -544,6 +544,43 @@ def test_a_routed_stream_records_an_explicit_abort_apart_from_its_delivery(
 
 
 @pytest.mark.unit
+def test_a_routed_stream_reads_a_frame_whose_data_is_one_json_value_as_no_event(tmp_path: Path) -> None:
+    """A line of a frame's data is no event of its own, also when the whole data is one JSON value that Python
+    cannot read: an abort chunk inside it does not make the attempt abort."""
+    abort = json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "abort"}]})
+    provider_body = ('data: {"n": ' + "1" * 4301 + ', "inner": [\ndata: ' + abort + "\ndata: ]}\n\n").encode()
+
+    async def run() -> None:
+        async def upstream(request: web.Request) -> web.Response:
+            return web.Response(body=provider_body, content_type="text/event-stream")
+
+        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
+            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
+            dispatcher = routing_dispatcher(tmp_path)
+            try:
+                async with running_router(adapter.snapshot) as router:
+                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
+                    async with TestClient(TestServer(app)) as client:
+                        response = await client.post(
+                            "/v1/chat/completions",
+                            headers=routing_headers(),
+                            json={"model": "auto", "messages": [{"role": "user", "content": "x"}], "stream": True},
+                        )
+                        assert response.status == 200
+                        assert provider_body.startswith(await read_cut_stream(response))
+                        [record] = dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
+                        routing = record.payload["metadata"]["routing"]
+                        assert (routing["execution_outcome"], routing["delivery_outcome"]) == (
+                            "unknown",
+                            "incomplete",
+                        )
+            finally:
+                dispatcher.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("streaming", [False, True])
 def test_routed_provider_logprobs_reach_the_client_and_the_record_unchanged(tmp_path: Path, streaming: bool) -> None:
     """A routed external target is no Reef artifact: Reef sends it no artifact identity or model pin, and it keeps
@@ -559,7 +596,7 @@ def test_routed_provider_logprobs_reach_the_client_and_the_record_unchanged(tmp_
     }
     choice = {"index": 0, "logprobs": logprobs, "finish_reason": "stop"}
     answer = {"choices": [{**choice, "message": {"role": "assistant", "content": "yes"}}]}
-    frame = f'data: {json.dumps({"choices": [{**choice, "delta": {"content": "yes"}}]})}\n\n'.encode()
+    frame = f"data: {json.dumps({'choices': [{**choice, 'delta': {'content': 'yes'}}]})}\n\n".encode()
     payload = {
         "model": "auto",
         "messages": [{"role": "user", "content": "x"}],
@@ -1034,6 +1071,70 @@ def test_routed_stream_aborted_records_abort_error_and_writes_terminal(
                         delivery = record.payload["response"]["stream_delivery"]
                         assert delivery["complete"] is False
                         assert delivery["error"] == INFERENCE_ABORT_ERROR
+            finally:
+                dispatcher.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_routed_unencodable_response_and_bad_references_return_answer_with_fallback_record(
+    tmp_path: Path, stream: bool
+) -> None:
+    async def run() -> None:
+        async def upstream(request: web.Request) -> web.StreamResponse:
+            if not (await request.json()).get("stream"):
+                body = {
+                    "id": "r1",
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok\ud83d"}}],
+                }
+                return web.Response(text=json.dumps(body), content_type="application/json")
+            chunk = {
+                "id": "r1",
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {"content": "ok\ud83d"}, "finish_reason": "stop"}],
+            }
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+            return response
+
+        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
+            url = str(provider.make_url("")).rstrip("/")
+            adapter = routing_adapter(tmp_path, url)
+            dispatcher = routing_dispatcher(tmp_path)
+            try:
+                async with running_router(adapter.snapshot) as router:
+                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
+                    async with TestClient(TestServer(app)) as client:
+                        response = await client.post(
+                            "/v1/chat/completions",
+                            headers=routing_headers(),
+                            json={
+                                "model": "auto",
+                                "messages": [{"role": "user", "content": "x"}],
+                                "references": "bad",
+                                "stream": stream,
+                            },
+                        )
+                        body = await response.read()
+                        assert response.status == 200, body
+                        if stream:
+                            assert b"data: [DONE]" in body and b"agent_record_id" in body
+                        else:
+                            assert response.headers.get("x-reef-agent-record-id")
+                            assert json.loads(body)["choices"][0]["message"]["content"] == "ok\ud83d"
+                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
+                        assert scenario is not None
+                        [record] = scenario.records.replay("coding")
+                        assert record.references == ()
+                        assert record.payload["raw_record"]["encoding"] == "ascii_json"
+                        assert "response" not in json.loads(record.payload["raw_record"]["request_json"])
+                        assert r"\ud83d" in record.payload["raw_record"]["response_json"]
+                        assert record.payload["response"] == {}
+                        assert "routing" in record.payload["metadata"]
             finally:
                 dispatcher.close()
 

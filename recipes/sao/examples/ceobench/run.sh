@@ -13,7 +13,8 @@ REEF_ROOT="$(cd ../../../.. && pwd)"
 REEF_IMAGE="${REEF_IMAGE:-reef}"
 MODEL_DIR="${MODEL_DIR:-$HOME/models}"
 RUN_DIR="${RUN_DIR:-$PWD/work}"
-HOST_IP="$(hostname -I | awk '{print $1}')"
+HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+[ -n "$HOST_IP" ] || HOST_IP="$(ipconfig getifaddr en0 2>/dev/null || echo 127.0.0.1)"
 export REEF_SERVICE_URL="${REEF_SERVICE_URL:-http://${HOST_IP}:28900}"
 export REEF_SCENARIO="${REEF_SCENARIO:-ceobench-sao}"
 # The longest turn the trainer takes (serve.yaml explains the budget): turns
@@ -67,7 +68,7 @@ docker image inspect "$REEF_IMAGE" >/dev/null 2>&1 \
 (umask 077 && mkdir -p -m 700 -- "$RUN_DIR")
 RUN_DIR="$(cd "$RUN_DIR" && pwd)"  # the stack mounts it at this same path
 [ -O "$RUN_DIR" ] || { echo "run.sh: RUN_DIR must be owned by the launcher user" >&2; exit 1; }
-chmod 700 -- "$RUN_DIR"
+chmod -- 700 "$RUN_DIR"
 
 token_file="$RUN_DIR/token"
 if [[ -e "$token_file" || -L "$token_file" ]]; then
@@ -75,7 +76,7 @@ if [[ -e "$token_file" || -L "$token_file" ]]; then
         echo "run.sh: token must be a regular file owned by the launcher user" >&2
         exit 1
     fi
-    chmod 600 -- "$token_file"
+    chmod -- 600 "$token_file"
 else
     (
         umask 077
@@ -83,7 +84,7 @@ else
         trap 'rm -f -- "$tmp_token"' EXIT
         openssl rand -hex 16 > "$tmp_token"
         # Publish the complete token without replacing an existing one.
-        ln -T -- "$tmp_token" "$token_file"
+        link "$tmp_token" "$token_file"
     )
 fi
 REEF_TOKEN="$(cat -- "$token_file")"

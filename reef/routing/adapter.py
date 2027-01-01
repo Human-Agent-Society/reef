@@ -10,7 +10,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
 
-from reef.core.http.wire import SCENARIO_HEADER
+from reef.core.http.wire import SCENARIO_HEADER, decode_header_value
 from reef.inference.http import HttpInferenceHandler, ProviderRequestHeaders
 from reef.routing.manifest import (
     DEFAULT_RULE,
@@ -307,7 +307,7 @@ class RoutingAdapter:
                 raise RoutingRequestError(f"{name} is not accepted from clients", code="reserved_header")
         if values.get("x-reef-artifact-id", [""])[0].strip():
             raise RoutingRequestError("routed external targets do not accept x-reef-artifact-id", code="release_pin")
-        name = values.get(SCENARIO_HEADER, [""])[0]
+        name = decode_header_value(values.get(SCENARIO_HEADER, [""])[0])
         if not name:
             raise RoutingRequestError("routing requires x-reef-scenario", code="missing_scenario")
         scenario = self.snapshot.scenarios.get(name)

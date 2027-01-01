@@ -50,6 +50,7 @@ SLIME_JOB_OPTIONS = frozenset(
         "lr-warmup-fraction",
         "lr-warmup-init",
         "override-opt-param-scheduler",
+        "use-checkpoint-opt-param-scheduler",
         "adam-beta1",
         "adam-beta2",
         "adam-eps",
@@ -127,8 +128,13 @@ class SlimeJobParameters:
     load_optimizer_state: bool | None = None
     algorithm_options: Mapping[str, object] = field(default_factory=dict)
     options: Mapping[str, object] = field(default_factory=dict)
+    resume_step: int = 0
 
     def __post_init__(self) -> None:
+        if type(self.resume_step) is not int or self.resume_step < 0:
+            raise ValueError("resume_step must be a nonnegative integer")
+        if self.resume_step and self.harbor is not None:
+            raise ValueError("resume_step cannot restore task rollout state")
         if not isinstance(self.options, Mapping) or not all(
             isinstance(value, str | int | float | bool) for value in self.options.values()
         ):
@@ -173,6 +179,7 @@ class SlimeJobParameters:
             parameters.get("load_optimizer_state"),
             parameters.get("algorithm_options", {}),
             parameters.get("options", {}),
+            parameters.get("resume_step", 0),
         )
 
 
@@ -250,4 +257,10 @@ def slime_parameters_schema(kind: SampleKind) -> dict[str, Any]:
         properties["harbor"] = HARBOR_SCHEMA
     else:
         properties["dataset"] = DATASET_SCHEMA
+        properties["resume_step"] = {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0,
+            "description": "Completed trajectory batches or dataset rollouts in the original input plan. This does not restore optimizer or scheduler state.",
+        }
     return job_parameters_schema(properties, required=["objective", "harbor"] if kind == "task" else ["objective"])

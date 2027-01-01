@@ -143,8 +143,11 @@ class TestStudentSession:
 
         assert reply_dictates_solution("it's 15 - 6 = 9", "9")
         assert reply_dictates_solution("the total is 9", "9")
+        assert reply_dictates_solution("just write 9.", "9")
+        assert reply_dictates_solution("it costs $9.00 in all", "9")
         assert not reply_dictates_solution("that's too AI-looking, fix the style", "9")
         assert not reply_dictates_solution("great, now save it to the file", "9")
+        assert not reply_dictates_solution("step 9.5 is wrong", "9")
 
     def test_turn_cap_forces_done(self, student_server):
         session = student_server.StudentSession(dict(PROBLEM), max_turns=2)
@@ -154,7 +157,12 @@ class TestStudentSession:
 
     def test_answer_present_matches_whole_numbers_only(self, student_server):
         assert student_server.answer_present("the answer is 1,234 total", "1234")
+        assert student_server.answer_present("so the answer is 36.", "36")
+        assert student_server.answer_present("so it costs $36.", "36")
+        assert student_server.answer_present("so it costs $36.00 in all", "36")
         assert not student_server.answer_present("results: 91 and 9.5", "9")
+        assert not student_server.answer_present("so the answer is 36.05", "36")
+        assert not student_server.answer_present("so the answer is 3.36", "36")
         assert student_server.answer_present("gives 9 apples", "9")
 
     def test_http_surface(self, student_server):

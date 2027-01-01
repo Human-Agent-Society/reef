@@ -7,6 +7,7 @@ import contextlib
 import math
 import shlex
 import shutil
+import time
 from collections.abc import Coroutine, Mapping, Sequence
 from pathlib import Path
 from threading import Event, Lock
@@ -18,6 +19,7 @@ from harbor.models.trial.paths import TrialPaths
 
 from reef.core.cancellation import wait_ended
 from reef.execution.lifecycle import Execution, validate_wait_timeout
+from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope, ProcessScopeClosedError
 from reef.execution.sandbox.process import (
     PROCESS_OWNER,
     ProcessOutcome,
@@ -246,6 +248,26 @@ class ExecutorEnvironment(BaseEnvironment):
         await asyncio.to_thread(copy_path, source, target, directory=True)
 
 
+class ProgramProcessScope(ProcessScope):
+    """A child process scope that forwards stop requests to one :class:`ProgramExecution`."""
+
+    def __init__(self, program: ProgramExecution) -> None:
+        super().__init__()
+        self.program = program
+
+    def request_stop(self, *, grace_seconds: float | None = None) -> None:
+        super().request_stop(grace_seconds=grace_seconds)
+        self.program.request_stop()
+
+    def wait_closed(self, timeout_seconds: float | None = None) -> bool:
+        validate_wait_timeout(timeout_seconds)
+        deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
+        if not super().wait_closed(timeout_seconds):
+            return False
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        return self.program.wait_closed(remaining)
+
+
 class ProgramExecution(Execution):
     """One program run with its own environment lifecycle and concrete ProcessOutcome.
 
@@ -310,6 +332,15 @@ class ProgramExecution(Execution):
         with self.gate:
             if self.started or self.stopped:
                 raise ProgramLaunchError("the program execution was already started or stopped")
+        parent = CURRENT_PROCESS_SCOPE.get()
+        if parent is not None:
+            try:
+                parent.attach(ProgramProcessScope(self))
+            except ProcessScopeClosedError as exc:
+                raise ProgramLaunchError("the execution environment was stopped") from exc
+        with self.gate:
+            if self.started or self.stopped:
+                raise ProgramLaunchError("the program execution was already started or stopped")
             self.started = True
             self.loop = asyncio.get_running_loop()
             self.task = asyncio.current_task()
@@ -359,7 +390,13 @@ def execute(
         readonly_paths=readonly_paths,
     )
 
-    return ProgramExecution(environment, argv).run()
+    try:
+        return ProgramExecution(environment, argv).run()
+    except asyncio.CancelledError as exc:
+        scope = CURRENT_PROCESS_SCOPE.get()
+        if scope is not None and scope.closed:
+            raise ProgramLaunchError("the execution environment was stopped") from exc
+        raise
 
 
 def download_directory(executor: ProgramExecutor, root: Path, relative: str) -> None:

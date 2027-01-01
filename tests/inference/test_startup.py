@@ -54,6 +54,7 @@ from reef.core.work.inference import (
     ScheduledStop,
 )
 from reef.core.work.queue import NewWork
+from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.startup_status import RegisteredScenarios
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_clients import DeploymentEngineClients
@@ -64,7 +65,7 @@ from reef.inference.lifecycle import RuntimeLifecycle
 from reef.inference.null import NullInferenceRuntime
 from reef.inference.serving import FullWeightServingRuntime, OpenedEngines
 from reef.inference.startup import StartupFailedError, StartupStoppedError, redeploying, report_startup, stopping
-from reef.inference.types import InferenceOwnerLostError, RuntimeContractError
+from reef.inference.types import InferenceOwnerLostError, InferenceStream, RuntimeContractError
 from reef.protocol.base import MessageError
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.store import open_coordination
@@ -643,7 +644,7 @@ def test_a_new_owner_offers_its_runtime_only_the_routes_at_its_url(startup, tmp_
     assert at_activation == [{"active": own} if adopts else {}]
     assert foreign in {stop.served for stop in routes.due_stops(float("inf"))}
     items = control.coordination.work_queue.items(SERVING_QUEUE, scenario="math", kind=SERVING_KIND)
-    assert [item.metadata for item in items].count({"recovery": True}) == 1
+    assert sum(item.metadata.get("recovery") is True for item in items) == 1
 
 
 @pytest.mark.unit
@@ -1559,6 +1560,275 @@ def stop_all_serving(control, worker, runtime):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("tracked,enabled", [(True, True), (False, False), (True, False), (False, True)])
+def test_only_an_idle_tracked_endpoint_stops_before_its_deadline(startup, monkeypatch, tracked, enabled):
+    control, worker, runtime, _ = startup
+    runtime.handler.tracks_requests = tracked
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: enabled)
+    _, served = stop_all_serving(control, worker, runtime)
+    routes = control.coordination.served_models
+    [pending] = routes.due_stops(float("inf"))
+    assert pending.stop_after > worker.queue.current_time()
+    early = tracked and enabled
+    assert worker.run_once() is early
+    assert runtime.stops == ([served] if early else [])
+    assert routes.due_stops(float("inf")) == (() if early else (pending,))
+
+
+@pytest.mark.unit
+def test_a_queued_early_stop_rechecks_the_owners_policy(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    runtime.handler.tracks_requests = True
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
+    _, served = stop_all_serving(control, worker, runtime)
+    routes = control.coordination.served_models
+    now = worker.queue.current_time()
+    stop = ScheduledStop(served, now + 2)
+    routes.schedule_stop(stop, control_lease_number=control.lifecycle.publisher.lease_number)
+    monkeypatch.setattr(worker.queue.database, "current_time", lambda: now)
+    with monkeypatch.context() as no_take:
+        no_take.setattr(worker.queue, "take", lambda *args, **kwargs: None)
+        assert not worker.run_once()
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: False)
+    assert worker.run_once() and not runtime.stops
+    assert routes.due_stops(float("inf")) == (stop,)
+    assert not worker.run_once()
+    monkeypatch.setattr(worker.queue.database, "current_time", lambda: stop.stop_after)
+    assert worker.run_once() and runtime.stops == [served]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "attempts,crosses_deadline", [(3, False), (1, True)], ids=["before-deadline", "across-deadline"]
+)
+def test_failed_early_stops_leave_the_deadline_stop_its_attempts(startup, monkeypatch, attempts, crosses_deadline):
+    control, worker, runtime, _ = startup
+    runtime.handler.tracks_requests = True
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
+    monkeypatch.setitem(worker.queue.max_attempts, SERVING_QUEUE, attempts)
+    monkeypatch.setattr(worker, "first_deferral_seconds", 1.0)
+    _, served = stop_all_serving(control, worker, runtime)
+    routes = control.coordination.served_models
+    now = worker.queue.current_time()
+    stop = ScheduledStop(served, now + 4)
+    routes.schedule_stop(stop, control_lease_number=control.lifecycle.publisher.lease_number)
+    monkeypatch.setattr(worker.queue.database, "current_time", lambda: now)
+
+    def unavailable(served):
+        nonlocal now
+        if crosses_deadline:
+            now = stop.stop_after  # The first attempt fails just as the deadline arrives.
+        raise RuntimeError("the engine is unavailable")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(runtime, "stop_serving", unavailable)
+        # With three attempts, backoff puts the early calls at seconds 0, 1 and 3.
+        for _ in range(attempts):
+            assert now < stop.stop_after and worker.run_once()
+            [item] = worker.queue.items(SERVING_QUEUE, kind=STOP_SERVING_KIND)
+            assert item.state == "queued"
+            now = item.available_at
+        assert now == stop.stop_after
+        for _ in range(attempts - 1):
+            assert worker.run_once()
+    # Recover only on the last allowed attempt at the deadline.
+    assert worker.run_once() and runtime.stops == [served]
+    assert not worker.run_once() and routes.due_stops(float("inf")) == ()
+    [item] = worker.queue.items(SERVING_QUEUE, kind=STOP_SERVING_KIND)
+    assert item.state == "finished" and item.attempt_count == 2 * attempts
+
+
+@pytest.mark.unit
+def test_an_early_stop_first_taken_at_the_deadline_has_one_retry_budget(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    runtime.handler.tracks_requests = True
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
+    _, served = stop_all_serving(control, worker, runtime)
+    routes = control.coordination.served_models
+    now = worker.queue.current_time()
+    monkeypatch.setattr(worker.queue.database, "current_time", lambda: now)
+    stop = ScheduledStop(served, now + 2)
+    routes.schedule_stop(stop, control_lease_number=control.lifecycle.publisher.lease_number)
+    with monkeypatch.context() as no_take:
+        no_take.setattr(worker.queue, "take", lambda *args, **kwargs: None)
+        assert not worker.run_once()
+
+    def unavailable(served):
+        raise RuntimeError("the engine is unavailable")
+
+    monkeypatch.setattr(runtime, "stop_serving", unavailable)
+    now = stop.stop_after
+    for _ in range(3):
+        assert worker.run_once()
+    assert not worker.run_once()
+    [item] = worker.queue.items(SERVING_QUEUE, kind=STOP_SERVING_KIND)
+    assert item.state == "failed" and item.attempt_count == 3
+
+
+@pytest.mark.unit
+def test_a_round_selects_stops_of_many_endpoints_without_a_lookup_for_each(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    routes = control.coordination.served_models
+    runtime.handler.tracks_requests = True
+    monkeypatch.setattr(runtime, "handler_for", lambda url: None if url == "http://unknown" else runtime.handler)
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: url != "http://disabled")
+    now = worker.queue.current_time()
+    for name, url, stop_after in (
+        ("due", "http://disabled", now - 1),
+        ("idle", "http://one", now + 3600),
+        ("other-idle", "http://two", now + 3600),
+        ("disabled", "http://disabled", now + 3600),
+        ("unknown", "http://unknown", now + 3600),
+    ):
+        stop = ScheduledStop(ServedArtifact(name, url, name), stop_after)
+        routes.schedule_stop(stop, control_lease_number=control.lifecycle.publisher.lease_number)
+    queued = []
+    monkeypatch.setattr(worker.queue, "append_many", queued.extend)
+    monkeypatch.setattr(routes, "has_requests", lambda served: pytest.fail("looked up one endpoint"))
+    assert not worker.run_once()
+    selected = {work.payload["served"]["artifact_id"]: work.serial_key for work in queued}
+    assert selected == {"due": SERVING_QUEUE, "idle": None, "other-idle": None}
+
+
+@pytest.mark.unit
+def test_a_call_that_begins_after_the_early_selection_defers_the_stop(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    runtime.handler.tracks_requests = True
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
+    _, served = stop_all_serving(control, worker, runtime)
+    routes = control.coordination.served_models
+    [stop] = routes.due_stops(float("inf"))
+    now = worker.queue.current_time()
+    monkeypatch.setattr(worker.queue.database, "current_time", lambda: now)
+    append_many = worker.queue.append_many
+    key, lease_number = ScenarioModel("math"), control.lifecycle.publisher.lease_number
+    calls = []
+
+    def append_and_begin_call(works):
+        appended = append_many(works)
+        routes.write(key, served, control_lease_number=lease_number)
+        calls.append(routes.begin_request("math", served))
+        routes.delete(key, control_lease_number=lease_number)
+        return appended
+
+    monkeypatch.setattr(worker.queue, "append_many", append_and_begin_call)
+    assert worker.run_once() and not runtime.stops
+    # Neither a route nor a new schedule protects the endpoint: only the new call does.
+    assert not routes.is_referenced(served) and routes.due_stops(float("inf")) == (stop,)
+    [call] = calls
+    assert call is not None
+    routes.end_request(call)
+    later = now + worker.first_deferral_seconds
+    assert later < stop.stop_after
+    monkeypatch.setattr(worker.queue.database, "current_time", lambda: later)
+    assert worker.run_once() and runtime.stops == [served]
+    assert routes.due_stops(float("inf")) == () and len(calls) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fails", [True, False])
+def test_tracking_covers_a_call_until_its_answer_or_failure(startup, monkeypatch, fails):
+    control, worker, runtime, app = startup
+    runtime.handler.tracks_requests = True
+    monkeypatch.setattr(Answer, "tracks_requests", True)
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
+    routes = control.coordination.served_models
+    control.lifecycle.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    served = routes.read(ScenarioModel("math"))
+    original = Answer.inference
+
+    async def answer(self, artifact, path, payload):
+        assert routes.has_requests(served)
+        control.serving.set_served("math", {})
+        assert not worker.run_once() and not runtime.stops
+        if fails:
+            raise TimeoutError
+        return await original(self, artifact, path, payload)
+
+    monkeypatch.setattr(Answer, "inference", answer)
+
+    async def run():
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/v1/chat/completions", headers={"x-reef-scenario": "math"}, json=CHAT)
+            assert response.status == (504 if fails else 200)
+
+    asyncio.run(run())
+    assert not routes.has_requests(served)
+    assert worker.run_once() and runtime.stops == [served]
+
+
+@pytest.mark.unit
+def test_withdrawal_waits_for_the_last_stream_across_replicas(startup, monkeypatch):
+    control, worker, runtime, app = startup
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
+    runtime.handler.tracks_requests = True
+    monkeypatch.setattr(Answer, "tracks_requests", True)
+    routes = control.coordination.served_models
+    control.lifecycle.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    served = routes.read(ScenarioModel("math"))
+
+    async def run():
+        closing, finish = asyncio.Event(), asyncio.Event()
+
+        async def stream(self, artifact, path, payload):
+            async def chunks():
+                yield b'data: {"choices":[{"index":0,"delta":{"content":"yes"},"finish_reason":"stop"}]}\n\n'
+                yield b"data: [DONE]\n\n"
+
+            async def close():
+                closing.set()
+                await finish.wait()
+
+            return InferenceStream(
+                status=200, headers={"Content-Type": "text/event-stream"}, chunks=chunks(), close=close
+            )
+
+        monkeypatch.setattr(Answer, "inference_stream", stream)
+        async with TestClient(TestServer(app)) as client, asyncio.timeout(15):
+            other = routes.begin_request("math", served)
+            request = asyncio.ensure_future(
+                client.post("/v1/chat/completions", headers={"x-reef-scenario": "math"}, json={**CHAT, "stream": True})
+            )
+            await closing.wait()
+            control.serving.set_served("math", {})
+            assert routes.begin_request("math", served) is None
+            routes.end_request(other)
+            assert routes.has_requests(served)
+            assert not worker.run_once() and not runtime.stops
+            finish.set()
+            response = await request
+            assert response.status == 200
+            await response.read()
+        assert not routes.has_requests(served)
+
+    asyncio.run(run())
+    assert worker.run_once() and runtime.stops == [served]
+
+
+@pytest.mark.unit
+def test_lost_replica_registration_expires_at_the_existing_stop_deadline(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    monkeypatch.setattr(runtime, "retire_when_idle", lambda url: True)
+    runtime.handler.tracks_requests = True
+    control.lifecycle.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    routes = control.coordination.served_models
+    served = routes.read(ScenarioModel("math"))
+    assert routes.begin_request("math", served)
+    control.serving.set_served("math", {})
+    assert not worker.run_once()
+    [stop] = routes.due_stops(float("inf"))
+    monkeypatch.setattr(worker.queue, "current_time", lambda: stop.stop_after)
+    assert worker.run_once() and runtime.stops == [served]
+    assert not routes.has_requests(served)
+
+
+@pytest.mark.unit
 def test_a_redeploy_of_a_scenario_that_serves_nothing_starts_no_engine(startup):
     control, worker, runtime, _ = startup
     stop_all_serving(control, worker, runtime)
@@ -1792,3 +2062,338 @@ def test_standby_serving_worker_throttles_requeue_expired_and_skips_existing_due
         assert requeues == 1
     finally:
         standby.stop()
+
+
+@pytest.mark.unit
+def test_serving_worker_withdraws_dropped_scenario_keeps_healthy_peer_and_acknowledges(tmp_path, monkeypatch):
+    class PerScenarioDroppingRuntime(PausedRuntime):
+        """A shared adapter runtime whose recovery can drop individual scenarios."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.release.set()
+            self.loads: dict[str, tuple[str, str]] = {}
+            self.dropped: dict[str, int] = {}
+            self.drop_sequence = 0
+            self.fail_scenarios: set[str] = set()
+            self.acknowledged: list[dict[str, int]] = []
+            self.activation_calls: list[str] = []
+
+        @property
+        def per_scenario_adapters(self) -> bool:
+            return True
+
+        @property
+        def shared_by_training_scenarios(self) -> bool:
+            return True
+
+        def activate_checkpoint(self, artifact, *, scenario=None):
+            assert scenario is not None
+            self.activation_calls.append(scenario)
+            if scenario in self.fail_scenarios:
+                raise ValueError(f"scenario {scenario} adapter files missing")
+            version = f"{scenario}-v{len(self.activation_calls)}"
+            self.loads[scenario] = (artifact.artifact_id, version)
+            self.dropped.pop(scenario, None)
+            return version
+
+        def serving_adapter_runtime_load_id(self, scenario: str) -> str | None:
+            bound = self.loads.get(scenario)
+            return None if bound is None else bound[1]
+
+        def served_artifact(self, artifact_id: str, scenario: str) -> ServedArtifact | None:
+            bound = self.loads.get(scenario)
+            if bound is None or bound[0] != artifact_id:
+                return None
+            return ServedArtifact(artifact_id, self.base_url, f"{scenario}:{bound[1]}")
+
+        def drop_scenario(self, scenario: str) -> int:
+            self.loads.pop(scenario, None)
+            self.drop_sequence += 1
+            self.dropped[scenario] = self.drop_sequence
+            return self.drop_sequence
+
+        def dropped_scenarios(self) -> dict[str, int]:
+            return dict(self.dropped)
+
+        def acknowledge_dropped_scenarios(self, acknowledged) -> None:
+            self.acknowledged.append(dict(acknowledged))
+            for scenario, generation in acknowledged.items():
+                if self.dropped.get(scenario) == generation:
+                    self.dropped.pop(scenario, None)
+
+    runtime = PerScenarioDroppingRuntime()
+    live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
+    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    coordination = memory_coordination()
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    control = assemble_dispatcher(
+        backends,
+        live=live,
+        scenario_storage=storage,
+        coordination=coordination,
+        components=frozenset({"control"}),
+        local_artifact_dir=tmp_path / "control",
+    ).start()
+    worker = ServingWorker(
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+    )
+    try:
+        control.lifecycle.create_scenario("alpha")
+        control.lifecycle.create_scenario("beta")
+        while worker.run_once():
+            pass
+        routes = coordination.served_models
+        requests = coordination.serving_requests
+        alpha_routes = dict(routes.read_scenario("alpha"))
+        beta_routes = dict(routes.read_scenario("beta"))
+        alpha_route = alpha_routes["active"]
+        beta_route = beta_routes["active"]
+        assert worker.activated == {"alpha": alpha_route.artifact_id, "beta": beta_route.artifact_id}
+
+        # Recovery drops alpha while beta remains resident; alpha stays broken on subsequent activation.
+        drop_gen = runtime.drop_scenario("alpha")
+        runtime.fail_scenarios.add("alpha")
+        runtime.activation_calls.clear()
+
+        recover_calls = 0
+        original_recover = worker.requests.recover_completed
+
+        def flaky_recover(*args, **kwargs):
+            nonlocal recover_calls
+            recover_calls += 1
+            if recover_calls == 1:
+                raise OSError("coordination temporarily unavailable")
+            return original_recover(*args, **kwargs)
+
+        monkeypatch.setattr(worker.requests, "recover_completed", flaky_recover)
+        with pytest.raises(OSError, match="temporarily unavailable"):
+            worker.run_once()
+        # Drop is not acknowledged until recover_completed succeeds.
+        assert runtime.acknowledged == []
+        assert runtime.dropped_scenarios() == {"alpha": drop_gen}
+        assert routes.read_scenario("alpha") == alpha_routes
+
+        # Next run_once retries recover_completed, withdraws alpha, keeps beta live, clears alpha's cached
+        # activation, acknowledges the drop, and runs one requeued item.
+        assert worker.run_once()
+        assert recover_calls == 2
+        assert routes.read_scenario("alpha") == {}
+        assert routes.read_scenario("beta") == beta_routes
+        assert "alpha" not in worker.activated
+        assert worker.activated["beta"] == beta_route.artifact_id
+        assert runtime.acknowledged == [{"alpha": drop_gen}]
+        assert runtime.dropped_scenarios() == {}
+
+        # Drain remaining requeued items; alpha fails permanently and beta short-circuits without reloading.
+        while worker.run_once():
+            pass
+        assert requests.current_request("alpha").state == "failed"
+        assert routes.read_scenario("alpha") == {}
+        assert requests.current_request("beta").state == "finished"
+        assert routes.read_scenario("beta") == beta_routes
+        assert runtime.activation_calls == ["alpha"]
+        # Subsequent idle run_once is a no-op and does not invoke recover_completed again.
+        assert not worker.run_once()
+        assert recover_calls == 2
+    finally:
+        worker.stop()
+        control.close()
+
+
+@pytest.mark.unit
+def test_cancel_during_registration_releases_the_late_request(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    routes = control.coordination.served_models
+    control.lifecycle.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    served = routes.read(ScenarioModel("math"))
+    register = routes.begin_request
+    resume = threading.Event()
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def delayed_registration(scenario, artifact):
+            loop.call_soon_threadsafe(started.set)
+            assert resume.wait(10)
+            request_id = register(scenario, artifact)
+            assert request_id is not None
+            return request_id
+
+        monkeypatch.setattr(routes, "begin_request", delayed_registration)
+
+        async def request():
+            async with ServedModelsCache(routes).hold("math", served, tracked=True):
+                pytest.fail("A cancelled request reached the engine")
+
+        async with asyncio.timeout(15):
+            task = asyncio.create_task(request())
+            try:
+                await started.wait()
+                task.cancel()
+                await asyncio.sleep(0)
+            finally:
+                resume.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run())
+    assert not routes.has_requests(served)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prioritize_before_recovery", [False, True])
+def test_serving_worker_prioritizes_requested_scenario_ahead_of_recovery_queue(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, prioritize_before_recovery: bool
+) -> None:
+    """After a restart, ``on_starting`` for a late scenario claims and publishes its route ahead of earlier recovery
+    items, whether demand arrives before or after ``recover_completed()`` runs, and skips scenarios with no queued
+    serving work."""
+    from aiohttp import web
+
+    from reef.control.api.app import PreloadPriorityListener
+    from reef.deploy.server.services import ServingPriorityListener
+    from reef.inference.api.row_selection import RowSelection
+    from reef.inference.api.startup_status import StartupStatus
+
+    runtime = PausedRuntime()
+    runtime.release.set()
+    monkeypatch.setattr(runtime, "adopt", lambda served: False)
+    live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
+    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    coordination = memory_coordination()
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    control = assemble_dispatcher(
+        backends,
+        live=live,
+        scenario_storage=storage,
+        coordination=coordination,
+        components=frozenset({"control"}),
+        local_artifact_dir=tmp_path / "control",
+    ).start()
+    restarted_runtime = PausedRuntime()
+    restarted_runtime.release.set()
+    monkeypatch.setattr(restarted_runtime, "adopt", lambda served: False)
+    restarted_live = live_objects(StubTrainingComponent(tmp_path / "checkpoints-restarted"), restarted_runtime)
+    initial_worker = ServingWorker(
+        live, backends, coordination, worker_id="inference-1", local_artifact_dir=tmp_path / "inference-1"
+    )
+    restarted_worker = ServingWorker(
+        restarted_live, backends, coordination, worker_id="inference-2", local_artifact_dir=tmp_path / "inference-2"
+    )
+    try:
+        for name in ("s0", "s1", "s2"):
+            control.lifecycle.create_scenario(name)
+        while initial_worker.run_once():
+            pass
+        routes = coordination.served_models
+        requests = coordination.serving_requests
+        for name in ("s0", "s1", "s2"):
+            assert routes.read_scenario(name)
+            assert requests.current_request(name).state == "finished"
+        initial_worker.stop()
+
+        def published_order(worker: ServingWorker) -> list[str]:
+            order: list[str] = []
+            for _ in range(3):
+                assert worker.run_once()
+                published = [name for name in ("s0", "s1", "s2") if name not in order and routes.read_scenario(name)]
+                assert len(published) == 1
+                order.append(published[0])
+            assert not worker.run_once()
+            return order
+
+        if prioritize_before_recovery:
+            before_announcements = coordination.work_queue.announcements(SERVING_QUEUE)
+            restarted_worker.prioritize_scenario("missing")
+            restarted_worker.prioritize_scenario("s2")
+            restarted_worker.prioritize_scenario("s2")
+            assert coordination.work_queue.announcements(SERVING_QUEUE) > before_announcements
+            assert list(restarted_worker.priority_scenarios) == ["missing", "s2"]
+            assert published_order(restarted_worker) == ["s2", "s0", "s1"]
+        else:
+            # Run recovery first so s0, s1, s2 sit queued in FIFO order with routes cleared.
+            restarted_worker.owner = serving.ServingLease.acquire(
+                coordination.work_queue,
+                restarted_worker.worker_id,
+                restarted_live.runtime_lifecycle,
+                restarted_worker.stopped,
+            )
+            assert restarted_worker.owner is not None
+            requests.recover_completed(
+                restarted_worker.owner.item,
+                restarted_worker.worker_id,
+                stop_delay_seconds=restarted_worker.stop_delay_seconds,
+                kept=(),
+            )
+            restarted_worker.recovered = True
+            for name in ("s0", "s1", "s2"):
+                assert routes.read_scenario(name) == {}
+
+            cache = ServedModelsCache(routes)
+            status = StartupStatus(cache, requests, FixedEngineClients(Answer()), RegisteredScenarios(backends))
+            listener = PreloadPriorityListener(None, restarted_worker)
+            selection = RowSelection(cache, status, on_starting=listener)
+            before_announcements = coordination.work_queue.announcements(SERVING_QUEUE)
+            listener.scenario_starting("missing")
+            with pytest.raises(web.HTTPServiceUnavailable) as exc_info:
+                asyncio.run(selection.resolve("s2", CHAT, name=None, refresh=True))
+            assert exc_info.value.headers["Retry-After"] == "30"
+            assert "inference_starting" in (exc_info.value.text or "")
+            ServingPriorityListener(restarted_worker).scenario_starting("s2")
+            assert coordination.work_queue.announcements(SERVING_QUEUE) > before_announcements
+            assert list(restarted_worker.priority_scenarios) == ["missing", "s2"]
+            assert published_order(restarted_worker) == ["s2", "s0", "s1"]
+    finally:
+        restarted_worker.stop()
+        initial_worker.stop()
+        control.close()
+
+
+@pytest.mark.unit
+def test_serving_worker_preserves_priority_while_serial_key_blocks_claim(tmp_path) -> None:
+    """A prioritized scenario stays ahead of background queue order when its queued item is blocked by a running
+    predecessor sharing its serial key, and scenarios with no queued items are discarded."""
+    from reef.core.work.inference import serving_serial_key
+
+    runtime = PausedRuntime()
+    runtime.release.set()
+    live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
+    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    coordination = memory_coordination()
+    queue = coordination.work_queue
+    worker = ServingWorker(
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+    )
+    try:
+        queue.append(NewWork(SERVING_QUEUE, "s2-running", "s2", SERVING_KIND, {}, serial_key=serving_serial_key("s2")))
+        running_s2 = queue.take(SERVING_QUEUE, "other-worker", [SERVING_KIND])
+        assert running_s2 is not None and running_s2.id == "s2-running"
+
+        queue.append(NewWork(SERVING_QUEUE, "s0-queued", "s0", SERVING_KIND, {}, serial_key=serving_serial_key("s0")))
+        queue.append(NewWork(SERVING_QUEUE, "s1-queued", "s1", SERVING_KIND, {}, serial_key=serving_serial_key("s1")))
+        queue.append(NewWork(SERVING_QUEUE, "s2-queued", "s2", SERVING_KIND, {}, serial_key=serving_serial_key("s2")))
+
+        worker.prioritize_scenario("missing")
+        worker.prioritize_scenario("s2")
+
+        first = worker.take_next()
+        assert first is not None and first.scenario == "s0"
+        assert list(worker.priority_scenarios) == ["s2"]
+        assert "s2" in worker.priority_scenarios_set
+        assert "missing" not in worker.priority_scenarios_set
+
+        queue.finish(SERVING_QUEUE, running_s2.id, "other-worker", {}, claim=running_s2)
+
+        second = worker.take_next()
+        assert second is not None and second.scenario == "s2" and second.id == "s2-queued"
+        assert list(worker.priority_scenarios) == []
+        assert "s2" not in worker.priority_scenarios_set
+
+        third = worker.take_next()
+        assert third is not None and third.scenario == "s1"
+    finally:
+        worker.stop()

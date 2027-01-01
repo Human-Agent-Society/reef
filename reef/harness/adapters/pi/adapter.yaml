@@ -95,7 +95,10 @@ model:
 # beside the dirs), and on a person's machine a layer over the person's own configuration.
 run:
   task:
-    argv: ["--mode", "json", "-p", "{task}", "-e", "{root}/plugin"]
+    argv: ["--mode", "json", "-p", "-e", "{root}/plugin", "{task}"]
+    # pi has no "--" end-of-options and parses positional arguments starting with "-" as options or "@" as file
+    # references, so a Harbor run hands the instruction on stdin instead (which also avoids Linux's 128 KiB limit).
+    stdin: true
     env:
       PI_OFFLINE: "1"
       PI_SKIP_VERSION_CHECK: "1"

@@ -18,6 +18,7 @@ from typing import Any
 
 from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, CONTEXT_LENGTH_EXCEEDED_CODE
 from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
+from reef.core.trajectory.rendering import merge_leading_system
 from reef.protocol.base import JsonValue
 from reef.train.task_rollouts import CHAT_COMPLETIONS_PATH, RolloutChat
 
@@ -164,7 +165,8 @@ class EngineChat(RolloutChat):
             if encoder is not None and not shapes_only_text(self.tokenizer.apply_chat_template, template_kwargs):
                 encoder = None
             rendered = self.tokenizer.apply_chat_template(
-                messages,
+                # Training's normalizer applies the same fold, so the sampled and the trained prompt agree.
+                merge_leading_system(messages),
                 tokenize=encoder is None,
                 return_dict=False,
                 add_generation_prompt=not prefill,

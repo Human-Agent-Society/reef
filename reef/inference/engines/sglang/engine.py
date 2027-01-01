@@ -19,7 +19,7 @@ from reef.inference.engines.process import (
     wait_ready,
 )
 from reef.inference.engines.sglang.config import SGLangSettings
-from reef.inference.engines.sglang.process import launch_engine
+from reef.inference.engines.sglang.process import launch_engine, typed_options
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,7 @@ class ReefSGLangEngine(InferenceEngine):
         """The ``ServerArgs`` fields for this engine: the configured options, then placement."""
         from sglang.srt.server_args import ServerArgs
 
-        options = dict(self.config.options)
+        options = typed_options(ServerArgs, self.config.options)
         pp = int(options.get("pp_size") or 1)
         tp = int(options.get("tp_size") or self.config.gpus_per_engine // pp)
         if tp * pp != self.config.gpus_per_engine:
@@ -101,6 +101,11 @@ class ReefSGLangEngine(InferenceEngine):
 
     def get_url(self) -> str:
         return f"http://{self.server_host}:{self.server_port}"
+
+    def check_health(self) -> None:
+        """Raise ``RuntimeError`` if the SGLang server process has not started or has exited."""
+        if self.process is None or not self.process.is_alive():
+            raise RuntimeError(f"SGLang engine {self.rank} server process is not running")
 
     def shutdown(self) -> None:
         try:

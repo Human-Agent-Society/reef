@@ -42,14 +42,27 @@ class WorkerSpec:
         object.__setattr__(self, "options", dict(self.options))
 
 
+class LaunchCancellation(ABC):
+    """Checked during executor construction so a stop request cancels launch promptly."""
+
+    @abstractmethod
+    def is_cancelled(self) -> bool:
+        """Return whether executor construction should be cancelled."""
+
+    def is_forced(self) -> bool:
+        """Return whether shutdown grace waits should be skipped after cancellation."""
+        return False
+
+
 @dataclass(frozen=True)
 class ExecutorLaunch:
     """What one executor launches: its backend and its workers, which define rank order.
 
     Values: ``backend`` is an ``Executor`` class or a non-empty built-in name or import path; ``workers`` is a
     tuple of ``WorkerSpec``; ``options`` is a mapping; ``launch_timeout_s`` is positive or ``None``; ``node_id``
-    is a non-empty string or ``None``. Construction refuses other values with ``ValueError`` and copies
-    ``workers`` and ``options``.
+    is a non-empty string or ``None``; ``cancellation`` is a ``LaunchCancellation`` or ``None``. Construction
+    refuses other values with ``ValueError`` and copies ``workers`` and ``options``. ``cancellation`` is
+    excluded from equality and ``repr`` and is checked only during executor construction.
     Purpose: the code that needs a worker group makes it, from ``ExecutorSettings`` where a deployment selects
     the backend; ``Executor.create`` and the executor read it.
 
@@ -64,6 +77,7 @@ class ExecutorLaunch:
     options: Mapping[str, Any] = field(default_factory=dict)
     launch_timeout_s: float | None = 300.0
     node_id: str | None = None
+    cancellation: LaunchCancellation | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.backend, (str, type)) or not self.backend:
@@ -78,6 +92,8 @@ class ExecutorLaunch:
             raise ValueError("executor launch_timeout_s must be positive or None")
         if self.node_id is not None and (not isinstance(self.node_id, str) or not self.node_id):
             raise ValueError("executor node_id must be a non-empty string or None")
+        if self.cancellation is not None and not isinstance(self.cancellation, LaunchCancellation):
+            raise ValueError("executor cancellation must be a LaunchCancellation or None")
         object.__setattr__(self, "workers", tuple(self.workers))
         object.__setattr__(self, "options", dict(self.options))
 

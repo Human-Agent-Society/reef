@@ -126,17 +126,32 @@ class TinkerSamplerWeights(ArtifactWeights):
         return WeightFiles(adapter, "adapter")
 
     def download(self, path: str, directory: Path) -> None:
-        """Extract the checkpoint archive of the ``tinker://`` path ``path`` into the new directory ``directory``."""
+        """Download sampler files into a new directory.
+
+        Current Tinker starts a potentially billable training session to export the checkpoint.
+        Older clients can fetch an archive without starting a training session.
+        """
         sdk = tinker_sdk()
         service = sdk.ServiceClient(api_key=self.api_key, project_id=self.project_id, base_url=self.base_url)
         status = "errored"
         try:
             try:
-                response = (
-                    service.create_rest_client()
-                    .get_checkpoint_archive_url_from_tinker_path(path)
-                    .result(timeout=self.timeout_s)
-                )
+                rest = service.create_rest_client()
+                try:
+                    archive_url = rest.get_checkpoint_archive_url_from_tinker_path
+                except AttributeError:
+                    # The pinned cookbook's public download() creates its own clients from the
+                    # environment. Keep the caller's API key, service and project for the export.
+                    from tinker_cookbook.exceptions import WeightsDownloadError
+                    from tinker_cookbook.weights._download import _download_through_export
+
+                    try:
+                        _download_through_export(service, rest, path, directory)
+                    except WeightsDownloadError as exc:
+                        raise ReefError(f"the service gives no download of {path}: {exc}") from exc
+                    status = "success"
+                    return
+                response = archive_url(path).result(timeout=self.timeout_s)
             except sdk.APIStatusError as exc:
                 raise ReefError(f"the service gives no download of {path}: {exc}") from exc
             with tempfile.TemporaryDirectory(prefix="reef-tinker-archive-") as work:

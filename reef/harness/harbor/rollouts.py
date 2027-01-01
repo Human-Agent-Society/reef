@@ -19,7 +19,6 @@ import argparse
 import asyncio
 import contextlib
 import json
-import math
 import os
 import re
 import sys
@@ -38,12 +37,14 @@ from reef_client.client import ReefClient, ReefClientError
 
 from reef.core.errors import InternalError, inference_aborted
 from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest, RolloutRunner
+from reef.core.plain_files import read_plain_text
 from reef.core.tasks.harbor import HarborTaskError, primary_reward, read_harbor_task
 from reef.core.tasks.split import TaskSplitError, manifest_task_paths
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 from reef.execution.sandbox.task_environment import HarborEnvironmentConfig, environment_config
 from reef.harness.capture import CaptureObserver, SharedCaptureProxy
+from reef.protocol.base import finite_float
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples.generator import RolloutTurn, TaskRollout
 
@@ -180,6 +181,7 @@ async def with_logging_flushed(work: Awaitable[ResultT]) -> ResultT:
 
 
 #: The file under the agent's log directory that holds the command's exit code and output. ``AdapterAgent`` writes it.
+#: The exit code is None for a command that did not end, such as one that a time limit stopped.
 COMMAND_FILE = "command.json"
 
 
@@ -205,13 +207,16 @@ def verifier_timed_out(trial_uri: str | None) -> bool:
 
 def agent_command_exit(trial_uri: str | None) -> str:
     """How the agent's command of a local trial ended: its exit code and the end of its output, or "" for a trial
-    that is not local or whose agent wrote no ``COMMAND_FILE``."""
+    that is not local, whose agent wrote no ``COMMAND_FILE`` or whose command did not end."""
     if not trial_uri or not trial_uri.startswith("file://"):
         return ""
     command_path = Path(urllib.request.url2pathname(urllib.parse.urlparse(trial_uri).path)) / "agent" / COMMAND_FILE
-    if not command_path.is_file():
+    text = read_plain_text(command_path)
+    if text is None:
         return ""
-    command = json.loads(command_path.read_text(encoding="utf-8"))
+    command = json.loads(text)
+    if command["exit_code"] is None:
+        return ""
     output = str(command["stderr"] or command["stdout"]).strip()
     return f"its command exited {command['exit_code']}: {output[-500:] or 'no output'}"
 
@@ -254,10 +259,7 @@ def checked_labels(labels: Mapping[str, str]) -> dict[str, str]:
 
 def rollout_reward(rewards: Mapping[str, float]) -> float | None:
     """The verifier's primary reward (``primary_reward``); None when it names none or wrote nothing finite."""
-    value = primary_reward(rewards)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        return None
-    return float(value)
+    return finite_float(primary_reward(rewards))
 
 
 def missing_reward_error(rewards: Mapping[str, object]) -> str | None:

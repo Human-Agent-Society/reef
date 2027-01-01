@@ -9,17 +9,16 @@ from __future__ import annotations
 
 import itertools
 import json
-import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 from reef.core.errors import unfinished_reason
-from reef.core.trajectory.atif_calls import folded_steps, payload_provider, response_metrics
+from reef.core.trajectory.atif_calls import folded_steps, payload_provider, plain_message, response_metrics
 from reef.core.trajectory.index import atif_form, value_bytes
 from reef.core.trajectory.payloads import OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, message_entry
 from reef.core.trajectory.streams import recorded_response
-from reef.protocol.base import canonical_json
+from reef.protocol.base import canonical_json, finite_float
 from reef.protocol.records import AgentRecord
 from reef.protocol.samples import TrajectorySample
 
@@ -36,10 +35,10 @@ def source_record_id(item: TrajectorySample) -> str:
 
 def trajectory_reward(item: TrajectorySample) -> float:
     """Read the finite reward required by a policy objective."""
-    reward = item.metadata.get("reward")
-    if isinstance(reward, bool) or not isinstance(reward, (float, int)) or not math.isfinite(reward):
+    reward = finite_float(item.metadata.get("reward"))
+    if reward is None:
         raise ValueError("training requires a finite reward in ATIF extra.reef.reward")
-    return float(reward)
+    return reward
 
 
 #: The fields of a provider payload that hold a call's conversation, its tools or its answer. The steps and
@@ -89,6 +88,22 @@ def recorded_payload(item: TrajectorySample) -> Mapping[str, Any]:
     return {**_project_exchange(item.trajectory), **last}
 
 
+def prompt_text_parts(content: object) -> str | None:
+    """Join the parts of a prompt with line breaks, or return None unless all parts are text.
+
+    A message in a request can include a previous assistant turn. Its parts have the same boundaries as a
+    user's. Generated reply fragments can split a word and are joined before normalization.
+    """
+    if not isinstance(content, list) or not content:
+        return None
+    texts: list[str] = []
+    for part in content:
+        if not isinstance(part, Mapping) or part.get("type") != "text" or not isinstance(part.get("text"), str):
+            return None
+        texts.append(part["text"])
+    return "\n".join(texts)
+
+
 def prompt_of(sample: TrajectorySample) -> str | None:
     """The trace's last user message, the prompt an evaluation would run; ``None`` for a tool-only turn."""
     messages = recorded_payload(sample).get("messages")
@@ -101,9 +116,14 @@ def prompt_of(sample: TrajectorySample) -> str | None:
         if isinstance(content, str) and content.strip():
             return content
         if isinstance(content, Sequence) and not isinstance(content, str):
-            text = "".join(
-                part.get("text", "") for part in content if isinstance(part, Mapping) and part.get("type") == "text"
-            )
+            text = prompt_text_parts(content)
+            if text is None:
+                # Keep the existing text projection of a mixed image and text trace.
+                text = "".join(
+                    part.get("text", "")
+                    for part in content
+                    if isinstance(part, Mapping) and part.get("type") == "text"
+                )
             if text.strip():
                 return text
     return None
@@ -158,17 +178,29 @@ def simple_history_message(message: Mapping[str, Any]) -> bool:
 
 
 def same_history_message(
-    previous: Mapping[str, Any], current: Mapping[str, Any], provider: str, *, previous_is_simple: bool
+    previous: Mapping[str, Any],
+    current: Mapping[str, Any],
+    provider: str,
+    *,
+    previous_is_simple: bool,
+    previous_is_reply: bool,
 ) -> bool:
     """Whether ``current`` is the message ``previous``, in any spelling. ``previous_is_simple`` is the
-    ``simple_history_message`` of ``previous``."""
+    ``simple_history_message`` of ``previous``.
+
+    A line break joins the text parts of a message in a request (``folded_steps``), so two messages that the model reads
+    as different texts are not the same. Nothing joins the parts of a reply, so ``previous_is_reply`` also takes a
+    message that holds the text of the reply as it was generated."""
     # Python treats several numeric types as equal. Only use direct equality for the string/null wire shape: a message
     # that equals one of that shape has it too.
     if previous_is_simple and previous == current:
         return True
-    return value_bytes(previous) == value_bytes(current) or canonical_json(
-        atif_form(previous, provider)
-    ) == canonical_json(atif_form(current, provider))
+    if value_bytes(previous) == value_bytes(current):
+        return True
+    read = canonical_json(atif_form(current, provider, separator="\n"))
+    if read == canonical_json(atif_form(previous, provider, separator="\n")):
+        return True
+    return previous_is_reply and read == canonical_json(atif_form(previous, provider))
 
 
 @dataclass
@@ -215,8 +247,9 @@ class TrajectoryBuilder:
         client kept of it, and that is what the model read next.
 
         A finished reply is replaced in the same way when the request of ``record`` resends only the start of it
-        (``is_start_of_reply``): the client left before the reply ended, and a proxy between it and Reef read the
-        rest."""
+        (``resend_of``): the client left before the reply ended, and a proxy between it and Reef read the
+        rest. A reply that the request resends whole, such as without its reasoning, stays once: the first copy is
+        kept and the resent message is not added again."""
         stored = record.payload.get("response")
         reason = unfinished_reason(stored) if isinstance(stored, Mapping) else None
         if isinstance(stored, Mapping):
@@ -226,16 +259,26 @@ class TrajectoryBuilder:
         provider = message_provider(record.payload)
         request, responses = exchange_messages(record.payload)
         simple: list[bool] = []
-        for previous, was_simple, current in zip(self.history, self.simple_history, request, strict=False):
-            if not same_history_message(previous, current, provider, previous_is_simple=was_simple):
+        asked = len(self.history) - len(self.last_replies)
+        for index, (previous, was_simple, current) in enumerate(
+            zip(self.history, self.simple_history, request, strict=False)
+        ):
+            if not same_history_message(
+                previous, current, provider, previous_is_simple=was_simple, previous_is_reply=index >= asked
+            ):
                 break
             # A client can spell the message another way, so a message keeps its flag only with its value.
             simple.append((was_simple and previous == current) or simple_history_message(current))
-        shared = len(simple)
-        asked = len(self.history) - len(self.last_replies)
-        if shared >= asked and is_start_of_reply(request[asked:], self.last_replies, provider):
-            self.entries = self.entries[: -len(self.last_replies)]
-            shared = asked
+        matched = len(simple)
+        shared = matched
+        if shared >= asked and (resend := resend_of(request[asked:], self.last_replies, provider)):
+            if resend.is_whole:
+                # The client resent the whole reply, for example without its reasoning: keep the first copy.
+                shared = max(matched, asked + resend.length)
+            else:
+                # The client left before the reply ended, and a proxy between it and Reef read the rest.
+                self.entries = self.entries[: -len(self.last_replies)]
+                shared = asked
         self.entries.extend(message_entry(message, provider, copied=True) for message in request[shared:])
         if reason is not None:
             responses = [message for message in responses if has_output(message)]
@@ -257,8 +300,8 @@ class TrajectoryBuilder:
         self.last_replies = list(responses) if reason is None else []
         self.history = [*request, *self.last_replies]
         self.simple_history = [
-            *simple[:shared],
-            *(simple_history_message(message) for message in self.history[shared:]),
+            *simple[:matched],
+            *(simple_history_message(message) for message in self.history[matched:]),
         ]
         self.record_ids.append(record.agent_record_id)
         if self.include_records:
@@ -335,39 +378,78 @@ def message_provider(payload: Mapping[str, Any]) -> str:
     return OPENAI_RESPONSES if isinstance(payload.get("input"), str) else OPENAI_CHAT
 
 
-def said(messages: Iterable[Mapping[str, Any]], provider: str) -> tuple[str, list[str]]:
-    """The text of the agent's ``messages``, joined, and the JSON of each of their tool calls, in order."""
+def said(messages: Iterable[Mapping[str, Any]], provider: str, separator: str = "") -> tuple[str, list[str]]:
+    """The text of the agent's ``messages``, joined, and the JSON of each of their tool calls, in order. ``separator``
+    joins the text parts of one message."""
     text = ""
     calls: list[str] = []
     for message in messages:
-        for element in atif_form(message, provider):
+        for element in atif_form(message, provider, separator=separator):
             content = element.get("message")
             text += content if isinstance(content, str) else ""
             calls.extend(canonical_json(call) for call in element.get("tool_calls") or ())
     return text, calls
 
 
-def is_start_of_reply(
-    following: Sequence[Mapping[str, Any]], replies: Sequence[Mapping[str, Any]], provider: str
-) -> bool:
-    """Whether the agent's messages at the start of ``following`` are only the start of the reply ``replies``.
+@dataclass(frozen=True)
+class Resend:
+    """The messages at the start of a request that resend the last reply: ``length`` of them, at least 1.
+    ``is_whole`` says whether they hold all text, but for white space at its end, and all tool calls of the reply."""
 
-    They are when they hold text or a tool call, their text is a prefix of the reply's text and their tool calls are
-    the reply's first ones, and the reply has more text, other than white space at its end, or more tool calls. The
-    other fields, such as reasoning, do not count, because a client can leave them out of a reply that it kept."""
+    length: int
+    is_whole: bool
+
+
+def holds_other_parts(message: Mapping[str, Any], provider: str) -> bool:
+    """Whether the agent's ``message`` holds content that is not text alone, such as an image. ``said`` leaves it out."""
+    return any(
+        element.get("source") == "agent" and not isinstance(element.get("message"), str | None)
+        for element in atif_form(message, provider)
+    )
+
+
+def resend_of(
+    following: Sequence[Mapping[str, Any]], replies: Sequence[Mapping[str, Any]], provider: str
+) -> Resend | None:
+    """How the agent messages at the start of ``following`` resend the reply ``replies``. None when they do not.
+
+    They resend it when their text is a prefix of the reply's text (but for white space at its end) and their tool
+    calls are the reply's first ones. They end where they hold the whole reply, so that a later agent message is no
+    part of it. A resend holds text or a tool call, unless the reply has neither: then one empty message resends it.
+    The other fields, such as reasoning, do not count, because a client can leave them out of a reply that it kept.
+    A message with an image resends nothing here, because its text and tool calls do not tell it from another one.
+
+    A line break joins the text parts of a resent message, as the model reads it. The reply's own parts are joined
+    by nothing, as they were generated, or by a line break, for a client that resends the same parts."""
+    if not replies or any(holds_other_parts(message, provider) for message in replies):
+        return None
     resent = list(
         itertools.takewhile(
             lambda message: all(element.get("source") == "agent" for element in atif_form(message, provider)),
             following,
         )
     )
-    if not replies or not resent:
-        return False
-    text, calls = said(resent, provider)
-    whole_text, whole_calls = said(replies, provider)
-    if not (text or calls) or not whole_text.startswith(text.rstrip()) or whole_calls[: len(calls)] != calls:
-        return False
-    return len(text.rstrip()) < len(whole_text.rstrip()) or len(calls) < len(whole_calls)
+    for separator in ("", "\n"):
+        whole_text, whole_calls = said(replies, provider, separator)
+        text = ""
+        calls: list[str] = []
+        length = 0
+        for message in resent:
+            more_text, more_calls = said([message], provider, "\n")
+            text, calls = text + more_text, calls + more_calls
+            if (
+                holds_other_parts(message, provider)
+                or not whole_text.startswith(text.rstrip())
+                or whole_calls[: len(calls)] != calls
+            ):
+                length = 0
+                break
+            length += 1
+            if text.rstrip() == whole_text.rstrip() and calls == whole_calls:
+                return Resend(length, is_whole=True)
+        if length and (text or calls):
+            return Resend(length, is_whole=False)
+    return None
 
 
 def has_output(message: Mapping[str, Any]) -> bool:
@@ -453,9 +535,11 @@ def _provider_content(content: Any) -> Any:
     return parts
 
 
-def atif_messages(trajectory: Mapping[str, Any]) -> list[dict[str, Any]]:
+def atif_messages(trajectory: Mapping[str, Any], *, fold_replies: bool = False) -> list[dict[str, Any]]:
     """The provider chat messages of an ATIF document's ``steps``, in step order.
 
+    With ``fold_replies``, join the text parts of a generated reply without a separator, as ``folded_steps`` does.
+    Copied agent steps are prompt messages, so they keep their parts for the chat template's normalizer.
     An ``agent`` step becomes an ``assistant`` message with its reasoning and tool calls; a step of another source
     keeps the source as its role. Each result of a step's observation follows the step as a ``tool`` message, or as
     a ``user`` message when it names no tool call. ``ValueError``: ``steps`` is not a list of objects, each with a
@@ -492,6 +576,8 @@ def atif_messages(trajectory: Mapping[str, Any]) -> list[dict[str, Any]]:
             "role": "assistant" if source == "agent" else source,
             "content": _provider_content(step.get("message", "")),
         }
+        if fold_replies and source == "agent" and not step.get("is_copied_context"):
+            message["content"] = plain_message(message["content"])
         if step.get("reasoning_content"):
             message["reasoning_content"] = step["reasoning_content"]
         if step.get("tool_calls"):
@@ -519,9 +605,13 @@ def atif_messages(trajectory: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _project_exchange(trajectory: Mapping[str, Any]) -> Mapping[str, Any]:
-    messages = atif_messages(trajectory)
-    final = messages[-1] if messages and messages[-1]["role"] == "assistant" else None
+    # Earlier generated fragments are already one reply when the next request reads them. Keep the
+    # final response in its original provider form so that a projection preserves its parts.
+    messages = atif_messages(trajectory, fold_replies=True)
+    final = messages.pop() if messages and messages[-1]["role"] == "assistant" else None
+    if final is not None:
+        final["content"] = _provider_content(trajectory["steps"][-1].get("message", ""))
     return {
-        "messages": messages[:-1] if final is not None else messages,
+        "messages": messages,
         "response": {"choices": [{"message": final}]} if final is not None else {},
     }

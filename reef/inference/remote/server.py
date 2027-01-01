@@ -264,12 +264,14 @@ class RemoteInferenceServer:
         """Report this process and whether the group's engines run; raise for failed engines, not for busy ones."""
         group = self.control.authorized_group(request)
         service = group.service
+        engines_healthy = True
         if service is not None:
             try:
                 await asyncio.to_thread(service.poll)
             except Exception:
                 if not group.pins.enabled:
                     raise
+                engines_healthy = False
                 group.pins.quarantine()
         return web.json_response(
             remote.health_report(
@@ -277,6 +279,7 @@ class RemoteInferenceServer:
                 engines=group.backend is not None,
                 pinned=group.pins.enabled,
                 uncertain=group.pins.uncertain,
+                engines_healthy=engines_healthy,
             )
         )
 

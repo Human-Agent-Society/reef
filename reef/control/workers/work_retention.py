@@ -213,8 +213,8 @@ class EndedWorkSweeper(IntervalWorker):
             if not evaluation_ids:
                 continue
             try:
-                with self.scenarios.locked(scenario, wait_for_newest_commit=False) as current:
-                    stored = [current.store.evaluations.read(evaluation_id) for evaluation_id in evaluation_ids]
+                with self.scenarios.evaluations(scenario) as evaluations:
+                    stored = [evaluations.read(evaluation_id) for evaluation_id in evaluation_ids]
             except ScenarioNotFoundError:
                 continue
             except Exception:

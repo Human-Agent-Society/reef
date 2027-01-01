@@ -51,15 +51,22 @@ from reef.artifact.git_lfs_workspace import (
     RefLayout,
     RefUpdate,
     encoded_scenario,
+    file_state,
+    fsync_local_refs,
+    fsync_tree,
+    git_fsync_config,
     local_directory,
+    read_remote_refs,
     removal,
     remove_workspace,
+    same_file,
     text_change,
     tree_change,
 )
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SnapshotRef
+from reef.storage import durable_files
 
 #: The most seconds of one check of a scenario's registration in the Git repository. Requests wait for it, so a remote
 #: that does not answer gives an error and not an endless wait.
@@ -114,7 +121,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         with self._workspace.lock:
             self._workspace.open_repository()
         other = HUB_REFS if refs == REEF_REFS else REEF_REFS
-        if self._workspace.client.git("ls-remote", "origin", *other.patterns):
+        if self._workspace.ls_remote(*other.patterns):
             raise ArtifactSourceError(
                 f"artifact repository {self._workspace.repository} keeps its refs under {other.moving} and {other.fixed}; "
                 "configure the storage.artifact-backend refs that match it"
@@ -330,8 +337,18 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         self._workspace.ensure_commit(ref.revision)
         return self.stored_snapshot(ref.revision).storage_metadata
 
+    def checkout_path(self, revision: str, suffix: str = "") -> Path:
+        """The entry of the cache that holds the checkout of the commit ``revision``.
+
+        Raise ``ArtifactNotFoundError`` unless ``revision`` is a full commit ID: any other text, such as a path, could
+        name a directory outside the cache, and a directory that exists is served without asking Git.
+        """
+        if not COMMIT_SHA.fullmatch(revision):
+            raise ArtifactNotFoundError(f"a snapshot's revision is a full commit ID, not {revision!r}")
+        return self._workspace.cache_dir / f"{revision}{suffix}"
+
     def materialize(self, ref: SnapshotRef) -> Artifact:
-        destination = self._workspace.cache_dir / ref.revision
+        destination = self.checkout_path(ref.revision)
         self._workspace.cache_checkout(destination, ref.revision)
         return Artifact(ref, None, local_path=destination, metadata=materialized_metadata(destination))
 
@@ -339,16 +356,17 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         """The component ``name`` of the snapshot ``ref`` from a sparse checkout of its directory: the LFS objects
         of the other components are not fetched. A snapshot that is local as a whole, or that holds one component,
         answers from its whole checkout."""
+        whole = self.checkout_path(ref.revision)
         snapshot = self.cached_snapshot(ref.revision)
         if snapshot is None:
             self._workspace.ensure_commit(ref.revision)
             snapshot = self.stored_snapshot(ref.revision)
         manifest = snapshot.components
-        if (self._workspace.cache_dir / ref.revision).is_dir() or manifest is None or manifest.single:
+        if whole.is_dir() or manifest is None or manifest.single:
             return self.materialize(ref).component(name)
         if name not in manifest.entries:
             raise ArtifactNotFoundError(f"snapshot {ref.revision!r} binds no component {name!r}")
-        destination = self._workspace.cache_dir / f"{ref.revision}.{name}"
+        destination = self.checkout_path(ref.revision, f".{name}")
         self._workspace.cache_checkout(destination, ref.revision, component=name)
         return Artifact(
             snapshot.ref,
@@ -366,11 +384,12 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         ``materialize_component``. A snapshot that is local as a whole answers from its whole checkout."""
         if paths is None:
             return self.materialize(ref) if name is None else self.materialize_component(ref, name)
+        whole = self.checkout_path(ref.revision)
         snapshot = self.cached_snapshot(ref.revision)
         if snapshot is None:
             self._workspace.ensure_commit(ref.revision)
             snapshot = self.stored_snapshot(ref.revision)
-        if (self._workspace.cache_dir / ref.revision).is_dir():
+        if whole.is_dir():
             return self.materialize(ref) if name is None else self.materialize_component(ref, name)
         manifest = snapshot.components
         component = None if manifest is None or manifest.single else name
@@ -380,7 +399,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             raise ArtifactNotFoundError(f"snapshot {ref.revision!r} binds several components: name one")
         prefix = "" if component is None else f"{component}/"
         digest = hashlib.sha256("\0".join((prefix, *paths)).encode()).hexdigest()[:16]
-        destination = self._workspace.cache_dir / f"{ref.revision}.files-{digest}"
+        destination = self.checkout_path(ref.revision, f".files-{digest}")
         self._workspace.cache_checkout(destination, ref.revision, component=component, paths=paths)
         if manifest is None or component is None:
             return Artifact(snapshot.ref, None, local_path=destination, metadata=snapshot.storage_metadata)
@@ -578,12 +597,19 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             with tempfile.TemporaryDirectory(prefix=f".{revision}-", dir=self._workspace.cache_dir) as temporary:
                 tree = Path(temporary) / "artifact"
                 tree.mkdir()
+                linked_unreadable: list[Path] = []
                 for path in paths:
-                    (tree / path).parent.mkdir(parents=True, exist_ok=True)
-                    link_or_copy(str(source / path), str(tree / path))
+                    source_path = source / path
+                    target = tree / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    link_or_copy(str(source_path), str(target))
+                    if same_file(source_path, target) and not os.access(target, os.R_OK):
+                        linked_unreadable.append(target)
                 for path, text in files.items():
                     (tree / path).write_text(text, encoding="utf-8")
+                fsync_tree(tree, skip_files=linked_unreadable)
                 tree.rename(destination)
+                durable_files.fsync_dir(destination.parent)
         except OSError:
             # Publication already succeeded. Materialization can fetch the snapshot later.
             return
@@ -593,6 +619,14 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             raise ArtifactPublicationError("committed snapshot differs from its staged identity or parent")
         # Git changes nothing when the head is at the snapshot already.
         self.push_snapshot(ref.revision, None, RefUpdate(self.ref_name, ref.revision, expected_parent.revision))
+
+    def ensure_durable(self, ref: SnapshotRef) -> None:
+        """Replay any pending local repository durability flush before reporting ``ref`` synchronized.
+
+        Flushes all pending local updates for the repository so an earlier failed post-push flush is not masked
+        when the head already matches ``ref``. A no-op for remote repositories.
+        """
+        self._workspace.ensure_durable()
 
 
 def own_files(parent: str | None, metadata: Mapping[str, object]) -> dict[str, str]:
@@ -691,17 +725,23 @@ class GitLFSArtifactBackend(ArtifactBackend):
         """List registered scenarios from one ``ls-remote`` without acquiring any scenario workspace lock."""
         return tuple(sorted(set(self.persisted_registrations())))
 
+    def read_refs(self, *names: str, timeout_s: float | None = None) -> dict[str, str]:
+        """Read refs matching ``names`` from the configured repository without taking any scenario workspace lock."""
+        return read_remote_refs(
+            GitClient(self._work_dir / ".registration-check", self._git_config),
+            str(self._repository),
+            names,
+            local_repository=local_directory(str(self._repository)),
+            source_error=True,
+            timeout_s=timeout_s,
+        )
+
     def has_persisted_registration(self, scenario: str) -> bool:
         if isinstance(self._repository, Path) and not self._repository.exists():
             return False
         encoded = encoded_scenario(scenario)
         ref_name = self._refs.scenario(encoded)
-        output = GitClient(self._work_dir / ".registration-check", self._git_config).run(
-            ("git", "ls-remote", str(self._repository), ref_name),
-            source_error=True,
-            timeout_s=REGISTRATION_CHECK_TIMEOUT_SECONDS,
-        )
-        return bool(output)
+        return bool(self.read_refs(ref_name, timeout_s=REGISTRATION_CHECK_TIMEOUT_SECONDS))
 
     @property
     def archives_registrations(self) -> bool:
@@ -722,17 +762,24 @@ class GitLFSArtifactBackend(ArtifactBackend):
         archived: list[str] = []
         ref_name = self._refs.scenario(encoded)
         if self._repository.exists():
-            client = GitClient(self._work_dir / ".registration-check")
+            client = GitClient(self._work_dir / ".registration-check", dict(git_fsync_config()))
             git_dir = ("git", "--git-dir", str(self._repository))
             sha = client.run((*git_dir, "rev-parse", "--verify", "--quiet", ref_name), source_error=True)
             if sha:
                 stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
                 archived_ref = self._refs.archived(encoded, stamp)
+                before_packed_refs = file_state(self._repository / "packed-refs")
                 # One transaction makes both changes, so the commits always have a ref.
                 client.run(
                     (*git_dir, "update-ref", "--stdin"),
                     source_error=True,
                     input_text=f"update {archived_ref} {sha}\ndelete {ref_name} {sha}\n",
+                )
+                after_packed_refs = file_state(self._repository / "packed-refs")
+                fsync_local_refs(
+                    self._repository,
+                    (archived_ref, ref_name),
+                    fsync_packed_refs=after_packed_refs != before_packed_refs,
                 )
                 archived.append(archived_ref)
         work_dir = self._work_dir / encoded
@@ -813,10 +860,7 @@ class GitLFSArtifactBackend(ArtifactBackend):
         if previous is not None:
             named: set[str] = set()
             if repository_exists:
-                output = client.run(
-                    ("git", "ls-remote", str(self._repository), f"{self._refs.moving}contents/*"), source_error=True
-                )
-                named = {line.split()[0] for line in output.splitlines() if line}
+                named = set(self.read_refs(f"{self._refs.moving}contents/*").values())
             for marker in self._cache_dir.glob(f"*{DISCARDED_SUFFIX}"):
                 if marker.stat().st_mtime >= previous:
                     continue
@@ -834,22 +878,15 @@ class GitLFSArtifactBackend(ArtifactBackend):
         if isinstance(self._repository, Path) and not self._repository.exists():
             return False
         encoded = encoded_scenario(scenario)
-        output = GitClient(self._work_dir / ".registration-check", self._git_config).run(
-            ("git", "ls-remote", str(self._repository), self._refs.archived(encoded, "*")),
-            source_error=True,
-        )
-        return bool(output)
+        return bool(self.read_refs(self._refs.archived(encoded, "*")))
 
     def persisted_registrations(self) -> tuple[str, ...]:
         if isinstance(self._repository, Path) and not self._repository.exists():
             return ()
-        output = GitClient(self._work_dir / ".registration-check", self._git_config).run(
-            ("git", "ls-remote", str(self._repository), self._refs.scenario("*")),
-            source_error=True,
-        )
+        refs = self.read_refs(self._refs.scenario("*"))
         names = []
-        for line in output.splitlines():
-            encoded = line.split(self._refs.scenario(""))[-1].strip()
+        for ref_name in refs:
+            encoded = ref_name.split(self._refs.scenario(""))[-1].strip()
             if not encoded:
                 continue
             padded = encoded + "=" * (-len(encoded) % 4)
