@@ -16,7 +16,7 @@ from typing import Any
 from reef.core.errors import unfinished_reason
 from reef.core.trajectory.atif_calls import folded_steps, payload_provider, plain_message, response_metrics
 from reef.core.trajectory.index import atif_form, value_bytes
-from reef.core.trajectory.payloads import OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, message_entry
+from reef.core.trajectory.payloads import OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, message_entry, wrapped_arguments
 from reef.core.trajectory.streams import recorded_response
 from reef.protocol.base import canonical_json, finite_float
 from reef.protocol.records import AgentRecord
@@ -585,7 +585,14 @@ def atif_messages(trajectory: Mapping[str, Any], *, fold_replies: bool = False) 
                 {
                     "id": call["tool_call_id"],
                     "type": "function",
-                    "function": {"name": call["function_name"], "arguments": json.dumps(call["arguments"])},
+                    "function": {
+                        "name": call["function_name"],
+                        "arguments": (
+                            call["arguments"].get("raw_arguments") or "{}"
+                            if wrapped_arguments(call)
+                            else json.dumps(call["arguments"])
+                        ),
+                    },
                 }
                 for call in step["tool_calls"]
             ]

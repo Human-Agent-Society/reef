@@ -270,3 +270,20 @@ def test_realigning_a_shorter_prompt_keeps_every_final_output_token(prompt, drop
         assert sample.training["rollout_log_probs"] == [-i / 10 for i in reply]
         assert sample.training["topk_indices"] == [[i] for i in reply]
         assert sample.training["topk_log_probs"] == [[-i / 10] for i in reply]
+
+
+@given(text, st.booleans())
+def test_fallback_arguments_never_train_as_a_real_argument_with_the_same_name(value, truncated):
+    def recorded(arguments):
+        tool = {"id": "c", "type": "function", "function": {"name": "f", "arguments": arguments}}
+        record = call(0, [{"role": "user", "content": "go"}], answer("", tool_calls=[tool]))
+        assert provider_payload(atif_call(record.payload)) == record.payload
+        return make_trajectory([record]).trajectory
+
+    malformed = json.dumps([value]) if not truncated else json.dumps({"path": value})[:-1]
+    with pytest.raises(ValueError, match="one or more agent steps"):
+        trained_turns(recorded(malformed))
+    for arguments, expected in [("", {}), (json.dumps({"raw_arguments": malformed}), {"raw_arguments": malformed})]:
+        messages, trained = trained_turns(recorded(arguments))
+        assert trained == [1]
+        assert messages[1]["tool_calls"][0]["function"]["arguments"] == expected
