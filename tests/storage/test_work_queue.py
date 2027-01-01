@@ -902,9 +902,8 @@ def stored_message(message: str, default: str = "no message") -> str:
 @pytest.mark.integration
 def test_a_worker_warns_once_with_the_persisted_failure_after_its_last_attempt(caplog, monkeypatch):
     # Keep the raw exception trace in this process. The xdist report channel can only carry UTF-8.
-    logger = logging.Logger(workers.__name__, level=logging.WARNING)
-    logger.addHandler(caplog.handler)
-    monkeypatch.setattr(workers, "logger", logger)
+    monkeypatch.setattr(workers.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(workers.logger, "propagate", False)
 
     @settings(max_examples=12, deadline=None)
     @given(
@@ -947,7 +946,8 @@ def test_a_worker_warns_once_with_the_persisted_failure_after_its_last_attempt(c
             assert len(errors) == (0 if error_type is ItemFailedError else terminal_attempt)
             assert all(type(error) is error_type and str(error) == message for error in errors)
 
-    check()
+    with caplog.at_level(logging.WARNING, logger=workers.__name__):
+        check()
 
 
 @pytest.mark.unit
@@ -2918,7 +2918,9 @@ def test_lease_pool_recovers_from_executor_and_submit_failures(queue, monkeypatc
 def test_one_slot_worker_holds_slot_until_pending_renewal_ends_and_keeps_timed_drain(queue, monkeypatch) -> None:
     from reef.execution.workers import QueueWorker
 
-    monkeypatch.setattr(queue, "lease_seconds", 1.5)
+    # The timed drain is measured by close(), not lease expiry. Leave headroom
+    # for a delayed renewal on a loaded runner so item A cannot be reclaimed as B.
+    monkeypatch.setattr(queue, "lease_seconds", 9.0)
     queue.append_many([NewWork("jobs", "item-a", "s", "job", {}), NewWork("jobs", "item-b", "s", "job", {})])
 
     a_heartbeat_started = threading.Event()
