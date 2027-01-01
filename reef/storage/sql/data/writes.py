@@ -369,6 +369,15 @@ class ItemWrites:
                 connection, owner, (row["segment_id"] for row in values.values() if row["segment_id"])
             )
             sequences = self.database.write_new_items(connection, list(values.values()))
+            # PostgreSQL READ COMMITTED can lose a conflicting row to a delete between INSERT and SELECT.
+            # Retry only the vanished IDs, before deriving uses, sets, totals or nodes from the inserted rows.
+            skipped = [item_id for item_id in values if item_id not in sequences]
+            stored_rows = self.database.rows(connection, owner, skipped, content=False) if skipped else {}
+            while missing := [item_id for item_id in skipped if item_id not in stored_rows]:
+                sequences.update(self.database.write_new_items(connection, [values[item_id] for item_id in missing]))
+                skipped = [item_id for item_id in missing if item_id not in sequences]
+                if skipped:
+                    stored_rows.update(self.database.rows(connection, owner, skipped, content=False))
             if self.item_deletes.lifecycle is not None and sequences:
                 # Check after the unique insert, which serializes with deactivation. Never read retained payloads.
                 inactive = self.database.deleted_table
@@ -396,8 +405,6 @@ class ItemWrites:
             )
             # Check every create against the first row for this ID, including concurrent retries. A conflict rolls
             # back all inserts of this batch.
-            kept = [item_id for item_id in values if item_id not in sequences]
-            stored_rows = self.database.rows(connection, owner, kept, content=False) if kept else {}
             stored = {item.item_id: item for item in stored_items(list(stored_rows.values()))}
             for item, _, digest in prepared:
                 row = stored_rows[item.item_id] if item.item_id in stored_rows else values[item.item_id]
