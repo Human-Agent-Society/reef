@@ -125,6 +125,10 @@ def normalize_tool_call(call: Mapping[str, Any]) -> dict[str, Any]:
                 function["arguments"] = arguments_value(arguments)
             except ValueError:
                 function["arguments"] = {}
+            # The recorded call keeps the raw text. Jinja templates can require a mapping
+            # even for an invalid call that only supplies context for a later reply.
+            if not isinstance(function["arguments"], Mapping):
+                function["arguments"] = {}
         normalized["function"] = function
     return normalized
 
@@ -235,7 +239,7 @@ def trained_turns(
     if any(not isinstance(value, bool) for value in copied):
         raise ValueError("ATIF is_copied_context must be a boolean")
     # An empty argument string means no arguments. A nonempty value that was not an object cannot train
-    # as the synthetic object that ATIF uses to carry it. Its original text stays available as context.
+    # as the synthetic object that ATIF uses to carry it. The original text stays in the recorded call.
     invalid_arguments = [
         any(
             wrapped_arguments(call) and call["arguments"].get("raw_arguments") not in ("", None)

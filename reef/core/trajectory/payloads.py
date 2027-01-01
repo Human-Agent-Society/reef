@@ -202,6 +202,16 @@ def wrapped_arguments(call: Mapping[str, Any]) -> bool:
     return isinstance(reef, Mapping) and reef.get("wrapped_arguments") is True
 
 
+def chat_arguments(call: Mapping[str, Any]) -> str:
+    """The argument string for a projected Chat tool call, including non-object provider values."""
+    if not wrapped_arguments(call):
+        return json.dumps(call["arguments"])
+    raw = call["arguments"].get("raw_arguments")
+    if raw is None or raw == "":
+        return "{}"
+    return raw if isinstance(raw, str) else json.dumps(raw)
+
+
 def arguments_value(text: str) -> JsonValue:
     """The JSON value of a tool call's ``arguments`` string. ``ValueError`` for text that is not JSON, that has a
     number too long or brackets too deep for Python to read, or whose value has no UTF-8 form, such as half of an

@@ -287,3 +287,22 @@ def test_fallback_arguments_never_train_as_a_real_argument_with_the_same_name(va
         messages, trained = trained_turns(recorded(arguments))
         assert trained == [1]
         assert messages[1]["tool_calls"][0]["function"]["arguments"] == expected
+
+
+@given(st.sampled_from([0, False, [], [1], 3.5, "[]", "false", "42", '"text"', "null"]))
+def test_non_object_arguments_survive_chat_projection_and_a_later_trainable_turn(raw):
+    tool = {"type": "tool_use", "id": "t", "name": "f", "input": raw}
+    question = {"role": "user", "content": "go"}
+    first = call(0, [question], {"type": "message", "content": [tool]})
+    results = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "bad"}]}
+    second = call(
+        1,
+        [question, {"role": "assistant", "content": [tool]}, results],
+        {"type": "message", "content": [{"type": "text", "text": "Done"}]},
+    )
+    trajectory = make_trajectory([first, second]).trajectory
+    projected = atif_messages(trajectory)[1]["tool_calls"][0]["function"]["arguments"]
+    assert projected == (raw if isinstance(raw, str) else json.dumps(raw))
+    messages, trained = trained_turns(trajectory)
+    assert trained == [3] and messages[3]["content"] == "Done"
+    assert messages[1]["tool_calls"][0]["function"]["arguments"] == {}
