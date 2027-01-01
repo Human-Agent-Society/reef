@@ -800,7 +800,7 @@ def test_a_trajectory_keeps_a_different_resend_of_a_reply_as_copied_context() ->
     Trajectory.model_validate(trajectory)
 
 
-def test_a_responses_call_with_a_string_input_gives_its_output_items_as_agent_steps() -> None:
+def test_a_responses_call_with_a_string_input_gives_its_output_items_as_one_agent_step() -> None:
     # The Responses API takes one user message as a string ``input``, so the payload has no message list.
     payload = {
         "model": "m",
@@ -821,10 +821,9 @@ def test_a_responses_call_with_a_string_input_gives_its_output_items_as_agent_st
         ("system", "Be brief"),
         ("user", "List the files"),
         ("agent", ""),
-        ("agent", ""),
     ]
     assert steps[2]["reasoning_content"] == "Run ls"
-    assert steps[3]["tool_calls"] == [{"tool_call_id": "c1", "function_name": "ls", "arguments": {}}]
+    assert steps[2]["tool_calls"] == [{"tool_call_id": "c1", "function_name": "ls", "arguments": {}}]
     assert [tool["function"]["name"] for tool in trajectory["agent"]["tool_definitions"]] == ["ls"]
     Trajectory.model_validate(trajectory)
 

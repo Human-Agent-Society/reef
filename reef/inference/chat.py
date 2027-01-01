@@ -27,11 +27,11 @@ from typing import Any
 
 import jinja2
 
+from reef.core.chat_requests import prompt_text_parts
 from reef.core.errors import UpstreamStatusError
 from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
-from reef.core.trajectory.atif import prompt_text_parts
-from reef.core.trajectory.rendering import merge_leading_system
+from reef.core.trajectory.rendering import normalize_messages_for_template
 from reef.inference.anthropic import anthropic_request, anthropic_response
 from reef.inference.chat_streaming import ChatStreamRelay, _AnthropicEventWriter, _OpenAIChunkWriter, _StreamWriter
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
@@ -417,14 +417,14 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             return captured.text, meta
         self.load_tokenizers()
         tokenizer = self.decoding_tokenizer
-        tokens = captured.output_ids
         with self.decoding_lock:
-            if call.tool_parser is not None and captured.finish_reason == "stop" and tokens:
-                # Parser markers can themselves be special tokens. Drop only a terminal EOS or matched stop ID.
-                if tokens[-1] in (getattr(tokenizer, "eos_token_id", None), meta.get("stop_reason")):
-                    tokens = tokens[:-1]
+            tokens = self.reply_tokens(call, captured)
             text = tokenizer.decode(tokens, skip_special_tokens=call.tool_parser is None)
         return text, meta
+
+    def reply_tokens(self, call: ChatCall, captured: CapturedGeneration) -> list[int]:
+        """Sampled tokens for local decoding. An engine can omit terminal tokens from the text only."""
+        return captured.output_ids
 
     def _response_from_capture(self, call: ChatCall, captured: CapturedGeneration, tool_parser: Any) -> dict[str, Any]:
         """The OpenAI-shaped response of one exact sample."""
@@ -697,29 +697,15 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             entry = dict(message)
             if "content" in entry:
                 entry["content"] = text_only_content(entry["content"])
-            if entry.get("role") == "developer":
-                # Chat templates know system, not developer; training renders developer as system too.
-                entry["role"] = "system"
             tool_calls = entry.get("tool_calls")
             if isinstance(tool_calls, list):
-                normalized_calls = []
                 for call in tool_calls:
                     if not isinstance(call, Mapping) or not isinstance(call.get("function"), Mapping):
                         raise ValueError("assistant tool_calls must contain function objects")
-                    normalized_call = dict(call)
-                    function = dict(call["function"])
-                    arguments = function.get("arguments")
-                    if isinstance(arguments, str):
-                        try:
-                            function["arguments"] = json.loads(arguments)
-                        except json.JSONDecodeError as exc:
-                            raise ValueError("assistant tool-call arguments must be valid JSON") from exc
-                    normalized_call["function"] = function
-                    normalized_calls.append(normalized_call)
-                entry["tool_calls"] = normalized_calls
+            elif tool_calls:
+                raise ValueError("assistant tool_calls must contain function objects")
             normalized.append(entry)
-        # The same fold that training's normalizer applies, so a served prompt and its sample's prompt agree.
-        return merge_leading_system(normalized)
+        return normalize_messages_for_template(normalized, strict_arguments=True)
 
     def reasoning_is_pre_opened(self, prompt_ids: list[int]) -> bool:
         """Whether the reply to the rendered prompt ``prompt_ids`` starts in reasoning.

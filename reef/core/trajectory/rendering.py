@@ -18,7 +18,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from reef.core.trajectory.atif import atif_messages, prompt_text_parts, recorded_payloads, step_finish_reason
+from reef.core.chat_requests import prompt_text_parts
+from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, SAMPLED_PREFIX_FINISH_REASONS
 from reef.core.trajectory.payloads import arguments_value, wrapped_arguments
 from reef.protocol.base import ReefError
@@ -75,13 +76,14 @@ def merge_leading_system(messages: Sequence[Mapping[str, Any]]) -> list[dict[str
 
 
 def normalize_messages_for_template(
-    messages: Sequence[Mapping[str, Any]], *, keep_images: bool = False
+    messages: Sequence[Mapping[str, Any]], *, keep_images: bool = False, strict_arguments: bool = False
 ) -> list[dict[str, Any]]:
     """Messages as a chat template expects them: text content, chat roles, tool arguments as objects, one leading
     system message (``merge_leading_system``).
 
     Text parts of a request use the line breaks of ``prompt_text_parts``. A trajectory's generated replies
     must already be joined as they were sampled (``atif_messages`` with ``fold_replies``).
+    With ``strict_arguments``, reject malformed tool arguments in an incoming request.
     With ``keep_images``, the content of a message with an image stays a list of its text and ``image_url`` parts.
     ``ValueError``: a message holds an image without ``keep_images``, so its text alone would train; or, with it, an
     image that cannot train (``check_training_image``), or one in a message that is not a user or tool message.
@@ -108,12 +110,14 @@ def normalize_messages_for_template(
             text = prompt_text_parts(content)
             entry["content"] = text if text is not None else flatten_content(content)
         if entry.get("tool_calls"):
-            entry["tool_calls"] = [normalize_tool_call(call) for call in entry["tool_calls"]]
+            entry["tool_calls"] = [
+                normalize_tool_call(call, strict_arguments=strict_arguments) for call in entry["tool_calls"]
+            ]
         normalized.append(entry)
     return merge_leading_system(normalized)
 
 
-def normalize_tool_call(call: Mapping[str, Any]) -> dict[str, Any]:
+def normalize_tool_call(call: Mapping[str, Any], *, strict_arguments: bool = False) -> dict[str, Any]:
     """A tool call with its function arguments as an object, as chat templates render them."""
     normalized = dict(call)
     function = normalized.get("function")
@@ -123,7 +127,9 @@ def normalize_tool_call(call: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(arguments, str):
             try:
                 function["arguments"] = arguments_value(arguments)
-            except ValueError:
+            except ValueError as error:
+                if strict_arguments:
+                    raise ValueError("assistant tool-call arguments must be valid JSON") from error
                 function["arguments"] = {}
         normalized["function"] = function
     return normalized

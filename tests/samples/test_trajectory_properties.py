@@ -5,7 +5,7 @@ import sys
 from unittest.mock import Mock
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.core.errors import CLIENT_DISCONNECT_ERROR
@@ -162,7 +162,9 @@ def test_request_cache_accounts_for_parsed_arguments_and_preserves_the_uncached_
             assert cache.held_bytes >= sum(sys.getsizeof(row) for row in rows)
 
 
+# A cold process imports the Responses SDK lazily when converting its first recorded call.
 # Fixes: 064a62077
+@settings(deadline=None)
 @given(text, parts)
 def test_responses_string_input_and_output_parts_are_projected_as_one_turn(prompt, chunks):
     content = [{"type": "output_text", "text": value} for value in chunks]

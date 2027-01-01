@@ -13,11 +13,25 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from reef.core.chat_requests import strip_billing_header_blocks
+from reef.core.chat_requests import (
+    anthropic_assistant_message,
+    anthropic_prompt,
+    prompt_text_parts,
+    responses_prompt,
+    responses_reply,
+    strip_billing_header_blocks,
+)
 from reef.core.errors import unfinished_reason
 from reef.core.trajectory.atif_calls import folded_steps, payload_provider, plain_message, response_metrics
 from reef.core.trajectory.index import atif_form, value_bytes
-from reef.core.trajectory.payloads import OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, message_entry, wrapped_arguments
+from reef.core.trajectory.payloads import (
+    ANTHROPIC,
+    OPENAI_CHAT,
+    OPENAI_RESPONSES,
+    atif_agent,
+    message_entry,
+    wrapped_arguments,
+)
 from reef.core.trajectory.streams import recorded_response
 from reef.protocol.base import canonical_json, finite_float
 from reef.protocol.records import AgentRecord
@@ -87,22 +101,6 @@ def recorded_payload(item: TrajectorySample) -> Mapping[str, Any]:
     if any(key in last for key in ("messages", "input", "prompt")):
         return last
     return {**_project_exchange(item.trajectory), **last}
-
-
-def prompt_text_parts(content: object) -> str | None:
-    """Join the parts of a prompt with line breaks, or return None unless all parts are text.
-
-    A message in a request can include a previous assistant turn. Its parts have the same boundaries as a
-    user's. Generated reply fragments can split a word and are joined before normalization.
-    """
-    if not isinstance(content, list) or not content:
-        return None
-    texts: list[str] = []
-    for part in content:
-        if not isinstance(part, Mapping) or part.get("type") != "text" or not isinstance(part.get("text"), str):
-            return None
-        texts.append(part["text"])
-    return "\n".join(texts)
 
 
 def prompt_of(sample: TrajectorySample) -> str | None:
@@ -218,6 +216,7 @@ class TrajectoryBuilder:
     summaries of the records when ``include_records`` is true and is empty otherwise.
     ``record_ids`` holds the ID of each record added, in order;
     ``first`` and ``last`` are the first and the last record added, both None exactly when none was added.
+    ``agent_tools`` holds the last request's tools in the engine's chat dialect.
     ``unfinished_entries`` is the number of entries at the end of ``entries`` that hold the last record's reply when
     that reply is unfinished (``unfinished_reason``), else 0. ``last_replies`` holds the reply messages of the last
     record when its reply is finished, which are then the end of ``history``, and is empty otherwise.
@@ -237,6 +236,7 @@ class TrajectoryBuilder:
     last: AgentRecord | None = None
     unfinished_entries: int = 0
     last_replies: list[Mapping[str, Any]] = field(default_factory=list)
+    agent_tools: dict[str, Any] = field(default_factory=dict)
 
     def add(self, record: AgentRecord) -> None:
         """Add the messages of ``record`` that the last record did not have, and its responses. The last agent step
@@ -257,8 +257,7 @@ class TrajectoryBuilder:
             record = replace(record, payload={**record.payload, "response": recorded_response(stored)})
         if self.unfinished_entries:
             self.entries = self.entries[: -self.unfinished_entries]
-        provider = message_provider(record.payload)
-        request, responses = exchange_messages(record.payload)
+        provider, request, responses, self.agent_tools = training_exchange(record.payload)
         simple: list[bool] = []
         asked = len(self.history) - len(self.last_replies)
         for index, (previous, was_simple, current) in enumerate(
@@ -287,7 +286,6 @@ class TrajectoryBuilder:
         response = record.payload.get("response")
         metrics = response_metrics(response) if isinstance(response, Mapping) else None
         if reason is not None:
-            # Each step of the reply names the reason, because a Responses reply has one step for each output item.
             ended = {"finish_reason": reason}
             reply = [
                 [{**step, "metrics": {"extra": ended}} if step.get("source") == "agent" else step for step in entry]
@@ -328,8 +326,7 @@ class TrajectoryBuilder:
         model = last.payload.get("model")
         if isinstance(model, str):
             agent["model_name"] = model
-        if "tools" in last.payload:
-            agent.update(atif_agent(last.payload["tools"], message_provider(last.payload)))
+        agent.update(self.agent_tools)
         reef: dict[str, Any] = {"source_agent_record_id": primary, "reward": reward, "feedback": feedback}
         if self.include_records:
             reef["records"] = list(self.kept)
@@ -467,6 +464,40 @@ def has_output(message: Mapping[str, Any]) -> bool:
         if key not in ("role", "type", "id", "status", "text_available")
         and not (key == "content" and isinstance(value, list))
     )
+
+
+def training_exchange(
+    payload: Mapping[str, Any]
+) -> tuple[str, list[Mapping[str, Any]], list[Mapping[str, Any]], dict[str, Any]]:
+    """The conversation and tools as the engine read them, before comparing consecutive requests.
+
+    Raw provider messages are still the source of truth for storage and round trips. Imported calls
+    can use explicit training messages or provider-specific blocks outside Reef's serving dialects.
+    Keep their original projection in those cases.
+    """
+    provider = message_provider(payload)
+    response = payload.get("response")
+    replies: list[Mapping[str, Any]]
+    if isinstance(response, Mapping) and not response.get("training"):
+        try:
+            if provider == OPENAI_RESPONSES and isinstance(response.get("output"), list):
+                prompt = responses_prompt(payload)
+                output = response["output"]
+                replies = [responses_reply(output)] if output else []
+            elif provider == ANTHROPIC and "content" in response:
+                prompt = anthropic_prompt(payload)
+                replies = [anthropic_assistant_message(response["content"], 0, separator="")]
+            else:
+                prompt = None
+            if prompt is not None:
+                tools = atif_agent(prompt["tools"], OPENAI_CHAT) if "tools" in prompt else {}
+                return OPENAI_CHAT, prompt["messages"], replies, tools
+        except (ValueError, TypeError, KeyError):
+            # Unsupported rich or provider-specific content still needs a lossless ATIF projection.
+            pass
+    request, messages = exchange_messages(payload)
+    tools = atif_agent(payload["tools"], provider) if "tools" in payload else {}
+    return provider, request, messages, tools
 
 
 def exchange_messages(payload: Mapping[str, Any]) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
