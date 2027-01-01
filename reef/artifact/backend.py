@@ -596,6 +596,11 @@ class ArtifactBackend(Plugin, ABC):
             cached = self._backends.keys() | self._builds.keys()
         return tuple(sorted(cached | set(self.persisted_local_scenarios())))
 
+    def reclaim_local_checkouts(self) -> None:
+        """Retry local checkout removal after readers leave, even if no new scenario is opened.
+        Services without control call this on their own disk. The default keeps no checkout cache."""
+        return
+
     def reclaim_discarded(self) -> None:
         """Free the storage that discarded content still holds. Control's sweep calls it on its schedule
         (``EndedWorkSweeper``). The default frees nothing: it fits a store whose discard frees the content's storage

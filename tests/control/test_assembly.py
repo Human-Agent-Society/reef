@@ -327,3 +327,42 @@ def test_invalid_publisher_interval_never_acquires_the_standby_lease() -> None:
     finally:
         storage.close()
         coordination.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("restart", [False, True])
+def test_an_idle_follower_retries_checkout_cleanup_after_the_last_reader_exits(tmp_path, restart):
+    import os
+
+    from reef.artifact.git_lfs import GitLFSRepositoryBackend
+    from reef.artifact.git_lfs_cache import forget_checkout, lock_marker
+
+    if os.name == "nt":
+        pytest.skip("cross-process checkout locks use flock")
+
+    cache = tmp_path / "cache"
+    backends = GitLFSRepositoryBackend.factory(tmp_path / "remote.git", work_dir=tmp_path / "work", cache_dir=cache)
+    with assemble_dispatcher(
+        backends,
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+        components=frozenset({"harness"}),
+    ) as dispatcher:
+        queue, registry = dispatcher.coordination.work_queue, dispatcher.lifecycle.registry
+        follower = DeletedScenarioFollower(queue, registry)
+        entry = cache / ("a" * 40)
+        marker = cache / ".checkouts" / entry.name
+        entry.mkdir(parents=True)
+        marker.parent.mkdir(exist_ok=True)
+        # An inherited reader can outlive the path that pinned it, then exit without a Python finalizer.
+        reader = lock_marker(marker)
+        try:
+            forget_checkout(entry)
+            follower.run_round()
+            assert entry.is_dir() and marker.stat().st_size
+        finally:
+            os.close(reader)
+        if restart:
+            follower = DeletedScenarioFollower(queue, registry)
+        follower.run_round()
+        assert not entry.exists() and not marker.exists()

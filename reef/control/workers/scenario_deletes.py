@@ -92,6 +92,8 @@ class DeletedScenarioFollower(IntervalWorker):
         for item in self.queue.read_changes(DELETES_QUEUE, self.after_sequence):
             self.registry.drop_deleted(item.scenario)
             self.after_sequence = item.changed_sequence
+        # A reader can exit without running its finalizer after the last queue change.
+        self.registry.factory.backend_factory.reclaim_local_checkouts()
 
 
 class DeletedScenarioCleanup:
