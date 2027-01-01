@@ -28,7 +28,12 @@ def wait_for_version(previous: str | None = None) -> str:
 
 def ask(question: str) -> tuple[str, str]:
     """One model call through Reef; return the answer and the call's receipt."""
-    request = {"model": "active", "messages": [{"role": "user", "content": question}], "max_tokens": 64}
+    request = {
+        "model": "active",
+        "messages": [{"role": "user", "content": question}],
+        "max_tokens": 64,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
     body, receipt = client.inference_with_record(SCENARIO, "/v1/chat/completions", request)
     return body["choices"][0]["message"]["content"], receipt
 
