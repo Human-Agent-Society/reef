@@ -65,6 +65,9 @@ class CommitSequence:
         self.repository = repository
         self.store = store
         self.lock = RLock()
+        # Training has its own recorded-retry path. An interrupted artifact operation
+        # needs a history check on the next access, even if storage is still offline.
+        self.operation_unsettled = False
         # A lone trainer's preparation holds the operation lock across proposer
         # calls and evaluation rollouts, neither of which changes committed
         # snapshots. With several trainers a preparation runs outside it; the
@@ -129,6 +132,7 @@ class CommitSequence:
         if not self.store.durable:
             sync = ArtifactHeadSync("synchronized")
         self.status_snapshot = (record.commit_number, training, sync)
+        self.operation_unsettled = False
 
     def record_head_sync(self, sync: ArtifactHeadSync) -> None:
         """Update the backend result without changing the committed number or training outcome."""

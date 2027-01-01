@@ -335,12 +335,19 @@ class ScenarioRegistry:
         if not self.directory.has(scenario):
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
         current = self.get_loaded(scenario)
-        if current is not None:
+        if current is not None and not current.commits.operation_unsettled:
             return current
         with self.lock_for(scenario):
             if not self.directory.has(scenario):
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            return self._resolve(scenario, None, True, known_existing=True)
+            current = self._resolve(scenario, None, True, known_existing=True)
+            if current.commits.operation_unsettled:
+                with current.commits.lock:
+                    records = current.store.history()
+                    if records and records[-1].commit_number > current.commit_number:
+                        return self.reload(scenario)
+                    current.commits.operation_unsettled = False
+            return current
 
     @contextmanager
     def lock_for(self, scenario: str, *, blocking: bool = True) -> Iterator[bool]:

@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pytest
 from hypothesis import example, given, settings
@@ -247,3 +248,74 @@ def test_scenario_readers_and_served_models_do_not_race_unload_or_reload(orders)
             t1.join(timeout=15)
             assert not t1.is_alive() and not t2.is_alive()
             assert errors == []
+
+
+def publication_dispatcher(root):
+    return assemble_dispatcher(
+        backend_factory=InMemoryRepositoryBackend.factory(directory=root / "repository"),
+        local_artifact_dir=root / "staged",
+        scenario_storage=SQLiteScenarioStorage(directory=root / "records"),
+        coordination=memory_coordination(),
+    ).start()
+
+
+def weight_commit(root):
+    path = root / "candidate"
+    path.mkdir()
+    (path / "model.txt").write_text("candidate")
+    return TrainingCommit(state=None, artifact=Artifact.local(path))
+
+
+@pytest.mark.integration
+@settings(max_examples=4, deadline=None)
+@given(unavailable=st.integers(0, 3))
+def test_an_activation_with_a_lost_reply_does_not_block_the_next_operation(unavailable):
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        with closing(publication_dispatcher(root)) as dispatcher:
+            scenario = dispatcher.lifecycle.registry.get_or_create("demo")
+            seed = scenario.serving_artifact_id()
+            scenario.training_commits.commit(weight_commit(root))
+            active = scenario.serving_artifact_id()
+            assert active != seed
+            append = scenario.commits.append
+
+            def lost(record):
+                append(record)
+                raise ConnectionError("reply lost")
+
+            with patch.object(scenario.commits, "append", side_effect=lost), pytest.raises(ConnectionError):
+                dispatcher.serving.activate("demo", seed)
+            with patch.object(scenario.store, "history", side_effect=ConnectionError("still down")):
+                for _ in range(unavailable):
+                    with pytest.raises(ConnectionError):
+                        dispatcher.serving.activate("demo", active)
+            dispatcher.serving.activate("demo", active)
+            current = dispatcher.lifecycle.registry.require("demo")
+            assert current.commit_number == current.store.history()[-1].commit_number
+            assert current.serving_artifact_id() == active
+
+
+@pytest.mark.integration
+def test_an_artifact_push_allows_readers_to_observe_only_the_previous_commit(tmp_path, monkeypatch):
+    with closing(publication_dispatcher(tmp_path)) as dispatcher:
+        scenario = dispatcher.lifecycle.registry.get_or_create("demo")
+        previous = scenario.artifact_selection()
+        publish = scenario.repository.publish
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_publish(*args, **kwargs):
+            entered.set()
+            assert release.wait(timeout=10)
+            return publish(*args, **kwargs)
+
+        monkeypatch.setattr(scenario.repository, "publish", slow_publish)
+        with ThreadPoolExecutor(2) as pool:
+            work = pool.submit(scenario.training_commits.commit, weight_commit(tmp_path))
+            try:
+                assert entered.wait(timeout=5)
+                assert pool.submit(scenario.artifact_selection).result(timeout=2) == previous
+            finally:
+                release.set()
+            work.result(timeout=5)
+        assert scenario.artifact_selection() != previous
