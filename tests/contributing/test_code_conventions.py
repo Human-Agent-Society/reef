@@ -1242,3 +1242,25 @@ ignore{".suppress" if module else ""}(Exception)
 """
     findings = policy.inspect_source(source, "reef/example.py")
     assert [f.line for f in findings if f.rule == "broad-except"] == ([7] if global_write else [])
+
+
+@pytest.mark.unit
+@given(depth=st.integers(1, 5), recursive=st.booleans(), replace=st.booleans())
+def test_transitive_calls_invalidate_only_reachable_global_writes(policy, depth, recursive, replace):
+    source = """from contextlib import suppress as ignore
+def disable():
+    global ignore
+    ignore = print
+def replace():
+    global disable
+    disable = print
+"""
+    action = "replace()" if replace else "pass"
+    for index in range(depth):
+        source += f"def layer{index}():\n    {action}\n"
+        action = f"layer{index}()"
+    if recursive:
+        source += "    if flag: layer0()\n"
+    source += f"{action}\ndisable()\nignore(Exception)\n"
+    findings = policy.inspect_source(source, "reef/example.py")
+    assert any(f.rule == "broad-except" for f in findings) == replace

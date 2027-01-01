@@ -236,6 +236,7 @@ class GlobalWrites:
     possible: set[str]
     overwritten: set[str]
     aliases: set[str]
+    calls: set[str | None]
 
 
 def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrites:
@@ -287,13 +288,15 @@ def global_writes(function: ast.FunctionDef, builtin_print: bool) -> GlobalWrite
             overwritten.clear()
             break
     # Class bodies run immediately, with their own global declarations. Methods run later.
+    calls = scope.calls.copy()
     classes = scope.classes.copy()
     while classes:
         child = lexical_bindings(classes.pop().body)
         classes.extend(child.classes)
+        calls.update(child.calls)
         possible.update(child.bound & child.declared)
         aliases.update(binding for name, binding in child.imports if name in child.declared)
-    return GlobalWrites(possible, overwritten, aliases)
+    return GlobalWrites(possible, overwritten, aliases, calls)
 
 
 @dataclass
@@ -304,6 +307,7 @@ class LexicalBindings:
     declared: set[str]
     classes: list[ast.ClassDef]
     imports: set[tuple[str, str]]
+    calls: set[str | None]
 
 
 def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
@@ -312,6 +316,7 @@ def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
     declared: set[str] = set()
     classes: list[ast.ClassDef] = []
     imports: set[tuple[str, str]] = set()
+    calls: set[str | None] = set()
     pending: list[ast.AST] = list(body)
     while pending:
         part = pending.pop()
@@ -339,12 +344,14 @@ def lexical_bindings(body: list[ast.stmt]) -> LexicalBindings:
         elif isinstance(part, ast.Name) and isinstance(part.ctx, (ast.Store, ast.Del)):
             bound.add(part.id)
         else:
+            if isinstance(part, ast.Call):
+                calls.add(part.func.id if isinstance(part.func, ast.Name) else None)
             if isinstance(part, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and part.name:
                 bound.add(part.name)
             if isinstance(part, ast.MatchMapping) and part.rest:
                 bound.add(part.rest)
             pending.extend(ast.iter_child_nodes(part))
-    return LexicalBindings(bound, declared, classes, imports)
+    return LexicalBindings(bound, declared, classes, imports, calls)
 
 
 def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | None = None) -> Iterator[ast.Call]:
@@ -383,6 +390,32 @@ def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | No
         if not class_globals:
             return names
         return {key.removeprefix("@outer:") for key in names if key.startswith("@outer:")}
+
+    def apply_calls(targets: set[str], definite: bool, names: set[str]) -> None:
+        """Follow each reachable definition once. Nested calls may execute conditionally."""
+        entry = enclosing(names)
+        outer = entry.copy()
+        pending = list(targets)
+        visited: set[str] = set()
+        while pending:
+            key = pending.pop()
+            if key in visited:
+                continue
+            visited.add(key)
+            summary = effects[key]
+            if definite and key in targets:
+                for name in summary.overwritten:
+                    bind(outer, name, module=True)
+            outer.update(f"{name}@other" for name in summary.possible)
+            for binding in summary.aliases:
+                record_alias(outer, binding, 0)
+            for callee in summary.calls:
+                known = set(functions.get(callee, ())) & entry if callee else set()
+                pending.extend(known & effects.keys())
+                if not known or f"{callee}@other" in entry:
+                    # An unresolved call may replace any function visible at this call site.
+                    outer.update(f"{name}@other" for name in functions)
+        publish_outer(names, outer)
 
     def publish_outer(names: set[str], outer: set[str]) -> None:
         """Carry module changes along class control-flow paths without publishing class locals."""
@@ -827,17 +860,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str], entry: set[str] | No
                             exception_scopes[-1][1].update(names)
                         for live in targets.values():
                             live.update(enclosing(names))
-                        summaries = [effects[key] for key in targets if key in effects]
-                        if summaries:
-                            outer = enclosing(names).copy()
-                            for summary in summaries:
-                                if definite:
-                                    for name in summary.overwritten:
-                                        bind(outer, name, module=True)
-                                outer.update(f"{name}@other" for name in summary.possible)
-                                for binding in summary.aliases:
-                                    record_alias(outer, binding, 0)
-                            publish_outer(names, outer)
+                        if roots := targets.keys() & effects.keys():
+                            apply_calls(roots, definite, names)
                     else:
                         yield from scan(ast.iter_child_nodes(node), names, local_imports)
                     # Calls can fail inside conditions and assignment expressions,
