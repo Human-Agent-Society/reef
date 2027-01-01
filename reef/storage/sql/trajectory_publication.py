@@ -153,14 +153,22 @@ class TrajectoryPublisher:
             # Staged files have fresh IDs. Pin them against reclaim on this connection before the
             # work row so a slow backing store cannot block lease renewal or cancellation.
             held_segments = frozenset(row["segment_id"] for row in pending.values.values() if row["segment_id"])
-            self.store.check_segments(connection, owner, held_segments)
+            receipt = select(self.table).filter_by(**key)
+            # A retry after a purge can stage a replacement file it will never publish. This unlocked
+            # lookup only skips that read. The locked checks below still decide every replay.
+            replay = (
+                bool(held_segments)
+                and connection.scalar(receipt.with_only_columns(self.table.c.group_number)) is not None
+            )
+            if not replay:
+                self.store.check_segments(connection, owner, held_segments)
             # The work row precedes shared data writes. Never take WORK_SEQUENCE here.
             current = self.queue.row(connection, claim.queue, claim.id, lock=True)
             if current is None or current.created_sequence != claim.created_sequence:
                 raise WorkLeaseLostError("the claimed work item no longer exists")
             if current.payload.get("owner") != owner:
                 raise ValueError("the stored work payload must name the trajectory owner")
-            previous = connection.execute(select(self.table).filter_by(**key)).mappings().first()
+            previous = connection.execute(receipt).mappings().first()
             if previous is not None:
                 if (
                     previous["data_schema"] != self.store.schema
@@ -169,6 +177,8 @@ class TrajectoryPublisher:
                 ):
                     raise ItemConflictError(f"trajectory group {group_number} was already published with other input")
                 return saved_receipt(previous)
+            if replay:
+                raise WorkLeaseLostError("the publication receipt was removed during replay")
 
             self.queue.check_holder(current, claim.queue, claim.id, worker, server_time(connection), claim=claim)
             (stored,) = writes.write_creates(

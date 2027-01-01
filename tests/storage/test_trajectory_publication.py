@@ -262,7 +262,15 @@ def test_reclaim_is_excluded_but_the_claim_can_change_during_segment_io(publishe
     original = first.store.segments.check_readable
     checked = []
 
+    def assert_pinned(segments):
+        with other.store.transaction() as connection:
+            segment = other.store.segment_table.c.segment_id
+            query = select(segment).where(segment.in_(segments))
+            assert set(connection.scalars(query)) == set(segments)
+            assert connection.scalar(query.with_for_update(skip_locked=True)) is None
+
     def check_readable(owner, segments):
+        assert_pinned(segments)
         original(owner, segments)
         checked.extend(segments)
         with other.store.transaction() as connection:
@@ -277,10 +285,7 @@ def test_reclaim_is_excluded_but_the_claim_can_change_during_segment_io(publishe
 
     def check_pin(*args, **kwargs):
         result = write(*args, **kwargs)
-        with other.store.transaction() as connection:
-            segment = other.store.segment_table.c.segment_id
-            row = select(segment).where(segment.in_(checked)).with_for_update(skip_locked=True)
-            assert connection.scalar(row) is None
+        assert_pinned(checked)
         return result
 
     monkeypatch.setattr(first.store.item_writes, "write_creates", check_pin)
@@ -293,3 +298,25 @@ def test_reclaim_is_excluded_but_the_claim_can_change_during_segment_io(publishe
         assert receipt.items == visible(other)
         assert other.store.read("acme", "a").content == atif("a")
     assert len(checked) == 1
+
+
+def test_a_committed_receipt_after_purge_needs_no_new_segment_read(publishers, monkeypatch):
+    first, other = publishers
+    claim = take(first.queue)
+    monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", 0)
+    items = [trajectory("a")]
+    receipt = first.publish("acme", claim, 0, items)
+    other.store.delete("acme", "a")
+    other.store.deleted_items.purge("acme", "a")
+
+    def unreadable(owner, segments):
+        raise OSError("unavailable staged segment")
+
+    monkeypatch.setattr(first.store.segments, "check_readable", unreadable)
+    assert first.publish("acme", claim, 0, items) == receipt
+    with pytest.raises(ItemConflictError):
+        first.publish("acme", claim, 0, [trajectory("changed")])
+    with pytest.raises(OSError, match="unavailable staged segment"):
+        first.publish("acme", claim, 1, items)
+    assert visible(other) == ()
+    assert other.receipts("acme", claim) == (receipt,)
