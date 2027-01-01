@@ -37,7 +37,7 @@ from reef.inference.dialects import (
 )
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.engines.vllm.chat import VLLMInferenceHandler
-from reef.inference.http import InferenceProxyRuntime
+from reef.inference.http import InferenceProxyRuntime, UpstreamRequestHeaders
 from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.types import InferenceArtifact, converted_apis
 
@@ -577,7 +577,8 @@ def test_a_call_can_be_sent_again(path):
     assert backend.bodies[0] == backend.bodies[1]
 
 
-def test_token_native_chat_handler_forwards_session_key_headers():
+@given(st.lists(st.from_regex("[A-Za-z0-9_-]{1,24}", fullmatch=True), min_size=2, max_size=5), st.booleans())
+def test_session_keys_route_native_calls_without_overwriting_configured_headers(keys, custom):
     from reef.inference.chat import TokenNativeChatHandler
     from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact
 
@@ -585,17 +586,31 @@ def test_token_native_chat_handler_forwards_session_key_headers():
         generate_path = "/generate"
         error_label = "dummy"
 
-    handler = TokenNativeChatHandler("http://engine", client=DummyClient(), model_path="m")
-    unset_headers = handler.post_arguments(InferenceArtifact("a1"), "/generate", {"input_ids": [1]})["headers"]
-    assert "x-session-id" not in unset_headers and "x-reef-session-key" not in unset_headers
+    class ConfiguredHeaders(UpstreamRequestHeaders):
+        def headers(self, artifact, path):
+            return {"X-SMG-Routing-Key": "configured"} if custom else {}
 
-    token = REQUEST_SESSION_KEY.set("sess-42")
-    try:
-        headers = handler.post_arguments(InferenceArtifact("a1"), "/generate", {"input_ids": [1]})["headers"]
-    finally:
-        REQUEST_SESSION_KEY.reset(token)
-    assert headers["x-session-id"] == "sess-42"
-    assert headers["x-reef-session-key"] == "sess-42"
+    handler = TokenNativeChatHandler(
+        "http://engine", client=DummyClient(), model_path="m", request_headers=ConfiguredHeaders()
+    )
+
+    def headers():
+        return handler.post_arguments(InferenceArtifact("a1"), "/generate", {"input_ids": [1]})["headers"]
+
+    original = headers()
+    assert "x-session-id" not in original and "x-reef-session-key" not in original
+    assert "x-smg-routing-key" not in original
+    for key in keys:
+        token = REQUEST_SESSION_KEY.set(key)
+        try:
+            for _ in range(2):
+                sent = headers()
+                assert sent["x-session-id"] == sent["x-reef-session-key"] == key
+                sticky = [value for name, value in sent.items() if name.lower() == "x-smg-routing-key"]
+                assert sticky == ["configured" if custom else key]
+        finally:
+            REQUEST_SESSION_KEY.reset(token)
+        assert headers() == original
 
 
 class MessageTokenTokenizer:

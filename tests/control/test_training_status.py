@@ -64,6 +64,7 @@ def registry_double(scenario: SimpleNamespace, others: Mapping[str, SimpleNamesp
     return SimpleNamespace(
         training_status_scenario_names=tuple(scenarios),
         get_optional=scenarios.get,
+        get_settled=scenarios.get,
         loaded_scenarios=lambda: tuple(scenarios.values()),
         preload_errors={},
     )

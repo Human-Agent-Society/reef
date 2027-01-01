@@ -6,6 +6,10 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
@@ -366,3 +370,36 @@ def test_shutdown_reaches_all_executors_even_if_one_fails(tmp_path):
         ("dependent", "shutdown"),
         ("dependency", "shutdown"),
     ]
+
+
+@given(starts=st.lists(st.tuples(st.integers(0, 4), st.integers(0, 3), st.booleans()), min_size=1, max_size=3))
+@example(starts=[(0, 0, False), (0, 0, False)])
+@example(starts=[(3, 1, True)])
+@settings(max_examples=10, deadline=None)
+def test_start_mirrors_only_its_own_bytes_through_the_final_utf8_line(starts):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        child = root / "service"
+        child.mkdir()
+        mirrored = ""
+        for index, (pages, split, poll) in enumerate(starts):
+            prefix = "x" * (65536 * pages - split)
+            expected = prefix + "🐠\n" + f"end {index}\n"
+            tail = expected[len(prefix) :].encode()
+            script = f"import sys; sys.stdout.buffer.write(b'x' * {len(prefix)} + {tail!r})"
+            command = [sys.executable, "-c", script]
+            worker = ProcessWorker({}, [{"name": "service", "command": command}], child, 5, root / "config.yaml")
+            stack = _Stack({}, [], root, 5, root / "config.yaml")
+            stack._executors["service"] = UniProcExecutor.from_workers([worker])
+            with redirect_stdout(StringIO()) as terminal:
+                try:
+                    worker.start()
+                    assert worker._procs["service"].wait(timeout=10) == 0
+                    if poll:
+                        stack._drain_log("service")
+                        assert terminal.getvalue() == expected
+                finally:
+                    stack.shutdown(grace=0)
+            mirrored += expected
+            assert terminal.getvalue() == expected
+            assert (root / "service.log").read_text() == mirrored

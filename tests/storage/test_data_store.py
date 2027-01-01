@@ -2215,6 +2215,54 @@ def test_archiving_a_scenario_never_moves_an_owners_task_files(tmp_path):
         assert (store.task_path(item) / "instruction.md").read_text() == "Fix the bug.\n"
 
 
+def test_a_postgres_delete_between_insert_and_read_retries_only_the_missing_rows(
+    postgres_config, tmp_path, monkeypatch
+):
+    url, schema = postgres_config
+    with (
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        closing(PostgresDataStore(url, files, schema=schema)) as store,
+        closing(PostgresDataStore(url, files, schema=schema)) as deleter,
+    ):
+        store.create("acme", [trajectory("gone"), trajectory("kept")])
+        insert = store.write_new_items
+        attempts = []
+
+        def delete_conflict(connection, rows):
+            result = insert(connection, rows)
+            attempts.append([row["item_id"] for row in rows])
+            if len(attempts) == 1:
+                assert deleter.delete("acme", "gone")
+            return result
+
+        monkeypatch.setattr(store, "write_new_items", delete_conflict)
+        rows = store.create("acme", [trajectory(name) for name in ("gone", "kept", "new")])
+        assert [row.inserted for row in rows] == [True, False, True]
+        assert attempts == [["gone", "kept", "new"], ["gone"]]
+        assert store.count("acme", ItemFilter()) == 3
+
+
+@settings(max_examples=6, deadline=None)
+@given(st.integers(1, 4))
+@example(1)
+def test_repeated_creates_recover_when_a_conflicting_row_vanishes(times):
+    with closing(SQLiteDataStore(None, LocalTaskFileStore())) as store, pytest.MonkeyPatch.context() as patch:
+        # Simulate READ COMMITTED. A skipped ID can disappear before the next statement's snapshot.
+        insert = store.write_new_items
+
+        def skip_conflict(connection, rows):
+            nonlocal times
+            if times:
+                times -= 1
+                rows = [row for row in rows if row["item_id"] != "gone"]
+            return insert(connection, rows) if rows else {}
+
+        patch.setattr(store, "write_new_items", skip_conflict)
+        rows = store.create("acme", [trajectory("gone"), trajectory("new")])
+        assert len(rows) == 2 and all(row.inserted for row in rows)
+        assert store.count("acme", ItemFilter()) == 2
+
+
 def test_concurrent_creates_of_one_id_end_in_a_no_op_or_a_conflict(open_durable_store):
     stores = [open_durable_store() for _ in range(4)]
     try:
@@ -2586,6 +2634,28 @@ def test_a_reader_repairs_the_totals_of_one_rollout(open_durable_store):
         }
         store.call_totals.write("acme", "coding", "e1", (2, 0), {})
         assert store.call_totals.read("acme", "coding", "e1", [(2, 0)]) == {}
+
+
+def test_sqlite_probes_sequences_sets_and_evaluations_before_statistics_exist():
+    with closing(LocalTaskFileStore()) as files, closing(SQLiteDataStore(None, files)) as store:
+        plans = []
+
+        @sqlalchemy.event.listens_for(store.engine, "before_cursor_execute")
+        def explain(connection, cursor, statement, parameters, context, executemany):
+            if statement.startswith("SELECT") and "data_item" in statement:
+                plan = cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
+                plans.append(" ".join(row[-1] for row in plan))
+
+        store.query("acme", ItemFilter(kind="record", group=("evaluation_id", "e1"), origin="coding"), content=False)
+        store.query("acme", ItemFilter(kind="record", id_prefix="coding/"), content=False)
+        store.query("acme", ItemFilter(kind="trajectory", trajectory_set="examples"), content=False)
+        with store.transaction(read_only=True) as connection:
+            store.metadata_of(connection, "acme", list(range(64)))
+        evaluation, prefix, members, sequence = plans
+        assert "data_item_by_evaluation_sequence" in evaluation
+        assert "item_id>?" in prefix and "item_id<?" in prefix
+        assert "name=?" in members and "INTEGER PRIMARY KEY" in members
+        assert "INTEGER PRIMARY KEY" in sequence
 
 
 def test_a_prefix_read_reads_the_index_range_of_the_prefix(postgres_config, tmp_path):

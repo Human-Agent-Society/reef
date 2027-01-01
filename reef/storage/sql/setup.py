@@ -10,8 +10,34 @@ import time
 from sqlalchemy import ColumnElement, and_
 from sqlalchemy.engine import URL, Connection, make_url
 from sqlalchemy.exc import ArgumentError, OperationalError
+from sqlalchemy.sql.expression import UnaryExpression
+from sqlalchemy.sql.operators import custom_op
 
 from reef.protocol.base import ReefError
+
+
+def sqlite_filter(column: ColumnElement[str]) -> ColumnElement[str]:
+    """A text condition SQLite checks after the index lookup. Unary + disqualifies this column as an index key.
+
+    Use only when comparing stored text to text. Removing the column's affinity then changes no comparison.
+    """
+    return UnaryExpression(column, operator=custom_op("+"), type_=column.type)
+
+
+def optimize_sqlite(connection: Connection) -> None:
+    """Refresh missing or stale planner statistics on a long-lived writer, including tables read by other connections."""
+    if (connection.dialect.server_version_info or ()) >= (3, 46):
+        # Explicit masks replace the defaults. Include 0x10 to bound ANALYZE and 0x10000 for unread tables.
+        connection.exec_driver_sql("PRAGMA optimize = 0x10012")
+        return
+    # Older SQLite only optimizes tables already read on this connection. Sample main directly on startup.
+    previous = connection.exec_driver_sql("PRAGMA analysis_limit").scalar_one()
+    limit = min(previous or 1000, 1000)
+    connection.exec_driver_sql(f"PRAGMA analysis_limit = {limit}")
+    try:
+        connection.exec_driver_sql("ANALYZE main")
+    finally:
+        connection.exec_driver_sql(f"PRAGMA analysis_limit = {previous}")
 
 
 def prefix_upper_bound(prefix: str) -> str | None:

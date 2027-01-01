@@ -383,6 +383,7 @@ def test_recipe_and_stage_share_the_scenario_logger_without_wandb_imports() -> N
         run_segment=0,
     )
 
+    assert client.init_calls == []
     logger.log({"accepted": 2, "quality": {"mean": 0.75}, "label": "ignored"}, namespace="stage")
     logger.log({"temperature": 0.6}, namespace="recipe")
 
@@ -1002,6 +1003,8 @@ def test_failed_init_retries_after_backoff_and_logs_subsequent_metrics(monkeypat
         source_artifacts=context.source_artifacts,
         run_segment=0,
     )
+    assert not client.init_calls
+    scenario_logger.log({"training/queue": 0}, namespace="operations")
     assert len(client.init_calls) == 1
     assert released == [client.init_calls[0]["id"]]
     assert tracker.experiment_run(context) is None
@@ -1208,6 +1211,8 @@ def test_failed_init_recovers_with_real_wandb_sdk_after_backoff(
             source_artifacts=context.source_artifacts,
             run_segment=0,
         )
+        assert client.starts == 0
+        scenario_logger.log({"training/queue": 0}, namespace="operations")
         assert client.starts == 1
         assert client.runs == []
 
@@ -1221,3 +1226,19 @@ def test_failed_init_recovers_with_real_wandb_sdk_after_backoff(
         assert client.runs[0].summary.get("reef/operations_events") == 1
     finally:
         tracker.close()
+
+
+@pytest.mark.unit
+@given(bindings=st.integers(1, 6), events=st.integers(1, 6))
+def test_binding_a_scenario_never_opens_a_run_before_the_first_event(bindings, events):
+    client = _StubClient()
+    tracker = _tracker(client)
+    for _ in range(bindings):
+        logger = tracker.bind_scenario(
+            scenario="math", recipe="openclawrl", source_artifacts=_context().source_artifacts, run_segment=0
+        )
+        assert client.init_calls == []
+    for index in range(events):
+        logger.log({"value": index}, namespace="recipe")
+    assert len(client.init_calls) == 1
+    assert len(client.runs[0].logged) == events

@@ -503,3 +503,26 @@ def test_publication_never_refreshes_a_scenarios_idle_time(size, cycles):
                 assert set(registry.unused_since(cutoff)) == names
         finally:
             dispatcher.close()
+
+
+@pytest.mark.unit
+@given(failures=st.integers(1, 8))
+def test_a_transient_idle_check_failure_does_not_retire_the_worker(failures):
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import OperationalError
+
+    attempts = []
+
+    def unload(name):
+        attempts.append(name)
+        if name == "busy":
+            raise OperationalError("SELECT", {}, OSError("database offline"))
+
+    worker = SimpleNamespace(
+        registry=SimpleNamespace(unused_since=lambda _: ("busy", "idle")),
+        local_workers=SimpleNamespace(closed=SimpleNamespace(wait=lambda _: len(attempts) >= 2 * failures)),
+        unload_if_idle=unload,
+    )
+    dispatcher_lifecycle.DispatcherLifecycle.run_idle_unload(worker, 1, 1)
+    assert attempts == ["busy", "idle"] * failures

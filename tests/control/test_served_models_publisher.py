@@ -96,7 +96,7 @@ class Registry:
     def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
         return (self.scenario,)
 
-    def get_optional(self, scenario: str) -> SimpleNamespace | None:
+    def get_settled(self, scenario: str) -> SimpleNamespace | None:
         return self.scenario if scenario == "math" else None
 
 
@@ -301,7 +301,7 @@ class ManyRegistry(Registry):
     def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
         return tuple(self.scenarios.values())
 
-    def get_optional(self, scenario: str) -> SimpleNamespace | None:
+    def get_settled(self, scenario: str) -> SimpleNamespace | None:
         return self.scenarios.get(scenario)
 
 
@@ -421,8 +421,8 @@ def test_unloading_a_scenario_before_desired_keeps_its_published_request() -> No
             super().__init__(runtime)
             self.loaded = True
 
-        def get_optional(self, scenario: str) -> SimpleNamespace | None:
-            return super().get_optional(scenario) if self.loaded else None
+        def get_settled(self, scenario: str) -> SimpleNamespace | None:
+            return super().get_settled(scenario) if self.loaded else None
 
     store = coordination()
     registry = UnloadingRegistry(Runtime())
@@ -495,7 +495,7 @@ class HeldRegistry(Registry):
     def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
         return (self.scenario, self.other)
 
-    def get_optional(self, scenario: str) -> SimpleNamespace | None:
+    def get_settled(self, scenario: str) -> SimpleNamespace | None:
         return {"math": self.scenario, "code": self.other}.get(scenario)
 
 

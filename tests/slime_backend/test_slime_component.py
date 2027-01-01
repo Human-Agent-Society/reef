@@ -1066,23 +1066,42 @@ def test_an_opsd_job_trains_a_rollout_only_after_the_last_one_is_saved_and_recor
             "slime",
             stack.component.base_start,
             job_data_ref(batch_for(0, rewards=(1.0, 1.0, 1.0))),
-            {**parameters("opsd"), "save_interval": 2},
+            {**parameters("opsd"), "save_interval": 1},
             scenario="s",
         )
     )
     status = finished(stack.component, "job-0")
 
-    # The interval counts optimizer steps. The three steps are two rollouts, and each one has a checkpoint.
+    # The interval counts optimizer steps. The three steps are separate rollouts, and each one has a checkpoint.
     step_sizes = [call["external_step_sizes"] for call in stack.processor.calls]
     if failing is None:
         assert status.state == "finished", status.error
-        assert made == ["train", "save", "record", "train", "save", "record"]
-        assert step_sizes == [[1, 1], [1]]
-        assert [checkpoint.step for checkpoint in status.checkpoints] == [2, 3]
+        assert made == ["train", "save", "record"] * 3
+        assert step_sizes == [[1], [1], [1]]
+        assert [checkpoint.step for checkpoint in status.checkpoints] == [1, 2, 3]
     else:
         assert status.state == "failed" and f"{failing} failed" in status.error
         assert made == ["train", "save", "record"][: 2 if failing == "save" else 3]
-        assert step_sizes == [[1, 1]] and status.checkpoints == ()
+        assert step_sizes == [[1]] and status.checkpoints == ()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("interval", [None, 2])
+def test_opsd_rejects_worker_calls_with_multiple_steps_before_training(tmp_path, stacks, interval):
+    stack = stacks(tmp_path, loss_family="opsd")
+    stack.component.submit(
+        TrainingJob(
+            "multistep",
+            "slime",
+            stack.component.base_start,
+            job_data_ref(batch_for(0, rewards=(1.0, 1.0, 1.0))),
+            {**parameters("opsd"), "save_interval": interval},
+            scenario="s",
+        )
+    )
+    status = finished(stack.component, "multistep")
+    assert status.state == "failed" and "save_interval=1" in status.error
+    assert not stack.processor.calls and not status.checkpoints
 
 
 @pytest.mark.integration

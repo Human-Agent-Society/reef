@@ -8,12 +8,15 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Barrier
 from time import monotonic
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import event
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from sqlalchemy import create_engine, event
 from sqlalchemy.exc import OperationalError
 from tests.support.records import report
 
@@ -39,6 +42,45 @@ def commit(step: int = 1) -> CommitRecord:
         consumed_ids=frozenset({f"record-{step}"}),
         recorded_at=1000.0 + step,
     )
+
+
+@settings(deadline=None)
+@given(limit=st.sampled_from([0, 32, 8000]), legacy=st.booleans())
+def test_opening_a_database_samples_unused_indexes_and_preserves_the_analysis_limit(limit, legacy):
+    with TemporaryDirectory() as root:
+        database = Path(root) / "data.sqlite3"
+        with closing(sqlite3.connect(database)) as writer:
+            writer.executescript(
+                "CREATE TABLE dormant(id INTEGER PRIMARY KEY, value INTEGER);"
+                "CREATE INDEX by_value ON dormant(value);"
+                "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<30000)"
+                " INSERT INTO dormant SELECT n, n % 20 FROM numbers;"
+            )
+        # A fresh connection has never read the populated table. Count VM steps to detect a full index scan.
+        engine = create_engine(f"sqlite:///{database}")
+        try:
+            with engine.begin() as connection:
+                if legacy:
+                    engine.dialect.server_version_info = (3, 45, 0)
+                connection.exec_driver_sql(f"PRAGMA analysis_limit = {limit}")
+                steps = 0
+
+                def progress():
+                    nonlocal steps
+                    steps += 1000
+                    return 0
+
+                driver = connection.connection.driver_connection
+                driver.set_progress_handler(progress, 1000)
+                try:
+                    sql_setup.optimize_sqlite(connection)
+                finally:
+                    driver.set_progress_handler(None, 0)
+                assert steps < 100000
+                assert connection.exec_driver_sql("PRAGMA analysis_limit").scalar_one() == limit
+                assert connection.exec_driver_sql("SELECT stat FROM sqlite_stat1 WHERE idx='by_value'").scalar_one()
+        finally:
+            engine.dispose()
 
 
 def test_a_read_transaction_keeps_one_snapshot_while_another_connection_commits(tmp_path):

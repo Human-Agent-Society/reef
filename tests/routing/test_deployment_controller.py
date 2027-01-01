@@ -836,7 +836,7 @@ def test_partial_prepare_failure_keeps_lock_until_safe_cleanup(
     controller = RoutingDeploymentController(
         settings.routing_deployment, settings.routed_service(), runtime, registry_root=tmp_path / "registry"
     )
-    monkeypatch.setattr(controller, "validate_candidate", lambda: "already-validated")
+    monkeypatch.setattr(controller, "validate_manifest", lambda *, recover: "already-validated")
     with pytest.raises(ValueError, match="renderer"):
         controller.prepare()
     assert controller.registry.lock_descriptor is not None

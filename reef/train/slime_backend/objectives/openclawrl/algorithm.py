@@ -105,6 +105,7 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
     # the non-scalar keys hidden from Slime's rollout logger.
     # ``teacher_tokens_cand`` is ragged (K_i variable-length candidate token
     # lists per sample), so it rides as plain lists with no declared dtype.
+    single_step_rollout = True
     rollout_data_keys = (
         "topk_log_probs",
         "topk_indices",
