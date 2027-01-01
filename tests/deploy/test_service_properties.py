@@ -135,8 +135,10 @@ def test_split_service_supports_cancellation_on_both_listener_paths(port, servic
         changes.setattr("reef.deploy.server.services.build_service_app", lambda name, settings: settings)
         changes.setattr("aiohttp.web.run_app", run)
         if service == "evaluation":
+            changes.setattr("reef.execution.sandbox.task_environment.reap_service_trial_sandboxes", lambda owner: None)
             overrides = {
                 "reef.host": "127.0.0.1",
+                "storage.artifact-work-dir": folder,
                 "reef.port": str(port),
                 "inference.upstream-url": "http://127.0.0.1:9",
             }
