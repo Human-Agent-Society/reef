@@ -352,7 +352,10 @@ def test_a_failed_step_cancels_only_the_active_stage_and_allows_a_new_one(
         asyncio.run(trial.run("", SimpleNamespace(exec=endless_stage), None))
     assert len(ended) == stages
 
+    completed = []
+
     async def finish(command, env, timeout_sec):
+        completed.append(command)
         assert "service-token" not in env.values()
         return SimpleNamespace(return_code=0)
 
@@ -361,6 +364,7 @@ def test_a_failed_step_cancels_only_the_active_stage_and_allows_a_new_one(
 
     trial.reef = SimpleNamespace(get=healthy)
     asyncio.run(trial.run("", SimpleNamespace(exec=finish), None))
+    assert len(completed) == 1
     assert len(ended) == stages
 
 
