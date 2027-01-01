@@ -158,9 +158,19 @@ class StudentSession:
         """Publish one reaction as the student's next message (lock held)."""
         # Record the request actually sent to the agent, whichever source wrote it. A later persona
         # outage must use the phase of this conversation when choosing its scripted response.
+        # Only the latest student turn can request a write. A later rewrite or
+        # withdrawal must not inherit a pending save from an earlier turn.
+        self.phase = "review"
         # A parenthetical between commas can separate "do not" from "save".
         for clause in re.split(r"[!?;]|\.(?=\s|$)|\bbut\b", reaction.casefold().replace("\u2019", "'")):
             clause = re.sub(r"\b(?:do not|don'?t) forget to\b", "", clause)
+            # Praise and a refusal of further edits do not govern the next imperative.
+            clause = re.sub(
+                r"\b(?:once again|not (?:at all )?(?:ai[- ]?like|robotic|artificial|bad)|"
+                r"no need to (?:change|edit|rewrite|revise|fix)\b[^,]*,)",
+                "",
+                clause,
+            )
             for request in FILE_REQUEST.finditer(clause):
                 prefix = NEXT_ACTION.split(clause[: request.start()])[-1]
                 if DEFERRED_FILE_REQUEST.search(prefix) or WRITE_CONDITION.match(clause[request.end() :]):

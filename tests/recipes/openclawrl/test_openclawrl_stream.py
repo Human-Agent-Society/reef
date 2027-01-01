@@ -634,6 +634,9 @@ def test_a_reaction_that_raises_still_unblocks_the_session(student_server):
         "That's not bad at all, save it to the file.",
         "Please save the final answer in the homework file.",
         "Can you please save it to the file?",
+        "That's not AI-like at all, save it to the file.",
+        "Once again great work, now save it to the file.",
+        "No need to change anything, save it to the file.",
         "Great, now append it to the homework file",
         "Save it to homework/3.txt.",
         "Append all the answers to the homework file.",
@@ -757,3 +760,20 @@ def test_status_checks_and_conditions_do_not_request_a_write(student_server, lea
     assert session.phase == "review"
     session._finish(f"That's not bad at all, please {request}.")
     assert session.phase == "write"
+
+
+@given(
+    stop=st.sampled_from(["Don't save it to the file yet.", "No need to save it to the file.", "Please rewrite it."]),
+    action=st.sampled_from(["save", "append", "write"]),
+)
+def test_another_review_turn_withdraws_a_pending_save_before_an_outage(student_server, stop, action):
+    session = student_server.StudentSession(dict(PROBLEM), user_llm_url="http://user-llm")
+    replies = iter([f"Please {action} the final answer in the homework file.", stop, None])
+    session._react_llm = lambda: next(replies)
+    session.reply(CLEAN_REPLY)
+    assert _settled(session)["ready"] and session.phase == "write"
+    session.reply(AI_REPLY)
+    assert _settled(session)["message"] == stop and session.phase == "review"
+    session.reply(AI_REPLY)
+    assert _settled(session)["message"] == student_server.NEGATIVE_REACTION
+    assert not session.done
