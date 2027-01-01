@@ -331,3 +331,24 @@ with {alias}(Exception):
     finish()
 """
     assert len(policy.inspect_source(source, "reef/example.py")) == int(not nested)
+
+
+@pytest.mark.unit
+@given(
+    setup=st.sampled_from(["run = print", "if flag: run = print", "pass", "del run", "def run(value): pass"]),
+    argument=st.sampled_from(["0", "ignore := print", "run := print"]),
+)
+def test_direct_calls_resolve_the_function_before_arguments_but_read_aliases_after_them(
+    policy: ModuleType, setup, argument
+):
+    source = f"""from contextlib import suppress as ignore
+def run(value):
+    ignore(Exception)
+{setup}
+run({argument})
+ignore = print
+"""
+    reaches_original = setup in ("pass", "if flag: run = print")
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(
+        reaches_original and argument != "ignore := print"
+    )

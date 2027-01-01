@@ -194,7 +194,9 @@ def broad_argument(argument: ast.expr) -> bool:
 def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call]:
     """Track possible contextlib aliases in execution order, deferring only function and generator bodies."""
     delayed: dict[ast.AST, set[str]] = {}
-    functions: dict[str, list[set[str]]] = {}
+    # Definition keys travel with aliases through branch copies and joins.
+    # A key cannot be a Python identifier and belongs to one lexical scope.
+    functions: dict[str, dict[str, set[str]]] = {}
     # A nested class or comprehension body sees the enclosing function or module.
     class_parents: list[set[str]] = []
     cleanup_scopes: list[tuple[int, set[str]]] = []
@@ -204,6 +206,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
 
     def bind(names: set[str], name: str) -> None:
         names.difference_update((name, f"{name}.suppress"))
+        names.difference_update(functions.get(name, {}))
 
     def alternatives(
         paths: Iterable[Iterable[ast.AST]], names: set[str], local_imports: set[str] | None
@@ -278,7 +281,9 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     bind(names, node.name)
                 delayed[node] = set()
                 if not isinstance(node, ast.Lambda) and not class_parents:
-                    functions.setdefault(node.name, []).append(delayed[node])
+                    key = f"{node.name}@{node.lineno}:{node.col_offset}"
+                    functions.setdefault(node.name, {})[key] = delayed[node]
+                    names.add(key)
             elif isinstance(node, ast.ClassDef):
                 yield from scan([*node.decorator_list, *node.bases, *node.keywords], names, local_imports)
                 # Methods close over the enclosing function or module, outside this class namespace.
@@ -346,12 +351,15 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     if any(broad_argument(argument) for argument in node.args) and ast.unparse(node.func) in names:
                         yield node
                     if isinstance(node.func, ast.Name):
-                        # A direct call can run before a later reassignment in the defining scope.
-                        for live in functions.get(node.func.id, []):
+                        # Resolve the callee first. Argument assignments occur before body entry.
+                        targets = [live for key, live in functions.get(node.func.id, {}).items() if key in names]
+                        yield from scan([*node.args, *node.keywords], names, local_imports)
+                        for live in targets:
                             live.update(enclosing(names))
+                        continue
                 yield from scan(ast.iter_child_nodes(node), names, local_imports)
 
-    names = inherited.copy()
+    names = {name for name in inherited if "@" not in name}
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         # The enclosing scope has already evaluated the signature.
         for parameter in ast.iter_child_nodes(scope.args):
