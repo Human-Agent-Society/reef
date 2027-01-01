@@ -9,10 +9,12 @@ from aiohttp import web
 from aiohttp.typedefs import Handler
 
 from reef.core.http.auth import (
+    APP_AUTH_ENABLED,
     REGISTERED_ROUTES,
     RequestAuthorizer,
     add_signed_download,
     create_authentication_middleware,
+    normalize_tokens,
 )
 from reef.core.http.errors import log_refusal, mark_response_started, translate_errors
 from reef.core.http.public import ROUTES
@@ -56,13 +58,17 @@ def service_application(
     HTTP statuses, marks started responses so post-header errors abort instead of writing a second response, logs the
     request ID of each refusal, and answers ``/healthz``, which needs no credential. When ``health_check`` returns
     ``{"ok": False, ...}``, ``/healthz`` answers HTTP 503."""
+    sorted_tokens = tuple(sorted(normalize_tokens(tokens)))
     app = web.Application(
         middlewares=[
-            create_authentication_middleware(tokens, evaluation_tokens=evaluation_tokens, authorizer=authorizer),
+            create_authentication_middleware(
+                sorted_tokens, evaluation_tokens=evaluation_tokens, authorizer=authorizer
+            ),
             translate_errors,
         ],
         client_max_size=MAX_REQUEST_BYTES,
     )
+    app[APP_AUTH_ENABLED] = authorizer is not None or bool(sorted_tokens)
     app.on_response_prepare.append(log_refusal)
     app.on_response_prepare.append(mark_response_started)
 

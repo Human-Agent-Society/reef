@@ -27,10 +27,10 @@ distillation base (``reef.train.slime_backend.objectives.distill``), shared with
 distillation algorithms.
 
 The forward itself is slime's own ``forward_only`` (the compute_log_prob
-path, byte-identical model execution). S^q rows reach the callback through a
-per-pass registry keyed by token-tensor identity, because ``forward_only``
-partially applies a fixed kwarg set; the registry holds strong references for
-the pass, so ids cannot be reused underneath it.
+path, byte-identical model execution). S^q rows reach the callback in schedule
+order through ``TeacherRowsAtSelectedIds`` (matching ``forward_only``'s
+microbatch sequence), so replacing ``unconcat_tokens`` with response-only
+slices never breaks the lookup.
 """
 
 from __future__ import annotations
@@ -49,11 +49,6 @@ from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, nat
 
 logger = logging.getLogger(__name__)
 
-#: Per-pass S^q registry: id(teacher token tensor) -> [R, K] long tensor.
-_SQ_BY_TOKENS: dict[int, torch.Tensor] = {}
-#: Strong references keeping the registry's keys alive for the pass.
-_TOKENS_ALIVE: list[torch.Tensor] = []
-
 
 def gather_teacher_rows(
     logits: torch.Tensor,
@@ -63,6 +58,7 @@ def gather_teacher_rows(
     total_lengths: list[int],
     response_lengths: list[int],
     with_entropy: bool = False,
+    sq_indices: list[torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, list[torch.Tensor]]]:
     """``forward_only`` callback: per sample, teacher rows at S^q.
 
@@ -80,6 +76,10 @@ def gather_teacher_rows(
         raise NotImplementedError("the OpenClaw-RL Megatron teacher supports context parallel = 1 only")
     if logits.size(0) != 1:
         raise ValueError(f"teacher logits must have batch size 1, got {logits.shape}")
+    if len(sq_indices) != len(unconcat_tokens):
+        raise ValueError(
+            f"teacher S^q count ({len(sq_indices)}) does not match microbatch samples ({len(unconcat_tokens)})"
+        )
     tp_group = mpu.get_tensor_model_parallel_group()
     tp_world = dist.get_world_size(group=tp_group) if dist.is_initialized() else 1
     tp_rank = dist.get_rank(group=tp_group) if dist.is_initialized() else 0
@@ -94,11 +94,11 @@ def gather_teacher_rows(
         sq_chunks: list[torch.Tensor] = []
         lengths: list[int] = []
         offset = 0
-        for tokens, total_length, response_length in zip(
-            unconcat_tokens, total_lengths, response_lengths, strict=True
+        for _tokens, total_length, response_length, sq_tensor in zip(
+            unconcat_tokens, total_lengths, response_lengths, sq_indices, strict=True
         ):
             rows = scaled_local_logits[offset + total_length - response_length - 1 : offset + total_length - 1]
-            sq = _SQ_BY_TOKENS[id(tokens)].to(device=rows.device, dtype=torch.long)
+            sq = sq_tensor.to(device=rows.device, dtype=torch.long)
             row_chunks.append(rows)
             sq_chunks.append(sq)
             lengths.append(response_length)
@@ -119,6 +119,49 @@ def gather_teacher_rows(
         "lp_at_sq": teacher_log_probs,
         "native_topk": teacher_topk_token_ids,
     }
+
+
+class TeacherRowsAtSelectedIds:
+    """``forward_only`` callback supplying per-sample S^q tensors in packing-schedule order.
+
+    ``forward_only`` invokes the callback once per microbatch in the exact order of ``schedule``, so reading S^q
+    by schedule position stays independent of ``unconcat_tokens`` tensor identity (for example when response-only
+    logits replace them with sliced views).
+    """
+
+    def __init__(self, schedule: list[list[int]], sq_by_sample: list[torch.Tensor]) -> None:
+        self.schedule = schedule
+        self.sq_by_sample = sq_by_sample
+        self.next_microbatch = 0
+
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        *,
+        args: object,
+        unconcat_tokens: list[torch.Tensor],
+        total_lengths: list[int],
+        response_lengths: list[int],
+        with_entropy: bool = False,
+    ) -> tuple[torch.Tensor, dict[str, list[torch.Tensor]]]:
+        if self.next_microbatch >= len(self.schedule):
+            raise RuntimeError("the OpenClaw-RL teacher pass scored more microbatches than its packing schedule holds")
+        sample_indices = self.schedule[self.next_microbatch]
+        self.next_microbatch += 1
+        if len(sample_indices) != len(unconcat_tokens):
+            raise ValueError(
+                f"teacher microbatch {self.next_microbatch - 1} carries {len(unconcat_tokens)} samples, "
+                f"the packing schedule {len(sample_indices)}"
+            )
+        return gather_teacher_rows(
+            logits,
+            args=args,
+            unconcat_tokens=unconcat_tokens,
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            with_entropy=with_entropy,
+            sq_indices=[self.sq_by_sample[index] for index in sample_indices],
+        )
 
 
 def compute_openclaw_teacher_cands(actor: Any, rollout_data: dict[str, Any]) -> None:
@@ -195,22 +238,14 @@ def compute_openclaw_teacher_cands(actor: Any, rollout_data: dict[str, Any]) -> 
             "response_lengths": flat_response_lengths,
             "micro_batch_indices": schedule,
         }
-        _SQ_BY_TOKENS.clear()
-        _TOKENS_ALIVE.clear()
-        for tokens, sq in zip(flat_tokens, flat_sq, strict=True):
-            _SQ_BY_TOKENS[id(tokens)] = sq
-            _TOKENS_ALIVE.append(tokens)
-        try:
-            result = forward_only(
-                gather_teacher_rows,
-                args,
-                actor.model,
-                [DataIterator(view, schedule) for _ in range(vpp)],
-                [len(schedule)],
-            )
-        finally:
-            _SQ_BY_TOKENS.clear()
-            _TOKENS_ALIVE.clear()
+        callback = TeacherRowsAtSelectedIds(schedule, flat_sq)
+        result = forward_only(
+            callback,
+            args,
+            actor.model,
+            [DataIterator(view, schedule) for _ in range(vpp)],
+            [len(schedule)],
+        )
         if result:
             for owner, lp, native in zip(flat_owners, result["lp_at_sq"], result["native_topk"], strict=True):
                 collected_lp[owner].append(lp)
@@ -230,4 +265,4 @@ def compute_openclaw_teacher_cands(actor: Any, rollout_data: dict[str, Any]) -> 
     ]
 
 
-__all__ = ["compute_openclaw_teacher_cands", "gather_teacher_rows"]
+__all__ = ["TeacherRowsAtSelectedIds", "compute_openclaw_teacher_cands", "gather_teacher_rows"]

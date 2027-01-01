@@ -6,43 +6,69 @@ binary scores rules that hold the marker higher.
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
+import signal
+import threading
+import time
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.support.coordination import memory_coordination
 from tests.support.harness_jobs import (
     COMPONENT,
     PI_SEED,
+    TASKS,
     TEST_METHOD,
     UNCHANGED,
     IdleMethod,
     changed_rules,
+    harness_deployment,
     harness_jobs,
+    harness_live,
 )
 from tests.support.job_data import job_data_ref
 from tests.support.polling import wait_for_value
 from tests.support.trajectories import recorded_trajectory
 
+from reef.artifact.artifact import Artifact
+from reef.artifact.components import ScenarioComponents
 from reef.artifact.files import DirectoryFiles
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.scenario.live_objects import DeploymentChecks
 from reef.core.plugins import PluginConfigError
 from reef.core.training_jobs import JobStatus
+from reef.core.training_request import TrainingRequest, request_parameter
+from reef.core.work.jobs import JobPayload
+from reef.core.work.queue import NewWork
+from reef.core.work.training import JOBS_QUEUE, job_kind
 from reef.evaluation.harness.scoring import TaskScorer
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.executor.base import Executor
 from reef.execution.executor.config import ExecutorSettings
+from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
+from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import TrainingArtifactLayout
+from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.backend import JobProgress
-from reef.train.harness_backend.component import HarnessTrainingComponent
+from reef.train.harness_backend.component import OUTCOME_FILE, HarnessTrainingComponent
+from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 from reef.train.harness_backend.settings import HarnessJobSettings
+from reef.train.harness_backend.state import HarnessState
+from reef.train.service.job_queue import cancel_scenario_job
+from reef.train.service.worker import TrainingJobWorker
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
 
@@ -90,7 +116,10 @@ def job(component: HarnessTrainingComponent, name: str, *, start: str, previous:
 
 def ended(component: HarnessTrainingComponent, job_id: str, seconds: float = 30.0) -> JobStatus:
     def read_status() -> JobStatus | None:
-        status = component.status(job_id)
+        try:
+            status = component.status(job_id)
+        except KeyError:
+            return None
         return status if status.state != "running" else None
 
     return wait_for_value(
@@ -353,3 +382,465 @@ def test_a_job_after_a_run_pool_that_failed_to_start_runs_on_new_workers(
         assert len(created) == 2
     finally:
         component.close()
+
+
+def make_sleeping_agent(root: Path, *, sleep_seconds: float = 15.0) -> tuple[Path, Path]:
+    """Write a stand-in coding agent that sleeps while writing its PID, unless ``fast`` exists beside it."""
+    agent_dir = root / "agent"
+    agent_dir.mkdir(exist_ok=True)
+    binary = agent_dir / "agent"
+    fast = agent_dir / "fast"
+    binary.write_text(
+        f"""#!/usr/bin/env python3
+import os, pathlib, time
+folder = pathlib.Path(__file__).parent
+if (folder / "fast").exists():
+    (folder / f"fast-run-{{os.getpid()}}").write_text(str(time.time()))
+    raise SystemExit(0)
+record = folder / f"run-{{time.time():.6f}}-{{os.getpid()}}"
+for _ in range({int(sleep_seconds * 20)}):
+    record.write_text(str(time.time()))
+    time.sleep(0.05)
+""",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    return binary, fast
+
+
+def recorded_runs(agent_dir: Path) -> list[tuple[float, int]]:
+    """Each slow agent run as ``(start_timestamp, pid)``, oldest first."""
+    found: list[tuple[float, int]] = []
+    for path in sorted(agent_dir.glob("run-*")):
+        _, start, pid = path.name.split("-")
+        found.append((float(start), int(pid)))
+    return found
+
+
+def process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def request_job(component: HarnessTrainingComponent, name: str, *, start: str, previous: str | None = None):
+    data = job_data_ref(JobData(name, (recorded_trajectory(f"{name}-trace", {"messages": []}, 0.0),)))
+    request = TrainingRequest(text="Answer in French", session="s", artifact_id="base", id=f"request-{name}")
+    return TrainingJob(
+        name,
+        component.facts.name,
+        start,
+        data,
+        {"objective": "reefine", "request": request_parameter(request)},
+        scenario="demo",
+        component=COMPONENT,
+        previous_job_id=previous,
+    )
+
+
+def kill_pids(pids: list[int]) -> None:
+    for pid in pids:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.unit
+def test_cancelling_a_running_harness_job_stops_its_agent_and_unblocks_the_next_job(tmp_path: Path) -> None:
+    binary, fast = make_sleeping_agent(tmp_path)
+    settings = HarnessJobSettings("reefine", EvaluationSettings(tasks=TASKS, policy="none"))
+    component = harness_live(
+        settings,
+        ReefineMethod(),
+        deployment=harness_deployment(tmp_path, {}),
+        agent=AgentSettings("pi", LocalExecutor(), 60.0, str(binary)),
+    ).harness_component
+    assert isinstance(component, HarnessTrainingComponent)
+    start = seed_start(component, tmp_path)
+    component.start_jobs()
+    started = time.monotonic()
+    try:
+        component.submit(request_job(component, "one", start=start))
+        runs = wait_for_value(
+            lambda: recorded_runs(binary.parent) or None,
+            timeout_seconds=10.0,
+            interval_seconds=0.02,
+            message="agent of job one never started",
+        )
+        first_pid = runs[0][1]
+        component.cancel("one")
+        fast.write_text("go\n", encoding="utf-8")
+        component.submit(request_job(component, "two", start=start, previous="one"))
+
+        wait_for_value(
+            lambda: True if not process_alive(first_pid) else None,
+            timeout_seconds=5.0,
+            interval_seconds=0.02,
+            message="cancelled agent process kept running",
+        )
+        first = ended(component, "one", seconds=5.0)
+        second = ended(component, "two", seconds=10.0)
+        assert time.monotonic() - started < 10.0
+        assert first.state == "failed" and first.error == "cancelled"
+        assert not (component.job_directory("one") / OUTCOME_FILE).exists()
+        assert component.state_after("one") == (0, HarnessState())
+        assert second.state == "finished"
+        assert list(binary.parent.glob("fast-run-*"))
+    finally:
+        kill_pids([pid for _, pid in recorded_runs(binary.parent)])
+        component.close()
+
+
+@pytest.mark.unit
+def test_cancelling_a_running_harness_job_through_training_worker(tmp_path: Path) -> None:
+    binary, fast = make_sleeping_agent(tmp_path)
+    base = tmp_path / "base"
+    base.mkdir()
+    settings = HarnessJobSettings("reefine", EvaluationSettings(tasks=TASKS, policy="none"))
+    component = harness_live(
+        settings,
+        ReefineMethod(),
+        deployment=harness_deployment(tmp_path, {}),
+        agent=AgentSettings("pi", LocalExecutor(), 60.0, str(binary)),
+    ).harness_component
+    assert isinstance(component, HarnessTrainingComponent)
+    start = seed_start(component, tmp_path)
+    queue = memory_coordination(lease_seconds=30).work_queue
+    stores = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
+    stores("demo").register(Artifact.local(base), metadata={})
+    data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
+    worker = TrainingJobWorker(
+        component,
+        queue,
+        data_store,
+        stores,
+        checks=DeploymentChecks(ScenarioComponents()),
+        worker_id="w",
+        poll_seconds=0.05,
+    )
+
+    def enqueue(name: str) -> None:
+        item = request_job(component, name, start=start)
+        queue.append(NewWork(JOBS_QUEUE, name, "demo", job_kind("harness"), JobPayload.of(item).to_json()))
+
+    worker.start()
+    started = time.monotonic()
+    try:
+        enqueue("one")
+        runs = wait_for_value(
+            lambda: recorded_runs(binary.parent) or None,
+            timeout_seconds=10.0,
+            interval_seconds=0.02,
+            message="agent of job one never started",
+        )
+        first_pid = runs[0][1]
+        answer = cancel_scenario_job(queue, "demo", "one")
+        assert answer["state"] == "failed"
+        fast.write_text("go\n", encoding="utf-8")
+        enqueue("two")
+
+        wait_for_value(
+            lambda: True if not process_alive(first_pid) else None,
+            timeout_seconds=5.0,
+            interval_seconds=0.02,
+            message="cancelled agent process kept running",
+        )
+        assert ended(component, "one", seconds=5.0).error == "cancelled"
+        assert not (component.job_directory("one") / OUTCOME_FILE).exists()
+        assert component.state_after("one") == (0, HarnessState())
+        assert ended(component, "two", seconds=10.0).state == "finished"
+        assert list(binary.parent.glob("fast-run-*"))
+        assert time.monotonic() - started < 10.0
+    finally:
+        kill_pids([pid for _, pid in recorded_runs(binary.parent)])
+        worker.stop()
+
+
+@pytest.mark.unit
+def test_closing_the_component_stops_a_running_harness_agent(tmp_path: Path) -> None:
+    binary, _ = make_sleeping_agent(tmp_path)
+    settings = HarnessJobSettings("reefine", EvaluationSettings(tasks=TASKS, policy="none"))
+    component = harness_live(
+        settings,
+        ReefineMethod(),
+        deployment=harness_deployment(tmp_path, {}),
+        agent=AgentSettings("pi", LocalExecutor(), 60.0, str(binary)),
+    ).harness_component
+    assert isinstance(component, HarnessTrainingComponent)
+    start = seed_start(component, tmp_path)
+    component.start_jobs()
+    try:
+        component.submit(request_job(component, "one", start=start))
+        runs = wait_for_value(
+            lambda: recorded_runs(binary.parent) or None,
+            timeout_seconds=10.0,
+            interval_seconds=0.02,
+            message="agent of job one never started",
+        )
+        first_pid = runs[0][1]
+        closed_at = time.monotonic()
+        component.close()
+        assert time.monotonic() - closed_at < 5.0
+        assert not process_alive(first_pid)
+        assert not (component.job_directory("one") / OUTCOME_FILE).exists()
+        assert not (component.job_directory("one") / "result.json").exists()
+    finally:
+        kill_pids([pid for _, pid in recorded_runs(binary.parent)])
+        component.close()
+
+
+class BlockingOnceScorer(TaskScorer):
+    """Blocks the first score call until ``release`` is set; later calls score immediately."""
+
+    def __init__(self, entered: threading.Event, release: threading.Event) -> None:
+        self.entered = entered
+        self.release = release
+        self.lock = threading.Lock()
+        self.blocked = False
+
+    def score(self, task: str, result: TaskResult) -> float:
+        should_block = False
+        with self.lock:
+            if not self.blocked:
+                self.blocked = True
+                should_block = True
+        if should_block:
+            self.entered.set()
+            self.release.wait(15.0)
+        return 1.0 if "marker" in result.trajectory[-1]["rules"] else 0.0
+
+
+@pytest.mark.unit
+def test_cancelling_a_harness_job_blocked_in_evaluation_unblocks_the_next_job(tmp_path: Path) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    _, live = harness_jobs(
+        tmp_path,
+        lambda workspace, services: MARKER,
+        score=BlockingOnceScorer(entered, release),
+        worker_executor=ExecutorSettings("uni", workers=1),
+    )
+    component = live.harness_component
+    assert isinstance(component, HarnessTrainingComponent)
+    component.start_jobs()
+    try:
+        start = seed_start(component, tmp_path)
+        component.submit(job(component, "one", start=start))
+        assert entered.wait(10.0)
+        cancelled_at = time.monotonic()
+        component.cancel("one")
+        assert time.monotonic() - cancelled_at < 2.0
+        first = ended(component, "one", seconds=5.0)
+        assert first.state == "failed" and first.error == "cancelled"
+        assert not (component.job_directory("one") / OUTCOME_FILE).exists()
+        assert component.state_after("one") == (0, HarnessState())
+        component.submit(job(component, "two", start=start, previous="one"))
+        second = ended(component, "two", seconds=10.0)
+        assert second.state == "finished", second.error
+        assert len(second.checkpoints) == 1
+    finally:
+        release.set()
+        component.close()
+
+
+@pytest.mark.unit
+def test_cancelling_a_harness_job_running_an_evaluation_agent_stops_it_before_next_job(tmp_path: Path) -> None:
+    agent_dir = tmp_path / "eval-agent"
+    agent_dir.mkdir()
+    binary = agent_dir / "pi"
+    fast = agent_dir / "fast"
+    binary.write_text(
+        """#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+folder = pathlib.Path(__file__).parent
+if (folder / "fast").exists():
+    old_alive = []
+    for path in sorted(folder.glob("run-*")):
+        old_pid = int(path.name.split("-")[-1])
+        try:
+            os.kill(old_pid, 0)
+        except ProcessLookupError:
+            continue
+        old_alive.append(old_pid)
+    (folder / f"fast-run-{os.getpid()}").write_text(json.dumps({"at": time.time(), "old_alive": old_alive}))
+    prompt = sys.argv[-1]
+    package = pathlib.Path(sys.argv[sys.argv.index("-e") + 1])
+    session_dir = pathlib.Path(os.environ["PI_CODING_AGENT_SESSION_DIR"])
+    session_dir.mkdir(parents=True, exist_ok=True)
+    rules_path = package / "rules.md"
+    event = {"type": "agent_end", "prompt": prompt, "rules": rules_path.read_text() if rules_path.exists() else ""}
+    (session_dir / "session.jsonl").write_text(json.dumps(event) + "\\n")
+    raise SystemExit(0)
+record = folder / f"run-{time.time():.6f}-{os.getpid()}"
+for _ in range(300):
+    record.write_text(str(time.time()))
+    time.sleep(0.05)
+""",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    _, live = harness_jobs(
+        tmp_path,
+        lambda workspace, services: MARKER,
+        worker_executor=ExecutorSettings("uni", workers=1),
+        binary=str(binary),
+    )
+    component = live.harness_component
+    assert isinstance(component, HarnessTrainingComponent)
+    component.start_jobs()
+    try:
+        start = seed_start(component, tmp_path)
+        component.submit(job(component, "one", start=start))
+        runs = wait_for_value(
+            lambda: recorded_runs(agent_dir) or None,
+            timeout_seconds=10.0,
+            interval_seconds=0.02,
+            message="evaluated agent process of job one never started",
+        )
+        first_pid = runs[0][1]
+        cancelled_at = time.monotonic()
+        component.cancel("one")
+        assert time.monotonic() - cancelled_at < 2.0
+        fast.write_text("go\n", encoding="utf-8")
+        component.submit(job(component, "two", start=start, previous="one"))
+        first = ended(component, "one", seconds=5.0)
+        second = ended(component, "two", seconds=10.0)
+        assert first.state == "failed" and first.error == "cancelled"
+        assert not process_alive(first_pid)
+        assert not (component.job_directory("one") / OUTCOME_FILE).exists()
+        assert component.state_after("one") == (0, HarnessState())
+        assert second.state == "finished", second.error
+        assert len(second.checkpoints) == 1
+        fast_runs = sorted(agent_dir.glob("fast-run-*"))
+        assert fast_runs
+        assert json.loads(fast_runs[0].read_text(encoding="utf-8"))["old_alive"] == []
+    finally:
+        kill_pids([pid for _, pid in recorded_runs(agent_dir)])
+        component.close()
+
+
+@pytest.mark.unit
+def test_cancel_retires_backend_while_holding_jobs_lock(tmp_path: Path) -> None:
+    component = component_of(tmp_path, lambda workspace, services: MARKER)
+    events: list[tuple[str, bool]] = []
+
+    def lock_busy_from_other_thread() -> bool:
+        acquired: list[bool] = []
+
+        def probe() -> None:
+            got = component.jobs_lock.acquire(blocking=False)
+            acquired.append(got)
+            if got:
+                component.jobs_lock.release()
+
+        thread = threading.Thread(target=probe)
+        thread.start()
+        thread.join(timeout=2.0)
+        assert not thread.is_alive()
+        return not acquired[0]
+
+    class FakeBackend:
+        def cancel_evaluation(self) -> None:
+            events.append(("backend", lock_busy_from_other_thread()))
+
+    class FakeScope:
+        def request_stop(self) -> None:
+            events.append(("scope", lock_busy_from_other_thread()))
+
+    backend: Any = FakeBackend()
+    scope: Any = FakeScope()
+    component.running_backends["one"] = backend
+    component.running_scopes["one"] = scope
+    try:
+        component.cancel("one")
+        assert events == [("backend", True), ("scope", False)]
+    finally:
+        component.running_backends.pop("one", None)
+        component.running_scopes.pop("one", None)
+        component.close()
+
+
+@pytest.mark.unit
+def test_reefine_agent_trial_on_another_thread_stops_with_its_process_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.evaluation.harness.history import History
+    from reef.harness.adapters import get_adapter
+    from reef.harness.runs.model_binding import ModelBinding, ModelBindings
+    from reef.train.harness_backend.calls import JobCalls
+    from reef.train.harness_backend.contract import AgentExecution
+    from reef.train.harness_backend.methods.reefine.agent import AgentRun, ReefineAgent
+    from reef.train.harness_backend.methods.reefine.agent_gateway import ReefineGateway
+    from reef.train.harness_backend.services import JobServices
+    from reef.train.harness_backend.workspace import Workspace
+
+    binary, _ = make_sleeping_agent(tmp_path)
+    descriptor = get_adapter("pi")
+    history = History.open(tmp_path / "history")
+    models = ModelBindings(ModelBinding(base_url="http://127.0.0.1:1", model="m", api_key="k"))
+    workspace = Workspace.create(
+        tmp_path / "step",
+        history_dir=history.root,
+        step=1,
+        tree=PI_SEED,
+        descriptor=descriptor,
+        task_directories=False,
+        tasks=(),
+        repeats=1,
+        samples=(),
+    )
+    calls = JobCalls([])
+    services = JobServices(
+        workspace=workspace,
+        descriptor=descriptor,
+        evaluator=None,
+        history=history,
+        head=PI_SEED.checksum(),
+        models=models,
+        job_calls=calls,
+    )
+    agent = ReefineAgent(AgentExecution(descriptor, LocalExecutor(), str(binary), 60.0), trial_timeout_s=60.0)
+    scope = ProcessScope()
+    token = CURRENT_PROCESS_SCOPE.set(scope)
+    try:
+        run = AgentRun(workspace, services, PI_SEED, agent)
+    finally:
+        CURRENT_PROCESS_SCOPE.reset(token)
+    gateway = ReefineGateway(models.served, calls, (), None)
+    gateway.start()
+    run.gateway = gateway
+    results: list[dict[str, Any]] = []
+    trial_thread = threading.Thread(target=lambda: results.append(run.trial("hello")), daemon=True)
+    try:
+        trial_thread.start()
+        runs = wait_for_value(
+            lambda: recorded_runs(binary.parent) or None,
+            timeout_seconds=10.0,
+            interval_seconds=0.02,
+            message="trial process never started",
+        )
+        trial_pid = runs[0][1]
+        scope.request_stop()
+        trial_thread.join(timeout=5.0)
+        assert not trial_thread.is_alive()
+        assert not process_alive(trial_pid)
+        assert results and results[0]["ran"] is False
+        assert "stopped" in results[0]["error"]
+        import tempfile
+
+        mkdtemp_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+        def record_mkdtemp(*args: Any, **kwargs: Any) -> str:
+            mkdtemp_calls.append((args, kwargs))
+            raise AssertionError("mkdtemp must not run for a stopped scope")
+
+        monkeypatch.setattr(tempfile, "mkdtemp", record_mkdtemp)
+        after_stop = run.trial("after stop")
+        assert mkdtemp_calls == []
+        assert after_stop["ran"] is False
+        assert after_stop["candidate"] == PI_SEED.checksum()
+        assert after_stop["error"] == "the execution environment was stopped"
+    finally:
+        kill_pids([pid for _, pid in recorded_runs(binary.parent)])
+        gateway.stop()

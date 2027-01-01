@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
 import uuid
@@ -14,18 +15,20 @@ from typing import Any, TypeVar
 from aiohttp import ClientError
 from reef.core.errors import ServiceUnavailableError, UpstreamStatusError, inference_aborted
 from reef.core.http.wire import RequestHeaders, parse_request_headers, with_request_tags
+from reef.core.records_types import FALLBACK_RECORD_KEY, UNENCODABLE_RECORD_ERRORS, fallback_record_payload
 from reef.inference.chat_streaming import stored_stream_events
 from reef.inference.connections import ProviderConnections
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.types import InferenceStream
 from reef.observability.operations import OperationMeasurement, OperationMetrics
 from reef.protocol.base import JsonValue
-from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.records import AgentRecord, RequestType, inference_references
 from reef.routing.adapter import RoutingAdapter, RoutingDecision
 from reef.routing.lifecycle import PendingWrites
 from reef.routing.manifest import RoutingScenario
 from reef.routing.selection import TargetSelector
 
+logger = logging.getLogger(__name__)
 WriteResult = TypeVar("WriteResult")
 
 
@@ -202,12 +205,37 @@ class RoutedInference:
     ) -> RoutedAttempt:
         # Storage also reads artifact_id from legacy payloads. A routed external model has no Reef artifact.
         recorded_payload = {key: value for key, value in provider_payload.items() if key != "artifact_id"}
+        tagged = with_request_tags(recorded_payload, parsed)
         item = AgentRecord.create(
             scenario=parsed.scenario,
             request_type=RequestType.INFERENCE,
-            payload=with_request_tags(recorded_payload, parsed),
+            payload=tagged,
+            references=inference_references(tagged),
         )
         return RoutedAttempt(item, decision, request_id, prior_attempt_ids, time.monotonic(), measurement)
+
+    def accept_routed_record(self, item: AgentRecord, response: object) -> AgentRecord:
+        """Store ``item`` in its scenario, falling back to an ASCII-JSON payload if its content cannot be stored."""
+        try:
+            return self.records.accept_record(item)
+        except UNENCODABLE_RECORD_ERRORS as exc:
+            request_body = {key: value for key, value in item.payload.items() if key != "response"}
+            fallback_payload = fallback_record_payload(
+                request_body,
+                response,
+                exc,
+                artifact_id=item.artifact_id,
+                kept_metadata_keys=("routing",),
+            )
+            fallback = replace(item, payload=fallback_payload, references=())
+            stored = self.records.accept_record(fallback)
+            logger.warning(
+                "stored fallback record %s for routed call in %s: %s",
+                item.agent_record_id,
+                item.scenario,
+                fallback_payload[FALLBACK_RECORD_KEY]["reason"],
+            )
+            return stored
 
     async def failed(self, attempt: RoutedAttempt, exc: BaseException) -> None:
         """Persist a failure before any provider output reached the client. Translate transport errors after the write."""
@@ -216,10 +244,9 @@ class RoutedInference:
             execution = "cancelled"
         elif isinstance(exc, TimeoutError):
             execution = "timeout"
-        item = attempt.result(
-            {"error_type": type(exc).__name__}, execution=execution, delivery="not_started", client_visible=False
-        )
-        await self.persist(asyncio.to_thread(self.records.accept_record, item))
+        failure_response = {"error_type": type(exc).__name__}
+        item = attempt.result(failure_response, execution=execution, delivery="not_started", client_visible=False)
+        await self.persist(asyncio.to_thread(self.accept_routed_record, item, failure_response))
         # ServerTimeoutError is both a TimeoutError and a ClientError. Its timeout takes precedence.
         if isinstance(exc, TimeoutError):
             raise InferenceRetryTimeoutError("routed inference timed out") from exc
@@ -267,7 +294,7 @@ class RoutedInference:
                     delivery="not_started" if aborted else "unconfirmed",
                     client_visible=not aborted,
                 )
-                stored = await self.persist(asyncio.to_thread(self.records.accept_record, item))
+                stored = await self.persist(asyncio.to_thread(self.accept_routed_record, item, response))
                 if not aborted:
                     succeeded = True
                     return dict(item.payload["response"]), stored
@@ -326,10 +353,15 @@ class RoutedInference:
             complete = isinstance(delivery, Mapping) and delivery.get("complete") is True and not delivery.get("error")
             body = response.get("body")
             if aborted is None:
-                is_aborted = inference_aborted(response) or (
-                    isinstance(body, str)
-                    and any(inference_aborted(event) for event in stored_stream_events(body.encode()))
-                )
+                body_events: list[Mapping[str, Any]] = []
+                if isinstance(body, str):
+                    try:
+                        body_bytes = body.encode("utf-8")
+                    except UnicodeEncodeError:
+                        body_bytes = None
+                    if body_bytes is not None:
+                        body_events = list(stored_stream_events(body_bytes))
+                is_aborted = inference_aborted(response) or any(inference_aborted(event) for event in body_events)
             else:
                 is_aborted = inference_aborted(response) or aborted
             item = pending.result(
@@ -338,7 +370,7 @@ class RoutedInference:
                 delivery="unconfirmed" if complete else "incomplete",
                 client_visible=bool(body) or complete,
             )
-            stored = self.records.accept_record(item)
+            stored = self.accept_routed_record(item, response)
             succeeded = complete
             return stored
         finally:

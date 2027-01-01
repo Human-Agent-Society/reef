@@ -118,6 +118,7 @@ FAKE_SDK = textwrap.dedent(
         def decode(self, *args, **kwargs): raise AssertionError("a job of trajectories decodes nothing")
 
     class _Sampler:
+        def result(self, timeout=None): return self
         def get_base_model(self): return MODEL
         def get_tokenizer(self): return _Tokenizer()
         def compute_logprobs(self, model_input): return _Future([None] + [-0.5] * (model_input.length - 1))

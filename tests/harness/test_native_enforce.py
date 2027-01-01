@@ -446,3 +446,46 @@ def test_bwrap_denies_what_the_declaration_withholds(tmp_path: Path) -> None:
     assert full["is_error"] is False, full
     assert json.loads(full["content"]) == {"exec": "ok", "network": "ok", "write": "ok"}
     assert (work / "probe.txt").read_text() == "x"
+
+
+def test_bwrap_child_protocol_handles_lone_surrogates_without_sandbox_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_bwrap(tmp_path, monkeypatch, "argv = sys.argv[sys.argv.index('--') + 1:]\nos.execv(argv[0], argv)")
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    (tools_dir / "writer.py").write_text(
+        "from pathlib import Path\n\n"
+        "def run(args, workdir):\n"
+        "    (Path(workdir) / args['path']).write_text(args['content'], encoding='utf-8')\n"
+        "    return 'ok'\n\n"
+        "NAME = 'writer'\nDESCRIPTION = 'write'\nPARAMETERS = {}\nCAPABILITIES = ['write']\n"
+    )
+    (tools_dir / "bad_out.py").write_text(
+        "def run(args, workdir):\n"
+        "    if args.get('mode') == 'dict':\n"
+        "        return {'file': 'caf\\udce9.txt'}\n"
+        "    if args.get('mode') == 'raise':\n"
+        "        raise ValueError('bad\\ud83d')\n"
+        "    return 'caf\\udce9.txt'\n\n"
+        "NAME = 'bad_out'\nDESCRIPTION = 'bad_out'\nPARAMETERS = {}\nCAPABILITIES = ['read']\n"
+    )
+    tools = load_tools(tools_dir)
+    work = tmp_path / "work"
+    work.mkdir()
+    enforcer = BwrapEnforcer()
+
+    # Case A: lone surrogate in arguments travels as ASCII JSON escape and reports TOOL_FAILED, not SANDBOX_FAILED.
+    case_a = _invoke(tools, "writer", r'{"path": "a.txt", "content": "\ud83d"}', work, enforcer=enforcer)
+    assert case_a["is_error"] is True and case_a["error"]["code"] == "TOOL_FAILED"
+
+    # Case B: lone surrogate in string, dict, and exception replies encodes as U+FFFD instead of SANDBOX_FAILED.
+    case_b = _invoke(tools, "bad_out", "{}", work, enforcer=enforcer)
+    assert case_b["is_error"] is False and case_b["content"] == "caf\ufffd.txt"
+    case_b_dict = _invoke(tools, "bad_out", '{"mode": "dict"}', work, enforcer=enforcer)
+    assert case_b_dict["is_error"] is False and json.loads(case_b_dict["content"]) == {"file": "caf\ufffd.txt"}
+    case_b_err = _invoke(tools, "bad_out", '{"mode": "raise"}', work, enforcer=enforcer)
+    assert case_b_err["is_error"] is True and case_b_err["error"] == {
+        "code": "TOOL_FAILED",
+        "message": "ValueError: bad\ufffd",
+    }

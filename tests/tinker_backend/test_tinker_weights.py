@@ -23,7 +23,11 @@ MODEL = "Qwen/Qwen3-8B"
 CHECKPOINT = TinkerCheckpoint(MODEL, 32, "tinker://run/weights/4", "tinker://run/sampler_weights/4")
 
 
-class APIStatusError(Exception):
+class TinkerError(Exception):
+    pass
+
+
+class APIStatusError(TinkerError):
     pass
 
 
@@ -54,6 +58,7 @@ class Service:
 
 
 class SDK:
+    TinkerError = TinkerError
     APIStatusError = APIStatusError
     NotFoundError = LookupError
 
@@ -166,3 +171,19 @@ def test_sampler_export_uses_the_configured_session_and_closes_it(tmp_path, sdk,
         assert (output / "adapter_config.json").is_file()
     assert sdk.sessions == [{"api_key": "key", "project_id": "p", "base_url": None}]
     assert sdk.closed == ["errored" if fail else "success"]
+
+
+@pytest.mark.unit
+def test_download_succeeds_with_warning_when_session_close_fails(tmp_path, sdk, monkeypatch, caplog):
+    def fail_close(self, status):
+        self.sdk.closed.append(status)
+        return SimpleNamespace(result=lambda timeout: (_ for _ in ()).throw(TimeoutError("close timed out")))
+
+    monkeypatch.setattr(Service, "close", fail_close)
+    weights = TinkerSamplerWeights(tmp_path / "cache", api_key="key")
+    output = tmp_path / "download"
+    with caplog.at_level("WARNING", logger="reef.integration.tinker.service"):
+        weights.download(CHECKPOINT.sampler_path, output)
+    assert (output / "adapter_config.json").is_file()
+    assert sdk.closed == ["success"]
+    assert "close timed out" in caplog.text

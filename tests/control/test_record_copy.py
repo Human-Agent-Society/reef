@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from tests.support.trajectory_uploads import dispatcher_for, upload_live
@@ -113,5 +115,77 @@ def test_the_calls_of_an_evaluation_read_the_scenarios_generation_once_and_again
         dispatcher.lifecycle.candidates.add_evaluation_call("s", "e2", "a1", evaluation_call(0))
         dispatcher.lifecycle.candidates.add_evaluation_call("s", "e2", "a1", evaluation_call(1))
         assert reads == ["t", "t", "s", "s"]
+    finally:
+        dispatcher.close()
+
+
+def test_add_evaluation_call_stores_fallback_for_unencodable_body(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    try:
+        dispatcher.lifecycle.registry.get_or_create("s")
+        bad = EvaluationCall(
+            evaluation_call(0).summary,
+            {"messages": [{"role": "user", "content": "hi\ud83d"}]},
+            {"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok\ud83d"}}]},
+        )
+        dispatcher.lifecycle.candidates.add_evaluation_call("s", "e1", "a1", bad)
+        data = dispatcher.data.store
+        [stored] = data.query("s", ItemFilter(kind="record"))
+        assert stored.content is not None
+        raw_record = stored.content["payload"]["raw_record"]
+        assert raw_record["encoding"] == "ascii_json"
+        assert r"\ud83d" in raw_record["request_json"]
+        assert r"\ud83d" in raw_record["response_json"]
+        assert stored.content["payload"]["response"] == {}
+    finally:
+        dispatcher.close()
+
+
+def test_add_evaluation_call_sanitizes_surrogate_finish_reason_in_fallback_metadata(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    try:
+        dispatcher.lifecycle.registry.get_or_create("s")
+        summary = replace(evaluation_call(0).summary, finish_reason="stop\ud83d")
+        bad = EvaluationCall(
+            summary,
+            {"messages": [{"role": "user", "content": "hi"}]},
+            {
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop\ud83d"}
+                ]
+            },
+        )
+        dispatcher.lifecycle.candidates.add_evaluation_call("s", "e1", "a1", bad)
+        data = dispatcher.data.store
+        [stored] = data.query("s", ItemFilter(kind="record"))
+        assert stored.metadata["origin"]["call"]["finish_reason"] is None
+        assert stored.content is not None
+        raw_record = stored.content["payload"]["raw_record"]
+        assert raw_record["encoding"] == "ascii_json"
+        assert r"stop\ud83d" in raw_record["response_json"]
+        assert stored.content["payload"]["response"] == {}
+    finally:
+        dispatcher.close()
+
+
+def test_add_evaluation_call_sanitizes_nul_finish_reason_in_fallback_metadata(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    try:
+        dispatcher.lifecycle.registry.get_or_create("s")
+        summary = replace(evaluation_call(0).summary, finish_reason="st\0op")
+        bad = EvaluationCall(
+            summary,
+            {"messages": [{"role": "user", "content": "hi"}]},
+            {"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "st\0op"}]},
+        )
+        dispatcher.lifecycle.candidates.add_evaluation_call("s", "e1", "a1", bad)
+        data = dispatcher.data.store
+        [stored] = data.query("s", ItemFilter(kind="record"))
+        assert stored.metadata["origin"]["call"]["finish_reason"] is None
+        assert stored.content is not None
+        raw_record = stored.content["payload"]["raw_record"]
+        assert raw_record["encoding"] == "ascii_json"
+        assert json.loads(raw_record["response_json"])["choices"][0]["finish_reason"] == "st\0op"
+        assert stored.content["payload"]["response"] == {}
     finally:
         dispatcher.close()

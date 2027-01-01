@@ -770,6 +770,203 @@ def test_first_worker_hook_sees_the_actor_after_auxiliary_loads(monkeypatch, wit
     assert seen == [11]
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("role", "rank", "writes_marker"), [("actor", 0, True), ("actor", 1, False), ("critic", 0, False)]
+)
+def test_full_weight_save_writes_completion_marker_only_on_actor_rank_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str, rank: int, writes_marker: bool
+) -> None:
+    from reef.train.slime_backend.reef_adapters.training_job.storage import HF_COMPLETE_MARKER, hf_export_complete
+
+    module = _load_train_actor(monkeypatch)
+    output = tmp_path / "hf" / "7"
+    output.mkdir(parents=True)
+    stale_marker = output / HF_COMPLETE_MARKER
+    stale_marker.write_text(
+        json.dumps({"version": 1, "rollout_id": 6, "directory": str(output.resolve())}), encoding="utf-8"
+    )
+
+    def base_save_model(self, rollout_id, force_sync=False):
+        assert not stale_marker.exists() or not writes_marker
+        (output / "model.safetensors").write_bytes(b"weights")
+
+    monkeypatch.setattr(module.ReefMegatronTrainRayActor.__mro__[1], "save_model", base_save_model, raising=False)
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.role = role
+    actor.args = Namespace(
+        debug_rollout_only=False,
+        save_hf=str(tmp_path / "hf" / "{rollout_id}"),
+        rank=rank,
+    )
+    actor.opt_param_scheduler = None
+
+    actor.save_model(7, force_sync=True)
+
+    assert hf_export_complete(output, 7) is writes_marker
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("offload_train", [False, True])
+def test_export_hf_for_full_weights_uses_slime_saver_and_writes_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offload_train: bool
+) -> None:
+    from reef.train.slime_backend.reef_adapters.training_job.storage import hf_export_complete
+
+    module = _load_train_actor(monkeypatch)
+    events: list[tuple[object, ...]] = []
+    output = tmp_path / "hf" / "3"
+
+    def save_hf(args, output_dir, model):
+        events.append(("save_hf", Path(output_dir), model))
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        (Path(output_dir) / "model.safetensors").write_bytes(b"weights")
+
+    _stub_module(monkeypatch, "slime.backends.megatron_utils.hf_checkpoint_saver", save_hf_model_to_path=save_hf)
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.role = "actor"
+    actor.model = "live-model"
+    actor.args = Namespace(
+        debug_rollout_only=False,
+        offload_train=offload_train,
+        save_hf=str(tmp_path / "hf" / "{rollout_id}"),
+        rank=0,
+    )
+    actor.wake_up = lambda: events.append(("wake_up",))
+    actor.sleep = lambda: events.append(("sleep",))
+
+    actor.export_hf(3)
+
+    expected = [("save_hf", output, "live-model")]
+    assert events == ([("wake_up",), *expected, ("sleep",)] if offload_train else expected)
+    assert hf_export_complete(output, 3)
+    assert _StubTimer.started == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("offload_train", [False, True])
+def test_export_hf_for_lora_exports_adapter_from_actor_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offload_train: bool
+) -> None:
+    module = _load_train_actor(monkeypatch)
+    monkeypatch.setattr(module, "megatron_lora_enabled", lambda _args: True)
+    events: list[tuple[object, ...]] = []
+    actor_weights = {"w": "backup"}
+    weight_iterator = object()
+    monkeypatch.setattr(
+        module,
+        "export_lora_adapter_tensors",
+        lambda iterator, weights: (events.append(("export", iterator, weights)), ["lora"])[1],
+    )
+    monkeypatch.setattr(
+        module,
+        "save_lora_adapter_to_path",
+        lambda args, path, tensors, *, rollout_id: events.append(("save", Path(path), tensors, rollout_id)),
+    )
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.role = "actor"
+    actor.lora_weight_iterator = weight_iterator
+    actor.weights_backuper = types.SimpleNamespace(get=lambda tag: actor_weights if tag == "actor" else None)
+    actor.args = Namespace(
+        debug_rollout_only=False,
+        offload_train=offload_train,
+        save_hf=str(tmp_path / "hf" / "{rollout_id}"),
+        rank=0,
+    )
+    actor.wake_up = lambda: events.append(("wake_up",))
+    actor.sleep = lambda: events.append(("sleep",))
+
+    actor.export_hf(4)
+
+    expected = [("export", weight_iterator, actor_weights), ("save", tmp_path / "hf" / "4", ["lora"], 4)]
+    assert events == ([("wake_up",), *expected, ("sleep",)] if offload_train else expected)
+    assert _StubTimer.started == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "rank,expects_sync,remote_error",
+    [(0, False, None), (2, True, None), (1, False, None), (0, False, "OSError: disk")],
+)
+def test_finish_full_hf_export_syncs_node_writer_ranks_before_barrier(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rank: int,
+    expects_sync: bool,
+    remote_error: str | None,
+) -> None:
+    from reef.train.slime_backend.reef_adapters.training_job.storage import hf_export_complete
+
+    module = _load_train_actor(monkeypatch)
+    output = tmp_path / "hf" / "5"
+    output.mkdir(parents=True)
+    (output / "model.safetensors").write_bytes(b"weights")
+    events: list[str] = []
+
+    def fake_sync(path: Path) -> None:
+        assert path == output
+        events.append("sync")
+
+    def fake_all_gather(target, item):
+        events.append("gather")
+        target[:] = [None, None, remote_error, None]
+
+    monkeypatch.setattr(module, "sync_hf_export_dir", fake_sync)
+    monkeypatch.setattr(
+        module,
+        "write_hf_export_marker",
+        lambda path, rollout_id: (events.append("marker"), (path / ".reef-complete").write_text(str(rollout_id)))[0],
+    )
+    monkeypatch.setattr(module.torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(module.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(module.torch.distributed, "get_world_size", lambda: 4)
+    monkeypatch.setattr(module.torch.distributed, "get_rank", lambda: rank)
+    monkeypatch.setattr(module.torch.distributed, "all_gather_object", fake_all_gather)
+
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.args = Namespace(actor_num_gpus_per_node=2, actor_num_nodes=2)
+
+    if remote_error is not None:
+        with pytest.raises(RuntimeError, match="OSError: disk"):
+            actor.finish_full_hf_export(output, 5, is_rank_zero=(rank == 0))
+        assert not (output / ".reef-complete").exists()
+        return
+
+    actor.finish_full_hf_export(output, 5, is_rank_zero=(rank == 0))
+    expected = (["sync"] if expects_sync else []) + ["gather"] + (["marker"] if rank == 0 else [])
+    assert events == expected
+    assert (output / ".reef-complete").exists() is (rank == 0)
+    assert not hf_export_complete(output, 5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("is_rank_zero", [True, False])
+def test_prepare_full_hf_export_creates_missing_hf_root_durably_on_rank_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_rank_zero: bool
+) -> None:
+    module = _load_train_actor(monkeypatch)
+    created: list[Path] = []
+    real_mkdir_durable = module.mkdir_durable
+
+    def spy_mkdir_durable(path: Path) -> None:
+        created.append(path)
+        real_mkdir_durable(path)
+
+    monkeypatch.setattr(module, "mkdir_durable", spy_mkdir_durable)
+    output = tmp_path / "missing" / "hf" / "0"
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+
+    actor.prepare_full_hf_export(output, is_rank_zero=is_rank_zero)
+
+    if is_rank_zero:
+        assert created == [output.parent]
+        assert output.parent.is_dir()
+        assert not output.exists()
+    else:
+        assert created == []
+        assert not output.parent.exists()
+
+
 class StubAttnBackend(Enum):
     """Stand-in matching Megatron's ``megatron.core.transformer.enums.AttnBackend``."""
 
@@ -887,3 +1084,40 @@ def test_actor_init_disables_fa4_when_fa2_is_also_installed_on_sm8x(monkeypatch)
 
     assert args.attention_backend is StubAttnBackend.auto
     assert os.environ.get("NVTE_FLASH_ATTN_V4") == "0"
+
+
+@pytest.mark.unit
+def test_actor_init_installs_response_only_logits_only_for_actor(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_train_actor(monkeypatch)
+    seen: list[tuple[object, object]] = []
+    monkeypatch.setattr(
+        module,
+        "install_response_only_logits",
+        lambda model, args: seen.append((model, args)) or 1,
+    )
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    fake_model = [object()]
+
+    def fake_init(self, args, role, **_kwargs):
+        self.args = args
+        self.model = fake_model
+        self.opt_param_scheduler = None
+        return
+
+    monkeypatch.setattr(base, "init", fake_init, raising=False)
+    monkeypatch.setattr(module, "_loss_family_hook", lambda _args, _name: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    args = types.SimpleNamespace(
+        offload_train=False,
+        train_env_vars={},
+        attention_backend="auto",
+        megatron_lora_rank=0,
+    )
+
+    critic = object.__new__(module.ReefMegatronTrainRayActor)
+    critic.init(args, "critic")
+    assert seen == []
+
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.init(args, "actor")
+    assert seen == [(fake_model, args)]

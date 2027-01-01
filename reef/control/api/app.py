@@ -206,6 +206,8 @@ def create_harness_app(
     *,
     tokens: str | Iterable[str] | None = None,
     console_origins: Iterable[str] = (),
+    allowed_hosts: Iterable[str] = (),
+    bind_host: str | None = None,
     inference_url: str | None = None,
     authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
@@ -213,14 +215,15 @@ def create_harness_app(
 
     ``dispatcher`` runs the harness service and no control (``reef serve --service harness``): it loads each
     scenario on demand, without activating it, and reads its commits and artifacts. An import goes to control as a
-    ``harness_sync`` item (``QueuedImports``). ``inference_url`` is ``harness.inference_url``. ``authorizer``
-    replaces the default bearer-token authorizer when given. The app closes the dispatcher on cleanup.
+    ``harness_sync`` item (``QueuedImports``). ``inference_url`` is ``harness.inference_url``. ``allowed_hosts`` and
+    ``bind_host`` extend the ``Host`` headers accepted when authentication is disabled. ``authorizer`` replaces the
+    default bearer-token authorizer when given. The app closes the dispatcher on cleanup.
     """
     if not dispatcher.services.runs_harness or dispatcher.services.runs_control:
         raise ValueError("the harness app runs the harness service without control")
     request_handling = RequestHandling(dispatcher, inference_url=inference_url)
     app = service_application(tokens, authorizer=authorizer)
-    configure_browser_access(app, console_origins)
+    configure_browser_access(app, console_origins, allowed_hosts=allowed_hosts, bind_host=bind_host)
     app[REQUEST_HANDLING_KEY] = request_handling
     register_harness_routes(
         app, request_handling=request_handling, imports=QueuedImports(dispatcher.coordination.work_queue)
@@ -467,6 +470,8 @@ def create_app(
     tokens: str | Iterable[str] | None = None,
     evaluation_tokens: str | Iterable[str] | None = None,
     console_origins: Iterable[str] = (),
+    allowed_hosts: Iterable[str] = (),
+    bind_host: str | None = None,
     inference_handler: InferenceHandler | None = None,
     inference_retry_policy: InferenceRetryPolicy | None = None,
     close_dispatcher: bool = False,
@@ -555,7 +560,7 @@ def create_app(
         app.cleanup_ctx.append(request_handling.routed.connections.while_app_runs)
     if lifecycle is not None and writes is not None:
         serve_managed_lifecycle(app, request_handling, lifecycle, writes)
-    configure_browser_access(app, console_origins)
+    configure_browser_access(app, console_origins, allowed_hosts=allowed_hosts, bind_host=bind_host)
 
     # The routes: control's and those of the other services that the dispatcher runs, or the routed ones only.
     artifact_evaluations = assemble_evaluations(dispatcher) if evaluations is None else evaluations
