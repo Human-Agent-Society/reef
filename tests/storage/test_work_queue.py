@@ -10,6 +10,7 @@ from contextlib import closing, suppress
 from dataclasses import dataclass
 from functools import partial
 from itertools import count, product
+from pathlib import Path
 
 import pytest
 import sqlalchemy
@@ -68,6 +69,7 @@ from reef.storage.sql.coordination.request_receipts import WorkRequestConflictEr
 from reef.storage.sql.coordination.served_models import SQLServedModels
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.tables import IN_LIST_SIZE
+from tests.support.guide_code_blocks import code_blocks
 from tests.support.polling import wait_until
 from tests.support.serving import serve_payload, take_inference_owner
 
@@ -3039,6 +3041,53 @@ def test_a_backlog_follows_the_serial_order_the_time_and_the_lease(open_coordina
     assert queue.backlog("jobs", now=100) == WorkBacklog(0, 1, 1, None)
     queue.maintenance.requeue_expired(now=100)
     assert queue.backlog("jobs", now=100).ready == 1
+
+
+@pytest.mark.integration
+def test_the_upgrade_query_finds_older_payloads_even_after_work_finishes(open_coordination) -> None:
+    guide = Path(__file__).resolve().parents[2] / "docs/user-guide/production.rst"
+    [query] = [sql for sql in code_blocks(guide.read_text(encoding="utf-8"), "sql") if "FROM work_item" in sql]
+    queue = open_coordination().queue
+
+    def remaining():
+        with queue.database.read() as connection:
+            table = connection.dialect.identifier_preparer.format_table(queue.database.tables.work_item)
+            return connection.exec_driver_sql(query.replace("FROM work_item", f"FROM {table}")).all()
+
+    old = {"environment": "e2b"}
+    current = {"sandbox": "e2b"}
+    check = {"check": "job", "job": {"parameters": {"rollout": old}}}
+    queue.append_many(
+        [
+            NewWork("jobs", "j", "s", "training_job:harness", {"previous_job_id": "p", "parameters": {}}),
+            NewWork("jobs", "k", "s", "training_job:slime", {"parameters": {"harbor": current, "extra": old}}),
+            NewWork("training_checks", "c", "s", "training_check:harness", {"check": "archive"}),
+            NewWork("data", "other", "s", "custom", {"parameters": {"harbor": old}}),
+        ]
+    )
+    assert remaining() == []
+    older = [
+        NewWork("evaluations", "e", "s", "evaluation_rollout", old),
+        NewWork("jobs", "h", "s", "training_job:harness", {"parameters": {"previous_job": "p"}}),
+        NewWork("jobs", "t", "s", "training_job:slime", {"parameters": {"harbor": old}}),
+        NewWork("training_checks", "v", "s", "training_check:tinker", check),
+        NewWork("training_requests", "r", "s", "training_request:s", {"parameters": {"rollout": old}}),
+    ]
+    queue.append_many(older, now=1)
+    claim = queue.take("evaluations", "worker", ["evaluation_rollout"], now=2)
+    queue.finish("evaluations", "e", "worker", {}, now=3, claim=claim)
+    assert queue.maintenance.delete_final(finished_before=10, keep={"evaluations": {"e"}}) == 0
+    assert queue.backlog("evaluations").ready == 0
+    assert remaining() == [
+        ("evaluations", "finished", 1),
+        ("jobs", "queued", 2),
+        ("training_checks", "queued", 1),
+        ("training_requests", "queued", 1),
+    ]
+    for work in older[1:]:
+        queue.cancel(work.queue, work.id, "withdrawn")
+    assert queue.maintenance.delete_final(finished_before=queue.current_time() + 1) == len(older)
+    assert remaining() == []
 
 
 def test_the_postgres_backlog_view_gives_the_backlog_of_each_queue_at_the_database_s_time(postgres_config) -> None:

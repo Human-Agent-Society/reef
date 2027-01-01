@@ -410,10 +410,6 @@ or an exported trajectory. The database upgrade leaves these copies alone. Older
 metadata can describe different revisions for each scenario. Replacing it with a hold on
 the entire benchmark could add training tasks. Keep those task memberships intact.
 
-Before retiring older queue readers, drain the queues or wait for earlier work to finish and
-its retention period to elapse. Update deployment files that still name ``inference.remote.url``
-or ``slot-urls`` during the warning release. Use ``inference.remote.components`` in the same order.
-
 This version reads only ``reef-commit/9`` commits and ``reef-scenario/8`` scenario metadata, with no migration. For
 older formats, use a new deployment directory or schema, and create the scenarios again. Reef leaves the old data.
 
@@ -430,6 +426,52 @@ start Reef with ``data-store: sqlite``.
 
 Keep the directory of ``reef.recipe-sources``. A run whose source is missing fails, and its scenario still loads. Start
 a new run with ``reef recipe run``, which uploads the directory again.
+
+Check for older queue items before the next upgrade
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The release that upgrades the data store still reads older queue items. Before the following release,
+update producers to use ``sandbox`` in place of ``environment`` in evaluation rollouts and in training
+parameters under ``harbor`` or ``rollout``. Control sets ``previous_job_id`` on harness jobs. Omit
+``previous_job`` from new job parameters. Leave stored payloads alone so retries keep their identities.
+
+Each deprecated configuration name gets one release of warnings before Reef can refuse it. Replace each
+plugin class reference with the one in its warning. Move ``inference.remote.url`` and ``slot-urls``
+to ``inference.remote.components`` in the same order.
+
+Let earlier work finish. A worker drain stops taking new work and the backlog view counts only open items.
+Control can keep a finished job until its trainer commits it, and rollouts until the evaluation ends and
+``storage.work-retention-s`` elapses (seven days by default). Check what remains after the sweep.
+
+Run this query on the coordination database with read access to ``work_item``. It scans retained payloads
+and returns only counts by queue and state. On PostgreSQL (tested on 15 through 18), qualify ``work_item``
+with the coordination schema, normally ``reef_records_coordination.work_item``. On SQLite 3.38 or later
+with JSON support, open ``<agent-record-dir>/coordination/coordination.sqlite3`` read-only.
+
+.. code:: sql
+
+   WITH retained AS (
+       SELECT queue, state, json(payload_json) AS body
+       FROM work_item
+       WHERE queue IN ('evaluations', 'training_requests', 'jobs', 'training_checks')
+   ), messages AS (
+       SELECT queue, state, CASE WHEN queue = 'training_checks' THEN body -> 'job' ELSE body END AS item
+       FROM retained
+   )
+   SELECT queue, state, count(*) AS remaining
+   FROM messages
+   WHERE (queue = 'evaluations' AND item -> 'environment' IS NOT NULL)
+      OR (queue <> 'evaluations' AND (
+          item -> 'parameters' -> 'harbor' -> 'environment' IS NOT NULL
+          OR item -> 'parameters' -> 'rollout' -> 'environment' IS NOT NULL
+          OR item -> 'parameters' -> 'previous_job' IS NOT NULL
+      ))
+   GROUP BY queue, state
+   ORDER BY queue, state;
+
+Keep the older readers while any matching rows remain. Check again with submissions paused before
+upgrading. An empty result covers these queue keys only. It says nothing about configuration files,
+exported data or Slime datasets saved outside the queue.
 
 Train
 -----
