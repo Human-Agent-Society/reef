@@ -2132,3 +2132,23 @@ def test_standalone_storage_begin_save_binds_marker_for_relocated_receipt_recove
     assert not restarted.validate_capacity()["blocked"]
     assert not restarted.receipt_path.exists() and not restarted.intent_path.exists()
     assert restarted.completed_record("job-0", 0)["publication"] == publication
+
+
+@pytest.mark.unit
+@settings(deadline=None, max_examples=12)
+@given(st.integers(min_value=0, max_value=1000000))
+def test_export_and_recovered_start_can_come_from_different_mounts(rollout: int) -> None:
+    with TemporaryDirectory() as folder:
+        tmp_path = Path(folder)
+        first, second, third = (tmp_path / name for name in ("first", "second", "third"))
+        root_id = ensure_root_id(first)
+        relative = Path(f"hf/{rollout}")
+        _write_bytes(first / relative, 10)
+        checkpoint_storage.write_hf_export_marker(first / relative, rollout)
+        first.rename(second)
+        start = f"reef-starts/rollout_{rollout}"
+        write_published_start(second / relative, second / start, root_id=root_id, relative_start=start)
+        second.rename(third)
+        export = third / relative
+        assert checkpoint_storage.hf_export_complete(export, rollout, written_at=second / relative)
+        assert not checkpoint_storage.hf_export_complete(export, rollout, written_at=tmp_path / "wrong" / relative)

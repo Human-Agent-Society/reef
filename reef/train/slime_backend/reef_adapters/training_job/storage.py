@@ -306,8 +306,14 @@ def hf_export_complete(output_dir: Path, rollout_id: int, *, written_at: Path | 
         and original.parts[-2:] == directory.parts[-2:]
     ):
         return False
-    if written_at is not None and written_at != directory:
-        return payload["directory"] == str(written_at)
+    if written_at is not None and written_at not in (directory, original):
+        # A recovered publication can first write the start link on a second mount.
+        # Require that link to establish the supplied mount independently of the marker.
+        start = root / STARTS_DIRECTORY / f"rollout_{rollout_id}"
+        try:
+            return published_export_directory(directory, start) == written_at
+        except (OSError, ValueError):
+            return False
     return True
 
 
