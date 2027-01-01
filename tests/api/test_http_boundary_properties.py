@@ -15,7 +15,7 @@ from reef.control.api.routes.evaluations import register_rollout_reads
 from reef.control.api.routes.scenarios import register_scenario_changes
 from reef.control.operations.data_sets import restore_items
 from reef.core.errors import InternalError
-from reef.core.http.payload import query_int, read_object
+from reef.core.http.payload import query_int, read_body, read_object
 from reef.core.http.web import service_application
 
 pytestmark = pytest.mark.unit
@@ -136,3 +136,28 @@ def test_an_accepted_update_finishes_after_a_client_disconnect():
             assert await asyncio.to_thread(applied.wait, 5)
 
     asyncio.run(run())
+
+
+@settings(max_examples=10, deadline=None)
+@given(data=st.binary(min_size=1, max_size=127))
+def test_raw_uploads_keep_their_bytes_and_report_the_route_limit(data):
+    from aiohttp import web
+
+    limit = len(data) + 1
+
+    async def handle(request):
+        return web.Response(body=await read_body(request.clone(client_max_size=limit)))
+
+    async def run():
+        app = service_application()
+        app.router.add_post("/raw", handle)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/raw", data=data)
+            received = await response.read()
+            large = await client.post("/raw", data=data + b"xx")
+            return received, large.status, await large.json()
+
+    received, status, error = asyncio.run(run())
+    assert received == data
+    assert status == 413
+    assert error["error"]["details"] == {"max_body_bytes": limit}

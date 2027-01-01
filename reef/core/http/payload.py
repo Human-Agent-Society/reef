@@ -45,13 +45,8 @@ def query_int(request: web.Request, name: str, default: int) -> int:
     return value
 
 
-async def read_object(request: web.Request, *, strict: bool = False) -> dict[str, Any]:
-    """The decoded JSON body, which must be an object; anything else is a 400, never a traceback.
-
-    The body is read and decoded once. ``strict`` also refuses repeated keys and non-finite numbers, as
-    routed requests require. In a managed deployment the upload has a deadline, and a request whose upload
-    ends after the deployment began stopping is refused before it reaches any model.
-    """
+async def read_body(request: web.Request) -> bytes:
+    """Read a raw upload with the route's deadline and size limit, preserving its bytes."""
     acceptance = request.app.get(UPLOAD_ACCEPTANCE)
     try:
         if acceptance is None:
@@ -68,6 +63,17 @@ async def read_object(request: web.Request, *, strict: bool = False) -> dict[str
         raise RequestStatusError(
             exc.text or exc.reason, code="limit_exceeded", status=413, max_body_bytes=request.client_max_size
         ) from exc
+    return data
+
+
+async def read_object(request: web.Request, *, strict: bool = False) -> dict[str, Any]:
+    """The decoded JSON body, which must be an object; anything else is a 400, never a traceback.
+
+    The body is read and decoded once. ``strict`` also refuses repeated keys and non-finite numbers, as
+    routed requests require. In a managed deployment the upload has a deadline, and a request whose upload
+    ends after the deployment began stopping is refused before it reaches any model.
+    """
+    data = await read_body(request)
     if strict:
         try:
             return strict_json_object(data)

@@ -68,7 +68,7 @@ from reef.control.operations.data_transfer import item_archive, start_transfer, 
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import signed_download_url
-from reef.core.http.payload import query_int, read_object
+from reef.core.http.payload import query_int, read_body, read_object
 from reef.core.http.public import HOLD_ROUTES
 from reef.core.http.web import add_public_route
 from reef.core.work.data import INSTANCE_ID_PATTERN, MAX_QUERY_LIMIT
@@ -264,7 +264,7 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
             )
         metadata = parsed_metadata(request.query.get("metadata"))
         set_instances = parsed_set_instances(request.query.get("set_instances"))
-        body = await request.clone(client_max_size=MAX_CREATE_BYTES).read()
+        body = await read_body(request.clone(client_max_size=MAX_CREATE_BYTES))
         try:
             text = body.decode("utf-8")
         except UnicodeDecodeError as exc:

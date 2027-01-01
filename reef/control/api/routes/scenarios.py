@@ -18,7 +18,7 @@ from reef.control.scenario.registration import ItemStart, ModelStart
 from reef.core.errors import MissingResourceError, RequestStatusError, ResourceConflictError, ScenarioNotFoundError
 from reef.core.http.auth import holds_service_token
 from reef.core.http.errors import error_response
-from reef.core.http.payload import query_int, read_object
+from reef.core.http.payload import query_int, read_body, read_object
 from reef.core.http.scenarios import (
     ScenarioRequestError,
     TrafficWeights,
@@ -294,7 +294,7 @@ def register_recipe_source_routes(app: web.Application, *, request_handling: Req
                 status=403,
             )
         digest, sources = kept_sources(request.match_info["sha256"])
-        data = await request.clone(client_max_size=MAX_SOURCE_BYTES).read()
+        data = await read_body(request.clone(client_max_size=MAX_SOURCE_BYTES))
         try:
             await asyncio.to_thread(sources.put, digest, data)
         except RecipeSourceError as exc:
