@@ -7,6 +7,7 @@ import json
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
@@ -275,6 +276,10 @@ class ServingWorker(QueueWorker):
         self.repositories: dict[str, Repository] = {}
         # One lock for each scenario, which its open holds while it fetches from the artifact store.
         self.repository_locks: dict[str, threading.Lock] = {}
+        # FIFO queue of scenarios whose pending serving work should be claimed ahead of recovery items.
+        self.priority_lock = threading.Lock()
+        self.priority_scenarios: deque[str] = deque()
+        self.priority_scenarios_set: set[str] = set()
 
     def begin_stop(self) -> None:
         """Prevent new work and stop extending a stalled startup before waiting for worker threads."""
@@ -289,6 +294,70 @@ class ServingWorker(QueueWorker):
             self.owner.release()
             self.owner = None
         self.repositories.clear()
+
+    def prioritize_scenario(self, scenario: str) -> None:
+        """Move queued serving work for ``scenario`` ahead of background queue items."""
+        with self.priority_lock:
+            if scenario not in self.priority_scenarios_set:
+                self.priority_scenarios.append(scenario)
+                self.priority_scenarios_set.add(scenario)
+        self.queue.announce(SERVING_QUEUE)
+
+    def take_next(self) -> WorkItem | None:
+        """Claim queued ``SERVING_KIND`` work for prioritized scenarios before falling back to queue order."""
+        attempted: set[str] = set()
+        deferred: list[str] = []
+        deferred_set: set[str] = set()
+        try:
+            while True:
+                with self.priority_lock:
+                    while self.priority_scenarios and self.priority_scenarios[0] in attempted:
+                        skipped = self.priority_scenarios.popleft()
+                        self.priority_scenarios_set.discard(skipped)
+                        if skipped not in deferred_set:
+                            deferred.append(skipped)
+                            deferred_set.add(skipped)
+                    if not self.priority_scenarios:
+                        break
+                    scenario = self.priority_scenarios.popleft()
+                    self.priority_scenarios_set.discard(scenario)
+                attempted.add(scenario)
+                queued = self.queue.items(
+                    SERVING_QUEUE,
+                    scenario=scenario,
+                    kind=SERVING_KIND,
+                    states=frozenset({"queued"}),
+                    payload=False,
+                )
+                if not queued:
+                    continue
+                item = self.queue.take(
+                    SERVING_QUEUE,
+                    self.worker_id,
+                    [SERVING_KIND],
+                    run_scope=self.run_scope,
+                    item_ids=[entry.id for entry in queued],
+                )
+                if item is not None:
+                    return item
+                still_queued = self.queue.items(
+                    SERVING_QUEUE,
+                    scenario=scenario,
+                    kind=SERVING_KIND,
+                    states=frozenset({"queued"}),
+                    payload=False,
+                )
+                if still_queued and scenario not in deferred_set:
+                    deferred.append(scenario)
+                    deferred_set.add(scenario)
+        finally:
+            if deferred:
+                with self.priority_lock:
+                    for scenario in reversed(deferred):
+                        if scenario not in self.priority_scenarios_set:
+                            self.priority_scenarios.appendleft(scenario)
+                            self.priority_scenarios_set.add(scenario)
+        return super().take_next()
 
     def run_once(self) -> bool:
         if self.stopped.is_set():

@@ -18,7 +18,7 @@ from reef.core.http.public import ROUTES
 from reef.core.http.web import add_public_route
 from reef.core.http.wire import ROLLOUT_HEADER
 from reef.core.work.inference import ACTIVE
-from reef.inference.api.row_selection import RowSelection
+from reef.inference.api.row_selection import RowSelection, StartingScenarioListener
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import INFERENCE_OPERATIONS, INFERENCE_PATHS, InferenceReplica
 from reef.inference.api.startup_status import KnownScenarios, StartupStatus
@@ -166,6 +166,7 @@ def deployment_replica(
     connection_limit: int | None = None,
     scenarios: KnownScenarios | None = None,
     named_models: NamedModels | None = None,
+    on_starting: StartingScenarioListener | None = None,
 ) -> InferenceReplica:
     """The replica that answers a deployment's model routes. The inference service and the one-process app both
     build it here, so the routes behave the same in both layouts.
@@ -176,7 +177,8 @@ def deployment_replica(
     ``inference_handler``, when given, answers every request instead. The replica's provider connections open at
     most ``connection_limit`` connections at once (``inference.connection_limit``), or any number when it is None.
     ``scenarios`` tells the status read which scenarios exist (``StartupStatus.scenarios``). ``named_models`` are
-    the models of ``inference.models``; None is a deployment without one.
+    the models of ``inference.models``; None is a deployment without one. ``on_starting``, when given, is called
+    with the scenario name when a model call sees ``pending`` or ``starting``.
     """
     timeout_seconds = inference_timeout_s if runtime is None else runtime.inference_timeout_s
     engines: EngineClients = (
@@ -186,7 +188,11 @@ def deployment_replica(
     )
     cache = ServedModelsCache(coordination.served_models)
     return InferenceReplica(
-        RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines, scenarios)),
+        RowSelection(
+            cache,
+            StartupStatus(cache, coordination.serving_requests, engines, scenarios),
+            on_starting=on_starting,
+        ),
         storage,
         engines,
         timeout_seconds,

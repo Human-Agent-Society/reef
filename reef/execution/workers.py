@@ -458,6 +458,16 @@ class QueueWorker(ServiceWorker):
         """Commit the result. A worker can include its output writes in this transaction."""
         self.queue.finish(self.queue_name, item.id, self.worker_id, dict(result), claim=item)
 
+    def take_next(self) -> WorkItem | None:
+        """Take the next eligible item from ``queue``; subclasses may override selection order."""
+        return self.queue.take(
+            self.queue_name,
+            self.worker_id,
+            list(self.kinds),
+            run_scope=self.run_scope,
+            fair_group=self.fair_group,
+        )
+
     def start(self) -> None:
         if self.thread is not None:
             return
@@ -598,13 +608,7 @@ class QueueWorker(ServiceWorker):
                     with schedule.lock:
                         schedule.next_at = 0.0
                     raise
-            item = self.queue.take(
-                self.queue_name,
-                self.worker_id,
-                list(self.kinds),
-                run_scope=self.run_scope,
-                fair_group=self.fair_group,
-            )
+            item = self.take_next()
             if item is not None:
                 self.last_lease_at = time.monotonic()
             if item is not None and self.stopped.is_set():
