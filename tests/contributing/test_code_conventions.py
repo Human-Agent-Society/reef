@@ -346,8 +346,8 @@ def test_class_bindings_apply_to_the_first_iterable_but_skip_nested_bodies(polic
     assert [finding.line for finding in findings if finding.rule == "broad-except"] == [expected]
 
 
-def check_suppression_paths(policy, source, *paths, callees=("ignore",), error="Exception"):
-    """Compare static diagnostics to Python's bindings across all paths in a generated fixture."""
+def observed_suppressions(source, *paths, callees=("ignore",), error="Exception"):
+    """Record broad suppressions that Python executes across the generated paths."""
     expected: set[tuple[int, str]] = set()
 
     def observe(line, call, function, exception):
@@ -365,8 +365,12 @@ def check_suppression_paths(policy, source, *paths, callees=("ignore",), error="
     program = compile("\n".join(lines), "<binding fixture>", "exec")
     for inputs in paths or ({},):
         exec(program, {"observe": observe, **inputs})
+    return sorted(expected)
+
+
+def reported_suppressions(policy, source):
     findings = policy.inspect_source(source, "reef/example.py")
-    assert [(f.line, f.subject) for f in findings if f.rule == "broad-except"] == sorted(expected), source
+    return [(f.line, f.subject) for f in findings if f.rule == "broad-except"]
 
 
 @pytest.mark.property
@@ -393,7 +397,8 @@ except NameError: pass
     failures: list[Exception | None] = [None, ValueError(), OSError()]
     if group:
         failures.append(ExceptionGroup("both", [ValueError(), OSError()]))
-    check_suppression_paths(policy, source, *({"failure": value} for value in failures), error=error)
+    expected = observed_suppressions(source, *({"failure": value} for value in failures), error=error)
+    assert reported_suppressions(policy, source) == expected, source
 
 
 @pytest.mark.property
@@ -419,7 +424,8 @@ match value:
 ignore(Exception)
 """
     paths = ({"enabled": enabled, "value": value} for value in (0, 1, 2) for enabled in (False, True))
-    check_suppression_paths(policy, source, *paths)
+    expected = observed_suppressions(source, *paths)
+    assert reported_suppressions(policy, source) == expected, source
 
 
 @pytest.mark.property
@@ -449,7 +455,8 @@ def outer():
 outer()
 ignore({error})
 """
-    check_suppression_paths(policy, source, {"enabled": False}, {"enabled": True}, error=error)
+    expected = observed_suppressions(source, {"enabled": False}, {"enabled": True}, error=error)
+    assert reported_suppressions(policy, source) == expected, source
 
 
 @pytest.mark.property
@@ -477,7 +484,7 @@ def outer():
     ignore(Exception)
 outer()
 """
-    check_suppression_paths(policy, source)
+    assert reported_suppressions(policy, source) == observed_suppressions(source), source
 
 
 @pytest.mark.property
@@ -507,7 +514,7 @@ def outer():
     ignore(Exception)
 outer()
 """
-    check_suppression_paths(policy, source)
+    assert reported_suppressions(policy, source) == observed_suppressions(source), source
 
 
 @pytest.mark.property
@@ -534,7 +541,7 @@ def outer():
 try: outer()
 except NameError as error: assert error.name == "ignore"
 """
-    check_suppression_paths(policy, source)
+    assert reported_suppressions(policy, source) == observed_suppressions(source), source
 
 
 @pytest.mark.property
@@ -553,7 +560,7 @@ class Outer:
         ignore(Exception)
 ignore(Exception)
 """
-    check_suppression_paths(policy, source)
+    assert reported_suppressions(policy, source) == observed_suppressions(source), source
 
 
 @pytest.mark.property
@@ -584,4 +591,5 @@ class {holder}:
 {alias}{suffix}(Exception)
 """
     callback = SimpleNamespace(suppress=print) if package else print
-    check_suppression_paths(policy, source, {"callback": callback}, callees=(call, alias + suffix))
+    expected = observed_suppressions(source, {"callback": callback}, callees=(call, alias + suffix))
+    assert reported_suppressions(policy, source) == expected, source
