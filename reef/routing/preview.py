@@ -20,6 +20,7 @@ relayed, and no log line carries a token or request text.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import re
@@ -402,7 +403,7 @@ class RoutingPreviewClient(TargetSelector):
             raise ValueError("Scenario is not part of the routing snapshot")
         if payload.get("model") != routing.snapshot.automatic_model:
             raise ValueError("routing preview selects only automatic requests; explicit targets resolve locally")
-        body = preview_body(scenario, payload)
+        body = await asyncio.to_thread(preview_body, scenario, payload)
         headers = {
             "Authorization": "Bearer " + self.settings.token,
             "Content-Type": "application/json",
