@@ -438,6 +438,17 @@ Data retains the checkpoint in the job's ``progress`` list and advances its
 revision. Control can read this record before training finishes. A repeated
 progress number must contain exactly the same checkpoint.
 
+Progress numbers record discovery order. Control sorts the read views by step and records the distinct
+published steps of each running job as ``checkpoint_steps`` in the training commit that publishes the artifact.
+An unchanged poll never publishes the artifact again.
+
+Before enabling publication, stop older Control writers and upgrade all processes reading training state.
+Older readers require the exact field set. A running job with only a positive ``checkpoints_handled`` count
+recovers its steps from the trainer's matching checkpoint commits when the scenario loads. A missing,
+duplicate or inconsistent event stops recovery with the job ID. Restore the missing or damaged commit
+history before restarting Control. Leave the job and its queue progress in place. A zero count needs no
+history lookup.
+
 5. Training records the final result
 ------------------------------------
 

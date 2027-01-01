@@ -313,11 +313,16 @@ class Scenario:
 
         The caller runs one step of the scenario at a time, as the dispatcher's cycle lock does. Thus no training
         commit of another trainer lands while the step runs, and an activation refuses to run while a request is
-        reserved. News of a running job reads only the job's state, so it takes no commit lock. A submission of a
+        reserved. A late checkpoint also reads its earlier parent from committed history. A submission of a
         lone trainer holds the commit lock. With several trainers it runs outside that lock.
         """
-        trainer = self.trainer_for(component)
-        result = trainer.jobs.pending_result() or trainer.jobs.poll_jobs()
+        selected = self.commit_artifacts.component_trainer(component)
+        trainer = selected.trainer
+        result = trainer.jobs.pending_result() or trainer.jobs.poll_jobs(
+            late_parent=lambda job_id, step: self.commit_artifacts.late_checkpoint_parent(
+                selected.component, job_id, step
+            )
+        )
         if result is not None:
             return result
         # The next request decides whether the trainer takes one more job beside the running ones.
