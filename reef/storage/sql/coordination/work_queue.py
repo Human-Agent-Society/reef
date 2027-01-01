@@ -666,9 +666,7 @@ class SQLWorkQueue(SQLWorkClaims):
                 ]
                 if changes:
                     connection.execute(cancel_item, changes)
-                    settle_training_stops(
-                        connection, self.database.tables.training_stop, queue, found, failed=True, now=moment
-                    )
+                    settle_training_stops(connection, self.database.tables.training_stop, queue, found, now=moment)
                 cancelled_count += len(changes)
         return cancelled_count
 

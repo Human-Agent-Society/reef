@@ -811,8 +811,11 @@ to the coordination store cannot enable this protocol.
 
 The jobs worker records a ``TrainingAttempt`` before calling ``submit_attempt(job, attempt)``.
 Use its job ID, creation sequence and attempt number together in the backend's namespace.
-A lease handoff can continue the same work. Fence late submissions and transfer ownership on
-adoption so that an old stop cannot reach a successor. Continue reporting status by job ID.
+A handoff within one scope leaves the run available for adoption. On success Reef clears
+only the completed attempt's dispatch and requests stops for its predecessors. This releases
+any run the successor left behind when it started fresh. If the successor adopts the run,
+transfer ownership atomically so a predecessor's stop cannot reach the successor. Fence late
+submissions and continue reporting status by job ID.
 
 Cancellation ends the queue item immediately. It also makes the possible dispatches due for
 ``stop_attempt(attempt)``, even after queue retention. This call can race submission and repeat

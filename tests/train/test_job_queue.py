@@ -655,8 +655,9 @@ class ExternalSteps(StepComponent, RecoverableTrainingComponent):
             return False
         with self.provider_lock:
             self.fence(attempt).touch()
-            if self.marker.exists() and self.marker.read_text() == repr(attempt):
-                self.marker.unlink()
+            for marker in self.marker.parent.glob("running*"):
+                if marker.read_text() == repr(attempt):
+                    marker.unlink()
         return True
 
     def cancel(self, job_id: str) -> None:
@@ -721,6 +722,67 @@ def test_a_new_external_attempt_survives_late_stops_of_its_predecessor(stop_firs
             assert replacement.marker.read_text() == repr(successor)
         assert replacement.stop_attempt(successor)
         assert not replacement.marker.exists()
+
+
+@pytest.mark.property
+@settings(max_examples=4, deadline=None)
+@given(adopt=st.booleans(), expired=st.booleans())
+def test_a_successful_same_scope_handoff_stops_only_the_predecessor(adopt, expired):
+    with (
+        TemporaryDirectory() as directory,
+        closing(memory_coordination()) as coordination,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        root = Path(directory)
+        queue = coordination.work_queue
+        backends = registered_backends(root / "artifacts")
+        queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+        original = ExternalSteps(root)
+        first = external_worker(root, original, queue, backends)
+        original.release.set()
+
+        def handoff(job_id):
+            if expired:
+                held = queue.read(JOBS_QUEUE, job_id)
+                queue.maintenance.requeue_expired(now=held.lease_expires_at + 1)
+            else:
+                first.begin_stop()
+            return JobStatus(job_id, "running", ())
+
+        patch.setattr(original, "status", handoff)
+        try:
+            assert first.run_once()
+        finally:
+            first.stop()
+        waiting = queue.read(JOBS_QUEUE, "j1")
+        assert waiting.state == "queued"
+        predecessor = TrainingAttempt("j1", waiting.created_sequence, waiting.attempt_count)
+        assert original.marker.read_text() == repr(predecessor)
+        replacement = ExternalSteps(root)
+        second = external_worker(root, replacement, queue, backends)
+        try:
+            assert first.run_scope == second.run_scope
+            # Adoption transfers ownership of the same run. A fresh run gets a separate marker.
+            if not adopt:
+                replacement.marker = root / "running-fresh"
+            replacement.release.set()
+
+            def finished(job_id):
+                assert not replacement.calls and not queue.training_stops.pending(predecessor)
+                return JobStatus(job_id, "finished", ())
+
+            patch.setattr(replacement, "status", finished)
+            assert second.run_once()
+            winner = queue.read(JOBS_QUEUE, "j1")
+            assert winner.state == "finished"
+            successor = TrainingAttempt("j1", winner.created_sequence, winner.attempt_count)
+            assert queue.training_stops.pending(predecessor) or replacement.calls
+            wait_until(lambda: second.health_snapshot()["training_stops_pending"] == 0)
+            assert replacement.calls == [predecessor]
+            assert original.marker.exists() == adopt
+            assert replacement.marker.read_text() == repr(successor)
+        finally:
+            second.stop()
 
 
 def refused_external_job(tmp_path, queue, monkeypatch):

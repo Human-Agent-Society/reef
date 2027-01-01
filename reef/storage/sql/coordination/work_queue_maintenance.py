@@ -122,7 +122,7 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
                 exhausted = [item.id for item in changed if item.queue == JOBS_QUEUE and item.final]
                 for batch in batches(exhausted):
                     settle_training_stops(
-                        connection, self.database.tables.training_stop, JOBS_QUEUE, batch, failed=True, now=moment
+                        connection, self.database.tables.training_stop, JOBS_QUEUE, batch, now=moment
                     )
             return tuple(changed)
 

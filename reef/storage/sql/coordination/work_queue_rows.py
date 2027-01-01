@@ -14,7 +14,7 @@ from functools import wraps
 from typing import Concatenate, cast
 
 import sqlalchemy
-from sqlalchemy import ColumnElement, Select, Table, and_, case, delete, exists, func, literal, select, update
+from sqlalchemy import ColumnElement, Select, Table, case, delete, exists, func, literal, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection, RowMapping
 
@@ -94,16 +94,33 @@ def queue_operation[S: SQLWorkPart, **P, R](
 
 
 def settle_training_stops(
-    connection: Connection, table: Table, queue: str, job_ids: Collection[str], *, failed: bool, now: float
+    connection: Connection,
+    table: Table,
+    queue: str,
+    job_ids: Collection[str],
+    *,
+    now: float,
+    finished: WorkItem | None = None,
 ) -> None:
-    """Settle possible dispatches under the locked job rows. Never discard an earlier pending stop on retry."""
+    """Request stops for all dormant dispatches except the attempt known to have finished.
+
+    The locked job rows exclude a concurrent dispatch. A successor may have started fresh in
+    the same scope, so its success tells us nothing about earlier attempts. Leave any pending
+    delivery and its backoff intact, including across reuse of a job ID.
+    """
     if queue != JOBS_QUEUE:
         return
-    active = and_(table.c.job_id.in_(job_ids), table.c.due_at.is_(None))
-    if failed:
-        connection.execute(update(table).where(active).values(due_at=now))
-    else:
-        connection.execute(delete(table).where(active))
+    columns = table.c
+    if finished is not None:
+        connection.execute(
+            delete(table).where(
+                columns.job_id == finished.id,
+                columns.created_sequence == finished.created_sequence,
+                columns.attempt == finished.attempt_count,
+                columns.due_at.is_(None),
+            )
+        )
+    connection.execute(update(table).where(columns.job_id.in_(job_ids), columns.due_at.is_(None)).values(due_at=now))
 
 
 class SQLWorkPart:
@@ -176,8 +193,8 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart):
                 self.database.tables.training_stop,
                 item.queue,
                 [item.id],
-                failed=changes["state"] == "failed",
                 now=moment,
+                finished=item if changes["state"] == "finished" else None,
             )
         saved = self.row(connection, item.queue, item.id)
         if saved is None:
