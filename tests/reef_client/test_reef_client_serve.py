@@ -179,13 +179,14 @@ def _post(
         return exc.code, exc.read(), dict(exc.headers.items())
 
 
-@pytest.mark.unit
-def test_serve_stamps_session_and_captures_buffered_turn() -> None:
+@pytest.mark.integration
+def test_proxy_sessions_and_captures_stay_isolated_across_an_upstream_failure_and_streaming_retry() -> None:
     upstream = _Upstream()
     proxy = _Proxy(
         upstream.url,
         session_header="x-openclawrl-session-id",
         stamp_when=lambda body, method: method == "POST" and has_tools(body),
+        force_non_stream=True,
     )
     try:
         status, _, _ = _post(f"{proxy.url}/_session", {"id": "personal-3"})
@@ -209,6 +210,41 @@ def test_serve_stamps_session_and_captures_buffered_turn() -> None:
         assert turns[0]["request"]["tools"]
         assert turns[0]["response"]["choices"][0]["finish_reason"] == "tool_calls"
         assert turns[1]["session_id"] == ""
+
+        upstream.status = 400
+        status, body, headers = _post(
+            f"{proxy.url}/v1/chat/completions", {"model": "m", "messages": [], "stream": True}
+        )
+        assert status == 200
+        assert headers["Content-Type"] == "text/event-stream"
+
+        data_lines = [line.removeprefix("data: ") for line in body.decode().splitlines() if line.startswith("data: ")]
+        assert len(data_lines) == 1
+        error = json.loads(data_lines[0])["error"]
+        assert error["code"] == 400
+        assert error["type"] == "reef_client_serve"
+        assert json.loads(error["message"]) == COMPLETION
+        assert _post(f"{proxy.url}/_session", {"id": "next"})[0] == 200
+        upstream.status = 200
+        # An agent that never receives the reasoning cannot send it back: the model then reads its own turns as empty.
+        message = {**COMPLETION["choices"][0]["message"], "content": "", "reasoning": "think first"}
+        upstream.completion = {**COMPLETION, "choices": [{**COMPLETION["choices"][0], "message": message}]}
+        status, body, _ = _post(f"{proxy.url}/v1/chat/completions", {**with_tools, "stream": True})
+        assert upstream.requests[-1]["headers"]["x-openclawrl-session-id"] == "next"
+        assert not upstream.requests[-1]["body"].get("stream")
+        assert status == 200
+        frames = [line[len("data: ") :] for line in body.decode().splitlines() if line.startswith("data: {")]
+        deltas = [choice["delta"] for frame in frames for choice in json.loads(frame)["choices"]]
+        assert {"reasoning": "think first"} in deltas
+
+        accumulator = SSEAccumulator()
+        accumulator.feed(body)
+        accumulator.finish()
+        assert accumulator.completion["choices"][0]["message"] == message
+        captured = proxy.store.snapshot()
+        assert captured[:2] == turns
+        assert captured[-1]["session_id"] == "next"
+        assert captured[-1]["response"]["choices"][0]["message"] == message
     finally:
         proxy.close()
         upstream.close()
@@ -242,53 +278,6 @@ def test_the_stream_and_the_capture_agree_for_either_upstream_mode(buffered: boo
         assert turn["receipt"] == client.agent_record_id == "receipt-1"
         assert turn["response"]["usage"] == client.usage == COMPLETION["usage"]
         assert turn["response"]["choices"] == client.completion["choices"] == COMPLETION["choices"]
-    finally:
-        proxy.close()
-        upstream.close()
-
-
-@pytest.mark.unit
-def test_serve_force_non_stream_gives_a_streaming_client_the_reasoning() -> None:
-    # An agent that never receives the reasoning cannot send it back: the model then reads its own turns as empty.
-    message = {**COMPLETION["choices"][0]["message"], "content": "", "reasoning": "think first"}
-    upstream = _Upstream({**COMPLETION, "choices": [{**COMPLETION["choices"][0], "message": message}]})
-    proxy = _Proxy(upstream.url, force_non_stream=True)
-    try:
-        status, body, _ = _post(
-            f"{proxy.url}/v1/chat/completions",
-            {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True},
-        )
-        assert status == 200
-        frames = [line[len("data: ") :] for line in body.decode().splitlines() if line.startswith("data: {")]
-        deltas = [choice["delta"] for frame in frames for choice in json.loads(frame)["choices"]]
-        assert {"reasoning": "think first"} in deltas
-
-        accumulator = SSEAccumulator()
-        accumulator.feed(body)
-        accumulator.finish()
-        assert accumulator.completion["choices"][0]["message"] == message
-    finally:
-        proxy.close()
-        upstream.close()
-
-
-@pytest.mark.unit
-def test_serve_reports_upstream_error_in_committed_stream() -> None:
-    upstream = _Upstream(status=400)
-    proxy = _Proxy(upstream.url, force_non_stream=True)
-    try:
-        status, body, headers = _post(
-            f"{proxy.url}/v1/chat/completions", {"model": "m", "messages": [], "stream": True}
-        )
-        assert status == 200
-        assert headers["Content-Type"] == "text/event-stream"
-
-        data_lines = [line.removeprefix("data: ") for line in body.decode().splitlines() if line.startswith("data: ")]
-        assert len(data_lines) == 1
-        error = json.loads(data_lines[0])["error"]
-        assert error["code"] == 400
-        assert error["type"] == "reef_client_serve"
-        assert json.loads(error["message"]) == COMPLETION
     finally:
         proxy.close()
         upstream.close()

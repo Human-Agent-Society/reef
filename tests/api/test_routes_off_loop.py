@@ -13,8 +13,8 @@ from reef.control.api.app import create_app
 from tests.support.artifact_versions import dispatcher as artifact_dispatcher
 
 
-@pytest.mark.unit
-def test_a_catalog_read_waiting_for_the_scenario_lock_leaves_the_loop_free(
+@pytest.mark.integration
+def test_an_unblocked_catalog_finishes_before_the_locked_catalog_and_neither_leaks_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A commit holds the scenario's lock for as long as it takes; other routes answer meanwhile."""
@@ -43,16 +43,26 @@ def test_a_catalog_read_waiting_for_the_scenario_lock_leaves_the_loop_free(
             try:
                 assert await asyncio.to_thread(catalog_started.wait, 30), "the catalog did not start reading"
                 assert not catalog.done()
+                other = await asyncio.wait_for(client.get("/reef/scenarios/other/artifacts"), 30)
+                assert other.status == 200
+                assert (await other.json())["artifacts"] == expected_other
+                assert not catalog.done()
                 health = await asyncio.wait_for(client.get("/healthz"), 30)
                 assert not expired.is_set(), "health did not answer before the lock holder timed out"
                 assert health.status == 200
             finally:
                 release.set()
-            assert (await asyncio.wait_for(catalog, 30)).status == 200
+            response = await asyncio.wait_for(catalog, 30)
+            assert response.status == 200
+            assert (await response.json())["artifacts"] == expected_math
 
     holder = threading.Thread(target=hold, daemon=True)
     try:
         assert dispatcher.lifecycle.registry.get_or_create("math") is not None
+        assert dispatcher.lifecycle.registry.get_or_create("other") is not None
+        expected_math = list(list_artifacts("math"))
+        expected_other = list(list_artifacts("other"))
+        assert expected_math != expected_other
         holder.start()
         try:
             assert held.wait(30)

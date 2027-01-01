@@ -1481,20 +1481,22 @@ def test_empty_data_service_url_is_refused():
         DataClient("", token=TOKEN)
 
 
-@pytest.mark.unit
-def test_collections_use_aggregate_counts_and_batched_export_and_sync(
+@pytest.mark.integration
+def test_collection_sync_and_batched_export_preserve_archive_order_and_replay_without_rereading(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from contextlib import closing
     from types import SimpleNamespace
+    from unittest.mock import Mock
 
     from reef.control.operations import data_transfer
     from reef.control.operations.collections import add_to_scenario, list_collections, read_collection, save_collection
     from reef.control.operations.data import delete_item, delete_items, sync_touched
-    from reef.control.operations.data_transfer import run_export
+    from reef.control.operations.data_transfer import ArchiveWriters, run_export
     from reef.core.work.data import DataExportRequest
     from reef.storage.data.items import NewItem
     from reef.storage.data.local_tasks import LocalTaskFileStore
+    from reef.storage.data.sync import ScenarioUses
     from reef.storage.scenario.record_items import record_item
     from reef.storage.sql.data.store import SQLiteDataStore
 
@@ -1545,8 +1547,9 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
                 return tuple(SimpleNamespace(id=item_id, final=self.states[item_id]) for item_id in item_ids)
 
         queue = FakeQueue()
-        scenarios = SimpleNamespace(scenario_owner=lambda scenario: "acme", check_use=lambda *args: None)
-        data = SimpleNamespace(require_store=lambda: store, queue=queue, scenarios=scenarios)
+        scenarios = Mock(spec=ScenarioUses)
+        scenarios.scenario_owner.return_value = "acme"
+        data = DataAccess(store, Mock(spec=WorkQueue, wraps=queue), scenarios)
 
         monkeypatch.setattr(
             store,
@@ -1584,23 +1587,14 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
         monkeypatch.setattr(
             store, "read", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected store.read call"))
         )
-        written: list[bytes] = []
-
-        class FakeWriters:
-            """An archive writer: ``write`` adds the bytes of ``source`` to ``written``, and writes nothing to ``uri``."""
-
-            def write(self, uri, source):
-                written.append(Path(source).read_bytes())
-
-            def write_export(self, uri, source):
-                self.write(uri, source)
-                return
-
-        export_req = DataExportRequest(owner="acme", uri="file:///out.tar.gz", ids=("s/rec-2", "s/rec-1"))
-        result = run_export(data, FakeWriters(), export_req)
+        writers = ArchiveWriters()
+        export_req = DataExportRequest(
+            owner="acme", uri=(tmp_path / "two.tar.gz").as_uri(), ids=("s/rec-2", "s/rec-1")
+        )
+        result = run_export(data, writers, export_req)
         assert result.items == 2
         assert read_many_calls == [["s/rec-2", "s/rec-1"]]
-        assert written
+        assert (tmp_path / "two.tar.gz").is_file()
         # The export reads ``EXPORT_READ_ITEMS`` items at a time. When it reads the next ones, it holds only the item
         # that it wrote last of the earlier ones.
         read_many_calls.clear()
@@ -1616,10 +1610,26 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
 
         monkeypatch.setattr(store, "read_many", lifetime_read_many)
         monkeypatch.setattr(data_transfer, "EXPORT_READ_ITEMS", 2)
-        three = DataExportRequest(owner="acme", uri="file:///out.tar.gz", ids=("s/rec-2", "s/rec-1", "s/rec-2"))
-        assert run_export(data, FakeWriters(), three).items == 3
+        archive = tmp_path / "three.tar.gz"
+        three = DataExportRequest(owner="acme", uri=archive.as_uri(), ids=("s/rec-2", "s/rec-1", "s/rec-2"))
+        completed = run_export(data, writers, three, export_id="repeat")
+        assert completed.items == 3
         assert read_many_calls == [["s/rec-2", "s/rec-1"], ["s/rec-2"]]
         assert held == [0, 1]
+        with tarfile.open(archive) as saved:
+            manifest = saved.extractfile("manifest.jsonl")
+            assert manifest is not None
+            rows = [json.loads(line) for line in manifest]
+            assert tuple(row["id"] for row in rows) == three.ids
+            payloads = []
+            for row in rows:
+                member = saved.extractfile(row["path"])
+                assert member is not None
+                payloads.append(json.load(member))
+            assert payloads[0] == payloads[2] != payloads[1]
+        read_many_calls.clear()
+        assert run_export(data, writers, three, export_id="repeat") == completed
+        assert not read_many_calls
 
         # A delete that another write overlapped answers not found, after it syncs the scenario that uses the item.
         monkeypatch.setattr(store, "delete", lambda owner, item_id: False)

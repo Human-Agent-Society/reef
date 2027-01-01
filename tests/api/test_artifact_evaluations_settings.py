@@ -572,18 +572,27 @@ def test_a_scenario_activation_overrides_the_default_rule_and_applies_again_afte
     restarted.close()
 
 
-@pytest.mark.unit
-def test_a_stored_evaluated_rule_without_artifact_evaluation_loads_with_a_warning(
+@pytest.mark.integration
+def test_repairing_a_stored_evaluated_rule_stops_the_warning_without_replacing_the_active_artifact(
     dispatcher_stack, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     evaluated = {"module": "evaluated", "config": {"min_mean_score": 0.5}}
-    dispatcher.lifecycle.create_scenario("s")
+    original = dispatcher.lifecycle.create_scenario("s")[0].serving_artifact_id()
     settings = dispatcher.storage.read_settings("s")
     dispatcher.storage.write_settings("s", replace(settings, activation=evaluated))
     with caplog.at_level("WARNING", logger="reef.control.scenario.registry"):
-        dispatcher.lifecycle.registry.reload("s")
+        broken = dispatcher.lifecycle.registry.reload("s")
     assert "activates no new artifact" in caplog.text
+    assert broken.serving_artifact_id() == original
+    assert dispatcher.storage.read_settings("s").activation == evaluated
+    dispatcher.storage.write_settings("s", settings)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="reef.control.scenario.registry"):
+        repaired = dispatcher.lifecycle.registry.reload("s")
+    assert "activates no new artifact" not in caplog.text
+    assert repaired.serving_artifact_id() == original
+    assert dispatcher.storage.read_settings("s").activation == settings.activation
 
 
 @pytest.mark.integration

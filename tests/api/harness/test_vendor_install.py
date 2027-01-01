@@ -15,10 +15,13 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import LocalExecutor, ProgramExecutor, SandboxUnavailableError
 from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
+from reef.harness.runs import vendor_install
 from reef.harness.runs.vendor_install import (
     DEFAULT_PREFIX_ROOT,
     PIN_FILE,
@@ -145,34 +148,51 @@ def test_only_the_exact_pi_version_is_reused_across_probes(tmp_path, on_path) ->
             assert log.read_text(encoding="utf-8").splitlines() == expected
 
 
-@pytest.mark.unit
-def test_the_git_kind_records_its_ref_and_reinstalls_when_only_the_ref_moved(tmp_path, monkeypatch) -> None:
-    """``--version`` reports the package version, which a ref moves independently
-    of, so the recorded ``repository@ref`` with its extras gates the git kind too."""
-    descriptor = get_adapter("hermes")
-    prefix = tmp_path / "prefix"
-    binary = _write_executable(prefix / descriptor.install.binary_path, "#!/bin/sh\necho 'Hermes Agent v0.21.0'\n")
-    prefix.joinpath(PIN_FILE).write_text("https://github.com/NousResearch/hermes-agent@v2020.1.1\n", encoding="utf-8")
-    steps: list[list[str]] = []
+@pytest.mark.property
+@settings(max_examples=8, deadline=None)
+@given(st.integers(1, 3), st.from_regex(r"v2020\.[0-9]{1,3}\.[0-9]{1,3}", fullmatch=True))
+@example(3, "v2020.1.1")
+def test_each_interrupted_git_install_clears_its_stale_pin_and_only_a_complete_retry_is_reused(
+    fail_at: int, previous: str
+) -> None:
+    with tempfile.TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(folder)
+        descriptor = get_adapter("hermes")
+        assert descriptor.install is not None
+        prefix = tmp_path / "prefix"
+        binary = _write_executable(prefix / descriptor.install.binary_path, "#!/bin/sh\necho 'Hermes Agent v0.21.0'\n")
+        prefix.joinpath(PIN_FILE).write_text(
+            f"https://github.com/NousResearch/hermes-agent@{previous}\n", encoding="utf-8"
+        )
+        steps: list[list[str]] = []
 
-    def record(command):
-        steps.append(list(command))
-        _write_executable(binary, "#!/bin/sh\necho 'Hermes Agent v0.21.0'\n")
+        def record(command):
+            steps.append(list(command))
+            _write_executable(binary, "#!/bin/sh\necho 'Hermes Agent v0.21.0'\n")
+            if len(steps) == fail_at:
+                raise VendorInstallError("interrupted")
 
-    monkeypatch.setattr("reef.harness.runs.vendor_install.run_install_command", record)
+        monkeypatch.setattr("reef.harness.runs.vendor_install.run_install_command", record)
 
-    assert resolve_binary(descriptor, prefix=prefix) == str(binary)
-    assert [step[0:2] for step in steps] == [
-        ["git", "clone"],
-        [sys.executable, "-m"],
-        [str(prefix / "venv/bin/python"), "-m"],
-    ]
-    assert prefix.joinpath(PIN_FILE).read_text(encoding="utf-8").strip() == (
-        f"{descriptor.install.repository}@{descriptor.install.ref}[mcp]"
-    )
-    assert steps[-1][-2:] == ["-e", f"{prefix / 'src'}[mcp]"]
-    assert resolve_binary(descriptor, prefix=prefix) == str(binary)
-    assert len(steps) == 3
+        with pytest.raises(VendorInstallError, match="interrupted"):
+            resolve_binary(descriptor, prefix=prefix)
+        assert not (prefix / PIN_FILE).exists()
+        interrupted = steps.copy()
+        fail_at = 0
+        steps.clear()
+        assert resolve_binary(descriptor, prefix=prefix) == str(binary)
+        assert [step[0:2] for step in steps] == [
+            ["git", "clone"],
+            [sys.executable, "-m"],
+            [str(prefix / "venv/bin/python"), "-m"],
+        ]
+        assert prefix.joinpath(PIN_FILE).read_text(encoding="utf-8").strip() == (
+            f"{descriptor.install.repository}@{descriptor.install.ref}[mcp]"
+        )
+        assert steps[-1][-2:] == ["-e", f"{prefix / 'src'}[mcp]"]
+        assert resolve_binary(descriptor, prefix=prefix) == str(binary)
+        assert len(steps) == 3
+        assert interrupted == steps[: len(interrupted)]
 
 
 def test_the_uv_kind_installs_the_pinned_uv_from_pypi_into_a_venv_of_its_own(tmp_path, monkeypatch) -> None:
@@ -237,19 +257,6 @@ def _step(backend: HarnessBackend) -> TrainingCommit:
     return backend_step(backend, JobData("demo:1"), HarnessState().to_json())
 
 
-@pytest.mark.unit
-def test_an_unset_binary_resolves_once_at_construction_and_is_reused(monkeypatch, tmp_path) -> None:
-    """Startup resolves the agent, and every rollout reuses that result."""
-    calls = _counting_resolver(monkeypatch, str(make_pi_binary(tmp_path)))
-
-    backend = _backend(tmp_path, None)
-    assert calls == ["pi"]
-
-    _step(backend)
-    assert calls == ["pi"]
-    backend.close()
-
-
 def test_e2b_backend_never_installs_the_agent_on_the_host(monkeypatch, tmp_path) -> None:
     from reef.execution.sandbox.e2b.executor import E2BExecutor
 
@@ -309,9 +316,11 @@ def test_pinned_binary_is_probed_offline_with_disposable_state(monkeypatch, tmp_
     assert list(scratch.iterdir()) == []
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize("custom_prefix", [False, True])
-def test_sandboxed_backend_binds_the_vendor_tree_readonly(monkeypatch, tmp_path, custom_prefix) -> None:
+def test_only_the_implicit_binary_resolves_once_and_mounts_its_vendor_tree_readonly(
+    monkeypatch, tmp_path, custom_prefix
+) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv(PREFIX_ENV, raising=False)
     if custom_prefix:
@@ -338,8 +347,20 @@ def test_sandboxed_backend_binds_the_vendor_tree_readonly(monkeypatch, tmp_path,
     monkeypatch.setattr(BwrapExecutor, "launch", launch)
     monkeypatch.setattr(BwrapExecutor, "preflight", lambda self: None)
     original = BwrapExecutor(egress_hosts=("localhost",))
+    calls = []
+
+    def counted(descriptor, **kwargs):
+        calls.append(descriptor.name)
+        return resolve_binary(descriptor, **kwargs)
+
+    monkeypatch.setattr(vendor_install, "resolve_binary", counted)
     backend = _backend(tmp_path, None, executor=original)
-    _step(backend)
+    assert calls == ["pi"]
+    try:
+        _step(backend)
+    finally:
+        backend.close()
+    assert calls == ["pi"]
     assert len(seen) == 2
     assert binary.resolve() == source.resolve()
     assert str(prefix) not in original.base_paths
@@ -351,17 +372,23 @@ def test_sandboxed_backend_binds_the_vendor_tree_readonly(monkeypatch, tmp_path,
         assert argv[argv.index("--") + 1] == str(binary)
         assert "--unshare-net" not in argv
 
-
-@pytest.mark.unit
-def test_an_explicit_binary_does_not_add_a_vendor_mount(monkeypatch, tmp_path) -> None:
-    calls = _counting_resolver(monkeypatch, "/should/not/be/used")
+    seen.clear()
+    explicit_calls = _counting_resolver(monkeypatch, "/should/not/be/used")
     monkeypatch.setattr(BwrapExecutor, "preflight", lambda self: None)
     sandbox = BwrapExecutor()
     explicit = str(make_pi_binary(tmp_path))
-    _backend(tmp_path, explicit, executor=sandbox)
+    explicit_backend = _backend(tmp_path, explicit, executor=sandbox)
+    try:
+        _step(explicit_backend)
+    finally:
+        explicit_backend.close()
+    assert len(seen) == 2
+    for argv in seen:
+        assert str(prefix) not in argv
+        assert argv[argv.index("--") + 1] == explicit
     # The harness component binds the program as the executor does here: an explicit binary keeps the executor's own mounts.
     assert sandbox.for_program(AdapterProgram(get_adapter("pi")), binary=explicit) == (sandbox, explicit)
-    assert calls == []
+    assert explicit_calls == []
 
 
 @pytest.mark.integration
