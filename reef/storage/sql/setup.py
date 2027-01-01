@@ -10,12 +10,36 @@ import time
 from sqlalchemy import ColumnElement, and_
 from sqlalchemy.engine import URL, Connection, make_url
 from sqlalchemy.exc import ArgumentError, OperationalError
+from sqlalchemy.sql.expression import UnaryExpression
+from sqlalchemy.sql.operators import custom_op
 
 from reef.protocol.base import ReefError
 
 #: Keep each service's existing peak of 5 pooled and 10 overflow connections. Open lazily and reuse all 15
 #: instead of disconnecting every checkout beyond the fifth during bursts.
 POSTGRES_POOL_SIZE = 15
+
+
+def sqlite_filter(column: ColumnElement[str]) -> ColumnElement[str]:
+    """A text condition SQLite checks after the index lookup. Unary + disqualifies this column as an index key.
+
+    Use only when comparing stored text to text. Removing the column's affinity then changes no comparison.
+    """
+    return UnaryExpression(column, operator=custom_op("+"), type_=column.type)
+
+
+def optimize_sqlite(connection: Connection) -> None:
+    """Refresh missing or stale planner statistics on a long-lived writer, including tables read by other connections."""
+    # SQLite 3.46+ bounds the analysis itself. Limit sampling explicitly on older supported versions.
+    if (connection.dialect.server_version_info or ()) < (3, 46):
+        previous = connection.exec_driver_sql("PRAGMA analysis_limit").scalar_one()
+        connection.exec_driver_sql("PRAGMA analysis_limit = 1000")
+        try:
+            connection.exec_driver_sql("PRAGMA optimize = 0x10002")
+        finally:
+            connection.exec_driver_sql(f"PRAGMA analysis_limit = {previous}")
+    else:
+        connection.exec_driver_sql("PRAGMA optimize = 0x10002")
 
 
 def prefix_upper_bound(prefix: str) -> str | None:
