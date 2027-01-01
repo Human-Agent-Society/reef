@@ -800,6 +800,195 @@ runpy.run_path("run.py", run_name="__main__")
     assert json.loads(done.stdout.splitlines()[0]) == {"url": expected_url}
 
 
+@pytest.mark.parametrize(
+    ("dotenv_contents", "extra_env", "expected_url"),
+    [
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${JUDGE_PORT}\n",
+            {},
+            "http://custom:9999",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:$JUDGE_PORT\n",
+            {},
+            "http://custom:9999",
+        ),
+        (
+            'export JUDGE_PORT=9999\nBASE="http://custom:$JUDGE_PORT"\nGUIDANCE_JUDGE_CONTAINER_URL="${BASE}/v1"\n',
+            {},
+            "http://custom:9999/v1",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL='http://custom:$JUDGE_PORT/${JUDGE_PORT}/$$'\n",
+            {},
+            "http://custom:$JUDGE_PORT/${JUDGE_PORT}/$$",
+        ),
+        (
+            "RAW='http://custom:${JUDGE_PORT}'\nJUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=${RAW}\n",
+            {},
+            "http://custom:${JUDGE_PORT}",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${JUDGE_PORT}/$$JUDGE_PORT\n",
+            {},
+            "http://custom:9999/$JUDGE_PORT",
+        ),
+        (
+            'JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL="http://custom:${JUDGE_PORT}/$${JUDGE_PORT}/$$$${JUDGE_PORT}"\n',
+            {},
+            "http://custom:9999/${JUDGE_PORT}/$${JUDGE_PORT}",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://custom:${MISSING:-9001}\n",
+            {},
+            "http://custom:9001",
+        ),
+        (
+            "EMPTY=\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${EMPTY:-9002}\n",
+            {},
+            "http://custom:9002",
+        ),
+        (
+            "SET=9003\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${SET:-9002}\n",
+            {},
+            "http://custom:9003",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://custom:${MISSING-9004}\n",
+            {},
+            "http://custom:9004",
+        ),
+        (
+            "EMPTY=\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${EMPTY-9005}/end\n",
+            {},
+            "http://custom:/end",
+        ),
+        (
+            "SET=9006\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${SET-9005}\n",
+            {},
+            "http://custom:9006",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://custom${MISSING:+:9007}/end\n",
+            {},
+            "http://custom/end",
+        ),
+        (
+            "EMPTY=\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom${EMPTY:+:9008}/end\n",
+            {},
+            "http://custom/end",
+        ),
+        (
+            "SET=1\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom${SET:+:9009}/end\n",
+            {},
+            "http://custom:9009/end",
+        ),
+        (
+            "GUIDANCE_JUDGE_CONTAINER_URL=http://custom${MISSING+:9010}/end\n",
+            {},
+            "http://custom/end",
+        ),
+        (
+            "EMPTY=\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom${EMPTY+:9011}/end\n",
+            {},
+            "http://custom:9011/end",
+        ),
+        (
+            "SET=1\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom${SET+:9012}/end\n",
+            {},
+            "http://custom:9012/end",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=${MISSING:-http://custom:${JUDGE_PORT}}\n",
+            {},
+            "http://custom:9999",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${JUDGE_PORT}\n",
+            {"JUDGE_PORT": "7777"},
+            "http://custom:7777",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${JUDGE_PORT:-8082}\n",
+            {"JUDGE_PORT": ""},
+            "http://custom:8082",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom:${JUDGE_PORT-8082}/end\n",
+            {"JUDGE_PORT": ""},
+            "http://custom:/end",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom${JUDGE_PORT:+:8082}/end\n",
+            {"JUDGE_PORT": ""},
+            "http://custom/end",
+        ),
+        (
+            "JUDGE_PORT=9999\nGUIDANCE_JUDGE_CONTAINER_URL=http://custom${JUDGE_PORT+:8082}/end\n",
+            {"JUDGE_PORT": ""},
+            "http://custom:8082/end",
+        ),
+    ],
+)
+def test_run_py_expands_dotenv_references_with_compose_precedence(
+    tmp_path, dotenv_contents: str, extra_env: dict[str, str], expected_url: str
+):
+    import os
+
+    example_root = tmp_path / "example"
+    env_dir = example_root / "harbor" / "lasso_path" / "environment"
+    env_dir.mkdir(parents=True)
+    (env_dir / ".env").write_text(dotenv_contents, encoding="utf-8")
+
+    stub = """
+import json, os, runpy, sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+import harness.config as config_module
+
+fake_task_dir = Path(os.environ["FAKE_TASK_DIR"])
+config_module.RunConfig.task_dir = property(lambda self: fake_task_dir)
+
+class _StubLab:
+    def __init__(self, path):
+        self.store = SimpleNamespace(delete_prefix=lambda _key: None)
+    async def run(self, task_dir, agent):
+        print(json.dumps({"url": os.environ.get("GUIDANCE_JUDGE_CONTAINER_URL")}))
+        return SimpleNamespace(key="k", tags={}, rewards={"reward": 1.0}, uri="u")
+
+reef_eval = ModuleType("reef_eval")
+reef_eval.Lab = _StubLab
+sys.modules["reef_eval"] = reef_eval
+runpy.run_path("run.py", run_name="__main__")
+"""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        not in {
+            "GUIDANCE_JUDGE_CONTAINER_URL",
+            "FRONTIERCS_JUDGE_URL",
+            "FRONTIERCS_PROBLEM_ID",
+            "JUDGE_PORT",
+            "MISSING",
+            "EMPTY",
+            "SET",
+            "RAW",
+            "BASE",
+        }
+    }
+    env.update(extra_env)
+    env.update(
+        GUIDANCE_TASK="lasso_path",
+        GUIDANCE_STATE_DIR=str(tmp_path / "state"),
+        FAKE_TASK_DIR=str(example_root / "harbor" / "lasso_path"),
+        PYTHONPATH=str(EXAMPLE_DIR),
+    )
+    done = subprocess.run([sys.executable, "-c", stub], cwd=EXAMPLE_DIR, env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.splitlines()[0]) == {"url": expected_url}
+
+
 @pytest.mark.parametrize("initial_env", [None, ""])
 def test_run_py_export_dotenv_passes_real_unset_compose_vars(tmp_path, initial_env: str | None):
     import os
