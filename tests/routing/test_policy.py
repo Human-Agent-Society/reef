@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import os
 import socket
 import stat
 import threading
@@ -1594,8 +1595,11 @@ def test_journal_round_trips_every_subset_of_legacy_pending_fields(tmp_path: Pat
         {"pending": {"phase": "replacing"}},
         {"committed": COMMITTED, "pending": FULL_PENDING},
     ):
-        store.path.write_text(json.dumps(wire))
+        replacement = tmp_path / "replacement.json"
+        replacement.write_text(json.dumps(wire))
+        replacement.replace(store.path)
         state = store.load()
+        assert state == PolicyState.from_json(wire)
         store.write(state)
         assert json.loads(store.path.read_text()) == {k: v for k, v in wire.items() if v is not None}
         assert PolicyStateStore(store.path).load() == state
@@ -1605,8 +1609,6 @@ def test_journal_round_trips_every_subset_of_legacy_pending_fields(tmp_path: Pat
 def test_malformed_policy_journal_never_reuses_a_cached_valid_state(tmp_path: Path) -> None:
     store = PolicyStateStore(tmp_path / "policy-state.json")
     valid = PolicyState.from_json({"committed": COMMITTED})
-    store.write(valid)
-    assert store.load() == valid
     invalid = [
         [],
         {"other": {}},
@@ -1620,7 +1622,15 @@ def test_malformed_policy_journal_never_reuses_a_cached_valid_state(tmp_path: Pa
         invalid.extend({"committed": {**COMMITTED, field: value}} for value in ("", 1, None))
     invalid.extend({"pending": {**FULL_PENDING, field: 1}} for field in FULL_PENDING)
     for journal in invalid:
-        store.path.write_text(json.dumps(journal))
+        store.write(valid)
+        assert store.load() == valid
+        # The journal writer replaces the file atomically. Make size and timestamp alone
+        # insufficient to distinguish the replacement from a cached valid journal.
+        previous = store.path.stat()
+        replacement = tmp_path / "replacement.json"
+        replacement.write_text(json.dumps(journal).ljust(previous.st_size))
+        os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        replacement.replace(store.path)
         with pytest.raises(ValueError):
             store.load()
         assert json.loads(store.path.read_text()) == journal

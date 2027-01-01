@@ -8,7 +8,6 @@ import random
 import sys
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
 from copy import deepcopy
 from types import ModuleType
 from typing import Any
@@ -74,21 +73,18 @@ PIECES = (
 )
 
 
-@pytest.fixture
-def spade(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
-    with load_spade(monkeypatch) as module:
-        yield module
-
-
-@contextmanager
-def load_spade(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
-    """``designer.py`` of SPADE's recipe directory."""
-    monkeypatch.syspath_prepend(str(SPADE))
-    for name in ("designer", "experience"):
-        monkeypatch.delitem(sys.modules, name, raising=False)
-    yield importlib.import_module("designer")
-    for name in ("designer", "experience"):
-        sys.modules.pop(name, None)
+@pytest.fixture(scope="module")
+def spade() -> ModuleType:
+    """Import the second reader once, without leaving its recipe directory on the search path."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(SPADE))
+        for name in ("designer", "experience"):
+            patch.delitem(sys.modules, name, raising=False)
+        try:
+            return importlib.import_module("designer")
+        finally:
+            for name in ("designer", "experience"):
+                sys.modules.pop(name, None)
 
 
 def reading(module: ModuleType, dockerfile: str) -> dict[str, Any]:
@@ -241,7 +237,9 @@ def test_only_the_root_compose_filename_is_reserved_in_any_case(section, letters
     st.sampled_from(("COPY", "ADD", "copy --chmod=755")),
     st.data(),
 )
-def test_both_readers_check_every_source_including_hidden_and_underscore_files(names, prefix, instruction, data):
+def test_both_readers_check_every_source_including_hidden_and_underscore_files(
+    spade, names, prefix, instruction, data
+):
     sources = [prefix + name + ".py" for name in names]
     dockerfile = TMUX + instruction + " " + " ".join(sources) + " /app/\n"
     doc = deepcopy(DOCUMENT)
@@ -250,18 +248,15 @@ def test_both_readers_check_every_source_including_hidden_and_underscore_files(n
     context.update(dict.fromkeys(sources, "pass\n"))
     files = admission.task_files(doc)
     assert all(files[f"environment/{name}"] == "pass\n" for name in sources)
-    with pytest.MonkeyPatch.context() as patch, load_spade(patch) as designer:
-        for reader in (admission, designer):
-            assert reader.missing_copy_sources(dockerfile, list(context)) == []
-        omitted = data.draw(st.sets(st.sampled_from(sources), min_size=1))
-        for missing in omitted:
-            del context[missing]
-        for reader in (admission, designer):
-            assert reader.missing_copy_sources(dockerfile, list(context)) == [
-                name for name in sources if name in omitted
-            ]
-        with pytest.raises(admission.AdmissionError, match="names no file"):
-            admission.task_files(doc)
-        context.update(dict.fromkeys(omitted, "restored"))
-        restored = admission.task_files(doc)
-        assert all(restored[f"environment/{name}"] == "restored" for name in omitted)
+    for reader in (admission, spade):
+        assert reader.missing_copy_sources(dockerfile, list(context)) == []
+    omitted = data.draw(st.sets(st.sampled_from(sources), min_size=1))
+    for missing in omitted:
+        del context[missing]
+    for reader in (admission, spade):
+        assert reader.missing_copy_sources(dockerfile, list(context)) == [name for name in sources if name in omitted]
+    with pytest.raises(admission.AdmissionError, match="names no file"):
+        admission.task_files(doc)
+    context.update(dict.fromkeys(omitted, "restored"))
+    restored = admission.task_files(doc)
+    assert all(restored[f"environment/{name}"] == "restored" for name in omitted)
