@@ -556,3 +556,25 @@ except OSError:
     prior = bool(prefix) and "suppress" in entry
     after = "suppress" in (entry if cleanup == "pass" else cleanup)
     assert len(policy.inspect_source(source, "reef/example.py")) == int(prior or after)
+
+
+@pytest.mark.unit
+@given(inside_handler=st.booleans(), later=st.booleans(), cleanup=st.booleans())
+def test_outer_dispatch_observes_errors_during_else_and_handler_suites(policy, inside_handler, later, cleanup):
+    suite = "from contextlib import suppress as ignore\n        " + (
+        "may_fail()\n        ignore = print" if later else "raise OSError"
+    )
+    source = f"""ignore = print
+try:
+    try:
+        {"raise KeyError" if inside_handler else "pass"}
+    except KeyError:
+        {suite if inside_handler else "pass"}
+    else:
+        {"pass" if inside_handler else suite}
+    finally:
+        {"ignore = print" if cleanup else "pass"}
+except OSError:
+    ignore(Exception)
+"""
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(not cleanup)

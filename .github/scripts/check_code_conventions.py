@@ -249,6 +249,22 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
         if local_imports is not None:
             local_imports.update(imported)
 
+    def scan_exit_suite(
+        statements: list[ast.stmt], names: set[str], imports: set[str] | None, escaping: set[str]
+    ) -> Iterator[ast.Call]:
+        """A failure in else or a handler goes through cleanup, bypassing sibling handlers."""
+        exception_scopes.append((len(class_parents), escaping))
+        for statement in statements:
+            if isinstance(statement, (ast.Raise, ast.Assert, ast.Expr, ast.Import, ast.ImportFrom)):
+                escaping.update(names)
+            yield from scan([statement], names, imports)
+            if isinstance(statement, ast.Raise):
+                break
+        exception_scopes.pop()
+        if always_raises(statements):
+            escaping.update(names)
+            names.clear()
+
     def scan(nodes: Iterable[ast.AST], names: set[str], local_imports: set[str] | None) -> Iterator[ast.Call]:
         for node in nodes:
             if isinstance(node, (ast.If, ast.IfExp)):
@@ -276,14 +292,14 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     if not nested:
                         interrupted.update(names)
                 exception_scopes.pop()
+                reraised: set[str] = set()
                 if always_raises(node.body):
                     names.clear()
                 else:
-                    yield from scan(node.orelse, names, local_imports)
+                    yield from scan_exit_suite(node.orelse, names, local_imports, reraised)
                 # The type expression runs even on a miss. Only except* can continue
                 # matching after a handler body ran, on the remainder of the group.
                 handler_imports: set[str] = set()
-                reraised: set[str] = set()
                 for handler in node.handlers:
                     if handler.type:
                         yield from scan([handler.type], interrupted, local_imports)
@@ -291,13 +307,10 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     if handler.name:
                         bind(caught, handler.name)
                     imports = None if local_imports is None else local_imports.copy()
-                    yield from scan(handler.body, caught, imports)
+                    yield from scan_exit_suite(handler.body, caught, imports, reraised)
                     if handler.name:
                         bind(caught, handler.name)
-                    if always_raises(handler.body):
-                        reraised.update(caught)
-                    else:
-                        names.update(caught)
+                    names.update(caught)
                     if imports:
                         handler_imports.update(imports)
                     # No exception can bypass an unconditional handler. A re-raise
