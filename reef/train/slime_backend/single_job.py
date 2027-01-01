@@ -41,8 +41,10 @@ from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     MEGATRON_TRACKER,
     CheckpointStorage,
+    CheckpointStorageError,
     RetentionSettings,
     checkpoint_record_path,
+    hf_export_complete,
     megatron_iteration_path,
     same_checkpoint_state,
     saved_progress,
@@ -181,14 +183,20 @@ def check_publication_start(start: Path, export: Path, expected: SlimeStart, *, 
     link = export / PUBLISHED_START
     if any(path.is_symlink() for path in (start.parent, start, state, export, link)):
         raise ValueError("unsafe checkpoint start")
+    written_at = None
     if not allow_missing or link.exists():
-        # Import can use the root-relative path even when the absolute path is correct.
+        # The absolute start and export marker name the writer's mount. Import resolves the same
+        # root and rollout on this worker, which may use another mount.
         root = start.parent.parent
         root_id = read_root_id(root)
-        if published_start(export) != str(start) or (
-            root_id is not None and resolve_published_start(export, root=root, root_id=root_id) != str(start)
-        ):
+        original = Path(published_start(export))
+        resolved = str(original) if root_id is None else resolve_published_start(export, root=root, root_id=root_id)
+        if resolved != str(start) or original.parts[-2:] != start.parts[-2:]:
             raise ValueError("no matching saved checkpoint for the published start")
+        if original != start:
+            written_at = original.parent.parent / export.relative_to(root)
+    if expected.rollout_id is None or not hf_export_complete(export, expected.rollout_id, written_at=written_at):
+        raise CheckpointStorageError(f"incomplete checkpoint export for rollout {expected.rollout_id}")
     if (not allow_missing or state.exists()) and not same_checkpoint_state(
         asdict(SlimeStart.read(start)), asdict(expected)
     ):

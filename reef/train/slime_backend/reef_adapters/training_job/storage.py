@@ -230,8 +230,8 @@ def write_hf_export_marker(output_dir: Path, rollout_id: int) -> None:
     )
 
 
-def hf_export_complete(output_dir: Path, rollout_id: int) -> bool:
-    """Return whether ``output_dir`` holds the completion marker bound to ``rollout_id`` and this directory."""
+def hf_export_complete(output_dir: Path, rollout_id: int, *, written_at: Path | None = None) -> bool:
+    """Check the rollout and the absolute export path on the mount that wrote the marker."""
     marker = output_dir / HF_COMPLETE_MARKER
     if output_dir.is_symlink() or marker.is_symlink():
         raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {output_dir}")
@@ -247,7 +247,7 @@ def hf_export_complete(output_dir: Path, rollout_id: int) -> bool:
         and payload.get("version") == 1
         and type(payload.get("rollout_id")) is int
         and payload.get("rollout_id") == rollout_id
-        and payload.get("directory") == str(output_dir.resolve())
+        and payload.get("directory") == str(output_dir.resolve() if written_at is None else written_at)
     )
 
 
@@ -846,10 +846,8 @@ class CheckpointStorage:
                 self.finish_pending_save(job_id, rollout_id)
 
     def check_publication_assets(self, record: Mapping[str, Any]) -> None:
-        """Check the export and each recorded native count even if a later save has advanced the tracker."""
+        """Check each recorded native count even if a later save has advanced the tracker."""
         rollout_id = record["rollout_id"]
-        if not self.is_hf_export_complete(rollout_id):
-            raise CheckpointStorageError(f"incomplete checkpoint export for rollout {rollout_id}")
         if "scheduler_samples" in record and "schedule_state" not in record:
             raise CheckpointStorageError("missing schedule state for checkpoint scheduler samples")
         counts = record.get("scheduler_samples", {})

@@ -31,7 +31,13 @@ from reef.train.learning_rate import (
     resolve_learning_rate_schedule_state,
 )
 from reef.train.slime_backend.arguments import job_slime_arguments
-from reef.train.slime_backend.checkpoints import START_STATE, SlimeRound, SlimeStart, write_rollout_start
+from reef.train.slime_backend.checkpoints import (
+    PUBLISHED_START,
+    START_STATE,
+    SlimeRound,
+    SlimeStart,
+    write_rollout_start,
+)
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings
 from reef.train.slime_backend.jobs import (
     DRIVER_ERROR_FILE,
@@ -647,7 +653,9 @@ class SlimeJobRunner(SlimeJobs):
                 allow_missing=True,
             )
             metrics = publication["metrics"]
-        self.record_rollout(directory, rollout, schedule_state, metrics)
+        self.record_rollout(
+            directory, rollout, schedule_state, metrics, recovering_publication=publication is not None
+        )
         self.publish_rollout(job_id, rollout.rollout_id, rollout.step)
 
     def complete_recovered_rollout(
@@ -979,6 +987,8 @@ class SlimeJobRunner(SlimeJobs):
         rollout: SlimeRound,
         schedule_state: LearningRateScheduleState | None,
         metrics: Mapping[str, Any],
+        *,
+        recovering_publication: bool = False,
     ) -> None:
         """Record the saved ``rollout`` as the job's checkpoint at ``rollout.step`` and as the next start, which
         records ``schedule_state`` and the rollout's objective state."""
@@ -988,7 +998,13 @@ class SlimeJobRunner(SlimeJobs):
         self.next_rollout_id = max(self.next_rollout_id, rollout.rollout_id + 1)
         component_root = directory.parent.parent if directory.parent.name == JOBS_DIRECTORY else self.root
         start_dir, artifact_dir = write_rollout_start(
-            self.starts_root, hf, rollout, schedule_state, lora=self.lora, component_root=component_root
+            self.starts_root,
+            hf,
+            rollout,
+            schedule_state,
+            lora=self.lora,
+            component_root=component_root,
+            keep_link=recovering_publication and (hf / PUBLISHED_START).exists(),
         )
         self.loaded_rollout_id = rollout.rollout_id
         self.save_checkpoint(directory, SavedCheckpoint(rollout.step, str(start_dir), str(artifact_dir), metrics))

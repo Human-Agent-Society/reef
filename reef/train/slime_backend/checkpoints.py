@@ -288,6 +288,7 @@ def write_rollout_start(
     *,
     lora: bool,
     component_root: Path | None = None,
+    keep_link: bool = False,
 ) -> tuple[Path, Path]:
     """Write the saved rollout's start and return (start directory, artifact directory).
 
@@ -304,15 +305,17 @@ def write_rollout_start(
         artifact_dir = start_dir / "release"
         shutil.rmtree(artifact_dir, ignore_errors=True)
         shutil.copytree(hf_directory, artifact_dir / ADAPTER_DIR)
-    if component_root is not None and start_dir.is_relative_to(component_root):
-        write_published_start(
-            artifact_dir,
-            start_dir,
-            root_id=ensure_root_id(component_root),
-            relative_start=start_dir.relative_to(component_root).as_posix(),
-        )
-    else:
-        write_published_start(artifact_dir, start_dir)
+    # A recovered export can still name the writer's mount in its completion marker.
+    if not keep_link:
+        if component_root is not None and start_dir.is_relative_to(component_root):
+            write_published_start(
+                artifact_dir,
+                start_dir,
+                root_id=ensure_root_id(component_root),
+                relative_start=start_dir.relative_to(component_root).as_posix(),
+            )
+        else:
+            write_published_start(artifact_dir, start_dir)
     SlimeStart(
         rollout.rollout_id,
         rollout.objective,

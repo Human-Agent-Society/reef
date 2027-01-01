@@ -553,3 +553,48 @@ def test_worker_recovery_preserves_the_start_and_record_after_a_transfer_retry_f
         assert not resumed.group.train_calls and not offered
     finally:
         resumed.component.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recovery", ["pending", "acknowledged", "recorded", "foreign"])
+def test_recovery_on_another_mount_uses_the_same_root_and_rollout(tmp_path, monkeypatch, recovery):
+    original = tmp_path / "first"
+    relocated = tmp_path / "second"
+    stack = Stack(original)
+    job = TrainingJob("job-0", "slime", stack.start, job_data_ref(batch_for(0)), parameters("sft"), scenario="s")
+    offered = []
+
+    def publish(owner, checkpoint):
+        offered.append(checkpoint.step)
+
+    stack.component.publish_checkpoint = publish
+    try:
+        interruption = "before acknowledgment" if recovery == "recorded" else "after catalog"
+        interrupt_save(monkeypatch, stack, interruption)
+        with pytest.raises(InterruptedError, match=interruption):
+            stack.component.run(job, stack.component.job_directory(job.job_id))
+    finally:
+        stack.component.close()
+    if recovery == "acknowledged":
+        save = SaveRoot.of_options(stack.args.save_hf, str(stack.storage.megatron_root))
+        save.retry_publication(job.job_id, 0, 2, publish_checkpoint=publish)
+    original.rename(relocated)
+    resumed = Stack(relocated, start_rollout_id=1)
+    try:
+        directory = resumed.component.job_directory(job.job_id)
+        resumed.component.publish_checkpoint = publish
+        job = replace(job, start=resumed.component.base_start)
+        if recovery == "foreign":
+            link = resumed.storage.pair_paths(0)[0] / PUBLISHED_START
+            write_json(link, {**read_json(link), "root_id": "different"})
+            with pytest.raises((ValueError, CheckpointStorageError)):
+                resumed.component.run(job, directory)
+            assert not offered and not resumed.component.saved(directory)
+            return
+        resumed.component.run(job, directory)
+        assert offered == [2]
+        assert not resumed.group.train_calls
+        assert resumed.component.saved(directory)[0].path == resumed.start
+        assert resumed.storage.completed_record(job.job_id, 0)["publication_result"] == "acknowledged"
+    finally:
+        resumed.component.close()
