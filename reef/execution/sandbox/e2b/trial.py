@@ -44,7 +44,7 @@ from reef.core.work.images import PreparedImage, PreparedImageJson, prepared_ima
 from reef.execution.sandbox.prepared_images import select_prepared_image
 from reef.execution.sandbox.process import SandboxCapacityError, SandboxCreateError, SandboxRequestError
 from reef.execution.sandbox.remote import PROVIDER_CALL_THREADS
-from reef.execution.sandbox.task_environment import SANDBOX_LIFETIME_MAX_S, e2b_trial_environment
+from reef.execution.sandbox.task_environment import SANDBOX_LIFETIME_MAX_S, TRIAL_OWNER_ENV, e2b_trial_environment
 
 logger = logging.getLogger(__package__)
 
@@ -622,7 +622,6 @@ async def build_task_template(task_path: Path) -> str:
 TRIAL_OWNER_METADATA_KEY = "reef_owner"
 TRIAL_ROLE_METADATA_KEY = "reef"
 TRIAL_ROLE_METADATA_VALUE = "trial"
-TRIAL_OWNER_ENV = "REEF_TRIAL_SANDBOX_OWNER"
 
 
 def trial_sandbox_metadata(environment_name: str, session_id: str, owner: str | None = None) -> dict[str, str]:
@@ -714,7 +713,6 @@ def reap_trial_sandboxes(owner: str, *, client: TrialSandboxClient | None = None
 
 __all__ = [
     "COPY_MODES_TEMPLATE_SUFFIX",
-    "TRIAL_OWNER_ENV",
     "TRIAL_OWNER_METADATA_KEY",
     "E2BTrialEnvironment",
     "TemplateNotPreparedError",

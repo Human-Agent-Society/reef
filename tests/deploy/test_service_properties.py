@@ -1,9 +1,12 @@
 """Equivalent resolved settings for the launcher, split services and serving backends."""
 
+import logging
 import os
 import resource
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -19,8 +22,14 @@ from reef.core.errors import DeployConfigError
 from reef.core.weight_layout import ArtifactFormat
 from reef.deploy import orchestrator
 from reef.deploy.server.serving import ENGINES, NONE, TRAINER, serving_mode, serving_runtime_config
+from reef.execution.sandbox.task_environment import TRIAL_OWNER_ENV
 from reef.train.slime_backend.launch import SlimeDeployment
 from reef.train.tinker_backend.launch import TinkerDeployment
+
+
+STUB_E2B = SimpleNamespace(
+    SandboxException=RuntimeError, AuthenticationException=PermissionError, ServiceBusyException=ConnectionError
+)
 
 
 # Fixes: 3a6504af4, d335b793c
@@ -144,3 +153,105 @@ def test_open_file_limit_never_decreases_or_changes_the_hard_limit(low, extra, i
         for _ in range(2):
             orchestrator.raise_open_file_limit()
             assert limits == (low if refusal else expected, high)
+
+
+@pytest.mark.unit
+@settings(max_examples=8, deadline=None)
+@given(explicit=st.booleans(), starts=st.integers(2, 5))
+@example(explicit=False, starts=2)
+def test_an_evaluation_service_only_reaps_trials_when_no_peer_is_running(explicit, starts):
+    from reef.execution.sandbox.e2b import trial
+
+    with TemporaryDirectory() as folder, patch.dict(os.environ), pytest.MonkeyPatch.context() as changes:
+        changes.setitem(sys.modules, "e2b", STUB_E2B)
+        if explicit:
+            changes.setenv(TRIAL_OWNER_ENV, "selected")
+        else:
+            changes.delenv(TRIAL_OWNER_ENV, raising=False)
+        overrides = {
+            "inference.upstream-url": "http://127.0.0.1:9",
+            "reef.host": "127.0.0.1",
+            "reef.port": "7810",
+            "sandbox.tasks.provider": "e2b",
+            "storage.artifact-work-dir": folder,
+        }
+        reaped, launched = [], []
+
+        def serve(app, **options):
+            owner = trial.trial_sandbox_metadata("env", "session").get(trial.TRIAL_OWNER_METADATA_KEY)
+            assert owner and reaped and reaped[-1] == owner
+            launched.append(owner)
+            if len(launched) == 1:
+                assert orchestrator.run_one_service(None, overrides, "evaluation") == 0
+                assert reaped == [owner]
+
+        changes.setattr(trial, "reap_trial_sandboxes", reaped.append)
+        changes.setattr(orchestrator, "raise_open_file_limit", lambda: None)
+        changes.setattr("reef.deploy.server.services.build_service_app", lambda name, settings: settings)
+        changes.setattr("aiohttp.web.run_app", serve)
+        for _ in range(starts):
+            assert orchestrator.run_one_service(None, overrides, "evaluation") == 0
+        assert len(launched) == starts + 1
+        assert reaped == [launched[0]] * starts
+        assert os.environ.get(TRIAL_OWNER_ENV) == ("selected" if explicit else None)
+        if explicit:
+            assert launched[0] == "selected"
+
+
+@pytest.mark.unit
+@settings(max_examples=8, deadline=None)
+@given(provider=st.sampled_from(["docker", "modal"]), source=st.sampled_from(["key", "owner", "class", "none"]))
+def test_request_overrides_share_the_e2b_trial_lease_across_default_providers(provider, source):
+    from reef.execution.sandbox.e2b import trial
+    from reef.execution.sandbox.task_environment import E2B_TRIAL_ENVIRONMENT_VARIABLE, service_trial_sandboxes
+
+    with TemporaryDirectory() as folder, patch.dict(os.environ), pytest.MonkeyPatch.context() as changes:
+        changes.setitem(sys.modules, "e2b", STUB_E2B)
+        for name in ("E2B_API_KEY", TRIAL_OWNER_ENV, E2B_TRIAL_ENVIRONMENT_VARIABLE):
+            changes.delenv(name, raising=False)
+        if source == "key":
+            changes.setenv("E2B_API_KEY", "test")
+        elif source == "owner":
+            changes.setenv(TRIAL_OWNER_ENV, "shared")
+        elif source == "class":
+            changes.setenv(E2B_TRIAL_ENVIRONMENT_VARIABLE, "example:Trial")
+        reaped = []
+        changes.setattr(trial, "reap_trial_sandboxes", reaped.append)
+        work = Path(folder) / "work"
+        with service_trial_sandboxes(provider, work):
+            owner = trial.trial_sandbox_metadata("task", "session").get(trial.TRIAL_OWNER_METADATA_KEY)
+            if source == "none":
+                assert owner is None and not reaped and not work.exists()
+                return
+            assert owner and reaped == [owner]
+            with service_trial_sandboxes("e2b", work):
+                assert reaped == [owner]
+        with service_trial_sandboxes(provider, work):
+            assert reaped == [owner, owner]
+
+
+@pytest.mark.unit
+@settings(max_examples=6, deadline=None)
+@given(
+    provider=st.sampled_from(["docker", "modal", "e2b"]),
+    error=st.sampled_from(["AuthenticationException", "ServiceBusyException"]),
+)
+def test_a_refused_trial_listing_still_allows_startup_and_protects_the_owner(provider, error):
+    e2b = pytest.importorskip("e2b")
+    from reef.execution.sandbox.task_environment import service_trial_sandboxes
+
+    with (
+        TemporaryDirectory() as folder,
+        patch.dict(os.environ, E2B_API_KEY="unused"),
+        patch.object(e2b.Sandbox, "list", side_effect=getattr(e2b, error)("listing refused")) as listing,
+        patch.object(logging.getLogger("reef.execution.sandbox.task_environment"), "warning") as warn,
+    ):
+        os.environ.pop(TRIAL_OWNER_ENV, None)
+        with service_trial_sandboxes(provider, Path(folder)):
+            owner = os.environ[TRIAL_OWNER_ENV]
+            assert owner and listing.call_count == 1
+            assert warn.call_count == 1
+            with service_trial_sandboxes("e2b", Path(folder)):
+                assert os.environ[TRIAL_OWNER_ENV] == owner
+                assert listing.call_count == 1
+        assert TRIAL_OWNER_ENV not in os.environ
