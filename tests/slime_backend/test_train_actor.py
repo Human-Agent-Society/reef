@@ -651,6 +651,8 @@ def load_on_rank_zero(monkeypatch, module, reduced_groups, *, other_rank_mask: l
         "num_microbatches": [1],
         "global_batch_sizes": [2],
         "raw_reward": [0.0] * raw_reward_count,
+        "partition": [0],
+        "rollout_ids": [10],
     }
     base = module.ReefMegatronTrainRayActor.__mro__[1]
     monkeypatch.setattr(base, "_get_rollout_data", lambda self, ref: dict(rank_data), raising=False)
@@ -661,7 +663,10 @@ def load_on_rank_zero(monkeypatch, module, reduced_groups, *, other_rank_mask: l
 
     def all_reduce(tensor, group):
         reduced_groups.append(group)
-        tensor += torch.tensor(other_rank)
+        # The second sample was assigned to the other rank. Any tail was dropped.
+        tensor += torch.tensor(
+            other_rank + [0, 0, 0, 1, int(any(other_rank_mask)), 11] + [0] * (3 * (raw_reward_count - 2))
+        )
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
@@ -669,6 +674,53 @@ def load_on_rank_zero(monkeypatch, module, reduced_groups, *, other_rank_mask: l
     actor.args = types.SimpleNamespace()
     actor.role = "actor"
     return actor._get_rollout_data("ref")
+
+
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(st.lists(st.tuples(st.integers(1, 9), st.booleans()), min_size=1, max_size=6))
+@example([(3, True), (2, False)])
+def test_actor_sampler_slices_reassemble_every_response_and_keep_row_flags(rows):
+    with pytest.MonkeyPatch.context() as patch:
+        module = _load_train_actor(patch)
+        base = module.ReefMegatronTrainRayActor.__mro__[1]
+        lengths = [length for length, _ in rows]
+        flags = [present for _, present in rows]
+        values = [list(range(-n, 0)) if present else [0] * n for n, present in rows]
+        rank_data = {
+            "total_lengths": [2 * n for n in lengths],
+            "response_lengths": lengths,
+            "loss_masks": [torch.ones(n) for n in lengths],
+            "micro_batch_indices": [list(range(len(rows)))],
+            "num_microbatches": [1],
+            "global_batch_sizes": [len(rows)],
+            "distill_sampler_present": flags.copy(),
+            "distill_sampler_log_probs": [torch.tensor(row) for row in values],
+        }
+        patch.setattr(base, "_get_rollout_data", lambda self, ref: dict(rank_data), raising=False)
+        patch.setattr(module, "_loss_family_spec", lambda args: OpsdAlgorithm())
+        patch.setattr(module, "resolve_tensor_dtype", lambda name: getattr(torch, name))
+        patch.setattr(torch.cuda, "current_device", lambda: "cpu")
+        patch.setattr(torch.distributed, "all_reduce", lambda tensor, group: None)
+        seen = []
+
+        def split(values, total_length, response_length):
+            seen.append((total_length, response_length))
+            return values[rank::2]
+
+        _stub_module(patch, "slime.backends.megatron_utils.cp_utils", slice_log_prob_with_cp=split)
+        actor = object.__new__(module.ReefMegatronTrainRayActor)
+        actor.args = types.SimpleNamespace()
+        actor.role = "actor"
+        reconstructed = [[None] * n for n in lengths]
+        for rank in (0, 1):
+            seen.clear()
+            result = actor._get_rollout_data("ref")
+            assert seen == [(2 * n, n) for n in lengths]
+            assert result["distill_sampler_present"] == flags
+            for output, part in zip(reconstructed, result["distill_sampler_log_probs"], strict=True):
+                output[rank::2] = part.tolist()
+        assert reconstructed == values
 
 
 @pytest.mark.integration

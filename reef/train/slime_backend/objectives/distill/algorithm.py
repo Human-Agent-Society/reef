@@ -37,7 +37,7 @@ from reef.train.slime_backend.objectives.distill.teacher_engine import (
     TeacherEngine,
     validate_teacher_tokenizer,
 )
-from reef.train.slime_backend.policy_rows import build_policy_rollout_data
+from reef.train.slime_backend.policy_rows import policy_rollout_with_log_probs
 
 #: ``self``: the student's own weights read a privileged prefix (the current
 #: weights at update rate 1, an EMA of them below 1, a frozen snapshot at 0).
@@ -227,7 +227,16 @@ def build_distill_rollout_data(payload: Mapping[str, Any], samples: Sequence, sp
         teacher_rows.append(row[5])
         sample_weights.append(float(row[6]))
 
-    data = build_policy_rollout_data({**dict(payload), "samples": base_rows}, base_rows, spec.loss_family)
+    data, recorded = policy_rollout_with_log_probs(
+        {**dict(payload), "samples": base_rows}, base_rows, spec.loss_family
+    )
+    if "rollout_log_probs" not in data and any(recorded):
+        # Mixed batches need a full-length tensor per sample for context-parallel slicing. A row flag
+        # distinguishes padding from actual zero log-probabilities, even on a rank with no local tokens.
+        data["distill_sampler_present"] = [bool(values) for values in recorded]
+        data["distill_sampler_log_probs"] = [
+            values or [0.0] * length for values, length in zip(recorded, data["response_lengths"], strict=True)
+        ]
     teacher_tokens: list[list[int]] = []
     for index, (row_teacher, tokens, response_length) in enumerate(
         zip(teacher_rows, data["tokens"], data["response_lengths"], strict=True)
@@ -249,6 +258,10 @@ def build_distill_rollout_data(payload: Mapping[str, Any], samples: Sequence, sp
     data["teacher_tokens"] = teacher_tokens
     data["distill_sample_weights"] = sample_weights
     return data
+
+
+#: Only mixed batches need these transient columns. Slime's shared sampler column never has holes.
+MIXED_SAMPLER_KEYS = ("distill_sampler_present", "distill_sampler_log_probs")
 
 
 #: The batch keys the teacher pass fills; the loss reads the ones its representation needs.
@@ -288,16 +301,18 @@ class DistillAlgorithm(SlimeAlgorithm):
         "a distillation family distils its teacher's distribution; the Reef payload must omit advantages"
     )
     single_step_rollout = True
-    rollout_data_keys = ("teacher_tokens", "distill_sample_weights", *ENGINE_TEACHER_BATCH_KEYS)
+    rollout_data_keys = ("teacher_tokens", "distill_sample_weights", *MIXED_SAMPLER_KEYS, *ENGINE_TEACHER_BATCH_KEYS)
+    response_aligned_keys = ("distill_sampler_log_probs",)
     rollout_tensor_dtypes: Mapping[str, str] = {
         "teacher_tokens": "long",
+        "distill_sampler_log_probs": "float32",
         "distill_teacher_topk_ids": "long",
         "distill_teacher_topk_log_probs": "float32",
         "distill_teacher_sampled_log_probs": "float32",
     }
     # The two tuples have an open length, so a distillation algorithm with a batch key of its own extends them.
-    external_batch_keys: tuple[str, ...] = ("distill_sample_weights", *TEACHER_BATCH_KEYS)
-    rollout_log_skip_keys: tuple[str, ...] = ("teacher_tokens", "distill_sample_weights", *TEACHER_BATCH_KEYS)
+    external_batch_keys: tuple[str, ...] = ("distill_sample_weights", *MIXED_SAMPLER_KEYS, *TEACHER_BATCH_KEYS)
+    rollout_log_skip_keys: tuple[str, ...] = ("teacher_tokens", *external_batch_keys)
     # A distillation algorithm names both: the teacher's pass before training, and the loss that reads it.
     required_worker_functions = ("loss", "before_train")
     #: The algorithm's settings type, with its defaults.
