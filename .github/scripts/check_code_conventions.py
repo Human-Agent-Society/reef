@@ -256,7 +256,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
     class_parents: list[set[str]] = []
     cleanup_scopes: list[tuple[int, set[str]]] = []
     exception_scopes: list[tuple[int, set[str]]] = []
-    loop_exits: list[tuple[set[str], set[str]]] = []
+    loop_exits: list[dict[str, set[str]]] = []
 
     def enclosing(names: set[str]) -> set[str]:
         return class_parents[-1] if class_parents else names
@@ -314,6 +314,10 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 names.update(exits)
             elif isinstance(node, (ast.Try, ast.TryStar)):
                 # An exception can leave the try suite after any prefix. Only success enters else.
+                # A break or continue in this try must pass through its finally
+                # before it reaches the surrounding loop or another cleanup.
+                if node.finalbody and loop_exits:
+                    loop_exits.append({})
                 interrupted: set[str] = set()
                 exception_scopes.append((len(class_parents), interrupted))
                 for statement in node.body:
@@ -360,13 +364,22 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 escaping = interrupted | reraised
                 if node.finalbody:
                     # Exceptions enter finally after dispatch but do not continue beyond it.
-                    temporary = escaping - names
+                    pending = loop_exits.pop() if loop_exits else {}
+                    entering = names.union(escaping, *pending.values())
+                    exceptional_only = entering - names
+                    temporary = exceptional_only.copy()
                     names.update(temporary)
                     cleanup_scopes.append((len(class_parents), temporary))
                     yield from scan(node.finalbody, names, local_imports)
                     cleanup_scopes.pop()
                     # Cleanup may introduce a new alias as well as remove an old one.
-                    escaping = names.copy()
+                    introduced = (names - entering) | ((exceptional_only - temporary) & names)
+                    escaping = (escaping & names) | introduced
+                    if not always_raises(node.finalbody) and not isinstance(
+                        node.finalbody[-1], (ast.Break, ast.Continue, ast.Return)
+                    ):
+                        for kind, bindings in pending.items():
+                            loop_exits[-1].setdefault(kind, set()).update(bindings & names, introduced)
                     names.difference_update(temporary)
                 # Exceptional exits reach the enclosing handlers, not the following statement.
                 if exception_scopes and exception_scopes[-1][0] == len(class_parents):
@@ -452,7 +465,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 else:
                     yield from scan([node.iter], names, local_imports)
                     iteration = [node.target, *node.body]
-                loop_exits.append((set(), set()))
+                loop_exits.append({})
                 # Only a break reaches the next statement after an unconditional loop.
                 forever = isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and bool(node.test.value)
                 if forever:
@@ -460,16 +473,16 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                     names.clear()
                 else:
                     yield from alternatives([[], iteration], names, local_imports)
-                broken, continued = loop_exits.pop()
+                exits = loop_exits.pop()
                 if not forever:
-                    names.update(continued)
+                    names.update(exits.get("continue", set()))
                     yield from scan(node.orelse, names, local_imports)
-                names.update(broken)
+                names.update(exits.get("break", set()))
             elif isinstance(node, (ast.Break, ast.Continue)) and loop_exits:
                 # Leaving finally cancels a pending exception. Carry the bindings
                 # to the innermost loop exit, bypassing its else only for break.
-                broken, continued = loop_exits[-1]
-                (broken if isinstance(node, ast.Break) else continued).update(names)
+                kind = "break" if isinstance(node, ast.Break) else "continue"
+                loop_exits[-1].setdefault(kind, set()).update(names)
                 names.clear()
                 break
             elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.AugAssign)):

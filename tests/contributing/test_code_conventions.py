@@ -655,3 +655,18 @@ ignore = print
 """
     changed = kind == "global ignore" and call == "disable()" and value == "ignore = print"
     assert len(policy.inspect_source(source, "reef/example.py")) == int(not changed)
+
+
+@pytest.mark.unit
+@given(enter=st.booleans(), leave=st.booleans(), depth=st.integers(1, 3))
+def test_break_runs_each_enclosing_cleanup_before_leaving_the_loop(policy, enter, leave, depth):
+    import textwrap
+
+    alias = "from contextlib import suppress as ignore"
+    reset = "ignore = print"
+    body = "break"
+    for i in range(depth):
+        cleanup = (alias if leave else reset) if i == depth - 1 else "pass"
+        body = "try:\n" + textwrap.indent(body, "    ") + "\nfinally:\n    " + cleanup
+    source = (alias if enter else reset) + "\nwhile True:\n" + textwrap.indent(body, "    ") + "\nignore(Exception)"
+    assert len(policy.inspect_source(source, "reef/example.py")) == int(leave)
