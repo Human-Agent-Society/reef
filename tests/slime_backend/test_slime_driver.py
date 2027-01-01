@@ -100,7 +100,7 @@ from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.preflight import configure_critic_args_hook
 from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
-from reef.train.slime_backend.rollout_group import SERVING_FILE, serving_config_digest
+from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 from reef.train.task_rollouts import TooManyRolloutsFailedError
 
@@ -3144,11 +3144,12 @@ def test_a_serving_session_starts_and_ends_with_only_the_lock_of_the_drivers(ste
     assert stepped.take_driver_lock(lock_file) is not None and not session.exists()
     os.close(lock_file)
     monkeypatch.setattr(slime_runner, "serving_session", lambda args: "rollout:abc")
+    monkeypatch.setattr(slime_runner, "serving_config_digest", lambda _args: "digest-fixed")
     lease = slime_runner.serving_record(types.SimpleNamespace(), stepped.root)
     assert read_json(session) == {
         "session": "rollout:abc",
         "lease": lease,
-        "config_digest": serving_config_digest(types.SimpleNamespace()),
+        "config_digest": "digest-fixed",
     }
 
     stepped.close()
