@@ -66,7 +66,7 @@ def test_each_open_has_one_create_key_and_keeps_its_own_timeout_on_every_retry(h
         patch.object(executor, "time", clock),
         patch.object(executor, "random", SimpleNamespace(uniform=lambda low, high: high)),
         patch.object(executor.E2BExecutor, "sandbox_options", return_value={"request_timeout": timeout}),
-        patch.object(executor.E2BExecutor, "new_session", return_value=Mock()),
+        patch.object(executor.E2BExecutor, "new_session", return_value=Mock(answer_seconds=None)),
     ):
         factory.open()
         factory.open()
