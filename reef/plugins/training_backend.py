@@ -13,7 +13,7 @@ job with the ``ChatTemplate`` of the model, and ``render_trajectory`` renders on
 A training image can publish the files of one attempt with ``write_checkpoint_atomic``. Its backend checks the
 ``CheckpointManifest`` and the files with ``verify_checkpoint`` before accepting the result.
 
-The base classes of this kind: ``ChatTemplate``, ``TrainingComponent``, ``TrainingComponentFactory``,
+The base classes of this kind: ``ChatTemplate``, ``TrainingComponent``, ``RecoverableTrainingComponent``, ``TrainingComponentFactory``,
 ``TrainingBackendFacts``, ``TrainingDeployment``.
 """
 
@@ -38,7 +38,7 @@ from reef.core.errors import DeployConfigError
 from reef.core.messages import Message
 from reef.core.snapshot import RootSource, SnapshotRef
 from reef.core.tasks.harbor import primary_reward
-from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.core.training_jobs import JobStatus, SavedCheckpoint, TrainingAttempt
 from reef.core.trajectory.atif import CONVERSATION_FIELDS, atif_messages, exchange_messages, make_trajectory
 from reef.core.trajectory.index import trajectory_calls
 from reef.core.trajectory.payloads import atif_agent
@@ -88,6 +88,7 @@ from reef.storage.data.training_job import TrainingJob
 from reef.train.component import (
     JobCheckPendingError,
     JobFailedWithMetricsError,
+    RecoverableTrainingComponent,
     ScenarioRoot,
     TrainingBackendFacts,
     TrainingComponent,
@@ -149,6 +150,7 @@ __all__ = [
     "JobStatus",
     "JobTask",
     "Message",
+    "RecoverableTrainingComponent",
     "RenderedTrajectory",
     "RootSource",
     "SaveRoot",
@@ -162,6 +164,7 @@ __all__ = [
     "TinkerArtifact",
     "TinkerSamplerWeights",
     "TokenizerChatTemplate",
+    "TrainingAttempt",
     "TrainingBackendFacts",
     "TrainingComponent",
     "TrainingComponentFactory",

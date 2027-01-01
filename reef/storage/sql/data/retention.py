@@ -470,7 +470,8 @@ class RecordRetention(RecordRetentionStore):
             if not kept:
                 return 0
             ids = [row["item_id"] for row, _ in kept]
-            connection.execute(delete(uses).where(uses.c.owner == owner, uses.c.item_id.in_(ids)))
+            ended = delete(uses).where(uses.c.owner == owner, uses.c.item_id.in_(ids)).returning(uses.c.scenario)
+            self.database.mark_sync(connection, owner, connection.execute(ended).scalars())
             connection.execute(delete(items).where(items.c.owner == owner, items.c.item_id.in_(ids)))
             self.database.trajectory_nodes(owner).release(
                 connection, [int(row["sequence"]) for row, _ in kept if row["message_field"] is not None]

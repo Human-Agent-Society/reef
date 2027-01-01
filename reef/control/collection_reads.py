@@ -8,7 +8,9 @@ operations share these helpers so evaluation code does not import
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import hashlib
+import json
+from collections.abc import Iterator, Mapping
 
 from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.storage.data.items import StoredItem
@@ -26,10 +28,22 @@ def benchmark_task_items(store: DataStore, owner: str, benchmark: str) -> Iterat
         after = page[-1].sequence
 
 
-def collection_tasks(store: DataStore, owner: str, name: str) -> tuple[TaskCollection, dict[str, tuple[str, ...]]]:
-    """The collection ``name`` of ``owner``, and the item IDs of the tasks of each of its benchmarks
-    (``collection_benchmarks``) in the order stored; ``CollectionNotFoundError`` for an unknown name. One query
-    reads the tasks of all the benchmarks (``DataStore.benchmark_item_ids``)."""
+def collection_revision(owner: str, collection: TaskCollection, tasks: Mapping[str, tuple[str, ...]]) -> str:
+    """Bind the effective collection to its owner, including order, overlaps and empty benchmarks."""
+    expansion = [owner, collection.name, collection.average, list(tasks.items())]
+    return hashlib.sha256(json.dumps(expansion, separators=(",", ":")).encode()).hexdigest()
+
+
+def collection_tasks(
+    store: DataStore, owner: str, name: str, *, require_snapshot: bool = False
+) -> tuple[TaskCollection, dict[str, tuple[str, ...]]]:
+    """The collection and its ordered benchmark membership. Only an unconditional request can use
+    the two independent reads of an older storage plugin."""
+    try:
+        return store.task_collections.read_expanded(owner, name)
+    except NotImplementedError:
+        if require_snapshot:
+            raise
     stored = {collection.name: collection for collection in store.task_collections.read_all(owner)}
     if name not in stored:
         raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
@@ -38,5 +52,6 @@ def collection_tasks(store: DataStore, owner: str, name: str) -> tuple[TaskColle
 
 __all__ = [
     "benchmark_task_items",
+    "collection_revision",
     "collection_tasks",
 ]

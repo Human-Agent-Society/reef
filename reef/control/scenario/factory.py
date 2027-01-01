@@ -390,6 +390,7 @@ class ScenarioFactory:
             scenario = Scenario(
                 name=name,
                 binding=self.scenario_binding(settings, components, requested),
+                data_owner=settings.owner,
                 repository=repository,
                 root_source=root_source,
                 root_artifacts=root_artifacts,

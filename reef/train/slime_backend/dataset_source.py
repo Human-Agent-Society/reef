@@ -150,19 +150,17 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
     def get_samples(self, num_samples: int) -> list[list[Any]]:
         """Read up to ``num_samples`` prompt groups (a nonnegative count) from the current job.
 
-        For tasks, return exactly that many groups in Slime's source order. Each group has
+        For tasks and datasets, return exactly that many groups in Slime's source order. Each group has
         ``n_samples_per_prompt`` samples sharing one ``group_index``, and each sample receives a distinct ``index``.
         When ``cursor_state`` is active, pending incomplete prompts are emitted before advancing the cursor and each
         sample carries ``metadata["prompt_id"]``; callers must call ``finish_prompt()`` once a prompt group reaches a
         terminal outcome so it leaves ``pending``.
-        For dataset jobs, return the groups from one call to Slime's data source.
+        Bound each read to one epoch so a refill can span any number of wraps.
         """
         self.refresh()
-        if not isinstance(self.dataset, TaskPrompts):
-            return super().get_samples(num_samples)
         if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 0:
             raise ValueError(f"num_samples must be a non-negative integer, got {num_samples!r}")
-        if self.cursor_state is not None:
+        if isinstance(self.dataset, TaskPrompts) and self.cursor_state is not None:
             if num_samples == 0:
                 return []
             batch, _ = self.cursor_state.next_batch(self.dataset, num_samples, shuffle=bool(self.args.rollout_shuffle))
