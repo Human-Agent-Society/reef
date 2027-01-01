@@ -11,7 +11,7 @@ from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
-from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, web
 
 from reef.core.cancellation import wait_ended
 from reef.core.http import remote
@@ -30,6 +30,93 @@ logger = logging.getLogger(__name__)
 FORWARD_EXCLUDED_HEADERS = HOP_BY_HOP_HEADERS | {"host", "authorization"}
 #: Largest inference request body; weight uploads stream and are not bound by it.
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
+
+
+class PinnedGeneration:
+    """One native request and the matching engine abort. A peer cannot select another request's ID.
+
+    Values: the engine-specific ID in ``body`` also determines ``abort_body`` and ``abort_path``.
+    Purpose: a write failure and a cancelled handler may observe the same disconnect. One task retries
+    the abort until the relay ends. An acknowledgement alone cannot establish that the engine has stopped.
+    """
+
+    def __init__(self, engine: str, payload: Mapping[str, object]) -> None:
+        request_id = uuid4().hex
+        self.engine = engine
+        self.abort_body: dict[str, object]
+        if engine == "sglang":
+            self.body = json.dumps({**payload, "rid": request_id}).encode()
+            self.abort_path = "/abort_request"
+            self.abort_body = {"rid": request_id, "abort_all": False}
+        else:
+            self.body = json.dumps({**payload, "request_id": request_id}).encode()
+            self.abort_path = "/inference/v1/abort_requests"
+            self.abort_body = {"request_ids": ["generate-tokens-" + request_id]}
+        self.abort_task: asyncio.Task[None] | None = None
+        self.ended = False
+
+    @property
+    def disconnected(self) -> bool:
+        return self.abort_task is not None
+
+    def disconnect(self, session: ClientSession, upstream_url: str) -> None:
+        if not self.ended and self.abort_task is None:
+            self.abort_task = asyncio.create_task(self.abort_until_finished(session, upstream_url))
+
+    async def abort_targets(self, session: ClientSession, upstream_url: str) -> set[str]:
+        if self.engine != "sglang":
+            return {upstream_url}
+        # SGLang's router forwards /generate but only its workers implement /abort_request.
+        async with session.get(
+            upstream_url + "/workers", headers={"Accept-Encoding": "identity"}, allow_redirects=False
+        ) as response:
+            if response.status == 404:
+                # A standalone engine has no worker registry.
+                return {upstream_url}
+            response.raise_for_status()
+            listing = await response.json()
+        workers = listing.get("workers") if isinstance(listing, dict) else None
+        if not isinstance(workers, list):
+            raise ValueError("invalid SGLang worker list")
+        urls = {
+            worker["url"].rstrip("/")
+            for worker in workers
+            if isinstance(worker, dict) and isinstance(worker.get("url"), str) and worker["url"]
+        }
+        if not urls:
+            raise ValueError("no registered SGLang workers")
+        return urls
+
+    async def abort_until_finished(self, session: ClientSession, upstream_url: str) -> None:
+        async def abort(url: str) -> None:
+            async with session.post(url + self.abort_path, json=self.abort_body, allow_redirects=False) as response:
+                response.raise_for_status()
+
+        # An engine can accept an abort for an unknown ID before it registers the generation.
+        delay = 0.1
+        warned = False
+        while not self.ended:
+            try:
+                async with asyncio.timeout(2):
+                    targets = await self.abort_targets(session, upstream_url)
+                    results = await asyncio.gather(*(abort(url) for url in targets), return_exceptions=True)
+                    for result in results:
+                        if isinstance(result, BaseException):
+                            raise result
+            except (ClientError, TimeoutError, RuntimeError, ValueError) as exc:
+                if not warned:
+                    logger.warning("Engine request abort failed. Retrying until native completion: %s", exc)
+                    warned = True
+            await asyncio.sleep(delay)
+            delay = min(2.0, delay * 2)
+
+    async def finish(self) -> None:
+        self.ended = True
+        if self.abort_task is not None:
+            self.abort_task.cancel()
+            await wait_ended(self.abort_task)
+            if not self.abort_task.cancelled() and (error := self.abort_task.exception()) is not None:
+                logger.warning("Could not abort the disconnected generation", exc_info=error)
 
 
 class RemoteInferenceServer:
@@ -312,6 +399,7 @@ class RemoteInferenceServer:
                 raise web.HTTPBadRequest(text="generation needs a JSON object") from exc
             if not isinstance(payload, Mapping):
                 raise web.HTTPBadRequest(text="generation needs a JSON object")
+            generation = PinnedGeneration(self.engine, payload)
             pin = pins.admit(request.headers.get(SERVED_MODEL_HEADER, ""), payload)
         upstream_url = group.inference_url
         session = self.pinned_session if pin is not None else self.session
@@ -322,8 +410,6 @@ class RemoteInferenceServer:
         headers = {
             name: value for name, value in request.headers.items() if name.lower() not in FORWARD_EXCLUDED_HEADERS
         }
-        if pin is not None:
-            headers["Accept-Encoding"] = "identity"
         if pin is None:
             response: web.StreamResponse | None = None
             try:
@@ -349,19 +435,24 @@ class RemoteInferenceServer:
                     request.transport.abort()
                 raise
 
-        # Keep draining a pinned request in a shielded task so a client disconnect cannot drop completion proof.
-        client_gone = False
+        # vLLM gives the X-Request-ID header precedence over its body. Use only the ID that we generated.
+        headers = {
+            name: value
+            for name, value in headers.items()
+            if name.lower() not in {"x-request-id", "content-encoding", "accept-encoding"}
+        }
+        headers["Accept-Encoding"] = "identity"
         relay_pin = pin
 
         async def relay_pinned() -> web.StreamResponse:
-            nonlocal client_gone
             response: web.StreamResponse | None = None
             captured: bytearray | None = None
             verifier: StreamCompletionVerifier | None = None
-            connected = True
             try:
+                if generation.disconnected:
+                    return web.StreamResponse()
                 async with session.request(
-                    request.method, upstream_url + path_qs, headers=headers, data=body
+                    request.method, upstream_url + path_qs, headers=headers, data=generation.body
                 ) as upstream:
                     response = web.StreamResponse(
                         status=upstream.status,
@@ -377,24 +468,21 @@ class RemoteInferenceServer:
                             verifier = StreamCompletionVerifier(self.engine)
                         else:
                             captured = bytearray()
-                    if not client_gone:
+                    if not generation.disconnected:
                         try:
                             await response.prepare(request)
                         except ConnectionResetError:
-                            connected = False
-                    else:
-                        connected = False
+                            generation.disconnect(session, upstream_url)
                     async for chunk in upstream.content.iter_any():
                         if verifier is not None:
                             verifier.feed(chunk)
                         elif captured is not None:
                             captured.extend(chunk)
-                        if connected and not client_gone:
+                        if not generation.disconnected:
                             try:
                                 await response.write(chunk)
                             except ConnectionResetError:
-                                # The engine may still generate: retain its pin and drain the upstream response.
-                                connected = False
+                                generation.disconnect(session, upstream_url)
                     if upstream.status >= 500:
                         raise ValueError("the upstream failed without establishing whether generation stopped")
                     if verifier is not None:
@@ -402,7 +490,7 @@ class RemoteInferenceServer:
                             raise ValueError("the upstream ended without a verified native generation")
                     elif captured is not None and not generation_stopped(bytes(captured), self.engine):
                         raise ValueError("the upstream ended without a verified native generation")
-                    if connected and not client_gone:
+                    if not generation.disconnected:
                         # Completion was verified above; losing the client now cannot invalidate the weights.
                         with suppress(ConnectionResetError):
                             await response.write_eof()
@@ -413,7 +501,10 @@ class RemoteInferenceServer:
                     request.transport.abort()
                 raise
             finally:
-                pins.release(relay_pin)
+                try:
+                    await generation.finish()
+                finally:
+                    pins.release(relay_pin)
 
         relay_task = asyncio.create_task(relay_pinned())
         relay_pin = pins.transfer(relay_pin, relay_task)
@@ -421,7 +512,8 @@ class RemoteInferenceServer:
         try:
             return await asyncio.shield(relay_task)
         except asyncio.CancelledError:
-            client_gone = True
+            if not relay_task.done():
+                generation.disconnect(session, upstream_url)
             await wait_ended(relay_task)
             if not relay_task.cancelled():
                 relay_task.exception()

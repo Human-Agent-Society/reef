@@ -167,3 +167,39 @@ export default function(pi) {
     outcome, report = run_script(tmp_path, files, plan)
     assert outcome.exit_code == 1 and not report["passed"]
     assert any("BROKEN_EXTENSION" in error for error in report["errors"])
+
+
+def test_message_expectations_compare_literal_text(tmp_path: Path) -> None:
+    text = 'the "result"\nis C:\\work'
+    plan = trial_script(
+        {
+            "steps": [
+                {
+                    "prompt": text,
+                    "expect": {"messages_contains": [text], "messages_excludes": [json.dumps(text)[1:-1]]},
+                }
+            ]
+        }
+    )
+    outcome, report = run_script(tmp_path, {}, plan)
+    assert report["passed"], (report, outcome.stderr)
+
+
+def test_message_expectations_decode_nested_tool_values_and_keep_messages_separate(tmp_path: Path) -> None:
+    text = 'the "result"\nis C:\\work'
+    plan = trial_script(
+        {
+            "fixture_tools": ["lookup"],
+            "steps": [
+                {"prompt": "alpha"},
+                {"prompt": "beta", "expect": {"messages_excludes": ["alpha\nOK\nbeta"]}},
+                {"prompt": "act", "tool_call": {"name": "lookup", "arguments": {"nested": [{"value": text}]}}},
+                {
+                    "prompt": "check",
+                    "expect": {"messages_contains": ["lookup", text], "messages_excludes": [json.dumps(text)[1:-1]]},
+                },
+            ],
+        }
+    )
+    outcome, report = run_script(tmp_path, {}, plan)
+    assert report["passed"], (report, outcome.stderr)

@@ -80,6 +80,8 @@ AGENT_TOOLS_PATH = "extensions/reef-agent-tools.ts"
 #: How much of a trial the agent reads back: enough to see what happened, never a whole transcript.
 MAX_TRIAL_TEXT = 4000
 MAX_TRIAL_CALLS = 30
+#: Leave room below the Linux limit on a single command argument, measured in bytes.
+MAX_AGENT_PROMPT_BYTES = 64 * 1024
 MAX_STDERR_CHARS = 2000
 
 #: In the job's ``output/``: what the agent writes beside the tree, and what the run keeps of it.
@@ -191,6 +193,7 @@ def launch_pi(
         (home / "trial-script.json").write_text(json.dumps(script), encoding="utf-8")
         driver = home / "trial-driver.mjs"
         shutil.copyfile(TRIAL_DRIVER, driver)
+        shutil.copyfile(TRIAL_DRIVER.with_name("trial_messages.mjs"), home / "trial_messages.mjs")
         argv = ["node", str(driver)]
     outcome = launch_agent(
         descriptor,
@@ -635,6 +638,20 @@ def answer_with_agent(
             machine=client_text(request),
             failures=failures_section(workspace.traces()),
         )
+        prompt_bytes = agent_prompt.encode("utf-8")
+        if len(prompt_bytes) > MAX_AGENT_PROMPT_BYTES or "\0" in agent_prompt:
+            reference.with_name("request.md").write_bytes(prompt_bytes)
+            # Pi keeps only the last 2,000 lines or 50 KiB of a bash result. A JSON string keeps all
+            # line endings visible on one line, using at most 6 bytes per character (49,154 with quotes).
+            agent_prompt = (
+                "Read the full request in ../scratch/reference/request.md and carry it out under your rules. "
+                "Use bash to read successive chunks as JSON strings. Start at N=0 and increase N by 1 "
+                'until the result is the empty string "": '
+                "python3 -c 'import json,pathlib,sys; size=8192; i=int(sys.argv[1])*size; "
+                'text=pathlib.Path("../scratch/reference/request.md").read_bytes().decode("utf-8"); '
+                'sys.stdout.buffer.write(json.dumps(text[i:i+size],ensure_ascii=False).encode("utf-8"))'
+                "' N"
+            )
         env = {"REEF_AGENT_URL": gateway.base_url, **trial_env(gateway.base_url)}
         limit = agent.execution.timeout_s
         run.session = agent.execution.executor.open_session(forward_ports=(gateway.port,), timeout_s=limit)

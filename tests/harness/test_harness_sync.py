@@ -24,7 +24,15 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.adapters import available_adapters, get_adapter
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.sync import TOKEN_PLACEHOLDER, TreeMerge, import_files, layer_install, merge_lines, merge_trees
+from reef.harness.sync import (
+    TOKEN_PLACEHOLDER,
+    TreeMerge,
+    import_files,
+    layer_install,
+    merge_lines,
+    merge_rendered,
+    merge_trees,
+)
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
@@ -328,3 +336,32 @@ def test_client_model_url_round_trips_one_scenario_name(adapter: str, suffix: st
     assert remaining == ([] if adapter == "claude" else ["v1"])
     assert segment.isascii() and " " not in segment
     assert unquote(segment) == name
+
+
+@given(st.sampled_from(["pi", "codex", "hermes"]), st.sampled_from(["\n", "\r\n"]), st.booleans())
+def test_rendering_keeps_one_skill_header(adapter: str, ending: str, bom: bool) -> None:
+    source = ("\ufeff" if bom else "") + SKILL.replace("\n", ending)
+    files = render_tree(HarnessTree({"skills/fix/SKILL.md": source}), get_adapter(adapter))
+    skills = [text for path, text in files.items() if path.endswith("/fix/SKILL.md")]
+    assert skills and all(skill == SKILL.replace("\n", ending) for skill in skills)
+
+
+@given(st.sampled_from(SYNCED), st.booleans(), st.booleans())
+def test_client_round_trip_preserves_active_source(adapter: str, newline: bool, moved: bool) -> None:
+    descriptor = get_adapter(adapter)
+    path = "skills/fix/SKILL.md"
+    base = HarnessTree({path: "Try tests." + ("\n" if newline else "")})
+    head = HarnessTree({path: "Try something else."}) if moved else base
+    client = import_files(render_tree(base, descriptor), base, descriptor)
+    assert merge_rendered(base, head, client.tree, descriptor) == TreeMerge(head, ())
+
+
+def test_changed_rules_merge_as_rendered_lines_and_preserve_the_untouched_skill() -> None:
+    pi = get_adapter("pi")
+    base = HarnessTree({"skills/fix/SKILL.md": "Old", "rules.md": "a"})
+    head = HarnessTree({"skills/fix/SKILL.md": "New", "rules.md": "a\nfrom Reef"})
+    files = {**render_tree(base, pi), "plugin/rules.md": "a\nfrom you\n"}
+    client = import_files(files, base, pi)
+    assert merge_rendered(base, head, client.tree, pi).tree == HarnessTree(
+        {"skills/fix/SKILL.md": "New", "rules.md": "a\nfrom Reef\nfrom you\n"}
+    )

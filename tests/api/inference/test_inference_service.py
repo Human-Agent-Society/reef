@@ -7,6 +7,7 @@ import hashlib
 import json
 import threading
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,8 @@ from typing import Any
 import pytest
 from aiohttp import ClientConnectionError, ClientResponse, ClientSession, ConnectionTimeoutError, web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from tests.support.call_policy_plugin import CallLimit
 from tests.support.coordination import memory_coordination
 from tests.support.delegating_handlers import DelegatingHandler, LazyStreamHandler
@@ -698,8 +701,7 @@ def test_a_ready_status_names_the_engine_state_that_its_handler_reports(tmp_path
 def test_a_client_that_disconnects_cancels_the_engine_call_and_leaves_no_record(
     tmp_path: Path, monkeypatch, tracked
 ) -> None:
-    """A production runner does not cancel a handler when its client disconnects, so the replica watches the
-    connection while it waits for the engine."""
+    """An embedding runner may disable handler cancellation. The replica still watches the connection."""
     monkeypatch.setattr("reef.inference.api.service.CLIENT_CHECK_SECONDS", 0.05)
     monkeypatch.setattr(HttpInferenceHandler, "tracks_requests", tracked)
 
@@ -725,7 +727,7 @@ def test_a_client_that_disconnects_cancels_the_engine_call_and_leaves_no_record(
         async with TestServer(engine_app, handler_cancellation=True) as engine:
             served = ServedArtifact("artifact-1", str(engine.make_url("/")), "math-v1")
             coordination.served_models.write(ScenarioModel("math", ACTIVE), served, control_lease_number=number)
-            # TestServer cancels a handler on disconnect; the runner of ``reef serve`` does not.
+            # The default AppRunner, unlike TestServer and ``reef serve``, leaves handler cancellation off.
             runner = web.AppRunner(build_inference_app(coordination, storage, Engines(), tokens=TOKEN))
             await runner.setup()
             site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -2050,3 +2052,42 @@ def test_answered_call_with_huge_integer_logprob_stores_fallback_record(tmp_path
             coordination.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+@settings(max_examples=9, deadline=None)
+@given(cancellations=st.integers(1, 3), fails=st.booleans(), marker=st.text())
+@example(cancellations=1, fails=False, marker="done")
+def test_a_queued_record_write_finishes_before_disconnect_releases_the_handler(cancellations, fails, marker):
+    from reef.inference.api.call_records import write_record
+
+    writes = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        release = threading.Event()
+
+        def append(value: str) -> str:
+            writes.append(value)
+            if fails:
+                raise OSError("cannot persist")
+            return value
+
+        blocked = loop.run_in_executor(None, release.wait, 10)
+        task = asyncio.create_task(write_record(append, marker))
+        try:
+            # The sole worker is busy, so the submitted write has not entered the store yet.
+            await asyncio.sleep(0)
+            for _ in range(cancellations):
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
+        finally:
+            release.set()
+        await blocked
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert writes == [marker]

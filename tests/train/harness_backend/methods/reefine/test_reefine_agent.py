@@ -13,10 +13,14 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.harness_jobs import job_services
 from tests.train.harness_backend.methods.reefine.support import TREE, Served, designed, reefine_step, step_workspace
 
@@ -942,3 +946,81 @@ def test_agent_tools_probe_obeys_the_native_typescript_release_boundaries(
         if not expected:
             with pytest.raises(pytest.skip.Exception, match=r"Node\.js 22\.18\.0"):
                 run_agent_tools_script(tmp_path, "http://127.0.0.1:9", "console.log('{}')")
+
+
+def test_a_long_trace_reaches_the_agent_without_using_a_long_argument(tmp_path, upstream, monkeypatch) -> None:
+    assert read_long_trace(tmp_path, upstream, monkeypatch, "回" * 50000) == 0
+
+
+@settings(max_examples=4, deadline=None)
+@given(character=st.sampled_from(["x", "回", "🐠", "é"]), length=st.integers(65537, 75000))
+def test_oversized_single_lines_are_read_in_full(character, length):
+    with TemporaryDirectory() as root, closing(Upstream()) as server, pytest.MonkeyPatch.context() as patch:
+        assert read_long_trace(Path(root), server, patch, character * length) == 0
+
+
+@settings(max_examples=4, deadline=None)
+@given(prefix=st.text(max_size=40), length=st.integers(16384, 24576))
+def test_request_chunks_preserve_line_endings_and_fit_both_pi_limits(prefix, length):
+    trace = prefix + "\r\n" * length + "\r" * length + "\n" * length + "\0" * length
+    with TemporaryDirectory() as root, closing(Upstream()) as server, pytest.MonkeyPatch.context() as patch:
+        assert read_long_trace(Path(root), server, patch, trace) == 0
+
+
+def read_long_trace(tmp_path, upstream, monkeypatch, trace):
+    workspace, services = agent_step(tmp_path, served_of(upstream))
+    monkeypatch.setattr(reefine_agent, "failures_section", lambda traces: trace)
+    binary = fake_pi(tmp_path, "idle")
+    binary.write_text(
+        binary.read_text().replace(
+            'if mode == "sleep":',
+            'assert "../scratch/reference/request.md" in sys.argv[-1]\n'
+            "    import subprocess, shlex\n"
+            '    command = shlex.split(sys.argv[-1].split(": ")[-1])[:-1]\n'
+            '    expected = pathlib.Path("../scratch/reference/request.md").read_bytes()\n'
+            "    count = (len(expected.decode()) + 8191) // 8192\n"
+            "    chunks = [subprocess.check_output([*command, str(i)]) for i in range(count + 1)]\n"
+            '    assert all(len(chunk) < 51200 and len(chunk.split(b"\\n")) < 2000 for chunk in chunks)\n'
+            "    decoded = list(map(json.loads, chunks))\n"
+            '    assert all(decoded[:-1]) and decoded[-1] == ""\n'
+            '    assert "".join(decoded).encode() == expected\n'
+            '    if mode == "sleep":',
+        )
+    )
+    answer = answer_with_agent(workspace, services, TREE, ASK, agent_of(binary))
+    assert trace.encode() in (workspace.scratch / "reference/request.md").read_bytes()
+    return answer.notes["agent"]["exit_code"]
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.text(alphabet='acb"\\\n\t☃', min_size=2, max_size=24))
+def test_trial_observes_literal_argument_values_as_separate_texts(value: str) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    message = {
+        "content": [{"text": "alpha"}, {"text": "beta"}],
+        "tool_calls": [{"function": {"name": "lookup", "arguments": json.dumps({"items": [{"key": value}]})}}],
+    }
+    code = """
+import { messageTexts } from "./trial_messages.mjs";
+import { readFileSync } from "node:fs";
+console.log(JSON.stringify(messageTexts(JSON.parse(readFileSync(0, 'utf8')))));
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", code],
+        cwd=reefine_agent.TRIAL_DRIVER.parent,
+        input=json.dumps(message),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    assert json.loads(result.stdout) == ["alpha", "beta", "lookup", value]
+
+
+@settings(max_examples=2, deadline=None)
+@given(st.sampled_from(["\r\n", "\rX"]))
+def test_trace_chunks_preserve_carriage_returns(pair):
+    with TemporaryDirectory() as root, closing(Upstream()) as server, pytest.MonkeyPatch.context() as patch:
+        assert read_long_trace(Path(root), server, patch, pair * 40000) == 0
