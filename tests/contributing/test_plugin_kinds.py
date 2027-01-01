@@ -30,6 +30,7 @@ from check_codebase_structure import imported_modules
 
 import reef.protocol
 
+JOB_MODULES = ["reef.storage.data.training_job", "reef.protocol.training.job_data", "reef.storage.data.job_data"]
 KINDS = sorted(path for path in (REPO_ROOT / "reef" / "plugins").glob("*.py") if path.name != "__init__.py")
 #: The parts that build a service. The module has the shape of a kind, and no base classes of its own.
 ASSEMBLY = REPO_ROOT / "reef" / "assembly" / "__init__.py"
@@ -178,30 +179,29 @@ def test_the_catalog_scan_rejects_a_public_import_added_to_any_internal_package(
         assert not imports_public_catalog("from reef.core.plugins import PluginSettings", package)
 
 
+def worker_imports(code: str) -> None:
+    script = f"import sys; sys.modules['sqlalchemy'] = None; {code}; assert sys.modules['sqlalchemy'] is None"
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=120)
+
+
 # Fixes: 8ecb2539e
 @pytest.mark.property
 @settings(max_examples=4, deadline=None)
-@given(
-    st.permutations(
-        ["reef.storage.data.job_data", "reef.storage.data.training_job", "reef.protocol.training.job_data"]
-    )
-)
-@example(["reef.storage.data.training_job", "reef.protocol.training.job_data", "reef.storage.data.job_data"])
-def test_worker_import_orders_expose_the_same_headers_and_task_image_variable_without_sqlalchemy(modules) -> None:
-    # A training image installs Reef without its dependencies and holds no SQLAlchemy. It writes a training backend,
-    # runs agents in sandboxes, and reads the formats of a job, so these kinds must import there.
-    code = (
-        "import sys; sys.modules['sqlalchemy'] = None; from reef.plugins import "
-        f"harbor_task, harness, inference_runtime, sandbox, training_backend; import {', '.join(modules)}; "
-        "from reef.protocol import headers; "
-        "assert set(headers.__all__) <= set(inference_runtime.__all__); "
+@given(st.permutations(JOB_MODULES))
+@example(JOB_MODULES)
+def test_job_formats_import_without_sqlalchemy_in_any_order(modules) -> None:
+    # The plugins already load these modules, so exercise each order in a fresh worker without them.
+    worker_imports(f"import {', '.join(modules)}")
+
+
+def test_training_plugins_expose_headers_and_task_images_without_sqlalchemy() -> None:
+    worker_imports(
+        "from reef.plugins import harbor_task, harness, inference_runtime, sandbox, training_backend; "
+        "from reef.protocol import headers; assert set(headers.__all__) <= set(inference_runtime.__all__); "
         "assert all(getattr(headers,k) is getattr(inference_runtime,k) for k in headers.__all__); "
         "assert 'TASK_IMAGES_VARIABLE' in training_backend.__all__; "
-        "assert training_backend.TASK_IMAGES_VARIABLE == 'REEF_TASK_IMAGES'; "
-        "assert sys.modules['sqlalchemy'] is None"
+        "assert training_backend.TASK_IMAGES_VARIABLE == 'REEF_TASK_IMAGES'"
     )
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
-    assert result.returncode == 0, result.stderr
 
 
 def _reef_classes(annotation: object, found: set[type]) -> None:
