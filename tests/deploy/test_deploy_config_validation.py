@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.polling import wait_until
 
 import reef.deploy.orchestrator as orchestrator
 from reef.cli import main as cli_main
@@ -20,6 +19,7 @@ from reef.core.errors import DeployConfigError
 from reef.deploy.execution import validate_processes
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.process import ProcessWorker
+from tests.support.polling import wait_until
 
 
 def _write(tmp_path: Path, text: str) -> Path:
@@ -51,8 +51,7 @@ def test_relative_cli_config_passes_a_temporary_resolved_config_to_children(
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("REEF_CONFIG", raising=False)
     source = (
-        "reef:\n  run-dir: work/stack\n"
-        "inference:\n  upstream-url: http://localhost:8000\n  upstream-api-key: '001'\n"
+        "reef:\n  run-dir: work/stack\ninference:\n  upstream-url: http://localhost:8000\n  upstream-api-key: '001'\n"
     )
     path = _write(tmp_path, source)
 

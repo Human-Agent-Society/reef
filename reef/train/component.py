@@ -38,14 +38,13 @@ from reef.artifact.files import ArtifactFiles
 from reef.core.config import ConfiguredFactory
 from reef.core.errors import InternalError, RuntimeConfigError
 from reef.core.snapshot import RootSource
-from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.core.training_jobs import JobStatus, SavedCheckpoint, TrainingAttempt
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
 from reef.core.work.jobs import JobPayload
 from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.samples import SampleKind
 from reef.protocol.training.modalities import TEXT_ONLY, check_modalities
 from reef.storage.data.training_job import TrainingJob
-
 
 #: The first characters of a start that names a snapshot (``SnapshotStart.to_text``). No component's own start
 #: begins with them.
@@ -620,7 +619,7 @@ class TrainingComponent(ABC):
         kept none, the default.
 
         The training worker stores the directory in the artifact store of the job's scenario when the job ends
-        (``reef.train.service.worker.job_records_content``), where control reads it for its pages.
+        (``reef.core.work.training.job_records_content``), where control reads it for its pages.
         """
         return None
 
@@ -645,6 +644,34 @@ class TrainingComponent(ABC):
     def close(self) -> None:
         """Release the component's resources; safe to call repeatedly."""
         return
+
+
+class RecoverableTrainingComponent(TrainingComponent):
+    """A component that can stop external work even after a worker restart.
+
+    Values: a stable, nonempty, non-secret ``run_scope`` identifies a shared backend namespace.
+    All workers of this backend and scope must implement this protocol. A replacement can reach
+    any of its attempts without the original worker's memory or files.
+
+    Purpose: the jobs worker records the attempt before dispatch and delivers stops independently
+    of the job's final state and retention. The backend must handle concurrent and repeated calls.
+    """
+
+    @abstractmethod
+    def submit_attempt(self, job: TrainingJob, attempt: TrainingAttempt) -> None:
+        """Start or adopt the job for this attempt. Continue to report status by job ID.
+
+        Atomically reject a stopped or superseded attempt, including a delayed submission after stop.
+        When adopting a run, transfer ownership so an earlier attempt's stop cannot stop its successor.
+        """
+
+    @abstractmethod
+    def stop_attempt(self, attempt: TrainingAttempt) -> bool:
+        """Fence this attempt against future submission, stop its work and release its resources.
+
+        Return True only when it cannot start or continue. Unknown state, refusal or an exception
+        leaves the stop pending. A lost acknowledgement can repeat the call after success.
+        """
 
 
 @dataclass(frozen=True)

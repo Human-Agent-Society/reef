@@ -34,7 +34,6 @@ from reef.storage.data.tasks import (
     TaskStoreError,
 )
 
-
 logger = logging.getLogger(__name__)
 
 

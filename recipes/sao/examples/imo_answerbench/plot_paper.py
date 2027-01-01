@@ -28,7 +28,6 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-
 from evaluation_stats import load_jsonl, wilson_interval
 
 SETS = [

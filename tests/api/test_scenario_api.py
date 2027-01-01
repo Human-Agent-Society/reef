@@ -7,11 +7,6 @@ from unittest.mock import ANY
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.polling import async_wait_until
-from tests.support.records import token_inference
-from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
-from tests.support.trajectory_uploads import atif, dispatcher_for, upload_live, upload_trajectories
 
 from reef.artifact.artifact import ArtifactNotFoundError, ArtifactPublicationError
 from reef.artifact.backend import DefaultStart
@@ -31,7 +26,7 @@ from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.errors import ScenarioDeletedError, ScenarioNotFoundError
 from reef.core.work.queue import NewWork
 from reef.core.work.scenario import DELETES_QUEUE
-from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
+from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, job_records_content
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.null import NullInferenceRuntime
 from reef.protocol.base import ReefError
@@ -39,8 +34,13 @@ from reef.storage.data.items import NewItem
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, archive_item_id, job_records_content
+from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, archive_item_id
 from reef.train.service.worker import TrainingJobWorker
+from tests.support.coordination import memory_coordination
+from tests.support.polling import async_wait_until
+from tests.support.records import token_inference
+from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
+from tests.support.trajectory_uploads import atif, dispatcher_for, upload_live, upload_trajectories
 
 
 def _dispatcher(tmp_path, *, allow_implicit_creation: bool = True) -> Dispatcher:

@@ -10,7 +10,6 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.conversations import conversation
 
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.model_calls import CallSummary
@@ -37,6 +36,7 @@ from reef.storage.sql.data import reads
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.storage.sql.tables import batches
+from tests.support.conversations import conversation
 
 
 def record(record_id: str, request_type: RequestType = RequestType.REPORT, **payload) -> AgentRecord:

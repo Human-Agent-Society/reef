@@ -6,7 +6,6 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from tests.support.recipe_sources import tar_gz
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
@@ -23,6 +22,7 @@ from reef.storage.sql.coordination.store import coordination_on
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.recipe_sources import tar_gz
 
 RECIPE = {
     "recipe.yml": b'schema: reef.recipe/1\nname: demo\nversion: "1"\nsrc: {entry: src/run.sh, timeout_sec: 600}\n',

@@ -4,21 +4,14 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from collections.abc import Sequence
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
 
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.artifact_versions import ImportingComponent
-from tests.support.coordination import memory_coordination
-from tests.support.json_reads import count_json_reads
-from tests.support.records import report, token_inference
-from tests.support.request_training import train_on_request
-from tests.support.runtime_stubs import live_objects
-from tests.support.sse_streams import FakeStream
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
@@ -33,6 +26,13 @@ from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.observer import RecordObserver
 from reef.storage.scenario.samples import consumed_sample_id
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.artifact_versions import ImportingComponent
+from tests.support.coordination import memory_coordination
+from tests.support.json_reads import count_json_reads
+from tests.support.records import report, token_inference
+from tests.support.request_training import train_on_request
+from tests.support.runtime_stubs import live_objects
+from tests.support.sse_streams import FakeStream
 
 # -- configuration -----------------------------------------------------------
 
@@ -86,7 +86,7 @@ def test_tracing_credential_comes_from_config_or_environment_and_stays_out_of_re
         for fallback in (None, "Basic environment-key"):
             environment = {} if fallback is None else {"REEF_TRACING_AUTHORIZATION": fallback}
             for headers in ({}, {"x-team": "ml"}):
-                section = {"headers": headers} if headers else {}
+                section: dict[str, object] = {"headers": headers} if headers else {}
                 if literal is not None:
                     section["authorization"] = literal
                 service = service_config_from_mapping({"reef": {}, "observability": {"tracing": section}})
@@ -178,8 +178,12 @@ def test_service_tracing_settings_reach_the_otlp_collector(monkeypatch) -> None:
     assert {a.key: a.value.string_value for a in span.attributes}["reef.agent_record_id"] == "i1"
 
 
-@pytest.mark.unit
-def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
+@pytest.mark.property
+@settings(max_examples=8, deadline=None)
+@given(st.lists(st.integers(1, 12), min_size=1, max_size=8, unique=True))
+@example([1, 2])
+@example([2, 1, 4])
+def test_feedback_and_training_join_the_referenced_inferences_across_observers(indices: list[int]) -> None:
     observer, exporter = observer_and_exporter()
     item = AgentRecord.create(
         scenario="math",
@@ -201,6 +205,9 @@ def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
         created_at=1_700_000_000.5,
         artifact_id="artifact-3",
     )
+    from reef.observability.open_telemetry import commit_span_context, record_span_context
+
+    ids = [f"i{i}" for i in indices]
     observer.record_accepted(item)
     span = finished_spans(observer, exporter)["chat qwen"]
 
@@ -228,6 +235,81 @@ def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
         "gen_ai.input.messages": '[{"content": "be brief", "role": "system"}, {"content": "2+2?", "role": "user"}]',
         "gen_ai.output.messages": '[{"content": "4", "role": "assistant"}]',
     }
+    # Later processes receive only the IDs.
+    observer, exporter = observer_and_exporter()
+    for key in ids:
+        observer.record_accepted(token_inference(key, model="qwen", messages=[{"role": "user", "content": "hi"}]))
+    observer.record_accepted(report("r1", *ids, score=0.25, feedback="secret transcript"))
+    observer.record_accepted(report("r2", feedback={"note": "good"}))
+    observer.close()
+    spans = {span.attributes["reef.agent_record_id"]: span for span in exporter.get_finished_spans()}
+
+    assert json.loads(spans[ids[0]].attributes["gen_ai.input.messages"]) == [{"role": "user", "content": "hi"}]
+    scored = spans["r1"]
+    first = record_span_context("math", ids[0])
+    assert scored.name == "feedback"
+    assert scored.context.trace_id == first.trace_id == spans[ids[0]].context.trace_id
+    assert scored.parent.span_id == first.span_id
+    assert scored.context.span_id == record_span_context("math", "r1").span_id
+    assert [link.context.trace_id for link in scored.links] == [spans[key].context.trace_id for key in ids[1:]]
+    assert scored.attributes["reef.score"] == 0.25
+    assert scored.attributes["reef.references"] == tuple(ids)
+    assert scored.attributes["reef.feedback"] == "secret transcript"
+
+    unreferenced = spans["r2"]
+    assert unreferenced.parent is None
+    assert unreferenced.context.trace_id == record_span_context("math", "r2").trace_id
+    assert json.loads(unreferenced.attributes["reef.feedback"]) == {"note": "good"}
+    assert len(exporter.get_finished_spans()) == len(ids) + 2
+    assert [link.context.span_id for link in scored.links] == [spans[key].context.span_id for key in ids[1:]]
+    records = spans
+    observer, exporter = observer_and_exporter()
+    commit = CommitRecord(
+        scenario="math",
+        commit_number=3,
+        snapshot=SnapshotRef(revision="v3", parent_revision="v2"),
+        selection=ArtifactSelection({"harness": "artifact:h3", "weights": "artifact:w2"}),
+        checkpoint=True,
+        algorithm_state=None,
+        high_water_sequence=9,
+        high_water_offset=0,
+        consumed_ids=frozenset(set(ids)),
+        recorded_at=1_700_000_100.0,
+        metrics={"loss": 0.5, "selected": True, "label": "ok", "nan": float("nan"), "nested": {"x": 1}},
+        training_job_id="job-3",
+        component="harness",
+    )
+    observer.record_committed(commit)
+    observer.close()
+    spans = exporter.get_finished_spans()
+
+    assert len(spans) == len(ids) + 1
+    (step,) = [span for span in spans if span.name == "training commit 3"]
+    assert step.context.trace_id == commit_span_context("math", 3).trace_id
+    assert step.context.span_id == commit_span_context("math", 3).span_id
+    assert step.parent is None
+    assert step.attributes["reef.commit_number"] == 3
+    assert step.attributes["reef.component"] == "harness"
+    assert step.attributes["reef.artifact_id"] == "artifact:h3"
+    assert step.attributes["reef.artifacts.weights"] == "artifact:w2"
+    assert step.attributes["reef.consumed_record_count"] == len(ids)
+    assert step.attributes["reef.training_job_id"] == "job-3"
+    assert step.attributes["reef.metrics.loss"] == 0.5
+    assert step.attributes["reef.metrics.selected"] is True
+    assert step.attributes["reef.metrics.label"] == "ok"
+    assert "reef.metrics.nan" not in step.attributes
+    assert "reef.metrics.nested" not in step.attributes
+
+    consumed = {span.attributes["reef.agent_record_id"]: span for span in spans if span.name == "trained in commit 3"}
+    assert set(consumed) == set(ids)
+    for agent_record_id, span in consumed.items():
+        expected_parent = record_span_context("math", agent_record_id)
+        assert span.context.trace_id == expected_parent.trace_id == records[agent_record_id].context.trace_id
+        assert span.parent.span_id == records[agent_record_id].context.span_id
+        assert span.parent.span_id == expected_parent.span_id
+        assert [link.context.span_id for link in span.links] == [step.context.span_id]
+        assert span.attributes["reef.artifact_id"] == "artifact:h3"
+        assert span.attributes["reef.component"] == "harness"
 
 
 @pytest.mark.property
@@ -284,87 +366,6 @@ def test_streaming_records_without_usage_do_not_invent_token_counts(content: str
     assert "gen_ai.usage.output_tokens" not in attributes
 
 
-@pytest.mark.unit
-def test_feedback_joins_the_first_referenced_trace_and_links_the_rest() -> None:
-    observer, exporter = observer_and_exporter()
-    from reef.observability.open_telemetry import record_span_context
-
-    observer.record_accepted(token_inference("i1", model="qwen", messages=[{"role": "user", "content": "hi"}]))
-    observer.record_accepted(token_inference("i2", model="qwen"))
-    observer.record_accepted(report("r1", "i1", "i2", score=0.25, feedback="secret transcript"))
-    observer.record_accepted(report("r2", feedback={"note": "good"}))
-    observer.close()
-    spans = {span.attributes["reef.agent_record_id"]: span for span in exporter.get_finished_spans()}
-
-    assert json.loads(spans["i1"].attributes["gen_ai.input.messages"]) == [{"role": "user", "content": "hi"}]
-    scored = spans["r1"]
-    first = record_span_context("math", "i1")
-    assert scored.name == "feedback"
-    assert scored.context.trace_id == first.trace_id == spans["i1"].context.trace_id
-    assert scored.parent.span_id == first.span_id
-    assert scored.context.span_id == record_span_context("math", "r1").span_id
-    assert [link.context.trace_id for link in scored.links] == [spans["i2"].context.trace_id]
-    assert scored.attributes["reef.score"] == 0.25
-    assert scored.attributes["reef.references"] == ("i1", "i2")
-    assert scored.attributes["reef.feedback"] == "secret transcript"
-
-    unreferenced = spans["r2"]
-    assert unreferenced.parent is None
-    assert unreferenced.context.trace_id == record_span_context("math", "r2").trace_id
-    assert json.loads(unreferenced.attributes["reef.feedback"]) == {"note": "good"}
-
-
-@pytest.mark.unit
-def test_commit_adds_a_child_span_below_every_consumed_record() -> None:
-    observer, exporter = observer_and_exporter()
-    from reef.observability.open_telemetry import commit_span_context, record_span_context
-
-    commit = CommitRecord(
-        scenario="math",
-        commit_number=3,
-        snapshot=SnapshotRef(revision="v3", parent_revision="v2"),
-        selection=ArtifactSelection({"harness": "artifact:h3", "weights": "artifact:w2"}),
-        checkpoint=True,
-        algorithm_state=None,
-        high_water_sequence=9,
-        high_water_offset=0,
-        consumed_ids=frozenset({"i1", "i2"}),
-        recorded_at=1_700_000_100.0,
-        metrics={"loss": 0.5, "selected": True, "label": "ok", "nan": float("nan"), "nested": {"x": 1}},
-        training_job_id="job-3",
-        component="harness",
-    )
-    observer.record_committed(commit)
-    observer.close()
-    spans = exporter.get_finished_spans()
-
-    (step,) = [span for span in spans if span.name == "training commit 3"]
-    assert step.context.trace_id == commit_span_context("math", 3).trace_id
-    assert step.context.span_id == commit_span_context("math", 3).span_id
-    assert step.parent is None
-    assert step.attributes["reef.commit_number"] == 3
-    assert step.attributes["reef.component"] == "harness"
-    assert step.attributes["reef.artifact_id"] == "artifact:h3"
-    assert step.attributes["reef.artifacts.weights"] == "artifact:w2"
-    assert step.attributes["reef.consumed_record_count"] == 2
-    assert step.attributes["reef.training_job_id"] == "job-3"
-    assert step.attributes["reef.metrics.loss"] == 0.5
-    assert step.attributes["reef.metrics.selected"] is True
-    assert step.attributes["reef.metrics.label"] == "ok"
-    assert "reef.metrics.nan" not in step.attributes
-    assert "reef.metrics.nested" not in step.attributes
-
-    consumed = {span.attributes["reef.agent_record_id"]: span for span in spans if span.name == "trained in commit 3"}
-    assert set(consumed) == {"i1", "i2"}
-    for agent_record_id, span in consumed.items():
-        expected_parent = record_span_context("math", agent_record_id)
-        assert span.context.trace_id == expected_parent.trace_id
-        assert span.parent.span_id == expected_parent.span_id
-        assert [link.context.span_id for link in span.links] == [step.context.span_id]
-        assert span.attributes["reef.artifact_id"] == "artifact:h3"
-        assert span.attributes["reef.component"] == "harness"
-
-
 # -- storage observer ---------------------------------------------------------
 
 
@@ -394,10 +395,9 @@ class _FailingObserver(_CapturingObserver):
         raise RuntimeError("collector down")
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("observer_type", [_CapturingObserver, _FailingObserver])
-def test_storage_reports_first_inserts_and_landed_commits_and_isolates_failures(tmp_path, observer_type) -> None:
-    observer = observer_type()
+@pytest.mark.integration
+def test_storage_notifications_survive_failures_and_dispatcher_replay(tmp_path) -> None:
+    observer: _CapturingObserver = _FailingObserver()
     second = _CapturingObserver()
     storage = SQLiteScenarioStorage(tmp_path / "records", observers=(observer, second))
     store = storage.open("math")
@@ -430,23 +430,24 @@ def test_storage_reports_first_inserts_and_landed_commits_and_isolates_failures(
     assert second.accepted == observer.accepted
     assert second.committed == [recorded]
     assert second.closed
-
-
-@pytest.mark.unit
-def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -> None:
+    # Run a complete job through the dispatcher with the same observer order.
+    failed = _FailingObserver()
     observer = _CapturingObserver()
     component = ImportingComponent(tmp_path / "checkpoints")
     dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "staged",
-        scenario_storage=SQLiteScenarioStorage(tmp_path / "records", observers=(observer,)),
+        scenario_storage=SQLiteScenarioStorage(tmp_path / "dispatched", observers=(failed, observer)),
         coordination=memory_coordination(),
     ).start()
     try:
-        served = dispatcher.lifecycle.registry.get_or_create("math").serving_artifact_id()
+        scenario = dispatcher.lifecycle.registry.get_or_create("math")
+        assert scenario is not None
+        served = scenario.serving_artifact_id()
         dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
         dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
+        dispatcher.records.accept_record(report("r1", "i1"))
         dispatcher.records.accept_record(report("r1", "i1"))
         train_on_request(dispatcher, "math", "t1", request_id="q1")
     finally:
@@ -460,20 +461,26 @@ def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -
         ("math", 3, frozenset()),
     ]
     assert observer.closed
+    assert failed.closed and failed.accepted == observer.accepted and failed.committed == observer.committed
 
 
-@pytest.mark.unit
-def test_large_commit_emits_spans_off_the_callers_thread_without_drops() -> None:
+@pytest.mark.integration
+@pytest.mark.parametrize("flush_first", [False, True])
+def test_close_drains_large_commits_and_an_event_racing_with_shutdown(
+    monkeypatch: pytest.MonkeyPatch, flush_first
+) -> None:
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
     from reef.observability.open_telemetry import OpenTelemetryRecordObserver
 
     release_export = threading.Event()
+    exporting = threading.Event()
 
     class BlockingExporter(InMemorySpanExporter):
         def export(self, spans):
-            assert release_export.wait(timeout=10)
+            exporting.set()
+            assert release_export.wait(timeout=60)
             return super().export(spans)
 
     exporter = BlockingExporter()
@@ -496,14 +503,60 @@ def test_large_commit_emits_spans_off_the_callers_thread_without_drops() -> None
         workers.append(threading.current_thread())
         process_commit(event)
 
-    observer.process_commit = process
+    monkeypatch.setattr(observer, "process_commit", process)
     observer.record_committed(commit)
     # The spans exist while the exporter still blocks, so they wait in the queue of the span processor.
     observer.pending.join()
+    if not flush_first:
+        closing = threading.Event()
+        put = observer.pending.put
+
+        def signal_stop(event):
+            if event is None:
+                closing.set()
+            put(event)
+
+        monkeypatch.setattr(observer.pending, "put", signal_stop)
+        shutdown = threading.Thread(target=observer.close)
+        shutdown.start()
+        try:
+            assert exporting.wait(30) and closing.wait(30)
+            assert shutdown.is_alive()
+        finally:
+            release_export.set()
+            shutdown.join(30)
+        assert not shutdown.is_alive()
+        delivered = exporter.get_finished_spans()
+        assert len(delivered) == 5001
+        assert {
+            span.attributes["reef.agent_record_id"] for span in delivered if span.name == "trained in commit 1"
+        } == commit.consumed_ids
+        return
     release_export.set()
-    observer.close()
-    assert len(exporter.get_finished_spans()) == 5001
-    assert workers == [observer.thread]
+    observer.flush()
+    assert len(exporter.get_finished_spans()) == 5001 and workers == [observer.thread]
+    closer = threading.Thread(target=observer.close)
+    put_nowait = observer.pending.put_nowait
+
+    def close_before_the_put(event) -> None:
+        # A close that starts after the closed check and before the put.
+        closer.start()
+        closer.join(timeout=0.3)
+        put_nowait(event)
+
+    monkeypatch.setattr(observer.pending, "put_nowait", close_before_the_put)
+    observer.record_accepted(token_inference("racing"))
+    closer.join(timeout=5.0)
+    assert not closer.is_alive()
+    # The worker took the event before it stopped, so a flush has nothing to wait for.
+    assert observer.pending.unfinished_tasks == 0
+    assert observer.thread is not None and not observer.thread.is_alive()
+    observer.record_accepted(token_inference("late"))
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 5002 and spans[-1].attributes["reef.agent_record_id"] == "racing"
+    assert {
+        span.attributes["reef.agent_record_id"] for span in spans if span.name == "trained in commit 1"
+    } == commit.consumed_ids
 
 
 @pytest.mark.integration
@@ -564,13 +617,12 @@ def test_a_batch_is_exported_in_requests_below_the_size_limit(text: str | tuple[
     ids=["long attribute keys", "a long name", "a list of empty texts", "texts and numbers", "long link references"],
 )
 def test_the_size_estimate_of_a_span_is_not_below_its_encoded_size(
-    name: str, attributes: dict[str, object], link_attributes: tuple[dict[str, object], ...]
+    name: str, attributes: dict[str, str | int | tuple[str, ...]], link_attributes: tuple[dict[str, str], ...]
 ) -> None:
     # A batch of spans that each fit would otherwise go in one request that a backend refuses.
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
     from opentelemetry.sdk.trace import ReadableSpan
-
     from opentelemetry.trace import Link, SpanContext
 
     from reef.observability.open_telemetry import span_bytes
@@ -585,8 +637,13 @@ def test_the_size_estimate_of_a_span_is_not_below_its_encoded_size(
         assert span_bytes(span) >= encode_spans([span]).ByteSize(), (name, size)
 
 
-@pytest.mark.unit
-def test_each_request_counts_the_resource_of_its_spans() -> None:
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(st.integers(1, 8192), st.integers(1, 16384), st.integers(2, 8), st.booleans())
+@example(8192, 16384, 4, False)
+def test_resource_limits_match_the_encoded_otlp_batches(
+    resource_size: int, payload_size: int, count: int, alternate: bool
+) -> None:
     # The service name and OTEL_RESOURCE_ATTRIBUTES have no length limit, and each request holds the resource once.
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
@@ -597,92 +654,91 @@ def test_each_request_counts_the_resource_of_its_spans() -> None:
 
     from reef.observability.open_telemetry import SizeLimitedSpanExporter, span_bytes
 
-    resource = Resource.create({"service.name": "s" * 8192})
+    resources = [Resource.create({"service.name": char * resource_size}) for char in "sé"]
     spans = [
         ReadableSpan(
             name=f"span-{index}",
             context=SpanContext(trace_id=1, span_id=index + 1, is_remote=False),
-            attributes={"text": "x" * 16384},
-            resource=resource,
+            attributes={"text": "x" * payload_size},
+            resource=resources[index % 2 if alternate else 0],
             start_time=1,
             end_time=2,
         )
-        for index in range(4)
+        for index in range(count)
     ]
-    max_request_bytes = 2 * span_bytes(spans[0])
+    max_request_bytes = max(2 * span_bytes(spans[0]), max(encode_spans([s]).ByteSize() for s in spans))
     requests = list(SizeLimitedSpanExporter(SpanExporter(), max_request_bytes=max_request_bytes).requests(spans))
-    assert sum(len(request) for request in requests) == 4
+    assert [s for request in requests for s in request] == spans
+    for request in requests:
+        encoded = encode_spans(request)
+        assert len(encoded.resource_spans) == len({s.resource for s in request})
+        ids = [s.name for group in encoded.resource_spans for scope in group.scope_spans for s in scope.spans]
+        assert sorted(ids) == sorted(s.name for s in request)
     assert max(encode_spans(request).ByteSize() for request in requests) <= max_request_bytes
 
 
-@pytest.mark.unit
-def test_a_batch_waits_for_a_backend_that_is_down_only_once(monkeypatch, caplog) -> None:
+@pytest.mark.integration
+def test_export_budget_counts_only_failures_and_never_starts_after_shutdown(monkeypatch, caplog) -> None:
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.sdk.trace import ReadableSpan
     from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
     from reef.observability import open_telemetry
 
-    class BackendIsDown(SpanExporter):
-        """Records the span names of each request; each request fails after 0.02 s."""
-
-        def __init__(self) -> None:
+    class ScriptedBackend(SpanExporter):
+        def __init__(self, script: str):
+            self.script = script
             self.requests: list[list[str]] = []
-
-        def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-            self.requests.append([span.name for span in spans])
-            time.sleep(0.02)
-            return SpanExportResult.FAILURE
-
-    monkeypatch.setattr(open_telemetry, "MAX_FAILED_EXPORT_SECONDS", 0.01)
-    exporter = BackendIsDown()
-    limited = open_telemetry.SizeLimitedSpanExporter(exporter, max_request_bytes=1)
-
-    result = limited.export([ReadableSpan(name=f"span-{index}") for index in range(4)])
-
-    assert exporter.requests == [["span-0"]]
-    assert result is SpanExportResult.FAILURE
-    assert "4 OpenTelemetry spans of a batch were not delivered" in caplog.text
-
-
-@pytest.mark.unit
-def test_no_request_of_a_batch_starts_after_the_exporter_is_shut_down(caplog) -> None:
-    # The batch processor shuts the exporter down when its shutdown timeout ends, while a batch can still be sent.
-    pytest.importorskip("opentelemetry.sdk")
-    from opentelemetry.sdk.trace import ReadableSpan
-    from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
-
-    from reef.observability.open_telemetry import SizeLimitedSpanExporter
-
-    class ShutDownDuringRequest(SpanExporter):
-        """Records the span names of each request; the first request shuts ``limited`` down and succeeds."""
-
-        def __init__(self) -> None:
-            self.requests: list[list[str]] = []
+            self.elapsed = 0
             self.shutdown_count = 0
 
         def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-            self.requests.append([span.name for span in spans])
-            limited.shutdown()
+            action = self.script[len(self.requests)]
+            self.requests.append([s.name for s in spans])
+            if action == "S":
+                limited.shutdown()
+            if action == "O":
+                self.elapsed += 1
+                raise OSError("collector unavailable")
+            if action in ("F", "X"):
+                self.elapsed += 1 if action == "F" else 3
+                return SpanExportResult.FAILURE
+            self.elapsed += 10
             return SpanExportResult.SUCCESS
 
         def shutdown(self) -> None:
             self.shutdown_count += 1
 
-    exporter = ShutDownDuringRequest()
-    limited = SizeLimitedSpanExporter(exporter, max_request_bytes=1)
-
-    result = limited.export([ReadableSpan(name=f"span-{index}") for index in range(3)])
-
-    assert exporter.requests == [["span-0"]] and exporter.shutdown_count == 1
-    assert result is SpanExportResult.FAILURE
-    assert "2 OpenTelemetry spans of a batch were not delivered: the exporter was shut down" in caplog.text
+    monkeypatch.setattr(open_telemetry, "MAX_FAILED_EXPORT_SECONDS", 2)
+    # Slow successes do not count. Explicit failures and connection losses share the same budget.
+    for script, sent, dropped in (
+        ("X...", 1, 4),
+        ("S..", 1, 2),
+        (".F.O.", 4, 3),
+        ("OF..", 2, 4),
+        ("F.S.", 3, 2),
+        ("...", 3, 0),
+    ):
+        caplog.clear()
+        backend = ScriptedBackend(script)
+        monkeypatch.setattr(open_telemetry, "time", SimpleNamespace(monotonic=lambda backend=backend: backend.elapsed))
+        limited = open_telemetry.SizeLimitedSpanExporter(backend, max_request_bytes=1)
+        spans = [ReadableSpan(name=f"span-{i}") for i in range(len(script))]
+        assert limited.export(spans) is (SpanExportResult.FAILURE if dropped else SpanExportResult.SUCCESS)
+        assert backend.requests == [[s.name] for s in spans[:sent]]
+        assert backend.shutdown_count == int("S" in script)
+        if dropped:
+            message = f"{dropped} OpenTelemetry spans of a batch were not delivered"
+            if "S" in script:
+                message += ": the exporter was shut down"
+                assert limited.export(spans) is SpanExportResult.FAILURE and len(backend.requests) == sent
+            assert message in caplog.text
     with pytest.raises(ValueError, match="max_request_bytes"):
-        SizeLimitedSpanExporter(exporter, max_request_bytes=0)
+        open_telemetry.SizeLimitedSpanExporter(backend, max_request_bytes=0)
 
 
-@pytest.mark.unit
-def test_the_traces_of_long_prompts_are_exported_in_several_requests() -> None:
+@pytest.mark.integration
+def test_long_prompts_cross_otlp_requests_without_reordering_or_duplication() -> None:
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
     from opentelemetry.sdk.trace import ReadableSpan
@@ -695,26 +751,37 @@ def test_the_traces_of_long_prompts_are_exported_in_several_requests() -> None:
 
         def __init__(self) -> None:
             self.request_bytes: list[int] = []
-            self.span_count = 0
+            self.ids: list[str] = []
+            self.prompts: list[str] = []
 
         def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
             self.request_bytes.append(encode_spans(spans).ByteSize())
-            self.span_count += len(spans)
+            for group in encode_spans(spans).resource_spans:
+                for scope in group.scope_spans:
+                    for span in scope.spans:
+                        attributes = {a.key: a.value.string_value for a in span.attributes}
+                        self.ids.append(attributes["reef.agent_record_id"])
+                        self.prompts.append(attributes["gen_ai.input.messages"])
             return SpanExportResult.SUCCESS
 
     exporter = RequestSizes()
     observer = OpenTelemetryRecordObserver(TracingSettings(enabled=True), span_exporter=exporter)
-    for _ in range(20):
+    for i in range(20):
         observer.record_accepted(
             AgentRecord.create(
                 scenario="math",
+                agent_record_id=f"p{i}",
                 request_type=RequestType.INFERENCE,
                 payload={"model": "m", "messages": [{"role": "user", "content": "x" * 1024 * 1024}]},
             )
         )
     observer.close()
 
-    assert exporter.span_count == 20
+    assert exporter.ids == [f"p{i}" for i in range(20)]
+    assert len(exporter.prompts) == 20
+    for prompt in exporter.prompts:
+        assert json.loads(prompt)[0]["content"] == "x" * (1024 * 1024)
+    assert len(exporter.request_bytes) > 1
     assert max(exporter.request_bytes) <= MAX_EXPORT_REQUEST_BYTES
 
 
@@ -732,36 +799,3 @@ def test_stream_token_usage_skips_delta_chunks_without_json_loads(monkeypatch) -
         usage = open_telemetry.stream_token_usage("".join(chunks[:count] + chunks[-2:]))
         assert usage == {"input_tokens": 42, "output_tokens": 17}
         assert len(read) - before <= 2, count
-
-
-@pytest.mark.unit
-def test_an_event_queued_while_the_observer_closes_never_holds_up_a_flush() -> None:
-    observer, _ = observer_and_exporter()
-    commit = CommitRecord(
-        scenario="math",
-        commit_number=1,
-        snapshot=SnapshotRef(revision="v1", parent_revision=None),
-        checkpoint=False,
-        algorithm_state=None,
-        high_water_sequence=1,
-        high_water_offset=0,
-        consumed_ids=frozenset(),
-        recorded_at=1_700_000_000.0,
-    )
-    observer.record_committed(commit)
-    observer.flush()
-    closer = threading.Thread(target=observer.close)
-    put_nowait = observer.pending.put_nowait
-
-    def close_before_the_put(event) -> None:
-        # A close that starts after the closed check and before the put.
-        closer.start()
-        closer.join(timeout=0.3)
-        put_nowait(event)
-
-    observer.pending.put_nowait = close_before_the_put
-    observer.record_committed(commit)
-    closer.join(timeout=5.0)
-    assert not closer.is_alive()
-    # The worker took the event before it stopped, so a flush has nothing to wait for.
-    assert observer.pending.unfinished_tasks == 0

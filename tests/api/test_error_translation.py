@@ -24,9 +24,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
-from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_live
 
 from reef.artifact.artifact import (
     ArtifactConflictError,
@@ -73,6 +70,9 @@ from reef.storage.data.tasks import TaskFilesNotFoundError
 from reef.storage.scenario.evaluations import EvaluationStartConflictError, EvaluationStateConflictError
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
+from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_live
 
 
 @pytest.mark.integration
@@ -208,19 +208,36 @@ def test_request_errors_accept_a_body_limit_exactly_for_status_413() -> None:
 @pytest.mark.property
 def test_every_upstream_error_maps_to_the_same_status_on_model_and_service_routes() -> None:
     relayed = {400, 401, 402, 403, 404, 408, 409, 422, 429}
-    for status in range(400, 600):
-        error = UpstreamStatusError(f"upstream said {status}", status=status)
-        service, model = translate_error(error), translate_model_error(error)
-        assert service is not None and model is not None
-        fallback = 400 if status < 500 else 502
-        assert service.status == model.status == (status if status in relayed else fallback), status
-        assert model.content_type == "text/plain" and model.text == str(error)
-        assert error_body(service)["error"] == {
-            "code": "upstream_error",
-            "message": str(error),
-            "retryable": status in (408, 429) or status >= 500,
-            "details": {"upstream_status": status},
-        }
+
+    async def refuse(request):
+        status = int(request.match_info["status"])
+        raise UpstreamStatusError(f"upstream said {status}", status=status)
+
+    async def check():
+        app = web.Application(middlewares=[translate_errors])
+        app.router.add_get("/service/{status}", refuse)
+        app[MODEL_ROUTES] = {app.router.add_get("/model/{status}", refuse)}
+        requests = set()
+        async with TestClient(TestServer(app)) as client:
+            for status in range(400, 600):
+                service = await client.get(f"/service/{status}")
+                model = await client.get(f"/model/{status}")
+                fallback = 400 if status < 500 else 502
+                assert service.status == model.status == (status if status in relayed else fallback), status
+                assert model.content_type == "text/plain" and await model.text() == f"upstream said {status}"
+                envelope = error_body(
+                    web.Response(status=service.status, body=await service.read(), headers=service.headers)
+                )
+                assert envelope["request_id"] not in requests
+                requests.add(envelope["request_id"])
+                assert envelope["error"] == {
+                    "code": "upstream_error",
+                    "message": f"upstream said {status}",
+                    "retryable": status in (408, 429) or status >= 500,
+                    "details": {"upstream_status": status},
+                }
+
+    asyncio.run(check())
 
 
 # Fixes: 12487c007

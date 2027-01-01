@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tests.support.runtime_stubs import StubInferenceRuntime
-
 from reef.artifact.artifact import Artifact
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.scenario.binding import activate_snapshot
+from tests.support.runtime_stubs import StubInferenceRuntime
 
 WEIGHTS = ScenarioComponents({"weights": ComponentSpec(kind="model_adapter")})
 

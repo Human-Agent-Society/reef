@@ -6,9 +6,9 @@ import pytest
 from aiohttp import web
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.served_app import Served
 
 from recipes.beta.continual_envs.recipe.src import service
+from tests.support.served_app import Served
 
 
 # Fixes: 6f30a5f26

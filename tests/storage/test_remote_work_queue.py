@@ -702,6 +702,23 @@ def test_the_default_operation_of_a_collection_is_not_sent():
     assert isolated == {**ordinary, "operation": "run_isolated"}
 
 
+def test_remote_retry_fences_the_selected_attempt_with_the_observed_revision():
+    item = replace(queued_item(1), state="failed", error="failed", ended_at=2.0, attempt_count=2)
+    writes = []
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json=task_response(item))
+        writes.append(json.loads(request.content))
+        return httpx.Response(200, json=task_response(queued_item(1)))
+
+    with remote_queue(respond) as queue:
+        assert queue.retry(item.queue, item.id, expected_attempt=1).attempt_count == 2
+        assert not writes
+        assert queue.retry(item.queue, item.id, expected_attempt=2).state == "queued"
+    assert [body["expected_revision"] for body in writes] == [item.changed_sequence]
+
+
 def test_remote_take_and_fail_forward_fair_group_and_retry_options():
     requests = []
     item = replace(

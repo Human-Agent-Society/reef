@@ -91,6 +91,15 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
        Run the eval tasks of a `collection <http-api-data-items.rst#collections>`__ of the owner. A task in two of its
        benchmarks runs once. Not with ``task_names``.
 
+   ``expected_collection_revision`` : string
+       Pass the ``collection_revision`` from ``GET /reef/namespaces/{owner}/collections/{name}?revision=true``
+       with ``collection``. At admission, Reef checks the complete expansion from the same snapshot it uses
+       for selection. The eval split must contain every member before sampling. Empty benchmarks count toward
+       the revision and have no score. Without this field, Reef can evaluate a held subset.
+
+       A matching ``start_id`` replay returns the accepted sample and groups even if the collection has since
+       changed. To bind file contents as well as membership, also supply ``expected_inputs_digest``.
+
    ``task_names`` : list : all
        Distinct eval tasks, or with ``benchmark``, tasks of that benchmark.
 
@@ -217,8 +226,12 @@ or ``nop``, it takes no ``log_probs`` either.
        with another body: use a new ID. ``evaluation_inputs_changed`` means that the eligible inputs differ from
        ``expected_inputs_digest``. This includes a task that left the eval split and an empty or missing
        collection or benchmark. Review the change before making a new request.
+       ``evaluation_collection_changed`` means the named collection disappeared or its revision changed.
+       Prepare the collection again. For ``evaluation_collection_not_held``, add the missing tasks to the eval
+       split and wait for synchronization.
    501
-       ``start_id`` on a store without keyed starts (`Read evaluation capabilities`_).
+       ``start_id`` on a store without keyed starts (`Read evaluation capabilities`_), or
+       ``not_implemented`` on a store without collection snapshots.
 
 **Example:**
 
@@ -1385,8 +1398,19 @@ out of new evaluations and training.
        nonnegative integer ``attempt_count``. Only matching failed rollouts run again. A count below the stored count,
        or equal to the count of an attempt that has not ended, replays without changing that rollout.
 
-**Response:** 202 with the fields of `Start an evaluation`_; ``state`` is ``running`` unless ``expected_attempts``
-replayed an already retried selection, in which case the evaluation keeps its current state.
+   ``operation_id`` : string
+       An optional ID for one retry or resume of this evaluation. Use a nonblank string of at most 256 characters.
+       Repeat the same operation, ID and options after a lost reply. Control returns the evaluation's current state,
+       even if the new attempt already failed or the evaluation was cancelled. A different operation or options
+       with that ID return 409. To select newly failed attempts, use a fresh ID.
+
+Control records the selected attempts and concurrency limit before changing the evaluation. After a restart it
+finishes any pending retry or resume before settling the evaluation. While the operation is pending, control
+defers any activation based on the previous scores. A later cancellation supersedes an unfinished operation.
+Control logs the number and age of pending operations on startup. Recovery requires the original queue
+rows. If retention removed one, check the recovery error, cancel the pending operation and start a new evaluation.
+
+**Response:** 202 with the fields of `Start an evaluation`_. A replay returns the current state.
 
 **Errors:**
 
@@ -1397,7 +1421,8 @@ replayed an already retried selection, in which case the evaluation keeps its cu
    404
        An unknown evaluation.
    409
-       ``evaluation_state_conflict``: no matching rollout can run again, or the whole-evaluation retention check
+       ``evaluation_state_conflict``: another operation is pending, the operation ID conflicts,
+       no matching rollout can run again, or the whole-evaluation retention check
        rejected an ended evaluation whose rollouts expired. That check runs before ``expected_attempts`` validation.
        It rejects a ``finished`` evaluation missing any rollout, or an ended evaluation with no kept items or a gap
        in the retained rollout or template layout. Start a new evaluation. ``retry_selection_conflict``: the
@@ -1436,7 +1461,10 @@ failed: use `Retry failed rollouts`_ for it.
    ``max_concurrent_rollouts`` : integer or null : the limit stays
        The new limit of rollouts at once. Null removes it.
 
-**Response:** 202 with the fields of `Start an evaluation`_; ``state`` is ``running``.
+   ``operation_id`` : string
+       As in `Retry failed rollouts`_. The ID is shared across retries and resumes of this evaluation.
+
+**Response:** 202 with the fields of `Start an evaluation`_. A replay returns the current state.
 
 **Errors:**
 
@@ -1447,7 +1475,7 @@ failed: use `Retry failed rollouts`_ for it.
    404
        An unknown evaluation.
    409
-       No such rollout, or the rollouts expired. Start a new evaluation.
+       Another operation is pending, the operation ID conflicts, no such rollout exists, or the rollouts expired.
 
 **Example:**
 

@@ -11,6 +11,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.request_job_data import RequestInputs, RequestJobData
@@ -114,56 +116,28 @@ THANKS = {"step_id": 4, "source": "user", "message": "Thanks"}
 ASK_IDS = TurnTokenizer.text_ids({"content": "Boil?"})
 LOOK_IDS = TurnTokenizer.text_ids({"content": "Look", "tool_calls": [{"function": {"name": "search"}}]})
 OBSERVATION_IDS = TurnTokenizer.text_ids({"content": "100"})
-ANSWER_IDS = TurnTokenizer.text_ids({"content": "100 C"})
 
 
-@pytest.mark.unit
-def test_an_uploaded_trajectory_trains_every_agent_turn_and_masks_the_rest(tokenizer: TurnTokenizer) -> None:
-    uploaded = upload_of(ASK, CALL, ANSWER, THANKS)
-
+@pytest.mark.property
+@given(st.text(alphabet=" abcXYZé雪🍄0123456789", min_size=1, max_size=32))
+@example("100 C")
+def test_copied_turns_keep_their_context_tokens_but_lose_their_training_targets(text: str) -> None:
+    tokenizer = TurnTokenizer()
+    answer = {**ANSWER, "message": text}
+    target = [*map(ord, text), END_OF_TURN]
+    call = [*ASK_IDS, GENERATION_PROMPT, *LOOK_IDS, END_OF_TURN]
+    tokens = [*call, *OBSERVATION_IDS, GENERATION_PROMPT, *target]
+    uploaded = upload_of(ASK, CALL, answer, THANKS)
     trained_turns(uploaded.trajectory, keep_images=True)
-    training = rendered_sample(uploaded, tokenizer)
-    # The step after the last agent turn is left out; the generation prompt of the first agent turn ends the prompt.
-    assert training["tokens"] == [
-        *ASK_IDS,
-        GENERATION_PROMPT,
-        *LOOK_IDS,
-        END_OF_TURN,
-        *OBSERVATION_IDS,
-        GENERATION_PROMPT,
-        *ANSWER_IDS,
-        END_OF_TURN,
-    ]
-    assert training["loss_mask"] == [
-        *[1] * (len(LOOK_IDS) + 1),
-        *[0] * (len(OBSERVATION_IDS) + 1),
-        *[1] * (len(ANSWER_IDS) + 1),
-    ]
-    assert "rollout_log_probs" not in training
-
-
-@pytest.mark.unit
-def test_copied_context_agent_steps_render_and_train_nothing(tokenizer: TurnTokenizer) -> None:
+    full = rendered_sample(uploaded, tokenizer)
+    assert full["tokens"] == tokens and "rollout_log_probs" not in full
+    assert full["loss_mask"] == [1] * (len(LOOK_IDS) + 1) + [0] * (len(OBSERVATION_IDS) + 1) + [1] * len(target)
     template = TokenizerChatTemplate(tokenizer)
-
-    # The copied turn is context: in the tokens, before the prompt that the loss mask starts after.
-    (rendered,) = render_trajectory(template, upload_of(ASK, {**CALL, "is_copied_context": True}, ANSWER).trajectory)
-    assert rendered.tokens == [
-        *ASK_IDS,
-        GENERATION_PROMPT,
-        *LOOK_IDS,
-        END_OF_TURN,
-        *OBSERVATION_IDS,
-        GENERATION_PROMPT,
-        *ANSWER_IDS,
-        END_OF_TURN,
-    ]
-    assert rendered.loss_mask == [1] * (len(ANSWER_IDS) + 1)
-
-    # A copied turn after the last trained one trains nothing either, so the sample ends before it.
-    (rendered,) = render_trajectory(template, upload_of(ASK, CALL, {**ANSWER, "is_copied_context": True}).trajectory)
-    assert rendered.tokens == [*ASK_IDS, GENERATION_PROMPT, *LOOK_IDS, END_OF_TURN]
-    assert rendered.loss_mask == [1] * (len(LOOK_IDS) + 1)
+    (last,) = render_trajectory(template, upload_of(ASK, {**CALL, "is_copied_context": True}, answer).trajectory)
+    assert last.tokens == tokens and last.loss_mask == [1] * len(target)
+    (first,) = render_trajectory(template, upload_of(ASK, CALL, {**answer, "is_copied_context": True}).trajectory)
+    assert first.tokens == call and first.loss_mask == [1] * (len(LOOK_IDS) + 1)
+    assert sum(full["loss_mask"]) == sum(first.loss_mask) + sum(last.loss_mask)
 
 
 @pytest.mark.integration
@@ -195,8 +169,8 @@ def test_a_bad_upload_is_isolated_at_every_position_of_a_rendered_job(steps, rea
         assert result.data.samples == expected.samples, index
 
 
-@pytest.mark.unit
-def test_a_long_sample_is_left_out_and_a_template_that_changes_earlier_turns_trains_in_segments(
+@pytest.mark.integration
+def test_requested_uploads_keep_segment_targets_when_an_oversized_neighbor_is_omitted(
     tokenizer: TurnTokenizer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The upload names the limit; the component leaves out a sample that renders longer.
@@ -212,19 +186,33 @@ def test_a_long_sample_is_left_out_and_a_template_that_changes_earlier_turns_tra
     monkeypatch.setattr(tokenizer, "apply_chat_template", drops_earlier_turns)
     # The answer's call rendered the first turn shorter, so each turn trains in a segment of its own.
     sample = upload_of(ASK, CALL, ANSWER)
-    assert len(render_trajectory(TokenizerChatTemplate(tokenizer), sample.trajectory)) == 2
-    assert left_out_positions(sample, tokenizer) == ()
-
-
-@pytest.mark.unit
-def test_a_requested_job_trains_the_uploaded_trajectory_that_it_names(tokenizer: TurnTokenizer) -> None:
+    segments = render_trajectory(TokenizerChatTemplate(tokenizer), sample.trajectory)
+    assert len(segments) == 2 and left_out_positions(sample, tokenizer) == ()
     samples = memory_samples("science", memory_data_store())
     job_data = RequestJobData(samples.for_trainer(""), RequestInputs())
     metadata = {"kind": "trajectory", "scenarios": {"science": "train"}}
-    samples.data.create(samples.owner, [NewItem("t1", dict(upload_of(ASK, ANSWER).trajectory), metadata)])
+    documents = [upload_of(ASK, ANSWER), long, sample]
+    names = ("t1", "oversized", "segmented")
+    samples.data.create(
+        samples.owner,
+        [NewItem(name, dict(row.trajectory), metadata) for name, row in zip(names, documents, strict=True)],
+    )
     request = TrainingRequest("train", "session-1", "artifact-1", id="r1", samples=("t1",))
     written = job_data.write(request)
-    # The job data directory holds the samples of a request.
     (item,) = render_job(written.directory.read(), tokenizer).samples
-    assert item.training["loss_mask"] == [1] * (len(ANSWER_IDS) + 1)
+    assert isinstance(item, TrajectorySample)
+    assert item.training["loss_mask"] == [1] * (len("100 C") + 1)
     assert written.sample_ids == ("t1",)
+    batch = job_data.write(TrainingRequest("train", "session-1", "artifact-1", id="r2", samples=names))
+    data, omitted = rendered_job_data(batch.directory.read(), TokenizerChatTemplate(tokenizer))
+    assert omitted == (1,)
+    one, first, last = data.samples
+    assert (
+        isinstance(one, TrajectorySample)
+        and isinstance(first, TrajectorySample)
+        and isinstance(last, TrajectorySample)
+    )
+    assert one.training == item.training
+    assert first.training["loss_mask"] == [1] * (len(LOOK_IDS) + 1)
+    assert last.training["loss_mask"] == item.training["loss_mask"]
+    assert [first.training["tokens"], last.training["tokens"]] == [segment.tokens for segment in segments]

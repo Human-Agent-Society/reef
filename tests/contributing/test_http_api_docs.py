@@ -13,8 +13,6 @@ from pathlib import Path
 
 import pytest
 from aiohttp import web
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
@@ -30,6 +28,8 @@ from reef.inference.api.service import INFERENCE_PATHS
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.null import NullInferenceHandler
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
 
 REPOSITORY = Path(__file__).parents[2]
 HTTP_API_PAGES = sorted((REPOSITORY / "docs" / "reference").glob("http-api*.rst"))
@@ -174,9 +174,9 @@ def test_every_grid_table_line_has_its_bars_in_the_same_columns() -> None:
             assert len(columns) >= 2, f"docs/reference/{page.name}:{start} does not open a grid table"
             for offset, line in enumerate(block):
                 where = f"docs/reference/{page.name}:{start + offset}"
-                assert len(line) == len(
-                    block[0]
-                ), f"{where} is {len(line)} characters wide; the table is {len(block[0])}"
+                assert len(line) == len(block[0]), (
+                    f"{where} is {len(line)} characters wide; the table is {len(block[0])}"
+                )
                 assert all(line[column] in "+|" for column in columns), f"{where} has a bar off the table's columns"
 
 

@@ -98,7 +98,9 @@ def validate_policy_columns(
         (
             None
             if action_mask_values is None
-            else action_mask_values if plain_actions else [int(value) for value in action_mask_values]
+            else action_mask_values
+            if plain_actions
+            else [int(value) for value in action_mask_values]
         ),
         float(reward),
     )
@@ -106,6 +108,17 @@ def validate_policy_columns(
 
 def build_policy_rollout_data(payload: Mapping[str, Any], samples: Sequence, loss_family: str) -> dict:
     """Convert policy 5-tuple rows of the family named ``loss_family``, which has no custom builder."""
+    data, _ = policy_rollout_with_log_probs(payload, samples, loss_family)
+    return data
+
+
+def policy_rollout_with_log_probs(
+    payload: Mapping[str, Any], samples: Sequence, loss_family: str
+) -> tuple[dict[str, Any], list[list[float]]]:
+    """Build the policy payload and retain the validated per-row probabilities for a family's own fields.
+
+    The shared Slime column remains all-or-none. An empty row in the second result means no recorded values.
+    """
     normalized_ids = normalized_rollout_ids(payload, samples)
 
     tokens: list[list[int]] = []
@@ -177,4 +190,4 @@ def build_policy_rollout_data(payload: Mapping[str, Any], samples: Sequence, los
             f"external_step_sizes sum {sum(step_sizes)} must equal the {rollout_count} distinct rollout_ids"
         )
     data["external_step_sizes"] = [int(size) for size in step_sizes]
-    return data
+    return data, rollout_log_probs

@@ -18,7 +18,6 @@ import ast
 from collections.abc import Sequence
 from typing import Any
 
-
 #: The model types whose layout Reef derives: a gated SiLU MLP, RMSNorm, rotary position embeddings, and linear
 #: layers without bias, with the attention biases and norms of each family.
 LAYOUT_MODEL_TYPES = frozenset({"llama", "mistral", "qwen2", "qwen2_moe", "qwen3", "qwen3_moe"})

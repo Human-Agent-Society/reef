@@ -8,8 +8,6 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.job_data import FixedBatches
-from tests.support.trajectories import recorded_trajectory
 
 from reef.protocol.training.job_data import trajectory_groups
 from reef.storage.data.job_data import (
@@ -27,6 +25,8 @@ from reef.storage.data.job_data import (
     write_job_data_batches,
     write_job_data_rows,
 )
+from tests.support.job_data import FixedBatches
+from tests.support.trajectories import recorded_trajectory
 
 
 # Fixes: 2f7bf4547

@@ -22,8 +22,6 @@ import yaml
 from aiohttp import ClientSession, web
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tests.support.inference_qualification import InferenceQualification, OutputOracle, qualify_inference
-from tests.support.polling import wait_until
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
@@ -57,6 +55,8 @@ from reef.inference.residency import AdapterCapacityExhaustedError, adapter_name
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime
 from reef.inference.types import InferenceArtifact, RuntimeContractError, full_weight_name
 from reef.protocol.base import ReefError
+from tests.support.inference_qualification import InferenceQualification, OutputOracle, qualify_inference
+from tests.support.polling import wait_until
 
 CONTROL_TOKEN = "control-secret"
 ADAPTER = ArtifactFormat("adapter", 16, ("all",))

@@ -10,20 +10,6 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient
-from tests.support.component_deployment import (
-    AUTH,
-    HARNESS_REQUEST,
-    Deployment,
-    job_state,
-    scenario_status,
-    settled,
-    starts,
-    train,
-    trained_counts,
-)
-from tests.support.recipe_sources import tar_gz
-from tests.support.round_scripts import bearer
-from tests.support.samples import store_older_samples
 
 from reef.artifact.sources import DirectorySource
 from reef.control.dispatcher import Dispatcher
@@ -41,6 +27,20 @@ from reef.harness.tree.tree import HarnessTree
 from reef.protocol.samples import TrajectorySample
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.component_deployment import (
+    AUTH,
+    HARNESS_REQUEST,
+    Deployment,
+    job_state,
+    scenario_status,
+    settled,
+    starts,
+    train,
+    trained_counts,
+)
+from tests.support.recipe_sources import tar_gz
+from tests.support.round_scripts import bearer
+from tests.support.samples import store_older_samples
 
 ROUND = "/reef/scenarios/s/rounds/v1"
 #: The objective of a round's train action for each target.
@@ -333,9 +333,9 @@ def test_a_resend_is_the_same_request_whether_it_names_the_component_or_not(tmp_
         for fields in ({}, {"component": "weights"}, {}):
             await train(client, agent_record_id="one", **fields)
         await train(client, 409, agent_record_id="one", component="harness")
-        # A request that an older Reef queued names no component, and its owner trains it.
+        # Older requests named no component and carried no selection digest. Their owner still trains them.
         requests = dispatcher.lifecycle.registry.get_or_create("s").training_requests
-        older = replace(request_of(requests.get("one")), id="older", component=None)
+        older = replace(request_of(requests.get("one")), id="older", component=None, selection_digest=None)
         requests.file(older)
         await train(client, agent_record_id="older", component="weights")
         await train(client, 409, agent_record_id="older", component="harness")
@@ -483,12 +483,12 @@ def test_a_failed_request_does_not_hold_a_trainer_without_a_start(tmp_path: Path
         current.training_requests.mark_failed("gone", "the scenario does not train it")
         current.training_requests.file(waiting)
         async with asyncio.timeout(20):
-            while not harness.consumed_among(["gone"]):
+            # A concurrent refresh may hold the failed request between take and finish.
+            # Wait for the queue acknowledgement as well as the trainer's commit.
+            while not harness.consumed_among(["gone"]) or not current.training_requests.get("gone").final:
                 current.refresh_requests()
                 dispatcher.lifecycle.work.local_workers.wake(current)
                 await asyncio.sleep(0.02)
-        # A commit records consumption before the next refresh retires the failed request.
-        # Check the next request after that handoff, using the trainer's synchronized view.
         current.refresh_requests()
         assert [request.id for request in current.training_requests.queued()] == ["waiting"]
         assert harness.consumed_among(["gone", "waiting"]) == {"gone"}

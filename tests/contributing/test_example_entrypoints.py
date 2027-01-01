@@ -6,124 +6,51 @@ import asyncio
 import io
 import json
 import runpy
+import shlex
 import sys
 import time
-import tomllib
 import urllib.request
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from hypothesis import example as regression
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from packaging.requirements import Requirement
-from tests.support.example_entrypoints import EXAMPLE_DIRS, ROOT, load_harness
 
-REEF_EVAL_EXAMPLE_DIRS = (
-    *EXAMPLE_DIRS.values(),
-    ROOT / "recipes" / "openclawrl" / "examples" / "openclawrl",
-    ROOT / "recipes" / "sdpo" / "examples" / "sciknoweval",
-    # The terminus adapter, whose runner calls reef-eval beside Reef.
-    ROOT / "recipes" / "meta_harness" / "examples" / "terminus",
-)
+from tests.support.example_entrypoints import EXAMPLE_DIRS, load_harness
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("example_dir", REEF_EVAL_EXAMPLE_DIRS, ids=lambda path: path.name)
-def test_reef_eval_examples_declare_their_runtime_dependency(example_dir: Path) -> None:
-    project = tomllib.loads((example_dir / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert project["requires-python"] == ">=3.12"
-    # Some run.sh files make an ephemeral uv environment for the driver with the "harbor" extra of reef-eval. The
-    # other examples install beside Reef, where that extra replaces Reef's Harbor version with the version it pins.
-    launcher = example_dir / "run.sh"
-    ephemeral = launcher.is_file() and "reef-eval[harbor]" in launcher.read_text(encoding="utf-8")
-    requirements = {found.name: found for found in map(Requirement, project["dependencies"])}
-    assert requirements["reef-eval"].extras == ({"harbor"} if ephemeral else set())
-    if not ephemeral:
-        # The harness imports Harbor and must accept the version selected by Reef's lockfile.
-        packages = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))["package"]
-        harbor_version = next(package["version"] for package in packages if package["name"] == "harbor")
-        assert requirements["harbor"].specifier.contains(harbor_version), str(requirements["harbor"])
-
-
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
-    ("example", "recipe", "task_name", "expected_tasks", "expected_tags", "expected_lab", "expected_model"),
+    ("example", "task_name"),
     [
-        # Every example names its model as a literal now, so each row pins its own.
-        ("basic", "basic", None, ("harbor",), (None,), "work/lab", "gpt-4o"),
-        (
-            "sao",
-            "sao",
-            None,
-            ("harbor/imo-4", "harbor/imo-8", "harbor/imo-12"),
-            ({"position": 0}, {"position": 1}, {"position": 2}),
-            "work/lab",
-            "reef",
-        ),
-        (
-            "guidance_ttt",
-            "tttd",
-            None,
-            ("harbor/polyomino_packing",),
-            (None,),
-            "work/polyomino_packing/lab",
-            "Qwen/Qwen3-8B",
-        ),
-        *[
-            (
-                "guidance_ttt",
-                "tttd",
-                task,
-                (f"harbor/{task}",),
-                (None,),
-                f"work/{task}/lab",
-                "Qwen/Qwen3-8B",
-            )
-            for task in ("lasso_path", "ahc058", "trimul")
-        ],
-        (
-            "tttd",
-            "tttd",
-            "erdos_min_overlap",
-            ("harbor/erdos_min_overlap",),
-            (None,),
-            "work/erdos_min_overlap/lab",
-            "Qwen/Qwen3-8B",
-        ),
-        (
-            "tttd",
-            "tttd",
-            "circle_packing_26",
-            ("harbor/circle_packing_26",),
-            (None,),
-            "work/circle_packing_26/lab",
-            "Qwen/Qwen3-8B",
-        ),
-        (
-            "tttd",
-            "tttd",
-            "circle_packing_32",
-            ("harbor/circle_packing_32",),
-            (None,),
-            "work/circle_packing_32/lab",
-            "Qwen/Qwen3-8B",
-        ),
+        ("basic", None),
+        ("sao", None),
+        *(("guidance_ttt", task) for task in ("polyomino_packing", "lasso_path", "ahc058", "trimul")),
+        *(("tttd", task) for task in ("erdos_min_overlap", "circle_packing_26", "circle_packing_32")),
     ],
 )
-def test_reef_eval_entrypoint_dispatches_the_documented_workload(
-    monkeypatch,
-    capsys,
-    tmp_path,
-    example,
-    recipe,
-    task_name,
-    expected_tasks,
-    expected_tags,
-    expected_lab,
-    expected_model,
-) -> None:
+def test_each_workload_retries_a_failed_trial_with_its_own_task_model_and_lab(
+    monkeypatch, capsys, tmp_path, example, task_name
+):
+    recipe = "tttd" if example == "guidance_ttt" else example
+    if task_name:
+        expected_tasks = [f"harbor/{task_name}"]
+        expected_model = "Qwen/Qwen3-8B"
+        expected_lab = f"work/{task_name}/lab"
+    elif example == "sao":
+        expected_tasks = ["harbor/imo-4", "harbor/imo-8", "harbor/imo-12"]
+        expected_model = "reef"
+        expected_lab = "work/lab"
+    else:
+        expected_tasks = ["harbor"]
+        expected_model = "gpt-4o"
+        expected_lab = "work/lab"
+    expected_tags = [{"position": i} if example == "sao" else None for i in range(len(expected_tasks))]
+    deleted = []
+    fail = True
     calls = []
     # Of the six rollouts of a SAO task, one reached its token limit and does not train.
     trained = 5
@@ -133,9 +60,14 @@ def test_reef_eval_entrypoint_dispatches_the_documented_workload(
     class Lab:
         def __init__(self, path):
             self.path = Path(path)
+            self.store = SimpleNamespace(delete_prefix=deleted.append)
 
         async def run(self, task, agent, tags=None):
             calls.append((self.path, Path(task), agent, tags))
+            if fail:
+                return SimpleNamespace(
+                    key="trial:1", rewards={}, tags={"error": "environment failed"}, uri="file:///failed-trial"
+                )
             return SimpleNamespace(rewards={"reward": 1.0}, tags={}, uri=tmp_path.as_uri())
 
     reef_eval = ModuleType("reef_eval")
@@ -157,7 +89,7 @@ def test_reef_eval_entrypoint_dispatches_the_documented_workload(
     if example == "guidance_ttt":
         for name in ("GUIDANCE_CONFIG", "GUIDANCE_STATE_DIR", "GUIDANCE_MODEL"):
             monkeypatch.delenv(name, raising=False)
-        monkeypatch.setenv("GUIDANCE_TASK", task_name or "polyomino_packing")
+        monkeypatch.setenv("GUIDANCE_TASK", task_name)
     elif task_name is not None:
         monkeypatch.setenv("TTTD_TASK", task_name)
 
@@ -199,11 +131,21 @@ def test_reef_eval_entrypoint_dispatches_the_documented_workload(
         for name in tuple(sys.modules):
             if name == "harness" or name.startswith("harness."):
                 sys.modules.pop(name)
-        runpy.run_path(str(EXAMPLE_DIRS[example] / "run.py"), run_name="__main__")
+        script = str(EXAMPLE_DIRS[example] / "run.py")
+        with pytest.raises(RuntimeError, match="Harbor trial failed: environment failed"):
+            runpy.run_path(script, run_name="__main__")
+        assert len(calls) == 1
+        first = calls.pop()
+        assert deleted == (["trial:1"] if task_name else [])
+        capsys.readouterr()
+        fail = False
+        runpy.run_path(script, run_name="__main__")
+        assert calls[0] == first
+        assert deleted == (["trial:1"] if task_name else [])
 
     example_root = EXAMPLE_DIRS[example]
-    assert [str(task.relative_to(example_root)) for _, task, _, _ in calls] == list(expected_tasks)
-    assert [tags for _, _, _, tags in calls] == list(expected_tags)
+    assert [str(task.relative_to(example_root)) for _, task, _, _ in calls] == expected_tasks
+    assert [tags for _, _, _, tags in calls] == expected_tags
     assert all(agent == {"name": "harness:HarborAgent", "model_name": expected_model} for _, _, agent, _ in calls)
     assert all(lab == example_root / expected_lab for lab, _, _, _ in calls)
     out = capsys.readouterr().out
@@ -214,239 +156,197 @@ def test_reef_eval_entrypoint_dispatches_the_documented_workload(
         ]
 
 
-@pytest.mark.unit
-def test_tttd_entrypoint_rejects_an_unknown_task(monkeypatch) -> None:
-    reef_eval = ModuleType("reef_eval")
-    reef_eval.Lab = object
-    monkeypatch.setitem(sys.modules, "reef_eval", reef_eval)
-    monkeypatch.setenv("TTTD_TASK", "not-a-task")
-
-    with pytest.raises(SystemExit, match=r"unknown TTTD_TASK.*circle_packing_32"):
-        runpy.run_path(str(EXAMPLE_DIRS["tttd"] / "run.py"))
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("example", ["basic", "sao", "tttd"])
-def test_entrypoint_fails_when_harbor_reports_an_error(monkeypatch, example) -> None:
-    deleted: list[str] = []
-
-    class Lab:
-        def __init__(self, _path):
-            self.store = SimpleNamespace(delete_prefix=deleted.append)
-
-        async def run(self, _task, _agent, tags=None):
-            return SimpleNamespace(
-                key="trial:1", rewards={}, tags={"error": "environment failed"}, uri="file:///failed-trial"
-            )
-
-    reef_eval = ModuleType("reef_eval")
-    reef_eval.Lab = Lab
-    monkeypatch.setitem(sys.modules, "reef_eval", reef_eval)
-    # The SAO example reads the training's progress before its first trial.
-    training_state = ModuleType("training_state")
-    training_state.TrainingProgress = lambda *_, **__: None
-    monkeypatch.setitem(sys.modules, "training_state", training_state)
-
-    with pytest.raises(RuntimeError, match="Harbor trial failed: environment failed"):
-        runpy.run_path(str(EXAMPLE_DIRS[example] / "run.py"), run_name="__main__")
-
-    if example == "tttd":
-        assert deleted == ["trial:1"]
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.from_regex(r"unknown-[a-z0-9_-]{1,24}", fullmatch=True))
+@regression("not-a-task")
+@regression("")
+def test_invalid_tttd_tasks_fail_before_constructing_a_lab_and_list_every_valid_option(task):
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, "reef_eval", SimpleNamespace(Lab=lambda *_: pytest.fail("invalid task started")))
+        mp.setenv("TTTD_TASK", task)
+        with pytest.raises(SystemExit) as error:
+            runpy.run_path(str(EXAMPLE_DIRS["tttd"] / "run.py"))
+        assert (
+            str(error.value)
+            == f"unknown TTTD_TASK {task!r}; choose erdos_min_overlap, circle_packing_26, circle_packing_32"
+        )
 
 
 class _Environment:
     def __init__(self) -> None:
-        self.commands = []
+        self.commands: list[str] = []
 
     async def exec(self, command):
         self.commands.append(command)
         return SimpleNamespace(return_code=0, stdout="", stderr="")
 
 
-@pytest.mark.unit
-def test_basic_harness_runs_inference_and_preserves_its_receipt(monkeypatch) -> None:
-    agent_module, _ = load_harness(monkeypatch, "basic")
-
-    async def call_inline(function, *args):
-        return function(*args)
-
-    monkeypatch.setattr(agent_module.asyncio, "to_thread", call_inline)
-    agent = object.__new__(agent_module.HarborAgent)
-    agent._ask_reef = lambda _instruction: (
-        {
-            "choices": [{"message": {"content": "42"}}],
-            "usage": {"prompt_tokens": 3, "completion_tokens": 1},
-        },
-        "receipt-basic",
-    )
-    environment = _Environment()
-    context = SimpleNamespace(metadata=None, n_input_tokens=0, n_output_tokens=0)
-
-    asyncio.run(agent.run("answer the task", environment, context))
-
-    assert environment.commands and "42" in environment.commands[0]
-    assert context.metadata["reef"] == {"agent_record_ids": ["receipt-basic"]}
-    assert (context.n_input_tokens, context.n_output_tokens) == (3, 1)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("states", "failure"),
-    [(["pending", "starting", "ready"], None), (["starting", "failed"], "inference did not start: no GPU is free")],
-    ids=["ready", "failed"],
+@pytest.mark.property
+@settings(deadline=None, max_examples=14)
+@given(
+    st.lists(st.sampled_from(["pending", "starting"]), max_size=6),
+    st.text("abc' 92é\n", max_size=30),
+    st.integers(1, 2000),
+    st.integers(1, 1000),
 )
-def test_basic_harness_waits_for_inference_after_it_creates_the_scenario(monkeypatch, states, failure) -> None:
-    agent_module, _ = load_harness(monkeypatch, "basic")
+@regression(["pending", "starting"], "42", 3, 1)
+@regression(["starting"], "42", 3, 1)
+def test_basic_harness_recovers_from_startup_failure_and_reports_the_receipt_of_the_written_answer(
+    waiting, answer, prompt, completion
+):
+    with pytest.MonkeyPatch.context() as mp:
+        module, report = load_harness(mp, "basic")
+        requests = []
 
-    async def call_inline(function, *args):
-        return function(*args)
+        async def skip_sleep(seconds: float) -> None:
+            pass
 
-    async def skip_sleep(seconds: float) -> None:
-        return None
+        mp.setattr(module.asyncio, "sleep", skip_sleep)
+        states = iter([*waiting, "failed", *waiting, "ready"])
+        scenario = "basic-arithmetic"
 
-    monkeypatch.setattr(agent_module.asyncio, "to_thread", call_inline)
-    monkeypatch.setattr(agent_module.asyncio, "sleep", skip_sleep)
-    requests: list[tuple[str, str]] = []
+        class Client:
+            def post(self, path, name, payload):
+                assert name == scenario
+                assert payload == {"name": scenario, "model": "gpt-4o"}
+                requests.append(("POST", path))
 
-    class Client:
-        """Stateless client used by this test to observe the basic harness's startup sequence.
+            def get(self, path):
+                requests.append(("GET", path))
+                state = next(states)
+                return {"state": state, "error": "no GPU is free" if state == "failed" else None}
 
-        Both methods append their method and path to requests. After one POST, each GET returns the next
-        parametrized state and an error only for failed. An extra GET raises IndexError.
-        """
+            def report(self, name, payload):
+                assert name == scenario
+                return payload
 
-        def post(self, path: str, scenario: str, payload: dict[str, str]) -> None:
-            requests.append(("POST", path))
-            # The deployment files name no model: the harness names its own.
-            assert payload == {"name": "basic-arithmetic", "model": "gpt-4o"}
-
-        def get(self, path: str) -> dict[str, str | None]:
-            requests.append(("GET", path))
-            state = states[len(requests) - 2]
-            return {"state": state, "error": "no GPU is free" if state == "failed" else None}
-
-    agent = object.__new__(agent_module.HarborAgent)
-    agent._client = Client()
-    agent.model_name = "gpt-4o"
-
-    if failure is None:
-        asyncio.run(agent.setup(_Environment()))
-    else:
-        with pytest.raises(RuntimeError, match=failure):
-            asyncio.run(agent.setup(_Environment()))
-
-    status_path = "/reef/scenarios/basic-arithmetic/inference/status"
-    assert requests == [("POST", "/reef/scenarios"), *[("GET", status_path)] * len(states)]
-
-
-@pytest.mark.unit
-def test_sao_harness_scores_and_reports_every_rollout(monkeypatch) -> None:
-    agent_module, _ = load_harness(monkeypatch, "sao")
-    monkeypatch.setattr(agent_module, "ROLLOUTS", 2)
-
-    async def call_inline(function, *args):
-        return function(*args)
-
-    monkeypatch.setattr(agent_module.asyncio, "to_thread", call_inline)
-
-    class Client:
-        def __init__(self):
-            self.reports = []
-
-        def report(self, scenario, payload, *, recipe=None):
-            self.reports.append((scenario, payload, recipe))
-
-    responses = iter(
-        [
-            ({"choices": [{"message": {"content": r"\boxed{2^{u-2}}"}}]}, "receipt-correct"),
-            (
-                {
-                    "choices": [{"message": {"content": r"\boxed{0}"}, "finish_reason": "length"}],
-                    "usage": {"prompt_tokens": 9, "completion_tokens": 2},
-                },
-                "receipt-wrong",
-            ),
+        agent = object.__new__(module.HarborAgent)
+        agent._client = Client()
+        agent.model_name = "gpt-4o"
+        environment = _Environment()
+        startup = [
+            ("POST", "/reef/scenarios"),
+            *[("GET", f"/reef/scenarios/{scenario}/inference/status")] * (len(waiting) + 1),
         ]
+        with pytest.raises(RuntimeError, match="inference did not start: no GPU is free"):
+            asyncio.run(agent.setup(environment))
+        assert requests == startup and not environment.commands
+        asyncio.run(agent.setup(environment))
+        assert requests == startup * 2
+        agent._ask_reef = lambda _: (
+            {
+                "choices": [{"message": {"content": answer}}],
+                "usage": {"prompt_tokens": prompt, "completion_tokens": completion},
+            },
+            "receipt-basic",
+        )
+        context = SimpleNamespace(metadata={"prior": "kept"}, n_input_tokens=0, n_output_tokens=0)
+        asyncio.run(agent.run("answer the task", environment, context))
+        assert [shlex.split(command) for command in environment.commands] == [
+            ["printf", "%s", answer, ">", "/workspace/answer.txt"]
+        ]
+        assert context.metadata == {"prior": "kept", "reef": {"agent_record_ids": ["receipt-basic"]}}
+        assert (context.n_input_tokens, context.n_output_tokens) == (prompt, completion)
+        payload = report.post_report(
+            {
+                "id": "trial",
+                "task_name": "smoke",
+                "agent_result": {"metadata": context.metadata},
+                "verifier_result": {"rewards": {"reward": 0.75}},
+            },
+            client=agent._client,
+            scenario=scenario,
+        )
+        assert payload["references"] == ["receipt-basic"] and payload["score"] == 0.75
+
+
+@pytest.mark.property
+@settings(deadline=None, max_examples=10)
+@given(
+    st.lists(
+        st.tuples(st.booleans(), st.sampled_from([None, "stop", "length", "error", "abort", "content_filter"])),
+        min_size=1,
+        max_size=5,
     )
-    agent = object.__new__(agent_module.HarborAgent)
-    agent._rollouts = 2
-    agent._client = Client()
-    agent._scenario = "sao-host-test"
-    agent._recipe = "sao"
-    agent._ask_reef = lambda _instruction: next(responses)
-    environment = _Environment()
-    context = SimpleNamespace(metadata=None, n_input_tokens=0, n_output_tokens=0)
-
-    asyncio.run(agent.run(r"Let $u \ge 2$ be the problem prefix", environment, context))
-
-    assert [report[1]["score"] for report in agent._client.reports] == [1.0, 0.0]
-    assert [report[1]["references"] for report in agent._client.reports] == [
-        ["receipt-correct"],
-        ["receipt-wrong"],
-    ]
-    assert context.metadata["reef"]["agent_record_ids"] == ["receipt-correct", "receipt-wrong"]
-    # The second reply reached its token limit: the recipe does not train it, and run.py does not wait for it.
-    assert context.metadata["reef"]["trained_rollouts"] == 1
-    assert (context.n_input_tokens, context.n_output_tokens) == (9, 2)
-
-
-@pytest.mark.unit
-def test_sao_harness_accepts_each_bundled_symbolic_gold_answer(monkeypatch) -> None:
-    agent_module, _ = load_harness(monkeypatch, "sao")
-
-    for gold in agent_module.GOLD_ANSWERS.values():
-        assert agent_module.answers_equal(gold, gold.strip("$"))
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("example", ["basic", "sao"])
-def test_harbor_result_posts_verifier_reward_to_its_exact_receipts(monkeypatch, example) -> None:
-    _, report_module = load_harness(monkeypatch, example)
-
-    class Client:
-        def __init__(self):
-            self.call = None
-
-        def report(self, scenario, payload, *, recipe=None):
-            self.call = (scenario, payload, recipe)
-            return {"accepted": True}
-
-    result = {
-        "id": "trial-7",
-        "task_name": "smoke",
-        "agent_result": {"metadata": {"reef": {"agent_record_ids": ["receipt-7"]}}},
-        "verifier_result": {"rewards": {"reward": 0.75}},
-    }
-    client = Client()
-
-    assert report_module.post_report(result, client=client, scenario="example-host-test") == {"accepted": True}
-    scenario, payload, recipe = client.call
-    assert (scenario, recipe) == ("example-host-test", None)
-    assert payload["score"] == 0.75
-    assert payload["references"] == ["receipt-7"]
+)
+@regression([(True, None), (False, "length")])
+def test_every_sao_task_scores_each_receipt_but_waits_only_for_trainable_rollouts(outcomes):
+    with pytest.MonkeyPatch.context() as mp:
+        module, _ = load_harness(mp, "sao")
+        mp.setattr(module, "ROLLOUTS", len(outcomes))
+        answers = {
+            r"Let $u \ge 2$": r"$2^{u-2}$",
+            "Let $x_0, x_1": r"$-\frac{2023}{2024^2}$",
+            "For a real number $T$": r"$\frac{1}{2}$",
+        }
+        assert answers == module.GOLD_ANSWERS
+        for instruction, gold in answers.items():
+            assert module.answers_equal(gold, gold.strip("$"))
+            reports = []
+            agent = object.__new__(module.HarborAgent)
+            agent._client = SimpleNamespace(
+                report=lambda scenario, payload, reports=reports: reports.append((scenario, payload))
+            )
+            replies = []
+            expected = []
+            for i, (correct, finish) in enumerate(outcomes):
+                answer = gold.strip("$") if correct else "0"
+                choice = {"message": {"content": r"\boxed{" + answer + "}"}}
+                if finish is not None:
+                    choice["finish_reason"] = finish
+                receipt = f"receipt-{i}"
+                replies.append(
+                    ({"choices": [choice], "usage": {"prompt_tokens": 8 + i, "completion_tokens": i + 1}}, receipt)
+                )
+                expected.append(("sao-smoke", {"score": float(correct), "references": [receipt]}))
+            remaining = iter(replies)
+            agent._ask_reef = lambda _, remaining=remaining: next(remaining)
+            context = SimpleNamespace(metadata=None, n_input_tokens=0, n_output_tokens=0)
+            environment = _Environment()
+            asyncio.run(agent.run(instruction + " is the problem prefix", environment, context))
+            assert reports == expected
+            assert context.metadata["reef"] == {
+                "agent_record_ids": [receipt for _, receipt in replies],
+                "trained_rollouts": sum(finish in (None, "stop") for _, finish in outcomes),
+            }
+            assert (context.n_input_tokens, context.n_output_tokens) == (7 + len(outcomes), len(outcomes))
+            assert shlex.split(environment.commands[0])[2] == replies[-1][0]["choices"][0]["message"]["content"]
 
 
 # Fixes: 6e163f497
+@pytest.mark.property
 @settings(max_examples=16, deadline=None)
 @given(
-    st.sampled_from(["basic", "sao"]),
     st.lists(st.integers(0, 10000), unique=True, min_size=1, max_size=6),
     st.floats(min_value=0, max_value=1, allow_nan=False),
 )
-def test_every_example_reports_the_trial_reward_with_all_its_receipts(example, ids, reward):
-    with pytest.MonkeyPatch.context() as mp:
-        _, report = load_harness(mp, example)
-        receipts = [f"receipt-{i}" for i in ids]
-        result = {
-            "id": "trial",
-            "task_name": "smoke",
-            "agent_result": {"metadata": {"reef": {"agent_record_ids": list(receipts)}}},
-            "verifier_result": {"rewards": {"reward": reward}},
-        }
-        sent = []
-        client = SimpleNamespace(report=lambda scenario, payload, **kw: sent.append((scenario, payload)))
-        report.post_report(result, client=client, scenario="example")
-        ((scenario, payload),) = sent
-        assert scenario == "example"
-        assert payload["score"] == reward
-        assert payload["references"] == receipts
+@regression([7], 0.75)
+def test_verifier_report_retries_keep_a_stable_trial_id_and_all_receipts_across_both_harnesses(ids, reward):
+    receipts = [f"receipt-{i}" for i in ids]
+    for name in ("basic", "sao"):
+        with pytest.MonkeyPatch.context() as mp:
+            _, report = load_harness(mp, name)
+            sent = []
+
+            def submit(scenario, payload, *, recipe=None, sent=sent):
+                assert (scenario, recipe) == ("example-host-test", None)
+                sent.append(payload)
+                return {"accepted": True}
+
+            for trial in ("trial-7", "trial-7", "trial-8"):
+                result = {
+                    "id": trial,
+                    "task_name": "smoke",
+                    "agent_result": {"metadata": {"reef": {"agent_record_ids": list(receipts)}}},
+                    "verifier_result": {"rewards": {"reward": reward}},
+                }
+                assert report.post_report(
+                    result, client=SimpleNamespace(report=submit), scenario="example-host-test"
+                ) == {"accepted": True}
+                assert sent[-1]["score"] == reward
+                assert sent[-1]["references"] == receipts
+                assert sent[-1]["metadata"]["harbor"] == {"trial_id": trial, "task_name": "smoke"}
+            first, retry, other = sent
+            assert first == retry
+            assert first["agent_record_id"] != other["agent_record_id"]

@@ -21,17 +21,6 @@ import pytest
 import yaml
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.routing.routing_fakes import (
-    ROUTER_HASH,
-    RUNTIME_HASH,
-    SELECTION_TOKEN,
-    SERVICE_TOKEN,
-    FakeSemanticRouter,
-    provider_models,
-    routing_headers,
-    routing_manifest,
-    running_router,
-)
 
 from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError, ServiceUnavailableError
@@ -48,6 +37,17 @@ from reef.routing.manifest import RoutingSnapshot
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.queries import ItemFilter
 from reef.storage.sql.data.store import SQLiteDataStore
+from tests.routing.routing_fakes import (
+    ROUTER_HASH,
+    RUNTIME_HASH,
+    SELECTION_TOKEN,
+    SERVICE_TOKEN,
+    FakeSemanticRouter,
+    provider_models,
+    routing_headers,
+    routing_manifest,
+    running_router,
+)
 
 ENVIRONMENT = {MANAGEMENT_TOKEN_ENV: "management-test-token", SELECTION_TOKEN_ENV: SELECTION_TOKEN}
 CHAT = {"model": "auto", "messages": [{"role": "user", "content": "hello"}]}

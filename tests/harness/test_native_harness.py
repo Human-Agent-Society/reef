@@ -22,26 +22,6 @@ import pytest
 import reef_client
 from hypothesis import given
 from hypothesis import strategies as st
-from tests.support.harness_jobs import TEST_METHOD, HarnessJobs, build_harness_backend, harness_live, head_of
-from tests.support.harness_render import (
-    NATIVE_SEED_FILES,
-    NATIVE_SEED_TOOLS,
-    native_hook,
-    native_json,
-    native_tool,
-    write_rendered,
-)
-from tests.support.native_harness import (
-    CHECKER,
-    CHECKER_AGENT,
-    PROBE,
-    ConstantToolRun,
-    FakeModel,
-    model_completion,
-    require_nested_jail,
-    tool_call_completion,
-)
-from tests.support.trajectories import recorded_trajectory
 
 import reef
 from reef.control.scenario.live_objects import LiveObjects
@@ -77,6 +57,26 @@ from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.settings import HarnessDeploymentSettings, HarnessJobSettings
 from reef.train.harness_backend.state import HarnessState
+from tests.support.harness_jobs import TEST_METHOD, HarnessJobs, build_harness_backend, harness_live, head_of
+from tests.support.harness_render import (
+    NATIVE_SEED_FILES,
+    NATIVE_SEED_TOOLS,
+    native_hook,
+    native_json,
+    native_tool,
+    write_rendered,
+)
+from tests.support.native_harness import (
+    CHECKER,
+    CHECKER_AGENT,
+    PROBE,
+    ConstantToolRun,
+    FakeModel,
+    model_completion,
+    require_nested_jail,
+    tool_call_completion,
+)
+from tests.support.trajectories import recorded_trajectory
 
 NATIVE = get_adapter("native")
 SHOUT_PARAMETERS = {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}

@@ -19,6 +19,26 @@ from pathlib import Path
 from threading import Event, Thread
 
 import pytest
+
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory_recovery import recovered_trainer_states
+from reef.control.scenario.scenario import Scenario
+from reef.control.trainers.job_loop import JobLoopState, RunningJob
+from reef.control.workers import training as training_workers
+from reef.core.snapshot import SnapshotRef
+from reef.core.training_jobs import SavedCheckpoint
+from reef.protocol.base import ReefError
+from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.data.training_job import TrainingJob
+from reef.storage.scenario import commits
+from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
+from reef.storage.scenario.commits import CommitHistoryError, CommitRecord, active_snapshot, encode_commit
+from reef.storage.scenario.samples import consumed_sample_id
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
+from reef.train.component import SnapshotStart
+from reef.train.types.results import TrainingCommit
 from tests.support.component_trainers import checked_commit
 from tests.support.coordination import memory_coordination
 from tests.support.harness_jobs import HarnessJobs, harness_jobs
@@ -33,25 +53,6 @@ from tests.support.records import report
 from tests.support.request_training import file_request, queue_request, trained_sessions
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 from tests.support.serving import wait_for_serving
-
-from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.assembly import assemble_dispatcher
-from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.scenario import Scenario
-from reef.control.trainers.job_loop import JobLoopState
-from reef.control.workers import training as training_workers
-from reef.core.snapshot import SnapshotRef
-from reef.core.training_jobs import SavedCheckpoint
-from reef.protocol.base import ReefError
-from reef.protocol.records import AgentRecord, RequestType
-from reef.storage.data.training_job import TrainingJob
-from reef.storage.scenario import commits
-from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
-from reef.storage.scenario.commits import CommitHistoryError, CommitRecord, active_snapshot, encode_commit
-from reef.storage.scenario.samples import consumed_sample_id
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
-from reef.train.component import SnapshotStart
-from reef.train.types.results import TrainingCommit
 
 
 def sample_record(
@@ -455,6 +456,36 @@ def checkpoint_commit(scenario: Scenario) -> TrainingCommit:
     wait_until(reported, message="the training worker did not report the job's checkpoint")
     assert results[0].artifact is not None
     return results[0]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("invalid", [None, "missing", "duplicate", "job", "event", "step", "checkpoint", "extra"])
+def test_legacy_checkpoint_recovery_requires_matching_durable_events(invalid):
+    state = JobLoopState("path-8", (RunningJob("one", "base", 1),)).to_dict()
+    event = {"job_id": "one", "event": "checkpoint", "step": 8}
+    if invalid in ("job", "event", "step"):
+        event.update({"job": {"job_id": "two"}, "event": {"event": "submitted"}, "step": {"step": True}}[invalid])
+    checkpoint = sample_record(
+        checkpoint=invalid != "checkpoint",
+        training_job_id="two" if invalid == "missing" else "one",
+        metrics={"training_job": event},
+    )
+    records = [checkpoint]
+    if invalid in ("duplicate", "extra"):
+        repeated = {**event, "step": 8 if invalid == "duplicate" else 4}
+        records.append(replace(checkpoint, commit_number=2, metrics={"training_job": repeated}))
+    records.append(replace(sample_record(commit_number=3), algorithm_state=state))
+    if invalid:
+        with pytest.raises(CommitHistoryError, match="checkpoint"):
+            recovered_trainer_states(records, ["weights"], None)
+        assert records[-1].algorithm_state == state
+    else:
+        recovered = recovered_trainer_states(records, ["weights"], None)["weights"]
+        assert JobLoopState.from_dict(recovered.algorithm_state).jobs[0].checkpoint_steps == (8,)
+        # Persisted step IDs and a zero count both skip the history lookup.
+        for current in (recovered.algorithm_state, JobLoopState("base", (RunningJob("one", "base"),)).to_dict()):
+            only = replace(records[-1], algorithm_state=current)
+            assert recovered_trainer_states([only], ["weights"], None)["weights"].algorithm_state == current
 
 
 @pytest.mark.unit

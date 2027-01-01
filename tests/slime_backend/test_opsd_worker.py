@@ -26,14 +26,6 @@ from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
 
-from tests.support.distill_cpu import FakeActor, install_cpu_batch_adapters
-from tests.support.distill_worker_cpu import (
-    assert_same_loss,
-    loss_and_gradient,
-    step_batch,
-    top_k_loss_inputs,
-    two_step_teacher_passes,
-)
 from torch import Tensor
 from torch.nn import Module
 
@@ -42,6 +34,14 @@ from reef.train.slime_backend.objectives.distill.algorithm import TEACHER_BATCH_
 from reef.train.slime_backend.objectives.opsd import worker
 from reef.train.slime_backend.objectives.opsd.algorithm import OpsdAlgorithm, OpsdSettings
 from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import scheduler_samples_to_restore
+from tests.support.distill_cpu import FakeActor, install_cpu_batch_adapters
+from tests.support.distill_worker_cpu import (
+    assert_same_loss,
+    loss_and_gradient,
+    step_batch,
+    top_k_loss_inputs,
+    two_step_teacher_passes,
+)
 
 TOP_K_KEYS = TEACHER_BATCH_KEYS[1:]
 OPSD_METRICS = ("opsd_hinted_divergence", "opsd_anchor_divergence", "opsd_anchor_share")

@@ -10,15 +10,6 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from tests.support.distill_cpu import install_cpu_batch_adapters, student_and_teacher_rows
-from tests.support.distill_worker_cpu import (
-    RESPONSE_LENGTHS,
-    SAMPLED_TOKENS,
-    assert_same_loss,
-    loss_and_gradient,
-    top_k_loss_inputs,
-)
-
 from reef.train.slime_backend.objectives.distill.objective import distill_loss
 from reef.train.slime_backend.objectives.opd.algorithm import OpdAlgorithm, OpdSettings
 from reef.train.slime_backend.objectives.opd.worker import opd_loss
@@ -27,6 +18,14 @@ from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, Sd
 from reef.train.slime_backend.objectives.sdft.worker import sdft_loss
 from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm, SdpoSettings
 from reef.train.slime_backend.objectives.sdpo.worker import sdpo_loss
+from tests.support.distill_cpu import install_cpu_batch_adapters, student_and_teacher_rows
+from tests.support.distill_worker_cpu import (
+    RESPONSE_LENGTHS,
+    SAMPLED_TOKENS,
+    assert_same_loss,
+    loss_and_gradient,
+    top_k_loss_inputs,
+)
 
 
 @pytest.fixture
@@ -150,6 +149,13 @@ def test_opd_loss_matches_full_vocabulary_centered_gradient(
         without_sampler = {key: value for key, value in batch.items() if key != "rollout_log_probs"}
         with pytest.raises(ValueError, match="requires the sampler's log-probabilities"):
             distill_loss(args, without_sampler, logits, reduce)
+        mixed = {
+            **without_sampler,
+            "distill_sampler_present": [True, False, True],
+            "distill_sampler_log_probs": batch["rollout_log_probs"],
+        }
+        with pytest.raises(ValueError, match="requires the sampler's log-probabilities"):
+            distill_loss(args, mixed, logits, reduce)
 
     args.score_centering = False
     plain_loss, plain_metrics = distill_loss(args, batch, logits, reduce)

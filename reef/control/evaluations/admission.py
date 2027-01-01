@@ -15,7 +15,7 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.components import ScenarioComponents, TextFileTree
 from reef.artifact.sources import ArtifactSources
 from reef.control.candidates import ScenarioCandidates
-from reef.control.collection_reads import benchmark_task_items, collection_tasks
+from reef.control.collection_reads import benchmark_task_items, collection_revision, collection_tasks
 from reef.control.data_access import DataAccess, DataStoreUnavailableError
 from reef.control.evaluations import scheduling as evaluation_scheduling
 from reef.control.evaluations.accepted import AcceptedEvaluations
@@ -68,6 +68,16 @@ def inputs_changed(scenario: str) -> RequestStatusError:
         f"The tasks or collection of {scenario!r} differ from expected_inputs_digest.",
         status=409,
         code="evaluation_inputs_changed",
+        retryable=False,
+    )
+
+
+def collection_changed(name: str) -> RequestStatusError:
+    """A removed collection and a changed expansion both require a new preparation."""
+    return RequestStatusError(
+        f"Collection {name!r} no longer matches expected_collection_revision.",
+        status=409,
+        code="evaluation_collection_changed",
         retryable=False,
     )
 
@@ -432,7 +442,9 @@ class EvaluationAdmission:
             raise MissingEvaluationTasksError(f"{owner!r} stores no task of the benchmark {benchmark!r}")
         return digests
 
-    def held_collection(self, scenario: str, name: str, held: frozenset[str]) -> EvaluationCollection:
+    def held_collection(
+        self, scenario: str, name: str, held: frozenset[str], expected_revision: str | None
+    ) -> EvaluationCollection:
         """The collection ``name`` of the owner of ``scenario``, with the tasks of each benchmark that are in
         ``held``: the item IDs of the tasks of the scenario's eval split. A benchmark with no such task is left out.
 
@@ -442,9 +454,25 @@ class EvaluationAdmission:
         if owner is None:
             raise ValueError(f"scenario {scenario!r} has no owner, so it can use no collection")
         try:
-            stored, tasks = collection_tasks(self.data.require_store(), owner, name)
-        except (DataStoreUnavailableError, CollectionNotFoundError) as exc:
+            stored, tasks = collection_tasks(
+                self.data.require_store(), owner, name, require_snapshot=expected_revision is not None
+            )
+        except CollectionNotFoundError as exc:
+            if expected_revision is not None:
+                raise collection_changed(name) from exc
             raise MissingEvaluationTasksError(str(exc)) from exc
+        except DataStoreUnavailableError as exc:
+            raise MissingEvaluationTasksError(str(exc)) from exc
+        if expected_revision is not None:
+            if collection_revision(owner, stored, tasks) != expected_revision:
+                raise collection_changed(name)
+            if any(item_id not in held for ids in tasks.values() for item_id in ids):
+                raise RequestStatusError(
+                    f"The eval split does not hold every task of collection {name!r}.",
+                    status=409,
+                    code="evaluation_collection_not_held",
+                    retryable=False,
+                )
         benchmarks = tuple(
             (benchmark, in_split)
             for benchmark, item_ids in tasks.items()
@@ -720,7 +748,9 @@ class EvaluationAdmission:
                 collection = None
                 names = requested or tuple(held)
             else:
-                collection = self.held_collection(scenario, settings.collection, frozenset(held))
+                collection = self.held_collection(
+                    scenario, settings.collection, frozenset(held), settings.expected_collection_revision
+                )
                 collection_names = collection.task_names()
                 names = tuple(name for name in held if name in collection_names)
             if not names:

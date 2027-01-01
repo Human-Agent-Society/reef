@@ -138,6 +138,15 @@ class TaskCollectionStore(ABC):
     def read_all(self, owner: str) -> tuple[TaskCollection, ...]:
         """The collections of ``owner``, in name order."""
 
+    def read_expanded(self, owner: str, name: str) -> tuple[TaskCollection, dict[str, tuple[str, ...]]]:
+        """Read the collection and each benchmark's ordered task IDs from one snapshot.
+
+        Keep the order of ``collection_benchmarks``, including benchmarks with no items. Raise
+        ``CollectionNotFoundError`` if ``name`` is absent. Stores without snapshots can still serve
+        requests without a collection revision.
+        """
+        raise NotImplementedError("the data store does not support collection revisions")
+
     @abstractmethod
     def write(self, owner: str, collection: TaskCollection) -> None:
         """Store ``collection``, in place of the collection of ``owner`` with its name if there is one.
