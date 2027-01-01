@@ -330,7 +330,8 @@ def test_a_call_after_a_failed_call_follows_the_retry_that_came_between_them() -
         (retried, [[2, 3]], True),
         (late, [[1, 2]], True),
         (named_short, [[0, 1, 3]], True),
-        (named_failed, [[0, 3]], True),
+        # Both successful retries have the failed call's exact request. Their links alone prove this.
+        (named_failed, [[0, 3]], False),
         (apart, [[0, 3], [2]], False),
     ):
         stored = store_calls(calls)

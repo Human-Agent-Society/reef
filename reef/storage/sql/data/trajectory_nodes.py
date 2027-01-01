@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import product
+from math import prod
 from typing import Any, NamedTuple
 
 from sqlalchemy import BigInteger, Column, Index, MetaData, String, Table, Text, func, select, update
@@ -75,7 +76,8 @@ def trajectory_node_table(metadata: MetaData, name: str, *scope_columns: Column[
         Column("body_bytes", BigInteger, nullable=False),
         Column("record_count", BigInteger, nullable=False),
         *segment_columns,
-        Index(f"{name}_by_prefix", *scope_names, "scenario", "list_sha256"),
+        Index(f"{name}_by_request_sequence", *scope_names, "scenario", "list_sha256", "node_sequence"),
+        Index(f"{name}_by_reply_sequence", *scope_names, "scenario", "list_sha256", "reply_sha256", "node_sequence"),
         Index(f"{name}_by_record", *scope_names, "scenario", "agent_record_id"),
     )
 
@@ -202,9 +204,9 @@ class TrajectoryNodes:
         """Add the node of the record at ``node_sequence``, whose payload ``payload`` has the key ``key``.
 
         The parent is the node of ``scenario`` that ``best_parent`` chooses among the nodes whose ``list_sha256``
-        is one of the key's prefix hashes: same shape and tools, longest prefix, a call whose reply the request
-        resends, then the newest. The node converts only the request values after its parent's to ATIF. A node
-        without a parent keeps the shape and the tools.
+        is one of the key's prefix hashes. Equal requests share their oldest copy. A longer request takes the
+        longest stored prefix, preferring a resent reply and then the newest. The node converts only the request
+        values after its parent's to ATIF. A node without a parent keeps the shape and the tools.
         """
         shape = call_shape(payload)
         if shape is None:
@@ -219,7 +221,8 @@ class TrajectoryNodes:
     ) -> dict[tuple[str, str], list[ParentCandidate]]:
         """The stored nodes among which ``best_parent`` finds the parent of each of ``new_nodes``, by ``(scenario,
         list_sha256)``. Of the nodes of a new node's scenario with its longest stored prefix, these are the newest and
-        the newest whose reply the request resends; and each node with the record ID that it declares as its parent,
+        the newest whose reply the request resends, the oldest for an equal request, and each node with the
+        record ID that it declares as its parent,
         which is a candidate when its request is a prefix of the new node's own.
 
         A call mostly extends the call before it by a few messages, so the ``PROBED_PREFIXES`` longest prefixes of
@@ -246,6 +249,12 @@ class TrajectoryNodes:
         ]
         self.add_extreme(connection, candidates, by_prefix, {nodes.list_sha256: hashes_of(unmatched)}, new_nodes)
         self.add_resent(connection, candidates, ordinary)
+        # A retry reuses the first stored copy. Keep the newest too, since a longer request in the
+        # same batch can need it. No extra read for conversations that only extend a prompt.
+        repeated = sorted(
+            {node.key.list_sha256 for node in ordinary if (node.scenario, node.key.list_sha256) in candidates}
+        )
+        self.add_extreme(connection, candidates, by_prefix, {nodes.list_sha256: repeated}, new_nodes, oldest=True)
         # Two stored nodes can have one record ID: a record that is written again after a purge, while a child keeps
         # the old node. ``best_parent`` takes the first of them, so each is read, also when one was read above.
         declared = sorted({node.declared_parent for node in new_nodes if node.declared_parent is not None})
@@ -282,15 +291,38 @@ class TrajectoryNodes:
         for scenario_batch, *value_batches in product(
             batches(scenarios, size), *(batches(values, size) for values in wanted.values())
         ):
-            selected = (
-                select(selected_sequence)
-                .where(
-                    self.nodes.condition(),
-                    table.c.scenario.in_(scenario_batch),
-                    *(column.in_(batch) for column, batch in zip(wanted, value_batches, strict=True)),
+            if (
+                len(scenario_batch) == 1
+                and table.c.list_sha256 in wanted
+                and prod(map(len, value_batches)) <= PROBED_PREFIXES * 2
+            ):
+                # The usual single-conversation lookup. A grouped MIN or MAX can scan every retry. Use a
+                # bounded set of scalar probes instead, each reading one end of a covering index.
+                order = table.c.node_sequence.asc() if oldest else table.c.node_sequence.desc()
+                lookup = select(table.c.node_sequence).where(
+                    self.nodes.condition(), table.c.scenario == scenario_batch[0]
                 )
-                .group_by(*group)
-            )
+                if first_sequence:
+                    lookup = lookup.where(table.c.node_sequence < first_sequence)
+                lookups = [
+                    lookup.where(*(column == value for column, value in zip(wanted, keys, strict=True)))
+                    .order_by(order)
+                    .limit(1)
+                    .scalar_subquery()
+                    for keys in product(*value_batches)
+                ]
+                eligible = table.c.node_sequence.in_(lookups)
+            else:
+                selected = (
+                    select(selected_sequence)
+                    .where(
+                        self.nodes.condition(),
+                        table.c.scenario.in_(scenario_batch),
+                        *(column.in_(batch) for column, batch in zip(wanted, value_batches, strict=True)),
+                    )
+                    .group_by(*group)
+                )
+                eligible = table.c.node_sequence.in_(selected)
             rows = connection.execute(
                 select(
                     table.c.scenario,
@@ -300,7 +332,7 @@ class TrajectoryNodes:
                     table.c.reply_count,
                     table.c.reply_sha256,
                     table.c.agent_record_id,
-                ).where(self.nodes.condition(), table.c.node_sequence.in_(selected))
+                ).where(self.nodes.condition(), eligible)
             )
             for scenario, list_sha256, sequence, count, reply_count, reply, record_id in rows:
                 found = ParentCandidate(int(sequence), int(count), int(reply_count), reply, record_id)
@@ -375,17 +407,24 @@ class TrajectoryNodes:
         for part in batches(following, IN_LIST_SIZE // 3):
             prefixes = sorted({prefix for _, prefix, _ in part})
             reply_counts: dict[str, set[int]] = {}
-            for prefix, reply_count in connection.execute(
-                select(nodes.list_sha256, nodes.reply_count)
-                .where(
-                    self.nodes.condition(),
-                    nodes.scenario.in_(sorted({node.scenario for node, _, _ in part})),
-                    nodes.list_sha256.in_(prefixes),
-                    nodes.reply_count > 0,
-                )
-                .distinct()
-            ):
-                reply_counts.setdefault(prefix, set()).add(int(reply_count))
+            first, first_prefix, start = part[0]
+            remaining = first.key.entry_count - start
+            if len(part) == 1 and remaining <= PROBED_PREFIXES:
+                # A reply can use at most the remaining entries of this request. Probe those lengths
+                # directly instead of enumerating every earlier retry to find distinct lengths.
+                reply_counts[first_prefix] = set(range(1, remaining + 1))
+            else:
+                for prefix, reply_count in connection.execute(
+                    select(nodes.list_sha256, nodes.reply_count)
+                    .where(
+                        self.nodes.condition(),
+                        nodes.scenario.in_(sorted({node.scenario for node, _, _ in part})),
+                        nodes.list_sha256.in_(prefixes),
+                        nodes.reply_count > 0,
+                    )
+                    .distinct()
+                ):
+                    reply_counts.setdefault(prefix, set()).add(int(reply_count))
             replies = {
                 reply_sha256([value.form for value in node.key.request[entry_count : entry_count + reply_count]])
                 for node, prefix, entry_count in part
@@ -449,16 +488,26 @@ class TrajectoryNodes:
             shape = node.shape
             # A reader goes over the nodes in sequence order, so a parent comes before its child. A writer that took
             # a later sequence can store a node of the same request before this write reads the candidates again.
-            parent = best_parent(
-                node.key,
-                (
-                    found
-                    for prefix in node.key.prefix_sha256
-                    for found in candidates.get((node.scenario, prefix), ())
-                    if found.sequence < node.node_sequence
-                ),
-                node.declared_parent,
-            )
+            parent: ParentCandidate | None
+            copies = candidates.get((node.scenario, node.key.list_sha256)) if node.key.entry_count else None
+            if (
+                copies
+                and not node.declared_parent
+                and not node.key.require_unique_reply
+                and copies[0].sequence < node.node_sequence
+            ):
+                parent = copies[0]
+            else:
+                parent = best_parent(
+                    node.key,
+                    (
+                        found
+                        for prefix in node.key.prefix_sha256
+                        for found in candidates.get((node.scenario, prefix), ())
+                        if found.sequence < node.node_sequence
+                    ),
+                    node.declared_parent,
+                )
             start = 0 if parent is None else parent.entry_count
             entries_json = trajectory_json(atif_entries(node.payload, shape, start))
             shape_json = None
@@ -569,8 +618,7 @@ class TrajectoryNodes:
                 paths[sequence] = ((entries_json,), shape_json)
             else:
                 above, root_shape_json = paths[int(parent)]
-                # A call that repeats a request adds no entry. Agents repeat a task thousands of times, and each
-                # call then links to the one before.
+                # A retry adds no entry. This also keeps old stores with chains of retries cheap to read.
                 paths[sequence] = (above if entries_json == "[]" else (*above, entries_json), root_shape_json)
             if sequence in wanted:
                 contents[sequence] = NodeContent(*paths[sequence], call_json)
