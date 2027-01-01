@@ -406,6 +406,45 @@ def test_restarts_delay_work_without_spending_retries_or_run_time(open_coordinat
 
 
 @pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.booleans(), min_size=2, max_size=6), st.integers(1, 4))
+def test_replaying_old_retry_plans_preserves_each_newer_success_or_failure(outcomes, replays):
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database)
+        row = queue.append(job("work"))
+        for attempt, success in enumerate(outcomes, 1):
+            taken = queue.take("jobs", "worker", [row.kind])
+            assert taken.attempt_count == attempt
+            if success:
+                ended = queue.finish("jobs", row.id, "worker", {"attempt": attempt})
+            else:
+                ended = queue.fail("jobs", row.id, "worker", "failure", retryable=False)
+            for previous in range(1, attempt):
+                assert queue.retry("jobs", row.id, expected_attempt=previous, metadata={"stale": True}) == ended
+            assert queue.read("jobs", row.id) == ended
+            if attempt < len(outcomes):
+                for _ in range(replays):
+                    queued = queue.retry("jobs", row.id, expected_attempt=attempt)
+                    assert queued.state == "queued"
+                    assert queued.attempt_count == attempt
+
+
+def test_retry_replays_only_the_expected_attempt(open_coordination):
+    queue = open_coordination().queue
+    row = queue.append(job("work"))
+    for attempt in (1, 2):
+        taken = queue.take("jobs", "worker", [row.kind])
+        assert taken.attempt_count == attempt
+        finished = queue.finish("jobs", row.id, "worker", {"attempt": attempt})
+        replay = queue.retry("jobs", row.id, expected_attempt=1, metadata={"selected": attempt})
+        if attempt == 1:
+            assert replay.state == "queued"
+        else:
+            assert replay == finished == queue.read("jobs", row.id)
+            assert replay.metadata["selected"] == 1
+
+
+@pytest.mark.property
 def test_deferred_claims_are_fenced_across_expiry_and_producer_retry(open_coordination, monkeypatch):
     queue = open_coordination().queue
     assert WorkItem("jobs", "b", "s", "k", {}, attempt_count=3, stopped_attempt_count=3).deferred_attempt_count == 0
