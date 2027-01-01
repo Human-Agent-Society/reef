@@ -204,6 +204,24 @@ def test_any_membership_gives_the_result_of_a_read_for_each_step(items, holds, s
         )
 
 
+def test_a_source_with_a_scenario_reads_only_the_items_that_the_scenario_uses(samples, monkeypatch):
+    upload(samples, "a", "one", scenarios={"s": "train"})
+    upload(samples, "b", "one", scenarios={"other": "train"})
+    upload(samples, "c", "one")
+    read = []
+    original = uses.stored_items
+
+    def counted(rows):
+        read.extend(row["item_id"] for row in rows)
+        return original(rows)
+
+    monkeypatch.setattr(uses, "stored_items", counted)
+    members = samples.data.set_members("s", "s", [("one", "other")])
+    assert read == ["b"]
+    assert [item.item_id for item in members.sets["one", "other"]] == ["b"]
+    assert members.splits == {}
+
+
 def test_the_check_reads_no_item_again(samples, monkeypatch):
     upload(samples, "a", "one", scenarios={"s": "train"})
     calls = Counter()
