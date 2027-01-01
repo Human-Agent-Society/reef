@@ -16,6 +16,7 @@ import subprocess
 import sys
 import typing
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -39,26 +40,47 @@ def module_name(path: Path) -> str:
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
-@pytest.mark.unit
-def test_the_catalog_page_is_the_output_of_its_generator() -> None:
-    assert reference.PAGE.read_text(encoding="utf-8") == reference.render(), f"run: {reference.COMMAND}"
+@pytest.mark.integration
+def test_the_catalog_command_rejects_stale_pages_and_restores_each_plugin_exactly_once(tmp_path, monkeypatch, capsys):
+    expected = reference.PAGE.read_text(encoding="utf-8")
+    assert expected == reference.render(), f"run: {reference.COMMAND}"
+    assert re.search(r":[a-z]+:`", expected) is None
+    package = (REPO_ROOT / "reef/plugins/__init__.py").read_text(encoding="utf-8")
+    kinds = [path.stem for path in KINDS]
+    assert len(kinds) >= 10
+    assert sorted(re.findall(r"^- ``(\w+)``:", package, re.MULTILINE)) == kinds
+    assert re.findall(r"^Import from ``reef\.plugins\.(\w+)``\.", expected, re.MULTILINE) == kinds
+    page = tmp_path / "plugins.rst"
+    monkeypatch.setattr(reference, "PAGE", page)
+    monkeypatch.setattr(reference, "ROOT", tmp_path)
+    for content in (None, expected.rstrip() + "\nstale"):
+        if content is not None:
+            page.write_text(content)
+        monkeypatch.setattr(sys, "argv", ["check_plugin_reference.py"])
+        assert reference.main() == 1
+        assert reference.COMMAND in capsys.readouterr().err
+        assert (page.read_text() if page.exists() else None) == content
+        monkeypatch.setattr(sys, "argv", ["check_plugin_reference.py", "--write"])
+        assert reference.main() == 0 and page.read_text() == expected
+        monkeypatch.setattr(sys, "argv", ["check_plugin_reference.py"])
+        assert reference.main() == 0
 
 
-@pytest.mark.unit
-def test_the_catalog_page_shows_a_sphinx_role_as_a_literal() -> None:
+@pytest.mark.property
+@given(
+    st.sampled_from(["func", "meth", "class", "attr"]),
+    st.text("abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=8),
+    st.booleans(),
+)
+@example("meth", "open", False)
+def test_summary_converts_only_role_targets_in_the_first_paragraph(role, name, short):
+    target = ("~" if short else "") + name
+
     class Session:
-        """Closes what :meth:`open` started."""
+        pass
 
-    assert reference.summary(Session) == "Closes what ``open`` started."
-    assert re.search(r":[a-z]+:`", reference.render()) is None, "the site build fails on a Sphinx role"
-
-
-@pytest.mark.unit
-def test_the_package_names_each_kind() -> None:
-    package = (REPO_ROOT / "reef" / "plugins" / "__init__.py").read_text(encoding="utf-8")
-    assert len(KINDS) >= 10
-    for path in KINDS:
-        assert f"- ``{path.stem}``:" in package, f"reef/plugins/__init__.py does not name the kind {path.stem}"
+    Session.__doc__ = f"Closes what :{role}:`{target}` started.\n  See :class:`~Trial`.\n\nIgnored."
+    assert reference.summary(Session) == f"Closes what ``{name}`` started. See ``Trial``."
 
 
 @pytest.mark.acceptance
@@ -91,6 +113,10 @@ def test_each_catalog_exports_the_original_objects_and_documented_bases(path: Pa
             assert inspect.isabstract(value), f"{name} has no abstract method, so a plugin implements nothing of it"
             assert inspect.getdoc(value), f"{name} has no docstring"
 
+    # Verify that the documented import exposes the exact objects needed to implement every base.
+    assert len(module.__all__) == len(set(module.__all__))
+    assert_all_types_exported(module)
+
 
 def imports_public_catalog(source: str, package: str) -> bool:
     """Check internal imports against the public catalogs, including relative imports."""
@@ -103,15 +129,26 @@ def imports_public_catalog(source: str, package: str) -> bool:
     )
 
 
-@pytest.mark.unit
-def test_catalog_imports_use_python_identifier_spelling() -> None:
-    assert imports_public_catalog("import reef.\uff50lugins.data_store", "reef.control")
-    assert imports_public_catalog("from ..\uff41ssembly import build", "reef.control")
-    assert not imports_public_catalog("from reef.core.plugins import PluginSettings", "reef.control")
+@pytest.mark.property
+@given(
+    st.sampled_from(["plugins", "assembly"]), st.integers(0, 6), st.sampled_from(["data_store", "training_backend"])
+)
+def test_normalized_catalog_names_are_detected_only_under_the_public_namespace(kind, index, leaf):
+    spelling = kind[:index] + chr(ord(kind[index]) + 0xFEE0) + kind[index + 1 :]
+    for statement in (
+        f"import reef.{spelling}.{leaf} as api",
+        f"from ..{spelling} import build",
+        f"from reef.{spelling}.{leaf} import Value",
+    ):
+        assert imports_public_catalog(statement, "reef.control")
+        assert imports_public_catalog(f"def load():\n    {statement}", "reef.control")
+    assert not imports_public_catalog(f"from reef.core.{spelling} import PluginSettings", "reef.control")
+    assert not imports_public_catalog(f"from reef.{spelling}_extension import PluginSettings", "reef.control")
+    assert not imports_public_catalog(f"reason='import reef.{spelling}.{leaf}'", "reef.control")
 
 
-@pytest.mark.unit
-def test_reef_imports_no_plugin_kind_and_not_the_assembly_list() -> None:
+@pytest.mark.integration
+def test_the_catalog_scan_rejects_a_public_import_added_to_any_internal_package() -> None:
     # reef.plugins and reef.assembly are for code outside Reef. Reef's own code imports from the defining module.
     listed = subprocess.run(
         ["git", "ls-files", "-z", "--", "reef/*.py", "recipes/*.py"],
@@ -125,17 +162,24 @@ def test_reef_imports_no_plugin_kind_and_not_the_assembly_list() -> None:
     names = [name for name in listed.stdout.split("\0") if name and (REPO_ROOT / name).is_file()]
     assert len(names) > 100
     importers = []
+    packages = set()
     for name in names:
         if name.startswith(("reef/plugins/", "reef/assembly/")):
             continue
+        packages.add(".".join(Path(name).parent.parts))
         source = (REPO_ROOT / name).read_text(encoding="utf-8")
         if imports_public_catalog(source, ".".join(Path(name).parent.parts)):
             importers.append(name)
     assert importers == []
 
+    for package in packages:
+        assert imports_public_catalog("from reef.plugins.training_backend import TrainingBackend", package)
+        assert imports_public_catalog("import reef.assembly as assembly", package)
+        assert not imports_public_catalog("from reef.core.plugins import PluginSettings", package)
+
 
 # Fixes: 8ecb2539e
-@pytest.mark.unit
+@pytest.mark.property
 @settings(max_examples=4, deadline=None)
 @given(
     st.permutations(
@@ -143,12 +187,18 @@ def test_reef_imports_no_plugin_kind_and_not_the_assembly_list() -> None:
     )
 )
 @example(["reef.storage.data.training_job", "reef.protocol.training.job_data", "reef.storage.data.job_data"])
-def test_the_kinds_that_a_training_image_imports_need_no_sqlalchemy(modules) -> None:
+def test_worker_import_orders_expose_the_same_headers_and_task_image_variable_without_sqlalchemy(modules) -> None:
     # A training image installs Reef without its dependencies and holds no SQLAlchemy. It writes a training backend,
     # runs agents in sandboxes, and reads the formats of a job, so these kinds must import there.
     code = (
         "import sys; sys.modules['sqlalchemy'] = None; from reef.plugins import "
-        f"harbor_task, harness, inference_runtime, sandbox, training_backend; import {', '.join(modules)}"
+        f"harbor_task, harness, inference_runtime, sandbox, training_backend; import {', '.join(modules)}; "
+        "from reef.protocol import headers; "
+        "assert set(headers.__all__) <= set(inference_runtime.__all__); "
+        "assert all(getattr(headers,k) is getattr(inference_runtime,k) for k in headers.__all__); "
+        "assert 'TASK_IMAGES_VARIABLE' in training_backend.__all__; "
+        "assert training_backend.TASK_IMAGES_VARIABLE == 'REEF_TASK_IMAGES'; "
+        "assert sys.modules['sqlalchemy'] is None"
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
@@ -166,7 +216,7 @@ def _reef_classes(annotation: object, found: set[type]) -> None:
 def _classes_named_by(cls: type) -> set[type]:
     """The Reef classes that *cls* inherits from or names in an annotation of its body or of a method."""
     found = {base for base in cls.__mro__[1:] if base.__module__.startswith("reef.")}
-    members: list[object] = [cls]
+    members: list[type | Callable[..., object]] = [cls]
     for member in vars(cls).values():
         if isinstance(member, staticmethod | classmethod):
             member = member.__func__
@@ -198,7 +248,7 @@ def _module_imports(module_name: str) -> dict[str, str]:
     }
 
 
-def _classes_in_annotation_text(member: object) -> set[type]:
+def _classes_in_annotation_text(member: type | Callable[..., object]) -> set[type]:
     """The Reef classes that the annotations of ``member`` name, read from their text."""
     found: set[type] = set()
     module_name = getattr(member, "__module__", None)
@@ -217,12 +267,7 @@ def _classes_in_annotation_text(member: object) -> set[type]:
     return found
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("path", [*KINDS, ASSEMBLY], ids=module_name)
-def test_a_plugin_imports_from_its_kind_each_class_that_a_listed_base_class_names(path: Path) -> None:
-    # A plugin subclasses the abstract classes of its kind. It imports each class that their methods take or return,
-    # and each class that those name in turn, from the same kind or from the protocol.
-    module = importlib.import_module(module_name(path))
+def assert_all_types_exported(module) -> None:
     listed = {id(getattr(module, name)) for name in module.__all__}
     for info in pkgutil.walk_packages(reef.protocol.__path__, "reef.protocol."):
         listed.update(id(value) for value in vars(importlib.import_module(info.name)).values())
@@ -245,15 +290,16 @@ def test_a_plugin_imports_from_its_kind_each_class_that_a_listed_base_class_name
     assert sorted(missing) == []
 
 
-@pytest.mark.unit
-def test_the_guide_gives_the_from_config_of_each_base_class() -> None:
+@pytest.mark.integration
+def test_each_documented_factory_accepts_the_parameters_shown_in_the_guide() -> None:
     guide = (REPO_ROOT / "docs" / "developer-guide" / "production-interfaces.rst").read_text(encoding="utf-8")
     table = guide.split("* - Signature\n", 1)[1].split("\n\n", 1)[0]
     documented: dict[str, str] = {}
     for row in table.split("   * - ")[1:]:
-        signature, bases = row.split("\n     - ")[:2]
+        text, bases = row.split("\n     - ")[:2]
         for base in re.findall(r"``(\w+)``", bases):
-            documented[base] = signature.strip("`")
+            assert base not in documented
+            documented[base] = text.strip("`")
 
     abstract = [
         value
@@ -269,16 +315,12 @@ def test_the_guide_gives_the_from_config_of_each_base_class() -> None:
             parameter.replace(annotation=inspect.Parameter.empty)
             for parameter in inspect.signature(base.from_config).parameters.values()
         ]
+        signature = inspect.signature(base.from_config)
+        keywords = {k: object() for k in signature.parameters}
+        assert set(signature.bind(**keywords).arguments) == set(keywords)
+        for key, parameter in signature.parameters.items():
+            if parameter.kind != inspect.Parameter.VAR_KEYWORD and parameter.default is inspect.Parameter.empty:
+                with pytest.raises(TypeError):
+                    signature.bind(**{k: v for k, v in keywords.items() if k != key})
         declared[base.__name__] = f"from_config{inspect.Signature(parameters)}"
     assert documented == declared
-
-
-@pytest.mark.unit
-def test_plugin_kinds_export_every_wire_header_and_the_task_images_variable() -> None:
-    from reef.plugins import inference_runtime, training_backend
-    from reef.protocol import headers
-
-    assert set(headers.__all__) <= set(inference_runtime.__all__)
-    # A task image of a deployment reads the variable by this name.
-    assert "TASK_IMAGES_VARIABLE" in training_backend.__all__
-    assert training_backend.TASK_IMAGES_VARIABLE == "REEF_TASK_IMAGES"
