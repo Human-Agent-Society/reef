@@ -354,6 +354,14 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
         names.difference_update(f"@outer:{key}" for key in previous)
         names.update(f"@outer:{key}" for key in outer)
         for key in previous ^ outer:
+            if key.startswith("@module:"):
+                binding = key.removeprefix("@module:")
+                if f"@global:{binding.partition('.')[0]}" in names:
+                    if key in outer:
+                        names.add(binding)
+                    else:
+                        names.discard(binding)
+                continue
             name = key.partition("@")[0].partition(".")[0]
             if key in outer:
                 if f"@fallback:{name}" in names:
@@ -367,6 +375,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
             bind(outer, name, module=True)
             publish_outer(names, outer)
             return
+        if not module and f"@global:{name}" in names:
+            names.difference_update((f"@outer:@module:{name}", f"@outer:@module:{name}.suppress"))
         if class_globals and not module:
             names.difference_update((f"@fallback:{name}", f"@local:{name}", f"@local:{name}.suppress"))
         names.difference_update((name, f"{name}.suppress"))
@@ -384,6 +394,8 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
         bind(names, name, module=depth == 0)
         if binding is None:
             return
+        if depth and f"@global:{name}" in names:
+            record_alias(names, f"@outer:@module:{binding}", depth)
         record_alias(names, binding, depth)
 
     def record_alias(names: set[str], binding: str, depth: int) -> None:
@@ -618,6 +630,7 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 # Keep the lexical environment for methods and the function continuation.
                 shadowed = declared & function_locals
                 for name in shadowed:
+                    body.add(f"@global:{name}")
                     for key in (name, f"{name}.suppress"):
                         body.discard(key)
                         if f"@module:{key}" in outer:
@@ -626,11 +639,6 @@ def broad_suppressions(scope: ast.AST, inherited: set[str]) -> Iterator[ast.Call
                 class_globals.append(declared - shadowed)
                 yield from scan(node.body, body, None)
                 updated = enclosing(body)
-                for name in shadowed:
-                    for key in (name, f"{name}.suppress"):
-                        updated.discard(f"@module:{key}")
-                        if key in body:
-                            updated.add(f"@module:{key}")
                 class_globals.pop()
                 publish_outer(names, updated)
                 bind(names, node.name)

@@ -1144,3 +1144,28 @@ ignore(Exception)
 """
     findings = policy.inspect_source(source, "reef/example.py")
     assert [f.line for f in findings if f.rule == "broad-except"] == ([10] if declare else [])
+
+
+@pytest.mark.unit
+@given(local=st.booleans(), outer=st.booleans(), inner=st.booleans(), module=st.booleans())
+def test_nested_classes_share_live_module_writes(policy, local, outer, inner, module):
+    alias = "import contextlib as ignore" if module else "from contextlib import suppress as ignore"
+    reset = "ignore = print"
+    call = "ignore.suppress(Exception)" if module else "ignore(Exception)"
+    source = f"""ignore = print
+def run():
+    {alias if local else reset}
+    class Outer:
+        global ignore
+        {alias if outer else reset}
+        class Inner:
+            global ignore
+            {call}
+            {alias if inner else reset}
+        {call}
+    {call}
+run()
+"""
+    findings = policy.inspect_source(source, "reef/example.py")
+    expected = [line for line, active in [(9, outer), (11, inner), (12, local)] if active]
+    assert [f.line for f in findings if f.rule == "broad-except"] == expected
