@@ -1,26 +1,34 @@
 """The public managed configuration reaches orchestration and its Reef server."""
 
+import asyncio
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import textwrap
-from collections.abc import Sequence
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import NoReturn
+from unittest.mock import Mock
 
 import pytest
 import yaml
+from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.config.settings import ServiceSettings
+from reef.control.api.app import create_app
 from reef.deploy import orchestrator
+from reef.deploy.process import ProcessWorker
 from reef.deploy.server.services import SERVICE_APPS, build_service_app
 from reef.deploy.stack import _Stack
+from reef.routing.lifecycle_app import REQUEST_ACCEPTANCE
 from reef.routing.managed.containers import ContainerRuntime
 from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
-
-pytestmark = pytest.mark.unit
+from tests.routing.routing_fakes import routing_dispatcher
 
 #: A managed owner run in its own process: the real ``_run_orchestrator`` and ``_Stack`` signal handling,
 #: run loop and shutdown, with a fake routing controller and no service start, so nothing touches Docker.
@@ -35,9 +43,9 @@ MANAGED_OWNER_PROGRAM = textwrap.dedent(
     from reef.deploy import orchestrator
     from reef.deploy.stack import _Stack
 
-    phases, config, previous_handler = sys.argv[1].split(","), sys.argv[2], sys.argv[3]
+
+    config = sys.argv[1]
     root = Path(config).parent
-    events, reloads, previous_calls, ticks = [], [], [], []
 
     def reach(name):
         events.append(name)
@@ -87,23 +95,19 @@ MANAGED_OWNER_PROGRAM = textwrap.dedent(
             reach("shutdown")
             super().shutdown(grace=0)
 
-    handler = previous if previous_handler == "custom" else signal.SIG_DFL
-    signal.signal(signal.SIGHUP, handler)
     orchestrator.RoutingDeploymentController = Controller
     orchestrator._Stack = Stack
-    code = orchestrator._run_orchestrator(config)
-    restored = signal.getsignal(signal.SIGHUP) == handler
-    if previous_handler == "custom":
-        signal.raise_signal(signal.SIGHUP)
-    print(json.dumps({
-        "code": code,
-        "events": events,
-        "reloads": reloads,
-        "ticks": len(ticks),
-        "restored": restored,
-        "previous_calls": previous_calls,
-        "orchestrator": orchestrator.__file__,
-    }))
+
+    launches=[]
+    for phases, handler in ((sys.argv[2].split(","), signal.SIG_DFL), (["release"], previous)):
+        events, reloads, previous_calls, ticks = [], [], [], []
+        signal.signal(signal.SIGHUP, handler)
+        code = orchestrator._run_orchestrator(config)
+        restored = signal.getsignal(signal.SIGHUP) == handler
+        if handler is previous:
+            signal.raise_signal(signal.SIGHUP)
+        launches.append([code, events, reloads, len(ticks), restored, previous_calls])
+    print(json.dumps({"launches":launches,"orchestrator":orchestrator.__file__}))
     """
 )
 
@@ -127,7 +131,11 @@ def write_managed_config(tmp_path: Path) -> Path:
     return path
 
 
-def run_managed_owner(tmp_path: Path, phases: list[str], previous_handler: str) -> dict[str, object]:
+LIFECYCLE_EVENTS = ["prepare", "start", "steady", "stopping", "shutdown", "cleanup", "release"]
+
+
+@pytest.mark.integration
+def test_managed_restart_restores_handlers_and_ties_reloads_to_each_launch(tmp_path: Path) -> None:
     # The child imports the same Reef as this test: this checkout or the installed wheel.
     environment = {**os.environ, "PYTHONPATH": str(Path(orchestrator.__file__).resolve().parents[2])}
     result = subprocess.run(
@@ -135,9 +143,8 @@ def run_managed_owner(tmp_path: Path, phases: list[str], previous_handler: str) 
             sys.executable,
             "-c",
             MANAGED_OWNER_PROGRAM,
-            ",".join(phases),
             str(write_managed_config(tmp_path)),
-            previous_handler,
+            ",".join(LIFECYCLE_EVENTS),
         ],
         cwd=tmp_path,
         env=environment,
@@ -149,37 +156,16 @@ def run_managed_owner(tmp_path: Path, phases: list[str], previous_handler: str) 
     assert result.returncode == 0, f"owner exited with {result.returncode}: {result.stderr[-2000:]}"
     owner = json.loads(result.stdout.splitlines()[-1])
     assert Path(owner["orchestrator"]).resolve() == Path(orchestrator.__file__).resolve()
-    return owner
+
+    # A stop prevents any further tick. Only a hangup outside the second launch reaches the caller.
+    assert owner["launches"] == [
+        [0, LIFECYCLE_EVENTS, LIFECYCLE_EVENTS, 2, True, []],
+        [0, LIFECYCLE_EVENTS, ["release"], 2, True, [signal.SIGHUP]],
+    ]
 
 
-LIFECYCLE_EVENTS = ["prepare", "start", "steady", "stopping", "shutdown", "cleanup", "release"]
-
-
-@pytest.mark.parametrize(
-    ("phases", "previous_handler", "previous_calls"),
-    [
-        pytest.param(LIFECYCLE_EVENTS, "default", [], id="every-phase"),
-        # The first and only SIGHUP arrives in the last phase, so no earlier signal can hide its loss.
-        pytest.param(["release"], "custom", [signal.SIGHUP], id="release-custom-handler"),
-    ],
-)
-def test_sighup_anywhere_in_a_managed_lifecycle_only_records_a_reload(
-    tmp_path: Path, phases: list[str], previous_handler: str, previous_calls: list[signal.Signals]
-) -> None:
-    owner = run_managed_owner(tmp_path, phases, previous_handler)
-    # The owner survives and completes every cleanup step; each signal became one reload request.
-    assert owner["code"] == 0
-    assert owner["events"] == LIFECYCLE_EVENTS
-    assert owner["reloads"] == phases
-    # A stop takes precedence: the run loop never ticks the controller again, so no reload can start.
-    assert owner["ticks"] == 2
-    # After the last cleanup the handler that was installed before reef serve is back.
-    assert owner["restored"] is True
-    # Only the SIGHUP sent after reef serve returned reached the earlier handler.
-    assert owner["previous_calls"] == previous_calls
-
-
-def test_an_ordinary_deployment_stops_on_sighup_and_makes_no_routing_controller(
+@pytest.mark.integration
+def test_ordinary_server_excludes_private_control_and_stops_on_hangup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def forbidden(*args: object, **kwargs: object) -> NoReturn:
@@ -197,14 +183,32 @@ def test_an_ordinary_deployment_stops_on_sighup_and_makes_no_routing_controller(
     monkeypatch.setattr(orchestrator.signal, "signal", install)
 
     class Stack(_Stack):
-        """The real stack with no services: it starts and runs nothing, so only its signal setup is observed."""
-
         def start(self) -> None:
-            pass
+            dispatcher = routing_dispatcher(tmp_path)
+
+            async def run() -> None:
+                app = create_app(dispatcher, tokens=self.config["reef"]["tokens"][0])
+                assert REQUEST_ACCEPTANCE not in app
+                async with TestClient(TestServer(app)) as client:
+                    for method in (client.get, client.post):
+                        response = await method("/reef/lifecycle", headers={"Authorization": "Bearer test-service"})
+                        assert response.status == 404
+                    response = await client.get("/healthz")
+                    assert response.status == 200
+
+            try:
+                asyncio.run(run())
+            finally:
+                dispatcher.close()
 
         def run_until_stopped(self) -> None:
-            pass
+            assert not self.stop_requested
+            handler = next(handler for signum, handler in installed if signum == signal.SIGHUP)
+            handler(signal.SIGHUP, None)
+            assert self.stop_requested and not self.force_stop_requested
+            super().run_until_stopped()
 
+    monkeypatch.setattr(os, "isatty", lambda fd: False)
     monkeypatch.setattr(orchestrator, "_Stack", Stack)
     path = tmp_path / "reef.yaml"
     path.write_text(
@@ -219,213 +223,148 @@ def test_an_ordinary_deployment_stops_on_sighup_and_makes_no_routing_controller(
     signums = [signum for signum, _ in installed]
     assert signal.SIGTERM in signums and signal.SIGINT in signums
     # No reload handler: one hangup handler stops the stack, then the handler from before reef serve comes back.
-    stop, restored = (handler for signum, handler in installed if signum == signal.SIGHUP)
-    assert stop.__name__ == "stop_on_hangup" and restored == ("before reef serve", signal.SIGHUP)
+
+    stop, ignored, restored = (handler for signum, handler in installed if signum == signal.SIGHUP)
+    assert stop.__name__ == "stop_on_hangup" and ignored == signal.SIG_IGN
+    assert restored == ("before reef serve", signal.SIGHUP)
 
 
-@pytest.mark.parametrize("service", ["control", "inference"])
-def test_managed_routing_refuses_one_service_on_its_own(
-    tmp_path: Path, service: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = write_managed_config(tmp_path)
+@pytest.mark.property
+@settings(max_examples=5, deadline=None)
+@given(service=st.sampled_from(["control", "inference"]), mode=st.integers(0, 0o77), port=st.integers(1, 65535))
+@example(service="control", mode=0o44, port=8899)
+@example(service="inference", mode=0o44, port=8899)
+def test_only_repaired_whole_deployments_can_rewrite_a_private_runtime(service: str, mode: int, port: int) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(directory)
+        events = []
+        path = write_managed_config(tmp_path)
+        config = yaml.safe_load(path.read_text())
 
-    def refuse_start(*args, **kwargs) -> NoReturn:
-        pytest.fail("a managed deployment started one service on its own")
+        def refuse_start(*args: object, **kwargs: object) -> NoReturn:
+            pytest.fail("invalid deployment reached process startup")
 
-    monkeypatch.setattr(SERVICE_APPS[service], "build", refuse_start)
-    settings = ServiceSettings(routing_manifest=str(tmp_path / "manifest.yaml"))
-    with pytest.raises(ValueError, match="requires reef serve without --service"):
-        build_service_app(service, settings)
-    with pytest.raises(orchestrator.DeployConfigError, match="requires reef serve without --service"):
-        orchestrator.run_one_service(str(path), None, service)
+        with monkeypatch.context() as blocked:
+            blocked.setattr(orchestrator, "RoutingDeploymentController", refuse_start)
+            blocked.setattr(orchestrator, "_Stack", refuse_start)
+            for invalid, message in (
+                ({"gateway_port": port}, "unknown config fields: gateway_port"),
+                ({"restart_policy": "always"}, "restart-policy must be fail_stop or bounded"),
+            ):
+                config["reef"]["routing_deployment"] = {"deployment_id": "test-managed", **invalid}
+                path.write_text(yaml.safe_dump(config))
+                with pytest.raises(orchestrator.DeployConfigError, match=message):
+                    orchestrator._run_orchestrator(str(path))
+            write_managed_config(tmp_path)
+            blocked.setattr(SERVICE_APPS[service], "build", refuse_start)
+            settings = ServiceSettings(routing_manifest=str(tmp_path / "manifest.yaml"))
+            with pytest.raises(ValueError, match="requires reef serve without --service"):
+                build_service_app(service, settings)
+            with pytest.raises(orchestrator.DeployConfigError, match="requires reef serve without --service"):
+                orchestrator.run_one_service(str(path), None, service)
 
+        class Controller:
+            """Track orchestration without starting Docker."""
 
-def test_managed_object_config_prepares_controller_and_private_child(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    observed = {}
+            def __init__(
+                self, policy: RoutingDeploymentSettings, service: RoutedServiceSettings, runtime: ContainerRuntime
+            ) -> None:
+                assert policy.deployment_id == "test-managed"
+                self.directory = tmp_path / "generation"
+                self.closed = self.stop_requested = self.failed = False
 
-    class Controller:
-        """Stands in for the routing controller: records what the orchestrator passes and calls, nothing else."""
+            def prepare(self) -> None:
+                events.append("prepare")
+                if interrupted:
+                    raise InterruptedError("stopped before child creation")
 
-        def __init__(
-            self, policy: RoutingDeploymentSettings, service: RoutedServiceSettings, runtime: ContainerRuntime
-        ) -> None:
-            observed["deployment_id"] = policy.deployment_id
-            self.directory = tmp_path / "generation"
-            self.stop_requested = False
-            self.closed = False
+            def request_stop(self, *, force: bool = False) -> None:
+                self.stop_requested = True
 
-        def prepare(self) -> None:
-            observed["prepared"] = True
+            def shutdown(self) -> None:
+                self.closed = True
+                events.append("closed")
 
-        def shutdown(self) -> None:
-            self.closed = True
-            observed["closed"] = True
+            def release_control_directory(self) -> None:
+                assert self.closed
+                events.append("release")
 
-        def release_control_directory(self) -> None:
-            # Only after the stack, and so the REEF child, has stopped.
-            observed["control_released_after_close"] = self.closed
+        class Stack(_Stack):
+            def start(self) -> None:
+                assert (
+                    Path(self.processes[0]["env"]["REEF_ROUTING_CONTROL_FILE"]) == tmp_path / "generation/control.json"
+                )
+                self.run_dir.chmod(0o755)
+                runtime = self.run_dir / "runtime.yaml"
+                runtime.write_text("old config")
+                runtime.chmod(0o600 | mode)
+                worker = ProcessWorker(self.config, self.processes, self.run_dir, 10, self.config_path)
+                worker.prepare(self.config)
+                resolved = yaml.safe_load(runtime.read_text())["reef"]
+                assert resolved["tokens"] == ["test-gateway"]
+                assert Path(resolved["routing_manifest"]) == tmp_path / "generation/manifest.yaml"
+                assert stat.S_IMODE(self.run_dir.stat().st_mode) == 0o700
+                assert stat.S_IMODE(runtime.stat().st_mode) == 0o600
+                events.append("prepared child")
 
-    class Stack:
-        """Stands in for the stack: records the managed configuration and control file it receives."""
+            def run_until_stopped(self) -> None:
+                pass
 
-        def __init__(
-            self,
-            config: dict[str, dict[str, object]],
-            services: Sequence[dict[str, object]],
-            run_dir: Path,
-            timeout: int,
-            path: str | Path,
-            *,
-            source_root: Path | None,
-            routing_controller: Controller,
-        ) -> None:
-            observed["manifest"] = config["reef"]["routing_manifest"]
-            observed["control_file"] = services[0]["env"]["REEF_ROUTING_CONTROL_FILE"]
-            observed["controller"] = routing_controller
-            self.exit_code = 0
-
-        def start(self) -> None:
-            observed["started"] = True
-
-        def block(self) -> None:
-            pass
-
-        def shutdown(self) -> None:
-            pass
-
-    monkeypatch.setattr(orchestrator, "RoutingDeploymentController", Controller)
-    monkeypatch.setattr(orchestrator, "_Stack", Stack)
-    path = tmp_path / "reef.yaml"
-    path.write_text(
-        yaml.safe_dump(
-            {
-                "reef": {
-                    "host": "127.0.0.1",
-                    "tokens": ["test-gateway"],
-                    "run_dir": str(tmp_path / "stack"),
-                    "routing_manifest": str(tmp_path / "manifest.yaml"),
-                    # A routing manifest is enough: routing is always managed by reef serve.
-                    "routing_deployment": {"deployment_id": "test-managed"},
-                },
-                "inference": {"upstream_url": "http://127.0.0.1:8101"},
-            }
-        )
-    )
-    assert orchestrator._run_orchestrator(str(path)) == 0
-    assert observed["deployment_id"] == "test-managed"
-    assert observed["prepared"] is True
-    assert observed["started"] is True
-    assert observed["closed"] is True
-    assert Path(observed["manifest"]) == tmp_path / "generation" / "manifest.yaml"
-    assert Path(observed["control_file"]) == tmp_path / "generation" / "control.json"
-    assert observed["control_released_after_close"] is True
+        monkeypatch.setattr(orchestrator, "RoutingDeploymentController", Controller)
+        monkeypatch.setattr(orchestrator, "_Stack", Stack)
+        interrupted = True
+        with pytest.raises(InterruptedError, match="before child creation"):
+            orchestrator._run_orchestrator(str(path))
+        assert events == ["prepare", "closed", "release"]
+        events.clear()
+        interrupted = False
+        assert orchestrator._run_orchestrator(str(path)) == 0
+        assert events == ["prepare", "prepared child", "closed", "release"]
 
 
-@pytest.mark.parametrize(
-    ("invalid", "message"),
-    [
-        ({"gateway_port": 8899}, "unknown config fields: gateway_port"),
-        ({"restart_policy": "always"}, "restart-policy must be fail_stop or bounded"),
-    ],
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(
+    dependencies=st.lists(st.sampled_from(["store", "router", "inference", "trainer"]), unique=True),
+    unexpected_exit=st.booleans(),
 )
-def test_invalid_routing_settings_stop_before_any_process_starts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: dict[str, str | int], message: str
+@example(dependencies=["store"], unexpected_exit=False)
+@example(dependencies=["store"], unexpected_exit=True)
+def test_broken_routing_shutdown_still_drains_every_worker_in_reverse_order_once(
+    dependencies: list[str], unexpected_exit: bool
 ) -> None:
-    def forbidden(*args: object, **kwargs: object) -> NoReturn:
-        pytest.fail("an invalid routing configuration reached the controller or stack")
+    actions: list[tuple[str, str]] = []
+    controller = Mock()
+    controller.shutdown.side_effect = ValueError("malformed dependency reply")
 
-    monkeypatch.setattr(orchestrator, "RoutingDeploymentController", forbidden)
-    monkeypatch.setattr(orchestrator, "_Stack", forbidden)
-    path = tmp_path / "reef.yaml"
-    path.write_text(
-        yaml.safe_dump(
-            {
-                "reef": {
-                    "host": "127.0.0.1",
-                    "tokens": ["test-gateway"],
-                    "routing_manifest": str(tmp_path / "manifest.yaml"),
-                    "routing_deployment": {"deployment_id": "test-managed", **invalid},
-                },
-            }
-        )
-    )
-    with pytest.raises(orchestrator.DeployConfigError, match=message):
-        orchestrator._run_orchestrator(str(path))
-
-
-def test_managed_child_existing_runtime_config_becomes_private(tmp_path: Path) -> None:
-    import stat
-
-    from reef.deploy.process import ProcessWorker
-
-    directory = tmp_path / "worker"
-    directory.mkdir(mode=0o755)
-    path = directory / "runtime.yaml"
-    path.write_text("old config")
-    path.chmod(0o644)
-    worker = ProcessWorker(
-        {},
-        [
-            {
-                "name": "reef",
-                "command": ["unused"],
-                "env": {"REEF_ROUTING_CONTROL_FILE": str(tmp_path / "control.json")},
-            }
-        ],
-        directory,
-        10,
-        path,
-    )
-    worker.prepare({"reef": {"tokens": ["test-private-token"]}})
-    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-
-
-@pytest.mark.parametrize("unexpected_exit", [False, True])
-def test_cleanup_failure_still_stops_every_executor_after_normal_or_watchdog_stop(
-    tmp_path: Path, unexpected_exit: bool
-) -> None:
-    actions = []
-
-    class Controller:
-        """A routing controller whose shutdown always fails with an unexpected error."""
-
-        def request_stop(self, *, force: bool = False) -> None:
-            actions.append("routing-stop")
-
-        def shutdown(self) -> NoReturn:
-            raise ValueError("malformed dependency reply")
-
-    class Executor:
-        """A native executor whose RPCs succeed with empty results; it logs each method it is asked to run."""
-
-        def __init__(self, name: str):
-            self.name = name
-
-        def rpc(self, worker: int, method: str, **kwargs: object):
+    def executor(name: str) -> Mock:
+        def rpc(worker: int, method: str, **kwargs: object):
             if method == "status":
-                return {self.name: 1 if self.name == "reef" else None}
-            actions.append((self.name, method))
+                return {name: 1 if name == "reef" else None}
             if method == "read_log":
                 return "", 0
+            actions.append((name, method))
             return False
 
-        def shutdown(self) -> None:
-            actions.append((self.name, "executor-shutdown"))
+        worker = Mock()
+        worker.rpc.side_effect = rpc
+        worker.shutdown.side_effect = lambda: actions.append((name, "executor-shutdown"))
+        return worker
 
-    stack = _Stack({}, [], tmp_path, 1, tmp_path / "config", routing_controller=Controller())
-    for name in ("store", "reef"):
-        stack._executors[name] = Executor(name)
-    if unexpected_exit:
-        stack._watchdog()
-        assert actions.count("routing-stop") == 1 and stack.exit_code == 1
-    stack.shutdown(grace=0)
-    stack.shutdown(grace=0)
-    for method in ("request_stop", "shutdown", "executor-shutdown"):
-        assert [action for action in actions if isinstance(action, tuple) and action[1] == method] == [
-            ("reef", method),
-            ("store", method),
+    with TemporaryDirectory() as directory:
+        stack = _Stack({}, [], Path(directory), 1, Path(directory) / "config", routing_controller=controller)
+        workers = [*dependencies, "reef"]
+        for name in workers:
+            stack._executors[name] = executor(name)
+        if unexpected_exit:
+            stack._watchdog()
+            controller.request_stop.assert_called_once()
+            assert stack.exit_code == 1
+        stack.shutdown(grace=0)
+        stack.shutdown(grace=0)
+        controller.shutdown.assert_called_once()
+        reverse = workers[::-1]
+        assert actions == [(name, "request_stop") for name in reverse] + [
+            (name, operation) for name in reverse for operation in ("shutdown", "executor-shutdown")
         ]
-    assert stack.exit_code == 1
+        assert stack.exit_code == 1

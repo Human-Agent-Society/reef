@@ -14,14 +14,19 @@ import contextlib
 import importlib.util
 import json
 import os
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType
+from typing import Any
 
 import pytest
+import yaml
 from aiohttp import ClientResponse, web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from multidict import CIMultiDict
 
 from reef.config.settings import ServiceSettings
@@ -157,7 +162,7 @@ class RoutedService:
     adapter: RoutingAdapter
     dispatcher: Dispatcher
 
-    def records(self, scenario: str = "coding") -> list[Mapping[str, object]]:
+    def records(self, scenario: str = "coding") -> list[Mapping[str, Any]]:
         loaded = self.dispatcher.lifecycle.registry.get_loaded(scenario)
         return [] if loaded is None else [record.payload for record in loaded.records.replay(scenario)]
 
@@ -181,7 +186,8 @@ async def routed_service(
     reply_changes: Mapping[str, object] | None = None,
     domain: bool = False,
     default: str = "student",
-    provider_chat: web.Handler | None = None,
+    unpublished: bool = False,
+    provider_chat: Callable[[web.Request], Awaitable[web.StreamResponse]] | None = None,
 ) -> AsyncIterator[RoutedService]:
     """Start a provider, a fake router and a routed Reef; ``managed`` adds the private lifecycle control."""
     provider = Provider()
@@ -192,18 +198,22 @@ async def routed_service(
     async with TestServer(provider_app) as provider_server:
         url = str(provider_server.make_url("")).rstrip("/")
         path = write_manifest(tmp_path / "routing.json", url, keyword=keyword, domain=domain, default=default)
-        adapter = RoutingAdapter.from_manifest(path, router_config_hash=ROUTER_HASH, environ={})
+        adapter = RoutingAdapter.from_manifest(
+            path, router_config_hash=None if unpublished else ROUTER_HASH, environ={}
+        )
         dispatcher = routing_dispatcher(tmp_path)
         lifecycle = None
         if managed:
-            lifecycle = LifecycleSettings(
-                "deployment",
-                "generation",
-                "control",
-                adapter.snapshot.version,
-                body_timeout_seconds=5,
-                selection_token=SELECTION_TOKEN,
-                router_config_hash=ROUTER_HASH,
+            lifecycle = LifecycleSettings.load(
+                control_file(
+                    tmp_path,
+                    deployment_id="deployment",
+                    generation="generation",
+                    snapshot_version=adapter.snapshot.version,
+                    selection_token=SELECTION_TOKEN,
+                    body_timeout_seconds=5,
+                    **({} if unpublished else {"router_config_hash": ROUTER_HASH}),
+                )
             )
         try:
             async with running_router(adapter.snapshot, timeout_seconds=timeout_seconds) as router:
@@ -215,6 +225,7 @@ async def routed_service(
                     control = None
                     if managed:
                         control = await stack.enter_async_context(TestClient(TestServer(app[CONTROL_APPLICATION])))
+                    if control is not None and not unpublished:
                         # Opening previews every Scenario under the published runtime first.
                         opened = await control.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=command("open"))
                         assert opened.status == 200, await opened.text()
@@ -257,93 +268,93 @@ REQUEST: dict[str, object] = {
 }
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("model", "text", "target", "reason", "rule", "previews"),
-    [
-        ("auto", "please answer", "student", "default", "default", 1),
-        ("auto", "reef_teacher_required", "teacher", "rule", "teacher_requested", 1),
-        ("teacher", "reef_teacher_required", "teacher", "explicit_pin", None, 0),
-    ],
+def receipt_of(text: str, headers: Mapping[str, str], stream: bool) -> str:
+    if not stream:
+        return headers["x-reef-agent-record-id"]
+    assert "x-reef-agent-record-id" not in headers and "x-reef-artifact-id" not in headers
+    assert text.endswith("data: [DONE]\n\n")
+    [receipt] = [
+        json.loads(line.removeprefix("data: "))["reef"]["agent_record_id"]
+        for line in text.splitlines()
+        if line.startswith("data: {") and '"reef"' in line
+    ]
+    return receipt
+
+
+@pytest.mark.property
+@settings(max_examples=3, deadline=None)
+@given(
+    actions=st.lists(
+        st.tuples(st.sampled_from(["auto", "teacher", "student"]), st.booleans(), st.booleans()),
+        min_size=1,
+        max_size=5,
+    )
 )
-def test_auto_previews_once_and_a_pin_never_asks_the_router(
-    tmp_path: Path, model: str, text: str, target: str, reason: str, rule: str | None, previews: int
+@example(actions=[("auto", False, False), ("auto", True, False), ("teacher", True, False), ("auto", True, True)])
+def test_automatic_and_pinned_chat_histories_bind_every_preview_provider_call_and_receipt(
+    actions: list[tuple[str, bool, bool]],
 ) -> None:
-    async def run() -> None:
+    async def run(tmp_path: Path) -> None:
         async with routed_service(tmp_path) as service:
-            body = json.loads(json.dumps({**REQUEST, "model": model}))
-            body["messages"][-1]["content"] = text
-            status, response_text, headers = await service.chat(body)
-            assert status == 200, response_text
-            # The provider gets the client's body unchanged except for its own model name.
-            assert service.provider.received == [{**body, "model": PROVIDER_MODELS[target]}]
-            assert len(service.router.selections) == previews
-            if previews:
-                [(router_headers, sent)] = service.router.selections
-                assert router_headers["Authorization"] == f"Bearer {SELECTION_TOKEN}"
-                assert router_headers[EXPECTED_HASH_HEADER] == ROUTER_HASH
-                assert sent == {"model": "reef-entrypoint/coding", "messages": body["messages"]}
-                assert SERVICE_TOKEN not in json.dumps(router_headers)
-            [record] = service.records()
-            assert record["model"] == PROVIDER_MODELS[target]
-            assert record["metadata"]["caller"] == "kept"
-            routing = record["metadata"]["routing"]
-            assert (routing["target_id"], routing["reason"], routing["rule_name"]) == (target, reason, rule)
-            assert routing["original_selector"] == model
-            assert routing["snapshot_version"] == service.adapter.snapshot.version
-            assert routing["router_config_hash"] == (ROUTER_HASH if previews else None)
-            report = await service.client.post(
-                "/reef/report",
-                headers=routing_headers(),
-                json={"score": 1, "references": [headers["x-reef-agent-record-id"]]},
-            )
-            assert report.status == 200, await report.text()
+            expected = []
+            previews = 0
+            receipts = []
+            for model, match, stream in actions:
+                text = "reef_teacher_required" if match else "please answer"
+                body = json.loads(json.dumps({**REQUEST, "model": model}))
+                body["messages"][-1]["content"] = text
+                if stream:
+                    body.update(stream=True, messages=user_message(text))
+                status, response, headers = await service.chat(body)
+                assert status == 200, response
+                if model == "auto":
+                    target, reason, rule = (
+                        ("teacher", "rule", "teacher_requested") if match else ("student", "default", "default")
+                    )
+                    previews += 1
+                    router_headers, sent = service.router.selections[-1]
+                    assert router_headers["Authorization"] == f"Bearer {SELECTION_TOKEN}"
+                    assert router_headers[EXPECTED_HASH_HEADER] == ROUTER_HASH
+                    assert sent == {"model": "reef-entrypoint/coding", "messages": body["messages"]}
+                    assert SERVICE_TOKEN not in json.dumps(router_headers)
+                else:
+                    target, reason, rule = model, "explicit_pin", None
+                assert len(service.router.selections) == previews
+                expected.append({**body, "model": PROVIDER_MODELS[target]})
+                assert service.provider.received == expected
+                receipt = receipt_of(response, headers, stream)
+                assert receipt not in receipts
+                receipts.append(receipt)
+                loaded = service.dispatcher.lifecycle.registry.get_loaded("coding")
+                assert loaded is not None
+                stored = list(loaded.records.replay("coding"))
+                assert [entry.agent_record_id for entry in stored] == receipts
+                record = stored[-1].payload
+                assert record["model"] == PROVIDER_MODELS[target]
+                assert record["metadata"]["caller"] == "kept"
+                routing = record["metadata"]["routing"]
+                assert (routing["target_id"], routing["reason"], routing["rule_name"]) == (target, reason, rule)
+                assert routing["original_selector"] == model
+                assert routing["snapshot_version"] == service.adapter.snapshot.version
+                assert routing["router_config_hash"] == (ROUTER_HASH if model == "auto" else None)
 
-    asyncio.run(run())
+            for stream in {stream for _, _, stream in actions}:
+                references = [
+                    receipt for receipt, action in zip(receipts, actions, strict=True) if action[2] == stream
+                ]
+                report = await service.client.post(
+                    "/reef/report",
+                    headers=routing_headers(),
+                    json={"score": int(not stream), "references": references},
+                )
+                assert report.status == 200, await report.text()
 
-
-@pytest.mark.unit
-def test_a_stream_shares_the_selection_and_its_receipt_links_feedback(tmp_path: Path) -> None:
-    async def run() -> None:
-        async with routed_service(tmp_path) as service:
-            body = {**REQUEST, "stream": True, "messages": user_message("reef_teacher_required")}
-            status, text, headers = await service.chat(body)
-            assert status == 200
-            for header in (
-                "x-reef-agent-record-id",
-                "x-reef-artifact-id",
-            ):
-                assert header not in headers
-            receipt = next(
-                json.loads(line.removeprefix("data: "))["reef"]["agent_record_id"]
-                for line in text.splitlines()
-                if line.startswith("data: {") and '"reef"' in line
-            )
-            assert text.endswith("data: [DONE]\n\n")
-            assert service.provider.received == [{**body, "model": "teacher-v2"}]
-            assert len(service.router.selections) == 1
-            [record] = service.records()
-            assert record["metadata"]["routing"]["router_config_hash"] == ROUTER_HASH
-            report = await service.client.post(
-                "/reef/report", headers=routing_headers(), json={"score": 0, "references": [receipt]}
-            )
-            assert report.status == 200, await report.text()
-
-    asyncio.run(run())
+    with TemporaryDirectory() as directory:
+        asyncio.run(run(Path(directory)))
 
 
-@pytest.mark.unit
-def test_domain_rule_selections_are_served_and_recorded_per_scenario_like_keyword_rules(tmp_path: Path) -> None:
-    def receipt_of(text: str, headers: Mapping[str, str], stream: bool) -> str:
-        if not stream:
-            return headers["x-reef-agent-record-id"]
-        assert text.endswith("data: [DONE]\n\n")
-        return next(
-            json.loads(line.removeprefix("data: "))["reef"]["agent_record_id"]
-            for line in text.splitlines()
-            if line.startswith("data: {") and '"reef"' in line
-        )
-
+@pytest.mark.integration
+def test_domain_feedback_is_scoped_to_the_originating_scenario_across_mixed_streams(tmp_path: Path) -> None:
     async def run() -> None:
         async with routed_service(tmp_path, managed=True, domain=True) as service:
             # (Scenario, prediction, text, stream) -> (target, reason, rule)
@@ -368,6 +379,12 @@ def test_domain_rule_selections_are_served_and_recorded_per_scenario_like_keywor
             pin = {"model": "teacher", "messages": user_message("solve")}
             pinned = await service.chat(pin, **{"x-reef-scenario": "math"})
             assert pinned[0] == 200 and len(service.router.selections) == previews
+
+            assert previews == len(cases)
+            assert len(set(receipts["coding"] + receipts["math"])) == len(cases)
+            assert [body["model"] for body in service.provider.received] == [
+                PROVIDER_MODELS[outcome[0]] for *_, outcome in cases
+            ] + ["teacher-v2"]
             for scenario in ("coding", "math"):
                 expected = [outcome for name, *_, outcome in cases if name == scenario]
                 routing = [record["metadata"]["routing"] for record in service.records(scenario)]
@@ -375,6 +392,13 @@ def test_domain_rule_selections_are_served_and_recorded_per_scenario_like_keywor
                 assert [(item["target_id"], item["reason"], item["rule_name"]) for item in selected] == expected
                 assert all(item["router_config_hash"] == ROUTER_HASH for item in selected)
                 assert all(item["policy_id"] == "static" for item in routing)
+
+                loaded = service.dispatcher.lifecycle.registry.get_loaded(scenario)
+                assert loaded is not None
+                persisted = [entry.agent_record_id for entry in loaded.records.replay(scenario)]
+                assert persisted == receipts[scenario] + (
+                    [pinned[2]["x-reef-agent-record-id"]] if scenario == "math" else []
+                )
                 report = await service.client.post(
                     "/reef/report",
                     headers={**routing_headers(), "x-reef-scenario": scenario},
@@ -387,6 +411,11 @@ def test_domain_rule_selections_are_served_and_recorded_per_scenario_like_keywor
                 json={"score": 1, "references": receipts["coding"][:1]},
             )
             assert foreign.status == 400
+
+            reverse = await service.client.post(
+                "/reef/report", headers=routing_headers(), json={"score": 0, "references": receipts["math"]}
+            )
+            assert reverse.status == 400
 
     asyncio.run(run())
 
@@ -410,9 +439,9 @@ def test_routed_rollout_calls_are_refused_before_selection(tmp_path: Path, manag
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_forged_conflicting_or_cross_scenario_requests_never_reach_a_model(tmp_path: Path) -> None:
-    refused_requests = [
+@pytest.mark.integration
+def test_rejected_public_routes_and_invalid_chats_remain_side_effect_free_through_owner_loss(tmp_path: Path) -> None:
+    refused_requests: list[tuple[list[tuple[str, str | None]], bytes | None, int, str]] = [
         ([("x-reef-routing-version", "forged")], None, 400, "reserved_header"),
         ([("x-selected-model", "teacher")], None, 400, "reserved_header"),
         ([("x-reef-sr-decision", "teacher_requested")], None, 400, "reserved_header"),
@@ -430,29 +459,6 @@ def test_forged_conflicting_or_cross_scenario_requests_never_reach_a_model(tmp_p
         ([], b'["model"]', 400, "one JSON object"),
     ]
 
-    async def run() -> None:
-        async with routed_service(tmp_path) as service:
-            for headers, body, status, code in refused_requests:
-                sent = CIMultiDict({**routing_headers(), "Content-Type": "application/json"})
-                for name, value in headers:
-                    if value is None:
-                        sent.popall(name)
-                    else:
-                        sent.add(name, value)
-                data = body or b'{"model":"auto","messages":[{"role":"user","content":"x"}]}'
-                response = await service.client.post("/v1/chat/completions", headers=sent, data=data)
-                text = await response.text()
-                assert response.status == status, (headers, body, text)
-                assert code in text, (headers, body, text)
-                assert service.provider.received == [] and service.router.selections == []
-                assert "x-reef-agent-record-id" not in response.headers
-                assert service.dispatcher.scenarios.list() == ()
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_a_routed_deployment_serves_only_chat_reports_and_health(tmp_path: Path) -> None:
     refused_routes = [
         ("POST", "/v1/responses"),
         ("POST", "/v1/messages"),
@@ -475,6 +481,22 @@ def test_a_routed_deployment_serves_only_chat_reports_and_health(tmp_path: Path)
 
     async def run() -> None:
         async with routed_service(tmp_path, managed=True) as service:
+            for headers, body, status, code in refused_requests:
+                sent = CIMultiDict({**routing_headers(), "Content-Type": "application/json"})
+                for name, value in headers:
+                    if value is None:
+                        sent.popall(name)
+                    else:
+                        sent.add(name, value)
+                data = body or b'{"model":"auto","messages":[{"role":"user","content":"x"}]}'
+                response = await service.client.post("/v1/chat/completions", headers=sent, data=data)
+                text = await response.text()
+                assert response.status == status, (headers, body, text)
+                assert code in text, (headers, body, text)
+                assert service.provider.received == [] and service.router.selections == []
+                assert "x-reef-agent-record-id" not in response.headers
+                assert service.dispatcher.scenarios.list() == ()
+
             for method, path in refused_routes:
                 response = await service.client.request(
                     method, path, headers=routing_headers(), json={"model": "auto"}
@@ -496,34 +518,14 @@ def test_a_routed_deployment_serves_only_chat_reports_and_health(tmp_path: Path)
             assert service.dispatcher.scenarios.list() == ()
             assert (await service.client.get("/healthz")).status == 200
 
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("failure", "changes", "status", "code"),
-    [
-        ((429, "OVERLOADED"), {}, 429, "routing_overloaded"),
-        (None, {"selected_model": "math-student"}, 502, "routing_selection"),
-    ],
-)
-def test_router_failures_have_reef_statuses_and_create_no_record(
-    tmp_path: Path, failure: tuple[int, str] | None, changes: dict[str, object], status: int, code: str
-) -> None:
-    async def run() -> None:
-        async with routed_service(tmp_path) as service:
-            service.router.failure, service.router.reply_changes = failure, changes
-            response_status, text, _ = await service.chat({"model": "auto", "messages": user_message("x")})
-            assert response_status == status
-            assert text.startswith(code) and "fake router error" not in text
-            assert len(service.router.selections) == 1
-            assert service.provider.received == [] and service.records() == []
+            assert (await service.chat(REQUEST))[0] == 503
+            assert not service.records() and not service.provider.received
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_an_oversized_preview_is_refused_locally_while_the_same_body_can_pin(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_failed_previews_are_isolated_from_local_size_checks_pins_and_later_selections(tmp_path: Path) -> None:
     async def run() -> None:
         async with routed_service(tmp_path) as service:
             large = {"model": "auto", "messages": user_message("x" * PREVIEW_BODY_LIMIT_BYTES)}
@@ -531,36 +533,39 @@ def test_an_oversized_preview_is_refused_locally_while_the_same_body_can_pin(tmp
             assert status == 413 and text.startswith("routing_input_too_large")
             assert service.router.selections == [] and service.provider.received == []
             assert service.records() == []
+
+            for index, (failure, changes, status, code) in enumerate(
+                (
+                    ((429, "OVERLOADED"), {}, 429, "routing_overloaded"),
+                    (None, {"selected_model": "math-student"}, 502, "routing_selection"),
+                ),
+                1,
+            ):
+                service.router.failure, service.router.reply_changes = failure, dict(changes)
+                response_status, text, _ = await service.chat({"model": "auto", "messages": user_message("x")})
+                assert response_status == status
+                assert text.startswith(code) and "fake router error" not in text
+                assert len(service.router.selections) == index
+                assert service.provider.received == [] and service.records() == []
+
+            # Even while previews return a foreign target, the same oversized request can pin.
             status, text, _ = await service.chat({**large, "model": "student"})
             assert status == 200, text
-            assert len(service.provider.received) == 1 and service.router.selections == []
+            assert len(service.provider.received) == 1 and len(service.router.selections) == 2
+
+            service.router.reply_changes.clear()
+            assert (await service.chat(REQUEST))[0] == 200
+            assert len(service.router.selections) == 3
+            assert [record["metadata"]["routing"]["reason"] for record in service.records()] == [
+                "explicit_pin",
+                "default",
+            ]
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_a_cancelled_request_closes_its_preview_and_never_dispatches(tmp_path: Path) -> None:
-    async def run() -> None:
-        async with routed_service(tmp_path, managed=True) as service:
-            service.router.hold = asyncio.Event()
-            request = asyncio.create_task(service.chat({"model": "auto", "messages": user_message("x")}))
-            await asyncio.wait_for(service.router.arrived.wait(), 5)
-            closed = await service.lifecycle(command("close_policy", 1))
-            assert (await closed.json())["pending_selections"] == 1
-            # Dropping the client connection cancels Reef's handler (TestServer cancels on disconnect).
-            request.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await request
-            await asyncio.wait_for(service.router.disconnected.wait(), 5)
-            service.router.hold.set()
-            assert service.client.app[REQUEST_ACCEPTANCE].status()["pending_selections"] == 0
-            assert service.provider.received == [] and service.records() == []
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_a_failed_selection_releases_the_policy_before_its_error_response_finishes(
+@pytest.mark.integration
+def test_policy_can_drain_a_cancelled_preview_while_an_error_response_is_still_sending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def run() -> None:
@@ -575,29 +580,49 @@ def test_a_failed_selection_releases_the_policy_before_its_error_response_finish
 
         monkeypatch.setattr(web.Response, "write_eof", hold_error_response)
         async with routed_service(tmp_path, managed=True) as service, asyncio.timeout(5):
+            service.router.hold = asyncio.Event()
+            request = asyncio.create_task(service.chat({"model": "auto", "messages": user_message("x")}))
+            await asyncio.wait_for(service.router.arrived.wait(), 5)
             invalid = asyncio.create_task(service.chat({"model": "unknown", "messages": user_message("hello")}))
             try:
                 await sending.wait()
                 closed = await service.lifecycle(command("close_policy", 1))
                 state = await closed.json()
-                assert state["active_requests"] == 1 and state["pending_selections"] == 0
+
+                assert state["active_requests"] == 2 and state["pending_selections"] == 1
+                # Dropping the client connection cancels Reef's handler (TestServer cancels on disconnect).
+                request.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await request
+                await asyncio.wait_for(service.router.disconnected.wait(), 5)
+                service.router.hold.set()
+                assert service.client.app[REQUEST_ACCEPTANCE].status()["pending_selections"] == 0
+
+                assert service.client.app[REQUEST_ACCEPTANCE].status()["active_requests"] == 1
             finally:
                 finish.set()
                 status, text, _ = await invalid
             assert status == 400 and text.startswith("unknown_target:")
             assert service.provider.received == [] and service.records() == []
 
+            reopened = await service.lifecycle(command("open", 2, policy_close_revision=1))
+            assert reopened.status == 200, await reopened.text()
+            assert (await service.chat(REQUEST))[0] == 200
+            assert len(service.records()) == len(service.provider.received) == 1
+
     asyncio.run(run())
 
 
-async def slow_upload(started: asyncio.Event, finish: asyncio.Event, body: bytes) -> AsyncIterator[bytes]:
-    yield body[:10]
+async def slow_upload(started: asyncio.Event, finish: asyncio.Event, body: bytes, split: int) -> AsyncIterator[bytes]:
+    yield body[:split]
     started.set()
     await finish.wait()
-    yield body[10:]
+    yield body[split:]
 
 
-async def start_slow_chat(service: RoutedService, body: bytes) -> tuple[asyncio.Task[ClientResponse], asyncio.Event]:
+async def start_slow_chat(
+    service: RoutedService, body: bytes, split: int
+) -> tuple[asyncio.Task[ClientResponse], asyncio.Event]:
     """A chat request that Reef has admitted while its upload stops after the first bytes until ``finish`` is set.
 
     The client having sent bytes does not mean Reef has read the headers, so this waits for Reef's own
@@ -608,7 +633,7 @@ async def start_slow_chat(service: RoutedService, body: bytes) -> tuple[asyncio.
         service.client.post(
             "/v1/chat/completions",
             headers={**routing_headers(), "Content-Type": "application/json"},
-            data=slow_upload(started, finish, body),
+            data=slow_upload(started, finish, body, split),
         )
     )
     acceptance = service.client.app[REQUEST_ACCEPTANCE]
@@ -619,14 +644,41 @@ async def start_slow_chat(service: RoutedService, body: bytes) -> tuple[asyncio.
     return request, finish
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("action", ["close", "close_policy"])
-def test_an_admitted_upload_keeps_its_policy_and_holds_activation(tmp_path: Path, action: str) -> None:
-    async def run() -> None:
+@pytest.mark.property
+@settings(max_examples=3, deadline=None)
+@given(action=st.sampled_from(["close", "close_policy", "publish"]), split=st.integers(1, 50))
+@example(action="publish", split=10)
+@example(action="close", split=10)
+@example(action="close_policy", split=10)
+def test_upload_keeps_its_admitted_policy_across_publication_at_any_body_split(action: str, split: int) -> None:
+    async def run(tmp_path: Path) -> None:
         async with routed_service(tmp_path, managed=True) as service:
             new_path = write_manifest(tmp_path / "new.json", service.provider_url, keyword="escalate")
-            body = json.dumps({"model": "auto", "messages": user_message("escalate")}).encode()
-            request, finish = await start_slow_chat(service, body)
+            body = json.dumps(
+                {"model": "auto", "messages": user_message("x" if action == "publish" else "escalate")}
+            ).encode()
+            request, finish = await start_slow_chat(service, body, split)
+
+            if action == "publish":
+                # Publish directly, bypassing the drain check, to show what the request captured at admission.
+                publisher = service.client.app[REQUEST_ACCEPTANCE].publisher
+                assert publisher is not None
+                publisher.publish(str(tmp_path / "routing.json"), service.adapter.snapshot.version, NEW_ROUTER_HASH)
+                service.router.runtime_hash = NEW_ROUTER_HASH
+                finish.set()
+                response = await request
+                # The admitted request asked for the runtime it captured, which the router no longer runs.
+                assert response.status == 503
+                assert (await response.text()).startswith("routing_runtime_changed")
+                assert service.router.selections[0][0][EXPECTED_HASH_HEADER] == ROUTER_HASH
+                assert service.provider.received == []
+                status, text, _ = await service.chat(json.loads(body))
+                assert status == 200, text
+                assert service.router.selections[1][0][EXPECTED_HASH_HEADER] == NEW_ROUTER_HASH
+                [record] = service.records()
+                assert record["metadata"]["routing"]["router_config_hash"] == NEW_ROUTER_HASH
+
+                return
             closed = await service.lifecycle(command(action, 1))
             state = await closed.json()
             assert state["active_requests"] == state["pending_selections"] == 1
@@ -668,15 +720,26 @@ def test_an_admitted_upload_keeps_its_policy_and_holds_activation(tmp_path: Path
             assert reopened.status == 200, await reopened.text()
             assert (await reopened.json())["accepting"] is True
 
-    asyncio.run(run())
+            assert (await service.chat(json.loads(body)))[0] == 200
+            old, new = service.records()
+            assert old == record
+            latest = new["metadata"]["routing"]
+            assert (latest["target_id"], latest["snapshot_version"], latest["router_config_hash"]) == (
+                "teacher",
+                activation["snapshot_version"],
+                NEW_ROUTER_HASH,
+            )
+
+    with TemporaryDirectory() as directory:
+        asyncio.run(run(Path(directory)))
 
 
 async def switch_policy_during_generation(service: RoutedService, manifest: Path) -> str:
-    """Close, publish and reopen while exactly one request has bound its V1 handler."""
+    """Close, publish and reopen while a stream and a JSON request have bound their V1 handlers."""
     closed = await service.lifecycle(command("close_policy", 1))
     assert closed.status == 200, await closed.text()
     state = await closed.json()
-    assert not state["accepting"] and state["active_requests"] == 1 and state["pending_selections"] == 0
+    assert not state["accepting"] and state["active_requests"] == 2 and state["pending_selections"] == 0
     status, text, _ = await service.chat({"model": "auto", "messages": user_message("not admitted")})
     assert status == 503 and "not accepting requests" in text
     service.router.snapshot = RoutingSnapshot.load(manifest)
@@ -696,73 +759,32 @@ async def switch_policy_during_generation(service: RoutedService, manifest: Path
     opened = await service.lifecycle(command("open", 3, policy_close_revision=1))
     assert opened.status == 200, await opened.text()
     state = await opened.json()
-    assert state["accepting"] and state["active_requests"] == 1
+    assert state["accepting"] and state["active_requests"] == 2
     return service.router.snapshot.version
 
 
-@pytest.mark.unit
-def test_a_new_student_receipt_precedes_the_old_teacher_streams_last_token(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_policy_switch_keeps_both_the_live_stream_and_json_retry_on_the_original_teacher(tmp_path: Path) -> None:
     async def run() -> None:
         finish = asyncio.Event()
         first = b'data: {"choices":[{"index":0,"delta":{"content":"first"}}]}\n\n'
         last = b'data: {"choices":[{"index":0,"delta":{"content":"last"}}]}\n\n'
 
-        async def chat(request: web.Request) -> web.StreamResponse:
-            payload = await request.json()
-            if not payload.get("stream"):
-                assert payload["model"] == PROVIDER_MODELS["student"]
-                return web.json_response(
-                    {"choices": [{"message": {"content": "student answer"}, "finish_reason": "stop"}]}
-                )
-            assert payload["model"] == PROVIDER_MODELS["teacher"]
-            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-            await response.prepare(request)
-            await response.write(first)
-            await finish.wait()
-            await response.write(last + b"data: [DONE]\n\n")
-            return response
-
-        async with routed_service(tmp_path, managed=True, default="teacher", provider_chat=chat) as service:
-            payload = {"model": "auto", "messages": user_message("hello")}
-            async with asyncio.timeout(5):
-                old = await service.client.post(
-                    "/v1/chat/completions", headers=routing_headers(), json={**payload, "stream": True}
-                )
-                try:
-                    assert old.status == 200 and await old.content.readuntil(b"\n\n") == first
-                    path = write_manifest(tmp_path / "new.json", service.provider_url, default="student")
-                    version = await switch_policy_during_generation(service, path)
-                    status, text, headers = await service.chat(payload)
-                    assert status == 200 and "student answer" in text
-                    student_receipt = headers["x-reef-agent-record-id"]
-                finally:
-                    finish.set()
-                assert await old.content.readuntil(b"\n\n") == last
-                frame = await old.content.readuntil(b"\n\n")
-                teacher_receipt = json.loads(frame.removeprefix(b"data: "))["reef"]["agent_record_id"]
-                assert await old.read() == b"data: [DONE]\n\n"
-            records = service.dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
-            expected = [
-                (student_receipt, "student", version, NEW_ROUTER_HASH),
-                (teacher_receipt, "teacher", service.adapter.snapshot.version, ROUTER_HASH),
-            ]
-            for record, (receipt, target, snapshot, runtime_hash) in zip(records, expected, strict=True):
-                detail = record.payload["metadata"]["routing"]
-                assert record.agent_record_id == receipt
-                assert (detail["target_id"], detail["provider_model"]) == (target, PROVIDER_MODELS[target])
-                assert (detail["snapshot_version"], detail["router_config_hash"]) == (snapshot, runtime_hash)
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_an_old_json_request_retries_the_old_endpoint_after_policy_activation(tmp_path: Path) -> None:
-    async def run() -> None:
         started, abort = asyncio.Event(), asyncio.Event()
         old_bodies = []
 
-        async def old_provider(request: web.Request) -> web.Response:
-            old_bodies.append(await request.json())
+        async def old_provider(request: web.Request) -> web.StreamResponse:
+            payload = await request.json()
+            assert payload["model"] == PROVIDER_MODELS["teacher"]
+            if payload.get("stream"):
+                response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await response.prepare(request)
+                await response.write(first)
+                await finish.wait()
+                await response.write(last + b"data: [DONE]\n\n")
+                return response
+
+            old_bodies.append(payload)
             if len(old_bodies) == 1:
                 started.set()
                 await abort.wait()
@@ -779,14 +801,22 @@ def test_an_old_json_request_retries_the_old_endpoint_after_policy_activation(tm
             asyncio.timeout(5),
         ):
             old_body = {"model": "auto", "messages": user_message("old request")}
-            new_body = {"model": "auto", "messages": user_message("new request")}
+
+            new_body = {"model": "auto", "messages": user_message("reef_teacher_required")}
+            old = await service.client.post(
+                "/v1/chat/completions", headers=routing_headers(), json={**old_body, "stream": True}
+            )
+            assert old.status == 200 and await old.content.readuntil(b"\n\n") == first
             old_request = asyncio.create_task(service.chat(old_body))
             try:
                 await started.wait()
                 path = write_manifest(
-                    tmp_path / "new.json", str(new_server.make_url("")).rstrip("/"), default="teacher"
+                    tmp_path / "new.json", str(new_server.make_url("")).rstrip("/"), default="student"
                 )
                 version = await switch_policy_during_generation(service, path)
+
+                status, text, student_headers = await service.chat(old_body)
+                assert status == 200 and "answer" in text
                 status, text, new_headers = await service.chat(new_body)
                 assert status == 200 and "answer" in text
             finally:
@@ -794,138 +824,117 @@ def test_an_old_json_request_retries_the_old_endpoint_after_policy_activation(tm
                 old_status, old_text, old_headers = await old_request
             assert old_status == 200 and "old endpoint" in old_text
             assert old_bodies == [{**old_body, "model": PROVIDER_MODELS["teacher"]}] * 2
-            assert endpoint_b.received == [{**new_body, "model": PROVIDER_MODELS["teacher"]}]
-            assert len(service.router.selections) == 2
-            fresh, aborted, retried = service.dispatcher.lifecycle.registry.get_or_create("coding").records.replay(
-                "coding"
-            )
+
+            assert endpoint_b.received == [
+                {**old_body, "model": PROVIDER_MODELS["student"]},
+                {**new_body, "model": PROVIDER_MODELS["teacher"]},
+            ]
+            assert len(service.router.selections) == 4
+            assert len(service.records()) == 4
+            finish.set()
+            assert await old.content.readuntil(b"\n\n") == last
+            frame = await old.content.readuntil(b"\n\n")
+            stream_receipt = json.loads(frame.removeprefix(b"data: "))["reef"]["agent_record_id"]
+            assert await old.read() == b"data: [DONE]\n\n"
+
+            loaded = service.dispatcher.lifecycle.registry.get_loaded("coding")
+            assert loaded is not None
+            student, fresh, aborted, retried, streamed = loaded.records.replay("coding")
+            assert student.agent_record_id == student_headers["x-reef-agent-record-id"]
+            assert streamed.agent_record_id == stream_receipt
             assert fresh.agent_record_id == new_headers["x-reef-agent-record-id"]
             assert retried.agent_record_id == old_headers["x-reef-agent-record-id"]
-            for record, snapshot, runtime_hash in (
-                (fresh, version, NEW_ROUTER_HASH),
-                (aborted, service.adapter.snapshot.version, ROUTER_HASH),
-                (retried, service.adapter.snapshot.version, ROUTER_HASH),
-            ):
+
+            for record in (student, fresh, aborted, retried, streamed):
                 detail = record.payload["metadata"]["routing"]
-                assert (detail["target_id"], detail["snapshot_version"], detail["router_config_hash"]) == (
-                    "teacher",
-                    snapshot,
-                    runtime_hash,
+                target = "student" if record is student else "teacher"
+                assert (detail["target_id"], detail["provider_model"]) == (target, PROVIDER_MODELS[target])
+                expected = (
+                    (version, NEW_ROUTER_HASH)
+                    if record in (student, fresh)
+                    else (service.adapter.snapshot.version, ROUTER_HASH)
                 )
+                assert (detail["snapshot_version"], detail["router_config_hash"]) == expected
             assert retried.payload["metadata"]["routing"]["prior_attempt_ids"] == [aborted.agent_record_id]
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_a_managed_child_starts_closed_and_opens_only_after_a_verified_publication(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_managed_child_loads_private_credentials_and_requires_verified_publication_before_chat(tmp_path: Path) -> None:
+    private = LifecycleSettings.load(
+        control_file(tmp_path, selection_token="selection-secret", router_config_hash=ROUTER_HASH)
+    )
+    assert (private.selection_token, private.router_config_hash) == ("selection-secret", ROUTER_HASH)
+    assert "selection-secret" not in repr(private)
+    # An empty credential, a malformed hash and an unknown field are refused rather than ignored.
+    for fields in ({"selection_token": ""}, {"router_config_hash": "A" * 64}, {"unknown_token": "value"}):
+        with pytest.raises(ValueError):
+            LifecycleSettings.load(control_file(tmp_path, **fields))
+
+    path = write_manifest(tmp_path / "routing.json", "http://127.0.0.1:9")
+    settings = ServiceSettings(routing_manifest=str(path), tokens=("service",))
+    with pytest.raises(ValueError, match="managed routing deployment"):
+        build_app(settings, environ={})
+    # A child without its private control socket cannot be managed.
+    without_control = LifecycleSettings.load(control_file(tmp_path, selection_token=SELECTION_TOKEN))
+    with pytest.raises(ValueError, match="managed routing deployment"):
+        build_app(settings, environ={}, lifecycle=without_control)
+
+    managed = LifecycleSettings.load(
+        control_file(tmp_path, selection_token=SELECTION_TOKEN, control_socket="/tmp/reef.sock")
+    )
+    with pytest.raises(ValueError, match="sr-management-port"):
+        build_app(
+            ServiceSettings(routing_manifest=str(path), tokens=("service",), port=50053),
+            environ={},
+            lifecycle=managed,
+        )
+
     async def run() -> None:
-        provider = Provider()
-        provider_app = web.Application()
-        provider_app.router.add_get("/v1/models", provider.models)
-        provider_app.router.add_post("/v1/chat/completions", provider.chat)
-        async with TestServer(provider_app) as provider_server:
-            url = str(provider_server.make_url("")).rstrip("/")
-            path = write_manifest(tmp_path / "routing.json", url)
-            adapter = RoutingAdapter.from_manifest(path, router_config_hash=None, environ={})
-            dispatcher = routing_dispatcher(tmp_path)
-            lifecycle = LifecycleSettings(
-                "deployment", "generation", "control", adapter.snapshot.version, selection_token=SELECTION_TOKEN
-            )
-            try:
-                # The router is not running yet when the child starts: nothing is checked or previewed.
-                async with running_router(adapter.snapshot) as router:
-                    app = create_app(
-                        dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings, lifecycle=lifecycle
-                    )
-                    async with (
-                        TestClient(TestServer(app)) as client,
-                        TestClient(TestServer(app[CONTROL_APPLICATION])) as control,
-                    ):
-                        assert router.previews == []
-                        response = await client.post(
-                            "/v1/chat/completions",
-                            headers=routing_headers(),
-                            json={"model": "auto", "messages": user_message("x")},
-                        )
-                        assert response.status == 503
-                        refused = await control.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=command("open"))
-                        assert refused.status == 409 and router.previews == []
-                        publication = {
-                            "manifest_path": str(path),
-                            "snapshot_version": adapter.snapshot.version,
-                            "router_config_hash": ROUTER_HASH,
-                            "expected_snapshot_version": adapter.snapshot.version,
-                        }
-                        published = await control.post(
-                            "/reef/lifecycle", headers=CONTROL_HEADERS, json=command("activate", 1, **publication)
-                        )
-                        assert (await published.json())["router_config_hash"] == ROUTER_HASH
-                        opened = await control.post(
-                            "/reef/lifecycle", headers=CONTROL_HEADERS, json=command("open", 2)
-                        )
-                        assert opened.status == 200, await opened.text()
-                        assert len(router.previews) == 2  # one readiness preview per Scenario
-                        status, _, _ = await RoutedService(
-                            client, control, router, provider, url, adapter, dispatcher
-                        ).chat({"model": "auto", "messages": user_message("x")})
-                        assert status == 200
-                        assert router.selections[0][0][EXPECTED_HASH_HEADER] == ROUTER_HASH
-                        unauthorized = await control.get("/reef/lifecycle", headers=routing_headers())
-                        assert unauthorized.status == 401
-            finally:
-                dispatcher.close()
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_a_policy_published_during_upload_does_not_reach_the_admitted_request(tmp_path: Path) -> None:
-    async def run() -> None:
-        async with routed_service(tmp_path, managed=True) as service:
-            body = json.dumps({"model": "auto", "messages": user_message("x")}).encode()
-            request, finish = await start_slow_chat(service, body)
-            # Publish directly, bypassing the drain check, to show what the request captured at admission.
-            publisher = service.client.app[REQUEST_ACCEPTANCE].publisher
-            assert publisher is not None
-            publisher.publish(str(tmp_path / "routing.json"), service.adapter.snapshot.version, NEW_ROUTER_HASH)
-            service.router.runtime_hash = NEW_ROUTER_HASH
-            finish.set()
-            response = await request
-            # The admitted request asked for the runtime it captured, which the router no longer runs.
-            assert response.status == 503
-            assert (await response.text()).startswith("routing_runtime_changed")
+        async with routed_service(tmp_path, managed=True, unpublished=True) as service:
+            assert service.control is not None
+            assert not service.router.previews
+            assert (await service.chat(REQUEST))[0] == 503
+            assert (await service.lifecycle(command("open"))).status == 409
+            assert not service.router.previews and not service.records()
+            version = service.adapter.snapshot.version
+            publication = {
+                "manifest_path": str(path),
+                "snapshot_version": version,
+                "router_config_hash": ROUTER_HASH,
+                "expected_snapshot_version": version,
+            }
+            published = await service.lifecycle(command("activate", 1, **publication))
+            assert (await published.json())["router_config_hash"] == ROUTER_HASH
+            assert (await service.chat(REQUEST))[0] == 503
+            opened = await service.lifecycle(command("open", 2))
+            assert opened.status == 200, await opened.text()
+            assert len(service.router.previews) == 2
+            assert (await service.chat(REQUEST))[0] == 200
             assert service.router.selections[0][0][EXPECTED_HASH_HEADER] == ROUTER_HASH
-            assert service.provider.received == []
-            status, text, _ = await service.chat(json.loads(body))
-            assert status == 200, text
-            assert service.router.selections[1][0][EXPECTED_HASH_HEADER] == NEW_ROUTER_HASH
+            assert (await service.control.get("/reef/lifecycle", headers=routing_headers())).status == 401
             [record] = service.records()
-            assert record["metadata"]["routing"]["router_config_hash"] == NEW_ROUTER_HASH
+            assert record["metadata"]["routing"]["snapshot_version"] == version
 
     asyncio.run(run())
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("keyword", ["reef_teacher_required", "readiness"])
-def test_startup_accepts_any_valid_readiness_selection(tmp_path: Path, keyword: str) -> None:
-    """The readiness message may match a rule; any selection valid for the Scenario passes."""
-
-    async def run() -> None:
-        async with routed_service(tmp_path, keyword=keyword) as service:
-            assert len(service.router.previews) == 2  # one per Scenario
-            assert service.router.selections == []
-            assert (await service.client.get("/healthz")).status == 200
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_startup_fails_when_a_readiness_preview_is_unusable(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_repairing_a_bad_readiness_reply_allows_fresh_default_and_rule_starts(tmp_path: Path) -> None:
     async def run() -> None:
         with pytest.raises(RoutingRequestError, match="recipe"):
             async with routed_service(tmp_path, reply_changes={"recipe": "another"}):
                 pass
+
+        for keyword, target in (("reef_teacher_required", "student"), ("readiness", "teacher")):
+            async with routed_service(tmp_path, keyword=keyword) as service:
+                assert len(service.router.previews) == 2 and not service.router.selections
+                assert (await service.client.get("/healthz")).status == 200
+                assert (await service.chat({"model": "auto", "messages": user_message("readiness test")}))[0] == 200
+                assert service.provider.received[-1]["model"] == PROVIDER_MODELS[target]
+                [record] = service.records()[-1:]
+                assert record["metadata"]["routing"]["target_id"] == target
 
     asyncio.run(run())
 
@@ -957,40 +966,6 @@ def control_file(tmp_path: Path, **fields: object) -> Path:
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
         json.dump({**identity, **fields}, stream)
     return path
-
-
-@pytest.mark.unit
-def test_the_control_file_carries_the_selection_credential_and_router_runtime(tmp_path: Path) -> None:
-    settings = LifecycleSettings.load(
-        control_file(tmp_path, selection_token="selection-secret", router_config_hash=ROUTER_HASH)
-    )
-    assert (settings.selection_token, settings.router_config_hash) == ("selection-secret", ROUTER_HASH)
-    assert "selection-secret" not in repr(settings)
-    # An empty credential, a malformed hash and an unknown field are refused rather than ignored.
-    for fields in ({"selection_token": ""}, {"router_config_hash": "A" * 64}, {"unknown_token": "value"}):
-        with pytest.raises(ValueError):
-            LifecycleSettings.load(control_file(tmp_path, **fields))
-
-
-@pytest.mark.unit
-def test_routing_runs_only_as_a_managed_deployment(tmp_path: Path) -> None:
-    path = write_manifest(tmp_path / "routing.json", "http://127.0.0.1:9")
-    settings = ServiceSettings(routing_manifest=str(path), tokens=("service",))
-    with pytest.raises(ValueError, match="managed routing deployment"):
-        build_app(settings, environ={})
-    # A child without its private control socket cannot be managed.
-    without_control = LifecycleSettings("deployment", "generation", "control", "s", selection_token=SELECTION_TOKEN)
-    with pytest.raises(ValueError, match="managed routing deployment"):
-        build_app(settings, environ={}, lifecycle=without_control)
-    managed = LifecycleSettings(
-        "deployment", "generation", "control", "s", selection_token=SELECTION_TOKEN, control_socket="/tmp/reef.sock"
-    )
-    with pytest.raises(ValueError, match="sr-management-port"):
-        build_app(
-            ServiceSettings(routing_manifest=str(path), tokens=("service",), port=50053),
-            environ={},
-            lifecycle=managed,
-        )
 
 
 @pytest.fixture
@@ -1033,8 +1008,8 @@ def test_domain_smoke_rejects_group_or_system_pids_before_doing_work(
     assert source.read_text() == "initial"
 
 
-@pytest.mark.unit
-def test_domain_smoke_does_not_forward_credentials_on_redirect(domain_smoke: ModuleType) -> None:
+@pytest.mark.integration
+def test_tutorial_client_refuses_redirects_on_both_chat_and_feedback_and_recovers(domain_smoke: ModuleType) -> None:
     async def run() -> None:
         forwarded: list[str] = []
 
@@ -1047,20 +1022,31 @@ def test_domain_smoke_does_not_forward_credentials_on_redirect(domain_smoke: Mod
         async with TestServer(target) as other:
 
             async def redirect(request: web.Request) -> web.Response:
+
+                if await request.json() == {"retry": True}:
+                    assert request.headers["Authorization"] == "Bearer test-token"
+                    return web.json_response({"accepted": True})
                 raise web.HTTPFound(str(other.make_url("/")))
 
             app = web.Application()
             app.router.add_post("/v1/chat/completions", redirect)
+
+            app.router.add_post("/reef/report", redirect)
             async with TestServer(app) as server:
                 client = domain_smoke.SmokeClient(str(server.make_url("")), "test-token")
                 status, _, _ = await asyncio.to_thread(client.post, "/v1/chat/completions", "code-opd", {})
                 assert status == 302 and forwarded == []
 
+                status, _, _ = await asyncio.to_thread(client.post, "/reef/report", "code-opd", {})
+                assert status == 302 and forwarded == []
+                status, body, _ = await asyncio.to_thread(client.post, "/reef/report", "code-opd", {"retry": True})
+                assert status == 200 and json.loads(body) == {"accepted": True} and not forwarded
+
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_the_tutorial_domain_smoke_writes_manifests_that_differ_only_in_a_reloadable_rule(
+@pytest.mark.integration
+def test_tutorial_client_serves_reloadable_manifests_and_reports_json_and_sse_receipts(
     tmp_path: Path, domain_smoke: ModuleType
 ) -> None:
     domain_smoke.write_manifests(tmp_path / "vela-domain", tmp_path / "manifests")
@@ -1080,10 +1066,8 @@ def test_the_tutorial_domain_smoke_writes_manifests_that_differ_only_in_a_reload
     assert initial.scenarios["math-opd"] == updated.scenarios["math-opd"]
     assert initial.scenarios["math-opd"].target_for_rule("math_request") == "math-teacher"
 
-
-@pytest.mark.unit
-def test_the_tutorial_fake_provider_serves_auto_pin_json_sse_and_feedback(tmp_path: Path) -> None:
-    """The provider the tutorial starts passes Reef's provider check and answers both response modes."""
+    check_policy_change(updated, initial)
+    assert initial.version != updated.version
     script = Path(__file__).resolve().parents[2] / "tutorials/semantic-router/fake_provider.py"
     spec = importlib.util.spec_from_file_location("reef_tutorial_fake_provider", script)
     if spec is None or spec.loader is None:
@@ -1091,45 +1075,45 @@ def test_the_tutorial_fake_provider_serves_auto_pin_json_sse_and_feedback(tmp_pa
     fake_provider = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fake_provider)
 
+    async def exercise(provider_url: str, filename: str, domain_target: str) -> None:
+        # Use the actual generated manifest, substituting only this test's loopback provider.
+        manifest = yaml.safe_load((tmp_path / "manifests" / filename).read_text())
+        for target in manifest["targets"].values():
+            target["url"] = provider_url
+        snapshot = RoutingSnapshot.from_mapping(manifest)
+        adapter = RoutingAdapter.from_snapshot(
+            snapshot, router_config_hash=ROUTER_HASH, credential_environment={}, timeout_s=5
+        )
+        with contextlib.closing(routing_dispatcher(tmp_path)) as dispatcher:
+            async with running_router(snapshot) as router:
+                app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
+                async with TestServer(app) as reef:
+                    client = domain_smoke.SmokeClient(str(reef.make_url("")), SERVICE_TOKEN)
+                    receipts = []
+                    for model, text, stream, answered_by in (
+                        ("auto", "hello", False, "code-student"),
+                        ("auto", "reef_teacher_required hello", False, "code-teacher"),
+                        ("code-teacher", "hello", False, "code-teacher"),
+                        ("auto", "reef_teacher_required", True, "code-teacher"),
+                        ("auto", domain_smoke.MATH_PROMPT, True, domain_target),
+                    ):
+                        router.predicted_domain = "math" if text == domain_smoke.MATH_PROMPT else "biology"
+                        status, answer, receipt = await asyncio.to_thread(client.chat, "code-opd", model, text, stream)
+                        assert status == 200 and answer == f"{answered_by} answered."
+                        assert receipt and receipt not in receipts
+                        receipts.append(receipt)
+                    stored = dispatcher.lifecycle.registry.get_loaded("code-opd")
+                    assert stored is not None
+                    assert [record.agent_record_id for record in stored.records.replay("code-opd")] == receipts
+                    status, _, _ = await asyncio.to_thread(
+                        client.post, "/reef/report", "code-opd", {"score": 1, "references": receipts}
+                    )
+                    assert status == 200 and len(router.selections) == 4
+
     async def run() -> None:
-        provider_app = fake_provider.chat_completion_app(tuple(PROVIDER_MODELS.values()))
-        async with TestServer(provider_app) as provider_server:
-            path = write_manifest(tmp_path / "routing.json", str(provider_server.make_url("")).rstrip("/"))
-            adapter = RoutingAdapter.from_manifest(path, router_config_hash=ROUTER_HASH, environ={})
-            dispatcher = routing_dispatcher(tmp_path)
-            try:
-                async with running_router(adapter.snapshot) as router:
-                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
-                    async with TestClient(TestServer(app)) as client:
-                        receipts = []
-                        for model, text, answered_by in (
-                            ("auto", "hello", "student-v1"),
-                            ("auto", "reef_teacher_required hello", "teacher-v2"),
-                            ("teacher", "hello", "teacher-v2"),
-                        ):
-                            body = {"model": model, "messages": user_message(text)}
-                            response = await client.post("/v1/chat/completions", headers=routing_headers(), json=body)
-                            assert response.status == 200, await response.text()
-                            answer = await response.json()
-                            assert answer["choices"][0]["message"]["content"] == f"{answered_by} answered."
-                            receipts.append(response.headers["x-reef-agent-record-id"])
-                        body = {"model": "auto", "stream": True, "messages": user_message("reef_teacher_required")}
-                        response = await client.post("/v1/chat/completions", headers=routing_headers(), json=body)
-                        events = await response.text()
-                        assert response.status == 200
-                        assert "teacher-v2 answered." in events and events.endswith("data: [DONE]\n\n")
-                        receipt_events = [
-                            json.loads(line.removeprefix("data: "))
-                            for line in events.splitlines()
-                            if line.startswith("data: {") and '"reef"' in line
-                        ]
-                        receipts.append(receipt_events[0]["reef"]["agent_record_id"])
-                        report = await client.post(
-                            "/reef/report", headers=routing_headers(), json={"score": 1, "references": receipts}
-                        )
-                        assert report.status == 200, await report.text()
-                    assert len(router.selections) == 3
-            finally:
-                dispatcher.close()
+        async with TestServer(fake_provider.chat_completion_app(tuple(initial.targets))) as server:
+            url = str(server.make_url("")).rstrip("/")
+            await exercise(url, "manifest.yaml", "code-teacher")
+            await exercise(url, "manifest.updated.yaml", "code-student")
 
     asyncio.run(run())
