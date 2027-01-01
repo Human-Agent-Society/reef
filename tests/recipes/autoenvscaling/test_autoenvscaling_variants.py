@@ -426,8 +426,8 @@ def test_a_request_that_is_a_link_refuses_the_variant(start: Callable[..., Round
     assert rounds.progress()["results"] == {"variant_refused": 1} and rounds.progress()["parents"] == []
 
 
-@pytest.mark.unit
-def test_a_task_does_not_link_out_of_the_workspace(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_a_workspace_recovers_after_external_links_are_replaced_by_local_files(tmp_path: Path) -> None:
     task = write_workspace_task(tmp_path / "workspace" / "task", 9500)
     (tmp_path / "workspace" / "notes.txt").write_text("shared")
     (task / "tests" / "notes.txt").symlink_to("../../notes.txt")
@@ -446,6 +446,12 @@ def test_a_task_does_not_link_out_of_the_workspace(tmp_path: Path) -> None:
     (tmp_path / "workspace" / "hint.txt").symlink_to(tmp_path / "environ")
     assert "outside of the workspace: 'hint.txt'" in str(task_check.task_document(alias))
 
+    (task / "tests" / "data.txt").unlink()
+    (task / "tests" / "data.txt").write_text("local")
+    repaired = admission.task_files(task_check.task_document(task))
+    assert repaired["tests/data.txt"] == "local" and repaired["tests/notes.txt"] == "shared"
+    assert CLAUDE_TOKEN not in json.dumps(repaired)
+
 
 @pytest.mark.integration
 def test_a_finished_task_that_no_code_expects_refuses_its_variant_alone(start: Callable[..., Rounds]) -> None:
@@ -456,8 +462,10 @@ def test_a_finished_task_that_no_code_expects_refuses_its_variant_alone(start: C
     assert rounds.job() == ["b"] and rounds.progress()["results"] == {"variant_refused": 1}
 
 
-@pytest.mark.unit
-def test_any_error_of_an_agents_text_is_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.integration
+def test_unreadable_text_and_reader_errors_leave_the_same_slot_ready_for_a_corrected_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.syspath_prepend(str(SRC))
     import variants
 
@@ -471,9 +479,19 @@ def test_any_error_of_an_agents_text_is_a_refusal(monkeypatch: pytest.MonkeyPatc
         deep = [deep]
     with pytest.raises(variants.AdmissionError, match="the task cannot be read: RecursionError"):
         variants.Variants.admitted(reader, slot, {**DOCUMENT, "tests": deep})
+    read = variants.task_files
     monkeypatch.setattr(variants, "task_files", lambda document: document["missing"])
     with pytest.raises(variants.AdmissionError, match="the task cannot be read: KeyError"):
         variants.Variants.admitted(reader, slot, dict(DOCUMENT))
+
+    monkeypatch.setattr(variants, "task_files", read)
+    admitted = variants.Variants.admitted(reader, slot, dict(DOCUMENT))
+    assert tomllib.loads(admitted["task.toml"])["metadata"] == {
+        "parent_task": "a",
+        "variant": "harder",
+        "seed_task": "a",
+    }
+    assert {name: value for name, value in admitted.items() if name != "task.toml"} == read(DOCUMENT)
 
 
 @pytest.mark.property
@@ -749,18 +767,24 @@ NOT_READY = ReefClientError(
 )
 
 
-@pytest.mark.unit
-def test_a_calibration_waits_for_a_model_that_does_not_serve_yet(calibrating: Callable[..., Any]) -> None:
-    reef, slot, step = calibrating(NOT_READY, NOT_READY, [1.0, 0.0, 1.0, 0.0])
-    assert (step(), step()) == ("calibrates", "calibrates")
-    # A wait uses no rollout, no reward and no key.
-    assert (slot["calibration"]["rewards"], slot["calibration"]["asked"], slot["calibration"]["waits"]) == ([], 0, 2)
-    assert step() == "ended" and slot["result"] == "variant" and len(set(reef.keys)) == 1
-
+@pytest.mark.integration
+def test_each_readiness_wait_reuses_the_key_until_success_or_the_exact_attempt_limit(
+    calibrating: Callable[..., Any],
+) -> None:
+    for waits in (1, 2, 12, 24):
+        reef, slot, step = calibrating(*[NOT_READY] * waits, [1.0, 0.0, 1.0, 0.0])
+        for expected in range(1, waits + 1):
+            assert step() == "calibrates"
+            pending = slot["calibration"]
+            assert (pending["rewards"], pending["asked"], pending["waits"]) == ([], 0, expected)
+            snapshot = json.loads(json.dumps(slot))
+            slot.clear()
+            slot.update(snapshot)
+        assert step() == "ended" and slot["result"] == "variant"
+        assert len(reef.keys) == waits + 1 and len(set(reef.keys)) == 1
     # A version that never loads ends the wait.
     reef, slot, step = calibrating(*[NOT_READY] * 30)
-    while step() != "ended":
-        pass
+    assert [step() for _ in range(25)] == ["calibrates"] * 24 + ["ended"]
     assert len(reef.keys) == 25 and slot["result"] == "variant_refused" and "model_not_ready" in slot["reason"]
 
     # Any other conflict is an error of the script.
@@ -773,22 +797,35 @@ def test_a_calibration_waits_for_a_model_that_does_not_serve_yet(calibrating: Ca
     _, slot, step = calibrating(legacy, [1.0, 0.0, 1.0, 0.0])
     assert step() == "calibrates" and slot["calibration"]["waits"] == 1
 
+    assert step() == "ended" and slot["result"] == "variant"
 
-@pytest.mark.unit
-def test_a_calibration_starts_again_when_another_version_serves(calibrating: Callable[..., Any]) -> None:
+
+@pytest.mark.integration
+def test_a_round_switch_discards_partial_scores_and_resumes_the_new_attempt_after_serialization(
+    calibrating: Callable[..., Any],
+) -> None:
     reef, slot, step = calibrating([1.0, None, None, 1.0], None, None, [1.0, 0.0, 0.0, 0.0], [1.0] * 4)
     assert step() == "calibrates" and slot["calibration"]["rewards"] == [1.0, 1.0]
     reef.round.serving_artifact = "v2"
     assert step() == "calibrates" and slot["calibration"]["rewards"] == []
+    deadline = slot["calibration"]["until"]
+    snapshot = json.loads(json.dumps(slot))
+    slot.clear()
+    slot.update(snapshot)
+    assert slot["calibration"]["until"] == deadline
     # The mean of the first four, 0.25, is on the edge: four more run, all with the new version.
     assert step() == "ended" and slot["result"] == "variant"
     first, retry, started, again, extra = reef.keys
     assert started == again and len({first, retry, started, extra}) == 4
     assert first.endswith("-0") and retry == f"{first[:-1]}1" and extra == f"{started[:-1]}1"
 
+    assert not reef.answers
 
-@pytest.mark.unit
-def test_a_calibration_starts_again_when_its_rollouts_ran_on_another_version(calibrating: Callable[..., Any]) -> None:
+
+@pytest.mark.integration
+def test_a_replayed_mismatched_answer_reuses_the_evaluation_and_the_new_version_recovers(
+    calibrating: Callable[..., Any],
+) -> None:
     # A person activates v2 after the round opened with v1.
     reef, slot, step = calibrating([1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 1.0, 0.0])
     reef.serving = "v2"
@@ -807,22 +844,32 @@ def test_a_calibration_starts_again_when_its_rollouts_ran_on_another_version(cal
     assert step() == "calibrates" and reef.keys[2] == reef.keys[0]
     assert slot["calibration"]["artifact"] == "v2" and slot["calibration"]["until"] >= until
 
+    reef.round.serving_artifact = "v2"
+    reef.answers = [[1.0, 0.0, 1.0, 0.0]]
+    assert step() == "ended" and slot["result"] == "variant"
+    assert reef.keys[2:] == reef.keys[:2]
 
-@pytest.mark.unit
-@pytest.mark.parametrize("is_seen", [True, False], ids=("round", "answer"))
-def test_a_calibration_that_starts_again_keeps_its_end(calibrating: Callable[..., Any], is_seen: bool) -> None:
-    # Each round opens with one version, and a person activates the next one: before the round, or right after it opened.
-    reef, slot, step = calibrating(*[None if is_seen else [1.0, 0.0, 1.0, 0.0]] * 9)
-    ends = set()
-    for number in range(4):
-        reef.round.serving_artifact, reef.serving = f"v{number}", f"v{number if is_seen else number + 1}"
-        assert step() == "calibrates"
-        ends.add(slot["calibration"]["until"])
-    assert len(ends) == 1 and len(set(reef.keys)) == 4
-    slot["calibration"]["until"] = time.time()
-    reef.round.serving_artifact = reef.serving = "v9"
-    # No more rollouts start.
-    assert step() == "ended" and "did not end in time" in slot["reason"] and len(reef.keys) == 4
+
+@pytest.mark.property
+def test_every_sequence_of_round_and_answer_switches_preserves_the_original_deadline(
+    calibrating: Callable[..., Any],
+) -> None:
+    from itertools import product
+
+    for seen in product((False, True), repeat=4):
+        reef, slot, step = calibrating(*(None if visible else [1.0, 0.0, 1.0, 0.0] for visible in seen))
+        ends = set()
+        for number, is_seen in enumerate(seen):
+            reef.round.serving_artifact = f"v{2 * number}"
+            reef.serving = reef.round.serving_artifact if is_seen else f"v{2 * number + 1}"
+            assert step() == "calibrates"
+            assert slot["calibration"]["rewards"] == []
+            ends.add(slot["calibration"]["until"])
+        assert len(ends) == 1 and len(set(reef.keys)) == 4
+        slot["calibration"]["until"] = time.time()
+        reef.round.serving_artifact = reef.serving = "v9"
+        # No more rollouts start.
+        assert step() == "ended" and "did not end in time" in slot["reason"] and len(reef.keys) == 4
 
 
 @pytest.mark.property
@@ -1189,8 +1236,8 @@ def test_a_run_whose_clock_died_ends_at_its_time(start: Callable[..., Rounds]) -
     assert rounds.progress()["results"] == {"variant_outage": 1} and designers.events()[-1] == "kill"
 
 
-@pytest.mark.unit
-def test_the_check_command_says_when_to_finish(
+@pytest.mark.integration
+def test_the_check_command_crosses_its_finish_threshold_without_duplicating_requests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -1215,6 +1262,14 @@ def test_the_check_command_says_when_to_finish(
     (tmp_path / "answers" / "1.json").write_text('{"state": "done"}')
     task_check.main([], environ)
     assert (tmp_path / "2.request.json").exists()
+
+    capsys.readouterr()
+    for left in (419, 1, 0):
+        (tmp_path / "left.json").write_text(str(left))
+        assert task_check.main([], environ) == 0
+        text = capsys.readouterr().out
+        assert "check_id: 2" in text and task_check.FINISH_TEXT in text
+        assert len(list(tmp_path.glob("*.request.json"))) == 2
 
 
 # ----------------------------------------------------------------------- what Claude Code gets, and what is admitted
@@ -1347,7 +1402,7 @@ def test_admission_refuses_missing_or_misplaced_files_in_every_section() -> None
         admission.task_files(changed(DOCUMENT, "solution", "hint.txt", "text"))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "limits",
     [
@@ -1356,7 +1411,7 @@ def test_admission_refuses_missing_or_misplaced_files_in_every_section() -> None
         {"environment": {"memory_mb": 4096, "storage_mb": 9}},
     ],
 )
-def test_an_admitted_task_has_its_files_and_the_limits_of_its_parent(
+def test_the_harbor_reader_reopens_admitted_files_with_inherited_limits_and_no_parent_network(
     tmp_path: Path, limits: dict[str, dict[str, Any]]
 ) -> None:
     directory = write_workspace_task(tmp_path / "task", 9500)
@@ -1384,6 +1439,20 @@ def test_an_admitted_task_has_its_files_and_the_limits_of_its_parent(
             **limits.get("environment", {}),
         },
     }
+
+    from harbor.models.task.task import Task
+
+    output = tmp_path / "published"
+    for name, text in {**files, "task.toml": admission.task_toml(parent, {"variant": "harder"})}.items():
+        path = output / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    restored = Task(output).config
+    assert restored.metadata == {"variant": "harder"}
+    assert all((output / name).read_text() == text for name, text in files.items())
+    assert restored.environment.network_mode == "no-network"
+    for section, fields in limits.items():
+        assert {key: getattr(getattr(restored, section), key) for key in fields} == fields
 
 
 @pytest.mark.property
@@ -1421,11 +1490,14 @@ def test_the_last_complete_result_determines_run_outcome_unless_time_expires() -
                 designer.check_end(end)
 
 
-@pytest.mark.unit
-def test_a_task_that_is_too_large_is_refused_in_the_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.integration
+def test_raw_and_encoded_size_refusals_leave_the_original_task_readable_after_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     write_workspace_task(tmp_path, 9500)
     monkeypatch.setattr(task_check, "TASK_BYTES", 2000)
     assert "error" not in task_check.task_document(tmp_path)
+    original = admission.task_files(task_check.task_document(tmp_path))
     # Each byte of a binary file has six bytes as JSON.
     (tmp_path / "tests" / "data.bin").write_bytes(b"\xff" * 400)
     with pytest.raises(admission.AdmissionError, match="the task has more than 2000 bytes as JSON"):
@@ -1433,3 +1505,6 @@ def test_a_task_that_is_too_large_is_refused_in_the_sandbox(tmp_path: Path, monk
     (tmp_path / "tests" / "data.bin").write_bytes(b"\xff" * 2000)
     with pytest.raises(admission.AdmissionError, match=r"the task has more than 2000 bytes$"):
         admission.task_files(task_check.task_document(tmp_path))
+
+    (tmp_path / "tests" / "data.bin").unlink()
+    assert admission.task_files(task_check.task_document(tmp_path)) == original
