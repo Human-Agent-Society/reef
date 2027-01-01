@@ -31,7 +31,7 @@ from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.deleted_items import DeletedItems
 from reef.storage.data.item_kinds import TaskFilesReference, task_partition
 from reef.storage.data.item_uses import ItemUses
-from reef.storage.data.items import ItemGroup, ItemNotFoundError, NewItem, StoredItem
+from reef.storage.data.items import ItemGroup, ItemNotFoundError, NewItem, SetMembers, StoredItem
 from reef.storage.data.job_directories import JobDirectories
 from reef.storage.data.metadata import ListChange, group_value
 from reef.storage.data.queries import ItemFilter, check_groups, check_sets
@@ -273,6 +273,31 @@ class DataStore(ABC):
 
     @abstractmethod
     def last_sequence(self, owner: str, item_filter: ItemFilter) -> int: ...
+
+    def set_members(self, owner: str, scenario: str, sets: Sequence[tuple[str, str | None]]) -> SetMembers:
+        """The trajectories of each of ``sets`` without content, and the splits in which ``scenario`` uses them.
+
+        A pair of ``sets`` is the name of a trajectory set and None, or a scenario: then only the members that this
+        scenario uses, in any split. The members are those of ``query`` with the same filter, in the same order.
+
+        A SQL store reads them from one snapshot. This default reads them with ``query`` and ``ItemUses.splits``, so a
+        write between its reads can show in one and not in the other.
+        """
+        found: dict[tuple[str, str | None], tuple[StoredItem, ...]] = {}
+        for name, user in sets:
+            item_filter = ItemFilter(kind="trajectory", scenario=user, trajectory_set=name)
+            members: list[StoredItem] = []
+            while page := self.query(
+                owner,
+                item_filter,
+                after=members[-1].sequence if members else 0,
+                limit=MAX_QUERY_LIMIT,
+                content=False,
+            ):
+                members.extend(page)
+            found[name, user] = tuple(members)
+        item_ids = dict.fromkeys(item.item_id for members in found.values() for item in members)
+        return SetMembers(found, self.uses.splits(owner, scenario, list(item_ids)))
 
     @abstractmethod
     def update(

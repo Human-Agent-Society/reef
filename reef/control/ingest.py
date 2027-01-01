@@ -24,8 +24,7 @@ from reef.harness.tree.checks import directive_shaped, secret_shaped
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError, validate_report_payload
 from reef.protocol.training import TrainingSource
-from reef.storage.data.items import ItemUse
-from reef.storage.data.queries import ItemFilter
+from reef.storage.data.items import ItemUse, SetMembers, StoredItem
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.scenario.samples import SampleStore
 
@@ -95,11 +94,12 @@ def file_request(
             component = routed_component(current, request, None if start is None else str(start["component"]))
             if component is not None:
                 request, trainers = replace(request, component=component), [training[component]]
-            request = resolve_selection(request, sets, samples)
+            members = set_members(samples, sets)
+            request = resolve_selection(request, sets, samples, members)
             refusal = training_request_refusal(request.text, request.requires)
             if refusal is not None:
                 raise ValueError(refusal)
-            request = check_request(trainers, request)
+            request = check_request(trainers, request, members)
             for request_trainer in trainers:
                 # Its job would meet another scenario's training (``TrainingSlot``): fail before it queues.
                 request_trainer.job_loop_required().check_training()
@@ -257,10 +257,25 @@ def replay_selection(
     )
 
 
+def set_members(samples: SampleStore | None, sets: tuple[TrainingSource, ...]) -> SetMembers | None:
+    """The trajectories of ``sets`` and their uses by the scenario of ``samples``, from one snapshot of the store; None
+    when ``sets`` names no trajectory set. The check of the request lists the same snapshot, so a write to the store in
+    between cannot give it other samples than the sets gave."""
+    if samples is None or not sets or sets[0].kind != "set":
+        return None
+    return samples.data.set_members(
+        samples.owner, samples.scenario, [(source.name, source.scenario) for source in sets]
+    )
+
+
 def resolve_selection(
-    request: TrainingRequest, sets: tuple[TrainingSource, ...], samples: SampleStore | None
+    request: TrainingRequest,
+    sets: tuple[TrainingSource, ...],
+    samples: SampleStore | None,
+    members: SetMembers | None = None,
 ) -> TrainingRequest:
-    """Resolve selectors once. Keep an ID once even when several sources select it.
+    """Resolve selectors once. Keep an ID once even when several sources select it. ``members`` holds the trajectories
+    of ``sets`` (``set_members``), or is None to read them now.
 
     The fractional part of a source's ``repeat`` chooses a share of its members (``member_share``). Below 1, the source
     keeps only that share. Above 1, the share trains one time more (``TrainingRequest.extra_positions``). ``ValueError`` for an
@@ -270,16 +285,17 @@ def resolve_selection(
     if not sets:
         return request
     indexes: dict[str, int] = {}
-    members: list[tuple[TrainingSource, tuple[int, ...]]] = []
+    selected_positions: list[tuple[TrainingSource, tuple[int, ...]]] = []
     if samples is None:
         raise ValueError("no sample store to read the sets from")
     tasks = task_members(samples, sets) if sets[0].kind != "set" else {}
-    # The ``repeat`` of each group (``trajectory_members``) that the sources so far select.
+    found = set_members(samples, sets) if members is None else members
+    # The ``repeat`` of each group (``member_groups``) that the sources so far select.
     repeats: dict[str, int | float] = {}
     extra: dict[int, None] = {}
     for source in sets:
-        if source.kind == "set":
-            groups = dict(trajectory_members(samples, source))
+        if found is not None:
+            groups = member_groups(samples, found.sets[source.name, source.scenario])
             selected = set(groups.values())
             if any(repeats[group] != source.repeat for group in selected & repeats.keys()):
                 raise ValueError(
@@ -299,16 +315,16 @@ def resolve_selection(
         positions = tuple(indexes.setdefault(item, len(indexes)) for item in ids)
         if not positions:
             raise ValueError(f"no training samples for {source}")
-        members.append((source, positions))
+        selected_positions.append((source, positions))
         if source.repeat > 1:
             extra.update(dict.fromkeys(indexes[item] for item in share))
-    return replace(request, samples=tuple(indexes), sources=tuple(members), extra_positions=tuple(extra))
+    return replace(request, samples=tuple(indexes), sources=tuple(selected_positions), extra_positions=tuple(extra))
 
 
 def member_share(groups: Mapping[str, str], share: float, seed: str) -> list[str]:
     """The trajectories of the ``share``, a fraction between 0 and 1, in the order of ``groups``.
 
-    ``groups`` maps each trajectory ID to its group (``trajectory_members``). The digest of ``seed`` and the group's
+    ``groups`` maps each trajectory ID to its group (``member_groups``). The digest of ``seed`` and the group's
     name orders the groups, so equal arguments give an equal result. The result holds the whole groups of the shortest
     prefix of that order with at least ``share`` of the trajectories, rounded, and at least one."""
     target = max(1, round(len(groups) * share))
@@ -323,23 +339,16 @@ def member_share(groups: Mapping[str, str], share: float, seed: str) -> list[str
     return [item for item, group in groups.items() if group in chosen]
 
 
-def trajectory_members(samples: SampleStore, source: TrainingSource) -> Iterator[tuple[str, str]]:
-    """Each trajectory ID and its group, in store order, without reading trajectory content. The group is the one that
-    the trajectory trains in, or its own ID when it trains alone."""
-    after = 0
-    while page := samples.data.query(
-        samples.owner,
-        ItemFilter(kind="trajectory", scenario=source.scenario, trajectory_set=source.name),
-        after=after,
-        limit=MAX_QUERY_LIMIT,
-        content=False,
-    ):
-        for item in page:
-            # Only a trainer of this scenario gives a stored group its meaning (``SampleStore.own_origin``).
-            made_group = None if samples.own_origin(item) is None else item.metadata.get("group")
-            group = item.metadata.get("group_id") or made_group
-            yield item.item_id, f"group:{group}" if group else f"item:{item.item_id}"
-        after = page[-1].sequence
+def member_groups(samples: SampleStore, members: Iterable[StoredItem]) -> dict[str, str]:
+    """Map the ID of each trajectory of ``members``, in order, to its group: the one that the trajectory trains in, or
+    its own ID when it trains alone."""
+    groups: dict[str, str] = {}
+    for item in members:
+        # Only a trainer of this scenario gives a stored group its meaning (``SampleStore.own_origin``).
+        made_group = None if samples.own_origin(item) is None else item.metadata.get("group")
+        group = item.metadata.get("group_id") or made_group
+        groups[item.item_id] = f"group:{group}" if group else f"item:{item.item_id}"
+    return groups
 
 
 def task_members(samples: SampleStore, sets: tuple[TrainingSource, ...]) -> dict[TrainingSource, dict[str, None]]:
@@ -386,12 +395,15 @@ def task_sources(use: ItemUse, scenario: str) -> Iterator[TrainingSource]:
     yield from (TrainingSource("benchmark", key) for key in benchmarks)
 
 
-def check_request(trainers: Sequence[Trainer], request: TrainingRequest) -> TrainingRequest:
-    """Raise ``ValueError`` unless one of ``trainers`` can run ``request``, with the first trainer's reason."""
+def check_request(
+    trainers: Sequence[Trainer], request: TrainingRequest, members: SetMembers | None
+) -> TrainingRequest:
+    """Raise ``ValueError`` unless one of ``trainers`` can run ``request``, with the first trainer's reason. ``members``
+    is the snapshot that resolved the trajectory sets of ``request``, or None."""
     reasons: list[str] = []
     for trainer in trainers:
         try:
-            return trainer.check_request(request)
+            return trainer.check_request(request, members)
         except ValueError as exc:
             reasons.append(str(exc))
     raise ValueError(reasons[0])

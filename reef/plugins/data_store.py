@@ -39,6 +39,7 @@ from reef.storage.data.items import (
     ItemUse,
     NewItem,
     ScenarioArchivedError,
+    SetMembers,
     StoredItem,
     check_expected_revisions,
 )
@@ -161,6 +162,7 @@ __all__ = [
     "SegmentNotFoundError",
     "SegmentStore",
     "SetInUseError",
+    "SetMembers",
     "SetNotFoundError",
     "SetRevisionConflictError",
     "StoredItem",

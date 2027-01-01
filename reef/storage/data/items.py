@@ -213,3 +213,29 @@ class ItemUse:
             raise ValueError(f"a use's split is one of {', '.join(SPLIT_NAMES)}")
         if self.held_set is not None and (not isinstance(self.held_set, str) or not self.held_set):
             raise ValueError("a use's held_set is None or a non-empty string")
+
+
+@dataclass(frozen=True)
+class SetMembers:
+    """The trajectories of some trajectory sets, and their uses by one scenario, as one snapshot of the store held them.
+
+    Values: ``sets`` maps each requested pair, a set name and the scenario that must use the members or None, to the
+    member items in item order, without content. A pair without members maps to an empty tuple. ``splits`` maps the ID
+    of each member that the one scenario uses to the splits of its uses, as ``ItemUses.splits`` does.
+
+    Purpose: ``DataStore.set_members`` makes it. A training request resolves its sets and checks their members with it,
+    so both see the same state of the store.
+    """
+
+    sets: Mapping[tuple[str, str | None], tuple[StoredItem, ...]]
+    splits: Mapping[str, frozenset[str]]
+
+    def uses(self, item_ids: Sequence[str]) -> list[ItemUse]:
+        """One use for each ID of ``item_ids`` that is a member and that the one scenario uses. Its sequence is the
+        item's, and its split is ``train`` when a use of the item trains, else ``eval``."""
+        items = {item.item_id: item for members in self.sets.values() for item in members}
+        return [
+            ItemUse(items[item_id].sequence, items[item_id], "train" if "train" in self.splits[item_id] else "eval")
+            for item_id in dict.fromkeys(item_ids)
+            if item_id in items and item_id in self.splits
+        ]

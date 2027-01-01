@@ -7,14 +7,14 @@ from itertools import batched
 from typing import Any
 
 from sqlalchemy import bindparam, delete, func, insert, select, tuple_
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from reef.core.errors import ServiceUnavailableError
 from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
 from reef.storage.data.item_uses import ItemUses
-from reef.storage.data.items import ItemUse, StoredItem
+from reef.storage.data.items import ItemUse, SetMembers, StoredItem
 from reef.storage.data.metadata import record_link_scope
 from reef.storage.data.queries import check_page
 from reef.storage.data.sets import held_sets
@@ -166,6 +166,49 @@ class SQLItemUses(ItemUses):
                 for row in connection.execute(statement):
                     found.setdefault(row.item_id, set()).add(row.split)
         return {item_id: frozenset(splits) for item_id, splits in found.items()}
+
+    def set_members(self, owner: str, scenario: str, sets: Sequence[tuple[str, str | None]]) -> SetMembers:
+        scenarios = {check_owner(scenario), *(check_owner(user) for _, user in sets if user is not None)}
+        check_owner(owner)
+        items, uses, item_sets = self.database.items_table, self.database.uses_table, self.database.item_sets_table
+        members: dict[str, set[int]] = {name: set() for name, _ in sets}
+        splits: dict[str, dict[int, set[str]]] = {user: {} for user in scenarios}
+        rows: list[RowMapping] = []
+        with self.database.transaction(read_only=True) as connection:
+            for names in batches(members):
+                named = (item_sets.c.owner == owner, item_sets.c.kind == "trajectory_set", item_sets.c.name.in_(names))
+                found_members = select(item_sets.c.name, item_sets.c.sequence).where(*named)
+                for name, sequence in connection.execute(found_members):
+                    members[name].add(int(sequence))
+                # The sequences find the uses in ``data_item_use_by_item`` without a comparison of item IDs.
+                statement = select(uses.c.scenario, uses.c.item_sequence, uses.c.split).where(
+                    uses.c.owner == owner,
+                    uses.c.scenario.in_(sorted(scenarios)),
+                    uses.c.item_sequence.in_(select(item_sets.c.sequence).where(*named)),
+                )
+                for user, sequence, split in connection.execute(statement):
+                    splits[user].setdefault(int(sequence), set()).add(split)
+            for batch in batches(sorted(set().union(*members.values()))):
+                statement = select(
+                    items.c.sequence,
+                    items.c.owner,
+                    items.c.item_id,
+                    items.c.metadata_json,
+                    items.c.metadata_revision,
+                    items.c.digest,
+                ).where(self.database.owner_by_sequence(owner), items.c.sequence.in_(batch))
+                rows.extend(connection.execute(statement).mappings())
+        found = {item.sequence: item for item in stored_items(rows)}
+        return SetMembers(
+            {
+                (name, user): tuple(
+                    found[sequence]
+                    for sequence in sorted(members[name] if user is None else members[name] & splits[user].keys())
+                )
+                for name, user in sets
+            },
+            {found[sequence].item_id: frozenset(used) for sequence, used in splits[scenario].items()},
+        )
 
     def record_watermarks(self, owner: str) -> dict[str, int]:
         check_owner(owner)
