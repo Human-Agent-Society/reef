@@ -865,7 +865,7 @@ def test_runs_stay_alive_when_their_rounds_wait_past_the_queued_expiry(
     from types import SimpleNamespace
 
     names = ("a", "b", "c")
-    round_seconds = 60 * 60
+    round_seconds = 9000
     manifest = b'schema: reef.recipe/1\nname: demo\nversion: "1"\nsrc: {entry: src/run.sh, timeout_sec: 10800}\n'
     clock = [1_700_000_000.0]
     fake_time = SimpleNamespace(time=lambda: clock[0])
@@ -884,7 +884,7 @@ def test_runs_stay_alive_when_their_rounds_wait_past_the_queued_expiry(
                 runs[name] = scenario_recipe_runs(registry.require(name)).start(digest, "weights", {})
         loop = RoundLoop(registry, queue, sources, RecordedActivation())
         ran: list[tuple[str, int, int]] = []
-        observed_short_queued_expiry: list[str] = []
+        observed_past_queued_expiry: list[str] = []
 
         class ClockTrials(RoundTrials):
             def script_network(self, reef: RoundNetwork) -> RoundNetwork:
@@ -902,8 +902,8 @@ def test_runs_stay_alive_when_their_rounds_wait_past_the_queued_expiry(
                 round_number, attempt = context["round"], context["attempt"]
                 item = queue.read(RECIPE_ROUNDS_QUEUE, round_item_id(runs[scenario].run_id, round_number, attempt))
                 work = round_work_of(item)
-                if work.expires_at - clock[0] < timeout_seconds:
-                    observed_short_queued_expiry.append(scenario)
+                if clock[0] > work.expires_at:
+                    observed_past_queued_expiry.append(scenario)
                 expected_expiry = int(clock[0] + manifest.src.timeout_seconds + TOKEN_GRACE_SECONDS)
                 assert tokens.src == round_token_for(
                     "t", RoundCredential(scenario, work.run_id, round_number, attempt, "src", expected_expiry)
@@ -943,7 +943,7 @@ def test_runs_stay_alive_when_their_rounds_wait_past_the_queued_expiry(
                 assert current.state == "running", f"scenario {name} entered state {current.state}: {current.reason}"
 
         assert len(ran) == 9, f"expected 9 completed rounds, got {len(ran)}"
-        assert observed_short_queued_expiry, "the test did not wait past the queued token expiry"
+        assert observed_past_queued_expiry, "the test did not start any round past the queued token expiry"
         assert all(attempt == 1 for _, _, attempt in ran)
         assert {name: sum(1 for scenario, _, _ in ran if scenario == name) for name in names} == {
             "a": 3,
