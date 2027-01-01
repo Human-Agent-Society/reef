@@ -14,7 +14,6 @@ when it runs.
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 from collections.abc import Callable, Mapping
@@ -31,8 +30,10 @@ from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES, OptionValue, 
 from reef.train.slime_backend.checkpoints import (
     PUBLISHED_START,
     START_STATE,
+    STARTS_DIRECTORY,
     SlimeStart,
-    published_start,
+    published_export_directory,
+    read_root_id,
     write_published_start,
 )
 from reef.train.slime_backend.dataset import save_root
@@ -40,9 +41,12 @@ from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     MEGATRON_TRACKER,
     CheckpointStorage,
+    CheckpointStorageError,
     RetentionSettings,
     checkpoint_record_path,
+    hf_export_complete,
     megatron_iteration_path,
+    same_checkpoint_state,
     saved_progress,
 )
 from reef.train.slime_backend.settings import SlimeSettings
@@ -50,8 +54,7 @@ from reef.train.slime_backend.settings import SlimeSettings
 logger = logging.getLogger(__name__)
 CheckpointPublisher = Callable[[str, SavedCheckpoint], None]
 
-#: The directory of the starts under a save root, and the name of the start that holds the startup weights.
-STARTS_DIRECTORY = "reef-starts"
+#: The name of the start that holds the startup weights.
 BASE_START = "base"
 #: The directory of the jobs under a save root.
 JOBS_DIRECTORY = "reef-jobs"
@@ -144,7 +147,7 @@ class SaveRoot:
         if samples is None or "scheduler_samples" not in record:
             raise ValueError("the checkpoint has no published scheduler sample count")
         schedule = None if start.schedule_state is None else start.schedule_state.to_dict()
-        if "schedule_state" not in record or record["schedule_state"] != schedule:
+        if "schedule_state" not in record or not same_checkpoint_state(record["schedule_state"], schedule):
             raise ValueError("the recipe schedule disagrees with the published checkpoint")
         return {"scheduler_samples": samples, "schedule_state": schedule, "next_rollout_id": rollout_id + 1}
 
@@ -173,11 +176,18 @@ class SaveRoot:
         return self.base_start
 
 
-def check_publication_start(start: Path, expected: SlimeStart) -> None:
-    """Require the same training state, including JSON boolean and number types."""
-    actual = SlimeStart.read(start)
-    # Python equality treats a boolean as a count of zero or one.
-    if json.dumps(asdict(actual), sort_keys=True) != json.dumps(asdict(expected), sort_keys=True):
+def check_publication_start(start: Path, export: Path, expected: SlimeStart, *, allow_missing: bool = False) -> None:
+    """Check existing files before recovery writes a start, and require both files around the transfer."""
+    state = start / START_STATE
+    link = export / PUBLISHED_START
+    if any(path.is_symlink() for path in (start.parent, start, state, export, link)):
+        raise ValueError("unsafe checkpoint start")
+    written_at = published_export_directory(export, start) if not allow_missing or link.exists() else None
+    if expected.rollout_id is None or not hf_export_complete(export, expected.rollout_id, written_at=written_at):
+        raise CheckpointStorageError(f"incomplete checkpoint export for rollout {expected.rollout_id}")
+    if (not allow_missing or state.exists()) and not same_checkpoint_state(
+        asdict(SlimeStart.read(start)), asdict(expected)
+    ):
         raise ValueError("the saved start disagrees with the publication")
 
 
@@ -201,33 +211,50 @@ def publish_saved_checkpoint(
             metadata["algorithm_state"],
             None if schedule is None else LearningRateScheduleState.from_dict(schedule),
         )
-        # Keep the locked record independent of anything the publisher does to the metrics.
-        checkpoint = SavedCheckpoint(step, str(start), str(export), deepcopy(metadata["metrics"]))
-        saved = saved_checkpoints(storage.root / JOBS_DIRECTORY / job_id)
-        recorded = bool(saved and saved[-1].step >= step)
-        if recorded and saved[-1] != checkpoint:
-            raise ValueError(f"no matching saved checkpoint for job {job_id} step {step}")
-        if start.is_symlink() or (start / START_STATE).is_symlink() or (export / PUBLISHED_START).is_symlink():
-            raise ValueError("unsafe checkpoint start")
+        checkpoint = SavedCheckpoint(step, str(start), str(export), metadata["metrics"])
+        directory = storage.root / JOBS_DIRECTORY / job_id
+
+        def check_entry(*, required: bool = False) -> bool:
+            saved = saved_checkpoints(directory)
+            # Cancellation can leave an earlier step, but its paths must belong to another rollout.
+            recorded = bool(saved and saved[-1].step == step)
+            earlier = saved[:-1] if recorded else saved
+            if any(
+                entry.step >= step or entry.path == checkpoint.path or entry.artifact_path == checkpoint.artifact_path
+                for entry in earlier
+            ):
+                raise ValueError(f"no matching saved checkpoint for job {job_id} step {step}")
+            if not recorded:
+                if required:
+                    raise ValueError("the saved checkpoint disappeared during publication")
+                return False
+            if saved[-1] != checkpoint or not same_checkpoint_state(saved[-1].metrics, checkpoint.metrics):
+                raise ValueError(f"no matching saved checkpoint for job {job_id} step {step}")
+            return True
 
         # A crash or cancellation can leave a complete pair without a job entry. Finish only
         # missing start files in that case. Never change the terminal result or checkpoint list.
+        recorded = check_entry()
         if not recorded:
-            if (start / START_STATE).exists():
-                check_publication_start(start, expected)
+            check_publication_start(start, export, expected, allow_missing=True)
             if not (export / PUBLISHED_START).exists():
-                write_published_start(export, start)
-        if published_start(export) != str(start):
-            raise ValueError(f"no matching saved checkpoint for job {job_id} step {step}")
-        # As in write_rollout_start, expose a new start only once the export points to it.
-        if not recorded and not (start / START_STATE).exists():
-            expected.write(start)
-        check_publication_start(start, expected)
+                write_published_start(
+                    export,
+                    start,
+                    root_id=read_root_id(storage.root),
+                    relative_start=start.relative_to(storage.root).as_posix(),
+                )
+            if not (start / START_STATE).exists():
+                expected.write(start)
+        check_publication_start(start, export, expected)
         before = time.monotonic()
         try:
-            result = publish_checkpoint(job_id, checkpoint)
+            # The publisher can mutate its metrics without changing the journal we compare against.
+            result = publish_checkpoint(job_id, deepcopy(checkpoint))
             if result is not None:
                 raise TypeError("a synchronous checkpoint publisher must return None")
+            check_entry(required=recorded)
+            check_publication_start(start, export, expected)
         except Exception:
             logger.exception("job %s step %d publication failed after %.3fs", job_id, step, time.monotonic() - before)
             raise
