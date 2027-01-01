@@ -48,11 +48,21 @@ def test_check_and_write_agree_with_the_shipped_settings_page(reference, tmp_pat
     assert set(reference.EXCLUDED) <= reference.declared_settings_classes(), "EXCLUDED names a class without settings"
 
 
-@pytest.mark.unit
-def test_inference_table_lists_prefix_sharing_as_enabled_by_default() -> None:
+@pytest.mark.integration
+def test_documented_prefix_sharing_matches_the_runtime_default_and_explicit_overrides():
+    from reef.inference.remote.runtime import RemoteServingRuntimeSettings
+
     page = Path(__file__).resolve().parents[2] / "docs/reference/configuration-inference.rst"
     table = " ".join(page.read_text(encoding="utf-8").split())
     assert "* - ``inference.prefix-sharing`` - boolean - ``true``" in table
+    default = RemoteServingRuntimeSettings(
+        remote={"components": [{"url": "http://localhost:8000"}]}, artifact_format={"layout": "full"}
+    )
+    assert default.prefix_sharing is True
+    for setting in (False, True):
+        changed = dataclasses.replace(default, prefix_sharing=setting)
+        assert changed.prefix_sharing is setting
+        assert default.prefix_sharing is True
 
 
 @pytest.mark.property

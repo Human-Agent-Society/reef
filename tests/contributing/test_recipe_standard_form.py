@@ -11,8 +11,12 @@ import json
 from pathlib import Path
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from tests.support.cookbook import cookbook_files
 
+from reef.control.recipe.directory import check_config_keys
+from reef.control.recipe.errors import RecipeConfigError
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -79,8 +83,8 @@ def test_the_check_finds_a_recipe_class_by_any_name(source: str, classes: list[s
         assert recipe_classes(prefix + source) == classes
 
 
-@pytest.mark.unit
-def test_the_cookbook_has_no_recipe_class() -> None:
+@pytest.mark.integration
+def test_each_recipe_loads_its_declared_entrypoints_from_the_directory_layout():
     classes = [
         f"{path.relative_to(REPO_ROOT)}: {name}"
         for path in COOKBOOK
@@ -88,10 +92,6 @@ def test_the_cookbook_has_no_recipe_class() -> None:
         for name in recipe_classes(path.read_text(encoding="utf-8"))
     ]
     assert not classes, f"write a recipe directory in place of a recipe class: {classes}"
-
-
-@pytest.mark.unit
-def test_a_recipe_package_has_no_file_of_the_older_layout() -> None:
     older = [
         str(path.relative_to(REPO_ROOT))
         for path in COOKBOOK
@@ -100,19 +100,21 @@ def test_a_recipe_package_has_no_file_of_the_older_layout() -> None:
     assert (
         not older
     ), f"name each file by the service that runs it (samples.py, jobs.py, algorithm.py, worker.py): {older}"
+    assert RECIPE_DIRECTORIES
+    for root in RECIPE_DIRECTORIES:
+        manifest = read_recipe_manifest(root)
+        for stage in (manifest.src, manifest.tests):
+            if stage is not None:
+                entry = root / stage.entry
+                assert entry in COOKBOOK
+                if entry.suffix == ".py":
+                    compile(entry.read_bytes(), str(entry), "exec")
 
 
-@pytest.mark.unit
-def test_an_example_config_sets_only_keys_that_its_recipe_declares() -> None:
-    assert RUN_CONFIGS
-    for directory, path in RUN_CONFIGS:
-        # Reef refuses a run with another key.
-        unknown = set(json.loads(path.read_text())) - set(read_recipe_manifest(directory).config)
-        assert not unknown, f"{path.relative_to(REPO_ROOT)}: {sorted(unknown)}"
-
-
-@pytest.mark.unit
-def test_a_recipe_names_each_model_that_it_calls() -> None:
+@pytest.mark.property
+@settings(max_examples=6, deadline=None)
+@given(st.from_regex(r"unused_[a-z]{1,8}", fullmatch=True))
+def test_each_shipped_run_accepts_only_declared_keys_and_rejects_unknown_ones_without_changing_defaults(extra):
     callers = 0
     for directory in RECIPE_DIRECTORIES:
         manifest = read_recipe_manifest(directory)
@@ -125,3 +127,14 @@ def test_a_recipe_names_each_model_that_it_calls() -> None:
             for key in names:
                 assert config[key] in ("active", ""), f"{directory}: active is the model that the scenario serves"
     assert callers == 5
+    assert RUN_CONFIGS
+    for folder, path in RUN_CONFIGS:
+        manifest = read_recipe_manifest(folder)
+        values = json.loads(path.read_text())
+        assert set(values) <= set(manifest.config), path
+        before = dict(manifest.config)
+        check_config_keys(manifest, values)
+        with pytest.raises(RecipeConfigError, match=extra):
+            check_config_keys(manifest, {**values, extra: 1})
+        check_config_keys(manifest, values)
+        assert manifest.config == before
