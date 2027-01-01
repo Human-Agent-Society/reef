@@ -6,8 +6,6 @@ from dataclasses import replace
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
-from tests.support.runtime_stubs import StubFacts, StubTrainingComponent
 
 from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import MODEL_INPUT
@@ -17,6 +15,8 @@ from reef.core.training_request import TrainingRequest
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.inference.null import NullInferenceRuntime
 from reef.storage.scenario.records import RecordConflictError
+from tests.support.coordination import memory_coordination
+from tests.support.runtime_stubs import StubFacts, StubTrainingComponent
 
 
 # Fixes: 085fae090, 1b55b307f

@@ -17,7 +17,6 @@ from aiohttp.test_utils import TestClient, TestServer
 from aiohttp.typedefs import Middleware
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.coordination import memory_coordination
 
 from reef.core.http.auth import Caller, PublicRoute, RequestAuthorizer, RouteTarget, create_authentication_middleware
 from reef.core.serving import ServedArtifact
@@ -31,6 +30,7 @@ from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
 
 SCENARIO = "math"
 BODY = {"model": ACTIVE, "messages": [{"role": "user", "content": "hi"}]}

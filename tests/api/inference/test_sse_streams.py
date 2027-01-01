@@ -8,8 +8,6 @@ import pytest
 from aiohttp import web
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from reef_client.sse import SSEAccumulator
-from tests.support.json_reads import count_json_reads
-from tests.support.sse_streams import OPENAI_SSE, FakeStream
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.inference.api import streaming
@@ -21,6 +19,8 @@ from reef.inference.chat_streaming import (
     sse_payloads,
     stored_stream_events,
 )
+from tests.support.json_reads import count_json_reads
+from tests.support.sse_streams import OPENAI_SSE, FakeStream
 
 ANTHROPIC_SSE = (
     'data: {"type":"message_start","message":{}}\n\n'
@@ -118,8 +118,8 @@ def test_the_client_receives_usage_and_a_receipt_for_every_split_of_a_chat_strea
     usage = {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15}
     choice = {"index": 0, "delta": {"content": "héllo"}, "finish_reason": "stop"}
     frames = (
-        f'data: {json.dumps({**identity, "choices": [choice]}, ensure_ascii=False)}\n\n'
-        f'data: {json.dumps({"choices": [], "usage": usage})}\n\n'
+        f"data: {json.dumps({**identity, 'choices': [choice]}, ensure_ascii=False)}\n\n"
+        f"data: {json.dumps({'choices': [], 'usage': usage})}\n\n"
     ).encode()
     done = b"data: [DONE]\n\n"
     stream = frames + done

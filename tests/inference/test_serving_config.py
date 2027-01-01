@@ -8,9 +8,6 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -25,6 +22,9 @@ from reef.inference.types import InferenceArtifact
 from reef.protocol.base import JsonValue
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hello"}]}
 HEADERS = {"x-reef-scenario": "math"}

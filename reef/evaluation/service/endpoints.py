@@ -25,7 +25,7 @@ from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EvaluationRollout
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, ProviderCooldowns
 from reef.evaluation.service.artifact_endpoint_server import EndpointRegistration, SharedArtifactEndpointHost
-from reef.execution.workers import ItemDeferredError
+from reef.execution.workers import ItemDeferredError, ItemFailedError
 from reef.inference.contracts import InferenceRuntime
 from reef.protocol.base import ReefError
 
@@ -185,7 +185,14 @@ class LocalCandidateEndpoints(CandidateEndpoints):
     endpoints of all its rollouts share. Purpose: the evaluation worker opens it around each rollout.
     """
 
-    def __init__(self, artifacts: CandidateArtifacts, *, sources: ArtifactSources | None = None) -> None:
+    def __init__(
+        self,
+        artifacts: CandidateArtifacts,
+        *,
+        sources: ArtifactSources | None = None,
+        require_pinned_inputs: bool = False,
+    ) -> None:
+        self.require_pinned_inputs = require_pinned_inputs
         self.artifacts = artifacts
         self.sources = sources
         self.cooldowns = ProviderCooldowns()
@@ -209,18 +216,19 @@ class LocalCandidateEndpoints(CandidateEndpoints):
             host.close()
 
     def task_version(self, rollout: EvaluationRollout) -> tuple[Path, str | None]:
-        if rollout.task_digest is None:
-            return self.artifacts.candidate_task_version(rollout.scenario, rollout.task_name)
-        task_directory = self.artifacts.candidate_task_for_digest(
-            rollout.scenario, rollout.task_name, rollout.task_digest
-        )
-        return task_directory, rollout.task_digest
+        return self.read_version(rollout, stored=False)
 
     def stored_task_version(self, rollout: EvaluationRollout) -> tuple[Path, str | None]:
+        return self.read_version(rollout, stored=True)
+
+    def read_version(self, rollout: EvaluationRollout, *, stored: bool) -> tuple[Path, str | None]:
+        """Apply the same version policy to a template build and its trial."""
         if rollout.task_digest is None:
-            return self.artifacts.candidate_task_version(rollout.scenario, rollout.task_name, stored=True)
+            if self.require_pinned_inputs:
+                raise ItemFailedError(f"Task {rollout.task_name!r} has no saved version. Start a new evaluation.")
+            return self.artifacts.candidate_task_version(rollout.scenario, rollout.task_name, stored=stored)
         task_directory = self.artifacts.candidate_task_for_digest(
-            rollout.scenario, rollout.task_name, rollout.task_digest, stored=True
+            rollout.scenario, rollout.task_name, rollout.task_digest, stored=stored
         )
         return task_directory, rollout.task_digest
 

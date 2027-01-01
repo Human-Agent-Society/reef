@@ -12,10 +12,6 @@ from pathlib import Path
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.inference_app import build_inference_app
-from tests.support.openai_stub import StubOpenAI
-from tests.support.round_scripts import TOKEN, ServedReef, bearer, run_round
-from tests.support.serving import wait_for_serving
 
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.scenario.scenario import Scenario
@@ -23,6 +19,10 @@ from reef.core.http.auth import evaluation_token_for
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.named_models import NamedModels
+from tests.support.inference_app import build_inference_app
+from tests.support.openai_stub import StubOpenAI
+from tests.support.round_scripts import TOKEN, ServedReef, bearer, run_round
+from tests.support.serving import wait_for_serving
 
 CALL = "/reef/scenarios/s/evaluation/v1/chat/completions"
 NAMED_CALL = "/reef/scenarios/s/models/judge/v1/chat/completions"

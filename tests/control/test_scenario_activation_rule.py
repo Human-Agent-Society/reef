@@ -11,10 +11,6 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
-from tests.support.harness_jobs import HarnessJobs, harness_jobs
-from tests.support.harness_render import NATIVE_SEED_FILES, native_loop
-from tests.support.harness_service import catalog, create_harness_scenario, harness_dispatcher, run_step
 
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -31,6 +27,10 @@ from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
+from tests.support.harness_jobs import HarnessJobs, harness_jobs
+from tests.support.harness_render import NATIVE_SEED_FILES, native_loop
+from tests.support.harness_service import catalog, create_harness_scenario, harness_dispatcher, run_step
 
 ALWAYS = {"module": "always", "config": {}}
 NEVER = {"module": "never", "config": {}}

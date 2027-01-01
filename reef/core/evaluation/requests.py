@@ -14,7 +14,6 @@ from typing import Any
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.protocol.samples import FILES_DIGEST_PATTERN
 
-
 #: The name that an evaluation's ``sandbox`` had before the deployment's ``sandbox`` section. A queued rollout can
 #: still hold it, and reads it as ``sandbox``. A client's request that names it is refused
 #: (``refuse_legacy_sandbox_key``). A scenario database step renamed it in stored requests and settings.
@@ -331,6 +330,8 @@ class ArtifactEvaluationSettings:
     ``stop_when_decided`` is a bool (default ``False``) passed through to ``ArtifactEvaluationRequest``; see
     ``ArtifactEvaluationRequest`` for supported rules, decided-failure-only stopping, scored-share checks without
     assumed score bounds, and explicit ``resume()`` override behavior.
+    Optional ``expected_inputs_digest`` binds the eligible tasks and collection before sampling. A policy carries
+    this condition to each automatic start.
     Purpose: a client's evaluation request is these settings and an artifact ID, and a scenario keeps settings to
     evaluate each new artifact with; ``request`` makes the request of one artifact.
     """
@@ -350,8 +351,14 @@ class ArtifactEvaluationSettings:
     supersede_older: bool = False
     stop_when_decided: bool = False
     benchmark: str | None = None
+    expected_inputs_digest: str | None = None
 
     def __post_init__(self) -> None:
+        if self.expected_inputs_digest is not None and (
+            not isinstance(self.expected_inputs_digest, str)
+            or not FILES_DIGEST_PATTERN.fullmatch(self.expected_inputs_digest)
+        ):
+            raise ValueError("expected_inputs_digest must be a lowercase SHA-256 hex digest")
         if self.component is not None and (not isinstance(self.component, str) or not self.component):
             raise ValueError("an artifact evaluation's component is None or a non-empty string")
         count = self.num_samples
@@ -437,6 +444,8 @@ class ArtifactEvaluationSettings:
             "sample_seed": self.sample_seed,
             "log_probs": self.log_probs,
         }
+        if self.expected_inputs_digest is not None:
+            encoded["expected_inputs_digest"] = self.expected_inputs_digest
         if self.supersede_older:
             encoded["supersede_older"] = True
         if self.stop_when_decided:
@@ -471,10 +480,13 @@ class ArtifactEvaluationSettings:
             "supersede_older",
             "stop_when_decided",
             "benchmark",
+            "expected_inputs_digest",
         }
         unknown = sorted(set(value) - known)
         if unknown:
             raise ValueError(f"artifact evaluation settings take no {unknown}; they take {sorted(known)}")
+        if "expected_inputs_digest" in value and value["expected_inputs_digest"] is None:
+            raise ValueError("omit expected_inputs_digest instead of sending null")
         task_names = value.get("task_names", [])
         if not isinstance(task_names, list):
             raise ValueError("task_names is a list of task names")
@@ -494,6 +506,7 @@ class ArtifactEvaluationSettings:
             value.get("supersede_older", False),
             value.get("stop_when_decided", False),
             value.get("benchmark"),
+            value.get("expected_inputs_digest"),
         )
 
 

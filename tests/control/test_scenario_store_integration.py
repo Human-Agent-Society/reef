@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.coordination import memory_coordination
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
@@ -31,6 +30,7 @@ from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, Scena
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.types.results import TrainingCommit
+from tests.support.coordination import memory_coordination
 
 
 class OpaqueStore(ScenarioStore):

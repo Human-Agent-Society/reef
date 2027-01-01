@@ -36,6 +36,7 @@ import torch
 from torch import nn, einsum
 import math
 
+
 # Reference code in PyTorch
 class TriMul(nn.Module):
     def __init__(
@@ -83,7 +84,7 @@ class TriMul(nn.Module):
         left = left * left_gate
         right = right * right_gate
 
-        out = einsum('... i k d, ... j k d -> ... i j d', left, right)
+        out = einsum("... i k d, ... j k d -> ... i j d", left, right)
         # This einsum is the same as the following:
         # out = torch.zeros(batch_size, seq_len, seq_len, dim, device=x.device)
 
@@ -128,41 +129,54 @@ To help you understand which triton version we are using, here is some example t
 import triton
 import triton.language as tl
 
+
 @triton.jit
 def matmul_persistent_ws_kernel(
-   a_ptr, b_ptr, c_ptr, M, N, K,
-   stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,
-   BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
 ):
-   pid = tl.program_id(axis=0) # async_task 0, 1, 2
-   num_pid_m = tl.cdiv(M, BLOCK_M) # async_task 0, 1, 2
-   num_pid_n = tl.cdiv(N, BLOCK_N) # async_task 0, 1, 2
-   pid_m = pid // num_pid_m # async_task 0, 1, 2
-   pid_n = pid % num_pid_n # async_task 0, 1, 2
-   offs_m_1 = pid_m * BLOCK_M + tl.arange(0, BLOCK_M // 2) # async_task 0, 1, 2
-   offs_m_2 = pid_m * BLOCK_M + tl.arange(BLOCK_M // 2, BLOCK_M) # async_task 0, 1, 2
-   offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_N) # async_task 0, 1, 2
-   offs_k = tl.arange(0, BLOCK_K) # async_task 0
-   a_ptrs_1 = a_ptr + (offs_m_1[:, None] * stride_am + offs_k[None, :] * stride_ak) # async_task 0
-   a_ptrs_2 = a_ptr + (offs_m_2[:, None] * stride_am + offs_k[None, :] * stride_ak) # async_task 0
-   b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn) # async_task 0
-   acc_1 = tl.zeros((BLOCK_M // 2, BLOCK_N), dtype=tl.float32) # async_task 1
-   acc_1 = tl.zeros((BLOCK_M // 2, BLOCK_N), dtype=tl.float32) # async_task 2
-   for k in range(0, tl.cdiv(K, BLOCK_K)): # async_task 0, 1, 2
-       a_1 = tl.load(a_ptrs_1)   # async_task 0
-       a_2 = tl.load(a_ptrs_2)   # async_task 0
-       b = tl.load(b_ptrs)   # async_task 0
-       acc_1 += tl.dot(a_1, b)   # async_task 1
-       acc_2 += tl.dot(a_2, b)   # async_task 2
-       a_ptrs_1 += BLOCK_K * stride_ak # async_task 0
-       a_ptrs_2 += BLOCK_K * stride_ak # async_task 0
-       b_ptrs += BLOCK_K * stride_bk # async_task 0
-   c_1 = acc_1.to(tl.float16) # async_task 1
-   c_2 = acc_2.to(tl.float16) # async_task 2
-   c_ptrs_1 = c_ptr_1 + stride_cm * offs_m_1[:, None] + stride_cn * offs_n[None, :] # async_task 1
-   c_ptrs_2 = c_ptr_2 + stride_cm * offs_m_2[:, None] + stride_cn * offs_n[None, :] # async_task 2
-   tl.store(c_ptrs_1, c_1) # async_task 1
-   tl.store(c_ptrs_2, c_2) # async_task 2
+    pid = tl.program_id(axis=0)  # async_task 0, 1, 2
+    num_pid_m = tl.cdiv(M, BLOCK_M)  # async_task 0, 1, 2
+    num_pid_n = tl.cdiv(N, BLOCK_N)  # async_task 0, 1, 2
+    pid_m = pid // num_pid_m  # async_task 0, 1, 2
+    pid_n = pid % num_pid_n  # async_task 0, 1, 2
+    offs_m_1 = pid_m * BLOCK_M + tl.arange(0, BLOCK_M // 2)  # async_task 0, 1, 2
+    offs_m_2 = pid_m * BLOCK_M + tl.arange(BLOCK_M // 2, BLOCK_M)  # async_task 0, 1, 2
+    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_N)  # async_task 0, 1, 2
+    offs_k = tl.arange(0, BLOCK_K)  # async_task 0
+    a_ptrs_1 = a_ptr + (offs_m_1[:, None] * stride_am + offs_k[None, :] * stride_ak)  # async_task 0
+    a_ptrs_2 = a_ptr + (offs_m_2[:, None] * stride_am + offs_k[None, :] * stride_ak)  # async_task 0
+    b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn)  # async_task 0
+    acc_1 = tl.zeros((BLOCK_M // 2, BLOCK_N), dtype=tl.float32)  # async_task 1
+    acc_1 = tl.zeros((BLOCK_M // 2, BLOCK_N), dtype=tl.float32)  # async_task 2
+    for k in range(0, tl.cdiv(K, BLOCK_K)):  # async_task 0, 1, 2
+        a_1 = tl.load(a_ptrs_1)  # async_task 0
+        a_2 = tl.load(a_ptrs_2)  # async_task 0
+        b = tl.load(b_ptrs)  # async_task 0
+        acc_1 += tl.dot(a_1, b)  # async_task 1
+        acc_2 += tl.dot(a_2, b)  # async_task 2
+        a_ptrs_1 += BLOCK_K * stride_ak  # async_task 0
+        a_ptrs_2 += BLOCK_K * stride_ak  # async_task 0
+        b_ptrs += BLOCK_K * stride_bk  # async_task 0
+    c_1 = acc_1.to(tl.float16)  # async_task 1
+    c_2 = acc_2.to(tl.float16)  # async_task 2
+    c_ptrs_1 = c_ptr_1 + stride_cm * offs_m_1[:, None] + stride_cn * offs_n[None, :]  # async_task 1
+    c_ptrs_2 = c_ptr_2 + stride_cm * offs_m_2[:, None] + stride_cn * offs_n[None, :]  # async_task 2
+    tl.store(c_ptrs_1, c_1)  # async_task 1
+    tl.store(c_ptrs_2, c_2)  # async_task 2
 ```
 
 A few general triton tips:

@@ -18,14 +18,13 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("slime.utils.ppo_utils")
 
-from tests.support.distill_cpu import install_cpu_batch_adapters
-
 from reef.train.slime_backend.objectives.openclawrl.algorithm import (
     HINT_SELECTIONS,
     SUBSET_MODES,
     OpenclawrlAlgorithm,
     OpenclawrlSettings,
 )
+from tests.support.distill_cpu import install_cpu_batch_adapters
 
 pytestmark = pytest.mark.usefixtures("without_torch_compile")
 

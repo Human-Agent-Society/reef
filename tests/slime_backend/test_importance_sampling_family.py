@@ -8,12 +8,11 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from tests.support.slime_launch import sao_args
-
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.score_centering import ROLLOUT_KEYS
+from tests.support.slime_launch import sao_args
 
 
 @pytest.fixture
@@ -61,6 +60,7 @@ def test_the_loss_truncates_the_ratio_at_tis_clip_on_reefs_advantages(slime_loss
 @pytest.mark.property
 def test_the_loss_trains_only_rows_with_the_samplers_log_probs(slime_loss):
     from itertools import product
+
     from reef.train.slime_backend.objectives.importance_sampling.objective import importance_sampling_loss
 
     torch = slime_loss

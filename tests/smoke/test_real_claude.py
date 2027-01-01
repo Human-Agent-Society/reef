@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.harness_render import write_layer
 
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
@@ -25,6 +24,7 @@ from reef.harness.runs.run import run_task
 from reef.harness.sync import layer_install
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
+from tests.support.harness_render import write_layer
 
 REAL_CLAUDE = os.environ.get("REEF_REAL_CLAUDE_BINARY", "")
 

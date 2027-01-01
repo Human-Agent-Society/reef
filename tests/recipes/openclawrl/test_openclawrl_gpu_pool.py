@@ -7,11 +7,11 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tests.support.config_helpers import deployment_layout
 
 from reef.deploy.execution import validate_processes
 from reef.deploy.stack import _Stack
 from reef.execution.executor.ray import RayExecutor
+from tests.support.config_helpers import deployment_layout
 
 pytestmark = pytest.mark.skipif(os.environ.get("REEF_TEST_RAY") != "1", reason="opt-in real Ray integration")
 

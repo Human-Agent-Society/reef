@@ -24,26 +24,6 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.artifact_evaluations import (
-    AUTH,
-    TOKEN,
-    ArtifactHandler,
-    ArtifactRuntime,
-    ModelCallingLab,
-    NoCallLab,
-    PayloadReads,
-    TreeCallingLab,
-    created,
-    evaluating_server,
-    finished,
-    harness_tree,
-    open_items,
-    taken,
-    tree_item,
-)
-from tests.support.polling import async_wait_for_value, async_wait_until
-from tests.support.runtime_stubs import served_weights_live
-from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.artifact import Artifact
 from reef.control.api.app import assemble_evaluations, create_app
@@ -67,6 +47,26 @@ from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
+from tests.support.artifact_evaluations import (
+    AUTH,
+    TOKEN,
+    ArtifactHandler,
+    ArtifactRuntime,
+    ModelCallingLab,
+    NoCallLab,
+    PayloadReads,
+    TreeCallingLab,
+    created,
+    evaluating_server,
+    finished,
+    harness_tree,
+    open_items,
+    taken,
+    tree_item,
+)
+from tests.support.polling import async_wait_for_value, async_wait_until
+from tests.support.runtime_stubs import served_weights_live
+from tests.support.trajectory_uploads import dispatcher_for
 
 
 def test_a_repeated_cancel_finishes_a_cancel_whose_queue_write_failed(
@@ -1754,13 +1754,12 @@ def test_harbor_package_evaluation(
     import shutil
     import zipfile
 
-    from tests.support import artifact_evaluations as support
-
     from reef.artifact.files import directory_checksum
     from reef.artifact.sources import ArtifactSources, FileReader
     from reef.evaluation.service.endpoints import LocalCandidateEndpoints
     from reef.evaluation.service.template_worker import TaskTemplateWorker
     from reef.harness.harbor.releases import PACKAGE, release_root, scope_of
+    from tests.support import artifact_evaluations as support
 
     # Source CI has no Modal SDK. Exercise Harbor's provider class without constructing a cloud sandbox.
     if sandbox == "modal":

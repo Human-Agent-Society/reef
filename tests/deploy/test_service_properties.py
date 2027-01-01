@@ -16,7 +16,6 @@ import pytest
 import yaml
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tests.support.training_deployment import LocalDeployment
 
 from reef.config.loading import load_config
 from reef.config.parsing import service_config_from_mapping
@@ -28,7 +27,7 @@ from reef.deploy.server.serving import ENGINES, NONE, TRAINER, serving_mode, ser
 from reef.execution.sandbox.task_environment import TRIAL_OWNER_ENV
 from reef.train.slime_backend.launch import SlimeDeployment
 from reef.train.tinker_backend.launch import TinkerDeployment
-
+from tests.support.training_deployment import LocalDeployment
 
 STUB_E2B = SimpleNamespace(
     SandboxException=RuntimeError, AuthenticationException=PermissionError, ServiceBusyException=ConnectionError

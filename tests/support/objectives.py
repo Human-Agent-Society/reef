@@ -10,8 +10,7 @@ a cookbook algorithm by its built-in name.
 
 from __future__ import annotations
 
-from tests.support.grouped_pg import PG_FAMILY
-
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS
+from tests.support.grouped_pg import PG_FAMILY
 
 SLIME_ALGORITHMS = {**BUILTIN_ALGORITHMS, "pg": PG_FAMILY}

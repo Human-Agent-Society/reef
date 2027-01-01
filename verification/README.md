@@ -7,7 +7,11 @@ Install the updated dev extra for Hypothesis and Z3. The CPU test job in
 CPU Torch, E2B, OpenTelemetry and other optional dependencies. Check the skip count when
 comparing results across machines.
 
-Run `verification/quickstart "$(mktemp -d)/reef"` for the CLI journey and saved HTTP output.
+Run `verification/quickstart "$(mktemp -d)/reef"` for the CLI journey. It runs both README examples
+against a local model stub, restarts Reef on the same data and checks that reading back each
+scenario preserves the receipts and feedback without another model call. A new call then appends a
+second pair to the original scenario. The output directory keeps `result.json` with both snapshots,
+the JUnit report, the pytest log and the CLI version.
 
 ## New fixes
 
